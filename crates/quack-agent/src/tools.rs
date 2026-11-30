@@ -1862,7 +1862,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "night_mode": { "type": "boolean", "description": "Legacy Sleep Focus toggle. focus_mode takes precedence." },
                     "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                     "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
-                    "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                    "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night", "eyes"] },
                     "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
                     "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                     "muted": { "type": "boolean", "description": "Software mute state." },
@@ -2031,7 +2031,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, _args| async move {
                 Ok(json!({
                     "display": { "width": 1280, "height": 800 },
-                    "clock_faces": ["flip", "mint_light", "analog", "night"],
+                    "clock_faces": ["flip", "mint_light", "analog", "night", "eyes"],
                     "launchers": ["carousel", "watch", "grid"],
                     "backgrounds": {
                         "default": "#000000"
@@ -2073,7 +2073,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night", "eyes"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "clock_scale": { "type": "number" },
                 "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
@@ -2124,7 +2124,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "preview_id": { "type": "string", "description": "ID returned by layout.preview." },
                 "expected_revision": { "type": "integer" },
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night", "eyes"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                 "clock_scale": { "type": "number" },
                 "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },

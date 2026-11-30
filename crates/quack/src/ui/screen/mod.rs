@@ -833,6 +833,10 @@ impl<S: Screen> Ui<S> {
             }
             m.awake.wake(now);
         }
+        if matches!(why, WakeSource::Key(_) | WakeSource::Signal | WakeSource::HomeAssistant
+            | WakeSource::Resume | WakeSource::Conversation | WakeSource::Presence) {
+            self.screen.reveal_clock_controls();
+        }
         if self.update_night(now) {
             self.show(self.view.get());
             return;

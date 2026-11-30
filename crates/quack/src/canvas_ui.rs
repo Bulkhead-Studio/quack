@@ -122,12 +122,6 @@ impl CanvasUiState {
         }
         {
             let c = Arc::clone(&controller);
-            screen.on_quack_play_back(move || {
-                c.invoke_touch("app.open", json!({ "app": "apps" }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
             screen.on_quack_canvas_close(move || {
                 c.invoke_touch("canvas.close", json!({}));
             });

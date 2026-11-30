@@ -22,7 +22,7 @@ import "../fixtures/fonts/NotoSansHebrew-Regular.ttf";
 import "../fixtures/fonts/NotoSansHebrew-Bold.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Regular-subset.ttf";
 import "../fixtures/fonts/NotoSansCyrillic-Bold-subset.ttf";
-import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackFamilyStage, QuackMintHomeApp } from "design/quack-home-presence.slint";
+import { FamilySprite, MintScene, MintDevice, MintControlSheet, MintRoom, MintPresence, QuackMintHomeApp } from "design/quack-home-presence.slint";
 import { QuackCamerasApp, CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 export { CameraTile, CameraChoice, CameraPresetItem } from "design/quack-cameras.slint";
 import { CanvasLibraryCard, CanvasOptionItem, QuackPlayLibrary, QuackCanvasStage } from "design/quack-canvas.slint";
@@ -31,17 +31,17 @@ import { Theme, Grid } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
-    QuackCornerButton, QuackPageHeader, QuackHomeDock, QuackStartupOverlay,
-    QuackVoiceToolPill, QuackCalendarGlanceCard, QuackApproachGlancePill
+    QuackPageHeader, QuackHomeDock, QuackStartupOverlay,
+    QuackVoiceToolPill, QuackCalendarGlanceCard
 } from "design/quack-components.slint";
 import {
-    QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
+    QuackEyesClock, QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
 } from "design/quack-clocks.slint";
 import {
     QuackSoundsOverlay, QuackAppsLauncher,
-    QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile
+    QuackSoundsLibrary, SoundPackTile
 } from "design/quack-libraries.slint";
-export { SoundPackTile, CharacterTile } from "design/quack-libraries.slint";
+export { SoundPackTile } from "design/quack-libraries.slint";
 import {
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet
 } from "design/quack-jobs-home.slint";
@@ -84,9 +84,9 @@ export { ControlRow, CardRow, TimerRow, AlarmRow, ChatRow, HaRow, Words } from "
 export component CompanionWindow inherits Window {
     preferred-width: 1280px;
     preferred-height: 800px;
-    title: root.character-name;
+    title: "Quack";
     default-font-family: "Inter";
-    background: root.stage-active ? root.character-background : #000000;
+    background: #000000;
     animate background {
         duration: (root.is-night || root.still) ? 0ms : 320ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
@@ -96,8 +96,6 @@ export component CompanionWindow inherits Window {
     out property <bool> portrait: root.width < root.height;
     in-out property <string> orientation-mode: "auto";
     in property <bool> orientation-sensor-available: true;
-    callback orientation-mode-changed(string);
-    callback rotation-lock-toggled();
 
     property <bool> orient-snapping: false;
     property <float> orient-settle: 1.0;
@@ -158,10 +156,8 @@ export component CompanionWindow inherits Window {
     // Project Quack shell state: pure #000000 default (character OFF), Minimal clock default,
     // animated Apps launcher, Voice tool pill, and Full-bleed 1280x800 Quack Voices.
     in-out property <bool> character-visible: false;
-    callback character-visible-changed(bool);
     in property <bool> quack-character-managed: false;
     in-out property <string> character-id: "alfred";
-    callback character-switch-requested(string);
     // Outgoing character pose + 60 fps crossfade/slide progress (0 -> 1 over 300ms) for
     // zero-blank-flash dynamic character switching.
     in property <image> outgoing-pose;
@@ -174,12 +170,6 @@ export component CompanionWindow inherits Window {
     in property <[SoundPackTile]> sounds-library-packs: [];
     callback sounds-pack-opened(string);
     callback sounds-pin-toggled(string);
-    // Character Library tiles (compact portrait thumbnails only) + ready banner + rotation toggle.
-    in property <[CharacterTile]> character-library-tiles: [];
-    in property <string> character-ready-text: "";
-    callback character-enabled-toggled(string, bool);
-    callback character-depth-move(string, int);
-    callback character-height-changed(string, int);
     // Unified Background Task Progress UI (hidden when jobs is empty or in Night mode).
     in property <[JobCardRow]> jobs: [];
     in property <int> jobs-badge-count: 0;
@@ -296,10 +286,6 @@ export component CompanionWindow inherits Window {
     in property <string> quack-youtube-status: "TV code";
     in property <string> quack-calendar-status: "Linked";
     in property <string> quack-airplay-status: "HLS ready";
-    in property <bool> presence-auto-sync: true;
-    callback presence-auto-sync-changed(bool);
-    callback family-group-toggled(string, bool);
-    callback character-lead-selected(string);
     in property <int> quack-settings-revision: 4;
     in property <bool> quack-settings-can-undo: true;
     callback quack-clock-face-changed(string);
@@ -431,7 +417,6 @@ export component CompanionWindow inherits Window {
     in property <[CanvasLibraryCard]> quack-play-cards: [];
     callback quack-play-open-pack(string);
     callback quack-play-toggle-pin(string);
-    callback quack-play-back();
 
     in property <bool> quack-canvas-active: false;
     in property <string> quack-canvas-title: "";
@@ -474,6 +459,7 @@ export component CompanionWindow inherits Window {
     in property <string> quack-weather-ambient-hint: "Good morning · Tap to explore";
     in property <[QuackWeatherHour]> quack-weather-hourly: [];
     in property <[QuackWeatherDay]> quack-weather-daily: [];
+    property <string> quack-weather-detail-kind;
     callback quack-weather-engaged();
     callback quack-weather-back();
     // Camera live streaming green dot (invisible when false) & 2-second shutter toast pill (Wave 2 camera_ui.rs).
@@ -615,7 +601,6 @@ export component CompanionWindow inherits Window {
     // and leave it as it was.
     in-out property <string> page: "home";
     // Where "back" goes from Settings → Home Assistant: the page it was opened from.
-    in-out property <string> page-back: "home";
     // A dialog over the desk: "", "new-timer", "new-alarm", "clear", "unlink", "photo-delete".
     in-out property <string> dialog: "";
     // Kept for the body (Settings open = the settings page).
@@ -800,6 +785,7 @@ export component CompanionWindow inherits Window {
     callback state-changed(string);
     // The page changed (Rust returns home after a minute alone, and fills the page).
     callback page-changed(string);
+    callback shell-history(string, int, bool) -> string;
     callback talk-clicked();
     // A tap on the character (wakes the screen; on the device any touch does).
     callback character-touched();
@@ -925,6 +911,7 @@ export component CompanionWindow inherits Window {
     // How much of Alfred's own screen is covered (it steps back under Casa or the mirror).
     property <float> covered: max(root.casa-cover, root.mirror-t);
     changed state => {
+        if (root.state == "listening") { root.reveal-clock-controls(); }
         root.dialog = "";
         root.state-changed(root.state);
     }
@@ -942,43 +929,32 @@ export component CompanionWindow inherits Window {
     // Normalize quack-* aliases alongside existing page ids so gestures & transitions cover all subscreens.
     property <string> norm-page: root.desk-page == "quack-apps" ? "apps"
         : root.desk-page == "quack-sounds" ? "sounds-library"
-        : root.desk-page == "quack-characters" ? "character-library"
         : root.desk-page == "quack-home" ? "home-app"
         : root.desk-page == "quack-youtube" ? "youtube"
         : root.desk-page == "quack-airplay" ? "airplay"
         : root.desk-page == "quack-play" ? "play"
         : root.desk-page;
     property <bool> is-quack-subscreen: root.desk && (root.norm-page == "apps"
-        || root.norm-page == "sounds-library" || root.norm-page == "character-library"
+        || root.norm-page == "sounds-library"
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words"
         || root.norm-page == "play" || (root.quack-weather-ready && root.norm-page == "weather"));
-    property <bool> has-back-overlay: root.quack-companion-open
+    property <bool> has-back-overlay: root.quack-weather-detail-kind != "" || root.quack-companion-open
         || root.quack-presence-setup-open
         || root.quack-screensaver-setup-open
         || root.clock-editor-open
         || root.home-control-sheet.open
         || root.quack-canvas-active
-        || root.jobs-sheet-open
-        || root.youtube-link-overlay-open;
-    property <bool> can-swipe-back: !CasaBridge.visible && !root.control-open
+        || root.jobs-sheet-open;
+    property <bool> shell-gestures-enabled: !CasaBridge.visible && root.desk
         && !root.wake-enroll-open && !root.quack-screensaver-active
         && root.page != "mirror" && !root.starting && !root.ringing
-        && (root.has-back-overlay || root.sounds-title != "" || (root.desk && root.norm-page != "home"));
+        && !root.restart-confirmation-open && !root.ask-shown && !root.ask-done;
 
-    // Global 4-direction gesture live tracking state.
     property <bool> back-dragging: false;
     property <length> back-drag-x: 0px;
-    property <length> back-drag-y: 0px;
-    property <length> back-max-x: 0px;
-    property <length> apps-drag-y: 0px;
-    property <bool> apps-dragging: false;
     animate back-drag-x {
         duration: (root.back-dragging || root.is-night || root.still) ? 0ms : 220ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate apps-drag-y {
-        duration: (root.apps-dragging || root.is-night || root.still) ? 0ms : 180ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -988,7 +964,7 @@ export component CompanionWindow inherits Window {
     out property <bool> qa-control-visible: control.visible;
     out property <length> qa-control-y: control.y;
     out property <length> qa-control-height: control.height;
-    out property <bool> qa-gathering-active: root.gathering-active;
+    out property <bool> qa-gathering-active: false;
     // Voice error text is strictly gated on `root.state == "error"` (never flashes during fade-out).
     out property <bool> qa-voice-error-visible: voice-view.visible && !root.answer-early
         && root.state == "error";
@@ -996,13 +972,6 @@ export component CompanionWindow inherits Window {
     property <length> control-max-dy: 0px;
     property <length> control-close-max-dy: 0px;
     out property <length> control-drag-y: -800px;
-
-    property <length> home-swipe-x: 0px;
-    property <bool> home-swiping: false;
-    animate home-swipe-x {
-        duration: (root.home-swiping || root.is-night || root.still) ? 0ms : 260ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
 
     // Live 12h / 24h clock formatting helper for Flip & Minimal faces.
     property <int> clock-raw-h: clamp(round(root.clock-hours.to-float()), 0, 23);
@@ -1014,15 +983,7 @@ export component CompanionWindow inherits Window {
         ? root.clock
         : (root.clock-h12 + ":" + root.clock-minutes);
 
-    function request-character-visible(visible: bool) {
-        if (!root.quack-character-managed) {
-            root.character-visible = visible;
-        }
-        root.character-visible-changed(visible);
-    }
-
-    function perform-swipe-back() {
-        Feedback.back();
+    function dismiss-shell-overlay() -> bool {
         if (root.quack-companion-open) {
             root.quack-companion-open = false;
             root.quack-companion-close-requested();
@@ -1034,10 +995,10 @@ export component CompanionWindow inherits Window {
             root.quack-screensaver-setup-closed();
         } else if (root.jobs-sheet-open) {
             root.jobs-sheet-open = false;
-        } else if (root.youtube-link-overlay-open) {
-            root.youtube-link-overlay-open = false;
         } else if (root.clock-editor-open) {
             root.clock-editor-open = false;
+        } else if (root.quack-weather-detail-kind != "") {
+            root.quack-weather-detail-kind = "";
         } else if (root.home-control-sheet.open) {
             root.home-sheet-closed();
         } else if (root.quack-canvas-active) {
@@ -1045,26 +1006,55 @@ export component CompanionWindow inherits Window {
         } else if (root.sounds-title != "") {
             // Step back ONE level like iOS: Active Sound overlay -> Sounds Grid (NOT Clock).
             root.sounds-back();
-        } else if (root.norm-page == "cameras") {
-            root.camera-action("back", 0, "");
-        } else if (root.norm-page == "youtube") {
-            if (root.youtube-playing) {
-                root.youtube-playing = false;
-                root.youtube-stop();
-            } else {
-                root.youtube-back();
-                root.page = "home";
-            }
-        } else if (root.norm-page == "wake-words") {
-            root.page = "quack-settings";
-        } else if (root.norm-page == "play") {
-            root.quack-play-back();
-            root.page = "apps";
-        } else if (root.norm-page == "weather" && root.quack-weather-ready) {
-            root.quack-weather-back();
-            root.page = "home";
         } else {
-            root.page = "home";
+            return false;
+        }
+        return true;
+    }
+
+    function move-shell(direction: int) {
+        if (direction == 0 && root.control-open) {
+            root.control-open = false;
+            root.control-dragging = false;
+            root.control-drag-y = -control.height;
+            return;
+        }
+        if (direction <= 0 && root.dismiss-shell-overlay()) {
+            Feedback.back();
+            return;
+        }
+        if (direction == 0 && root.norm-page == "home") {
+            root.hide-clock-controls();
+            return;
+        }
+        if (direction == 1 && (root.has-back-overlay || root.sounds-title != "")) {
+            return;
+        }
+        if (direction == -1 && root.norm-page == "cameras") {
+            root.camera-action("back", 0, "");
+            return;
+        }
+        root.move-shell-history(direction);
+    }
+
+    public function camera-wall-closed() {
+        root.move-shell-history(-1);
+    }
+
+    function move-shell-history(direction: int) {
+        let target = root.shell-history(root.page, direction, true);
+        if (target != "") {
+            Feedback.back();
+            if (root.norm-page == "weather") {
+                root.quack-weather-back();
+            }
+            root.page = target;
+            if (target == "home") {
+                // A direct sound request uses the active app for its return surface.
+                root.app-opened("clock");
+            } else if (target == "cameras") {
+                root.app-opened("cameras");
+            }
         }
     }
 
@@ -1078,44 +1068,11 @@ export component CompanionWindow inherits Window {
 
     // Conversation history and drawer apps use the full #000000 display (character stage OFF).
     property <bool> chat-page-shown: root.desk && root.norm-page == "chat";
-    property <bool> stage-allowed: !root.chat-page-shown && root.norm-page != "apps"
-        && root.norm-page != "sounds-library" && root.norm-page != "character-library"
-        && root.norm-page != "home-app" && root.norm-page != "youtube" && root.norm-page != "cameras"
-        && root.norm-page != "airplay" && root.norm-page != "quack-settings" && root.norm-page != "wake-words"
-        && root.norm-page != "play" && root.norm-page != "timers" && !root.quack-canvas-active
-        && !(root.quack-weather-ready && root.norm-page == "weather");
-    property <bool> mood-stage-active: root.character-visible && root.norm-page == "home"
-        && root.state == "home" && !root.conversation && root.family-sprites.length > 0;
-    property <bool> gathering-active: root.mood-stage-active && root.family-sprites.length > 1;
-    property <bool> stage-active: root.character-visible && root.stage-allowed;
-
-    // Keep the Clock/Desk column anchored to the character-stage layout while a full-screen
-    // app covers the Clock so returning to Clock (or peeking under an edge-swipe) never drifts
-    // the Clock & Dock 300px sideways out from under a user's tap.
-    property <bool> desk-gathering: root.character-visible && !root.conversation && root.family-sprites.length > 1;
-    property <bool> desk-stage: root.character-visible && !root.chat-page-shown;
-    // Unified desk geometry: landscape uses horizontal stage-left + desk-right split; portrait
-    // flips to a vertical top-clock / mid-stage / bottom-dock stack on the full 800 px width.
-    property <length> dock-y: root.portrait ? (root.height - 174px) : Grid.band-y;
-    property <length> home-dock-y: root.portrait ? (root.height - 134px) : 668px;
-    property <length> desk-x: root.portrait ? 0px
-        : (root.desk-gathering ? 640px : root.desk-stage ? 440px : 0px);
-    property <length> desk-width: root.portrait ? root.width
-        : (root.desk-gathering ? 600px : root.desk-stage ? 800px : root.width);
-    property <length> desk-cx: root.portrait ? (root.width / 2)
-        : (root.desk-gathering ? 940px : root.desk-stage ? 840px : root.width / 2);
-    animate desk-x {
-        duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate desk-width {
-        duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate desk-cx {
-        duration: (root.portrait || root.is-night || root.still || root.orient-snapping) ? 0ms : 280ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
+    property <length> dock-y: root.portrait ? root.height - 174px : Grid.band-y;
+    property <length> home-dock-y: root.height - 134px;
+    property <length> desk-x: 0px;
+    property <length> desk-width: root.width;
+    property <length> desk-cx: root.width / 2;
     property <length> desk-slot-left: root.desk-cx - Grid.slot-dx - Grid.slot-width / 2;
     property <length> desk-slot-mid: root.desk-cx - Grid.slot-width / 2;
     property <length> desk-slot-right: root.desk-cx + Grid.slot-dx - Grid.slot-width / 2;
@@ -1125,15 +1082,12 @@ export component CompanionWindow inherits Window {
     out property <length> character-cx: root.portrait ? (root.width / 2) : 228px;
     // Where the pop-ups over everything are centred: on the desk column while the character is on
     // the stage (they never cover it), on the screen over a full view (Home Assistant, mirroring, apps).
-    property <length> dialog-cx: (CasaBridge.visible || root.mirror-t > 0.001 || !root.stage-allowed)
-        ? root.width / 2 : root.desk-cx;
+    property <length> dialog-cx: root.width / 2;
     out property <length> character-top: root.portrait ? 356px : 38px;
     out property <length> character-height: root.portrait ? 708px : 724px;
     // Declarative role scale for single-character stage: optically balanced vertically when solo
     // (adults stay full height; shorter characters frame cleanly without a huge empty void above).
     in property <float> character-scale: 1.0;
-    property <length> stage-pose-height: root.character-height * clamp(root.character-scale, 0.35, 1.0);
-    property <length> stage-pose-top: root.character-top + (root.character-height - self.stage-pose-height) * 0.62;
     // Legacy action band slots for unchanged secondary Alfred pages.
     property <length> slot-left: Grid.col-cx - Grid.slot-dx - Grid.slot-width / 2;
     property <length> slot-mid: Grid.col-cx - Grid.slot-width / 2;
@@ -1151,10 +1105,6 @@ export component CompanionWindow inherits Window {
             if (event.text == "4") { root.state = "speaking"; return accept; }
             if (event.text == "5") { root.state = "error"; return accept; }
             if (event.text == "n" || event.text == "N") { root.notifications-toggled(); return accept; }
-            if (event.text == "r" || event.text == "R") {
-                root.orientation-mode-changed(root.portrait ? "landscape" : "portrait");
-                return accept;
-            }
             if (event.text == "+" || event.text == "=") { root.volume-key(1); return accept; }
             if (event.text == "-") { root.volume-key(-1); return accept; }
             reject
@@ -1177,7 +1127,26 @@ export component CompanionWindow inherits Window {
 
     property <bool> ask-done: !root.ask-shown && root.done-shown && root.done-popup && root.done-from-ask;
 
-    // ---- Unified 60 fps Orientation Choreography Stage (animates EVERY page & overlay, not only Clock) ----
+    // Only deliberate interaction or an approach reveals household controls.
+    property <int> clock-controls-seconds: 0;
+    property <bool> clock-controls-shown: root.clock-controls-seconds > 0 && !root.is-night;
+    public function reveal-clock-controls() {
+        if (root.norm-page == "home" && !root.is-night) {
+            root.clock-controls-seconds = 15;
+        }
+    }
+    public function hide-clock-controls() { root.clock-controls-seconds = 0; }
+    Timer {
+        interval: 1s;
+        running: root.clock-controls-shown && root.desk && !root.control-open && !root.clock-editor-open;
+        triggered => { root.clock-controls-seconds = max(0, root.clock-controls-seconds - 1); }
+    }
+    changed quack-presence-near => {
+        if (root.quack-presence-near && root.quack-presence-auto-wake) { root.reveal-clock-controls(); }
+    }
+    changed is-night => { root.hide-clock-controls(); }
+
+    // This opaque transform contains every native page and overlay during rotation.
     orient-stage := Rectangle {
         x: 0;
         y: 0;
@@ -1195,220 +1164,56 @@ export component CompanionWindow inherits Window {
         visible: root.covered < 0.999;
         transform-scale: 1 - 0.06 * root.covered;
 
-    // Open Clock canvas gesture surface (behind the characters, cards, and buttons):
-    // - Long-press (500ms): opens Clock Face Gallery & Editor
-    // - Swipe Up: opens Apps Launcher
-    // - Swipe Left / Right: cycles cleanly between Clock / Home Glance / Character Stage toggle
+    // Stationary Clock touches reveal controls or arm the face editor.
     TouchArea {
-        enabled: home-view.home-active && !root.control-open && !root.clock-editor-open;
+        enabled: home-view.home-active && root.shell-gestures-enabled
+            && !root.control-open && !root.clock-editor-open;
         x: root.desk-x;
         y: 56px;
         width: root.desk-width;
-        height: root.home-dock-y - 56px;
+        height: root.height - 56px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 home-view.lp-armed = true;
-                home-view.clock-gesture-moved = false;
-                root.home-swiping = false;
-                root.home-swipe-x = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                let stationary = home-view.lp-armed
+                    && abs(self.mouse-x - self.pressed-x) <= 14px
+                    && abs(self.mouse-y - self.pressed-y) <= 14px;
                 home-view.lp-armed = false;
-                if (ev.kind == PointerEventKind.up && home-view.clock-gesture-moved) {
-                    if (self.pressed-y - self.mouse-y > 60px
-                        && abs(self.pressed-y - self.mouse-y) > abs(self.mouse-x - self.pressed-x)) {
-                        Feedback.tap();
-                        root.page = "apps";
-                    } else if (self.mouse-x - self.pressed-x > 72px
-                        && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)) {
-                        // Swipe Right: pull Character Stage in from stage-left (or Home Glance if already open).
-                        Feedback.tap();
-                        if (!root.character-visible) {
-                            root.request-character-visible(true);
-                        } else if (root.ha-configured) {
-                            root.page = "home-app";
-                        } else {
-                            root.request-character-visible(false);
-                        }
-                    } else if (self.pressed-x - self.mouse-x > 72px
-                        && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)) {
-                        // Swipe Left: tuck Character Stage away, or open Home Glance when HA configured.
-                        Feedback.tap();
-                        if (root.character-visible) {
-                            root.request-character-visible(false);
-                        } else if (root.ha-configured) {
-                            root.page = "home-app";
-                        } else {
-                            root.request-character-visible(true);
-                        }
+                if (ev.kind == PointerEventKind.up) {
+                    if (stationary) {
+                        root.reveal-clock-controls();
+                    } else if (abs(self.mouse-x - self.pressed-x) > 84px
+                        && abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y) * 1.15) {
+                        root.move-shell(self.mouse-x > self.pressed-x ? -1 : 1);
                     }
                 }
-                home-view.clock-gesture-moved = false;
-                root.home-swiping = false;
-                root.home-swipe-x = 0px;
             }
         }
         moved => {
-            if (self.pressed) {
-                if (abs(self.mouse-x - self.pressed-x) > 14px || abs(self.mouse-y - self.pressed-y) > 14px) {
-                    home-view.lp-armed = false;
-                    home-view.clock-gesture-moved = true;
-                }
-                if (abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y)
-                    && abs(self.mouse-x - self.pressed-x) > 14px) {
-                    root.home-swiping = true;
-                    root.home-swipe-x = clamp((self.mouse-x - self.pressed-x) * 0.32, -48px, 48px);
-                }
-            }
-        }
-    }
-
-    // ---- The stage: optional full-height character (landscape left / portrait center-lower) ----
-    if root.mood-stage-active: QuackFamilyStage {
-        x: 0;
-        y: 0;
-        width: root.width;
-        height: root.height;
-        members: root.family-sprites;
-        still: root.is-night || root.still;
-        night: root.night-home;
-        orient-snapping: root.orient-snapping;
-        member-tapped(id) => {
-            root.stage-tap-pending = id;
-        }
-    }
-    // Shade the already-composited sprites as one stage, behind the clock and props.
-    if root.mood-stage-active && root.night-home: Rectangle {
-        x: 0;
-        y: root.portrait ? 352px : 0px;
-        width: root.portrait ? root.width : 714px;
-        height: root.portrait ? root.height - 352px : root.height;
-        background: root.character-background.with-alpha(0.58);
-    }
-    stage-wrap := Rectangle {
-        x: root.portrait ? 0px : (root.stage-active ? 0px : -500px);
-        y: 0;
-        width: root.portrait ? root.width : 492px;
-        height: root.height;
-        opacity: root.stage-active && !root.mood-stage-active ? 1.0 : 0.0;
-        visible: self.opacity > 0.01;
-        animate x {
-            duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 340ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-        animate opacity {
-            duration: (root.is-night || root.still) ? 0ms : 260ms;
-            easing: ease-out;
-        }
-
-        // Outgoing character pose gliding smoothly out (-24px, opacity 1 -> 0) during live switch.
-        if root.outgoing-pose.width > 0 && root.character-swap-t < 0.999: Image {
-            x: root.character-cx - self.width / 2 - 24px * root.character-swap-t;
-            y: root.stage-pose-top;
-            height: root.stage-pose-height;
-            width: root.outgoing-pose.height > 0 ? self.height * root.outgoing-pose.width / root.outgoing-pose.height : 0px;
-            source: root.outgoing-pose;
-            image-fit: fill;
-            opacity: 1.0 - root.character-swap-t;
-        }
-        // Active / incoming character pose gliding smoothly in (+24px -> 0, opacity 0 -> 1).
-        Image {
-            x: root.character-cx - self.width / 2 + 24px * (1.0 - root.character-swap-t);
-            y: root.stage-pose-top;
-            height: root.stage-pose-height;
-            width: root.pose.height > 0 ? self.height * root.pose.width / root.pose.height : 0px;
-            source: root.pose;
-            image-fit: fill;
-            opacity: root.character-swap-t;
-            visible: root.frame.width == 0;
-        }
-        Image {
-            x: root.frame-x;
-            y: root.frame-y;
-            width: root.frame-width;
-            height: root.frame-height;
-            source: root.frame;
-            image-fit: fill;
-            visible: root.frame.width > 0;
-        }
-        if root.stage-active: TouchArea {
-            x: 0;
-            y: root.portrait ? 356px : 0px;
-            width: root.portrait ? root.width : 440px;
-            height: root.portrait ? 708px : root.height;
-            pointer-event(event) => {
-                if (event.kind == PointerEventKind.down) {
-                    root.character-touched();
-                }
-            }
-        }
-        // A double tap on the mouth opens unified Quack Settings.
-        if root.stage-active && root.desk && root.norm-page == "home" && !root.is-night: TouchArea {
-            x: root.mouth-x;
-            y: root.mouth-y;
-            width: root.mouth-width;
-            height: root.mouth-height;
-            double-clicked => {
-                root.page = "quack-settings";
-            }
-        }
-    }
-
-    // ---- Start-up: the character's loading animation, its name, "Starting…". No clock (the time
-    // may not be set yet).
-    if root.starting && !root.conversation && !root.ringing: Rectangle {
-        Text {
-            x: Grid.col-x;
-            y: 300px;
-            width: Grid.col-width;
-            text: root.character-name;
-            font-size: 96px;
-            font-weight: 300;
-            color: Theme.text;
-            horizontal-alignment: center;
-        }
-        Text {
-            x: Grid.col-x;
-            y: 432px;
-            width: Grid.col-width;
-            text: root.phrase-starting;
-            font-size: 28px;
-            color: Theme.text-2;
-            horizontal-alignment: center;
-        }
-        // An indeterminate line: a short gold segment sliding along a hairline (start-up only).
-        Rectangle {
-            x: Grid.col-cx - 120px;
-            y: 496px;
-            width: 240px;
-            height: 4px;
-            border-radius: 2px;
-            background: Theme.line;
-            clip: true;
-            Rectangle {
-                x: root.still ? 80px : (mod(animation-tick() / 1ms, 1400) / 1400) * (parent.width + self.width) - self.width;
-                width: 80px;
-                height: 4px;
-                border-radius: 2px;
-                background: Theme.accent;
+            if (self.pressed
+                && (abs(self.mouse-x - self.pressed-x) > 14px
+                    || abs(self.mouse-y - self.pressed-y) > 14px)) {
+                home-view.lp-armed = false;
             }
         }
     }
 
     // ---- Night: the clock alone, dim, still, zero bright chrome, zero animations.
     if root.night-home: Rectangle {
-        if !root.portrait || root.stage-active: Text {
+        if !root.portrait: Text {
             x: root.desk-x;
             y: root.portrait ? 112px : (root.night-line != "" ? 248px : 292px);
             width: root.desk-width;
             text: root.clock;
             font-family: "Inter Tnum";
-            font-size: root.portrait ? 136px : (root.stage-active ? 144px : 168px);
+            font-size: root.portrait ? 136px : 168px;
             font-weight: 300;
             letter-spacing: -3px;
             color: Theme.night;
             horizontal-alignment: center;
         }
-        if root.portrait && !root.stage-active: Text {
+        if root.portrait: Text {
             x: 0px;
             y: root.night-line != "" ? 384px : 428px;
             width: root.width;
@@ -1420,7 +1225,7 @@ export component CompanionWindow inherits Window {
             color: Theme.night;
             horizontal-alignment: center;
         }
-        if root.portrait && !root.stage-active: Text {
+        if root.portrait: Text {
             x: 0px;
             y: root.night-line != "" ? 588px : 632px;
             width: root.width;
@@ -1434,7 +1239,7 @@ export component CompanionWindow inherits Window {
         }
         if root.night-line != "": HorizontalLayout {
             x: root.desk-cx - self.width / 2;
-            y: root.portrait ? (root.stage-active ? 286px : 848px) : 456px;
+            y: root.portrait ? 848px : 456px;
             width: self.preferred-width;
             height: 44px;
             spacing: 12px;
@@ -1458,18 +1263,16 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Home: Refined Original Minimal Light (default), Flip, or Analog Clock, unified axis,
-    // quiet context cards, sleek obsidian hairline pill dock (Sounds · gold-ring Talk · Apps),
-    // top-right character toggle, long-press Clock Face Editor, and horizontal/upward Clock gestures.
     home-view := Rectangle {
         property <bool> home-active: root.desk && root.norm-page == "home" && !root.is-night;
         property <bool> peek-under: root.back-dragging && root.back-drag-x > 0px && root.desk && !root.is-night;
-        property <bool> has-cards: (!root.notifications-hidden && root.cards.length > 0)
-            || root.jobs.length > 0 || root.calendar-glance-shown;
+        property <int> preview-rows: root.clock-controls-shown
+            ? min(2, (root.notifications-hidden ? 0 : root.cards.length) + root.jobs.length
+                + (root.calendar-glance-shown ? 1 : 0)) : 0;
+        property <bool> has-cards: self.preview-rows > 0;
         property <bool> minimal-eyebrow: root.clock-face == "minimal" || root.clock-face == "night";
         property <length> card-w: min(640px, root.desk-width - 80px);
         property <bool> lp-armed: false;
-        property <bool> clock-gesture-moved: false;
         // Staggered spring-out entrance choreography from the chime-only startup welcome (1.14..1.64 s, DESIGN.md).
         property <bool> boot-anim: root.startup-t >= 0.0 && root.startup-t < 1.64 && !root.still && !root.is-night;
         property <float> boot-eyebrow-raw: clamp((root.startup-t - 1.14) / 0.30, 0.0, 1.0);
@@ -1478,21 +1281,11 @@ export component CompanionWindow inherits Window {
         property <float> boot-clock-raw: clamp((root.startup-t - 1.19) / 0.34, 0.0, 1.0);
         property <float> boot-clock: self.boot-anim
             ? (1.0 - (1.0 - self.boot-clock-raw) * (1.0 - self.boot-clock-raw) * (1.0 - self.boot-clock-raw)) : 1.0;
-        property <float> boot-cards-raw: clamp((root.startup-t - 1.235) / 0.34, 0.0, 1.0);
-        property <float> boot-cards: self.boot-anim
-            ? (1.0 - (1.0 - self.boot-cards-raw) * (1.0 - self.boot-cards-raw) * (1.0 - self.boot-cards-raw)) : 1.0;
         property <float> boot-dock-raw: clamp((root.startup-t - 1.275) / 0.36, 0.0, 1.0);
         property <float> boot-dock: self.boot-anim
             ? (1.0 - (1.0 - self.boot-dock-raw) * (1.0 - self.boot-dock-raw) * (1.0 - self.boot-dock-raw)) : 1.0;
-        property <float> boot-switcher-raw: clamp((root.startup-t - 1.30) / 0.26, 0.0, 1.0);
-        property <float> boot-switcher: self.boot-anim
-            ? (1.0 - (1.0 - self.boot-switcher-raw) * (1.0 - self.boot-switcher-raw) * (1.0 - self.boot-switcher-raw)) : 1.0;
-        property <float> boot-dock-bloom-u: clamp((root.startup-t - 1.36) / 0.28, 0.0, 1.0);
-        property <float> boot-dock-bloom: self.boot-anim ? sin(self.boot-dock-bloom-u * 180deg) : 0.0;
-
         width: root.width;
         height: root.height;
-        x: self.home-active ? root.home-swipe-x : 0px;
         transform-scale: self.home-active ? (self.lp-armed ? 0.985 : 1.0) : (self.peek-under ? (0.97 + 0.03 * (root.back-drag-x / root.width)) : 1.0);
         visible: self.home-active || self.peek-under;
 
@@ -1512,22 +1305,20 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Flip Clock (default face): two spacious obsidian split-flap tiles (stacked in portrait).
-        if root.clock-face != "minimal" && root.clock-face != "analog" && root.clock-face != "night": QuackFlipClock {
+        if root.clock-face == "flip": QuackFlipClock {
+            big: true;
+            rows: home-view.preview-rows;
             // The scrim is translucent. Only the settled panel's square interior can hide tiles.
             property <bool> has-opaque-cover: root.control-open && !root.control-dragging
                 && control.y == 0px && root.orient-settle == 1.0 && !root.orient-snapping
                 && root.covered == 0.0 && home-view.home-active && home-view.transform-scale == 1.0;
             x: root.desk-cx - self.width / 2;
-            y: (root.portrait
-                ? (root.stage-active ? 84px : (home-view.has-cards ? 118px : 274px))
-                : (home-view.has-cards ? (root.stage-active ? 112px : 96px) : (root.stage-active ? 172px : 152px)))
-                + (1.0 - home-view.boot-clock) * 22px;
+            y: root.clock-controls-shown ? (root.portrait ? 78px : 84px) : (root.height - self.height) / 2;
+            animate y { duration: root.still || root.orient-snapping ? 0ms : 180ms; easing: ease-out; }
             opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
-            compact-stage: root.stage-active;
-            stacked: root.portrait && !root.stage-active;
+            stacked: root.portrait;
             still: root.is-night || root.still;
             gpu-transforms: root.gpu-renderer;
             debug-flip-t: root.flip-debug-t;
@@ -1540,65 +1331,39 @@ export component CompanionWindow inherits Window {
             } : { left: 0px, top: 0px, right: 0px, bottom: 0px };
         }
 
-        // Refined Original Minimal Light face: crisp 224px (196px stage-left / 168px gathering) Inter Tnum Light
-        // with circular optical colon dots; stacked 204px HH / MM with warm-gold hairline in calm portrait.
+        property <length> face-bottom: root.clock-controls-shown
+            ? root.home-dock-y - 40px - home-view.preview-rows * 100px : root.height;
         if root.clock-face == "minimal" || root.clock-face == "night": QuackMinimalClock {
-            x: root.desk-cx - self.width / 2;
-            y: (root.portrait
-                ? (root.stage-active ? 108px : (home-view.has-cards ? 142px : 284px))
-                : (home-view.has-cards
-                    ? (root.gathering-active ? 132px : root.stage-active ? 124px : 114px)
-                    : (root.gathering-active ? 240px : root.stage-active ? 226px : 208px)))
-                + (1.0 - home-view.boot-clock) * 22px;
+            x: (root.width - self.width) / 2;
+            y: (home-view.face-bottom - self.height) / 2;
             opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
-            stacked: root.portrait && !root.stage-active;
+            stacked: root.portrait;
             dim: root.clock-face == "night";
-            digit-size: root.portrait
-                ? 148px
-                : (home-view.has-cards
-                    ? (root.gathering-active ? 150px : root.stage-active ? 168px : 192px)
-                    : (root.gathering-active ? 168px : root.stage-active ? 196px : 224px));
-            stacked-size: home-view.has-cards ? 186px : 204px;
-            still: root.is-night || root.still;
+            digit-size: home-view.has-cards ? 242px : 300px;
+            stacked-size: home-view.has-cards ? 242px : 300px;
+            still: root.still;
         }
-
-        // Obsidian & Gold Analog Clock face.
         if root.clock-face == "analog": QuackAnalogClock {
-            x: root.desk-cx - self.width / 2;
-            y: (root.portrait
-                ? (root.stage-active ? 64px : (home-view.has-cards ? 164px : 344px))
-                : (home-view.has-cards ? (root.stage-active ? 92px : 76px) : (root.stage-active ? 148px : 128px)))
-                + (1.0 - home-view.boot-clock) * 22px;
-            opacity: home-view.boot-clock;
+            x: (root.width - self.width) / 2;
+            y: (home-view.face-bottom - self.height) / 2;
+            dial-size: min(root.width * 0.78, home-view.face-bottom * 0.79);
             hours: root.clock-hours;
             minutes: root.clock-minutes;
-            compact-stage: root.stage-active;
-            still: root.is-night || root.still;
+            still: root.still;
         }
-
-        // Quiet date + optional weather line aligned to the unified desk axis
-        // (calm eyebrow above clock on Minimal/Night, lower line below clock on Flip/Analog).
-        property <length> eyebrow-y: (home-view.minimal-eyebrow
-            ? (root.portrait
-                ? (root.stage-active ? 66px : (home-view.has-cards ? 96px : 232px))
-                : (home-view.has-cards
-                    ? (root.gathering-active ? 88px : root.stage-active ? 82px : 72px)
-                    : (root.gathering-active ? 196px : root.stage-active ? 182px : 164px)))
-            : (root.portrait
-                ? (root.stage-active
-                    ? (root.clock-face == "analog" ? 316px : 298px)
-                    : home-view.has-cards
-                        ? (root.clock-face == "analog" ? 452px : 636px)
-                        : (root.clock-face == "analog" ? 632px : 792px))
-                : (home-view.has-cards
-                    ? (root.clock-face == "analog" ? (root.stage-active ? 334px : 352px)
-                        : (root.stage-active ? 330px : 346px))
-                    : (root.clock-face == "analog" ? (root.stage-active ? 394px : 412px)
-                        : (root.stage-active ? 392px : 408px)))));
-
-        if root.clock-show-date || root.weather-shown: HorizontalLayout {
+        if root.clock-face == "eyes": QuackEyesClock {
+            x: (root.width - self.width) / 2;
+            y: (home-view.face-bottom - self.height) / 2;
+            width: min(root.width * 0.72, home-view.face-bottom * 1.2);
+            height: self.width * 0.49;
+            time: root.display-clock;
+            attentive: root.clock-controls-shown;
+            still: root.still || !home-view.home-active || root.control-open || root.clock-editor-open;
+        }
+        property <length> eyebrow-y: 24px;
+        if root.clock-controls-shown && root.clock-face != "flip" && (root.clock-show-date || root.weather-shown): HorizontalLayout {
             x: root.desk-cx - self.width / 2;
             y: home-view.eyebrow-y - (1.0 - home-view.boot-eyebrow) * 16px;
             opacity: home-view.boot-eyebrow;
@@ -1658,7 +1423,7 @@ export component CompanionWindow inherits Window {
         }
 
         // A tap on the weather opens its page (shared eyebrow-y eliminates Portrait/Analog offset).
-        if root.weather-shown: TouchArea {
+        if root.clock-controls-shown && root.clock-face != "flip" && root.weather-shown: TouchArea {
             x: root.desk-x + 40px;
             y: home-view.eyebrow-y - 16px;
             width: root.desk-width - 80px;
@@ -1670,21 +1435,13 @@ export component CompanionWindow inherits Window {
         }
 
         // Sleek quiet hairline context card(s) + active background job cards + optional Calendar glance.
-        if home-view.has-cards: VerticalLayout {
+        if home-view.has-cards: Rectangle {
             x: root.desk-cx - home-view.card-w / 2;
-            y: (root.portrait
-                ? (root.stage-active
-                    ? (home-view.minimal-eyebrow ? 296px : 356px)
-                    : (home-view.minimal-eyebrow ? 644px : 704px))
-                : (home-view.minimal-eyebrow ? 364px : 412px))
-                + (1.0 - home-view.boot-cards) * 26px;
-            opacity: home-view.boot-cards;
+            y: root.home-dock-y - 16px - home-view.preview-rows * 100px;
             width: home-view.card-w;
-            height: root.portrait
-                ? (root.stage-active ? 92px : 380px)
-                : (home-view.minimal-eyebrow ? 276px : 228px);
-            spacing: Grid.card-gap;
-            alignment: start;
+            height: home-view.preview-rows * 100px;
+            clip: true;
+            property <int> calendar-rows: root.calendar-glance-shown ? 1 : 0;
             if root.calendar-glance-shown: QuackCalendarGlanceCard {
                 width: parent.width;
                 kind: root.calendar-glance-kind;
@@ -1694,7 +1451,9 @@ export component CompanionWindow inherits Window {
                     root.calendar-glance-dismissed();
                 }
             }
-            for j in root.jobs: QuackJobCard {
+            for j[i] in root.jobs: QuackJobCard {
+                y: (parent.calendar-rows + i) * (Grid.card-height + Grid.card-gap);
+                visible: parent.calendar-rows + i < home-view.preview-rows;
                 width: parent.width;
                 job: j;
                 show-cancel: false;
@@ -1716,7 +1475,9 @@ export component CompanionWindow inherits Window {
                 }
             }
             for c[i] in root.cards: Rectangle {
-                visible: !root.notifications-hidden;
+                property <int> slot: parent.calendar-rows + root.jobs.length + i;
+                y: self.slot * (Grid.card-height + Grid.card-gap);
+                visible: !root.notifications-hidden && self.slot < home-view.preview-rows;
                 width: parent.width;
                 height: root.notifications-hidden ? 0px : Grid.card-height;
                 if c.kind == "timer": TimerCard {
@@ -1794,7 +1555,6 @@ export component CompanionWindow inherits Window {
                         if (c.kind == "more") {
                             root.page = "timers";
                         } else if (c.kind == "setup") {
-                            root.page-back = "home";
                             root.page = "ha";
                         } else if (c.kind == "answer") {
                             root.page = "chat";
@@ -1811,41 +1571,21 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        if root.quack-presence-near && !root.is-night && !root.quack-screensaver-active && root.quack-presence-glance-label != "": QuackApproachGlancePill {
-            width: min(520px, root.desk-width - 80px);
+        if root.clock-controls-shown: QuackHomeDock {
             x: root.desk-cx - self.width / 2;
-            y: home-view.has-cards ? (root.home-dock-y - 56px) : (root.home-dock-y - 60px);
-            label: root.quack-presence-glance-label;
-            action-label: root.quack-presence-glance-action;
-            still: root.is-night || root.still || root.orient-snapping;
-            action-clicked => {
-                root.quack-presence-glance-action-clicked();
-            }
-        }
-
-        if home-view.boot-dock-bloom > 0.01: Rectangle {
-            property <length> bloom-sz: 120px + 20px * home-view.boot-dock-bloom;
-            x: root.desk-cx - self.bloom-sz / 2;
-            y: root.home-dock-y + 41px - self.bloom-sz / 2 + (1.0 - home-view.boot-dock) * 40px;
-            width: self.bloom-sz;
-            height: self.bloom-sz;
-            border-radius: self.bloom-sz / 2;
-            background: @radial-gradient(circle, Theme.accent.with-alpha(0.28) 0%, Theme.accent.with-alpha(0.08) 46%, #00000000 100%);
-            opacity: home-view.boot-dock-bloom * 0.85;
-        }
-
-        // Sleek obsidian hairline pill dock aligned on the unified desk axis.
-        QuackHomeDock {
-            x: root.desk-cx - self.width / 2;
-            y: root.home-dock-y + (1.0 - home-view.boot-dock) * 40px - clamp(root.apps-drag-y * 0.25, 0px, 24px);
+            y: root.home-dock-y + (1.0 - home-view.boot-dock) * 40px;
             opacity: home-view.boot-dock * (root.clock-face == "night" ? 0.35 : 1.0);
-            sounds-label: "Sounds";
+            home-label: "Home";
             talk-label: root.t.talk;
             apps-label: "Apps";
-            compact: !root.portrait && root.desk-gathering;
             still: root.is-night || root.still || root.orient-snapping;
-            sounds-clicked => {
-                root.sounds-clicked();
+            home-clicked => {
+                if (root.ha-configured) {
+                    root.page = "home-app";
+                    root.app-opened("home");
+                } else {
+                    root.home-assistant-clicked();
+                }
             }
             talk-clicked => {
                 root.talk-clicked();
@@ -1855,50 +1595,6 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Consistent quiet top-right circular toggle: slides Alfred smoothly stage-left.
-        if !root.control-open: QuackCornerButton {
-            x: root.width - 86px;
-            y: 18px - (1.0 - home-view.boot-switcher) * 8px;
-            opacity: home-view.boot-switcher * (root.clock-face == "night" ? 0.35 : 1.0);
-            icon: QuackIcons.person;
-            active: root.character-visible;
-            still: root.is-night || root.still;
-            clicked => {
-                root.request-character-visible(!root.character-visible);
-            }
-        }
-
-        // Swipe Up from Bottom Edge (on Clock): 52px hot zone (27px usable past 25px bezel)
-        // with live dock-lift feedback and vertical-dominance guard.
-        if home-view.home-active && !root.control-open && !root.clock-editor-open: TouchArea {
-            x: 0;
-            y: root.height - 52px;
-            width: root.width;
-            height: 52px;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.apps-dragging = false;
-                    root.apps-drag-y = 0px;
-                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                    if (ev.kind == PointerEventKind.up
-                        && (self.pressed-y - self.mouse-y) > 42px
-                        && (self.pressed-y - self.mouse-y) > abs(self.mouse-x - self.pressed-x) * 1.1) {
-                        Feedback.tap();
-                        root.page = "apps";
-                    }
-                    root.apps-dragging = false;
-                    root.apps-drag-y = 0px;
-                }
-            }
-            moved => {
-                if (self.pressed) {
-                    if ((self.pressed-y - self.mouse-y) > 8px) {
-                        root.apps-dragging = true;
-                    }
-                    root.apps-drag-y = clamp(max(0px, self.pressed-y - self.mouse-y), 0px, 120px);
-                }
-            }
-        }
     }
 
     // ---- Creative Apps Launcher (opaque zero-flash layer, live edge-swipe tracking).
@@ -1914,15 +1610,9 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackAppsLauncher {
-            layout-mode <=> root.apps-layout;
-            focus-index <=> root.apps-focus;
             ha-configured: root.ha-configured;
             cameras-available: root.cameras-available;
             still: root.is-night || root.still;
-            talk-label: root.t.talk;
-            layout-changed(mode) => {
-                root.apps-layout-changed(mode);
-            }
             app-opened(id) => {
                 if (id == "settings") {
                     root.page = "quack-settings";
@@ -1930,28 +1620,16 @@ export component CompanionWindow inherits Window {
                     root.page = "home-app";
                 } else if (id == "youtube") {
                     root.page = "youtube";
-                } else if (id == "airplay") {
-                    root.page = "airplay";
                 } else if (id == "photos") {
                     root.page = "home";
-                } else if (id == "play") {
-                    root.page = "play";
                 } else if (id == "weather") {
                     root.page = "weather";
                 } else if (id == "sounds") {
-                    root.sounds-clicked();
+                    root.page = "sounds-library";
                 }
                 root.app-opened(id);
             }
-            back => {
-                root.page = "home";
-            }
-            sounds-clicked => {
-                root.sounds-clicked();
-            }
-            talk-clicked => {
-                root.talk-clicked();
-            }
+            back => { root.move-shell(-1); }
         }
     }
 
@@ -2005,57 +1683,7 @@ export component CompanionWindow inherits Window {
             pin-toggled(id) => {
                 root.sounds-pin-toggled(id);
             }
-            back => {
-                root.page = "home";
-            }
-            talk-clicked => {
-                root.talk-clicked();
-            }
-            apps-clicked => {
-                root.page = "apps";
-            }
-        }
-    }
-
-    // ---- Character Library (pure #000000, character stage OFF, 60 fps glide transition).
-    character-library-page := Rectangle {
-        property <bool> active: root.desk && root.norm-page == "character-library";
-        x: self.active ? root.back-drag-x : 0px;
-        y: 0px;
-        width: root.width;
-        height: root.height;
-        background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-
-        QuackCharacterLibrary {
-            mount-cards: character-library-page.active || character-library-page.visible;
-            characters: root.character-library-tiles;
-            presence-auto-sync: root.presence-auto-sync;
-            ready-text: root.character-ready-text;
-            still: root.is-night || root.still;
-            talk-label: root.t.talk;
-            character-selected(id) => {
-                root.character-switch-requested(id);
-            }
-            character-lead-selected(id) => {
-                root.character-lead-selected(id);
-            }
-            family-group-toggled(id, included) => {
-                root.family-group-toggled(id, included);
-            }
-            character-depth-move(id, rank) => { root.character-depth-move(id, rank); }
-            character-height-changed(id, height) => { root.character-height-changed(id, height); }
-            presence-auto-sync-changed(enabled) => {
-                root.presence-auto-sync-changed(enabled);
-            }
-            character-enabled-toggled(id, enabled) => {
-                root.character-enabled-toggled(id, enabled);
-            }
-            back => {
-                root.page = "home";
-            }
+            back => { root.move-shell(-1); }
             talk-clicked => {
                 root.talk-clicked();
             }
@@ -2082,10 +1710,10 @@ export component CompanionWindow inherits Window {
             devices: root.home-tiles;
             scenes: root.home-scenes;
             rooms: root.home-rooms;
-            people: root.presence-auto-sync ? root.home-people : [];
+            people: root.home-people;
             selected-room <=> root.home-room;
             connection: root.home-connection;
-            presence-label: root.presence-auto-sync ? "Who's home" : "Presence off";
+            presence-label: "Who's home";
             guest-mode: root.home-guest-mode;
             guest-available: root.home-guest-available;
             control-sheet: root.home-control-sheet;
@@ -2103,7 +1731,7 @@ export component CompanionWindow inherits Window {
             guest-mode-toggled(allow) => { root.home-guest-changed(allow); }
             retry-clicked => { root.home-retry(); }
             reauth-clicked => { root.page = "ha"; }
-            back => { root.page = "home"; }
+            back => { root.move-shell(-1); }
         }
     }
 
@@ -2252,7 +1880,6 @@ export component CompanionWindow inherits Window {
             height: parent.height;
             clock-face <=> root.clock-face;
             apps-layout <=> root.apps-layout;
-            active-character: root.character-name;
             speech-pace <=> root.quack-speech-pace;
             volume <=> root.quack-volume;
             brightness <=> root.quack-brightness;
@@ -2268,8 +1895,6 @@ export component CompanionWindow inherits Window {
             youtube-status: root.quack-youtube-status;
             calendar-status: root.quack-calendar-status;
             airplay-status: root.quack-airplay-status;
-            presence-auto-sync: root.presence-auto-sync;
-            presence-auto-sync-changed(enabled) => { root.presence-auto-sync-changed(enabled); }
             open-presence-setup => {
                 root.quack-presence-setup-open = true;
                 root.quack-presence-open-setup();
@@ -2294,9 +1919,6 @@ export component CompanionWindow inherits Window {
             open-companion => {
                 root.quack-companion-open-requested();
             }
-            orientation-mode: root.orientation-mode;
-            orientation-sensor-available: root.orientation-sensor-available;
-            orientation-mode-changed(mode) => { root.orientation-mode-changed(mode); }
             revision: root.quack-settings-revision;
             can-undo: root.quack-settings-can-undo;
             still: root.is-night || root.still;
@@ -2309,9 +1931,6 @@ export component CompanionWindow inherits Window {
             }
             apps-layout-changed(mode) => {
                 root.apps-layout-changed(mode);
-            }
-            open-characters => {
-                root.page = "character-library";
             }
             speech-pace-changed(pace) => {
                 root.quack-speech-pace-changed(pace);
@@ -2326,9 +1945,7 @@ export component CompanionWindow inherits Window {
             undo-clicked => {
                 root.quack-settings-undo();
             }
-            back => {
-                root.page = "home";
-            }
+            back => { root.move-shell(-1); }
             talk-clicked => {
                 root.talk-clicked();
             }
@@ -2365,7 +1982,7 @@ export component CompanionWindow inherits Window {
             delete-clicked(id) => { root.wake-word-deleted(id); }
             sensitivity-changed(level) => { root.wake-sensitivity-selected(level); }
             record-new-clicked => { root.wake-record-new-clicked(); }
-            back => { root.page = "quack-settings"; }
+            back => { root.move-shell(-1); }
             talk-clicked => { root.talk-clicked(); }
             apps-clicked => { root.page = "apps"; }
         }
@@ -2390,10 +2007,7 @@ export component CompanionWindow inherits Window {
             portrait: root.portrait;
             still: root.is-night || root.still;
             sleep-locked: root.quack-focus-mode == "sleep";
-            back => {
-                root.quack-play-back();
-                root.page = "apps";
-            }
+            back => { root.move-shell(-1); }
             open-pack(id) => {
                 root.quack-play-open-pack(id);
             }
@@ -2443,7 +2057,7 @@ export component CompanionWindow inherits Window {
     voice-view := Rectangle {
         width: root.width;
         height: root.height;
-        background: root.stage-active ? transparent : #000000;
+        background: #000000;
         transform-scale: root.conversation ? 1.0 : 0.985;
         visible: root.conversation;
         animate transform-scale {
@@ -2451,9 +2065,9 @@ export component CompanionWindow inherits Window {
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
-        property <length> wave-w: root.portrait ? min(560px, root.width - 120px) : (root.stage-active ? 540px : 600px);
-        property <bool> compact-portrait: root.portrait && root.stage-active;
-        property <length> portrait-y-shift: root.portrait ? (root.stage-active ? 0px : 224px) : 0px;
+        property <length> wave-w: root.portrait ? min(560px, root.width - 120px) : 600px;
+        property <bool> compact-portrait: false;
+        property <length> portrait-y-shift: root.portrait ? 224px : 0px;
         property <length> wave-cy: voice-view.compact-portrait
             ? 120px
             : (((root.state == "speaking" || root.answer-early)
@@ -2595,17 +2209,6 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Consistent quiet top-right circular toggle for Alfred / stage.
-        QuackCornerButton {
-            x: root.width - 86px;
-            y: 18px;
-            icon: QuackIcons.person;
-            active: root.character-visible;
-            still: root.is-night || root.still;
-            clicked => {
-                root.request-character-visible(!root.character-visible);
-            }
-        }
     }
 
     // ---- A timer has finished: it takes over everything (the Home Assistant view included).
@@ -2745,7 +2348,7 @@ export component CompanionWindow inherits Window {
             x: root.desk-x;
             y: 176px;
             width: root.desk-width;
-            height: root.portrait && root.stage-active ? 140px : 264px;
+            height: 264px;
             text: root.notice-text;
             font-size: root.notice-text.character-count > 12 ? 48px : 96px;
             font-weight: root.notice-text.character-count > 12 ? 400 : 300;
@@ -2757,7 +2360,7 @@ export component CompanionWindow inherits Window {
         }
         Text {
             x: root.desk-x;
-            y: root.portrait && root.stage-active ? 316px : 452px;
+            y: 452px;
             width: root.desk-width;
             text: root.notice-when;
             font-family: "Inter Tnum";
@@ -2813,9 +2416,7 @@ export component CompanionWindow inherits Window {
             y: Grid.header-y;
             title: root.t.camera;
             clock: root.clock;
-            back => {
-                root.page = "home";
-            }
+            back => { root.move-shell(-1); }
         }
         PhotoFrame {
             x: Grid.col-x + (Grid.col-width - self.width) / 2;
@@ -2859,9 +2460,7 @@ export component CompanionWindow inherits Window {
             y: Grid.header-y;
             title: root.photo-caption;
             clock: root.clock;
-            back => {
-                root.page = "photos";
-            }
+            back => { root.move-shell(-1); }
         }
         PhotoFrame {
             x: Grid.col-x + (Grid.col-width - self.width) / 2;
@@ -2887,9 +2486,7 @@ export component CompanionWindow inherits Window {
             y: Grid.header-y;
             title: root.t.photos;
             clock: root.clock;
-            back => {
-                root.page = "camera";
-            }
+            back => { root.move-shell(-1); }
         }
         if root.photo-thumbs.length == 0: Text {
             x: Grid.col-x;
@@ -2950,9 +2547,7 @@ export component CompanionWindow inherits Window {
             width: chat-page.column-width;
             title: root.t.conversations;
             clock: root.clock;
-            back => {
-                root.page = "home";
-            }
+            back => { root.move-shell(-1); }
         }
         if root.chat.length == 0: Text {
             x: chat-page.margin;
@@ -3045,9 +2640,7 @@ export component CompanionWindow inherits Window {
         QuackPageHeader {
             title: root.t.timers-alarms;
             still: root.is-night || root.still;
-            back => {
-                root.page = "home";
-            }
+            back => { root.move-shell(-1); }
         }
         HorizontalLayout {
             x: parent.width - 24px - self.width;
@@ -3202,9 +2795,7 @@ export component CompanionWindow inherits Window {
             y: Grid.header-y;
             title: "Home Assistant";
             clock: root.clock;
-            back => {
-                root.page = root.page-back;
-            }
+            back => { root.move-shell(-1); }
         }
         ha-flick := Flickable {
             x: Grid.col-x;
@@ -3301,10 +2892,7 @@ export component CompanionWindow inherits Window {
             ambient-hint: root.quack-weather-ambient-hint;
             hourly: root.quack-weather-hourly;
             daily: root.quack-weather-daily;
-            back => {
-                root.page = "home";
-                root.quack-weather-back();
-            }
+            back => { root.move-shell(-1); }
             engaged => {
                 root.quack-weather-engaged();
             }
@@ -3318,9 +2906,7 @@ export component CompanionWindow inherits Window {
             y: Grid.header-y;
             title: root.t.screen;
             clock: root.clock;
-            back => {
-                root.page = "quack-settings";
-            }
+            back => { root.move-shell(-1); }
         }
         Group {
             x: Grid.col-x;
@@ -3412,9 +2998,7 @@ export component CompanionWindow inherits Window {
             y: Grid.header-y;
             title: root.t.music;
             clock: root.clock;
-            back => {
-                root.page = "home";
-            }
+            back => { root.move-shell(-1); }
         }
         // The cover on top, centred in the column; the title and the artist under it; at the
         // bottom the spectrum, segmented like an old LCD player's.
@@ -3876,7 +3460,7 @@ export component CompanionWindow inherits Window {
         y: CasaBridge.edge == "bottom" ? -self.off-h : CasaBridge.edge == "top" ? self.off-h : 0;
         width: root.width;
         height: root.height;
-        background: root.character-background;
+        background: #000000;
         // A tap on the picture: with the bar shown it goes, otherwise it comes up.
         TouchArea {
             clicked => {
@@ -3942,40 +3526,11 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // -- The left band: the character, his state while the wake word is answered.
+        // Mirroring keeps the video unobstructed; a live conversation can use the side band.
         if root.mirror-sides: Rectangle {
             x: 0;
             width: root.mirror-band;
             height: root.height;
-            // At rest the character and his invitation are centred in the height; a
-            // conversation lifts him to make room for the phrase and Ferma under him, never
-            // into the home button's corner (top 24 + 72 px + a gap): he is a little smaller.
-            property <length> pose-max: root.conversation ? 400px : 480px;
-            property <length> pose-h: root.pose.width > 0
-                ? min(self.pose-max, (self.width - 48px) * root.pose.height / root.pose.width) : self.pose-max;
-            animate pose-h { duration: 250ms; easing: ease-in-out; }
-            property <length> pose-y: root.conversation ? 520px - self.pose-h
-                : (self.height - (self.pose-h + 62px)) / 2;
-            animate pose-y { duration: 250ms; easing: ease-in-out; }
-            Image {
-                x: (parent.width - self.width) / 2;
-                y: parent.pose-y;
-                height: parent.pose-h;
-                width: root.pose.height > 0 ? self.height * root.pose.width / root.pose.height : 0px;
-                source: root.pose;
-                image-fit: fill;
-            }
-            // Nothing going on: the invitation, quiet.
-            if !root.conversation: Text {
-                x: 24px;
-                y: parent.pose-y + parent.pose-h + 32px;
-                width: parent.width - 48px;
-                text: root.phrase-idle;
-                font-size: 24px;
-                color: Theme.text-3;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
             // A conversation: a small wave in the state's colour, the phrase or the answer,
             // Ferma (in error the phrase alone: "Okay Alfred" still works).
             if root.conversation: Rectangle {
@@ -4193,13 +3748,6 @@ export component CompanionWindow inherits Window {
     CasaScreen {
         width: root.width;
         height: root.height;
-        character-name: root.character-name;
-        stage-pose: root.pose;
-        error-pose: root.error-pose;
-        stage-cx: root.character-cx;
-        stage-top: root.character-top;
-        stage-height: root.character-height;
-        stage-background: root.character-background;
         // Swipe in from the home button's edge, as over Home Assistant's view (the same edge,
         // CasaBridge.edge): far enough in, home; the mirroring goes on.
         if root.mirroring: TouchArea {
@@ -4240,25 +3788,10 @@ export component CompanionWindow inherits Window {
         border-width: 2px;
         border-color: root.state-color.with-alpha(0.6);
         TouchArea { }
-        Rectangle {
-            x: 12px;
-            y: (parent.height - self.height) / 2;
-            width: 56px;
-            height: 56px;
-            border-radius: 28px;
-            background: Theme.bg;
-            clip: true;
-            Image {
-                width: parent.width;
-                height: parent.height;
-                source: CasaBridge.visible ? CasaBridge.face : root.face;
-                image-fit: cover;
-            }
-        }
         bar-text := Text {
-            x: 84px;
+            x: 24px;
             y: (parent.height - min(self.preferred-height, 68px)) / 2;
-            width: parent.width - 84px - 200px;
+            width: parent.width - 24px - 200px;
             height: min(self.preferred-height, 68px);
             text: root.state == "speaking" ? root.answer
                 : root.state == "listening" ? root.phrase-listening
@@ -4464,15 +3997,15 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Live finger-tracking Control & Notification Tray:
-    // Full-width top-edge pull-down (0..1280px, 68px hot zone past ThinkSmart's 25px bezel deadzone;
-    // bezel 0..18px over corners so corner buttons stay 100% tappable).
+    // Top edge pulls down the tray. The center extends below the bezel;
+    // the corner strips leave room for the page header buttons.
     // Stays mounted while `!root.control-open || root.control-dragging`, emits `control-refresh()`
     // during drag (never setting `control-open = true` mid-drag), and commits on `up` at peak > 64px.
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.has-back-overlay && !root.wake-enroll-open && root.page != "mirror": TouchArea {
+    if root.shell-gestures-enabled && (!root.control-open || root.control-dragging) && !root.has-back-overlay: TouchArea {
         x: 0px;
         y: 0px;
         width: root.width;
-        height: 18px;
+        height: 28px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.control-dragging = false;
@@ -4481,7 +4014,8 @@ export component CompanionWindow inherits Window {
                 root.control-drag-y = -control.height;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (ev.kind == PointerEventKind.up && root.control-dragging
-                    && max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y)) > 64px) {
+                    && root.control-max-dy > 64px
+                    && root.control-max-dy > abs(self.mouse-x - self.pressed-x) * 1.15) {
                     root.control-open = true;
                     root.control-dragging = false;
                     root.control-max-dy = 0px;
@@ -4497,7 +4031,8 @@ export component CompanionWindow inherits Window {
         }
         moved => {
             if (self.pressed) {
-                if (self.mouse-y - self.pressed-y > 12px) {
+                if (self.mouse-y - self.pressed-y > 12px
+                    && self.mouse-y - self.pressed-y > abs(self.mouse-x - self.pressed-x) * 1.15) {
                     root.control-dragging = true;
                     root.control-max-dy = max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y));
                     if (!root.control-open-notified) {
@@ -4509,7 +4044,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if !CasaBridge.visible && root.desk && (!root.control-open || root.control-dragging) && !root.has-back-overlay && !root.wake-enroll-open && !(screensaver-overlay.active && root.quack-screensaver-toast != "") && root.page != "mirror": TouchArea {
+    if root.shell-gestures-enabled && (!root.control-open || root.control-dragging) && !root.has-back-overlay: TouchArea {
         x: (root.norm-page == "home" && !root.quack-canvas-active) ? 0px : 92px;
         y: 0px;
         // Full 68px strip on Clock; compact 36px strip on sub-pages so QuackPageHeader buttons stay 100% tappable.
@@ -4524,7 +4059,8 @@ export component CompanionWindow inherits Window {
                 root.control-drag-y = -control.height;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (ev.kind == PointerEventKind.up && root.control-dragging
-                    && max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y)) > 64px) {
+                    && root.control-max-dy > 64px
+                    && root.control-max-dy > abs(self.mouse-x - self.pressed-x) * 1.15) {
                     root.control-open = true;
                     root.control-dragging = false;
                     root.control-max-dy = 0px;
@@ -4540,7 +4076,8 @@ export component CompanionWindow inherits Window {
         }
         moved => {
             if (self.pressed) {
-                if (self.mouse-y - self.pressed-y > 12px) {
+                if (self.mouse-y - self.pressed-y > 12px
+                    && self.mouse-y - self.pressed-y > abs(self.mouse-x - self.pressed-x) * 1.15) {
                     root.control-dragging = true;
                     root.control-max-dy = max(root.control-max-dy, max(0px, self.mouse-y - self.pressed-y));
                     if (!root.control-open-notified) {
@@ -4628,7 +4165,7 @@ export component CompanionWindow inherits Window {
     control := Rectangle {
         property <length> content-w: root.portrait ? (root.width - 48px) : Grid.col-width;
         property <length> bottom-radius: 24px;
-        property <int> total-tiles: root.control-tiles.length + (root.quack-character-managed ? 2 : 0);
+        property <int> total-tiles: root.control-tiles.length;
         property <int> tile-rows: ceil(max(1, self.total-tiles) / 3);
         property <int> last-row: floor(max(0, self.total-tiles - 1) / 3);
         property <int> last-row-count: max(1, self.total-tiles - self.last-row * 3);
@@ -4677,6 +4214,8 @@ export component CompanionWindow inherits Window {
                 : t.key == "night" ? Icons.weather-night-32
                 : t.key == "dnd" ? (t.on ? Icons.bell-off-32 : Icons.bell-32)
                 : t.key == "camera" ? Icons.camera-32
+                : t.key == "presence" ? QuackIcons.person
+                : t.key == "settings" ? QuackIcons.settings-cog
                 : Icons.view-dashboard-32;
             label: t.label;
             status: t.status;
@@ -4687,48 +4226,18 @@ export component CompanionWindow inherits Window {
                 if (t.key == "focus") {
                     root.focus-changed(root.quack-focus-mode == "off" ? "sleep"
                         : root.quack-focus-mode == "sleep" ? "do_not_disturb" : "off");
+                } else if (t.key == "presence") {
+                    root.control-open = false;
+                    root.quack-presence-setup-open = true;
+                    root.quack-presence-open-setup();
+                } else if (t.key == "settings") {
+                    root.control-open = false;
+                    root.page = "quack-settings";
+                    root.app-opened("settings");
                 } else {
                     root.control-tile(t.key);
                 }
             }
-        }
-        if root.quack-character-managed: ControlTile {
-            property <int> idx: root.control-tiles.length;
-            property <int> tile-row: floor(self.idx / 3);
-            property <int> cols-here: self.tile-row < control.last-row ? 3 : control.last-row-count;
-            property <bool> is-solo-last: self.tile-row == control.last-row && control.last-row-count == 1;
-            property <length> row-x: (control.width - (self.cols-here * control.tile-w + (self.cols-here - 1) * 24px)) / 2;
-            compact: true;
-            clip: true;
-            width: self.is-solo-last ? control.content-w : control.tile-w;
-            x: self.is-solo-last ? 24px : (self.row-x + mod(self.idx, 3) * (control.tile-w + 24px));
-            y: 24px + self.tile-row * (self.height + 12px);
-            icon: QuackIcons.person;
-            label: "Presence";
-            status: root.presence-auto-sync ? "On" : "Off";
-            on: root.presence-auto-sync;
-            enabled: true;
-            tappable: true;
-            clicked => { root.presence-auto-sync-changed(!root.presence-auto-sync); }
-        }
-        if root.quack-character-managed: ControlTile {
-            property <int> idx: root.control-tiles.length + 1;
-            property <int> tile-row: floor(self.idx / 3);
-            property <int> cols-here: self.tile-row < control.last-row ? 3 : control.last-row-count;
-            property <bool> is-solo-last: self.tile-row == control.last-row && control.last-row-count == 1;
-            property <length> row-x: (control.width - (self.cols-here * control.tile-w + (self.cols-here - 1) * 24px)) / 2;
-            compact: true;
-            clip: true;
-            width: self.is-solo-last ? control.content-w : control.tile-w;
-            x: self.is-solo-last ? 24px : (self.row-x + mod(self.idx, 3) * (control.tile-w + 24px));
-            y: 24px + self.tile-row * (self.height + 12px);
-            icon: QuackIcons.replay;
-            label: "Rotation";
-            status: root.orientation-mode == "auto" ? "Auto" : (root.portrait ? "Portrait" : "Landscape");
-            on: root.orientation-mode == "auto";
-            enabled: true;
-            tappable: true;
-            clicked => { root.rotation-lock-toggled(); }
         }
         LevelBar {
             x: 24px;
@@ -5200,7 +4709,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Quiet off-home background job circular progress arc (just left of top-right corner icon).
     // Completely hidden when idle, hidden in Night mode, never shown over full-bleed Sounds playback,
-    // and omitted on screens with top-right header actions (Settings, Characters, Home, Timers).
+    // and omitted on screens with top-right header actions (Settings, Home, Timers).
     if root.jobs-badge-count > 0 && !root.is-night && !root.starting && !root.control-open
         && root.sounds-title == "" && !CasaBridge.visible && root.mirror-t < 0.001
         && !(root.norm-page == "youtube" && root.youtube-playing)
@@ -5297,112 +4806,83 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Global Left-Edge Swipe-to-Go-Back (x: 0..64px full height across every app & overlay).
-    // Full 64px hot zone (39px usable past ThinkSmart's 25px bezel deadzone) with:
-    // - horizontal angle-lock (ignores accidental vertical scroll drift near x=34..64px),
-    // - clean swipe-cancel when sliding back left before release (while still tolerating
-    //   ThinkSmart's stray-release-near-0 hardware quirk when drag-x drops <= 8px),
-    // - finger-following tactile back-pill indicator.
-    if root.can-swipe-back: TouchArea {
-        x: 0px;
-        y: 0px;
+    // Side edges leave the page's own horizontal scrolling and drag affordances available.
+    for direction in [-1, 1]: TouchArea {
+        property <bool> preview-clock: false;
+        property <bool> moved-away: false;
+        property <length> last-distance: 0px;
+        property <length> last-cross: 0px;
+        enabled: root.shell-gestures-enabled && !root.control-open;
+        x: direction == -1 ? 0px : root.width - self.width;
+        y: direction == -1 ? 28px : 88px;
         width: 64px;
-        height: 88px;
+        height: root.height - self.y - 52px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.back-dragging = false;
                 root.back-drag-x = 0px;
-                root.back-drag-y = clamp(self.pressed-y - 28px, 88px, root.height - 144px);
-                root.back-max-x = 0px;
+                self.moved-away = false;
+                self.last-distance = 0px;
+                self.last-cross = 0px;
+                self.preview-clock = direction == -1 && root.norm-page != "home"
+                    && !root.has-back-overlay && root.sounds-title == ""
+                    && root.shell-history(root.page, -1, false) == "home";
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (ev.kind == PointerEventKind.up) {
-                    if (root.back-dragging
-                        && (root.back-drag-x > 84px || (root.back-drag-x <= 8px && root.back-max-x > 84px))) {
-                        root.perform-swipe-back();
-                    } else if (!root.back-dragging
-                        && max(root.back-max-x, root.back-drag-x) <= 12px
-                        && abs(self.mouse-y - self.pressed-y) <= 12px
-                        && !root.quack-canvas-active) {
-                        root.perform-swipe-back();
-                    }
+                let distance = (self.pressed-x - self.mouse-x) * direction;
+                let cross = abs(self.mouse-y - self.pressed-y);
+                // Some ThinkSmart releases jump back toward the edge. The last
+                // actual move distinguishes that jump from a drag cancelled at the edge.
+                let commit = self.moved-away && ((distance > 84px && distance > cross * 1.15)
+                    || (distance <= 8px && self.last-distance > 84px
+                        && self.last-distance > self.last-cross * 1.15));
+                let stationary = !self.moved-away && abs(self.mouse-x - self.pressed-x) <= 12px
+                    && abs(self.mouse-y - self.pressed-y) <= 12px;
+                let back-button = direction == -1 && !root.has-back-overlay
+                    && root.norm-page != "home" && self.pressed-y + self.y < 88px
+                    && stationary;
+                if (ev.kind == PointerEventKind.up && (commit || back-button)) {
+                    root.move-shell(direction);
+                } else if (ev.kind == PointerEventKind.up && stationary && root.norm-page == "home"
+                    && !root.has-back-overlay && self.pressed-y + self.y >= 88px) {
+                    root.reveal-clock-controls();
                 }
                 root.back-dragging = false;
                 root.back-drag-x = 0px;
-                root.back-max-x = 0px;
             }
         }
         moved => {
             if (self.pressed) {
-                if (!root.back-dragging
-                    && (self.mouse-x - self.pressed-x) > 12px
-                    && (self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y) * 1.15) {
+                let dx = self.mouse-x - self.pressed-x;
+                let dy = self.mouse-y - self.pressed-y;
+                self.last-distance = -dx * direction;
+                self.last-cross = abs(dy);
+                if (abs(dx) > 12px || abs(dy) > 12px) {
+                    self.moved-away = true;
+                }
+                if (self.preview-clock && dx > 12px && dx > abs(dy) * 1.15) {
                     root.back-dragging = true;
                 }
                 if (root.back-dragging) {
-                    root.back-drag-x = clamp(max(0px, self.mouse-x - self.pressed-x), 0px, root.width);
-                    root.back-drag-y = clamp(self.mouse-y - 28px, 88px, root.height - 144px);
-                    root.back-max-x = max(root.back-max-x, root.back-drag-x);
+                    root.back-drag-x = clamp(dx, 0px, root.width);
                 }
             }
         }
     }
-    if root.can-swipe-back: TouchArea {
-        x: 0px;
-        y: 88px;
-        width: 64px;
-        height: root.height - 88px;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.back-dragging = false;
-                root.back-drag-x = 0px;
-                root.back-drag-y = clamp(88px + self.pressed-y - 28px, 88px, root.height - 144px);
-                root.back-max-x = 0px;
-            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (ev.kind == PointerEventKind.up && root.back-dragging
-                    && (root.back-drag-x > 84px || (root.back-drag-x <= 8px && root.back-max-x > 84px))) {
-                    root.perform-swipe-back();
-                }
-                root.back-dragging = false;
-                root.back-drag-x = 0px;
-                root.back-max-x = 0px;
-            }
-        }
-        moved => {
-            if (self.pressed) {
-                if (!root.back-dragging
-                    && (self.mouse-x - self.pressed-x) > 12px
-                    && (self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y) * 1.15) {
-                    root.back-dragging = true;
-                }
-                if (root.back-dragging) {
-                    root.back-drag-x = clamp(max(0px, self.mouse-x - self.pressed-x), 0px, root.width);
-                    root.back-drag-y = clamp(88px + self.mouse-y - 28px, 88px, root.height - 144px);
-                    root.back-max-x = max(root.back-max-x, root.back-drag-x);
-                }
-            }
-        }
-    }
-    // Live tactile finger-following left-edge back pill indicator during swipe-to-go-back.
-    if root.back-drag-x > 12px: back-pill := Rectangle {
-        property <float> prog: clamp(root.back-drag-x / 84px, 0.0, 1.0);
-        x: 10px + 14px * self.prog;
-        y: root.back-drag-y;
-        width: 56px;
-        height: 56px;
-        border-radius: 28px;
-        background: self.prog >= 0.99 ? Theme.accent-deep : #0a0c11e6;
-        border-width: 1.5px;
-        border-color: self.prog >= 0.99 ? Theme.accent : Theme.line;
-        opacity: self.prog;
-        transform-scale: 0.78 + 0.22 * self.prog;
 
-        Icon {
-            x: 16px;
-            y: 16px;
-            width: 24px;
-            height: 24px;
-            source: QuackIcons.arrow-left;
-            color: back-pill.prog >= 0.99 ? Theme.accent : Theme.text;
+    // Upward system gesture starts in the bottom bezel band on every desk screen.
+    TouchArea {
+        enabled: root.shell-gestures-enabled;
+        x: 0px;
+        y: root.height - 52px;
+        width: root.width;
+        height: 52px;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.up) {
+                let dy = self.pressed-y - self.mouse-y;
+                if (dy > 52px && dy > abs(self.mouse-x - self.pressed-x) * 1.15) {
+                    root.move-shell(0);
+                }
+            }
         }
     }
 

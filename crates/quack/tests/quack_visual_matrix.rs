@@ -11,25 +11,42 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use appliance_harness::Appliance;
+use quack::ui::Screen;
+use quack_agent::state::SettingsPatch;
 use quack_agent::voice::VoiceEvent;
 use serde_json::{Value, json};
 
 const TRANSITION: Duration = Duration::from_millis(420);
 
+fn assert_legacy_cast_keeps_clock_pixels(app: &mut Appliance) {
+    app.ui.screen.set_still(true);
+    app.ui.screen.set_clock("07:24");
+    let before = app.ui.screen.window().take_snapshot().unwrap();
+    let settings = app
+        .controller
+        .runtime()
+        .ctx
+        .settings
+        .patch(SettingsPatch {
+            character_visible: Some(true),
+            presence_auto_sync: Some(false),
+            custom_family_group: Some(vec!["alex".into(), "sam".into()]),
+            ..Default::default()
+        })
+        .expect("load legacy cast settings");
+    assert!(settings.character_visible);
+    assert_eq!(settings.custom_family_group, ["alex", "sam"]);
+    app.controller.mark_ui_dirty();
+    app.settle(TRANSITION);
+    app.ui.screen.set_clock("07:24");
+    let after = app.ui.screen.window().take_snapshot().unwrap();
+    assert!(before.as_bytes() == after.as_bytes(), "legacy settings changed Clock pixels");
+    app.ui.screen.set_still(false);
+}
+
 #[test]
-fn render_projected_17_screen_matrix() {
+fn render_projected_screen_matrix() {
     let mut app = Appliance::new(true);
-    // Give the synthetic muted pose a distinct fill so the DND capture can
-    // distinguish it from an Idle fallback or the legacy detached prop.
-    let muted_path = app.controller.characters_dir().join("alex/poses/muted.png");
-    let muted_color = [201, 154, 89, 255];
-    let mut muted_pose = image::open(&muted_path).unwrap().to_rgba8();
-    for pixel in muted_pose.pixels_mut() {
-        if pixel.0 == [0x6b, 0x8e, 0x7b, 255] {
-            *pixel = image::Rgba(muted_color);
-        }
-    }
-    muted_pose.save(muted_path).unwrap();
     app.sound_fixture("duck");
     app.sound_fixture("dump-truck");
     let dir = std::env::var_os("QUACK_QA_MATRIX_DIR")
@@ -57,18 +74,11 @@ fn render_projected_17_screen_matrix() {
     capture(
         &mut app,
         "01-clock-default",
-        &[("page", json!("home")), ("character_visible", json!(false))],
+        &[("page", json!("home"))],
     );
-    app.call("character.set", json!({"id": "alex", "visible": true}));
-    app.call("settings.patch", json!({"presence_auto_sync": false}));
-    app.wait(Duration::from_secs(3), |a| {
-        a.snap()["character_ready"] == true
-    });
-    capture(
-        &mut app,
-        "02-clock-character",
-        &[("character_ready", json!(true))],
-    );
+    assert_legacy_cast_keeps_clock_pixels(&mut app);
+    app.gesture(&[[640.0, 400.0]]);
+    capture(&mut app, "02-clock-controls", &[("page", json!("home"))]);
     app.ui.open_control();
     capture(
         &mut app,
@@ -82,23 +92,7 @@ fn render_projected_17_screen_matrix() {
         "04-settings",
         &[("page", json!("quack-settings"))],
     );
-    app.app("characters");
-    app.wait(Duration::from_secs(5), |a| {
-        a.snap()["character_thumbnails"].as_u64().unwrap_or(0) >= 4
-    });
-    capture(
-        &mut app,
-        "05-characters-picker",
-        &[("page", json!("character-library"))],
-    );
-    app.call("settings.patch", json!({"presence_auto_sync": true}));
-    app.controller.runtime().ctx.home_refresh.notify_one();
     app.app("home");
-    app.wait(Duration::from_secs(3), |a| {
-        a.snap()["presence_names"]
-            .as_array()
-            .is_some_and(|names| !names.is_empty())
-    });
     capture(
         &mut app,
         "06-home-128-entities",
@@ -123,7 +117,6 @@ fn render_projected_17_screen_matrix() {
         &[("sounds_image_ready", json!(true))],
     );
     app.call("media.stop", json!({}));
-    app.call("settings.patch", json!({"character_visible": false}));
     app.app("clock");
 
     let voice = app.start_voice();
@@ -157,7 +150,6 @@ fn render_projected_17_screen_matrix() {
         voice.closed() && a.snap()["state"] == "home"
     }));
 
-    app.call("settings.patch", json!({"launcher": "grid"}));
     app.app("apps");
     capture(
         &mut app,
@@ -165,7 +157,6 @@ fn render_projected_17_screen_matrix() {
         &[
             ("page", json!("apps")),
             ("state", json!("home")),
-            ("apps_layout", json!("grid")),
         ],
     );
     app.app("youtube");
@@ -177,33 +168,13 @@ fn render_projected_17_screen_matrix() {
         ("night", json!(true)),
         ("night_layout", json!(true)),
         ("dnd", json!(true)),
-        ("stage_mood", json!("sleep")),
     ]);
-    app.call(
-        "settings.patch",
-        json!({"focus_mode": "do_not_disturb", "character_visible": true, "presence_auto_sync": false}),
-    );
-    app.wait(Duration::from_secs(5), |a| a.snap()["stage_pose"] == "Muted");
+    app.call("focus.set", json!({"mode": "do_not_disturb"}));
     capture(&mut app, "15-dnd-mode", &[
         ("focus_mode", json!("do_not_disturb")),
         ("night", json!(false)),
         ("dnd", json!(true)),
-        ("stage_mood", json!("dnd")),
-        ("stage_pose", json!("Muted")),
     ]);
-    let snap = app.snap();
-    let sprites = snap["stage_sprites"].as_array().unwrap();
-    assert_eq!(sprites.len(), 1, "expected the solo DND stage");
-    assert_eq!(sprites[0]["id"], "alex");
-    let bounds = sprites[0]["bounds"].as_array().unwrap();
-    let center_x = (bounds[0].as_f64().unwrap() + bounds[2].as_f64().unwrap() / 2.0) as u32;
-    let center_y = (bounds[1].as_f64().unwrap() + bounds[3].as_f64().unwrap() / 2.0) as u32;
-    let dnd_frame = image::open(dir.join("15-dnd-mode.png")).unwrap().to_rgba8();
-    assert_eq!(
-        dnd_frame.get_pixel(center_x, center_y).0,
-        muted_color,
-        "expected the integrated Muted asset inside the stage sprite"
-    );
 
     let path = dir.join("manifest.json");
     std::fs::write(
@@ -338,28 +309,15 @@ fn render_portrait_800x1280_matrix() {
             ("portrait", json!(true)),
             ("viewport_width", json!(800)),
             ("viewport_height", json!(1280)),
-            ("character_visible", json!(false)),
         ],
     );
 
-    // Single character in vertical top-clock + full-width stage stack.
-    app.call("character.set", json!({"id": "alex", "visible": true}));
-    app.call("settings.patch", json!({"presence_auto_sync": false}));
-    app.wait(Duration::from_secs(3), |a| a.snap()["character_ready"] == true);
+    assert_legacy_cast_keeps_clock_pixels(&mut app);
+    app.gesture(&[[400.0, 640.0]]);
     capture(
         &mut app,
-        "p02-clock-character",
-        &[("portrait", json!(true)), ("character_ready", json!(true))],
-    );
-
-    // Family Gathering in portrait preserving proportional role scaling.
-    app.call("settings.patch", json!({"presence_auto_sync": true}));
-    app.controller.runtime().ctx.home_refresh.notify_one();
-    app.wait(Duration::from_secs(3), |a| a.snap()["family_gathering"] == true);
-    capture(
-        &mut app,
-        "p03-clock-family-stage",
-        &[("portrait", json!(true)), ("family_gathering", json!(true))],
+        "p02-clock-controls",
+        &[("portrait", json!(true)), ("page", json!("home"))],
     );
 
     // Full-width 800px portrait Control Tray with 3x3 grid (incl. Rotation tile).
@@ -376,7 +334,7 @@ fn render_portrait_800x1280_matrix() {
     app.gesture(&[[400.0, 1180.0]]);
     app.settle(TRANSITION);
 
-    // Single-column strict 2-size typography Settings with Orientation selector.
+    // Single-column Settings at the orientation selected for this test.
     app.app("settings");
     capture(
         &mut app,
@@ -388,7 +346,7 @@ fn render_portrait_800x1280_matrix() {
         ],
     );
 
-    // 2x4 Home devices grid + Who's home strip.
+    // Portrait Home devices grid.
     app.app("home");
     capture(
         &mut app,
@@ -397,7 +355,6 @@ fn render_portrait_800x1280_matrix() {
     );
 
     // 2-column Apps grid.
-    app.call("settings.patch", json!({"launcher": "grid"}));
     app.app("apps");
     capture(
         &mut app,
@@ -405,7 +362,6 @@ fn render_portrait_800x1280_matrix() {
         &[
             ("portrait", json!(true)),
             ("page", json!("apps")),
-            ("apps_layout", json!("grid")),
         ],
     );
 
@@ -424,7 +380,6 @@ fn render_portrait_800x1280_matrix() {
     app.call("media.stop", json!({}));
 
     // Portrait Voice Speaking view.
-    app.call("settings.patch", json!({"character_visible": false}));
     app.app("clock");
     let voice = app.start_voice();
     voice.push(VoiceEvent::InputTranscriptComplete(Some(

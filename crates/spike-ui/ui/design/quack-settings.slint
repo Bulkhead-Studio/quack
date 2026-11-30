@@ -234,14 +234,15 @@ export component QuackSettingsPage inherits Rectangle {
                     opt1: "Flip";
                     opt2: "Analog";
                     opt3: "Night";
+                    opt4: "Eyes";
                     still: root.still;
                     selected: root.clock-face == "flip" ? 1
                         : root.clock-face == "analog" ? 2
-                        : root.clock-face == "night" ? 3 : 0;
+                        : root.clock-face == "night" ? 3 : root.clock-face == "eyes" ? 4 : 0;
                     picked(i) => {
                         root.clock-face = i == 1 ? "flip"
                             : i == 2 ? "analog"
-                            : i == 3 ? "night" : "minimal";
+                            : i == 3 ? "night" : i == 4 ? "eyes" : "minimal";
                         root.clock-face-changed(root.clock-face);
                     }
                 }

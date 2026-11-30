@@ -88,19 +88,10 @@ export global CasaBridge {
 }
 
 export component CasaScreen inherits Rectangle {
-    in property <string> character-name;
-    // The character's layout for the notice and the first load: its poses, drawn like the stage.
-    in property <image> stage-pose;
-    in property <image> error-pose;
-    in property <length> stage-cx: 256px;
-    in property <length> stage-top: 30px;
-    in property <length> stage-height: 740px;
-    in property <color> stage-background: Theme.bg;
-
     property <bool> notice: CasaBridge.status == "error" || CasaBridge.status == "offline";
     property <bool> first-load: !CasaBridge.has-frame && !self.notice;
-    property <length> slot-left: Grid.col-cx - Grid.slot-dx - Grid.slot-width / 2;
-    property <length> slot-mid: Grid.col-cx - Grid.slot-width / 2;
+    property <length> slot-left: self.width / 2 - Grid.slot-dx - Grid.slot-width / 2;
+    property <length> slot-mid: self.width / 2 - Grid.slot-width / 2;
     property <bool> vertical: CasaBridge.edge == "left" || CasaBridge.edge == "right";
     // Where the page is: the finger's pull or the way in/out, whichever is further.
     property <length> away: CasaBridge.slide;
@@ -146,35 +137,25 @@ export component CasaScreen inherits Rectangle {
             background: Theme.accent;
         }
 
-        // The first load, and the notice when the view cannot open: Alfred's layout, not a
-        // full-screen error.
+        // Loading and offline feedback stay on the dashboard surface.
         if root.first-load || root.notice: Rectangle {
             x: root.off-x;
             y: root.off-y;
             width: parent.width;
             height: parent.height;
-            background: root.stage-background;
+            background: Theme.bg;
             TouchArea { }
-            Image {
-                property <image> p: root.notice ? root.error-pose : root.stage-pose;
-                x: root.stage-cx - self.width / 2;
-                y: root.stage-top;
-                height: root.stage-height;
-                width: self.p.height > 0 ? self.height * self.p.width / self.p.height : 0px;
-                source: self.p;
-                image-fit: fill;
-            }
             if root.first-load: Text {
-                x: Grid.col-x;
+                x: 0px;
                 y: 300px;
-                width: Grid.col-width;
+                width: parent.width;
                 text: CasaBridge.label-loading;
                 font-size: 34px;
                 color: Theme.text;
                 horizontal-alignment: center;
             }
             if root.first-load: Rectangle {
-                x: Grid.col-cx - 120px;
+                x: parent.width / 2 - 120px;
                 y: 380px;
                 width: 240px;
                 height: 4px;
@@ -190,7 +171,7 @@ export component CasaScreen inherits Rectangle {
                 }
             }
             if root.notice: Icon {
-                x: Grid.col-cx - 32px;
+                x: parent.width / 2 - 32px;
                 y: 152px;
                 width: 64px;
                 height: 64px;
@@ -198,9 +179,9 @@ export component CasaScreen inherits Rectangle {
                 color: Theme.danger;
             }
             if root.notice: Text {
-                x: Grid.col-x + 24px;
+                x: 24px;
                 y: 240px;
-                width: Grid.col-width - 48px;
+                width: parent.width - 48px;
                 text: CasaBridge.status == "offline" ? CasaBridge.label-offline : CasaBridge.message;
                 font-size: 34px;
                 color: Theme.text;
@@ -208,9 +189,9 @@ export component CasaScreen inherits Rectangle {
                 wrap: word-wrap;
             }
             if root.notice: Text {
-                x: Grid.col-x + 48px;
+                x: 48px;
                 y: 360px;
-                width: Grid.col-width - 96px;
+                width: parent.width - 96px;
                 height: 160px;
                 text: CasaBridge.label-offline-text;
                 font-size: 24px;
@@ -387,59 +368,6 @@ export component CasaScreen inherits Rectangle {
                     }
                 }
             ]
-        }
-
-        // The swipe: a pill comes in with the finger from the edge; armed, it is a gold chip
-        // with the character's face and "Release to go back to Alfred".
-        if CasaBridge.pull > 0: Rectangle {
-            property <length> come: min(CasaBridge.pull, 180px);
-            width: CasaBridge.pull-armed ? release-measure.preferred-width + 48px + 12px + 36px : 160px;
-            height: CasaBridge.pull-armed ? 72px : 12px;
-            x: clamp(CasaBridge.edge == "left" ? self.come - self.width / 2 + 24px
-                : CasaBridge.edge == "right" ? parent.width - self.come - self.width / 2 - 24px
-                : (parent.width - self.width) / 2, 16px, parent.width - self.width - 16px);
-            y: CasaBridge.edge == "top" ? self.come - self.height / 2 + 12px
-                : CasaBridge.edge == "bottom" ? parent.height - self.come - self.height / 2 - 12px
-                : (parent.height - self.height) / 2;
-            border-radius: self.height / 2;
-            background: CasaBridge.pull-armed ? Theme.accent : Theme.text.with-alpha(0.72);
-            border-width: 1px;
-            border-color: Theme.bg.with-alpha(0.5);
-            release-measure := Text {
-                visible: false;
-                text: CasaBridge.label-release;
-                font-size: 24px;
-                font-weight: 500;
-            }
-            if CasaBridge.pull-armed: HorizontalLayout {
-                x: 12px;
-                height: parent.height;
-                spacing: 12px;
-                Rectangle {
-                    width: 48px;
-                    Rectangle {
-                        y: 12px;
-                        width: 48px;
-                        height: 48px;
-                        border-radius: 24px;
-                        clip: true;
-                        background: Theme.bg;
-                        Image {
-                            width: parent.width;
-                            height: parent.height;
-                            source: CasaBridge.face;
-                            image-fit: cover;
-                        }
-                    }
-                }
-                Text {
-                    text: CasaBridge.label-release;
-                    font-size: 24px;
-                    font-weight: 500;
-                    color: Theme.on-accent;
-                    vertical-alignment: center;
-                }
-            }
         }
 
         // The page's <select>: a sheet in the middle of the screen; a tap outside cancels it.

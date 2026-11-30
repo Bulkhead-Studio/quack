@@ -216,10 +216,11 @@ fn test_left_edge_swipe_back_from_every_screen() {
         ("home-app", "home", "home"),
         ("sounds-library", "sounds", "home"),
         ("active sound", "sounds", "sounds-library"),
+        ("active sound from Clock", "clock", "home"),
     ] {
         app.app("clock");
         app.app(route);
-        if origin == "active sound" {
+        if origin.starts_with("active sound") {
             app.call("sounds.play", json!({"subject":"duck"}));
             assert!(
                 app.wait(Duration::from_secs(3), |a| a.snap()["sounds_image_ready"]
@@ -230,7 +231,7 @@ fn test_left_edge_swipe_back_from_every_screen() {
         app.gesture(&[[28.0, 400.0], [70.0, 400.0], [120.0, 400.0], [180.0, 400.0]]);
         app.settle(ANIMATE);
         let s = app.snap();
-        if s["page"] != target || (origin == "active sound" && s["sounds_title"] != "") {
+        if s["page"] != target || (origin.starts_with("active sound") && s["sounds_title"] != "") {
             failures.push(format!(
                 "{origin} → {} (sound {}), expected {target}",
                 s["page"], s["sounds_title"]
@@ -241,6 +242,68 @@ fn test_left_edge_swipe_back_from_every_screen() {
 }
 
 #[test]
+fn test_shell_gestures_follow_the_opening_route() {
+    let mut app = Appliance::new(true);
+    app.app("apps");
+    app.settle(ANIMATE);
+    app.app("settings");
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "quack-settings");
+
+    let back = [[32.0, 400.0], [112.0, 400.0], [238.0, 400.0]];
+    let forward = [[1248.0, 400.0], [1168.0, 400.0], [1042.0, 400.0]];
+    let clock = [[640.0, 768.0], [640.0, 674.0], [640.0, 540.0]];
+    app.gesture(&back);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "apps");
+    app.gesture(&[forward[0], forward[1], forward[2], forward[0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "apps", "cancelled forward drag changed route");
+    app.gesture(&forward);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "quack-settings");
+
+    app.gesture(&[[32.0, 26.0], [32.0, 115.0], [32.0, 240.0]]);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["control_open"], true);
+    app.gesture(&clock);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["control_open"], false);
+    assert_eq!(app.snap()["page"], "quack-settings");
+
+    app.gesture(&clock);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+    app.gesture(&clock);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+
+    app.gesture(&forward);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "apps");
+    app.app("timers");
+    app.settle(ANIMATE);
+    app.gesture(&forward);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "timers");
+
+    // Leaving Sounds through shell navigation must also update the origin of
+    // a subsequent direct sound request on Clock.
+    app.sound_fixture("duck");
+    app.app("sounds");
+    app.settle(ANIMATE);
+    app.gesture(&clock);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+    app.call("sounds.play", json!({"subject": "duck", "auto_create": false}));
+    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["sounds_image_ready"] == true));
+    app.gesture(&back);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
+    assert_eq!(app.snap()["sounds_title"], "");
+}
+
+#[test]
 fn test_settings_brightness_writes_hardware_backlight() {
     let mut app = Appliance::new(false);
     app.gesture(&[[640.0, 20.0], [640.0, 90.0], [640.0, 180.0], [640.0, 260.0]]);
@@ -248,12 +311,12 @@ fn test_settings_brightness_writes_hardware_backlight() {
     assert_eq!(app.snap()["control_open"], true);
     let before = std::fs::read_to_string(&app.backlight).unwrap();
     let brightness = app.snap()["brightness"].clone();
-    // Control Tray Brightness LevelBar spans y=448..520, x=238..890 (before Auto chip).
+    // Control Tray Brightness LevelBar spans y=348..420, x=238..890 (before Auto chip).
     app.gesture(&[
-        [360.0, 484.0],
-        [450.0, 484.0],
-        [560.0, 484.0],
-        [680.0, 484.0],
+        [360.0, 384.0],
+        [450.0, 384.0],
+        [560.0, 384.0],
+        [680.0, 384.0],
     ]);
     let immediate = std::fs::read_to_string(&app.backlight).unwrap();
     app.settle(Duration::from_millis(100));
@@ -275,8 +338,8 @@ fn test_settings_volume_never_flashes_hud() {
     app.settle(ANIMATE);
     assert_eq!(app.snap()["control_open"], true);
     let before = app.snap()["volume"].clone();
-    // Control Tray Volume LevelBar spans y=364..436, x=238..1042.
-    let points: Vec<_> = (0..=10).map(|i| [360.0 + i as f32 * 36.0, 400.0]).collect();
+    // Control Tray Volume LevelBar spans y=264..336, x=238..1042.
+    let points: Vec<_> = (0..=10).map(|i| [360.0 + i as f32 * 36.0, 300.0]).collect();
     app.gesture(&points);
     let mut flashes = Vec::new();
     for tick in 0..4 {
@@ -298,14 +361,8 @@ fn test_settings_volume_never_flashes_hud() {
 }
 
 #[test]
-fn test_focus_tile_cycles_and_projects_character_state() {
+fn test_focus_tile_cycles_through_sleep_and_do_not_disturb() {
     let mut app = Appliance::new(true);
-    app.call("character.set", json!({"id":"alex","visible":true}));
-    app.call("settings.patch", json!({"presence_auto_sync":false}));
-    assert!(app.wait(Duration::from_secs(3), |a| {
-        a.snap()["character_ready"] == true && a.snap()["family_gathering"] == false
-    }));
-
     for (mode, night, quiet) in [
         ("sleep", true, true),
         ("do_not_disturb", false, true),
@@ -314,11 +371,12 @@ fn test_focus_tile_cycles_and_projects_character_state() {
         app.ui.open_control();
         app.settle(ANIMATE);
         let before = app.snap();
-        let tiles = before["control_tiles"].as_array().unwrap();
-        assert_eq!(tiles.iter().filter(|tile| *tile == "focus").count(), 1);
-        assert!(!tiles.iter().any(|tile| tile == "night" || tile == "dnd"));
-        // Control Tray is centered horizontally (x=212..1068); Focus tile is row 1 col 1 (cx=640).
-        app.gesture(&[[640.0, 176.0]]);
+        assert_eq!(
+            before["control_tiles"],
+            json!(["wifi", "bluetooth", "mic", "focus", "presence", "settings"]),
+        );
+        // Focus is the first tile on the second row.
+        app.gesture(&[[364.0, 176.0]]);
         assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == mode));
         if app.snap()["control_open"] == true {
             app.gesture(&[[100.0, 250.0]]);
@@ -328,22 +386,8 @@ fn test_focus_tile_cycles_and_projects_character_state() {
         assert_eq!(snap["night"], night, "{snap}");
         assert_eq!(snap["night_layout"], night, "{snap}");
         assert_eq!(snap["dnd"], quiet, "{snap}");
-        assert_eq!(snap["character_state"], if night { "Sleeping" } else { "Idle" }, "{snap}");
-        let (pose, mood) = match mode {
-            "sleep" => ("Sleeping", "sleep"),
-            "do_not_disturb" => ("Muted", "dnd"),
-            _ => ("Idle", "idle"),
-        };
-        assert!(app.wait(Duration::from_secs(3), |a| a.snap()["stage_pose"] == pose));
-        assert_eq!(app.snap()["stage_mood"], mood);
+        assert_eq!(snap["character_visible"], false);
     }
-
-    app.call("focus.set", json!({"mode":"do_not_disturb"}));
-    app.call("settings.patch", json!({"presence_auto_sync":true}));
-    assert!(app.wait(Duration::from_secs(3), |a| a.snap()["family_gathering"] == true));
-    app.settle(ANIMATE);
-    assert_eq!(app.snap()["stage_pose"], "Muted");
-    assert_eq!(app.snap()["stage_mood"], "dnd");
 }
 
 #[test]
@@ -375,20 +419,26 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
     app.controller.attach_wake_enrollment(mic.clone(), frame_rx);
     let enrollment = app.controller.wake_enroll_controller().unwrap();
     let timeout = Duration::from_secs(2);
-    for (orientation, settings, record, chip, gutter, start, close) in [
+    for (orientation, record, chip, gutter, start, close) in [
         (
-            "landscape", [943.0, 316.0], [1170.0, 45.0], [818.0, 309.0],
+            "landscape", [1170.0, 45.0], [818.0, 309.0],
             [1004.0, 309.0], [883.0, 621.0], [976.0, 162.0],
         ),
         (
-            "portrait", [400.0, 710.0], [690.0, 45.0], [576.0, 549.0],
+            "portrait", [690.0, 45.0], [576.0, 549.0],
             [760.0, 549.0], [639.0, 861.0], [732.0, 402.0],
         ),
     ] {
         app.call("display.orientation_set", json!({"mode": orientation}));
         app.app("settings");
         app.settle(ANIMATE);
-        app.gesture(&[settings]);
+        let (tree, _) = app.ui.screen.qa_ui_tree();
+        let manage = tree["elements"].as_array().unwrap().iter()
+            .find(|element| element["role"] == "Button"
+                && element["id"] == "QuackSettingsPage::wake-touch")
+            .expect("Wake Words management control");
+        let center = manage["center"].as_array().unwrap();
+        app.gesture(&[[center[0].as_f64().unwrap() as f32, center[1].as_f64().unwrap() as f32]]);
         app.settle(ANIMATE);
         assert_eq!(app.snap()["page"], "wake-words", "{orientation}");
         app.gesture(&[record]);
@@ -441,29 +491,22 @@ fn test_home_focus_changes_respect_a_local_override() {
 }
 
 #[test]
-fn test_character_hide_show_under_150ms() {
-    let mut app = Appliance::new(false);
-    app.call("character.set", json!({"id":"alfred","visible":true}));
-    assert!(
-        app.wait(Duration::from_secs(3), |a| a.snap()["character_ready"]
-            == true)
-    );
+fn legacy_character_visibility_cannot_reopen_the_clock_stage() {
+    let mut app = Appliance::new(true);
+    app.controller.runtime().ctx.settings.patch(quack_agent::state::SettingsPatch {
+        character_visible: Some(true),
+        presence_auto_sync: Some(true),
+        ..Default::default()
+    }).unwrap();
+    app.controller.runtime().ctx.home_refresh.notify_one();
+    app.settle(ANIMATE);
+    // The former character toggle must leave the idle Clock unchanged.
     app.gesture(&[[1226.0, 50.0]]);
-    assert!(
-        app.wait(Duration::from_secs(2), |a| a.snap()["character_visible"]
-            == false),
-        "Off never landed"
-    );
-    let start = Instant::now();
-    app.gesture(&[[1226.0, 50.0]]);
-    let ready = app.wait(Duration::from_secs(3), |a| {
-        a.snap()["character_ready"] == true
-    });
-    let elapsed = start.elapsed();
-    assert!(
-        ready && elapsed < Duration::from_millis(150),
-        "character frame ready={ready} in {elapsed:?}"
-    );
+    app.settle(ANIMATE);
+    let snap = app.snap();
+    assert_eq!(snap["page"], "home");
+    assert_eq!(snap["character_visible"], false);
+    assert_eq!(snap["family_gathering"], false);
 }
 
 #[test]
@@ -524,35 +567,19 @@ fn test_portrait_orientation_switch_gestures_and_16ms_budget() {
     assert_eq!(tray["control_open"], true, "{tray}");
     assert_eq!(tray["control_y"], 0.0, "{tray}");
 
-    // Tap the Rotation tile in portrait Control Tray (centered partial last row; Portrait lock -> Auto).
-    let base_tiles = tray["control_tiles"].as_array().unwrap().len();
-    let total_tiles = base_tiles + 2;
-    let tile_index = base_tiles + 1;
-    let last_row = (total_tiles - 1) / 3;
-    let row = tile_index / 3;
-    let cols_here = if row < last_row { 3 } else { total_tiles - last_row * 3 };
-    let tile_w = (752.0 - 48.0) / 3.0;
-    let row_w = cols_here as f32 * tile_w + (cols_here - 1) as f32 * 24.0;
-    let row_x = (800.0 - row_w) * 0.5;
-    let col = (tile_index % 3) as f32;
-    let rot_x = row_x + col * (tile_w + 24.0) + tile_w * 0.5;
-    let rot_y = 24.0 + row as f32 * (100.0 + 12.0) + 50.0;
-    app.gesture(&[[rot_x, rot_y]]);
+    // Open Settings from the last tile and keep the installed portrait orientation.
+    app.gesture(&[[659.0, 176.0]]);
     assert!(
-        app.wait(Duration::from_secs(2), |a| a.snap()["orientation_mode"] == "auto"),
-        "Rotation tile tap at ({rot_x}, {rot_y}) did not unlock to auto: {}",
+        app.wait(Duration::from_secs(2), |a| {
+            let snap = a.snap();
+            snap["page"] == "quack-settings" && snap["control_open"] == false
+        }),
+        "the tray Settings tile did not open Settings: {}",
         app.snap()
     );
+    assert_eq!(app.snap()["orientation_mode"], "portrait");
 
-    // Tap Close button at portrait bottom dock (x=400, y=1180).
-    app.gesture(&[[400.0, 1180.0]]);
-    app.settle(ANIMATE);
-    assert_eq!(app.snap()["control_open"], false);
-
-    // Open Settings and swipe back from the portrait left edge.
-    app.app("settings");
-    app.settle(ANIMATE);
-    assert_eq!(app.snap()["page"], "quack-settings");
+    // Swipe back from the portrait left edge.
     app.gesture(&[[28.0, 640.0], [70.0, 640.0], [120.0, 640.0], [180.0, 640.0]]);
     app.settle(ANIMATE);
     assert_eq!(app.snap()["page"], "home");

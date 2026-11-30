@@ -2,33 +2,22 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Headless 1280×800 visual QA renderer and layout verifier for all 13 Project Quack screens.
+//! Headless visual QA and layout checks for Project Quack screens.
 //!
-//! Renders PNGs into `<workspace>/out/ui-qa/01..13-*.png` using Slint's software headless renderer
+//! Renders PNGs into `<workspace>/out/ui-qa/` using Slint's software headless renderer
 //! (`Kind::Headless`, zero audio playback) and verifies layout invariants across Clock, Voice Mode,
 //! Full-Bleed Quack Voices (Sounds), and Apps Launcher modes.
-
-#[path = "support/character_fixtures.rs"]
-mod character_fixtures;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use character::{Rgb, State};
-use quack::presence::{
-    COMPACT_CLOCK_WIDTH, GATHERING_DESK_CX, GATHERING_STAGE, GatheringMember, GatheringSpriteLoader,
-    MAX_UNIT_HEIGHT, MemberMotion, MemberRole, PresenceConfig, PresenceRoster,
-    SPRITE_CACHE_BUDGET_BYTES, StageDirector, StageMood, layout_members_with_heights_in,
-};
+use quack::presence::GatheringSlot;
 use quack::ui::bidi::wrap_rtl_isolate;
-use quack::ui::character_switch::{
-    CharacterSwitcher, discover_character_packs, load_portrait_thumbnail,
-};
 use quack::ui::renderer::{Kind, prepare_fb};
-use quack::ui::screen::{load_pose, save_png};
+use quack::ui::screen::save_png;
 use quack::ui::sounds_bench::validate_pack_visual;
 use quack::ui::{
-    CardView, CharacterTileView, FamilySpriteView, HomeControlSheetView, HomeSceneView,
+    CardView, FamilySpriteView, HomeControlSheetView, HomeSceneView,
     HomeTileView, JobCardView, MusicView, QuackSettingsView, Screen, SoundPackTileView,
     WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView, YouTubeVideoView,
 };
@@ -126,30 +115,48 @@ fn is_warm_ivory_accent(p: Rgba8Pixel) -> bool {
     p.r >= 220 && p.g >= 215 && p.b >= 205 && p.r >= p.g && p.g >= p.b
 }
 
-fn find_primary_dock_disc_center_x(buf: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
-    find_primary_dock_disc_center_x_in(buf, 0, buf.width() as usize)
+fn assert_dock_centered(buf: &SharedPixelBuffer<Rgba8Pixel>) {
+    let axis = buf.width() as usize / 2;
+    let dock_y = buf.height() as usize - 134;
+    let disc_xs: Vec<_> = (axis - 45..axis + 45)
+        .filter(|&x| (dock_y..dock_y + 82).any(|y| is_warm_ivory_accent(pixel_at(buf, x, y))))
+        .collect();
+    let min_x = *disc_xs.first().expect("visible Talk disc");
+    let max_x = *disc_xs.last().unwrap();
+    assert!(max_x - min_x >= 50, "Talk disc clipped: {min_x}..{max_x}");
+    assert!(((min_x + max_x) / 2).abs_diff(axis) <= 3, "Talk disc must be centered");
 }
 
-fn find_primary_dock_disc_center_x_in(
-    buf: &SharedPixelBuffer<Rgba8Pixel>,
-    x0: usize,
-    x1: usize,
-) -> usize {
-    let w = buf.width() as usize;
-    let slice = buf.as_slice();
-    let mut min_x = usize::MAX;
-    let mut max_x = 0usize;
-    for y in 668..750usize {
-        for x in x0..x1.min(w) {
-            let p = slice[y * w + x];
-            if is_warm_ivory_accent(p) {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-            }
-        }
-    }
-    assert!(min_x < max_x, "expected visible Warm Ivory primary dock disc");
-    (min_x + max_x) / 2
+fn set_legacy_cast(w: &impl Screen) {
+    let mut pixels = SharedPixelBuffer::new(120, 160);
+    pixels.make_mut_slice().fill(Rgba8Pixel {
+        r: 248,
+        g: 74,
+        b: 126,
+        a: 255,
+    });
+    let image = Image::from_rgba8(pixels);
+    w.set_pose(image.clone());
+    w.set_character_background(Color::from_rgb_u8(3, 5, 13));
+    w.set_family_stage(&[FamilySpriteView {
+        id: "legacy".into(),
+        name: "Legacy".into(),
+        image,
+        slot: GatheringSlot {
+            x: 20,
+            y: 140,
+            width: 240,
+            height: 320,
+            z_order: 0,
+        },
+        leaving: false,
+    }]);
+    w.set_character_visible(true);
+}
+
+fn clear_legacy_cast(w: &impl Screen) {
+    w.set_family_stage(&[]);
+    w.set_character_visible(false);
 }
 
 fn qa_output_dir(root: &Path) -> PathBuf {
@@ -191,16 +198,6 @@ fn render_all<S: Screen>(w: &S) {
     let out_dir = qa_output_dir(&root);
     std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
 
-    // Load Alfred character & flattened poses for stage-left screens.
-    let alfred_dir = root.join("characters/alfred");
-    let alfred = character::load(&alfred_dir).expect("load alfred character");
-    let (idle_rel, idle_crop) = alfred.pose(State::Idle);
-    let alfred_idle =
-        load_pose(&alfred_dir.join(idle_rel), idle_crop, alfred.background).expect("idle pose");
-    let (speak_rel, speak_crop) = alfred.pose(State::Speaking);
-    let alfred_speaking = load_pose(&alfred_dir.join(speak_rel), speak_crop, alfred.background)
-        .expect("speaking pose");
-
     // Load 1280x800 full-bleed Sound Pack fixtures.
     let sounds_dir = root.join("crates/spike-ui/fixtures/sounds");
     let duck_img = load_fullbleed_png(&sounds_dir.join("mallard-duck.png"));
@@ -209,7 +206,6 @@ fn render_all<S: Screen>(w: &S) {
     // Base shell setup (still=true so all animations settle immediately for deterministic QA frames).
     w.set_still(true);
     w.set_character_name("Alfred");
-    w.set_character_background(Color::from_rgb_u8(0x03, 0x05, 0x0d));
     w.set_color_listening(Color::from_rgb_u8(0x28, 0xc8, 0xe6));
     w.set_color_thinking(Color::from_rgb_u8(0x96, 0x6e, 0xf0));
     w.set_color_speaking(Color::from_rgb_u8(0xf5, 0xaa, 0x3c));
@@ -229,62 +225,37 @@ fn render_all<S: Screen>(w: &S) {
     }];
     w.set_cards(&pasta_cards);
 
-    // 1. 01-clock-flip-default.png (#000000, character OFF, Flip Clock, unified axis x=640)
+    // Resting Clock has a large face and no visible dock.
     w.clear_sounds_fullbleed();
     w.set_night(false, "", false);
-    w.set_character_visible(false);
     w.set_clock_face("flip");
     w.set_page("home");
     w.set_state("home");
-    let s1 = render_and_save(w, &out_dir, "01-clock-flip-default.png");
-    let bg1 = pixel_at(&s1, 16, 16);
-    assert_eq!((bg1.r, bg1.g, bg1.b), (0, 0, 0), "default bg must be #000000");
-    let ring1_cx = find_primary_dock_disc_center_x(&s1);
-    assert!(ring1_cx.abs_diff(640) <= 3, "clock-flip default disc cx={ring1_cx}");
-    assert_eq!(
-        count_bright_pixels(&s1, 300, 772, 980, 798, 40),
-        0,
-        "bottom safe-area margin (y=772..798) must remain clean dark"
-    );
+    let idle_flip = render_and_save(w, &out_dir, "01-clock-flip-default.png");
+    let bg = pixel_at(&idle_flip, 16, 16);
+    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0));
+    for x in [90, 1190] {
+        assert!(
+            pixel_at(&idle_flip, x, 185).r > 5,
+            "large Flip tile should extend to {x}"
+        );
+    }
+    assert!(count_bright_pixels(&idle_flip, 60, 140, 1220, 660, 160) > 10_000);
+    assert_eq!(count_bright_pixels(&idle_flip, 300, 668, 980, 798, 40), 0);
 
-    // 2. 02-clock-flip-alfred.png (#03050d seamless with Alfred stage-left, axis x=840)
-    w.set_pose(alfred_idle.clone());
-    w.set_character_visible(true);
-    let s2 = render_and_save(w, &out_dir, "02-clock-flip-alfred.png");
-    let bg2 = pixel_at(&s2, 4, 4);
-    assert_eq!(
-        (bg2.r, bg2.g, bg2.b),
-        (0x03, 0x05, 0x0d),
-        "character-on bg must be exact #03050d"
-    );
-    let ring2_cx = find_primary_dock_disc_center_x(&s2);
-    assert!(ring2_cx.abs_diff(840) <= 3, "clock-flip alfred disc cx={ring2_cx}");
-    assert!(
-        count_bright_pixels(&s2, 60, 80, 380, 740, 80) > 2500,
-        "Alfred sprite should be visibly painted stage-left"
-    );
+    set_legacy_cast(w);
+    let legacy_flip = w.window().take_snapshot().expect("Clock with legacy cast");
+    assert!(idle_flip.as_bytes() == legacy_flip.as_bytes(), "legacy cast changed Flip Clock");
 
-    // 3. 03-clock-minimal.png (#000000, Refined Minimal Light Clock + pill dock)
-    w.set_character_visible(false);
+    w.reveal_clock_controls();
+    let revealed = render_and_save(w, &out_dir, "02-clock-flip-controls.png");
+    assert_dock_centered(&revealed);
+    assert_eq!(count_bright_pixels(&revealed, 300, 772, 980, 798, 40), 0);
     w.set_clock_face("minimal");
-    let s3 = render_and_save(w, &out_dir, "03-clock-minimal.png");
-    let bg3 = pixel_at(&s3, 16, 16);
-    assert_eq!((bg3.r, bg3.g, bg3.b), (0, 0, 0));
-    assert!(count_bright_pixels(&s3, 340, 110, 940, 340, 160) > 4000);
-    assert!(find_primary_dock_disc_center_x(&s3).abs_diff(640) <= 3, "clock-minimal disc cx");
-    assert_eq!(count_bright_pixels(&s3, 300, 772, 980, 798, 40), 0);
-
-    // 3b. 03b-clock-minimal-alfred.png (#03050d seamless with Alfred stage-left, axis x=840)
-    w.set_pose(alfred_idle.clone());
-    w.set_character_visible(true);
-    let s3b = render_and_save(w, &out_dir, "03b-clock-minimal-alfred.png");
-    let bg3b = pixel_at(&s3b, 4, 4);
-    assert_eq!((bg3b.r, bg3b.g, bg3b.b), (0x03, 0x05, 0x0d));
-    let ring3b_cx = find_primary_dock_disc_center_x(&s3b);
-    assert!(ring3b_cx.abs_diff(840) <= 3, "clock-minimal alfred disc cx={ring3b_cx}");
-    assert!(count_bright_pixels(&s3b, 60, 80, 380, 740, 80) > 2500);
-    assert!(count_bright_pixels(&s3b, 560, 110, 1120, 340, 160) > 3000);
-    w.set_character_visible(false);
+    let minimal = render_and_save(w, &out_dir, "03-clock-minimal-controls.png");
+    assert!(count_bright_pixels(&minimal, 180, 88, 1100, 430, 160) > 4000);
+    assert_dock_centered(&minimal);
+    clear_legacy_cast(w);
 
     // 4. 04-clock-night.png (#000000, dim #5c5750 clock + alarm 07:00, zero bright chrome)
     w.set_clock("23:48");
@@ -333,9 +304,7 @@ fn render_all<S: Screen>(w: &S) {
     let s6 = render_and_save(w, &out_dir, "06-voice-hebrew-tool.png");
     assert!(count_bright_pixels(&s6, 260, 300, 1020, 560, 140) > 2000);
 
-    // 7. 07-voice-russian-creating.png (#03050d + Alfred speaking stage-left, Cyrillic + gold creating pill)
-    w.set_pose(alfred_speaking);
-    w.set_character_visible(true);
+    // 7. 07-voice-russian-creating.png (Cyrillic transcript and creating pill)
     w.set_wave(&tapered_wave(55, 0.82));
     w.set_heard("Покажи утку в пещере");
     w.set_answer("Хорошо, создаю утку в пещере…");
@@ -343,12 +312,8 @@ fn render_all<S: Screen>(w: &S) {
     w.set_state("speaking");
     let s7 = render_and_save(w, &out_dir, "07-voice-russian-creating.png");
     let bg7 = pixel_at(&s7, 4, 4);
-    assert_eq!((bg7.r, bg7.g, bg7.b), (0x03, 0x05, 0x0d));
-    assert!(
-        count_bright_pixels(&s7, 60, 80, 380, 740, 80) > 2500,
-        "Alfred speaking sprite must remain visible stage-left in Voice Mode"
-    );
-    assert!(count_bright_pixels(&s7, 480, 300, 1200, 560, 140) > 2000);
+    assert_eq!((bg7.r, bg7.g, bg7.b), (0, 0, 0));
+    assert!(count_bright_pixels(&s7, 240, 300, 1040, 560, 140) > 2000);
 
     // Return to home state before Sounds overlay tests.
     w.set_state("home");
@@ -393,56 +358,31 @@ fn render_all<S: Screen>(w: &S) {
         "AI-generated sparkle badge must be visible at top-right"
     );
 
-    // Clear Sounds overlay for Apps Launcher tests.
     w.clear_sounds_fullbleed();
-    // Explicitly leave character_visible=true to verify Apps NEVER renders Alfred or #03050d!
-    w.set_pose(alfred_idle);
-    w.set_character_visible(true);
     w.set_ha_configured(true);
-    w.set_page("apps");
-
-    // 11. 11-apps-carousel.png
-    w.set_apps_layout("carousel");
-    let s11 = render_and_save(w, &out_dir, "11-apps-carousel.png");
-    let bg11 = pixel_at(&s11, 16, 200);
-    assert_eq!(
-        (bg11.r, bg11.g, bg11.b),
-        (0, 0, 0),
-        "Apps must always use pure #000000 and never show character"
-    );
-    assert!(count_bright_pixels(&s11, 160, 140, 1120, 660, 100) > 2000);
-
-    // 12. 12-apps-watch.png
-    w.set_apps_layout("watch");
-    let s12 = render_and_save(w, &out_dir, "12-apps-watch.png");
-    let bg12 = pixel_at(&s12, 16, 200);
-    assert_eq!((bg12.r, bg12.g, bg12.b), (0, 0, 0));
-    assert!(count_bright_pixels(&s12, 160, 140, 1120, 660, 100) > 2000);
-
-    // 13. 13-apps-grid.png
     w.set_apps_layout("grid");
-    let s13 = render_and_save(w, &out_dir, "13-apps-grid.png");
-    let bg13 = pixel_at(&s13, 16, 200);
-    assert_eq!((bg13.r, bg13.g, bg13.b), (0, 0, 0));
-    assert!(count_bright_pixels(&s13, 160, 140, 1120, 660, 100) > 2000);
+    w.set_page("apps");
+    let grid = render_and_save(w, &out_dir, "13-apps-grid.png");
+    let bg = pixel_at(&grid, 16, 200);
+    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0));
+    assert!(count_bright_pixels(&grid, 160, 140, 1120, 660, 100) > 2000);
+
+    set_legacy_cast(w);
+    for layout in ["carousel", "watch"] {
+        w.set_apps_layout(layout);
+        let legacy_grid = w.window().take_snapshot().expect("Apps with legacy settings");
+        assert!(grid.as_bytes() == legacy_grid.as_bytes(), "legacy {layout} changed Apps");
+    }
+    clear_legacy_cast(w);
 }
 
 #[test]
-fn render_all_13_quack_ui_screens() {
+fn render_quack_ui_screens() {
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     render_all(&prepared.screen);
-    verify_dynamic_family_character_switching(&prepared.screen);
     render_sounds_library_grid(&prepared.screen);
-    render_family_props_and_character_library(&prepared.screen);
-    render_jobs_progress_and_reactive_generating_tiles(&prepared.screen);
+    render_jobs_progress_and_reactive_sound_tiles(&prepared.screen);
     render_v0_apps_and_calendar_glance(&prepared.screen);
-}
-
-// Optional local visual QA with installed kits in adult, adult, child, pet order.
-#[test]
-fn render_gathering_screenshot() {
-    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
-    render_gathering(&prepared.screen);
 }
 
 #[test]
@@ -473,10 +413,10 @@ fn render_refined_minimal_portrait_800x1280() {
     if let Some(fb_win) = prepared.fb_window() {
         fb_win.set_size(slint::PhysicalSize::new(800, 1280));
     }
-    render_refined_minimal_portrait(&prepared.screen, &root, &out_dir);
+    render_refined_minimal_portrait(&prepared.screen, &out_dir);
 }
 
-fn render_refined_minimal_portrait(w: &impl Screen, root: &Path, out_dir: &Path) {
+fn render_refined_minimal_portrait(w: &impl Screen, out_dir: &Path) {
     w.set_still(true);
     w.clear_sounds_fullbleed();
     w.set_night(false, "", false);
@@ -496,443 +436,21 @@ fn render_refined_minimal_portrait(w: &impl Screen, root: &Path, out_dir: &Path)
     w.set_page("home");
     w.set_state("home");
 
-    let sp = render_and_save_at_size(w, out_dir, "03c-clock-minimal-portrait.png", (800, 1280));
-    let bgp = pixel_at(&sp, 16, 16);
-    assert_eq!((bgp.r, bgp.g, bgp.b), (0, 0, 0));
-    assert!(count_bright_pixels(&sp, 180, 120, 620, 560, 160) > 4000);
-    // Verify centered Warm Ivory primary disc in portrait pill dock (y=1150..1226, x=400).
-    let mut min_x = usize::MAX;
-    let mut max_x = 0usize;
-    let slice = sp.as_slice();
-    for y in 1150..1226usize {
-        for x in 320..480usize {
-            let p = slice[y * 800 + x];
-            if is_warm_ivory_accent(p) {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-            }
-        }
-    }
-    assert!(min_x < max_x, "portrait dock primary disc missing");
-    assert!(((min_x + max_x) / 2).abs_diff(400) <= 3);
+    let idle = render_and_save_at_size(w, out_dir, "03c-clock-minimal-portrait.png", (800, 1280));
+    let bg = pixel_at(&idle, 16, 16);
+    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0));
+    assert!(count_bright_pixels(&idle, 180, 300, 620, 980, 160) > 4000);
+    assert_eq!(count_bright_pixels(&idle, 100, 1146, 700, 1280, 40), 0);
 
-    // Portrait calm (no cards) + Alfred stage-lower.
-    let alfred_dir = root.join("characters/alfred");
-    let alfred = character::load(&alfred_dir).expect("load alfred character");
-    let (idle_rel, idle_crop) = alfred.pose(State::Idle);
-    let alfred_idle =
-        load_pose(&alfred_dir.join(idle_rel), idle_crop, alfred.background).expect("idle pose");
-    w.set_character_background(Color::from_rgb_u8(0x03, 0x05, 0x0d));
-    w.set_pose(alfred_idle);
-    w.set_cards(&[]);
-    w.set_character_visible(true);
-    let spa = render_and_save_at_size(
-        w,
-        out_dir,
-        "03d-clock-minimal-portrait-alfred.png",
-        (800, 1280),
+    set_legacy_cast(w);
+    let legacy = w.window().take_snapshot().expect("portrait Clock with legacy cast");
+    assert!(idle.as_bytes() == legacy.as_bytes(), "legacy cast changed portrait Clock");
+    w.reveal_clock_controls();
+    let revealed = render_and_save_at_size(
+        w, out_dir, "03d-clock-portrait-controls.png", (800, 1280),
     );
-    let bgpa = pixel_at(&spa, 4, 4);
-    assert_eq!((bgpa.r, bgpa.g, bgpa.b), (0x03, 0x05, 0x0d));
-    assert!(count_bright_pixels(&spa, 200, 100, 600, 270, 160) > 2500);
-}
-
-fn render_gathering(w: &impl Screen) {
-    let root = repo_root();
-    let out = qa_output_dir(&root);
-    let (packs, ids) = match std::env::var("QUACK_GATHERING_IDS") {
-        Ok(ids) => (
-            std::env::var_os("QUACK_GATHERING_CHARACTERS_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| root.join("characters")),
-            ids,
-        ),
-        Err(_) => {
-            let packs = out.join("gathering-fixtures");
-            character_fixtures::install(&packs, &root.join("characters"));
-            (packs, "alex,sam,kid,pup".to_string())
-        }
-    };
-    let ids: Vec<String> = ids.split(',').map(String::from).collect();
-    assert_eq!(ids.len(), 4);
-    let cfg = PresenceConfig {
-        roles: ids.iter().cloned().zip([
-            MemberRole::Adult, MemberRole::Adult, MemberRole::Child, MemberRole::Pet,
-        ]).collect(),
-        heights: ids.iter().cloned().zip([180.0, 155.0, 105.0, 45.0]).collect(),
-        ..PresenceConfig::default()
-    };
-    let kits = discover_character_packs(&packs);
-    let roster = PresenceRoster::from_entities([], &kits, &cfg);
-    let members = roster.gathering_with_selection(false, &ids, &Default::default());
-    assert_eq!(members.len(), 4);
-
-    let mut loader = GatheringSpriteLoader::new(SPRITE_CACHE_BUDGET_BYTES).unwrap();
-    loader.request(&members);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !loader.all_ready(&members) && Instant::now() < deadline {
-        loader.poll();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let layout = |cast: &[GatheringMember]| {
-        layout_members_with_heights_in(
-            cast,
-            false,
-            State::Idle,
-            |member| Some(loader.peek(member).expect("decoded idle sprite").aspect()),
-            |member| cfg.heights.get(&member.slug).copied(),
-            |member| roster.kit_sleep_scale(&member.slug),
-        )
-    };
-    let slots = layout(&members);
-    let mut reversed_members = members.clone();
-    reversed_members.reverse();
-    let reversed_slots = layout(&reversed_members);
-    let adult_height = slots[0].height;
-    let clock_left = GATHERING_DESK_CX - COMPACT_CLOCK_WIDTH / 2;
-    assert!((1..=MAX_UNIT_HEIGHT).contains(&adult_height));
-    for ((member, slot), reversed_slot) in members.iter().zip(&slots).zip(reversed_slots.iter().rev()) {
-        let proportional_height = (adult_height as f32 * cfg.heights[&member.slug] / 180.0).round() as i32;
-        assert!(slot.height.abs_diff(proportional_height) <= 1, "non-proportional slot: {slot:?}");
-        assert!(slot.height.abs_diff(reversed_slot.height) <= 1, "depth order resized {slot:?}");
-        assert!(slot.x >= GATHERING_STAGE.x && slot.y >= GATHERING_STAGE.y);
-        assert!(slot.right() <= GATHERING_STAGE.right() && slot.bottom() <= GATHERING_STAGE.bottom());
-        assert!(slot.right() < clock_left, "slot reaches the Flip Clock: {slot:?}");
-    }
-    for (member, slot) in members.iter().zip(&slots) {
-        let sprite = loader.peek(member).expect("decoded idle sprite");
-        println!(
-            "{} sprite {}×{} px, drawn {}×{} px",
-            member.role.as_str(), sprite.width, sprite.height, slot.width, slot.height,
-        );
-    }
-    println!("Total sprite cache: {} bytes", loader.cached_bytes());
-    let sprites = members.iter().zip(slots).map(|(member, slot)| FamilySpriteView {
-        id: member.slug.clone(),
-        name: member.name.clone(),
-        image: loader.peek(member).expect("decoded idle sprite").image.clone(),
-        slot,
-        leaving: false,
-    }).collect::<Vec<_>>();
-
-    w.clear_sounds_fullbleed();
-    w.set_still(true);
-    w.set_night(false, "", false);
-    w.set_clock_face("flip");
-    w.set_clock("07:24");
-    w.set_state("home");
-    w.set_page("home");
-    w.set_cards(&[]);
-    w.set_weather(None);
-    w.set_music(None);
-    w.set_character_background(Color::from_rgb_u8(3, 5, 13));
-    w.set_character_visible(true);
-    w.set_family_stage(&sprites);
-    let daylight = render_and_save(w, &out, "group-4.png");
-    assert_eq!(sprites.iter().map(|sprite| sprite.slot.bottom()).max(), Some(GATHERING_STAGE.bottom()));
-
-    w.set_still(false);
-    slint::platform::update_timers_and_animations();
-    std::thread::sleep(Duration::from_millis(440));
-    slint::platform::update_timers_and_animations();
-    let previous = w.window().take_snapshot().expect("settled gathering frame");
-    let same_stage = |left, right| {
-        (GATHERING_STAGE.y as usize..GATHERING_STAGE.bottom() as usize).all(|y| {
-            (GATHERING_STAGE.x as usize..GATHERING_STAGE.right() as usize)
-                .all(|x| pixel_at(left, x, y) == pixel_at(right, x, y))
-        })
-    };
-    assert!(same_stage(&daylight, &previous), "cast moved without a stage cue");
-    let mut director = StageDirector::new(18, 40).unwrap();
-    let now = Instant::now();
-    director.sync(now, StageMood::Idle, &members, None);
-    let (solo, _) = director.trigger_heartbeat_now(now).expect("idle solo");
-    let motion = |director: &StageDirector, at| {
-        members.iter().enumerate().map(|(index, member)| {
-            (member.slug.clone(), director.member_motion(at, member, index), None)
-        }).collect::<Vec<_>>()
-    };
-    let sample_time = now + Duration::from_millis(200);
-    let idle_motion = motion(&director, sample_time);
-    for (id, sample, _) in &idle_motion {
-        assert_eq!(*sample != MemberMotion::default(), id == &solo);
-    }
-    w.update_family_motion(&idle_motion);
-    let animated = w.window().take_snapshot().expect("idle solo gathering frame");
-    assert!(!same_stage(&animated, &previous), "the idle solo did not render");
-
-    w.set_still(true);
-    director.sync(sample_time, StageMood::Dnd, &members, None);
-    assert!(director.active_solo().is_none(), "DND should stop the active solo");
-    w.update_family_motion(&motion(&director, sample_time));
-    w.set_dnd(true, "Focus · Do Not Disturb");
-    let dnd = render_and_save(w, &out, "group-4-dnd.png");
-    assert!(count_bright_pixels(&dnd, 714, 20, 1166, 56, 100) > 100);
-    assert!((0..800).all(|y| (0..624).all(|x| pixel_at(&dnd, x, y) == pixel_at(&daylight, x, y))));
-    w.set_dnd(false, "");
-
-    w.set_music(Some(&MusicView {
-        title: "Clair de lune".into(),
-        artist: "Debussy".into(),
-        album: String::new(),
-        source: "AirPlay".into(),
-    }));
-    let cover = load_rgba_png(&root.join("crates/spike-ui/fixtures/youtube/airplay-cover.png"));
-    w.set_music_cover(Some(cover), false);
-    w.set_page("airplay");
-    render_and_save(w, &out, "group-4-music.png");
-    w.set_music(None);
-    w.set_music_cover(None, false);
-    w.set_page("home");
-
-    w.set_still(false);
-    w.set_night(true, "07:00", true);
-    w.set_clock_face("night");
-    let night = render_and_save(w, &out, "group-4-night.png");
-    assert_eq!(count_bright_pixels(&night, 0, 0, 624, 800, 140), 0);
-    let bg = pixel_at(&daylight, 0, 0);
-    for y in 0..800 {
-        for x in 0..624 {
-            let day = pixel_at(&daylight, x, y);
-            let dim = pixel_at(&night, x, y);
-            for (day, dim, bg) in [(day.r, dim.r, bg.r), (day.g, dim.g, bg.g), (day.b, dim.b, bg.b)] {
-                let expected = (f32::from(day) * 0.42 + f32::from(bg) * 0.58).round() as u8;
-                assert!(dim.abs_diff(expected) <= 3, "Night overlap at ({x}, {y})");
-            }
-        }
-    }
-    std::thread::sleep(Duration::from_millis(220));
-    slint::platform::update_timers_and_animations();
-    let later = w.window().take_snapshot().expect("night frame");
-    assert!(night.as_slice() == later.as_slice(), "Night must remain still");
-
-    w.set_still(true);
-    w.set_night(false, "", false);
-    w.set_clock_face("flip");
-    w.set_pose(sprites[0].image.clone());
-    w.set_color_listening(Color::from_rgb_u8(0x28, 0xc8, 0xe6));
-    w.set_wave(&tapered_wave(55, 0.78));
-    w.set_state("listening");
-    let voice = render_and_save(w, &out, "group-4-listening.png");
-    w.set_family_stage(&[]);
-    let single = w.window().take_snapshot().expect("single listening character");
-    assert!(voice.as_slice() == single.as_slice(), "Voice must use the selected companion");
-}
-
-fn write_family_pose_png(path: &Path, width: u32, height: u32) {
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            // Pure #000000 matte background with a stylized obsidian-and-gold portrait silhouette.
-            let cx = width as f32 * 0.5;
-            let dx = x as f32 - cx;
-            let dy_head = y as f32 - height as f32 * 0.24;
-            let in_head = (dx * dx + dy_head * dy_head) <= (width as f32 * 0.13).powi(2);
-            let dy_body = y as f32 - height as f32 * 0.65;
-            let in_torso = y >= (height as f32 * 0.38) as u32
-                && y <= (height as f32 * 0.92) as u32
-                && (dx / (width as f32 * 0.24)).powi(2) + (dy_body / (height as f32 * 0.32)).powi(2)
-                    <= 1.0;
-            let on_collar = y >= (height as f32 * 0.37) as u32
-                && y <= (height as f32 * 0.42) as u32
-                && dx.abs() < width as f32 * 0.08;
-            let (r, g, b) = if on_collar {
-                (0xd4, 0xab, 0x63) // warm gold collar accent
-            } else if in_head {
-                (0xd9, 0xbe, 0xa0) // warm portrait tone
-            } else if in_torso {
-                (0x1c, 0x20, 0x2a) // quiet obsidian coat
-            } else {
-                (0x00, 0x00, 0x00) // exact #000000 matte background
-            };
-            let off = ((y * width + x) * 4) as usize;
-            pixels[off] = r;
-            pixels[off + 1] = g;
-            pixels[off + 2] = b;
-            pixels[off + 3] = 255;
-        }
-    }
-    let file = std::fs::File::create(path).expect("create family pose png");
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().expect("write family png header");
-    writer.write_image_data(&pixels).expect("write family png");
-}
-
-fn create_temp_family_character_pack(root: &Path) {
-    let dir = root.join("family-member");
-    let poses = dir.join("poses");
-    std::fs::create_dir_all(&poses).expect("create temp family poses dir");
-    std::fs::write(
-        dir.join("character.toml"),
-        r##"format = 1
-id = "family-member"
-name = "Riley"
-license = "CC0-1.0"
-authors = ["Project Quack"]
-languages = ["en"]
-wake_word = "Hey Quack"
-crop = [128, 0, 640, 800]
-mouth = [330, 170, 440, 230]
-
-[colors]
-background = "#000000"
-idle = "#d4ab63"
-listening = "#28c8e6"
-thinking = "#966ef0"
-speaking = "#f5aa3c"
-error = "#eb4646"
-
-[phrases.en]
-idle = "Say \"Hey Quack\""
-listening = "I'm listening…"
-thinking = "Thinking…"
-error = "I didn't catch that"
-offline = "Offline"
-"##,
-    )
-    .expect("write family character.toml");
-
-    for state in ["idle", "listening", "thinking", "speaking", "error"] {
-        write_family_pose_png(&poses.join(format!("{state}.png")), 768, 800);
-    }
-}
-
-fn verify_dynamic_family_character_switching<S: Screen>(w: &S) {
-    let root = repo_root();
-    let out_dir = qa_output_dir(&root);
-    let tmp_chars = std::env::temp_dir().join(format!("quack-family-switch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_chars);
-    create_temp_family_character_pack(&tmp_chars);
-
-    // Discovery sees both the built-in Alfred pack (#03050d) and the family pack (#000000).
-    let discovered_tmp = discover_character_packs(&tmp_chars);
-    assert_eq!(discovered_tmp.len(), 1);
-    assert_eq!(discovered_tmp[0].id, "family-member");
-    assert_eq!(discovered_tmp[0].background, Rgb(0, 0, 0));
-
-    let mut switcher =
-        CharacterSwitcher::new(vec![root.join("characters"), tmp_chars.clone()]).expect("switcher");
-    assert_eq!(
-        switcher.active_decoded_bytes(),
-        0,
-        "characters start off with zero decoded bitmaps in RAM"
-    );
-
-    // Prepare daytime Flip Clock home screen.
-    w.clear_sounds_fullbleed();
-    w.set_still(true);
-    w.set_night(false, "", false);
-    w.set_clock("07:24");
-    w.set_clock_face("flip");
-    w.set_page("home");
-    w.set_state("home");
-    w.set_character_visible(false);
-
-    // 1. Live switch to Alfred (#03050d) off the UI thread.
-    switcher
-        .request_switch(w, "alfred", "en")
-        .expect("queue alfred");
-    let loaded_id = switcher
-        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("apply alfred");
-    assert_eq!(loaded_id, "alfred");
-    assert_eq!(switcher.active_id(), Some("alfred"));
-    assert_eq!(switcher.active_background(), Some(Rgb(0x03, 0x05, 0x0d)));
-    let alfred_bytes = switcher.active_decoded_bytes();
-    assert!(alfred_bytes > 0, "alfred bitmaps decoded");
-    assert_eq!(w.get_character_id(), "alfred");
-
-    // While character_visible == false, window stays pure #000000 even with Alfred loaded.
-    let snap_off = w.window().take_snapshot().expect("snapshot off");
-    let bg_off = pixel_at(&snap_off, 4, 4);
-    assert_eq!((bg_off.r, bg_off.g, bg_off.b), (0, 0, 0));
-
-    // Show Alfred: window switches seamlessly to #03050d.
-    w.set_character_visible(true);
-    let snap_alfred = w.window().take_snapshot().expect("snapshot alfred");
-    let bg_alfred = pixel_at(&snap_alfred, 4, 4);
-    assert_eq!((bg_alfred.r, bg_alfred.g, bg_alfred.b), (0x03, 0x05, 0x0d));
-
-    // 2. Live switch to family-member (#000000): decode-first keeps Alfred visible with ZERO
-    // blank flash while family-member decodes off the UI thread.
-    switcher
-        .request_switch(w, "family-member", "en")
-        .expect("queue family-member");
-    assert_eq!(
-        switcher.active_id(),
-        Some("alfred"),
-        "outgoing character must remain visible while incoming pack decodes off-thread"
-    );
-    assert_eq!(switcher.active_decoded_bytes(), alfred_bytes);
-
-    let loaded_family = switcher
-        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("apply family-member");
-    assert_eq!(loaded_family, "family-member");
-    assert_eq!(switcher.active_id(), Some("family-member"));
-    assert_eq!(switcher.active_background(), Some(Rgb(0, 0, 0)));
-    assert_eq!(w.get_character_id(), "family-member");
-    assert!(
-        switcher.is_transitioning(),
-        "300ms crossfade holds outgoing pose until transition completes"
-    );
-    assert_eq!(switcher.outgoing_decoded_bytes(), alfred_bytes);
-
-    // Finish the 300ms transition: outgoing Alfred bitmaps are evicted immediately -> flat 1-Pack RAM.
-    switcher.finish_transition(w);
-    assert!(!switcher.is_transitioning());
-    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
-    assert_eq!(switcher.last_evicted_id(), Some("alfred"));
-    assert_eq!(switcher.evicted_count(), 1);
-    let family_bytes = switcher.active_decoded_bytes();
-    assert!(family_bytes > 0 && family_bytes < alfred_bytes * 2);
-
-    // Render 1280x800 headless screenshot with family-member on pure #000000 (zero seam!).
-    let s14 = render_and_save(w, &out_dir, "14-character-switch-family.png");
-    let bg_family = pixel_at(&s14, 4, 4);
-    assert_eq!(
-        (bg_family.r, bg_family.g, bg_family.b),
-        (0, 0, 0),
-        "family-member pure-black background must render seamlessly as #000000"
-    );
-    assert!(
-        count_bright_pixels(&s14, 80, 100, 380, 720, 80) > 1500,
-        "family-member portrait should be visibly painted stage-left"
-    );
-    assert!(find_primary_dock_disc_center_x(&s14).abs_diff(840) <= 3);
-
-    // 3. Switch live BACK to Alfred (#03050d): decode-first, crossfade, then post-transition eviction.
-    switcher
-        .request_switch(w, "alfred", "en")
-        .expect("queue alfred again");
-    assert_eq!(switcher.active_id(), Some("family-member"));
-
-    switcher
-        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("re-apply alfred");
-    assert_eq!(switcher.active_id(), Some("alfred"));
-    assert_eq!(switcher.active_background(), Some(Rgb(0x03, 0x05, 0x0d)));
-    assert_eq!(switcher.outgoing_decoded_bytes(), family_bytes);
-
-    switcher.finish_transition(w);
-    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
-    assert_eq!(switcher.last_evicted_id(), Some("family-member"));
-    assert_eq!(switcher.evicted_count(), 2);
-    assert_eq!(switcher.active_decoded_bytes(), alfred_bytes);
-
-    let snap_back = w.window().take_snapshot().expect("snapshot back to alfred");
-    let bg_back = pixel_at(&snap_back, 4, 4);
-    assert_eq!((bg_back.r, bg_back.g, bg_back.b), (0x03, 0x05, 0x0d));
-
-    // Toggling characters OFF evicts the remaining active character too (0 bytes in RAM).
-    switcher.evict_active(w);
-    assert_eq!(switcher.active_decoded_bytes(), 0);
-    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
-    assert_eq!(switcher.last_evicted_id(), Some("alfred"));
-
-    let _ = std::fs::remove_dir_all(&tmp_chars);
+    assert_dock_centered(&revealed);
+    clear_legacy_cast(w);
 }
 
 fn load_thumb_320x200(path: &Path) -> Image {
@@ -1056,165 +574,17 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
     );
 }
 
-fn render_family_props_and_character_library<S: Screen>(w: &S) {
-    let root = repo_root();
-    let chars_root = qa_output_dir(&root).join("character-fixtures");
-    character_fixtures::install(&chars_root, &root.join("characters"));
-    let out_dir = qa_output_dir(&root);
-
-    // 1. Discover all 5 fixture character kits: alfred, alex, sam, pup, kid.
-    let discovered = discover_character_packs(&chars_root);
-    for expected in ["alfred", "alex", "sam", "pup", "kid"] {
-        assert!(
-            discovered.iter().any(|p| p.id == expected),
-            "expected installed kit '{expected}' in {}",
-            chars_root.display()
-        );
-    }
-
-    // Verify per-state crop_override is respected (e.g., kid offline/sleeping vs idle).
-    let kid = character::load(&chars_root.join("kid")).expect("load kid");
-    let (_, kid_idle_crop) = kid.pose(State::Idle);
-    let (_, kid_offline_crop) = kid.pose(State::Offline);
-    assert_ne!(
-        kid_idle_crop, kid_offline_crop,
-        "kid crop_override must yield distinct offline crop"
-    );
-
-    // 2. Live switch to fixture kit `alex` and render with unified x=840 Flip Clock right column
-    // -> 16-character-family-props.png.
-    let mut switcher = CharacterSwitcher::new(vec![chars_root.clone()]).expect("switcher");
-    switcher
-        .request_switch(w, "alex", "en")
-        .expect("switch to alex");
-    let loaded = switcher
-        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("apply alex");
-    assert_eq!(loaded, "alex");
-    assert!(switcher.is_fully_hydrated());
-    assert_eq!(switcher.active_accent(), Some(Rgb(0x6b, 0x8e, 0x7b)));
-    switcher.finish_transition(w);
-
-    w.clear_sounds_fullbleed();
-    w.set_still(true);
-    w.set_night(false, "", false);
-    w.set_clock("07:24");
-    w.set_date("Tuesday 24 November");
-    w.set_weather(Some(("partlycloudy", "Partly cloudy", "21°")));
-    w.set_clock_face("flip");
-    w.set_cards(&[CardView {
-        kind: "timer",
-        title: "Pasta".into(),
-        text: String::new(),
-        left: "04:12".into(),
-        remaining: 0.68,
-        paused: false,
-    }]);
-    w.set_music(Some(&MusicView {
-        title: "Clair de lune".into(),
-        artist: "Debussy".into(),
-        album: String::new(),
-        source: "AirPlay".into(),
-    }));
-    w.set_music_cover(None, false);
-    w.set_dnd(false, "");
-    w.set_character_visible(true);
-    w.set_state("home");
-    w.set_page("home");
-
-    let s16 = render_and_save(w, &out_dir, "16-character-family-props.png");
-    let bg16 = pixel_at(&s16, 4, 4);
-    assert_eq!((bg16.r, bg16.g, bg16.b), (0x03, 0x05, 0x0d));
-    assert!(find_primary_dock_disc_center_x_in(&s16, 520, 1280).abs_diff(840) <= 3);
-    assert!(
-        count_bright_pixels(&s16, 120, 180, 340, 720, 45) > 10_000,
-        "alex pose should render cleanly on stage-left"
-    );
-
-    // Switch live to `sam`, finish transition, and verify old `alex` evicted cleanly.
-    switcher
-        .request_switch(w, "sam", "en")
-        .expect("switch to sam");
-    switcher
-        .wait_and_apply(w, State::Idle, Duration::from_secs(10))
-        .expect("apply sam");
-    assert!(switcher.is_fully_hydrated());
-    assert_eq!(switcher.active_accent(), Some(Rgb(0x8b, 0x7a, 0xa8)));
-    switcher.finish_transition(w);
-    assert_eq!(switcher.outgoing_decoded_bytes(), 0);
-    assert_eq!(switcher.last_evicted_id(), Some("alex"));
-
-    // Clean up music state before rendering Character Library.
-    w.set_music(None);
-
-    // 3. Render Character Library (pure #000000, character stage OFF) showing all 5 fixture kits
-    // with compact downscaled portrait thumbnails (NOT 1024x1024), active gold ring, and toggles.
-    let order = ["alfred", "alex", "sam", "pup", "kid"];
-    let mut tiles = Vec::with_capacity(order.len());
-    for id in order {
-        let pack = discovered
-            .iter()
-            .find(|p| p.id == id)
-            .unwrap_or_else(|| panic!("missing pack {id}"));
-        let thumb = load_portrait_thumbnail(pack, 204, 280).expect("load portrait thumbnail");
-        let sz = thumb.size();
-        assert!(
-            sz.width <= 204 && sz.height <= 280,
-            "character library thumbnail for {id} must be compact (got {}x{})",
-            sz.width,
-            sz.height
-        );
-        tiles.push(CharacterTileView {
-            id: pack.id.clone(),
-            name: pack.name.clone(),
-            bg: Color::from_rgb_u8(pack.background.0, pack.background.1, pack.background.2),
-            thumb,
-            active: pack.id == "alex",
-            enabled: pack.id != "kid",
-            ..Default::default()
-        });
-    }
-
-    w.set_character_library_tiles(&tiles);
-    w.set_character_ready_text("New kit ready · Kid");
-    w.set_character_visible(true); // Prove Character Library NEVER shows stage-left character!
-    w.set_state("home");
-    w.set_page("character-library");
-
-    let s17 = render_and_save(w, &out_dir, "17-character-library.png");
-    let bg17 = pixel_at(&s17, 16, 200);
-    assert_eq!(
-        (bg17.r, bg17.g, bg17.b),
-        (0, 0, 0),
-        "Character Library must render on pure #000000 with character stage OFF"
-    );
-    assert!(
-        count_bright_pixels(&s17, 90, 148, 1190, 560, 80) > 15_000,
-        "Character Library must visibly render all 5 portrait cards"
-    );
-    assert_eq!(
-        count_bright_pixels(&s17, 300, 772, 980, 798, 40),
-        0,
-        "Character Library bottom safe-area margin (y=772..798) must remain clean dark"
-    );
-
-    switcher.evict_active(w);
-    assert_eq!(switcher.active_decoded_bytes(), 0);
-}
-
-fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
+fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
     let root = repo_root();
     let out_dir = qa_output_dir(&root);
-    let chars_root = qa_output_dir(&root).join("character-fixtures");
-    character_fixtures::install(&chars_root, &root.join("characters"));
     let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
 
-    let running_grandma = JobCardView {
-        id: "job-char-grandma".into(),
-        kind: "character.create".into(),
-        label: "Creating “Grandma”".into(),
+    let running_whale = JobCardView {
+        id: "job-sound-whale".into(),
+        kind: "sounds.create".into(),
+        label: "Creating whale sound".into(),
         status: "running".into(),
-        stage: "Pose 4/8".into(),
+        stage: "Preparing sound".into(),
         progress: 0.50,
         action_label: String::new(),
         error: String::new(),
@@ -1251,16 +621,17 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     w.set_clock_face("flip");
     w.set_cards(&[]);
     w.set_jobs_sheet_open(false);
-    w.set_jobs(&[running_grandma.clone(), ready_duck_cave.clone()]);
+    w.set_jobs(&[running_whale.clone(), ready_duck_cave.clone()]);
     w.set_state("home");
     w.set_page("home");
 
+    w.reveal_clock_controls();
     let s18 = render_and_save(w, &out_dir, "18-clock-jobs-progress.png");
     let bg18 = pixel_at(&s18, 16, 16);
     assert_eq!((bg18.r, bg18.g, bg18.b), (0, 0, 0));
-    assert!(find_primary_dock_disc_center_x(&s18).abs_diff(640) <= 3);
+    assert_dock_centered(&s18);
     assert!(
-        count_bright_pixels(&s18, 320, 412, 960, 595, 110) > 1800,
+        count_bright_pixels(&s18, 320, 446, 960, 648, 110) > 1800,
         "Running and Ready job cards must render crisply in Clock stack"
     );
     assert_eq!(
@@ -1282,7 +653,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     );
 
     // 20. 20-jobs-sheet-overlay.png (Mint Background tasks overlay sheet: Running, Ready, Failed)
-    w.set_jobs(&[running_grandma, ready_duck_cave, failed_spaceship]);
+    w.set_jobs(&[running_whale, ready_duck_cave, failed_spaceship]);
     w.set_jobs_sheet_open(true);
     let s20 = render_and_save(w, &out_dir, "20-jobs-sheet-overlay.png");
     assert!(
@@ -1292,84 +663,7 @@ fn render_jobs_progress_and_reactive_generating_tiles<S: Screen>(w: &S) {
     w.set_jobs_sheet_open(false);
     w.set_jobs(&[]);
 
-    // 21. 21-character-library-generating.png + reactive in-place VecModel upsert verification
-    let discovered = discover_character_packs(&chars_root);
-    let mut char_tiles = Vec::new();
-    for id in ["alfred", "alex", "sam", "pup"] {
-        let pack = discovered
-            .iter()
-            .find(|p| p.id == id)
-            .unwrap_or_else(|| panic!("missing pack {id}"));
-        let thumb = load_portrait_thumbnail(pack, 204, 280).expect("load thumb");
-        char_tiles.push(CharacterTileView {
-            id: pack.id.clone(),
-            name: pack.name.clone(),
-            bg: Color::from_rgb_u8(pack.background.0, pack.background.1, pack.background.2),
-            thumb,
-            active: pack.id == "alex",
-            enabled: true,
-            ..Default::default()
-        });
-    }
-    w.set_character_library_tiles(&char_tiles);
-    w.set_character_ready_text("");
-    assert_eq!(w.character_tile_count(), 4);
-
-    // Append an in-place generating card for "Grandma" (Pose 4/8, 50%).
-    let gen_idx = w.upsert_character_tile(CharacterTileView {
-        id: "grandma".into(),
-        name: "Grandma".into(),
-        bg: Color::from_rgb_u8(0x03, 0x05, 0x0d),
-        thumb: Image::default(),
-        active: false,
-        enabled: true,
-        family_group_included: false,
-        generating: true,
-        stage: "Pose 4/8".into(),
-        progress: 0.50,
-        just_settled: false,
-        ..Default::default()
-    });
-    assert_eq!(gen_idx, 4);
-    assert_eq!(w.character_tile_count(), 5);
-
-    w.set_page("character-library");
-    let s21 = render_and_save(w, &out_dir, "21-character-library-generating.png");
-    let bg21 = pixel_at(&s21, 16, 200);
-    assert_eq!((bg21.r, bg21.g, bg21.b), (0, 0, 0));
-    assert!(
-        count_bright_pixels(&s21, 980, 200, 1190, 500, 110) > 400,
-        "In-place generating card ('Grandma · Pose 4/8') must be visibly rendered in slot 5"
-    );
-
-    // Simulate off-UI-thread thumbnail decode completing -> in-place VecModel::set_row_data morph!
-    let kid_pack = discovered.iter().find(|p| p.id == "kid").unwrap();
-    let settled_thumb = load_portrait_thumbnail(kid_pack, 204, 280).expect("decode thumb");
-    let settled_idx = w.upsert_character_tile(CharacterTileView {
-        id: "grandma".into(),
-        name: "Grandma".into(),
-        bg: Color::from_rgb_u8(0x03, 0x05, 0x0d),
-        thumb: settled_thumb,
-        active: false,
-        enabled: true,
-        family_group_included: true,
-        generating: false,
-        stage: String::new(),
-        progress: 1.0,
-        just_settled: true,
-        ..Default::default()
-    });
-    assert_eq!(
-        settled_idx, gen_idx,
-        "in-place upsert must update the exact same grid index without model replacement"
-    );
-    assert_eq!(
-        w.character_tile_count(),
-        5,
-        "in-place upsert must preserve exact row count with zero duplicates"
-    );
-
-    // Also verify identical in-place reactive upsert lifecycle on Sounds Grid Library!
+    // Verify in-place reactive upserts for queued Sound Packs.
     let initial_sound_count = w.sounds_tile_count();
     let sound_gen_idx = w.upsert_sounds_tile(SoundPackTileView {
         id: "cave-echo-duck".into(),
@@ -1728,7 +1022,6 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     // 26. 26-quack-settings.png (Two-column Mint obsidian Settings + LevelBar + Atomic Undo)
     w.set_character_name("Alfred");
     w.set_quack_settings(&QuackSettingsView {
-        presence_auto_sync: true,
         clock_face: "flip".into(),
         apps_layout: "carousel".into(),
         speech_pace: "normal".into(),
@@ -1774,12 +1067,13 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_calendar_glance(true, "Pediatrician", "Tomorrow 09:30");
     w.set_page("home");
     w.set_state("home");
+    w.reveal_clock_controls();
     let s27 = render_and_save(w, &out_dir, "27-clock-calendar-glance.png");
     let bg27 = pixel_at(&s27, 16, 16);
     assert_eq!((bg27.r, bg27.g, bg27.b), (0, 0, 0), "Clock calendar glance bg must be #000000");
-    assert!(find_primary_dock_disc_center_x(&s27).abs_diff(640) <= 3);
+    assert_dock_centered(&s27);
     assert!(
-        count_bright_pixels(&s27, 320, 412, 960, 492, 110) > 800,
+        count_bright_pixels(&s27, 320, 545, 960, 650, 110) > 800,
         "Calendar next-event glance card must render crisply in Clock stack"
     );
     assert_eq!(count_bright_pixels(&s27, 300, 772, 980, 798, 40), 0);
@@ -1788,7 +1082,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_night(true, "07:00", true);
     let s27_night = w.window().take_snapshot().expect("night calendar glance check");
     assert_eq!(
-        count_bright_pixels(&s27_night, 320, 412, 960, 492, 100),
+        count_bright_pixels(&s27_night, 320, 545, 960, 650, 100),
         0,
         "Calendar glance must be completely absent in Night mode"
     );
@@ -2048,6 +1342,64 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
 }
 
 #[test]
+fn render_first_live_flip_rollover_in_both_orientations() {
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+        prepared
+            .fb_window()
+            .expect("software window")
+            .set_size(slint::PhysicalSize::new(width, height));
+        let w = &prepared.screen;
+        let sample = || {
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot().expect("live Flip frame")
+        };
+        let sample_after = |start: Instant, elapsed| {
+            while start.elapsed() < Duration::from_millis(elapsed) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            sample()
+        };
+        w.set_still(false);
+        w.set_page("home");
+        w.set_state("home");
+        w.set_clock("07:24");
+        w.set_clock_face("flip");
+        let _ = sample();
+        let mut before = sample_after(Instant::now(), 500);
+        assert_eq!((before.width(), before.height()), (width, height));
+
+        for minute in ["07:25", "07:26"] {
+            w.set_clock(minute);
+            let start = Instant::now();
+            let mut frames: Vec<_> = [0, 40, 100, 180, 260, 340, 520]
+                .into_iter()
+                .map(|elapsed| sample_after(start, elapsed))
+                .collect();
+
+            let settled = frames.pop().unwrap();
+            assert!(
+                before.as_bytes() != settled.as_bytes(),
+                "{width}×{height} clock did not update to {minute}"
+            );
+            let intermediates: Vec<_> = frames
+                .iter()
+                .filter(|frame| {
+                    frame.as_bytes() != before.as_bytes()
+                        && frame.as_bytes() != settled.as_bytes()
+                })
+                .collect();
+            assert!(
+                intermediates.windows(2).any(|pair| pair[0].as_bytes() != pair[1].as_bytes()),
+                "{width}×{height} rollover to {minute} must produce distinct live flip frames"
+            );
+            before = settled;
+        }
+    }
+}
+
+#[test]
 fn render_flip_card_transition_frames() {
     let root = repo_root();
     let out_dir = qa_output_dir(&root);
@@ -2078,11 +1430,11 @@ fn render_flip_frames(w: &impl Screen, out_dir: &Path) {
         frames.push(snap);
     }
 
-    // Build a 5-panel horizontal cropped contact strip of the Flip Clock region (x=340..940, y=130..400).
-    let crop_x = 340usize;
-    let crop_y = 130usize;
-    let crop_w = 600usize;
-    let crop_h = 270usize;
+    // Build a contact strip across the full-size resting Flip Clock.
+    let crop_x = 52usize;
+    let crop_y = 140usize;
+    let crop_w = 1176usize;
+    let crop_h = 520usize;
     let gap = 8usize;
     let strip_w = crop_w * key_ts.len() + gap * (key_ts.len() - 1);
     let mut strip = vec![0u8; strip_w * crop_h * 4];
@@ -2120,12 +1472,12 @@ fn render_flip_frames(w: &impl Screen, out_dir: &Path) {
 
     let count_diff_minutes_tile =
         |a: &SharedPixelBuffer<Rgba8Pixel>, b: &SharedPixelBuffer<Rgba8Pixel>, min_delta: u8| -> usize {
-            // Right tile (minutes) in unstacked landscape 1280x800: x=658..906, y=152..380.
+            // Minutes tile in the full-size landscape presentation.
             let sa = a.as_slice();
             let sb = b.as_slice();
             let mut changed = 0usize;
-            for y in 152..380usize {
-                for x in 658..906usize {
+            for y in 140..660usize {
+                for x in 658..1228usize {
                     let pa = sa[y * 1280 + x];
                     let pb = sb[y * 1280 + x];
                     if pa.r.abs_diff(pb.r) >= min_delta

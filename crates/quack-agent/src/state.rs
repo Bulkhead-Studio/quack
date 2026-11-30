@@ -24,6 +24,7 @@ pub enum ClockFace {
     MintLight,
     Analog,
     Night,
+    Eyes,
 }
 
 impl ClockFace {
@@ -33,6 +34,7 @@ impl ClockFace {
             Self::MintLight => "mint_light",
             Self::Analog => "analog",
             Self::Night => "night",
+            Self::Eyes => "eyes",
         }
     }
 
@@ -42,6 +44,7 @@ impl ClockFace {
             "mint_light" | "mint" | "minimal" => Some(Self::MintLight),
             "analog" => Some(Self::Analog),
             "night" => Some(Self::Night),
+            "eyes" => Some(Self::Eyes),
             _ => None,
         }
     }

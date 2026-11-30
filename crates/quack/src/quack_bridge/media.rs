@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Sound library, character/sound thumbnail decoding, music/lyrics, cameras, and YouTube projection.
+//! Sound library and thumbnail decoding, music/lyrics, cameras, and YouTube projection.
 
 use super::*;
 
@@ -43,37 +43,16 @@ impl QuackApplianceController {
 }
 
 impl QuackUiDriver {
-    pub(super) fn load_library_assets(&mut self, page: &str) {
-        let characters = page == "character-library";
-        let catalog = Arc::clone(&self.controller.runtime().ctx.characters);
-        let root = self.controller.characters_dir().to_owned();
+    pub(super) fn load_sound_library_assets(&mut self) {
         let packs_dir = self.controller.packs_dir().to_owned();
         let sounds = Arc::clone(&self.controller.runtime().ctx.sounds);
-        let presence_cfg = self.controller.presence_config.clone();
         let ui_dirty = self.controller.ui_dirty.clone();
-        let cached: std::collections::HashSet<_> = if characters {
-            self.char_thumbs.keys().cloned().collect()
-        } else {
-            self.sound_thumbs.keys().cloned().collect()
-        };
+        let cached = self.sound_thumbs.keys().cloned().collect();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.asset_rx = Some(rx);
         self.controller.tokio_handle().spawn_blocking(move || {
-            let (character_packs, thumbnails) = if characters {
-                catalog.refresh();
-                let packs = discover_character_packs(&root);
-                let images = decode_character_thumbnails(&packs, &cached, &presence_cfg);
-                (Some(packs), images)
-            } else {
-                let images =
-                    decode_sound_thumbnails(sounds.list_packs(), &packs_dir, &cached);
-                (None, images)
-            };
-            let _ = tx.send(LibraryAssets {
-                characters,
-                character_packs,
-                thumbnails,
-            });
+            let thumbnails = decode_sound_thumbnails(sounds.list_packs(), &packs_dir, &cached);
+            let _ = tx.send(thumbnails);
             ui_dirty.mark();
         });
     }
@@ -88,46 +67,12 @@ impl QuackUiDriver {
         {
             return;
         }
-        let need_chars = self.char_thumbs.is_empty();
-        let need_sounds = self.sound_thumbs.is_empty();
         self.thumb_prewarm_started = true;
-        if !need_chars && !need_sounds {
-            return;
+        if self.sound_thumbs.is_empty() {
+            let revision = self.controller.runtime.ctx.sounds.packs_revision();
+            self.load_sound_library_assets();
+            self.sound_assets_revision = Some(revision);
         }
-        let char_packs = if need_chars {
-            self.controller.discovered_character_packs()
-        } else {
-            Vec::new()
-        };
-        let cached_chars: std::collections::HashSet<_> =
-            self.char_thumbs.keys().cloned().collect();
-        let cached_sounds: std::collections::HashSet<_> =
-            self.sound_thumbs.keys().cloned().collect();
-        let packs_dir = self.controller.packs_dir().to_owned();
-        let sounds = Arc::clone(&self.controller.runtime().ctx.sounds);
-        let presence_cfg = self.controller.presence_config.clone();
-        let ui_dirty = self.controller.ui_dirty.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.thumb_prewarm_rx = Some(rx);
-        self.controller.tokio_handle().spawn_blocking(move || {
-            let char_thumbnails = if need_chars && !char_packs.is_empty() {
-                decode_character_thumbnails(&char_packs, &cached_chars, &presence_cfg)
-            } else {
-                Vec::new()
-            };
-            let sound_revision = sounds.packs_revision();
-            let sound_thumbnails = if need_sounds {
-                decode_sound_thumbnails(sounds.list_packs(), &packs_dir, &cached_sounds)
-            } else {
-                Vec::new()
-            };
-            let _ = tx.send(ThumbPrewarmResult {
-                char_thumbnails,
-                sound_thumbnails,
-                sound_revision,
-            });
-            ui_dirty.mark();
-        });
     }
 
     pub(super) fn project_sound_library_if_changed(&mut self, screen: &impl Screen) {
@@ -149,7 +94,7 @@ impl QuackUiDriver {
             self.sound_library_projection = Some(projection);
         }
         if self.sound_assets_revision != Some(revision) && self.asset_rx.is_none() {
-            self.load_library_assets("sounds-library");
+            self.load_sound_library_assets();
             self.sound_assets_revision = Some(revision);
         }
     }
@@ -284,7 +229,7 @@ impl QuackUiDriver {
                 });
                 screen.set_page("cameras");
             } else if screen.get_page() == "cameras" {
-                screen.set_page("apps");
+                screen.camera_wall_closed();
             }
         }
         #[cfg(target_os = "linux")]
@@ -457,35 +402,6 @@ impl QuackUiDriver {
     }
 }
 
-pub(super) struct LibraryAssets {
-    pub(super) characters: bool,
-    pub(super) character_packs: Option<Vec<crate::ui::character_switch::CharacterPackMeta>>,
-    pub(super) thumbnails: Vec<(String, DecodedRgba)>,
-}
-
-pub(super) struct ThumbPrewarmResult {
-    pub(super) char_thumbnails: Vec<(String, DecodedRgba)>,
-    pub(super) sound_thumbnails: Vec<(String, DecodedRgba)>,
-    pub(super) sound_revision: u64,
-}
-
-pub(super) fn decode_character_thumbnails(
-    packs: &[CharacterPackMeta],
-    cached: &std::collections::HashSet<String>,
-    presence_cfg: &PresenceConfig,
-) -> Vec<(String, DecodedRgba)> {
-    packs
-        .iter()
-        .filter(|pack| !cached.contains(&pack.id))
-        .filter_map(|pack| {
-            let scale = presence_cfg.role_for_kit(&pack.id).card_portrait_scale();
-            crate::ui::character_switch::decode_portrait_thumbnail_scaled(pack, 220, 260, scale)
-                .ok()
-                .map(|image| (pack.id.clone(), image))
-        })
-        .collect()
-}
-
 pub(super) fn decode_sound_thumbnails(
     packs: Vec<SoundPackEntry>,
     packs_dir: &Path,
@@ -529,16 +445,6 @@ pub(super) fn fmt_mmss(secs: u64) -> String {
     format!("{mins:02}:{rem:02}")
 }
 
-pub(super) fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    let clean = hex.trim().trim_start_matches('#');
-    if clean.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
-    Some((r, g, b))
-}
 
 // The two supported stances share a 1280px physical edge. Keep enough artwork
 // for it without retaining the source-sized RGBA in Slint and the GPU.

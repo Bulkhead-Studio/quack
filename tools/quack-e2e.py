@@ -79,6 +79,135 @@ class McpClient:
         return structured
 
 
+def run_shell_gesture_checks(client, dispatch, check, grab, record_clip):
+    def touch(action, **kwargs):
+        client.call("qa.act", action=action, dispatch=dispatch, settle_ms=320, **kwargs)
+
+    def swipe(start, end):
+        touch("swipe", points=[start, end], duration_ms=260)
+
+    try:
+        for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
+            width, height = size
+            client.call("display.orientation_set", mode=orientation)
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", portrait=orientation == "portrait",
+                        settled=True, timeout_ms=4000)
+            touch("tap", x=width // 2, y=height // 2)
+            touch("tap", label="Apps")
+            client.call("qa.wait_for", page="apps", timeout_ms=3000)
+            touch("tap", label="Settings")
+            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+
+            def observe(step, page, control_open=False):
+                snap = client.call("qa.snapshot")
+                check(f"01-shell-{orientation}-{step}",
+                      snap["page"] == page and snap["control_open"] == control_open,
+                      f"page={snap['page']} tray={snap['control_open']} expected={page}/{control_open}")
+
+            def back():
+                swipe([32, height // 2], [240, height // 2])
+
+            record_clip(f"01-shell-back-{orientation}", f"Settings back to Apps · {orientation}",
+                        back, fps=24, max_frames=24,
+                        filmstrip_name=f"01-shell-back-{orientation}-filmstrip.png")
+            observe("back-to-source", "apps")
+            grab(f"01-shell-apps-source-{orientation}", annotate=False, expected_size=size)
+
+            swipe([width - 32, height // 2], [width - 240, height // 2 + 260])
+            observe("diagonal-keeps-source", "apps")
+            swipe([width - 32, height // 2], [width - 240, height // 2])
+            observe("forward", "quack-settings")
+            swipe([32, 26], [32, 240])
+            observe("tray-down", "quack-settings", True)
+            swipe([width // 2, height - 32], [width // 2, height - 240])
+            observe("tray-dismiss", "quack-settings")
+            swipe([width // 2, height - 32], [width // 2, height - 240])
+            observe("clock-up", "home")
+            swipe([width // 2, height - 32], [width // 2, height - 240])
+            observe("clock-up-no-op", "home")
+    finally:
+        client.call("display.orientation_set", mode="landscape")
+        client.call("app.open", app="clock")
+        client.call("qa.wait_for", page="home", portrait=False, timeout_ms=4000)
+
+
+def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_timer):
+    settings = client.call("settings.get")["settings"]
+    timer_id = None
+    dock = {"Talk", "Apps", "Home"}
+    label = "Clock test timer"
+    try:
+        if seed_timer:
+            timer_id = client.call("timer.set", label=label, duration_secs=180)["timer"]["id"]
+        for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
+            width, height = size
+            client.call("display.orientation_set", mode=orientation)
+            client.call("settings.patch", clock_face="flip")
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
+
+            def tree():
+                return client.call("qa.ui_tree")["elements"]
+
+            def labels(elements):
+                return {e.get("label") for e in elements}
+
+            # Bottom-edge up dismisses the controls even if a previous workflow left them open.
+            def dismiss():
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[width // 2, height - 6], [width // 2, height - 220]],
+                            duration_ms=220, settle_ms=300)
+
+            def reveal():
+                client.call("qa.act", action="tap", dispatch=dispatch,
+                            x=width // 2, y=height // 2, settle_ms=320)
+
+            dismiss()
+            elements = tree()
+            idle = labels(elements)
+            face = next((e for e in elements if e.get("type") == "QuackFlipClock"), {})
+            bounds = face.get("bounds", [0, 0, 0, 0])
+            check(f"clock-flip-idle-{orientation}", not (dock & idle) and label not in idle
+                  and bounds[2] >= width * 0.85 and bounds[3] >= height * 0.62,
+                  f"face={bounds}, visible dock={sorted(dock & idle)}")
+            grab(f"clock-flip-idle-{orientation}", annotate=False, expected_size=size)
+            record_clip(f"clock-reveal-{orientation}", f"Clock control reveal · {orientation}", reveal,
+                        fps=18, max_frames=16, filmstrip_name=f"clock-reveal-{orientation}-filmstrip.png")
+            shown = labels(tree())
+            check(f"clock-reveal-{orientation}", dock <= shown and "Sounds" not in shown
+                  and "Near" not in shown and (not seed_timer or label in shown),
+                  f"dock={sorted(dock & shown)}, timer={label in shown}")
+            grab(f"clock-flip-revealed-{orientation}", annotate=False, expected_size=size)
+
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3500)
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Eyes", settle_ms=300)
+            selected = client.call("settings.get")["settings"]["clock_face"]
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", settled=True, timeout_ms=3500)
+            dismiss()
+            check(f"clock-eyes-choice-{orientation}", selected == "eyes"
+                  and any(e.get("type") == "QuackEyesClock" for e in tree()),
+                  f"persisted face={selected}")
+            grab(f"clock-eyes-idle-{orientation}", annotate=False, expected_size=size)
+            record_clip(f"eyes-wake-{orientation}", f"Eyes lift on touch · {orientation}", reveal,
+                        fps=20, max_frames=16, filmstrip_name=f"eyes-wake-{orientation}-filmstrip.png")
+            grab(f"clock-eyes-revealed-{orientation}", annotate=False, expected_size=size)
+            if orientation == "portrait":
+                deadline = time.monotonic() + 18
+                while dock & labels(tree()) and time.monotonic() < deadline:
+                    time.sleep(0.3)
+                check("clock-controls-expire", not (dock & labels(tree())),
+                      "idle face after touch timeout")
+    finally:
+        if timer_id:
+            client.call("timer.cancel", id=timer_id)
+        client.call("settings.patch", clock_face=settings["clock_face"])
+        client.call("display.orientation_set", mode="landscape")
+        client.call("app.open", app="clock")
+
+
 def run_volume_hud_checks(client, check, grab, record_clip):
     saved = client.call("speaker.volume", action="status")
 
@@ -431,64 +560,30 @@ def audit_drag_smoothness(
     }
 
 
-def audit_stage_sprite_aspect(snapshot: dict, ui_tree: dict, *, max_rel_err: float = 0.04) -> dict:
-    """Verify rendered stage-sprite:<id> bounds preserve active sprite texture aspect ratio."""
-    rendered_by_id: dict[str, list] = {}
-    for el in ui_tree.get("elements", []):
-        if el.get("role") == "Image":
-            label = str(el.get("label") or "")
-            if label.startswith("stage-sprite:"):
-                rendered_by_id[label.split("stage-sprite:", 1)[1]] = el.get("bounds") or []
+def check_ordinary_page(snapshot: dict, tree: dict, page: str):
+    """Inspect the rendered Clock or Apps page for remnants of the retired character UI."""
+    if snapshot["page"] != page:
+        raise RuntimeError(f"expected {page}, saw {snapshot['page']}")
+    if (snapshot["character_visible"] is not False or snapshot["family_gathering"] is not False
+            or snapshot["family_sprites"] != []):
+        raise RuntimeError(f"{page} is showing a character or household cast")
 
-    checked = 0
-    max_err = 0.0
-    distorted: list[dict] = []
-    for member in snapshot.get("family_sprites", []):
-        if member.get("leaving"):
-            continue
-        mid = str(member.get("id") or "")
-        bounds = rendered_by_id.get(mid)
-        if not bounds or len(bounds) < 4:
-            continue
-        rw = float(bounds[2])
-        rh = float(bounds[3])
-        if rw <= 0.0 or rh <= 0.0:
-            continue
-        motion_w = float(member.get("motion_w") or 0)
-        motion_h = float(member.get("motion_h") or 0)
-        if motion_w > 0.0 and motion_h > 0.0:
-            tex_w, tex_h = motion_w, motion_h
-        else:
-            tex_w = float(member.get("sprite_w") or 0)
-            tex_h = float(member.get("sprite_h") or 0)
-        sx = float(member.get("sx") or 1.0)
-        sy = float(member.get("sy") or 1.0)
-        if tex_w <= 0.0 or tex_h <= 0.0 or sx <= 0.0 or sy <= 0.0:
-            continue
-        expected_aspect = (tex_w / tex_h) * (sx / sy)
-        if expected_aspect <= 0.0:
-            continue
-        rendered_aspect = rw / rh
-        rel_err = abs(rendered_aspect / expected_aspect - 1.0)
-        checked += 1
-        if rel_err > max_err:
-            max_err = rel_err
-        if rel_err > max_rel_err:
-            distorted.append({
-                "id": mid,
-                "tex": [int(tex_w), int(tex_h)],
-                "bounds": [round(rw, 1), round(rh, 1)],
-                "expected_aspect": round(expected_aspect, 4),
-                "rendered_aspect": round(rendered_aspect, 4),
-                "rel_err": round(rel_err, 4),
-            })
+    elements = tree["elements"]
+    types = {el.get("type") for el in elements}
+    labels = {el.get("label", "") for el in elements}
+    if page == "home" and not types.intersection(
+        {"QuackMinimalClock", "QuackAnalogClock", "QuackFlipClock", "QuackEyesClock"}
+    ):
+        raise RuntimeError("Clock face missing from the visible tree")
+    if page == "apps" and not any(el.get("label") == "Sounds" and el.get("role") == "Button" for el in elements):
+        raise RuntimeError("Apps grid missing from the visible tree")
 
-    return {
-        "ok": checked > 0 and not distorted,
-        "checked": checked,
-        "max_rel_err": round(max_err, 4),
-        "distorted": distorted,
-    }
+    retired = {"QuackFamilyStage", "FamilyMember", "QuackCharacterLibrary"}
+    if page == "home":
+        retired.add("QuackCornerButton")  # The old Clock character switch had no accessible label.
+    if (retired.intersection(types) or labels.intersection({"Characters", "Show Character", "Makers", "Library & Group"})
+            or any(label.startswith("stage-sprite:") for label in labels)):
+        raise RuntimeError(f"{page} contains a visible character, switcher or library control")
 
 
 def collect_unit01_hw_snapshot(ssh_cmd_base: list[str], host: str) -> dict:
@@ -610,7 +705,7 @@ def audit_unit01_hw_health(pre: dict, post: dict, journal: list[dict], timings: 
             issues.append(f"{label} detected {snapshot['zombies']} zombie processes")
 
     for name, limit in (("max_frame_cpu_ms", 16.6), ("home_open_ms", 600.0),
-                        ("character_switch_ms", 250.0), ("rotation_to_portrait_ms", 250.0),
+                        ("rotation_to_portrait_ms", 250.0),
                         ("rotation_to_landscape_ms", 250.0)):
         value = timings.get(name)
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -874,30 +969,6 @@ def encode_motion_proof_mp4(
         "motion_video": str(motion_path) if stitched_frames else None,
         "clips": clip_records,
     }
-
-
-def stage_lit_ratio(frame, bounds):
-    stage = frame.crop(bounds).convert("L")
-    return sum(stage.histogram()[23:]) / (stage.width * stage.height)
-
-
-def build_stage_motion_proof(output: Path, filmstrips: list[tuple[Path, int]]) -> float:
-    """Encode the 640×400 thumbs from qa.record without a speaker audio track."""
-    frames = []
-    for path, count in filmstrips:
-        if count < 2:
-            raise RuntimeError(f"{path.name}: fewer than two recorded frames")
-        with Image.open(path).convert("RGB") as sheet:
-            columns = min(4, count)
-            if sheet.width != 10 + columns * 650 or sheet.height != 10 + ((count + columns - 1) // columns) * 418:
-                raise RuntimeError(f"{path.name}: unexpected stage filmstrip dimensions {sheet.size}")
-            for index in range(count):
-                x, y = 10 + (index % columns) * 650, 18 + (index // columns) * 418
-                frames.append(sheet.crop((x, y, x + 640, y + 400)))
-    _encode_png_frames_to_mp4(frames, output, os.environ.get("QUACK_QA_FFMPEG", "/usr/bin/ffmpeg"), framerate=8)
-    if not output.is_file() or not output.stat().st_size:
-        raise RuntimeError(f"stage encoder did not produce {output.name}")
-    return min(stage_lit_ratio(frame, (0, 40, 320, 365)) for frame in frames)
 
 
 def _build_h264_hls_fixture(
@@ -1192,17 +1263,13 @@ def run_workflows(
     unit01: bool = False,
     ipc_dir: Path | None = None,
     ssh_ctx: tuple[list[str], str] | None = None,
-    stage_fixtures: bool = False,
-    stage_pins: list[str] | None = None,
-    stage_heights: dict[str, int] | None = None,
-    stage_sleep_scales: dict[str, float] | None = None,
-    stage_music_clip: str | None = None,
+    presence_fixture: bool = False,
     feature_seeds: tuple[int, ...] = DEFAULT_FEATURE_SEEDS,
     feature_negative_control: bool = False,
 ) -> dict:
     """Run all 12 Quack app workflows and Gates 1-5 at 0 dB default silence."""
-    if stage_fixtures and (unit01 or audible):
-        raise ValueError("Stage fixtures require the silent simulator")
+    if presence_fixture and (unit01 or audible):
+        raise ValueError("Presence arrival requires the silent simulator")
     if unit01 and dispatch != "evdev":
         raise ValueError("Unit 01 E2E requires kernel evdev touch dispatch")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1211,7 +1278,6 @@ def run_workflows(
     workflow_results = []
     failures = []
     recorded_clips = []
-    stage_motion = {}
     feature_journeys = []
     timings = {"max_ui_tick_ms": 0.0}
 
@@ -1267,9 +1333,9 @@ def run_workflows(
             check(name, False, f"{type(exc).__name__}: {detail}")
         finally:
             if unit01 and ssh_ctx is not None and name in {
-                "clock-and-tray", "character-stage", "home", "sounds", "airplay-video",
+                "clock-and-tray", "home", "sounds", "airplay-video",
                 "youtube", "timers", "cameras", "voice-and-portrait", "screensaver-and-setup",
-                "unit01-kms-character-latency", "unit01-frame-cpu",
+                "unit01-frame-cpu",
             }:
                 try:
                     hw_milestones[name] = collect_unit01_hw_snapshot(*ssh_ctx)
@@ -1298,10 +1364,16 @@ def run_workflows(
         opened = client.call("qa.wait_for", page=page, timeout_ms=3000)
         return opened["snapshot"], started
 
+    def open_apps_from_clock():
+        snap = client.call("qa.snapshot")
+        client.call("qa.act", action="tap", dispatch=dispatch,
+                    x=snap["viewport_width"] // 2, y=snap["viewport_height"] // 2, settle_ms=240)
+        client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
+        return client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+
     def launch_from_grid(label: str, page: str):
         reset_clock()
-        client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
-        client.call("qa.wait_for", page="apps", timeout_ms=3000)
+        open_apps_from_clock()
         return tap_grid_tile(label, page)
 
     def verify_touch_entry(workflow: str, route: str, enter, app: str, page: str):
@@ -1320,12 +1392,38 @@ def run_workflows(
         else:
             check(workflow, True, f"{route} reached {page} by {dispatch} touch")
 
-    def open_character_library():
-        launch_from_grid("Settings", "quack-settings")
-        client.call("qa.act", action="tap", dispatch=dispatch, label="Library & Group", settle_ms=380)
-        client.call("qa.wait_for", page="character-library", timeout_ms=4000)
+    def check_control_grid(snap, orientation):
+        expected_keys = ["wifi", "bluetooth", "mic", "focus", "presence", "settings"]
+        expected_labels = ["Wi-Fi", "Bluetooth", "Microphone", "Focus", "Presence", "Settings"]
+        tiles = {
+            el["label"]: el["center"]
+            for el in client.call("qa.ui_tree")["elements"]
+            if el.get("label") in expected_labels and el.get("role") == "Button"
+        }
+        centers = [tiles[label] for label in expected_labels if label in tiles]
+        aligned = (
+            len(centers) == len(expected_labels)
+            and [x for x, _ in centers[:3]] == [x for x, _ in centers[3:]]
+            and centers[0][0] < centers[1][0] < centers[2][0]
+            and centers[0][1] == centers[1][1] == centers[2][1]
+            and centers[3][1] == centers[4][1] == centers[5][1]
+            and centers[0][1] < centers[3][1]
+        )
+        check(f"01-control-grid-{orientation}",
+              snap["control_tiles"] == expected_keys and aligned,
+              f"keys={snap['control_tiles']} centers={tiles}")
+
+    def check_app_inventory(tree, orientation):
+        buttons = {el.get("label") for el in tree["elements"] if el.get("role") == "Button"}
+        expected_apps = {"Sounds", "Weather", "YouTube", "Photos", "Settings"}
+        hidden_apps = {"Games", "AirPlay", "Characters"}
+        check(f"02-app-inventory-{orientation}",
+              expected_apps <= buttons and not (hidden_apps & buttons),
+              f"buttons={sorted(label for label in buttons if label)}")
 
     def tap_clock_timer_card(label: str):
+        snap = client.call("qa.snapshot")
+        client.call("qa.act", action="tap", dispatch=dispatch, x=snap["viewport_width"] // 2, y=120, settle_ms=220)
         deadline = time.monotonic() + 3.0
         while True:
             cards = client.call("qa.ui_tree")["elements"]
@@ -1430,13 +1528,18 @@ def run_workflows(
             skip("10-unit01-hw-telemetry", "kernel evdev, KMS, resource and journal audit require Unit 01")
             skip("08-gate5-cameras-wall-unit01", "live RTSP and go2rtc sources require Unit 01")
 
-        # Normalize clean starting surface: Landscape Minimal Clock, Focus Off, Character Off.
+        # Normalize clean starting surface: landscape Minimal Clock with Focus off.
         client.call("display.orientation_set", mode="landscape")
         client.call("focus.set", mode="off")
-        client.call("settings.patch", character_visible=False, clock_face="minimal", launcher="grid", accent="ivory")
+        client.call("settings.patch", clock_face="minimal", launcher="grid", accent="ivory")
         client.call("app.open", app="clock")
-        client.call("qa.wait_for", page="home", portrait=False, character_visible=False,
-                    stage_order=[], settled=True, timeout_ms=4000)
+        client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+
+        with collect_workflow("clock-faces"):
+            run_clock_face_checks(client, dispatch, check, grab, record_clip, seed_timer=not unit01)
+
+        with collect_workflow("shell-gestures"):
+            run_shell_gesture_checks(client, dispatch, check, grab, record_clip)
 
         # ---- 0. QuackStartupOverlay & Boot-Splash Handoff Alignment -------------------------
         if not unit01:
@@ -1500,11 +1603,11 @@ def run_workflows(
                 client.call("display.orientation_set", mode="landscape")
                 client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
 
-        # ---- 1. Clock/Stage & Control Tray (including Sleep Focus pull-down regression) -------
+        # ---- 1. Clock & Control Tray (including Sleep Focus pull-down regression) -------
         with collect_workflow("clock-and-tray"):
-            snap, _ = grab("01-idle-flip-clock", annotate=False, expect_non_black=0.002)
-            check("01-idle-clock", snap["page"] == "home" and not snap["character_visible"] and not snap["stage_order"],
-                  f"page={snap['page']} visible={snap['character_visible']} cast_size={len(snap['stage_order'])}")
+            snap, _ = grab("01-idle-clock", annotate=False, expect_non_black=0.002)
+            check_ordinary_page(snap, client.call("qa.ui_tree"), "home")
+            check("01-idle-clock", True, "Clock face visible with no ambient cast or switcher")
 
             # Analog clock face capture (landscape idle).
             client.call("settings.patch", clock_face="analog")
@@ -1533,12 +1636,6 @@ def run_workflows(
             client.call("settings.patch", clock_face="minimal")
             client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
 
-            client.call("settings.patch", character_visible=True, presence_auto_sync=False)
-            client.call("qa.wait_for", character_ready=True, timeout_ms=4000)
-            time.sleep(0.3)
-            snap, _ = grab("02-stage-character", annotate=False, expect_non_black=0.01)
-            check("01-stage-character", snap["character_ready"] is True, f"state={snap.get('character_state')}")
-
             film_tray = record_clip(
                 "01-control-tray-swipe",
                 "01 · Control Tray Pull-Down (0 dB)",
@@ -1563,13 +1660,14 @@ def run_workflows(
 
             tree = client.call("qa.ui_tree")
             check("01-slint-element-tree", tree["count"] >= 5, f"elements={tree['count']} warnings={tree['warnings']}")
+            check_control_grid(snap, "landscape")
 
             before_vol = snap["volume"]
             before_bri = snap["brightness"]
             client.call("qa.act", action="drag", dispatch=dispatch,
-                        points=[[360, 484], [650, 484]], duration_ms=240, settle_ms=160)
+                        points=[[360, 384], [650, 384]], duration_ms=240, settle_ms=160)
             client.call("qa.act", action="drag", dispatch=dispatch,
-                        points=[[360, 400], [680, 400]], duration_ms=240, settle_ms=160)
+                        points=[[360, 300], [680, 300]], duration_ms=240, settle_ms=160)
             after_sliders = client.call("qa.snapshot")
             check(
                 "01-control-sliders",
@@ -1580,72 +1678,54 @@ def run_workflows(
                 f"bri {before_bri}->{after_sliders['brightness']}, vol {before_vol}->{after_sliders['volume']}, hud={after_sliders['volume_shown']}",
             )
 
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Presence", settle_ms=250)
+            presence = client.call("qa.wait_for", presence_setup_open=True, control_open=False, timeout_ms=3000)["snapshot"]
+            check("01-control-tray-presence-setup",
+                  presence["presence_setup_open"]
+                  and presence["presence_auto_wake"] == after_sliders["presence_auto_wake"],
+                  "Presence opened room-sensing preferences")
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Done", settle_ms=240)
+            client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
+
             # Cycle Focus Off -> Sleep -> Do Not Disturb -> Off and verify Sleep top-edge pull-down!
             seen_modes = []
             sleep_pulldown_ok = False
-            dnd_mood_ok = False
-            # The mood changes as soon as Focus is selected. The pose changes
-            # only after the complete cast has been decoded and projected.
-            focus_cast = after_sliders["stage_order"]
-
-            def capture_focus_stage(label, mood, pose, portrait=False):
-                size = (800, 1280) if portrait else (1280, 800)
-                client.call("qa.wait_for", page="home", control_open=False, stage_mood=mood,
-                            stage_pose=pose, stage_order=focus_cast, portrait=portrait,
-                            orient_settle=1.0, settled=True, timeout_ms=6000)
-                state, _ = grab(label, annotate=False, expect_non_black=0.002, expected_size=size)
-                check(label, state["stage_pose"] == pose and state["stage_order"] == focus_cast
-                      and state["stage_solo"] is None,
-                      f"{len(focus_cast)} characters settled in {pose}")
-
             for expected_mode in ("sleep", "do_not_disturb", "off"):
                 if not client.call("qa.snapshot")["control_open"]:
                     client.call("qa.act", action="swipe", dispatch=dispatch,
                                 points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
-                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=176, settle_ms=240)
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Focus", settle_ms=240)
                 waited = client.call("qa.wait_for", focus_mode=expected_mode, timeout_ms=3000)
                 seen_modes.append(waited["snapshot"]["focus_mode"])
                 if expected_mode == "sleep":
                     if waited["snapshot"]["control_open"]:
                         client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
-                    if focus_cast:
-                        capture_focus_stage("03-focus-sleep-stage", "sleep", "Sleeping")
-                        if unit01:
-                            client.call("display.orientation_set", mode="portrait")
-                            capture_focus_stage("03-focus-sleep-stage-portrait", "sleep", "Sleeping", portrait=True)
-                            client.call("display.orientation_set", mode="landscape")
-                            client.call("qa.wait_for", portrait=False, orient_settle=1.0, settled=True, timeout_ms=4000)
+                    client.call("qa.wait_for", night=True, page="home", control_open=False, timeout_ms=3000)
+                    sleep, _ = grab("03-focus-sleep-clock", annotate=False, expect_non_black=0.002)
+                    check("01-sleep-clock", sleep["night"] and sleep["character_visible"] is False
+                          and sleep["family_gathering"] is False and sleep["family_sprites"] == [],
+                          "Sleep Focus should show the dim Clock")
                     client.call("qa.act", action="swipe", dispatch=dispatch,
                                 points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
                     sleep_pulldown_ok = client.call("qa.snapshot").get("control_open") is True
                 elif expected_mode == "do_not_disturb":
                     if waited["snapshot"]["control_open"]:
                         client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
-                    dnd_snap = client.call("qa.wait_for", dnd=True, timeout_ms=3000)["snapshot"]
-                    dnd_mood_ok = (dnd_snap.get("dnd") is True) and (dnd_snap.get("stage_mood") == "dnd")
-                    if focus_cast:
-                        capture_focus_stage("04-focus-dnd-character", "dnd", "Muted")
-                    else:
-                        grab("04-focus-dnd-character", annotate=False, expect_non_black=0.01)
+                    client.call("qa.wait_for", page="home", control_open=False, dnd=True, timeout_ms=3000)
+                    dnd, _ = grab("04-focus-dnd-clock", annotate=False, expect_non_black=0.002)
+                    check_ordinary_page(dnd, client.call("qa.ui_tree"), "home")
+                    check("01-dnd-clock", dnd["dnd"] is True, "Do Not Disturb on Clock")
             if client.call("qa.snapshot")["control_open"]:
                 client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
             check("01-sleep-focus-pulldown", sleep_pulldown_ok, f"control_open_in_sleep={sleep_pulldown_ok}")
-            check("01-focus-dnd-mood", dnd_mood_ok, "DND mood active")
             check("01-focus-tile-cycle", seen_modes == ["sleep", "do_not_disturb", "off"], f"modes={seen_modes}")
 
         # ---- 2. Apps Grid, Settings & Wake Word Hygiene ---------------------------------------
         with collect_workflow("launcher-and-settings"):
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[640, 782], [640, 360]], duration_ms=260, settle_ms=360)
-            snap = client.call("qa.snapshot")
-            if snap["page"] != "apps":
-                check("02-bottom-up-apps-swipe", False, f"landed on page='{snap['page']}' instead of 'apps'")
-                client.call("app.open", app="apps")
-                client.call("qa.wait_for", page="apps", timeout_ms=3000)
-            else:
-                check("02-bottom-up-apps-swipe", True, "bottom-up swipe opened Apps launcher")
+            verify_touch_entry("02-dock-apps-entry", "Clock → Apps", open_apps_from_clock, "apps", "apps")
             grab("05-apps-grid", annotate=True, expect_non_black=0.01)
             apps_tree = client.call("qa.ui_tree")
+            check_app_inventory(apps_tree, "landscape")
             photos_el = next(
                 (el for el in apps_tree.get("elements", [])
                  if el.get("label") == "Photos" and el.get("role") == "Button"),
@@ -1671,6 +1751,15 @@ def run_workflows(
                                lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
             time.sleep(0.32)
             grab("06-settings", annotate=True, expect_non_black=0.015)
+            settings_elements = client.call("qa.ui_tree")["elements"]
+            settings_labels = {el.get("label") for el in settings_elements}
+            segments = [el["center"] for el in settings_elements if el.get("type") == "QuackSegmentedBar"]
+            check("02-settings-no-runtime-orientation",
+                  len(segments) == 2, f"remaining Clock Face and Focus bars={segments}")
+            hidden_character_controls = {"Characters", "Library & Group", "Makers", "Show Character"}
+            check("02-settings-no-character-controls",
+                  not (hidden_character_controls & settings_labels),
+                  f"found={hidden_character_controls & settings_labels}")
 
             # Anti-gold regression guard on default ivory non-semantic screens (DESIGN.md).
             anti_gold_targets = (
@@ -1742,101 +1831,39 @@ def run_workflows(
 
             client.call("qa.act", action="swipe", dispatch=dispatch,
                         points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
-            back_snap = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
-            check("02-settings-edge-swipe-back", back_snap["page"] == "home", f"page={back_snap['page']}")
+            back_snap = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+            check("02-settings-edge-swipe-back", back_snap["page"] == "apps", f"page={back_snap['page']}")
 
-        # ---- 3. Gate 2: Characters App & Order-Invariant Real-Height Calibration -------------
-        with collect_workflow("character-stage"):
-            verify_touch_entry("03-characters-touch-entry", "Apps → Settings → Library & Group",
-                               open_character_library, "characters", "character-library")
-            deadline = time.monotonic() + 3.0
-            char_snap = client.call("qa.snapshot")
-            min_thumbs = 1 if unit01 else 4
-            while char_snap.get("character_thumbnails", 0) < min_thumbs and time.monotonic() < deadline:
-                time.sleep(0.08)
-                char_snap = client.call("qa.snapshot")
-            grab("07-characters-library", annotate=False, expect_non_black=0.01)
-            check(
-                "03-characters-library",
-                char_snap["page"] == "character-library" and char_snap.get("character_thumbnails", 0) >= min_thumbs,
-                f"thumbs={char_snap.get('character_thumbnails')}",
-            )
+        with collect_workflow("ordinary-app-routes"):
+            apps = client.call("app.list")["apps"]
+            check("03-native-app-routes", "apps" in apps and "clock" in apps
+                  and not {"characters", "character-library", "makers"}.intersection(apps),
+                  f"available apps={apps}")
 
-            if not unit01:
-                def capture_family(order, label):
-                    def ready(snapshot):
-                        rows = snapshot.get("family_sprites", [])
-                        return (
-                            [row["id"] for row in rows] == order
-                            and all(not row["leaving"] and row["w"] > 0 and row["h"] > 0 for row in rows)
-                        )
-
-                    client.call(
-                        "settings.patch",
-                        character_visible=True,
-                        presence_auto_sync=False,
-                        custom_family_group=order,
-                        character_order=order,
-                    )
-                    client.call("app.open", app="clock")
-                    client.call("qa.wait_for", page="home", stage_order=order, settled=True, timeout_ms=4000)
-                    # An exiting sprite stays in the model temporarily, and a new
-                    # sprite can be decoded before its entrance fade has rendered.
-                    deadline = time.monotonic() + 3.0
-                    previous_lit = None
-                    while True:
-                        rendered = client.call("qa.screenshot", annotate=False)
-                        fam = rendered["snapshot"]
-                        lit = rendered["stats"]["non_black_ratio"]
-                        if ready(fam) and lit >= 0.08:
-                            if previous_lit is not None and abs(lit - previous_lit) <= 0.002:
-                                break
-                            previous_lit = lit
-                        else:
-                            previous_lit = None
-                        if time.monotonic() >= deadline:
-                            ids = [(row["id"], row["leaving"]) for row in fam.get("family_sprites", [])]
-                            raise RuntimeError(f"Family {order} did not settle: rows={ids}, lit={lit:.3f}")
-                        time.sleep(0.08)
-
-                    fam, stats = grab(label, annotate=False, expect_non_black=0.08)
-                    if not ready(fam):
-                        raise RuntimeError(f"{label}: family rows changed before capture")
-                    tree = client.call("qa.ui_tree")["elements"]
-                    clock_bounds = {
-                        tuple(elem["bounds"])
-                        for elem in tree
-                        if elem.get("type") in ("QuackFlipClock", "QuackMinimalClock", "QuackAnalogClock")
-                    }
-                    sprite_bounds = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "FamilyMember"}
-                    if len(clock_bounds) != 1 or len(sprite_bounds) != len(order):
-                        raise RuntimeError(f"{label}: visible clock bounds {clock_bounds}, sprite bounds {sprite_bounds}")
-                    stage_right = max(left + width for left, _, width, _ in sprite_bounds)
-                    clock_left = next(iter(clock_bounds))[0]
-                    taller, shorter, *_ = sorted(sprite_bounds, key=lambda bounds: bounds[3], reverse=True)
-                    sprites = {row["id"]: row for row in fam["family_sprites"]}
-                    return sprites, stats["non_black_ratio"], clock_left - stage_right, (taller[0], shorter[0])
-
-                sprites_a, lit_a, gap_a, adult_positions_a = capture_family(
-                    ["atlas", "nova", "pip", "bark"], "08-family-gathering-4",
-                )
-                sprites_b, lit_b, gap_b, adult_positions_b = capture_family(
-                    ["nova", "atlas", "pip", "bark"], "08b-family-gathering-swapped",
-                )
-                heights_ok = all(
-                    sprites["bark"]["h"] < sprites["pip"]["h"] < sprites["nova"]["h"] < sprites["atlas"]["h"]
-                    for sprites in (sprites_a, sprites_b)
-                )
-                ratio_a = sprites_a["nova"]["h"] / sprites_a["atlas"]["h"]
-                ratio_b = sprites_b["nova"]["h"] / sprites_b["atlas"]["h"]
-                swapped = adult_positions_a[0] < adult_positions_a[1] and adult_positions_b[0] > adult_positions_b[1]
-                check(
-                    "03-gate2-family-height-calibration",
-                    heights_ok and swapped and gap_a > 0 and gap_b > 0
-                    and abs(ratio_a - 155 / 180) <= 0.015 and abs(ratio_a - ratio_b) <= 0.01,
-                    f"sprites=4/4 lit={lit_a:.3f}/{lit_b:.3f} ratios={ratio_a:.4f}/{ratio_b:.4f} "
-                    f"clock gaps={gap_a:.1f}/{gap_b:.1f}px adults swapped={swapped}",
-                )
+        if presence_fixture:
+            with collect_workflow("household-arrival"):
+                client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
+                before = client.call("qa.snapshot").get("fixture_atlas_home")
+                if type(before) is not bool:
+                    raise RuntimeError("simulator household fixture roster is unavailable")
+                try:
+                    for app, page in (("clock", "home"), ("apps", "apps")):
+                        client.call("app.open", app=app)
+                        client.call("qa.wait_for", page=page, settled=True, timeout_ms=4000)
+                        client.call("qa.stage_fixture", id="atlas", home=False)
+                        client.call("qa.wait_for", fixture_atlas_home=False, page=page, timeout_ms=6000)
+                        client.call("qa.stage_fixture", id="atlas", home=True)
+                        arrived = client.call("qa.wait_for", fixture_atlas_home=True, timeout_ms=6000)["snapshot"]
+                        check_ordinary_page(arrived, client.call("qa.ui_tree"), page)
+                        client.call("qa.wait_for", page=page, settled=True, timeout_ms=4000)
+                        label = f"03-arrival-on-{app}"
+                        shown, _ = grab(label, annotate=False)
+                        check_ordinary_page(shown, client.call("qa.ui_tree"), page)
+                        check(label, shown["fixture_atlas_home"] is True,
+                              f"household roster updated while {app} stayed in the foreground")
+                finally:
+                    client.call("qa.stage_fixture", id="atlas", home=before)
+                    client.call("qa.wait_for", fixture_atlas_home=before, timeout_ms=6000)
 
         # ---- 4. Gate 3: Home App UX Invariants (2-Line, Zero-Blink, Stable Order, Sheet) ---
         with collect_workflow("home"):
@@ -2171,6 +2198,23 @@ def run_workflows(
                 and take_diff > 3.0,
                 f"take={take_before!r}->{take_after!r} drops={film_dice.get('sounds_fullbleed_drops', 0)} black={film_dice['black_frames']} diff={take_diff:.2f}",
             )
+            if not unit01:
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+                library = client.call("qa.snapshot")
+                check("05-sound-back-to-library",
+                      library["page"] == "sounds-library" and not library["sounds_title"],
+                      f"page={library['page']} title={library['sounds_title']!r}")
+                reset_clock()
+                client.call("sounds.play", subject="duck", auto_create=False)
+                test_sound_active = True
+                client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+                clock = client.call("qa.snapshot")
+                check("05-sound-back-to-clock",
+                      clock["page"] == "home" and not clock["sounds_title"],
+                      f"page={clock['page']} title={clock['sounds_title']!r}")
             client.call("media.stop")
             test_sound_active = False
 
@@ -2386,9 +2430,9 @@ def run_workflows(
         if not unit01 and not audible:
             with collect_workflow("simulator-feature-fixtures"):
                 client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
-                # The server grants this hook only with a simulator Home adapter
-                # and a silent lease. Run it before fixture mutations.
-                client.call("qa.stage_fixture", music=False)
+                fixture = client.call("qa.snapshot")
+                if fixture["silent_lease_active"] is not True or type(fixture.get("fixture_atlas_home")) is not bool:
+                    raise RuntimeError("Home control replays require the silent simulator Home fixture")
                 for seed in feature_seeds:
                     feature_journey(
                         f"04-home-controls-seed-{seed}",
@@ -2409,6 +2453,7 @@ def run_workflows(
         # ---- 8. Gate 5: Cameras App Local & Remote Stream Verification -----------------------
         with collect_workflow("cameras"):
             if not unit01:
+                reset_clock()
                 cam_server, cam_port = _start_camera_fixture_server()
                 try:
                     client.call(
@@ -2461,6 +2506,21 @@ def run_workflows(
                     check("08-gate5-camera-focus-gesture",
                           focused.get("layout") == 1 and focused.get("slots") == ["garden_go2rtc"],
                           f"layout={focused.get('layout')} slots={focused.get('slots')}")
+                    for expected_page, expected_open in (("cameras", True), ("home", False)):
+                        client.call("qa.act", action="swipe", dispatch=dispatch,
+                                    points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+                        back = client.call("qa.snapshot")
+                        grid = client.call("cameras.list")
+                        check(f"08-camera-back-to-{expected_page}",
+                              back["page"] == expected_page and grid["open"] == expected_open
+                              and (not expected_open or grid["layout"] == 2),
+                              f"page={back['page']} open={grid['open']} layout={grid['layout']}")
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[1248, 400], [1040, 400]], duration_ms=260, settle_ms=320)
+                    reopened = client.call("qa.snapshot")
+                    check("08-camera-forward-reopens-wall",
+                          reopened["page"] == "cameras" and reopened["camera_wall_open"],
+                          f"page={reopened['page']} open={reopened['camera_wall_open']}")
                     client.call("cameras.close")
                     check("08-gate5-camera-close", not client.call("cameras.list").get("open"),
                           "camera wall stopped")
@@ -2594,7 +2654,6 @@ def run_workflows(
         # ---- 9. Voice Multi-Stage + Barge-In & Portrait (800x1280) Recorded Flip -------------
         with collect_workflow("voice-and-portrait"):
             reset_clock()
-            client.call("settings.patch", character_visible=False)
             client.call("qa.wait_for", page="home", timeout_ms=3000)
 
             voice_res = client.call(
@@ -2648,15 +2707,14 @@ def run_workflows(
             p_tray, _ = grab("19-portrait-control-tray", annotate=True, expect_non_black=0.02, expected_size=(800, 1280))
             check("09-portrait-control-swipe", p_tray["portrait"] is True and p_tray["control_open"] is True,
                   f"viewport={p_tray['viewport_width']}x{p_tray['viewport_height']} control={p_tray['control_open']}")
-            client.call("qa.act", action="tap", dispatch=dispatch, x=400, y=1180, settle_ms=240)
-
-            def open_portrait_settings():
-                client.call("qa.wait_for", page="home", portrait=True, control_open=False, timeout_ms=3000)
-                launch_from_grid("Settings", "quack-settings")
-                client.call("qa.wait_for", page="quack-settings", portrait=True, timeout_ms=3000)
-
-            verify_touch_entry("09-portrait-settings-touch-entry", "Portrait Clock → Apps → Settings",
-                               open_portrait_settings, "settings", "quack-settings")
+            check_control_grid(p_tray, "portrait")
+            client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=320)
+            client.call("qa.wait_for", page="quack-settings", portrait=True, control_open=False, timeout_ms=3000)
+            check("09-portrait-settings-touch-entry", True, "Portrait Control Tray opened Settings")
+            reset_clock()
+            open_apps_from_clock()
+            check_app_inventory(client.call("qa.ui_tree"), "portrait")
+            tap_grid_tile("Settings", "quack-settings")
             time.sleep(0.32)
             grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
             with collect_workflow("02-restart-cancel-portrait"):
@@ -3134,6 +3192,20 @@ def run_workflows(
                 client.call("qa.wait_for", page="home", timeout_ms=3000)
             else:
                 st_idx, _, body_idx = companion_http(comp_port, "GET", "/")
+                st_js, _, body_js = companion_http(comp_port, "GET", "/app.js")
+                check(
+                    "10b-companion-household-controls",
+                    st_idx == st_js == 200
+                    and b'id="tab-sounds"' in body_idx
+                    and b'id="sounds-query"' in body_idx
+                    and b'data-tab="sounds"' in body_idx
+                    and b'name === "sounds"' in body_js
+                    and all(marker not in body_idx for marker in
+                            (b"toggle-char-visible", b"characters-grid", b"data-orient"))
+                    and b"renderCharacters" not in body_js
+                    and b"display.orientation_set" not in body_js,
+                    "Phone Companion serves Sounds with household display controls",
+                )
                 st_man, _, _ = companion_http(comp_port, "GET", "/manifest.json")
                 st_info, _, body_info = companion_http(comp_port, "GET", "/api/info")
                 info_json = json.loads(body_info.decode("utf-8"))
@@ -3635,25 +3707,7 @@ def run_workflows(
                 client.call("qa.wait_for", page="home", timeout_ms=3000)
 
         with collect_workflow("play-and-canvas"):
-            reset_clock()
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
-            client.call("qa.wait_for", page="apps", timeout_ms=3000)
-            apps_tree = client.call("qa.ui_tree")
-            play_tile = next(
-                (el for el in apps_tree.get("elements", [])
-                 if el.get("label") == "Games" and el.get("role") == "Button"),
-                None,
-            )
-            play_overflow = [w for w in apps_tree.get("warnings", []) if "overflow" in str(w).lower()]
-            check(
-                "10d-apps-grid-play-tile",
-                play_tile is not None and not play_overflow,
-                f"found={play_tile is not None} overflow={len(play_overflow)}",
-            )
-            if play_tile is None:
-                raise RuntimeError("Apps grid has no visible Games button")
-
-            client.call("qa.act", action="tap", dispatch=dispatch, ref=play_tile["ref"], settle_ms=320)
+            client.call("app.open", app="play")
             play_snap = client.call("qa.wait_for", page="play", timeout_ms=3500)["snapshot"]
             deadline = time.monotonic() + 3.0
             while int(play_snap.get("play_cards_count", 0)) < 3 and time.monotonic() < deadline:
@@ -3898,7 +3952,7 @@ def run_workflows(
             client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=240)
             client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
 
-            # 2. Return to Clock and inject Near approach -> verify glance pill visually.
+            # 2. Approach reveals the dock without placing a proximity label on Clock.
             reset_clock()
             client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
             near_snap = client.call(
@@ -3909,9 +3963,11 @@ def run_workflows(
                 timeout_ms=3000,
             )["snapshot"]
             grab("24-presence-near-clock", annotate=True, expect_non_black=0.02)
+            near_labels = {e.get("label") for e in client.call("qa.ui_tree")["elements"]}
             check(
-                "11-presence-near-approach-pill",
-                near_snap.get("presence_near") is True and near_snap.get("presence_zone") == "near",
+                "11-presence-near-reveals-dock",
+                near_snap.get("presence_near") is True and {"Talk", "Apps", "Home"} <= near_labels
+                and "Near" not in near_labels,
                 f"near={near_snap.get('presence_near')} zone={near_snap.get('presence_zone')}",
             )
 
@@ -3991,6 +4047,7 @@ def run_workflows(
                     return snap
 
                 # 1. Clock -> Apps tap latency + top-left corner swipe-back (y=48, past 25px bezel deadzone).
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
                 t0 = time.monotonic()
                 client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=0)
                 client.call("qa.wait_for", page="apps", timeout_ms=3500)
@@ -3998,28 +4055,31 @@ def run_workflows(
                 swipe_back("apps_corner", y=48, expect={"page": "home"})
 
                 # 2. Apps -> Settings tap latency + mid-edge swipe-back.
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
                 client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=260)
                 client.call("qa.wait_for", page="apps", timeout_ms=3000)
                 t0 = time.monotonic()
                 tap_grid_tile("Settings", "quack-settings")
                 reaction_ms["tap_apps_to_settings"] = round((time.monotonic() - t0) * 1000.0, 1)
-                swipe_back("settings_mid", y=400, expect={"page": "home"})
+                swipe_back("settings_mid", y=400, expect={"page": "apps"})
 
-                # 3-8. App pages: Home (top-left corner), Sounds, Characters, AirPlay, YouTube, Timers.
+                # App pages: Home (top-left corner), Sounds, AirPlay, YouTube, Timers.
                 for app_name, page_name, y_pos in (
                     ("home", "home-app", 48),
                     ("sounds", "sounds-library", 400),
-                    ("characters", "character-library", 400),
                     ("airplay", "airplay", 400),
                     ("youtube", "youtube", 400),
                     ("timers", "timers", 400),
                 ):
+                    reset_clock()
                     client.call("app.open", app=app_name)
                     client.call("qa.wait_for", page=page_name, timeout_ms=3000)
                     time.sleep(0.15)
                     swipe_back(app_name, y=y_pos, expect={"page": "home"})
 
                 # 9. Play library steps back 1 level to Apps.
+                client.call("app.open", app="apps")
+                client.call("qa.wait_for", page="apps", timeout_ms=3000)
                 client.call("app.open", app="play")
                 client.call("qa.wait_for", page="play", timeout_ms=3000)
                 time.sleep(0.15)
@@ -4053,6 +4113,7 @@ def run_workflows(
                     swipe_results["screensaver_setup_overlay"] = False
 
                 # 13. Portrait top-left corner swipe-back from Apps -> Clock.
+                reset_clock()
                 client.call("display.orientation_set", mode="portrait")
                 client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, settled=True, timeout_ms=4000)
                 client.call("app.open", app="apps")
@@ -4285,30 +4346,6 @@ def run_workflows(
                 )
 
         if unit01:
-            with collect_workflow("unit01-kms-character-latency"):
-                reset_clock()
-                client.call("settings.patch", character_visible=True, presence_auto_sync=False,
-                            custom_family_group=[])
-                current = client.call("settings.get")["settings"]["active_character_id"]
-                kits = client.call("character.list")["characters"]
-                before = client.call("qa.wait_for", page="home", state="home", character_ready=True, stage_pose="Idle",
-                                     stage_order=[current], kms_stage_character_id=current, timeout_ms=3000)["snapshot"]
-                prepared = set(before["character_prepared_idle_ids"])
-                target = next((kit["id"] for kit in kits
-                               if kit["enabled"] and kit["id"] != current and kit["id"] not in prepared), None)
-                if target is None:
-                    raise RuntimeError("character switch measurement requires an enabled kit with no prepared Idle pose")
-
-                started = time.monotonic()
-                client.call("character.set", id=target)
-                timings["character_tool_response_ms"] = (time.monotonic() - started) * 1000
-                shown = client.call("qa.wait_for", page="home", state="home", character_ready=True, stage_pose="Idle",
-                                    stage_order=[target], kms_stage_character_id=target, timeout_ms=3000)["snapshot"]
-                if shown["kms_submitted_frames"] <= before["kms_submitted_frames"]:
-                    raise RuntimeError("no new KMS frame submitted for the cold character")
-                timings["character_switch_ms"] = (time.monotonic() - started) * 1000
-                timings.update(shown["stage_character_timing"])
-
             with collect_workflow("unit01-kms-rotation-latency"):
                 reset_clock()
                 client.call("qa.wait_for", kms_submitted_rotation=270, portrait=False, timeout_ms=3000)
@@ -4355,7 +4392,7 @@ def run_workflows(
                 with measure_workload("slider_drags"):
                     for start_x, end_x in ((360, 680), (680, 360), (360, 680)):
                         client.call("qa.act", action="drag", dispatch=dispatch,
-                                    points=[[start_x, 400], [end_x, 400]], duration_ms=760, settle_ms=100)
+                                    points=[[start_x, 300], [end_x, 300]], duration_ms=760, settle_ms=100)
                         end = client.call("qa.snapshot")
                         if not end["control_open"]:
                             raise RuntimeError("Control Tray closed during volume measurement")
@@ -4373,279 +4410,6 @@ def run_workflows(
                     f"tray_frames={cpu_samples['tray_open']['rendered_frames']} volume={observed_volumes}",
                 )
 
-        if stage_fixtures:
-            with collect_workflow("stage-fixtures"):
-                sleep_scales = stage_sleep_scales or {}
-
-                def wait_for_stage(predicate, detail, timeout=8):
-                    until = time.monotonic() + timeout
-                    while True:
-                        stage = client.call("qa.snapshot")
-                        if predicate(stage):
-                            return stage
-                        if time.monotonic() > until:
-                            raise RuntimeError(f"{detail}: {stage.get('stage_order')}, {stage.get('stage_mood')}")
-                        time.sleep(0.08)
-
-                def capture_arrival(id):
-                    client.call("qa.record", action="start", fps=8, max_frames=24)
-                    client.call("qa.stage_fixture", id=id, home=True)
-                    stage = wait_for_stage(
-                        lambda stage: id in stage["stage_order"],
-                        f"{id} did not join stage cast",
-                    )
-                    settled = client.call("qa.wait_for", page="home", settled=True, timeout_ms=4000)["snapshot"]
-                    check(
-                        f"11-arrival-direct-{id}",
-                        "stage_arrival" not in settled and id in settled["stage_order"],
-                        f"{id} joined stage directly without corner-peek overlay",
-                    )
-                    grab(f"stage-14-arrival-{id}", annotate=False)
-                    film = client.call("qa.record", action="stop", include_base64=True, thumb_width=640, timeout=30)
-                    path = out_dir / f"stage-arrival-{id}-filmstrip.png"
-                    path.write_bytes(base64.b64decode(film["filmstrip_png_base64"]))
-                    check(f"11-arrival-{id}", film["black_frames"] == 0, f"{film['frame_count']} frames")
-                    return path, film["frame_count"]
-
-                def capture_visible_stage(label):
-                    grab(label, annotate=False)
-                    with Image.open(out_dir / f"{label}.png") as frame:
-                        lit_ratio = stage_lit_ratio(frame, (0, 80, 640, 730))
-                    check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
-
-                def capture_stage_sizes(label, cast, portrait, pose):
-                    def complete_cast(snapshot):
-                        rows = snapshot["family_sprites"]
-                        return ({row["id"] for row in rows} == cast and len(rows) == len(cast)
-                                and all(not row["leaving"] for row in rows))
-
-                    client.call("qa.wait_for", page="home", portrait=portrait, stage_pose=pose,
-                                stage_solo=None, settled=True, timeout_ms=5000)
-                    wait_for_stage(complete_cast, f"{label}: outgoing cast did not clear")
-                    size = (800, 1280) if portrait else (1280, 800)
-                    snapshot, _ = grab(label, annotate=False, expected_size=size)
-                    slots = snapshot["stage_sprites"]
-                    if (snapshot["stage_pose"] != pose or not complete_cast(snapshot)
-                            or {s["id"] for s in slots} != cast or len(slots) != len(cast)):
-                        raise RuntimeError(f"{label}: expected cast {sorted(cast)} in {pose}, got {slots}")
-
-                    def center_x(bounds):
-                        return bounds[0] + bounds[2] / 2
-
-                    tree = client.call("qa.ui_tree")["elements"]
-                    members = {tuple(elem["bounds"]) for elem in tree if elem.get("type") == "FamilyMember"}
-                    if len(members) != len(slots):
-                        raise RuntimeError(f"{label}: expected {len(slots)} rendered members, got {len(members)}")
-                    slots.sort(key=lambda sprite: center_x(sprite["bounds"]))
-                    visible = {}
-                    for slot, bounds in zip(slots, sorted(members, key=center_x)):
-                        x, y, width, height = bounds
-                        if x < -1 or y < -1 or x + width > size[0] + 1 or y + height > size[1] + 1:
-                            raise RuntimeError(f"{label}: {slot['id']} extends outside the viewport: {bounds}")
-                        if abs(center_x(bounds) - center_x(slot["bounds"])) > max(4, slot["bounds"][2] * 0.06):
-                            raise RuntimeError(f"{label}: rendered member does not align with slot {slot}: {bounds}")
-                        visible[slot["id"]] = (width, height)
-                    crop = (
-                        round(min(x for x, _, _, _ in members)),
-                        round(min(y for _, y, _, _ in members)),
-                        round(max(x + width for x, _, width, _ in members)),
-                        round(max(y + height for _, y, _, height in members)),
-                    )
-                    with Image.open(out_dir / f"{label}.png") as frame:
-                        lit_ratio = stage_lit_ratio(frame, crop)
-                    check(f"11-visible-{label}", lit_ratio > 0.02, f"lit fraction on stage={lit_ratio:.3f}")
-                    if pose == "Sleeping":
-                        check("11-sleep-still-portrait" if portrait else "11-sleep-still",
-                              snapshot["stage_solo"] is None,
-                              f"{pose} pose with no active choreography")
-                    return visible
-
-                def check_sleep_envelopes(stance, awake, asleep):
-                    # A reclining pose trades height for width. Compare its longest
-                    # side to the upright height adjusted by any authored scale.
-                    expected = {member: height * sleep_scales.get(member, 1.0)
-                                for member, (_, height) in awake.items()}
-                    ratios = {member: max(asleep[member]) / length
-                              for member, length in expected.items()}
-                    oversized = [member for member, ratio in ratios.items() if ratio > 1.12]
-                    undersized = [member for member, ratio in ratios.items() if ratio < 0.88]
-                    sizes = ", ".join(
-                        f"{member} {width:.0f}x{height:.0f}->{asleep[member][0]:.0f}x{asleep[member][1]:.0f}"
-                        f" (expected {expected[member]:.0f}px)"
-                        for member, (width, height) in awake.items()
-                    )
-                    check(f"11-sleep-body-envelope-{stance}", not oversized and not undersized,
-                          f"{sizes}. Oversized={oversized}, shrunk={undersized}")
-
-                client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
-                reset_clock()
-                client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
-                kits = client.call("character.list")["characters"]
-                enabled_ids = {kit["id"] for kit in kits if kit["enabled"]}
-                arrivals = ("atlas", "nova")
-                pinned = stage_pins or ["alfred", "pip", "bark", "ember"]
-                if set(pinned) & set(arrivals) or not (set(pinned) | set(arrivals)) <= enabled_ids:
-                    raise RuntimeError("Stage pins must name enabled kits distinct from the two arrival fixtures")
-                if stage_heights and not stage_heights.keys() <= set(pinned) | set(arrivals):
-                    raise RuntimeError("Stage heights must name cast members or arrival fixtures")
-                sleep_cast = set(pinned) if stage_pins else set(pinned) | set(arrivals)
-                if not sleep_scales.keys() <= sleep_cast:
-                    raise RuntimeError("Stage Sleep scales must name members of the Sleep cast")
-                for member_id in arrivals:
-                    client.call("qa.stage_fixture", id=member_id, home=False)
-                client.call("focus.set", mode="off")
-                height_edits = [{"id": member_id, "cm": cm} for member_id, cm in (stage_heights or {}).items()]
-                client.call("settings.patch", character_visible=True, presence_auto_sync=True,
-                            custom_family_group=pinned, character_order=[], character_heights_cm=height_edits)
-                client.call("qa.wait_for", stage_mood="idle", timeout_ms=4000)
-                wait_for_stage(lambda stage: set(stage["stage_order"]) == set(pinned) and stage["stage_pose"] == "Idle",
-                               "initial cast did not load")
-                initial_snap = client.call("qa.snapshot")
-                check("11-initial-presence",
-                      "stage_arrival" not in initial_snap and set(initial_snap["stage_order"]) == set(pinned),
-                      "startup cast loaded directly with no corner peek")
-                arrival_films = [capture_arrival(member_id) for member_id in arrivals]
-                arrival_lit_ratio = build_stage_motion_proof(out_dir / "stage-arrival.mp4", arrival_films)
-                check("11-arrival-cast-stays-visible", arrival_lit_ratio > 0.015,
-                      f"minimum lit fraction on stage={arrival_lit_ratio:.3f}")
-                stage_motion["stage-arrival.mp4"] = str(out_dir / "stage-arrival.mp4")
-                expected_cast = set(pinned) | set(arrivals)
-                cast = wait_for_stage(lambda stage: set(stage["stage_order"]) == expected_cast, "cast did not fill")
-                if stage_heights and len(stage_heights) >= 2:
-                    first, *others = stage_heights
-                    shown = {sprite["id"]: sprite["bounds"][3] for sprite in cast["stage_sprites"]}
-                    for second in others:
-                        ratio = shown[first] / shown[second]
-                        expected_ratio = stage_heights[first] / stage_heights[second]
-                        check(f"11-measured-height-ratio-{first}-{second}", abs(ratio - expected_ratio) < 0.012,
-                              f"rendered ratio={ratio:.3f}, measured ratio={expected_ratio:.3f}")
-                def check_stage_aspect(check_name: str):
-                    asp_snap = client.call("qa.snapshot")
-                    asp_tree = client.call("qa.ui_tree")
-                    asp = audit_stage_sprite_aspect(asp_snap, asp_tree)
-                    check(check_name, asp["ok"], f"aspect={asp}")
-
-                capture_visible_stage("stage-15-cast-landscape")
-                check_stage_aspect("11-stage-aspect-idle")
-                expected = list(reversed(client.call("qa.snapshot")["stage_order"]))
-                client.call("settings.patch", character_order=expected)
-                reordered = client.call("qa.wait_for", stage_order=expected, timeout_ms=4000)["snapshot"]
-                check("11-cast-depth", reordered["stage_order"] == expected, f"reordered {len(expected)} cast members")
-                solo = wait_for_stage(lambda stage: stage["stage_solo"] is not None, "idle heartbeat did not start")
-                check("11-idle-heartbeat", solo["stage_solo"]["id"] in expected, f"solo: {solo['stage_solo']}")
-                if stage_pins:
-                    client.call("settings.patch", custom_family_group=pinned, presence_auto_sync=False, character_order=[])
-                    wait_for_stage(lambda stage: set(stage["stage_order"]) == set(pinned), "family cast did not settle")
-                    grab("stage-15-family-idle", annotate=False)
-                client.call("qa.stage_fixture", music=True)
-                music = client.call("qa.wait_for", stage_mood="music", stage_pose="Music", timeout_ms=5000)["snapshot"]
-                capture_visible_stage("stage-16-cast-music")
-                check_stage_aspect("11-stage-aspect-music")
-                check("11-music-solo", music["stage_solo"] is not None, f"solo: {music['stage_solo']}")
-                def tap_music_member(portrait):
-                    suffix = "-portrait" if portrait else ""
-                    size = (800, 1280) if portrait else (1280, 800)
-                    still_music = wait_for_stage(
-                        lambda stage: stage["stage_solo"] is None and stage["stage_pose"] == "Music"
-                        and stage["portrait"] == portrait,
-                        "music solo did not settle before the tap",
-                    )
-                    sprites = still_music["stage_sprites"]
-                    target = next((sprite for sprite in sprites if sprite["id"] == stage_music_clip), sprites[-1])
-                    if stage_music_clip and target["id"] != stage_music_clip:
-                        raise RuntimeError(f"Music clip fixture {stage_music_clip!r} is outside the cast")
-                    x, y, width, height = target["bounds"]
-                    touch_x, touch_y = (0.60, 0.66) if stage_music_clip else (0.52, 0.38)
-
-                    def tapped_actor(stage):
-                        solo = stage.get("stage_solo") or {}
-                        return solo.get("id") == target["id"] and (not stage_music_clip or solo.get("action") == "music")
-
-                    client.call("qa.act", action="tap", dispatch=dispatch,
-                                x=x + width * touch_x, y=y + height * touch_y, settle_ms=90)
-                    tapped = wait_for_stage(tapped_actor, "tapped member did not take the Music solo", timeout=1.2)
-                    grab(f"stage-16-character-tap{suffix}", annotate=False, expected_size=size)
-                    settled = wait_for_stage(lambda stage: stage["stage_solo"] is None,
-                                             "tapped member did not return to their music pose")
-                    check(f"11-tap-solo-resume{suffix}",
-                          tapped["stage_pose"] == settled["stage_pose"] == "Music"
-                          and settled["stage_sprites"] == sprites,
-                          f"{target['id']} played {tapped['stage_solo']['action']} and returned to Music")
-
-                client.call("qa.record", action="start", fps=8, max_frames=30)
-                tap_music_member(portrait=False)
-                tap_film = client.call("qa.record", action="stop", include_base64=True, thumb_width=640, timeout=30)
-                tap_path = out_dir / "stage-tap-filmstrip.png"
-                tap_path.write_bytes(base64.b64decode(tap_film["filmstrip_png_base64"]))
-                build_stage_motion_proof(out_dir / "character-tap.mp4", [(tap_path, tap_film["frame_count"])])
-                stage_motion["character-tap.mp4"] = str(out_dir / "character-tap.mp4")
-                check("11-character-tap-recording", tap_film["black_frames"] == 0, f"{tap_film['frame_count']} frames")
-
-                client.call("display.orientation_set", mode="portrait")
-                client.call("qa.wait_for", page="home", portrait=True, settled=True, timeout_ms=5000)
-                tap_music_member(portrait=True)
-                client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=5000)
-                client.call("focus.set", mode="do_not_disturb")
-                stage = client.call("qa.wait_for", stage_mood="dnd", stage_pose="Muted", timeout_ms=5000)["snapshot"]
-                capture_visible_stage("stage-17-cast-dnd")
-                check_stage_aspect("11-stage-aspect-dnd")
-                check("11-dnd-still", stage["stage_solo"] is None,
-                      "Muted pose with no active choreography")
-
-                client.call("qa.stage_fixture", music=False)
-                for stance, awake_label, sleep_label in (
-                    ("landscape", "stage-17-cast-awake", "stage-17-cast-sleep"),
-                    ("portrait", "stage-18-cast-portrait", "stage-18-cast-portrait-sleep"),
-                ):
-                    client.call("focus.set", mode="off")
-                    client.call("display.orientation_set", mode=stance)
-                    portrait = stance == "portrait"
-                    awake = capture_stage_sizes(awake_label, sleep_cast, portrait, "Idle")
-                    client.call("focus.set", mode="sleep")
-                    asleep = capture_stage_sizes(sleep_label, sleep_cast, portrait, "Sleeping")
-                    check_sleep_envelopes(stance, awake, asleep)
-                client.call("focus.set", mode="off")
-                client.call("qa.wait_for", portrait=True, stage_pose="Idle", settled=True, timeout_ms=5000)
-                client.call("qa.act", action="swipe", dispatch=dispatch, points=[[400, 1262], [400, 880]],
-                            duration_ms=260, settle_ms=320)
-                client.call("qa.wait_for", page="apps", timeout_ms=4000)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=400)
-                client.call("qa.wait_for", page="quack-settings", timeout_ms=4000)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Library & Group", settle_ms=380)
-                client.call("qa.wait_for", page="character-library", timeout_ms=4000)
-                wait_for_stage(lambda stage: stage.get("character_thumbnails", 0) >= len(enabled_ids),
-                               "character thumbnails did not load")
-                client.call("settings.patch", character_heights_cm=[{"id": "alfred", "cm": 180}])
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Edit Alfred", settle_ms=300)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Increase character height", settle_ms=300)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Done", settle_ms=300)
-                height_settings = client.call("settings.get")["settings"]["character_heights_cm"]
-                check("11-character-height-control", height_settings.get("alfred") == 185,
-                      f"Alfred's height stepper saved {height_settings.get('alfred')} cm (expected 185)")
-                grab("stage-19-characters-before-scroll", annotate=False, expected_size=(800, 1280))
-                client.call("qa.act", action="swipe", dispatch=dispatch, points=[[380, 922], [380, 355]],
-                            duration_ms=320, settle_ms=420)
-                grab("stage-20-characters-after-scroll", annotate=False, expected_size=(800, 1280))
-                with Image.open(out_dir / "stage-19-characters-before-scroll.png") as before, \
-                     Image.open(out_dir / "stage-20-characters-after-scroll.png") as after:
-                    delta = ImageChops.difference(before.convert("RGB"), after.convert("RGB"))
-                    grid_changed = delta.crop((24, 96, 776, 1256)).getbbox() is not None
-                    header_changed = delta.crop((0, 0, 800, 84)).getbbox() is not None
-                scroll_needed = len(kits) > 9
-                lib_ok = (grid_changed and not header_changed) if scroll_needed else (not header_changed)
-                check("11-library-scroll", lib_ok,
-                      f"{len(kits)} kits, scroll_needed={scroll_needed}, grid moved={grid_changed}, header changed={header_changed}")
-                # Curated accent preset round-trip (Ivory default -> Glacier -> Ivory restore).
-                client.call("settings.patch", accent="glacier")
-                accent_snap = client.call("qa.snapshot")
-                client.call("settings.patch", accent="ivory")
-                accent_restored = client.call("qa.snapshot")
-                check("11-accent-preset-switch",
-                      accent_snap.get("accent") == "glacier" and accent_restored.get("accent") == "ivory",
-                      f"switched={accent_snap.get('accent')}, restored={accent_restored.get('accent')}")
-                client.call("display.orientation_set", mode="landscape")
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         check("workflow-aborted", False, message)
@@ -4670,8 +4434,7 @@ def run_workflows(
                 restore_patch = {
                     key: settings_before[key]
                     for key in (
-                        "volume", "brightness", "clock_face", "accent", "launcher", "active_character_id",
-                        "character_visible", "presence_auto_sync", "custom_family_group", "muted",
+                        "volume", "brightness", "clock_face", "accent", "launcher", "muted",
                         "rtl_enabled", "clock_scale",
                         "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
                         "screensaver_style", "screensaver_album_mix", "screensaver_show_clock",
@@ -4683,10 +4446,6 @@ def run_workflows(
                     if key in settings_before
                 }
                 for tool_name, arguments in (
-                    ("character.set", {
-                        "id": settings_before.get("active_character_id", "alfred"),
-                        "visible": settings_before.get("character_visible", False),
-                    }),
                     ("settings.patch", restore_patch),
                     ("focus.set", {"mode": settings_before.get("focus_mode", "off")}),
                     ("display.orientation_set", {"mode": settings_before.get("orientation_mode", "auto")}),
@@ -4710,8 +4469,7 @@ def run_workflows(
                     restored = client.call("settings.get").get("settings", {})
                     keys = (
                         "volume", "brightness", "night_mode", "focus_mode", "clock_face", "accent",
-                        "launcher", "active_character_id", "character_visible", "presence_auto_sync",
-                        "custom_family_group", "muted", "active_app", "orientation_mode",
+                        "launcher", "muted", "active_app", "orientation_mode",
                     ) + tuple(
                         key for key in (
                             "screensaver_enabled", "screensaver_idle_seconds", "screensaver_slide_seconds",
@@ -4723,8 +4481,6 @@ def run_workflows(
                         )
                         if key in settings_before
                     )
-                    if stage_fixtures:
-                        keys += ("character_order", "character_heights_cm")
                     mismatched = [key for key in keys if restored.get(key) != settings_before.get(key)]
                     check("00-qa-lease-settings-restored", not mismatched,
                           f"restored={len(keys) - len(mismatched)}/{len(keys)} settings" +
@@ -4796,7 +4552,6 @@ def run_workflows(
         "clips": motion_info["clips"],
         "timings": timings,
         "hw_audit": hw_audit,
-        "stage_motion": stage_motion,
         "feature_journeys": feature_journeys,
         "workflows": workflow_results,
         "captures": captures,
@@ -4832,7 +4587,7 @@ def run_self_test() -> int:
     clean_pre = {"pid": 1234, "rss_kb": 100 * 1024, "threads": 12, "fds": 40, "zombies": 0}
     clean_post = {"pid": 1234, "rss_kb": 112 * 1024, "threads": 14, "fds": 45, "zombies": 0}
     clean_timings = {
-        "max_frame_cpu_ms": 8.4, "home_open_ms": 220.0, "character_switch_ms": 141.0,
+        "max_frame_cpu_ms": 8.4, "home_open_ms": 220.0,
         "rotation_to_portrait_ms": 110.0, "rotation_to_landscape_ms": 102.0,
         "kms_rendered_frames": 72, "kms_cpu_clock_failures": 0,
     }
@@ -4846,7 +4601,6 @@ def run_self_test() -> int:
     missing = audit_unit01_hw_health({}, {}, [], {})
     assert any("max_frame_cpu_ms measurement" in x for x in missing)
     assert any("home_open_ms measurement" in x for x in missing)
-    assert any("character_switch_ms measurement" in x for x in missing)
     assert any("rotation_to_portrait_ms measurement" in x for x in missing)
     assert any("post-tour fds measurement" in x for x in missing)
     assert audit_unit01_hw_health(clean_pre, clean_post, [], clean_timings) == []
@@ -4920,30 +4674,25 @@ def run_self_test() -> int:
     drag_jitter = audit_drag_smoothness([_rect_b64(x) for x in (10, 70, 15, 80, 20, 90)])
     assert not drag_jitter["ok"] and drag_jitter["oscillations"] > 0, drag_jitter
 
-    # Stage sprite aspect-ratio distortion guard unit tests.
-    music_snap = {
-        "family_sprites": [{
-            "id": "alfred",
-            "leaving": False,
-            "sprite_w": 112,
-            "sprite_h": 320,
-            "motion_w": 149,
-            "motion_h": 320,
-            "sx": 1.0,
-            "sy": 1.0,
-        }],
-    }
-    aspect_ok = audit_stage_sprite_aspect(
-        music_snap,
-        {"elements": [{"role": "Image", "label": "stage-sprite:alfred", "bounds": [100, 200, 257, 552]}]},
-    )
-    assert aspect_ok["ok"] and aspect_ok["max_rel_err"] < 0.01, aspect_ok
-
-    aspect_squished = audit_stage_sprite_aspect(
-        music_snap,
-        {"elements": [{"role": "Image", "label": "stage-sprite:alfred", "bounds": [100, 200, 194, 552]}]},
-    )
-    assert not aspect_squished["ok"] and aspect_squished["max_rel_err"] > 0.20, aspect_squished
+    clean_clock = {"page": "home", "character_visible": False, "family_gathering": False, "family_sprites": []}
+    face = {"type": "QuackMinimalClock"}
+    check_ordinary_page(clean_clock, {"elements": [face]}, "home")
+    for dirty, elements in (
+        ({"character_visible": True}, [face]),
+        ({"family_gathering": True}, [face]),
+        ({"family_sprites": [{"id": "atlas"}]}, [face]),
+        ({}, [face, {"type": "QuackCornerButton"}]),
+        ({}, [face, {"label": "stage-sprite:atlas"}]),
+        ({}, []),
+        ({"page": "apps"}, [{"label": "Sounds", "role": "Button"}, {"type": "QuackCharacterLibrary"}]),
+    ):
+        snap = {**clean_clock, **dirty}
+        try:
+            check_ordinary_page(snap, {"elements": elements}, snap["page"])
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"accepted a broken ordinary page: {snap}, {elements}")
 
     with tempfile.TemporaryDirectory(prefix="quack-e2e-selftest-") as tmp:
         tmp_dir = Path(tmp)
@@ -5013,13 +4762,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp", default="http://127.0.0.1:18765/mcp", help="Target MCP URL (Simulator)")
     parser.add_argument("--unit01", action="store_true", help="Tunnel to Live Unit 01 over SSH and use kernel evdev touch")
-    parser.add_argument("--stage-pins", help="Comma-separated list of up to four installed stage demo kits")
-    parser.add_argument("--stage-height", action="append", default=[], metavar="ID=CM",
-                        help="Set a private height measurement for a stage demo kit")
-    parser.add_argument("--stage-sleep-scale", action="append", default=[], metavar="ID=FRACTION",
-                        help="Verify an authored Sleep scale for a stage demo kit")
-    parser.add_argument("--stage-music-clip", metavar="ID", help="Require an authored Music clip on a stage tap")
-    parser.add_argument("--stage-fixtures", action="store_true", help="Exercise demo presence and Music fixtures")
+    parser.add_argument("--presence-fixture", "--stage-fixtures", action="store_true",
+                        help="Inject a simulated household arrival on Clock and Apps")
     parser.add_argument("--feature-seed", type=int, action="append",
                         help="Replay specific simulator Home touch sequences (default: 23 and 101)")
     parser.add_argument("--feature-negative-control", action="store_true",
@@ -5043,32 +4787,12 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if args.stage_fixtures and (args.unit01 or args.allow_speaker_audio):
-        parser.error("--stage-fixtures requires the silent simulator")
+    if args.presence_fixture and (args.unit01 or args.allow_speaker_audio):
+        parser.error("--presence-fixture requires the silent simulator")
     if (args.feature_seed or args.feature_negative_control) and (args.unit01 or args.allow_speaker_audio):
         parser.error("feature replay requires the silent simulator")
     if args.feature_negative_control and len(args.feature_seed or []) != 1:
         parser.error("--feature-negative-control requires exactly one --feature-seed")
-    if (args.stage_pins or args.stage_height or args.stage_sleep_scale or args.stage_music_clip) and not args.stage_fixtures:
-        parser.error("Stage calibration and Music clip options require --stage-fixtures")
-    stage_pins = [member.strip() for member in args.stage_pins.split(",")] if args.stage_pins else None
-    if stage_pins and (len(stage_pins) > 4 or len(set(stage_pins)) != len(stage_pins) or "" in stage_pins):
-        parser.error("--stage-pins requires up to four distinct character IDs")
-
-    try:
-        stage_heights = {id: int(cm) for id, cm in (item.split("=", 1) for item in args.stage_height)}
-        if any(not id or not 1 <= cm <= 999 for id, cm in stage_heights.items()):
-            raise ValueError
-    except ValueError:
-        parser.error("--stage-height expects ID=CM with a whole-centimeter measurement")
-    try:
-        stage_sleep_scales = {id: float(scale) for id, scale in
-                              (item.split("=", 1) for item in args.stage_sleep_scale)}
-        if any(not id or not 0 < scale <= 1 for id, scale in stage_sleep_scales.items()):
-            raise ValueError
-    except ValueError:
-        parser.error("--stage-sleep-scale expects ID=FRACTION in (0, 1]")
-
     if args.unit01:
         if args.dispatch not in (None, "evdev"):
             parser.error("--unit01 requires --dispatch evdev")
@@ -5098,11 +4822,7 @@ def main() -> int:
             audible=args.allow_speaker_audio,
             unit01=False,
             ipc_dir=args.ipc_dir,
-            stage_fixtures=args.stage_fixtures,
-            stage_pins=stage_pins,
-            stage_heights=stage_heights,
-            stage_sleep_scales=stage_sleep_scales,
-            stage_music_clip=args.stage_music_clip,
+            presence_fixture=args.presence_fixture,
             feature_seeds=tuple(args.feature_seed or DEFAULT_FEATURE_SEEDS),
             feature_negative_control=args.feature_negative_control,
         )
