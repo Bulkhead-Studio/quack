@@ -779,15 +779,18 @@ mod tests {
     #[test]
     fn command_drain_delivers_pending_commands_before_reporting_shutdown() {
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(UiCommand::VolumeNow(40)).unwrap();
-        tx.send(UiCommand::VolumeNow(60)).unwrap();
+        let notifications = [40, 60].map(|percent| UiCommand::Volume {
+            percent,
+            muted: false,
+            reveal: false,
+        });
+        for notification in &notifications {
+            tx.send(notification.clone()).unwrap();
+        }
         drop(tx);
         let mut delivered = Vec::new();
         let running = drain_commands(&rx, |cmd| delivered.push(cmd));
-        assert_eq!(
-            delivered,
-            [UiCommand::VolumeNow(40), UiCommand::VolumeNow(60)]
-        );
+        assert_eq!(delivered, notifications);
         assert!(!running);
         assert!(!drain_commands(&rx, |_| panic!("unexpected command")));
     }

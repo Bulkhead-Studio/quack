@@ -231,8 +231,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["volume", "brightness", "focus", "orientation", "status", "undo", "request_restart"] },
-                    "level": { "type": "integer", "description": "Level 0..100." },
-                    "mode": { "type": "string", "description": "off, do_not_disturb, sleep." },
+                    "level": { "type": "integer", "description": "Volume 1..10 or explicit percent; brightness 0..100." },
+                    "mode": { "type": "string", "description": "Focus: off/do_not_disturb/sleep. Volume: percent/min/max/up/down/mute/unmute/status." },
+                    "count": { "type": "integer" },
                     "orientation": { "type": "string", "enum": ["auto", "landscape", "portrait"] }
                 },
                 "required": ["action"]
@@ -726,11 +727,30 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let action = require_action(&obj, "device_control")?;
             match action.as_str() {
                 "volume" => {
-                    let level = obj
-                        .get("level")
-                        .and_then(parse_i64_value)
-                        .ok_or_else(|| "device_control volume requires level".to_string())?;
-                    Ok(("settings.patch".into(), json!({ "volume": level })))
+                    let mode = obj.get("mode").map_or(Some("level"), Value::as_str);
+                    let level = obj.get("level");
+                    let count = obj.get("count");
+                    let args = match (mode, level, count) {
+                        (Some("level"), Some(v), None) => match v.as_i64() {
+                            Some(n @ 1..=10) => json!({"action":"set","value":n * 10}),
+                            Some(n @ 11..=100) => json!({"action":"set","value":n}),
+                            _ => return Err("volume level must be 1..10 or 11..100 percent".into()),
+                        },
+                        (Some("percent"), Some(v), None) if matches!(v.as_u64(), Some(0..=100)) =>
+                            json!({"action":"set","value":v}),
+                        (Some("min"), None, None) => json!({"action":"set","value":10}),
+                        (Some("max"), None, None) => json!({"action":"set","value":100}),
+                        (Some(direction @ ("up" | "down")), None, count) => {
+                            let steps = count.map_or(Some(1), Value::as_i64)
+                                .filter(|n| (1..=10).contains(n))
+                                .ok_or("volume count must be 1..10")?;
+                            let delta = if direction == "down" { -steps } else { steps };
+                            json!({"action":"adjust","value":delta})
+                        }
+                        (Some(action @ ("mute" | "unmute" | "status")), None, None) => json!({"action":action}),
+                        _ => return Err("invalid volume mode, level or count".into()),
+                    };
+                    Ok(("speaker.volume".into(), args))
                 }
                 "brightness" => {
                     let level = obj
@@ -910,7 +930,9 @@ mod tests {
             source_badge: None,
             fallback_sources: Vec::new(),
         }];
-        QuackRuntime::new(cfg).unwrap()
+        let runtime = QuackRuntime::new(cfg).unwrap();
+        crate::eval::install_fixture_speaker(&runtime);
+        runtime
     }
 
     fn check_gemini_live_schema(tool: &str, path: &str, schema: &Value) {
@@ -967,6 +989,57 @@ mod tests {
             for (k, v) in props {
                 check_gemini_live_schema(tool, &format!("{path}.{k}"), v);
             }
+        }
+    }
+
+    #[test]
+    fn speaker_volume_contract() {
+        let resolve = |mut args: Value| {
+            args["action"] = json!("volume");
+            resolve_voice_facade_call("device_control", args)
+        };
+        for (args, canonical) in [
+            (json!({"level":7}), json!({"action":"set","value":70})),
+            (json!({"level":60}), json!({"action":"set","value":60})),
+            (json!({"mode":"percent","level":7}), json!({"action":"set","value":7})),
+            (json!({"mode":"percent","level":0}), json!({"action":"set","value":0})),
+            (json!({"mode":"min"}), json!({"action":"set","value":10})),
+            (json!({"mode":"max"}), json!({"action":"set","value":100})),
+            (json!({"mode":"down","count":2}), json!({"action":"adjust","value":-2})),
+            (json!({"mode":"up"}), json!({"action":"adjust","value":1})),
+        ] {
+            assert_eq!(resolve(args).unwrap(), ("speaker.volume".into(), canonical));
+        }
+        for mode in ["mute", "unmute", "status"] {
+            assert_eq!(resolve(json!({"mode":mode})).unwrap().1, json!({"action":mode}));
+        }
+        for invalid in [
+            json!({}), json!({"level":0}), json!({"level":101}), json!({"level":7.5}),
+            json!({"mode":"percent","level":-1}), json!({"mode":"mac"}),
+            json!({"mode":"up","count":0}), json!({"mode":"down","count":11}),
+            json!({"mode":"mute","level":7}), json!({"mode":"max","count":2}),
+        ] {
+            assert!(resolve(invalid.clone()).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn speaker_volume_reports_acknowledged_state() {
+        let dir = tempdir().unwrap();
+        let runtime = build_full_test_runtime(dir.path());
+        for (args, percent, level, muted) in [
+            (json!({"action":"set","value":70}), 70, 7, false),
+            (json!({"action":"adjust","value":-2}), 50, 5, false),
+            (json!({"action":"mute"}), 50, 5, true),
+            (json!({"action":"status"}), 50, 5, true),
+            (json!({"action":"unmute"}), 50, 5, false),
+        ] {
+            let result = runtime.invoke(CallerPrincipal::FamilyVoice, "speaker.volume", args).await;
+            assert!(result.ok, "{}", result.output);
+            assert_eq!(result.output, json!({"percent":percent,"level":level,"muted":muted}));
+        }
+        for bad in [json!({"action":"set","value":101}), json!({"action":"adjust","value":-11})] {
+            assert!(!runtime.invoke(CallerPrincipal::FamilyVoice, "speaker.volume", bad).await.ok);
         }
     }
 
@@ -1094,7 +1167,7 @@ mod tests {
             ("character", json!({ "action": "list" }), "character.list"),
             ("character", json!({ "action": "set", "id": "alfred", "visible": true }), "character.set"),
             ("character", json!({ "action": "create", "name": "Pip", "prompt": "friendly bluebird" }), "character.create"),
-            ("device_control", json!({ "action": "volume", "level": 45 }), "settings.patch"),
+            ("device_control", json!({ "action": "volume", "level": 45 }), "speaker.volume"),
             ("device_control", json!({ "action": "brightness", "level": 70 }), "settings.patch"),
             ("device_control", json!({ "action": "focus", "mode": "do_not_disturb" }), "focus.set"),
             ("device_control", json!({ "action": "orientation", "orientation": "portrait" }), "display.orientation_set"),

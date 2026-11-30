@@ -23,16 +23,14 @@ impl<S: Screen> Ui<S> {
             });
     }
 
-    /// The volume HUD with `percent`, hidden [`VOLUME_BAR`] after the last call.
-    pub fn show_volume(&self, percent: u8) {
-        self.volume.set(percent);
-        self.screen.set_volume(percent, true);
-        self.refresh_settings();
+    /// Reveal the last published speaker state until [`VOLUME_BAR`] after the last call.
+    pub(super) fn show_volume(&self) {
+        self.screen.set_volume_shown(true);
         let ui = self.this.borrow().clone();
         self.volume_timer
             .start(TimerMode::SingleShot, VOLUME_BAR, move || {
                 if let Some(ui) = ui.upgrade() {
-                    ui.screen.set_volume(ui.volume.get(), false);
+                    ui.screen.set_volume_shown(false);
                 }
             });
     }

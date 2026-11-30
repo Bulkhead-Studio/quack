@@ -71,7 +71,6 @@ use crate::ui::{
     QuackWeatherHourView, QuackWeatherView, Screen, SoundPackTileView, TimerLineView,
     WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView,
 };
-use crate::volume::VolumeRequest;
 use crate::wake_enroll::WakeEnrollController;
 
 mod callbacks;

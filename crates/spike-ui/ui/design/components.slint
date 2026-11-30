@@ -1467,52 +1467,56 @@ export component Dialog inherits Rectangle {
     }
 }
 
-// The volume HUD (volume keys, 2 s): next to the keys, on the desk side of the screen; at 270
-// degrees the keys are on the top edge near the right corner, so it sits top right and grows
-// towards Vol+. Never over the action band or the stage.
+// Slide only the top band. Keeping it mounted lets a second key press reverse an exit.
 export component VolumeHud inherits Rectangle {
-    in property <int> level: 40;
-    width: 360px;
-    height: 56px;
-    border-radius: self.height / 2;
+    in property <int> level;
+    in property <bool> muted;
+    in property <bool> shown;
+    in property <bool> still;
+    private property <int> stop: clamp(ceil(root.level / 10.0), 1, 10);
+    private property <float> target: root.muted ? 0 : clamp(root.level, 0, 100) / 10.0;
+    private property <float> fill: root.target;
+    animate fill { duration: root.still || !root.shown ? 0ms : 130ms; easing: ease-out; }
+
+    height: 88px;
+    y: root.shown ? 0px : -self.height;
+    animate y { duration: root.still ? 0ms : root.shown ? 145ms : 115ms; easing: ease-out; }
+    visible: root.shown || self.y > -self.height;
     background: Theme.surface;
-    border-width: 1px;
-    border-color: Theme.line;
     Icon {
-        x: 20px;
-        y: 14px;
+        x: 28px;
+        y: (parent.height - self.height) / 2;
         width: 28px;
         height: 28px;
-        source: root.level == 0 ? Icons.volume-off-28
-            : root.level >= 67 ? Icons.volume-high-28
-            : root.level >= 34 ? Icons.volume-medium-28 : Icons.volume-low-28;
-        color: Theme.text;
-    }
-    property <length> track-x: 64px;
-    property <length> track-width: self.width - self.track-x - 96px;
-    Rectangle {
-        x: root.track-x;
-        y: 25px;
-        width: root.track-width;
-        height: 6px;
-        border-radius: 3px;
-        background: Theme.line;
+        source: root.muted ? Icons.volume-off-28
+            : root.stop >= 7 ? Icons.volume-high-28
+            : root.stop >= 4 ? Icons.volume-medium-28 : Icons.volume-low-28;
     }
     Rectangle {
-        x: root.track-x;
-        y: 25px;
-        width: max(self.height, root.track-width * clamp(root.level, 0, 100) / 100);
+        x: 76px;
+        y: (parent.height - self.height) / 2;
+        width: readout.x - self.x - 20px;
         height: 6px;
         border-radius: 3px;
-        background: Theme.accent;
+        background: Theme.surface-3;
+        Rectangle {
+            x: 0px;
+            width: parent.width * root.fill / 10;
+            height: parent.height;
+            border-radius: parent.border-radius;
+            background: Theme.text;
+        }
     }
-    Text {
-        x: parent.width - 20px - self.width;
-        width: 68px;
+    readout := Text {
+        width: 70px;
+        x: parent.width - 28px - self.width;
+        // A short directional nudge settles with the fill while the new value is readable immediately.
+        y: clamp(root.target - root.fill, -1, 1) * 4px;
         height: parent.height;
-        text: root.level + "%";
+        text: root.muted ? "Muted" : root.stop;
         font-family: "Inter Tnum";
-        font-size: 24px;
+        font-size: root.muted ? 22px : 39px;
+        font-weight: 600;
         color: Theme.text;
         horizontal-alignment: right;
         vertical-alignment: center;

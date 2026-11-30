@@ -182,6 +182,7 @@ pub(crate) struct MixBus {
     state: Mutex<State>,
     tap: Mutex<TapState>,
     silent_output: AtomicBool,
+    speaker_muted: AtomicBool,
     ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
     cond: Condvar,
     volume: AtomicU32,
@@ -206,6 +207,7 @@ impl MixBus {
             state: Mutex::new(State::default()),
             tap: Mutex::new(TapState::default()),
             silent_output: AtomicBool::new(false),
+            speaker_muted: AtomicBool::new(false),
             ultrasonic,
             cond: Condvar::new(),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
@@ -326,6 +328,14 @@ impl MixBus {
 
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_speaker_muted(&self, muted: bool) {
+        self.speaker_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn is_speaker_muted(&self) -> bool {
+        self.speaker_muted.load(Ordering::Acquire)
     }
 
     pub fn output_level(&self) -> Level {
@@ -592,7 +602,8 @@ impl MixBus {
             }
         });
 
-        let vol = self.volume();
+        let muted = self.is_speaker_muted();
+        let vol = if muted { 0.0 } else { self.volume() };
         let silent = self.silent_output.load(Ordering::Acquire);
         let mut sum = 0f64;
         let mut peak = 0i32;
@@ -618,7 +629,7 @@ impl MixBus {
         st.pos = p1;
         drop(st);
         if let Some(us) = &self.ultrasonic {
-            us.mix_period(out, channels, self.rate, silent, normal_busy);
+            us.mix_period(out, channels, self.rate, silent || muted, normal_busy);
         }
         if let Some(mono) = tap_mono {
             let mut tap = lock(&self.tap);
@@ -996,6 +1007,27 @@ mod tests {
         sh.gain.store(1f32.to_bits(), Ordering::Relaxed);
         m.render(&mut buf, 1);
         assert_eq!(buf[959], 1000);
+    }
+
+    #[test]
+    fn speaker_mute_silences_the_mix_without_changing_gain_or_the_qa_gate() {
+        let m = MixBus::new(48_000, 0.5);
+        let id = m.next_id();
+        m.add_clip(id, clip(vec![12_000; 4_800]), 1, Duration::ZERO, None);
+        let mut samples = [0; 960];
+        m.set_speaker_muted(true);
+        assert!(!m.render(&mut samples, 1).active_audio);
+        assert!(samples.iter().all(|&s| s == 0));
+        assert_eq!(m.volume(), 0.5);
+        assert!(!m.is_silent_tap());
+
+        m.set_silent_tap(true, 960);
+        m.render(&mut samples, 1);
+        assert_eq!(m.tap_snapshot().nonzero_frames, 0);
+        m.set_speaker_muted(false);
+        m.render(&mut samples, 1);
+        assert!(samples.iter().all(|&s| s == 0));
+        assert_eq!(m.tap_snapshot().nonzero_frames, 960);
     }
 
     #[test]

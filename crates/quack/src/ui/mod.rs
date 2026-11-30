@@ -628,8 +628,9 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_music_previous(&self, f: impl Fn() + 'static);
     fn set_settings_open(&self, open: bool);
     fn set_notifications_hidden(&self, hidden: bool);
-    /// The volume HUD: percentage and whether it is shown.
-    fn set_volume(&self, percent: u8, shown: bool);
+    /// Reveal or dismiss the volume HUD.
+    fn set_volume_shown(&self, shown: bool);
+    fn set_volume_hud(&self, percent: u8, muted: bool);
     fn get_character_cx(&self) -> f32;
     fn get_character_top(&self) -> f32;
     fn get_character_height(&self) -> f32;
@@ -1233,6 +1234,8 @@ macro_rules! impl_screen {
                 });
                 if let Some(obj) = snap.as_object_mut() {
                     let sz = ComponentHandle::window(self).size();
+                    obj.insert("speaker_volume_percent".into(), serde_json::json!(self.get_volume_hud_percent()));
+                    obj.insert("speaker_muted".into(), serde_json::json!(self.get_volume_hud_muted()));
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
                     obj.insert("portrait".into(), serde_json::json!(self.get_portrait()));
                     obj.insert("orient_settle".into(), serde_json::json!(self.get_orient_settle_progress()));
@@ -1885,9 +1888,12 @@ macro_rules! impl_screen {
             fn on_music_previous(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_music_previous(self, f)
             }
-            fn set_volume(&self, percent: u8, shown: bool) {
-                $m::CompanionWindow::set_volume(self, percent as i32);
+            fn set_volume_shown(&self, shown: bool) {
                 $m::CompanionWindow::set_volume_shown(self, shown);
+            }
+            fn set_volume_hud(&self, percent: u8, muted: bool) {
+                $m::CompanionWindow::set_volume_hud_percent(self, i32::from(percent));
+                $m::CompanionWindow::set_volume_hud_muted(self, muted);
             }
             fn get_character_cx(&self) -> f32 {
                 $m::CompanionWindow::get_character_cx(self)

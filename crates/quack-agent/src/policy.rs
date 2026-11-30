@@ -926,7 +926,7 @@ mod tests {
         let traces = Arc::new(TraceStore::default());
         let mgr = build_policy_manager(safety, traces.clone());
 
-        for tool_name in ["device.status", "family.events_list", "home.list"] {
+        for tool_name in ["device.status", "family.events_list", "home.list", "speaker.volume"] {
             let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool(tool_name));
             let ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
                 CallerPrincipal::FamilyPeer,
@@ -941,6 +941,6 @@ mod tests {
             assert_eq!(err.code, "quack.policy.principal_denied");
             assert!(err.message.contains("FamilyPeer principal may only access scoped /api/link/* endpoints"));
         }
-        assert_eq!(traces.counters().policy_denials, 3);
+        assert_eq!(traces.counters().policy_denials, 4);
     }
 }

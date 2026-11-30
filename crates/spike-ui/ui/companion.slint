@@ -790,6 +790,8 @@ export component CompanionWindow inherits Window {
             : root.volume >= 67 ? 3 : root.volume >= 34 ? 2 : 1;
     }
 
+    in property <int> volume-hud-percent: 40;
+    in property <bool> volume-hud-muted;
     in property <bool> volume-shown: false;
 
     callback screenshot-requested();
@@ -5293,7 +5295,6 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- The volume HUD, next to the keys (top right at 270 degrees), over everything.
     // ---- Global Left-Edge Swipe-to-Go-Back (x: 0..64px full height across every app & overlay).
     // Full 64px hot zone (39px usable past ThinkSmart's 25px bezel deadzone) with:
     // - horizontal angle-lock (ignores accidental vertical scroll drift near x=34..64px),
@@ -5424,10 +5425,13 @@ export component CompanionWindow inherits Window {
             font-size: 20px;
         }
     }
-    if root.volume-shown: VolumeHud {
-        x: root.portrait ? (root.width - 24px - self.width) : (Grid.col-x + Grid.col-width - self.width);
-        y: 16px;
-        level: root.volume;
+    VolumeHud {
+        x: 0px;
+        width: root.width;
+        level: root.volume-hud-percent;
+        shown: root.volume-shown;
+        muted: root.volume-hud-muted;
+        still: root.still || root.is-night || root.quack-focus-mode == "sleep";
     }
 
     // The alarm and reminder surfaces take priority over an unconfirmed restart.

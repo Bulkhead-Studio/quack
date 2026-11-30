@@ -79,6 +79,51 @@ class McpClient:
         return structured
 
 
+def run_volume_hud_checks(client, check, grab, record_clip):
+    saved = client.call("speaker.volume", action="status")
+
+    def volume_turn(utterance, arguments, percent, muted):
+        turn = client.call(
+            "qa.voice_turn", utterance=utterance, speech_ms=180,
+            reply="Done.", tool_call={"name": "device_control",
+                                      "arguments": {"action": "volume", **arguments}},
+        )
+        response = dict(turn["tool_responses"]).get("device_control")
+        expected = {"percent": percent, "level": (percent + 9) // 10, "muted": muted}
+        if response != expected:
+            raise AssertionError(f"{utterance!r}: expected {expected}, got {response}")
+        return client.call("qa.wait_for", volume_shown=True, speaker_volume_percent=percent,
+                           speaker_muted=muted, timeout_ms=1000)["snapshot"]
+
+    try:
+        for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
+            client.call("display.orientation_set", mode=orientation)
+            client.call("qa.wait_for", portrait=orientation == "portrait", state="home",
+                        settled=True, timeout_ms=4000)
+            client.call("speaker.volume", action="set", value=30)
+            client.call("qa.wait_for", volume_shown=False, timeout_ms=3500)
+            record_clip(
+                f"09-volume-hud-{orientation}", f"Volume HUD · {orientation}",
+                lambda: volume_turn("Volume to seven", {"level": 7}, 70, False),
+                fps=24, max_frames=32, filmstrip_name=f"09-volume-{orientation}-filmstrip.png",
+            )
+            grab(f"09-volume-seven-{orientation}", annotate=False, expected_size=size)
+            volume_turn("Play quieter", {"mode": "down"}, 60, False)
+            volume_turn("Mute", {"mode": "mute"}, 60, True)
+            grab(f"09-volume-muted-{orientation}", annotate=False, expected_size=size)
+            volume_turn("Unmute", {"mode": "unmute"}, 60, False)
+            snap = client.call("qa.wait_for", volume_shown=False, settled=True,
+                               timeout_ms=3500)["snapshot"]
+            check(f"09-volume-hud-{orientation}", snap["speaker_volume_percent"] == 60
+                  and not snap["speaker_muted"], "7→70%, quieter→60%, mute/unmute, HUD dismisses")
+    finally:
+        client.call("speaker.volume", action="set", value=saved["percent"])
+        if saved["muted"]:
+            client.call("speaker.volume", action="mute")
+        client.call("display.orientation_set", mode="landscape")
+        client.call("qa.wait_for", portrait=False, volume_shown=False, timeout_ms=5000)
+
+
 def build_unit01_ssh_base(unit_dir: Path) -> tuple[list[str], str]:
     """Return pinned SSH command prefix and target host for Unit 01."""
     ip_file = unit_dir / "debian-ip"
@@ -2583,6 +2628,8 @@ def run_workflows(
                 barge_res["closed"] is True and not barge_snap.get("voice_error_visible", False),
                 f"closed={barge_res['closed']} error_visible={barge_snap.get('voice_error_visible')}",
             )
+
+            run_volume_hud_checks(client, check, grab, record_clip)
 
             def _portrait_flip_and_tray():
                 client.call("display.orientation_set", mode="portrait")
