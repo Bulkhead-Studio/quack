@@ -1836,6 +1836,7 @@ enum VoiceMemoryAction {
     Arm,
     Confirm,
     Cancel,
+    ForgetMe,
     AllowPrivate,
     DenyPrivate,
 }
@@ -1906,6 +1907,12 @@ async fn handle_voice_memory(
                 ).map_err(|_| (
                     "409 Conflict",
                     "This memory request is unavailable or expired.",
+                ))?;
+            }
+            VoiceMemoryAction::ForgetMe => {
+                memory.consent_step(&principal, "forget_me").map_err(|_| (
+                    "503 Service Unavailable",
+                    "Couldn't forget personal voice memory on this display. Try again.",
                 ))?;
             }
             VoiceMemoryAction::Arm | VoiceMemoryAction::Confirm | VoiceMemoryAction::Cancel => {
@@ -4933,6 +4940,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 401);
+        let unpaired = client
+            .post(&endpoint)
+            .json(&json!({ "action": "forget_me" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpaired.status().as_u16(), 401);
         let response = client
             .get(format!("{base}/api/state"))
             .send()
@@ -4961,6 +4975,8 @@ mod tests {
         for invalid in [
             json!({ "action": "download" }),
             json!({ "action": "enable", "person": "untrusted" }),
+            json!({ "action": "forget_me", "profile": "untrusted" }),
+            json!({ "action": "forget_me", "request": "e8d75a2a-88dd-4c91-9376-154d5a5744a1" }),
             json!({ "action": "allow_private" }),
             json!({ "action": "deny_private", "request": "untrusted" }),
             json!({}),
@@ -5108,6 +5124,33 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(replay.status().as_u16(), 409);
+
+            let request = runtime.ctx.voice_memory.fixture_private_request(&principal);
+            let response = client
+                .post(&endpoint)
+                .bearer_auth(&other_token)
+                .json(&json!({ "action": "forget_me" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let status = client
+                .get(&endpoint)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                status.json::<Value>().await.unwrap()["private_request"],
+                request
+            );
+            let response = post()
+                .json(&json!({ "action": "forget_me" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            assert!(response.json::<Value>().await.unwrap()["private_request"].is_null());
         } else {
             assert_eq!(response.status().as_u16(), 503);
             assert_eq!(
@@ -5117,7 +5160,7 @@ mod tests {
             assert!(!runtime.ctx.voice_memory.enabled());
         }
 
-        for action in ["pause", "erase"] {
+        for action in ["pause", "forget_me", "erase"] {
             let response = post()
                 .json(&json!({ "action": action }))
                 .send()
@@ -5128,7 +5171,7 @@ mod tests {
                 response.json::<Value>().await.unwrap(),
                 json!({ "enabled": false, "available": runtime.ctx.voice_memory.available(), "consent": "idle", "private_request": null })
             );
-            assert_eq!(notebook_path.exists(), action == "pause");
+            assert_eq!(notebook_path.exists(), action != "erase");
         }
         assert!(!runtime.ctx.voice_memory.enabled());
         handle.shutdown();

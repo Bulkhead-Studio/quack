@@ -420,7 +420,8 @@
             <p class="muted small m-0">Pausing stops voice memory and keeps what's saved.</p>
             <div id="voice-memory-actions" class="row wrap gap-sm">
               <button id="btn-voice-memory-toggle" class="btn btn-secondary btn-sm" type="button" disabled>Turn on</button>
-              <button id="btn-voice-memory-erase" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Erase memory…</button>
+              <button id="btn-voice-memory-forget-me" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Forget me…</button>
+              <button id="btn-voice-memory-erase" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Erase all voice memory…</button>
             </div>
             <div id="voice-consent-panel" class="backup-section stack-sm hidden">
               <p id="voice-consent-status" class="muted small m-0" role="status"></p>
@@ -437,7 +438,8 @@
               </div>
             </div>
             <div id="voice-memory-confirm" class="backup-section stack-sm hidden">
-              <p class="small m-0">Erase all voice memory from this display and turn it off? Previously exported backups can still contain this data.</p>
+              <p id="voice-memory-erase-warning" class="small m-0">Erase all voice memory from this display and turn it off? Previously exported backups can still contain this data.</p>
+              <p id="voice-memory-forget-warning" class="small m-0 hidden">Remove the learned voice, personal notebook, and pending permissions linked to this phone? Shared listening history and existing backups are kept.</p>
               <div class="row wrap gap-sm">
                 <button id="btn-voice-memory-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
                 <button id="btn-voice-memory-confirm" class="btn btn-danger btn-sm" type="button">Erase and turn off</button>
