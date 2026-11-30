@@ -654,8 +654,11 @@ def audit_drag_smoothness(
     max_step_val = max(step_shares)
     top2_val = sum(sorted(step_shares, reverse=True)[:2])
     if len(active_idx) >= 2:
-        mid = active_idx[0] + (active_idx[-1] - active_idx[0] + 1) // 2
+        span = active_idx[-1] - active_idx[0] + 1
+        mid = active_idx[0] + span // 2
         first_half_share = sum(step_shares[active_idx[0]:mid])
+        if span % 2 == 1:
+            first_half_share += 0.5 * step_shares[mid]
     else:
         first_half_share = 0.0
 
@@ -4976,6 +4979,12 @@ def run_self_test() -> int:
     drag_teleport = audit_drag_smoothness([_rect_b64(x) for x in (10, 11, 12, 13, 14, 104)])
     assert not drag_teleport["ok"], drag_teleport
     assert drag_teleport["max_step_path_share"] > 0.42 and drag_teleport["first_half_share"] < 0.22, drag_teleport
+
+    # Odd active-step span (5 steps): steady ramp passes true 50% split; late-teleport still fails.
+    odd_smooth = audit_drag_smoothness([_rect_b64(x) for x in (10, 22, 36, 54, 74, 96)])
+    assert odd_smooth["ok"] and odd_smooth["active_steps"] == 5 and odd_smooth["first_half_share"] >= 0.22, odd_smooth
+    odd_late_jump = audit_drag_smoothness([_rect_b64(x) for x in (10, 14, 18, 22, 60, 104)])
+    assert not odd_late_jump["ok"] and odd_late_jump["first_half_share"] < 0.22, odd_late_jump
 
     drag_jitter = audit_drag_smoothness([_rect_b64(x) for x in (10, 70, 15, 80, 20, 90)])
     assert not drag_jitter["ok"] and drag_jitter["oscillations"] > 0, drag_jitter
