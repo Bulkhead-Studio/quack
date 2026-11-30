@@ -45,7 +45,6 @@ pub mod voice;
 pub mod voice_facade;
 pub mod voice_inbox;
 pub mod voice_memory;
-mod voice_summary;
 pub mod weather;
 pub mod youtube;
 

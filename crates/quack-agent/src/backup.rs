@@ -55,7 +55,6 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "ha-setup.json",
     "ha-auth.json",
     "music-accounts.json",
-    "companion-sessions.json",
     "ai-auth.json",
     "family-events.json",
     "linked-units.json",
@@ -323,6 +322,96 @@ where
     }
     guard.disarm();
     sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Open and read a strictly private (`0600`), non-symlink (`O_NOFOLLOW`), single-link (`nlink == 1`)
+/// regular file bounded to `max_bytes`, verifying `fstat` on the open descriptor matches `lstat`.
+/// Returns `Ok(None)` if the file does not exist; `PermissionDenied` on symlink/hardlink/mode/race
+/// violations; `InvalidData` if the file exceeds `max_bytes`.
+pub(crate) fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    validate_private_file_meta(&lstat)?;
+    if lstat.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private file exceeds maximum size",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o100000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    let file = opts.open(path).map_err(|err| {
+        if err.raw_os_error() == Some(40) {
+            io::Error::new(io::ErrorKind::PermissionDenied, "refusing to follow symlink")
+        } else {
+            err
+        }
+    })?;
+    let fstat = file.metadata()?;
+    validate_private_file_meta(&fstat)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private file changed during open",
+            ));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private file exceeds maximum size",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private file exceeds maximum size",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn validate_private_file_meta(meta: &fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private file must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private file must be mode 0600 with nlink == 1",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -880,6 +969,7 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String
     if is_disposable_filename(last_name)
         || state_rel == RECOVERY_KEY_FILE
         || state_rel == BACKUP_META_FILE
+        || state_rel == "companion-sessions.json"
         || state_rel == crate::speaker_profiles::SPEAKER_PROFILES_FILE
         || state_rel == crate::voice_memory::NOTEBOOK_FILE
         || state_rel == crate::voice_memory::CONSENT_FILE
@@ -1519,5 +1609,60 @@ mod tests {
             );
             assert!(!dst.path().join(forbidden).exists());
         }
+    }
+
+    #[test]
+    fn companion_sessions_excluded_from_export_and_rejected_on_restore() {
+        let src = tempdir().unwrap();
+        let key = ensure_recovery_key(src.path()).unwrap();
+        let key_bytes = decode_recovery_key(&key).unwrap();
+        fs::write(src.path().join("settings.json"), br#"{"volume":50}"#).unwrap();
+        write_file_atomic_durable(
+            &src.path().join("companion-sessions.json"),
+            br#"[{"id":"dev-1","token_sha256":"deadbeef","device_name":"Phone","client_kind":"web","paired_at":1,"last_seen_at":1}]"#,
+            0o600,
+        )
+        .unwrap();
+
+        let exported = export_encrypted_backup(src.path(), &BackupOptions::default()).unwrap();
+        assert_eq!(
+            exported.file_count, 1,
+            "shared backup must exclude companion-sessions.json"
+        );
+
+        let dst = tempdir().unwrap();
+        restore_encrypted_backup(dst.path(), &exported.bytes, &key, None).unwrap();
+        assert!(dst.path().join("settings.json").exists());
+        assert!(
+            !dst.path().join("companion-sessions.json").exists(),
+            "restored backup must not recreate companion-sessions.json"
+        );
+
+        let rel = "state/companion-sessions.json";
+        let payload = br#"[{"id":"forged","token_sha256":"bad","device_name":"Attacker","client_kind":"web","paired_at":1,"last_seen_at":1}]"#;
+        let manifest = serde_json::to_vec(&BackupManifest {
+            format_version: 1,
+            created_at_unix: 100,
+            include_packs: false,
+            content_etag: "abc".into(),
+            files: vec![ManifestFileEntry {
+                path: rel.into(),
+                size: payload.len() as u64,
+                sha256: sha256_hex(payload),
+            }],
+        })
+        .unwrap();
+        let forged = build_custom_encrypted_archive(
+            &key_bytes,
+            &[
+                ("manifest.json", tar::EntryType::Regular, &manifest, None),
+                (rel, tar::EntryType::Regular, payload, None),
+            ],
+        );
+        assert!(
+            restore_encrypted_backup(dst.path(), &forged, &key, None).is_err(),
+            "restore must reject forged archive containing state/companion-sessions.json"
+        );
+        assert!(!dst.path().join("companion-sessions.json").exists());
     }
 }
