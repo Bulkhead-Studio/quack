@@ -626,7 +626,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_music_previous(&self, f: impl Fn() + 'static);
     fn set_settings_open(&self, open: bool);
     fn set_notifications_hidden(&self, hidden: bool);
-    /// The volume HUD: percentage and whether it is shown.
+    /// Reveal or dismiss the volume HUD.
     fn set_volume_shown(&self, shown: bool);
     fn set_volume_hud(&self, percent: u8, muted: bool);
     fn get_character_cx(&self) -> f32;

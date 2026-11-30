@@ -318,7 +318,6 @@ pub struct Ui<S: Screen> {
     /// Automatic brightness (None: the configured levels).
     auto: RefCell<Option<Auto>>,
     lux_seq: Cell<u32>,
-    /// The percentage on the HUD.
     /// The weather from Home Assistant (None = no real data: the box is hidden).
     weather: RefCell<Option<Weather>>,
     desk: RefCell<Desk>,
