@@ -84,6 +84,8 @@ def mix(left, right, left_gain, right_gain):
 
 def summary(values):
     ranks = sorted(values)
+    if not ranks:
+        return dict(n=0, min=None, median=None, p95=None, max=None)
     return dict(n=len(ranks), min=ranks[0], median=statistics.median(ranks),
                 p95=ranks[math.ceil(.95 * len(ranks)) - 1], max=ranks[-1])
 
@@ -98,7 +100,20 @@ def main():
                         help="Write public-corpus vectors and chapter labels for policy replay.")
     parser.add_argument("--mixed-embedding-output", type=Path,
                         help="Write overlap cases and source speaker IDs for policy replay.")
+    parser.add_argument("--mix-holdout", action="store_true",
+                        help="Use different utterances and pairings for mixed-speaker evaluation.")
+    parser.add_argument("--require-mixed-rejection", action="store_true",
+                        help="Fail if any matched mixed-speaker input emits an embedding.")
+    parser.add_argument("--min-clean-acceptance", type=float, default=0,
+                        help="Fail when the accepted fraction of single-speaker clips falls below this.")
+    parser.add_argument("--max-wall-p95-ms", type=float, default=math.inf,
+                        help="Fail above this accepted-inference p95 wall time in milliseconds.")
+    parser.add_argument("--max-rss-kib", type=int,
+                        help="Fail above this peak child RSS in KiB.")
     args = parser.parse_args()
+    if (not 0 <= args.min_clean_acceptance <= 1 or not args.max_wall_p95_ms > 0
+            or (args.max_rss_kib is not None and args.max_rss_kib <= 0)):
+        parser.error("invalid deployment gate threshold")
     worker = args.worker.resolve()
     controls = {
         "too_short": bytes(95998),
@@ -122,6 +137,7 @@ def main():
     latency = []
     cpu = []
     replay = []
+    mix_clip = -2 if args.mix_holdout else -1
     for speaker, clips in audio_clips(args.test_clean):
         reader_embeddings = []
         for _, pcm in clips:
@@ -131,8 +147,8 @@ def main():
                 latency.append(wall_ms)
                 cpu.append(cpu_ms)
         vectors.append(reader_embeddings)
-        if reader_embeddings[-1] is not None:
-            accepted_audio.append((speaker, clips[-1][1]))
+        if reader_embeddings[mix_clip] is not None:
+            accepted_audio.append((speaker, clips[mix_clip][1]))
         replay.append({"speaker": speaker, "clips": [
             {"chapter": chapter, "embedding": embedding}
             for (chapter, _), embedding in zip(clips, reader_embeddings, strict=True)
@@ -145,7 +161,10 @@ def main():
             json.dump(replay, output)
 
     overlap = {"equal_level": 0, "quieter_second_speaker": 0, "speaker_switch": 0}
-    pairs = list(zip(accepted_audio[::2], accepted_audio[1::2]))
+    partners = accepted_audio[1::2]
+    if args.mix_holdout:
+        partners = partners[1:] + partners[:1]
+    pairs = list(zip(accepted_audio[::2], partners))
     mixed_replay = []
     for (left_id, left), (right_id, right) in pairs:
         mixed = {
@@ -183,21 +202,35 @@ def main():
         rates[str(threshold)] = dict(
             false_accepts=false_accepts,
             false_rejects=false_rejects,
-            conditional_far=false_accepts / len(impostor),
-            conditional_frr=false_rejects / len(genuine),
+            conditional_far=false_accepts / len(impostor) if impostor else None,
+            conditional_frr=false_rejects / len(genuine) if genuine else None,
             end_to_end_frr=(total_pairs["genuine"] - len(genuine) + false_rejects)
             / total_pairs["genuine"],
         )
+    accepted_wall = summary(latency)
+    peak_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    clean_total = sum(map(len, vectors))
+    deploy = dict(
+        mixed_rejection=not args.require_mixed_rejection or (
+            bool(pairs) and all(n == len(pairs) for n in overlap.values())
+        ),
+        clean_acceptance=len(latency) / clean_total >= args.min_clean_acceptance,
+        wall_p95=bool(latency) and accepted_wall["p95"] <= args.max_wall_p95_ms,
+        peak_rss=args.max_rss_kib is None or peak_rss <= args.max_rss_kib,
+        scored_pairs=bool(genuine and impostor),
+    )
+    passed = all(deploy.values())
     print(json.dumps(dict(
-        status="completed", source=SOURCE, license="CC-BY-4.0", readers=len(vectors),
-        clean_total=sum(map(len, vectors)), clean_accepted=len(latency),
+        status="completed" if passed else "fail", source=SOURCE, license="CC-BY-4.0", readers=len(vectors),
+        clean_total=clean_total, clean_accepted=len(latency), mixed_holdout=args.mix_holdout,
+        deployment_gates=deploy,
         rejection_controls=control_checks, overlap_total_per_case=len(pairs),
         overlap_rejected=overlap, genuine_cosine=summary(genuine),
         impostor_cosine=summary(impostor), verification_rates=rates, pair_attempts=total_pairs,
-        accepted_wall_ms=summary(latency), accepted_cpu_ms=summary(cpu),
-        child_peak_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+        accepted_wall_ms=accepted_wall, accepted_cpu_ms=summary(cpu),
+        child_peak_rss_kib=peak_rss,
     ), indent=2))
-    return 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

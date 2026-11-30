@@ -3,11 +3,12 @@
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 set -eu
 
-if [ "$#" -ne 1 ] || [ ! -d "$1" ] || [ -L "$1" ]; then
-    echo "Expected a speaker bundle directory with a checksum manifest." >&2
+if [ "$#" -ne 2 ] || [ ! -d "$1" ] || [ -L "$1" ] || [ ! -f "$2" ]; then
+    echo "Usage: $0 <speaker-bundle-directory> <worker-source-file>" >&2
     exit 2
 fi
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+source_hash=$(sha256sum < "$2" | cut -d' ' -f1)
 cd -- "$1"
 
 # Accept only this package's layout. Check the names before letting sha256sum
@@ -46,12 +47,16 @@ if [ "$actual" != "$expected" ] || [ -n "$(find . ! -type f ! -type d -print -qu
 fi
 manifest=$(sed -nE 's/^[0-9a-f]{64}  ([a-zA-Z0-9._/-]+)$/\1/p' SHA256SUMS)
 listed=$(printf '%s\n' "$manifest" | LC_ALL=C sort)
-required=$(find . -type f ! -path ./SHA256SUMS ! -path ./SOURCES -printf '%P\n' | LC_ALL=C sort)
+required=$(find . -type f ! -path ./SHA256SUMS -printf '%P\n' | LC_ALL=C sort)
 if [ "$listed" != "$required" ] || [ "$(awk 'END { print NR }' SHA256SUMS)" -ne "$(printf '%s\n' "$manifest" | wc -l)" ]; then
     echo "The speaker checksum manifest must cover the exact payload." >&2
     exit 1
 fi
 sha256sum --check --strict --quiet SHA256SUMS
+if ! grep -Fqx "$source_hash  quack-speaker.c  local-source" SOURCES; then
+    echo "The speaker bundle must be built from the release's worker source." >&2
+    exit 1
+fi
 
 # SHA256SUMS also validates the build-specific executable, which must be
 # supplied by a trusted builder. Third-party bytes must match our source pins.

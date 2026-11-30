@@ -28,6 +28,8 @@ fetch() {
 }
 
 mkdir -p bundle/lib bundle/licenses/sherpa-dependencies
+install -m 0644 "$repo/tools/speaker/quack-speaker.c" quack-speaker.c
+printf '%s  quack-speaker.c  local-source\n' "$(sha256sum < quack-speaker.c | cut -d' ' -f1)" > bundle/SOURCES
 sherpa_repo=https://github.com/k2-fsa/sherpa-onnx
 sherpa_version=v2.0.3
 sherpa_build=sherpa-onnx-${sherpa_version}-linux-aarch64-shared-cpu-lib
@@ -72,12 +74,12 @@ install -m 0644 "$segment_build/LICENSE" bundle/licenses/pyannote-segmentation-3
 install -m 0644 "$segment_build/model.onnx" bundle/segmentation.onnx
 
 "${CC:-cc}" -O2 -Wall -Wextra -Werror -std=c11 \
-    -I . -I "$ort_build/include" "$repo/tools/speaker/quack-speaker.c" -L bundle/lib \
+    -I . -I "$ort_build/include" quack-speaker.c -L bundle/lib \
     '-Wl,-rpath,$ORIGIN/lib' -Wl,-z,relro,-z,now \
     -lsherpa-onnx-c-api -lonnxruntime -lm -o bundle/quack-speaker
 (
     cd bundle
-    sha256sum quack-speaker campplus.onnx segmentation.onnx lib/*.so > SHA256SUMS
+    sha256sum SOURCES quack-speaker campplus.onnx segmentation.onnx lib/*.so > SHA256SUMS
     find licenses -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >> SHA256SUMS
 )
 chmod 0755 bundle

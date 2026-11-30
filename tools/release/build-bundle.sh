@@ -35,7 +35,7 @@ if [ -z "${SPEAKER_BUNDLE:-}" ] && [ "$(uname -m)" != aarch64 ]; then
 fi
 if [ -n "${SPEAKER_BUNDLE:-}" ]; then
     SPEAKER_BUNDLE=$(realpath -es -- "$SPEAKER_BUNDLE")
-    "$ROOT/packaging/speaker/verify-bundle.sh" "$SPEAKER_BUNDLE"
+    "$ROOT/packaging/speaker/verify-bundle.sh" "$SPEAKER_BUNDLE" "$ROOT/tools/speaker/quack-speaker.c"
 fi
 cd "$ROOT"
 COMMIT=$(git rev-parse --short HEAD)
@@ -83,7 +83,7 @@ if [ -n "${SPEAKER_BUNDLE:-}" ]; then
 else
     packaging/speaker/build-bundle.sh "$STAGE/opt/speaker"
 fi
-packaging/speaker/verify-bundle.sh "$STAGE/opt/speaker"
+packaging/speaker/verify-bundle.sh "$STAGE/opt/speaker" tools/speaker/quack-speaker.c
 mkdir -p "$STAGE/packaging/speaker"
 install -m 0755 packaging/speaker/verify-bundle.sh "$STAGE/packaging/speaker/"
 install -m 0644 packaging/speaker/sherpa-notices.lock "$STAGE/packaging/speaker/"

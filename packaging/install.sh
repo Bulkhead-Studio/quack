@@ -201,7 +201,7 @@ if [ -n "$UNINSTALL" ]; then
 fi
 
 # ---------------------------------------------------------------- the system
-"$HERE/packaging/speaker/verify-bundle.sh" "$HERE/opt/speaker" ||
+"$HERE/packaging/speaker/verify-bundle.sh" "$HERE/opt/speaker" "$HERE/source/quack-speaker.c" ||
     die "the speaker worker bundle is missing or failed verification"
 say "quack $BUNDLE_VERSION"
 [ "$(dpkg --print-architecture 2>/dev/null)" = arm64 ] || die "this bundle is for arm64 Debian; this system is $(dpkg --print-architecture 2>/dev/null || uname -m)"
