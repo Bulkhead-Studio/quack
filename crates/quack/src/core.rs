@@ -799,16 +799,29 @@ impl Core {
                 }
             }
             CoreEvent::QuackPackReady { subject, title } => {
-                log::info!(
-                    event = "quack_pack_ready",
-                    subject = subject.as_str(),
-                    title = title.as_str();
-                    "Sound Pack ready: {title} ({subject})"
-                );
-                if self.quack_pending_ready.len() >= 8 {
-                    self.quack_pending_ready.pop_front();
+                let norm = quack_agent::state::normalize_subject(&subject);
+                let duplicate = self.quack_pending_ready.iter().any(|(existing_subj, _)| {
+                    !norm.is_empty()
+                        && quack_agent::state::normalize_subject(existing_subj) == norm
+                });
+                if duplicate {
+                    log::debug!(
+                        event = "quack_pack_ready_deduped",
+                        subject = subject.as_str();
+                        "Ignoring duplicate Sound Pack ready event for {subject}"
+                    );
+                } else {
+                    log::info!(
+                        event = "quack_pack_ready",
+                        subject = subject.as_str(),
+                        title = title.as_str();
+                        "Sound Pack ready: {title} ({subject})"
+                    );
+                    if self.quack_pending_ready.len() >= 8 {
+                        self.quack_pending_ready.pop_front();
+                    }
+                    self.quack_pending_ready.push_back((subject, title));
                 }
-                self.quack_pending_ready.push_back((subject, title));
             }
             CoreEvent::QuackVoiceDone { ok } => {
                 self.quack_voice = None;
@@ -999,6 +1012,19 @@ impl Core {
             Phase::Ringing => {
                 self.stop_bell();
                 self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+            }
+            Phase::Listening => {
+                if self.quack_voice.is_some() {
+                    // User spoke the wake word while already in Listening/follow-up state:
+                    // unpause mic, refresh idle deadline, and acknowledge instead of ignoring.
+                    self.quack_mic_paused = false;
+                    self.quack_followup = false;
+                    self.d.mic.set(MicMode::Stream);
+                    self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
+                    self.cue("wake");
+                } else {
+                    self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+                }
             }
             Phase::Speaking | Phase::Thinking if quack_wake_barge_in_allowed(self.phase, true) => {
                 // Wake-word barge-in: cut current speech/sound immediately and capture the new

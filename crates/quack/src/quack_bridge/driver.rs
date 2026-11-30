@@ -417,7 +417,14 @@ impl QuackUiDriver {
         if self.pack_ready_pending && !self.controller.is_voice_speaking() && !phase.in_conversation()
             && self.active_sound_source.is_none_or(|source| !self.player.is_active(source))
         {
+            let mut seen_subjects = std::collections::HashSet::new();
             while let Some(ready) = self.controller.runtime.ctx.sounds_pipeline.pop_ready_event() {
+                let key = quack_agent::state::normalize_subject(&ready.pack_id);
+                let subj_key = quack_agent::state::normalize_subject(&ready.subject);
+                let dedupe_key = if !key.is_empty() { key } else { subj_key };
+                if !dedupe_key.is_empty() && !seen_subjects.insert(dedupe_key) {
+                    continue;
+                }
                 let announcement = ready.announcement(&ready.lang);
                 let _ = self.core_tx.send(CoreEvent::QuackPackReady {
                     subject: ready.subject, title: announcement,

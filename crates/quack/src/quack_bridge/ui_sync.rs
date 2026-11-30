@@ -159,13 +159,24 @@ impl QuackApplianceController {
 
         screen.set_character_visible(false);
 
-        // 3. Unified JobRegistry -> Clock & Jobs sheet.
+        // 3. Unified JobRegistry -> Clock, Control Tray & Jobs sheet (deduped by Ready result_ref).
+        let mut seen_ready_refs = std::collections::HashSet::new();
         let job_views: Vec<JobCardView> = ctx
             .jobs
             .list(None, None)
             .jobs
             .into_iter()
             .filter(|job| job.kind != "character.create")
+            .filter(|job| {
+                if job.status == JobStatus::Ready
+                    && let Some(ref r) = job.result_ref
+                    && !r.trim().is_empty()
+                {
+                    seen_ready_refs.insert((job.kind.clone(), r.trim().to_ascii_lowercase()))
+                } else {
+                    true
+                }
+            })
             .map(|j| {
                 let status = job_status_str(j.status).to_string();
                 let action_label = if j.status == JobStatus::Ready {

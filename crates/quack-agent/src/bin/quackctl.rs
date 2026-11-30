@@ -64,6 +64,7 @@ USAGE:
   quackctl tool <name> [json_args] [--principal maintainer|family|touch|mcp] [--mock-home]
   quackctl prompt preview [--query <hint>] [--mock-home]
   quackctl trace [--limit <N>]
+  quackctl traces [--state-dir <dir>] [--last <N>] [--json] [--export-eval]
   quackctl eval [--compare-facade]
   quackctl memory-eval [--offline] [--negative-control] [--model <id>] [--out-dir <path>]
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
@@ -185,6 +186,7 @@ async fn run_cli() -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&res.output).unwrap());
             Ok(())
         }
+        "traces" => run_traces_cli(&args[1..]),
         "eval" => {
             if has_flag(&args, "--compare-facade") {
                 match run_facade_ab_eval().await {
@@ -661,5 +663,162 @@ fn run_backup_cli(args: &[String]) -> Result<(), String> {
             "usage: quackctl backup <keygen|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]"
                 .to_string(),
         ),
+    }
+}
+
+fn default_traces_state_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("QUACK_STATE_DIR")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Ok(p) = std::env::var("QUACK_DATA_DIR")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    let var_lib = PathBuf::from("/var/lib/quack");
+    if var_lib.join(quack_agent::trace::VOICE_TRACES_FILE).exists() {
+        return var_lib;
+    }
+    default_data_dir()
+}
+
+fn format_traces_output(
+    state_dir: &std::path::Path,
+    last: usize,
+    as_json: bool,
+    export_eval: bool,
+) -> Result<String, String> {
+    let path = state_dir.join(quack_agent::trace::VOICE_TRACES_FILE);
+    let traces = quack_agent::trace::TraceStore::load_jsonl(&path, last)?;
+    if export_eval {
+        let cases: Vec<Value> = traces.iter().map(|t| t.to_golden_eval_stub()).collect();
+        return Ok(serde_json::to_string_pretty(&json!({
+            "path": path.display().to_string(),
+            "count": cases.len(),
+            "cases": cases,
+        }))
+        .unwrap());
+    }
+    if as_json {
+        return Ok(serde_json::to_string_pretty(&json!({
+            "path": path.display().to_string(),
+            "count": traces.len(),
+            "traces": traces,
+        }))
+        .unwrap());
+    }
+    if traces.is_empty() {
+        return Ok(format!("No voice traces found at {}", path.display()));
+    }
+    let mut out = String::new();
+    for t in &traces {
+        let tools_str: Vec<String> = t
+            .tools
+            .iter()
+            .map(|e| {
+                let mut label = e.tool.clone();
+                if let Some(ref s) = e.action_summary {
+                    label.push('(');
+                    label.push_str(s);
+                    label.push(')');
+                }
+                if let Some(ref st) = e.status {
+                    label.push('=');
+                    label.push_str(st);
+                }
+                if !e.ok {
+                    label.push_str("[ERR]");
+                }
+                label
+            })
+            .collect();
+        out.push_str(&format!(
+            "turn={} at={} status={} resumed={} lang={} ws={:?}ms eos={:?}ms audio={:?}ms total={:?}ms chunks=pre:{}/post:{} dup_suppressed={} dropped_pcm={} ws_close={:?} go_away={} err={:?} tools=[{}]\n",
+            t.turn_id,
+            t.started_at.to_rfc3339(),
+            t.status,
+            t.resumed,
+            t.language_hint.as_deref().unwrap_or("-"),
+            t.ws_ready_ms,
+            t.end_of_speech_ms,
+            t.first_audio_ms,
+            t.total_ms,
+            t.audio_chunks_pre_tool,
+            t.audio_chunks_post_tool,
+            t.duplicate_leadin_suppressed,
+            t.dropped_pcm_frames,
+            t.ws_close_code,
+            t.go_away,
+            t.error_kind,
+            tools_str.join(", "),
+        ));
+    }
+    Ok(out)
+}
+
+fn run_traces_cli(args: &[String]) -> Result<(), String> {
+    let state_dir = parse_flag(args, "--state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_traces_state_dir);
+    let last = parse_flag(args, "--last")
+        .or_else(|| parse_flag(args, "--limit"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    let as_json = has_flag(args, "--json");
+    let export_eval = has_flag(args, "--export-eval");
+    let rendered = format_traces_output(&state_dir, last, as_json, export_eval)?;
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quack_agent::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore, VOICE_TRACES_FILE};
+    use tempfile::tempdir;
+
+    #[test]
+    fn traces_cli_formats_json_and_eval_export() {
+        let dir = tempdir().unwrap();
+        let store = TraceStore::open_jsonl(dir.path().join(VOICE_TRACES_FILE), 200);
+        let mut timer = ActiveTurnTimer::start(42, 7);
+        timer.trace.trigger = Some("wake".into());
+        timer.trace.language_hint = Some("he".into());
+        timer.trace.resumed = true;
+        timer.trace.audio_chunks_pre_tool = 3;
+        timer.trace.audio_chunks_post_tool = 2;
+        timer.trace.duplicate_leadin_suppressed = true;
+        timer.trace.tools.push(ToolTraceEntry {
+            tool: "sounds.play".into(),
+            principal: "family_voice".into(),
+            action_summary: Some("play".into()),
+            status: Some("playing".into()),
+            started_ms: 50,
+            duration_ms: 9,
+            ok: true,
+        });
+        store.push(timer.finish("ok"));
+
+        let json_out = format_traces_output(dir.path(), 5, true, false).unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["count"], 1);
+        assert_eq!(parsed["traces"][0]["turn_id"], 42);
+        assert_eq!(parsed["traces"][0]["duplicate_leadin_suppressed"], true);
+        assert_eq!(parsed["traces"][0]["tools"][0]["action_summary"], "play");
+
+        let eval_out = format_traces_output(dir.path(), 5, false, true).unwrap();
+        let eval_parsed: Value = serde_json::from_str(&eval_out).unwrap();
+        assert_eq!(eval_parsed["count"], 1);
+        assert_eq!(eval_parsed["cases"][0]["expected_tools"], json!(["sounds.play"]));
+
+        let text_out = format_traces_output(dir.path(), 5, false, false).unwrap();
+        assert!(text_out.contains("turn=42"));
+        assert!(text_out.contains("dup_suppressed=true"));
+        assert!(text_out.contains("sounds.play(play)=playing"));
     }
 }

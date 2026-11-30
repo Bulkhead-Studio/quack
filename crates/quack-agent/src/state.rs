@@ -2377,30 +2377,77 @@ impl SoundsCatalog {
         0 // Strict RAM hygiene: never preload inactive Packs
     }
 
-    pub fn find_pack(&self, subject: &str, qualifier: Option<&str>) -> Option<SoundPackEntry> {
+    fn find_pack_unqualified_locked(
+        packs: &BTreeMap<String, SoundPackEntry>,
+        query: &str,
+    ) -> Option<SoundPackEntry> {
+        let norm = normalize_subject(query);
+        if norm.is_empty() {
+            return None;
+        }
+        let matches_pack = |p: &SoundPackEntry| {
+            p.id == norm
+                || normalize_subject(&p.subject) == norm
+                || normalize_subject(&p.title) == norm
+                || p.titles
+                    .values()
+                    .any(|t| normalize_subject(t) == norm)
+        };
+        // Prefer unqualified canonical packs first, then any exact match.
+        packs
+            .values()
+            .find(|p| p.qualifier.as_deref().is_none_or(|q| q.trim().is_empty()) && matches_pack(p))
+            .or_else(|| packs.values().find(|p| matches_pack(p)))
+            .cloned()
+    }
+
+    /// Resolve a Sound Pack using strict exact matching with qualifier-to-alias fallback:
+    /// 1. Exact `(subject, qualifier)` match
+    /// 2. If `qualifier` is non-empty: exact match on `qualifier` alone (e.g. `("chicken", Some("rooster"))` -> `rooster`),
+    ///    then combined `"subject qualifier"` and `"qualifier subject"`
+    /// 3. Fallback to exact unqualified `subject` match before declaring a cache miss.
+    pub fn find_pack_exact(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+    ) -> Option<SoundPackEntry> {
         let norm_sub = normalize_subject(subject);
         let norm_qual = qualifier.map(normalize_subject).filter(|q| !q.is_empty());
         let packs = self.packs.lock().unwrap();
         if let Some(ref q) = norm_qual {
+            // (1) Exact (subject, qualifier) match.
             if let Some(p) = packs.values().find(|p| {
-                normalize_subject(&p.subject) == norm_sub
+                (p.id == norm_sub
+                    || normalize_subject(&p.subject) == norm_sub
+                    || normalize_subject(&p.title) == norm_sub
+                    || p.titles.values().any(|t| normalize_subject(t) == norm_sub))
                     && p.qualifier.as_deref().map(normalize_subject).as_deref() == Some(q.as_str())
             }) {
                 return Some(p.clone());
             }
-            return None;
+            // (2a) Qualifier alone matches an existing canonical pack (e.g. qualifier="rooster").
+            if let Some(p) = Self::find_pack_unqualified_locked(&packs, q) {
+                return Some(p);
+            }
+            // (2b) Combined "subject qualifier" / "qualifier subject".
+            if !norm_sub.is_empty() {
+                let fwd = format!("{norm_sub}-{q}");
+                if let Some(p) = Self::find_pack_unqualified_locked(&packs, &fwd) {
+                    return Some(p);
+                }
+                let rev = format!("{q}-{norm_sub}");
+                if let Some(p) = Self::find_pack_unqualified_locked(&packs, &rev) {
+                    return Some(p);
+                }
+            }
+            // (3) Fallback to exact unqualified subject match.
+            return Self::find_pack_unqualified_locked(&packs, subject);
         }
-        packs
-            .values()
-            .find(|p| {
-                p.id == norm_sub
-                    || normalize_subject(&p.subject) == norm_sub
-                    || normalize_subject(&p.title) == norm_sub
-                    || p.titles
-                        .values()
-                        .any(|t| normalize_subject(t) == norm_sub)
-            })
-            .cloned()
+        Self::find_pack_unqualified_locked(&packs, subject)
+    }
+
+    pub fn find_pack(&self, subject: &str, qualifier: Option<&str>) -> Option<SoundPackEntry> {
+        self.find_pack_exact(subject, qualifier)
     }
 
     /// Play a specific local pack by canonical ID with frame-before-audio readiness and
@@ -2597,7 +2644,10 @@ impl SoundsCatalog {
         };
         let needs_create = force_new || pack.takes.len() <= 1;
         if pack.takes.len() > 1 && !force_new {
-            pres.take_index = (pres.take_index + 1) % pack.takes.len();
+            let prev_idx = pres.take_index;
+            let next_idx = (prev_idx + 1) % pack.takes.len();
+            debug_assert_ne!(next_idx, prev_idx);
+            pres.take_index = next_idx;
             let take = &pack.takes[pres.take_index];
             pres.take_id = take.id.clone();
             pres.audio_path = take.path.clone();
@@ -2612,30 +2662,45 @@ impl SoundsCatalog {
                 pres.image_index = (pres.image_index + 1) % pack.images.len();
                 pres.visual_path = pack.images[pres.image_index].path.clone();
             }
-        } else if pack.images.len() > 1 && !force_new {
-            // Even with a single take, rotate image if another exists while still signaling needs_create.
-            pres.image_index = (pres.image_index + 1) % pack.images.len();
-            pres.visual_path = pack.images[pres.image_index].path.clone();
+            pres.take_count = pack.takes.len().max(1);
+            pres.image_count = pack.images.len().max(1);
+            if let Some(img) = pack.images.get(pres.image_index) {
+                pres.focal_x = normalize_focal_coord(img.focal_x);
+                pres.focal_y = normalize_focal_coord(img.focal_y);
+                pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
+                pres.variant_label = img
+                    .variant_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+            }
+            pres.title = pack.title_for_lang(lang);
+            pres.titles = pack.titles.clone();
+            pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);
+            pres.first_frame_ready = true;
+            pres.audio_started_after_frame = true;
+            pres.playing = true;
+        } else {
+            // Single-take pack (or forced new take): do NOT advance `presentation_id` so the
+            // audio driver never silently replays the exact same audio clip claiming it's a
+            // different one while the background generation job creates a genuinely new take.
+            pres.take_count = pack.takes.len().max(1);
+            pres.image_count = pack.images.len().max(1);
+            if let Some(img) = pack.images.get(pres.image_index) {
+                pres.focal_x = normalize_focal_coord(img.focal_x);
+                pres.focal_y = normalize_focal_coord(img.focal_y);
+                pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
+                pres.variant_label = img
+                    .variant_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+            }
+            pres.title = pack.title_for_lang(lang);
+            pres.titles = pack.titles.clone();
         }
-        pres.take_count = pack.takes.len().max(1);
-        pres.image_count = pack.images.len().max(1);
-        if let Some(img) = pack.images.get(pres.image_index) {
-            pres.focal_x = normalize_focal_coord(img.focal_x);
-            pres.focal_y = normalize_focal_coord(img.focal_y);
-            pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
-            pres.variant_label = img
-                .variant_label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-        }
-        pres.title = pack.title_for_lang(lang);
-        pres.titles = pack.titles.clone();
-        pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);
-        pres.first_frame_ready = true;
-        pres.audio_started_after_frame = true;
-        pres.playing = true;
         Ok((pres.clone(), needs_create))
     }
 
@@ -3469,15 +3534,93 @@ mod tests {
         assert_eq!(p6.presentation_id, 6);
         assert_eq!(p6.take_id, "duck-take-1");
 
-        // Single-take pack: needs_create, but playback still re-triggers with a new id.
+        // Single-take pack: needs_create, and must NOT advance presentation_id (never silently replay same clip).
         let p7 = sounds.play(7, "jet", None).unwrap();
         assert_eq!(p7.presentation_id, 7);
         let (p8, needs_create) = sounds.different(8).unwrap();
         assert!(needs_create);
-        assert_eq!(p8.presentation_id, 8);
+        assert_eq!(p8.presentation_id, 7);
         assert_eq!(p8.take_id, "jet-take-1");
         assert!(p8.playing);
-        assert_eq!(sounds.active().unwrap().presentation_id, 8);
+        assert_eq!(sounds.active().unwrap().presentation_id, 7);
+    }
+
+    #[test]
+    fn find_pack_exact_resolves_qualifier_canonical_and_hebrew_aliases() {
+        let catalog = SoundsCatalog::empty();
+        catalog.register_pack(SoundPackEntry {
+            id: "chicken".into(),
+            subject: "chicken".into(),
+            title: "Chicken".into(),
+            titles: BTreeMap::from([
+                ("en".into(), "Chicken".into()),
+                ("he".into(), "תרנגולת".into()),
+            ]),
+            qualifier: None,
+            visual_path: "packs/chicken/cover.jpg".into(),
+            images: vec![],
+            takes: vec![SoundTake {
+                id: "chicken-take-1".into(),
+                path: "packs/chicken/take1.ogg".into(),
+                labels: BTreeMap::new(),
+                duration_ms: 1200,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+        catalog.register_pack(SoundPackEntry {
+            id: "rooster".into(),
+            subject: "rooster".into(),
+            title: "Rooster".into(),
+            titles: BTreeMap::from([
+                ("en".into(), "Rooster".into()),
+                ("he".into(), "תרנגול".into()),
+            ]),
+            qualifier: None,
+            visual_path: "packs/rooster/cover.jpg".into(),
+            images: vec![],
+            takes: vec![
+                SoundTake {
+                    id: "rooster-take-1".into(),
+                    path: "packs/rooster/take1.ogg".into(),
+                    labels: BTreeMap::new(),
+                    duration_ms: 1200,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                },
+                SoundTake {
+                    id: "rooster-take-2".into(),
+                    path: "packs/rooster/take2.ogg".into(),
+                    labels: BTreeMap::new(),
+                    duration_ms: 1400,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                },
+            ],
+            generated: false,
+            pinned: false,
+        });
+
+        // Qualifier matches canonical pack: ("chicken", Some("rooster")) -> rooster!
+        let hit = catalog
+            .find_pack_exact("chicken", Some("rooster"))
+            .expect("should resolve qualifier 'rooster' to canonical rooster pack");
+        assert_eq!(hit.id, "rooster");
+
+        // Hebrew title/alias lookup: "תרנגול" -> rooster, "תרנגולת" -> chicken.
+        assert_eq!(catalog.find_pack_exact("תרנגול", None).unwrap().id, "rooster");
+        assert_eq!(catalog.find_pack_exact("תרנגולת", None).unwrap().id, "chicken");
+
+        // Unmatched qualifier falls back to exact subject match before cache miss.
+        assert_eq!(
+            catalog.find_pack_exact("chicken", Some("barnyard")).unwrap().id,
+            "chicken"
+        );
     }
 
     #[test]

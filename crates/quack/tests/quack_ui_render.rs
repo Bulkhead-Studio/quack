@@ -757,10 +757,11 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
         "Clock with 2 job cards must preserve clean bottom safe-area margin (y=772..798)"
     );
 
-    // 19. 19-jobs-offhome-arc.png (Off-home Apps Grid with ONLY quiet warm-gold circular progress arc)
+    // 19. 19-jobs-offhome-arc.png (Off-home Sounds Library with ONLY quiet warm-gold circular progress arc;
+    // Apps grid intentionally omits the corner arc so background tasks live in Clock + Control Tray.)
     w.set_apps_layout("grid");
     w.set_ha_configured(true);
-    w.set_page("apps");
+    w.set_page("sounds-library");
     let s19 = render_and_save(w, &out_dir, "19-jobs-offhome-arc.png");
     let bg19 = pixel_at(&s19, 16, 200);
     assert_eq!((bg19.r, bg19.g, bg19.b), (0, 0, 0));
@@ -2655,4 +2656,198 @@ fn lane_b_conversations_states_both_orientations() {
             "{orient}: left-edge swipe in open session must remain on Conversations"
         );
     }
+}
+
+#[test]
+fn render_sounds_overlay_presence_reveal_and_control_tray_jobs() {
+    let out_dir = PathBuf::from("/tmp/quack-lane-c-visuals");
+    std::fs::create_dir_all(&out_dir).expect("create /tmp/quack-lane-c-visuals");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
+        prepared
+            .fb_window()
+            .expect("software window")
+            .set_size(slint::PhysicalSize::new(width, height));
+        check_sounds_overlay_and_tray(&prepared.screen, &out_dir, label, width, height);
+    }
+}
+
+fn check_sounds_overlay_and_tray(
+    w: &impl Screen,
+    out_dir: &Path,
+    label: &str,
+    width: u32,
+    height: u32,
+) {
+    w.set_still(true);
+    w.set_clock_face("minimal");
+    w.set_clock("14:32");
+    w.set_night(false, "", false);
+
+    // Build a clean rich-photo gradient test fixture (dark top corners so any stray button is unmistakable).
+    let make_photo = |pw: u32, ph: u32| -> Image {
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(pw, ph);
+        let out = buf.make_mut_slice();
+        for y in 0..ph {
+            let fy = y as f32 / ph as f32;
+            for x in 0..pw {
+                let fx = x as f32 / pw as f32;
+                let r = (24.0 + 70.0 * (1.0 - (fx - 0.5).abs() * 1.4).max(0.0) * fy) as u8;
+                let g = (38.0 + 55.0 * fy) as u8;
+                let b = (42.0 + 35.0 * (1.0 - fy)) as u8;
+                out[(y * pw + x) as usize] = Rgba8Pixel { r, g, b, a: 255 };
+            }
+        }
+        Image::from_rgba8(buf)
+    };
+    let photo = make_photo(1280, 800);
+    let multi_sub = format!("{} · Петух", wrap_rtl_isolate("תרנגול"));
+
+    let mut far_presence = quack::ui::QuackAutoPresenceView::default();
+    far_presence.near = false;
+    let mut near_presence = quack::ui::QuackAutoPresenceView::default();
+    near_presence.near = true;
+
+    // 1. Sounds Overlay — IDLE / FAR (pure photo + EN/HE/RU multilingual title, ZERO buttons!)
+    w.set_control_open(false);
+    w.set_quack_auto_presence(&far_presence);
+    w.set_sounds_controls_visible(false);
+    w.set_sounds_fullbleed("Rooster", &multi_sub, photo.clone(), false, "");
+    let far_snap = render_and_save_at_size(
+        w,
+        out_dir,
+        &format!("sounds-overlay-idle-far-{label}.png"),
+        (width, height),
+    );
+    // No bogus top-right sliders button when far:
+    let tr_x0 = (width - 96) as usize;
+    let tr_x1 = (width - 12) as usize;
+    assert_eq!(
+        count_bright_pixels(&far_snap, tr_x0, 12, tr_x1, 84, 140),
+        0,
+        "{label}: bogus top-right sliders button must be completely removed"
+    );
+    // No top-left Back button when far:
+    assert_eq!(
+        count_bright_pixels(&far_snap, 16, 12, 88, 84, 140),
+        0,
+        "{label}: top-left Back button must be hidden when idle/far"
+    );
+    // No bottom-right action buttons when far:
+    let br_x0 = (width - 290) as usize;
+    let br_y0 = (height - 120) as usize;
+    assert_eq!(
+        count_bright_pixels(
+            &far_snap,
+            br_x0,
+            br_y0,
+            (width - 24) as usize,
+            (height - 24) as usize,
+            150
+        ),
+        0,
+        "{label}: bottom-right controls must be hidden when idle/far"
+    );
+    // Multilingual title & subtitle bright and legible at bottom-left:
+    assert!(
+        count_bright_pixels(
+            &far_snap,
+            40,
+            (height - 220) as usize,
+            480,
+            (height - 30) as usize,
+            180
+        ) > 1000,
+        "{label}: multilingual EN/HE/RU title must be bright and legible"
+    );
+
+    // 2. Sounds Overlay — NEAR (`presence-near == true`, controls revealed cleanly!)
+    w.set_quack_auto_presence(&near_presence);
+    let near_snap = render_and_save_at_size(
+        w,
+        out_dir,
+        &format!("sounds-overlay-near-{label}.png"),
+        (width, height),
+    );
+    // Top-right STILL has zero bogus sliders button:
+    assert_eq!(
+        count_bright_pixels(&near_snap, tr_x0, 12, tr_x1, 84, 140),
+        0,
+        "{label}: top-right sliders button must stay gone even when near"
+    );
+    // Bottom-right controls ARE revealed on presence-near:
+    assert!(
+        count_bright_pixels(
+            &near_snap,
+            br_x0,
+            br_y0,
+            (width - 24) as usize,
+            (height - 24) as usize,
+            140
+        ) > 600,
+        "{label}: presence-near must reveal lower-right glass action controls"
+    );
+    // Top-left Back button IS revealed on presence-near:
+    assert!(
+        count_bright_pixels(&near_snap, 16, 12, 88, 84, 140) > 40,
+        "{label}: presence-near must reveal top-left Back affordance"
+    );
+
+    // 3. Control Tray with Ready background task card (Play + Dismiss buttons)
+    w.clear_sounds_fullbleed();
+    w.set_quack_auto_presence(&far_presence);
+    w.set_page("home");
+    w.set_jobs(&[
+        JobCardView {
+            id: "job-rooster".into(),
+            kind: "sounds.create".into(),
+            label: "Creating \"Rooster\"".into(),
+            status: "ready".into(),
+            stage: "Ready".into(),
+            progress: 1.0,
+            action_label: "Play".into(),
+            error: String::new(),
+        },
+        JobCardView {
+            id: "job-whale".into(),
+            kind: "sounds.create".into(),
+            label: "Creating \"Whale\"".into(),
+            status: "running".into(),
+            stage: "Generating sound…".into(),
+            progress: 0.62,
+            action_label: String::new(),
+            error: String::new(),
+        },
+    ]);
+    w.set_control_open(true);
+    let tray_snap = render_and_save_at_size(
+        w,
+        out_dir,
+        &format!("control-tray-with-jobs-{label}.png"),
+        (width, height),
+    );
+    // Tray must render bright content in the lower tray job card region:
+    assert!(
+        count_bright_pixels(&tray_snap, 40, 420, (width - 40) as usize, 620, 120) > 800,
+        "{label}: Control Tray must render background job card with Play & Dismiss controls"
+    );
+
+    // 4. Apps Grid with active job must NOT show floating corner arc!
+    w.set_control_open(false);
+    w.set_page("apps");
+    let apps_snap = render_and_save_at_size(
+        w,
+        out_dir,
+        &format!("apps-grid-no-job-arc-{label}.png"),
+        (width, height),
+    );
+    // Corner arc lived at x = width - 154..width - 90, y = 18..82:
+    let arc_x0 = (width - 154) as usize;
+    let arc_x1 = (width - 90) as usize;
+    assert_eq!(
+        count_bright_pixels(&apps_snap, arc_x0, 18, arc_x1, 82, 120),
+        0,
+        "{label}: Apps grid must not render floating QuackJobCornerArc"
+    );
 }

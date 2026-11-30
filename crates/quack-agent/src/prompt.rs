@@ -19,8 +19,16 @@ use crate::policy::sanitize_text;
 use crate::state::{FocusMode, LocaleConfig};
 
 pub const DEFAULT_PERSONA_MD: &str = "\
-You are Quack, a calm, helpful household voice companion on a kitchen smart display.\n\
+You are Quack, a calm, helpful household voice companion on a smart display.\n\
 Keep spoken answers concise, warm, and natural. Never invent device states—use your tools.\n";
+
+/// Earlier shipped defaults of `persona.md`. A file still byte-identical to one of these was
+/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
+const LEGACY_DEFAULT_PERSONA_MD: &[&str] = &[
+    "\
+You are Quack, a calm, helpful household voice companion on a kitchen smart display.\n\
+Keep spoken answers concise, warm, and natural. Never invent device states—use your tools.\n",
+];
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
@@ -370,11 +378,13 @@ impl PromptAssembler {
     }
 
     /// Ensure default editable prompt files exist on disk without overwriting user edits.
-    /// A `voice_rules.md` still identical to an earlier shipped default is upgraded in place.
+    /// A `persona.md` or `voice_rules.md` still identical to an earlier shipped default is upgraded in place.
     pub fn ensure_default_files(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.prompts_dir)?;
         let persona_path = self.prompts_dir.join("persona.md");
-        if !persona_path.exists() {
+        let stale_persona = std::fs::read_to_string(&persona_path)
+            .is_ok_and(|cur| LEGACY_DEFAULT_PERSONA_MD.contains(&cur.as_str()));
+        if !persona_path.exists() || stale_persona {
             std::fs::write(&persona_path, DEFAULT_PERSONA_MD)?;
         }
         let rules_path = self.prompts_dir.join("voice_rules.md");
@@ -660,6 +670,55 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("voice_rules.md")).unwrap(),
             "- Our own rule.\n"
+        );
+    }
+
+    #[test]
+    fn default_persona_is_room_agnostic_and_upgrades_legacy_kitchen_file() {
+        assert!(
+            !DEFAULT_PERSONA_MD.to_ascii_lowercase().contains("kitchen"),
+            "DEFAULT_PERSONA_MD must not claim to be a kitchen display"
+        );
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        for legacy in LEGACY_DEFAULT_PERSONA_MD {
+            std::fs::write(dir.path().join("persona.md"), legacy).unwrap();
+            assembler.ensure_default_files().unwrap();
+            let upgraded = std::fs::read_to_string(dir.path().join("persona.md")).unwrap();
+            assert_eq!(upgraded, DEFAULT_PERSONA_MD);
+            assert!(!upgraded.to_ascii_lowercase().contains("kitchen"));
+        }
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        let snap = PromptContextSnapshot {
+            local_time: "2026-11-30 18:00".into(),
+            active_app: "clock".into(),
+            clock_face: "minimal".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: vec![],
+            home_entities: vec![],
+            photos_summary: None,
+            family_summary: None,
+            active_canvas: None,
+            locale: LocaleConfig::default(),
+            wake_language_hint: None,
+            voice_memory_mode: None,
+        };
+        let assembled = assembler.assemble(&snap, &mem, None);
+        assert!(
+            !assembled.to_ascii_lowercase().contains("kitchen"),
+            "assembled default prompt must not mention kitchen: {assembled}"
+        );
+        // Custom user edits to persona.md are preserved.
+        std::fs::write(dir.path().join("persona.md"), "Custom household persona.\n").unwrap();
+        assembler.ensure_default_files().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("persona.md")).unwrap(),
+            "Custom household persona.\n"
         );
     }
 }

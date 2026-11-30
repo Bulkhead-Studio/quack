@@ -7,6 +7,76 @@
 use super::*;
 
 impl QuackApplianceController {
+    /// Handle tapping the primary action ("Play" / "Open") on a Ready background job card.
+    /// For `sounds.create`, immediately plays the installed Sound Pack and dismisses the card.
+    pub fn handle_job_action(&self, job_id: &str) {
+        let Some(job) = self.runtime.ctx.jobs.get(job_id) else {
+            return;
+        };
+        if job.kind == "sounds.create" {
+            let target = job
+                .result_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.strip_prefix("sounds/").unwrap_or(s).to_string())
+                .or_else(|| {
+                    self.runtime
+                        .ctx
+                        .sounds_pipeline
+                        .job_status(job_id)
+                        .and_then(|rec| rec.pack_id.or(Some(rec.subject)))
+                });
+            if let Some(subject) = target
+                && !subject.is_empty()
+            {
+                self.invoke_touch("sounds.play", json!({ "subject": subject }));
+            }
+            self.invoke_touch("jobs.dismiss", json!({ "job_id": job_id }));
+        } else {
+            if job.kind.starts_with("canvas") {
+                self.invoke_touch("app.open", json!({ "app": "play" }));
+            }
+            self.invoke_touch("jobs.dismiss", json!({ "job_id": job_id }));
+        }
+    }
+
+    /// Handle tapping Dismiss on a background job card (or `__clear_all__` for Clear all).
+    /// Active/queued jobs call `jobs.cancel`; terminal (Ready/Failed/Cancelled) jobs call `jobs.dismiss`.
+    pub fn handle_job_dismiss(&self, job_id: &str) {
+        let trimmed = job_id.trim();
+        if trimmed.is_empty() || trimmed == "__clear_all__" {
+            self.invoke_touch("jobs.clear", json!({}));
+            return;
+        }
+        let is_active = self
+            .runtime
+            .ctx
+            .jobs
+            .get(trimmed)
+            .is_some_and(|j| j.status.is_active());
+        if is_active {
+            self.invoke_touch("jobs.cancel", json!({ "job_id": trimmed }));
+        } else {
+            self.invoke_touch("jobs.dismiss", json!({ "job_id": trimmed }));
+        }
+    }
+
+    /// Handle tapping Retry on a failed background job card.
+    pub fn handle_job_retry(&self, job_id: &str) {
+        let trimmed = job_id.trim();
+        let sound_rec = self.runtime.ctx.sounds_pipeline.job_status(trimmed);
+        self.invoke_touch("jobs.dismiss", json!({ "job_id": trimmed }));
+        if let Some(rec) = sound_rec {
+            let mut args = serde_json::Map::new();
+            args.insert("subject".into(), json!(rec.subject));
+            if let Some(q) = rec.qualifier {
+                args.insert("qualifier".into(), json!(q));
+            }
+            self.invoke_touch("sounds.create", serde_json::Value::Object(args));
+        }
+    }
+
     /// Bind Slint touchscreen callbacks straight into `QuackRuntime` (`CallerPrincipal::TouchUi`)
     /// so touch, voice, `quackctl`, and MCP share ONE single governed Rust Tool Registry.
     pub fn wire_screen_callbacks(screen: &impl Screen, controller: Arc<QuackApplianceController>) {
@@ -85,6 +155,18 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_job_cancel_clicked(move |job_id| {
                 c.invoke_touch("jobs.cancel", json!({ "job_id": job_id }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_job_action_clicked(move |job_id| {
+                c.handle_job_action(&job_id);
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_job_retry_clicked(move |job_id| {
+                c.handle_job_retry(&job_id);
             });
         }
         {
@@ -304,7 +386,7 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_job_dismiss_clicked(move |job_id| {
-                c.invoke_touch("jobs.cancel", json!({ "job_id": job_id }));
+                c.handle_job_dismiss(&job_id);
             });
         }
         {

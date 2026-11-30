@@ -4301,6 +4301,7 @@ export component CompanionWindow inherits Window {
         focal-x: root.sounds-focal-x;
         focal-y: root.sounds-focal-y;
         portrait-mode: root.sounds-portrait-mode;
+        presence-near: root.quack-presence-near;
         controls-visible <=> root.sounds-controls-visible;
         still: root.is-night || root.still;
         again => {
@@ -4540,7 +4541,11 @@ export component CompanionWindow inherits Window {
         property <int> last-row-count: max(1, self.total-tiles - self.last-row * 3);
         property <length> tile-w: (self.content-w - 2 * 24px) / 3;
         property <bool> has-player: root.music-playing || root.mirror-active || root.youtube-receiver-active || root.sounds-title != "";
-        property <length> content-end: 24px + self.tile-rows * 112px + 184px + ((self.has-player || root.cards.length > 0) ? 116px : 0px);
+        property <bool> has-jobs: root.jobs.length > 0;
+        property <length> media-slot-h: self.has-player ? 116px : (root.cards.length > 0 ? 92px : 0px);
+        property <length> content-end: 24px + self.tile-rows * 112px + 184px
+            + self.media-slot-h
+            + (self.has-jobs ? 92px : 0px);
         // Animate normalized open progress (0.0 closed -> 1.0 open) rather than raw pixel `y` so
         // dynamic height changes (e.g. AirPlay starting while closed) snap `-self.height` with zero flash.
         property <float> open-t: root.control-dragging
@@ -4808,6 +4813,34 @@ export component CompanionWindow inherits Window {
                 overflow: elide;
             }
         }
+        // Background Tasks compact card inside the Control & Notification Tray (Play / Dismiss / Cancel).
+        if control.has-jobs: QuackJobCard {
+            x: 24px;
+            y: 24px + control.tile-rows * 112px + 16px + 168px + control.media-slot-h;
+            width: control.content-w;
+            job: root.jobs[0];
+            compact: true;
+            show-cancel: true;
+            still: root.is-night || root.still;
+            tapped(id) => {
+                root.control-open = false;
+                root.jobs-sheet-open = true;
+                root.job-tapped(id);
+            }
+            action-clicked(id) => {
+                root.control-open = false;
+                root.job-action-clicked(id);
+            }
+            cancel-clicked(id) => {
+                root.job-cancel-clicked(id);
+            }
+            retry-clicked(id) => {
+                root.job-retry-clicked(id);
+            }
+            dismiss-clicked(id) => {
+                root.job-dismiss-clicked(id);
+            }
+        }
         // Sleek compact bottom grabber pill & close chevron tucked cleanly below sliders.
         Rectangle {
             x: (parent.width - 240px) / 2;
@@ -5070,8 +5103,8 @@ export component CompanionWindow inherits Window {
     if root.jobs-badge-count > 0 && !root.is-night && !root.starting && !root.control-open
         && root.sounds-title == "" && !CasaBridge.visible && root.mirror-t < 0.001
         && !(root.norm-page == "youtube" && root.youtube-playing)
-        && (root.conversation || (root.desk && (root.norm-page == "apps"
-            || root.norm-page == "sounds-library" || root.norm-page == "airplay"))): QuackJobCornerArc {
+        && (root.conversation || (root.desk && (root.norm-page == "sounds-library"
+            || root.norm-page == "airplay"))): QuackJobCornerArc {
         x: parent.width - 154px;
         y: 18px;
         running: root.jobs-any-running;
@@ -5082,7 +5115,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Background Tasks overlay sheet (tapped from corner arc or Clock job card; never in Night mode).
+    // ---- Background Tasks overlay sheet (tapped from corner arc, Control Tray, or Clock job card; never in Night mode).
     if root.jobs-sheet-open && !root.is-night && root.sounds-title == "": QuackJobsSheet {
         jobs: root.jobs;
         close => {
@@ -5100,6 +5133,9 @@ export component CompanionWindow inherits Window {
         }
         dismiss-clicked(id) => {
             root.job-dismiss-clicked(id);
+        }
+        clear-all-clicked => {
+            root.job-dismiss-clicked("__clear_all__");
         }
     }
 

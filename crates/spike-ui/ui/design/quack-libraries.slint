@@ -11,9 +11,11 @@ import { Icon, Feedback } from "components.slint";
 import { QuackCornerButton, QuackPageHeader, GlassActionButton } from "quack-components.slint";
 
 // Full-bleed 1280x800 Quack Voices (Sounds) overlay.
-// Default playback is ultra-clean: photo, bottom contrast scrim, title + subtitle, optional tiny
-// sparkle badge for AI-generated Packs, and quiet top-right toggle (NO "Recording" badge).
-// Tapping anywhere or pressing the top-right toggle fades in icon-only circular glass controls.
+// Default resting view (when far / idle): pure full-bleed photo + bottom legibility scrim +
+// title in all configured spoken languages (ZERO buttons cluttering the glass).
+// Tapping anywhere on the photo OR approaching the display (`presence-near == true`) smoothly
+// reveals the circular glass controls (Back, Different, Replay, Pin) and auto-hides them when
+// stepping away or after 4s of inactivity.
 export component QuackSoundsOverlay inherits Rectangle {
     in property <image> image;
     in property <string> title;
@@ -24,6 +26,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     in property <float> focal-x: 0.5;
     in property <float> focal-y: 0.5;
     in property <string> portrait-mode: "cover";
+    in property <bool> presence-near: false;
     in-out property <bool> controls-visible: false;
     in property <bool> still: false;
     callback again();
@@ -44,21 +47,27 @@ export component QuackSoundsOverlay inherits Rectangle {
     );
     property <length> matte-hero-h: min(root.height * 0.52, root.width / max(root.img-aspect, 0.6));
     property <length> matte-hero-y: (root.height - root.matte-hero-h) / 2 - 42px;
-
+    property <bool> actions-shown: root.controls-visible || root.presence-near;
     property <bool> show-subtitle: root.subtitle != ""
         && root.subtitle != "take-1"
         && root.subtitle != "take-2"
         && root.subtitle != "take-3";
+
+    changed presence-near => {
+        if (!root.presence-near) {
+            root.controls-visible = false;
+        }
+    }
 
     width: 100%;
     height: 100%;
     background: #000000;
     clip: true;
 
-    // Auto-hide revealed glass action controls after 4s of inactivity so artwork stays uncluttered.
+    // Auto-hide tap-revealed glass action controls after 4s when not standing near the screen.
     controls-hide-timer := Timer {
         interval: 4000ms;
-        running: root.controls-visible;
+        running: root.controls-visible && !root.presence-near;
         triggered => {
             root.controls-visible = false;
         }
@@ -128,8 +137,8 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    // Subtle top vignette so top-corner icons remain legible over bright skies/water.
-    Rectangle {
+    // Subtle top vignette only when top-corner affordances or sparkle badge are visible.
+    if root.actions-shown || root.generated: Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
@@ -137,7 +146,7 @@ export component QuackSoundsOverlay inherits Rectangle {
         background: @linear-gradient(180deg, #00000066 0%, #00000000 100%);
     }
 
-    // Smooth dark bottom contrast scrim for high-contrast lower-left typography.
+    // Smooth dark bottom contrast scrim for high-contrast lower-left multilingual typography.
     Rectangle {
         x: 0;
         y: parent.height - 460px;
@@ -146,7 +155,7 @@ export component QuackSoundsOverlay inherits Rectangle {
         background: @linear-gradient(180deg, #00000000 0%, #00000038 34%, #000000ba 74%, #000000eb 100%);
     }
 
-    // Tap anywhere on the full-bleed photo to toggle icon-only circular controls.
+    // Tap anywhere on the full-bleed photo to toggle circular glass action controls.
     TouchArea {
         clicked => {
             Feedback.tap();
@@ -154,16 +163,16 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    // Crisp top-left circular glass Back button (always 1-tap reachable; exact 52px matching sliders).
+    // Subtle top-left circular glass Back button: slides in only when tapped or presence-near.
     back-wrap := Rectangle {
         x: 22px;
-        y: 18px;
+        y: root.actions-shown ? 18px : -84px;
         width: 64px;
         height: 64px;
-        opacity: root.controls-visible ? 1.0 : 0.78;
-        animate opacity {
-            duration: root.still ? 0ms : 240ms;
-            easing: ease-out;
+        visible: self.y > -64px;
+        animate y {
+            duration: root.still ? 0ms : 220ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
         QuackCornerButton {
@@ -173,7 +182,7 @@ export component QuackSoundsOverlay inherits Rectangle {
             icon-size: 24px;
             icon: QuackIcons.arrow-left;
             glass: true;
-            enabled-touch: true;
+            enabled-touch: root.actions-shown;
             clicked => {
                 Feedback.back();
                 root.back();
@@ -181,7 +190,7 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    // Tiny subtle circular AI-generated sparkle badge (ONLY when generated == true; NO "Recording" badge).
+    // Tiny subtle circular AI-generated sparkle badge (ONLY when generated == true; non-interactive).
     if root.generated: Rectangle {
         x: parent.width - 144px;
         y: 28px;
@@ -202,25 +211,12 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    // Consistent quiet top-right corner toggle button.
-    QuackCornerButton {
-        x: parent.width - 86px;
-        y: 18px;
-        icon: QuackIcons.sliders;
-        glass: true;
-        active: root.controls-visible;
-        opacity: root.controls-visible ? 1.0 : 0.78;
-        clicked => {
-            root.controls-visible = !root.controls-visible;
-        }
-    }
-
-    // Lower-left title, optional subtitle (collapsed cleanly when empty), and optional toast pill.
+    // Lower-left title in all configured spoken languages (RTL-clean), plus optional toast pill.
     Rectangle {
         x: 44px;
-        y: parent.height - 36px - 196px;
-        width: min(820px, parent.width - (root.controls-visible ? 328px : 88px));
-        height: 196px;
+        y: parent.height - 36px - 204px;
+        width: min(820px, parent.width - (root.actions-shown ? 352px : 88px));
+        height: 204px;
 
         VerticalLayout {
             width: parent.width;
@@ -241,8 +237,9 @@ export component QuackSoundsOverlay inherits Rectangle {
             if root.show-subtitle: Text {
                 width: parent.width;
                 text: root.subtitle;
-                font-size: 24px;
-                color: #efe9dfcc;
+                font-size: 26px;
+                font-weight: 500;
+                color: #f4efe6e8;
                 overflow: elide;
             }
 
@@ -285,10 +282,10 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    // Lower-right row of 3 circular glass icon-only buttons: opaque slide-in/out (zero parent-opacity ghosting).
+    // Lower-right row of 3 circular glass icon-only buttons: opaque slide-in/out on tap or presence-near.
     controls-row := Rectangle {
         x: parent.width - 36px - 248px;
-        y: root.controls-visible ? parent.height - 36px - 76px : parent.height + 24px;
+        y: root.actions-shown ? parent.height - 36px - 76px : parent.height + 24px;
         width: 248px;
         height: 76px;
         visible: self.y < parent.height;
@@ -311,10 +308,12 @@ export component QuackSoundsOverlay inherits Rectangle {
             ring-color: Theme.text.with-alpha(0.24);
             icon-color: Theme.text;
             still: root.still;
-            enabled-touch: root.controls-visible;
+            enabled-touch: root.actions-shown;
             clicked => {
-                controls-hide-timer.running = false;
-                controls-hide-timer.running = true;
+                if (root.controls-visible && !root.presence-near) {
+                    controls-hide-timer.running = false;
+                    controls-hide-timer.running = true;
+                }
                 root.different();
             }
         }
@@ -331,10 +330,12 @@ export component QuackSoundsOverlay inherits Rectangle {
             ring-width: 0px;
             icon-color: Theme.on-accent;
             still: root.still;
-            enabled-touch: root.controls-visible;
+            enabled-touch: root.actions-shown;
             clicked => {
-                controls-hide-timer.running = false;
-                controls-hide-timer.running = true;
+                if (root.controls-visible && !root.presence-near) {
+                    controls-hide-timer.running = false;
+                    controls-hide-timer.running = true;
+                }
                 root.again();
             }
         }
@@ -351,10 +352,12 @@ export component QuackSoundsOverlay inherits Rectangle {
             ring-width: root.pinned ? 0px : 1.5px;
             icon-color: root.pinned ? Theme.on-accent : Theme.text;
             still: root.still;
-            enabled-touch: root.controls-visible;
+            enabled-touch: root.actions-shown;
             clicked => {
-                controls-hide-timer.running = false;
-                controls-hide-timer.running = true;
+                if (root.controls-visible && !root.presence-near) {
+                    controls-hide-timer.running = false;
+                    controls-hide-timer.running = true;
+                }
                 root.pin-toggled();
             }
         }

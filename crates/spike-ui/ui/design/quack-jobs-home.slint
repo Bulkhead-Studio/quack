@@ -23,10 +23,11 @@ export struct JobCardRow {
     error: string,
 }
 
-// Quiet Mint context card for a background task (Clock stack & Jobs overlay sheet).
+// Quiet Mint context card for a background task (Clock stack, Control Tray & Jobs overlay sheet).
 export component QuackJobCard inherits Rectangle {
     in property <JobCardRow> job;
     in property <bool> show-cancel: false;
+    in property <bool> compact: false;
     in property <bool> still: false;
     callback tapped(string);
     callback action-clicked(string);
@@ -37,13 +38,14 @@ export component QuackJobCard inherits Rectangle {
     property <bool> is-running: root.job.status == "running" || root.job.status == "queued";
     property <bool> is-ready: root.job.status == "ready";
     property <bool> is-failed: root.job.status == "failed";
+    property <bool> is-cancelled: root.job.status == "cancelled";
     property <float> pct: clamp(root.job.progress, 0.0, 1.0);
 
-    height: 84px;
-    border-radius: 20px;
+    height: root.compact ? 76px : 84px;
+    border-radius: root.compact ? Grid.tile-radius : 20px;
     transform-scale: card-touch.pressed ? 0.98 : 1.0;
     background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
-    border-width: 1px;
+    border-width: root.compact ? 0px : 1px;
     border-color: Theme.line;
 
     animate transform-scale {
@@ -51,7 +53,7 @@ export component QuackJobCard inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    // Tap card body (opens Jobs sheet on Clock).
+    // Tap card body (opens Jobs sheet on Clock or Control Tray).
     card-touch := TouchArea {
         clicked => {
             Feedback.tap();
@@ -62,7 +64,7 @@ export component QuackJobCard inherits Rectangle {
     // Leading status dot: warm gold (running/queued), sage green (ready), muted coral (failed).
     Rectangle {
         x: 24px;
-        y: 37px;
+        y: (parent.height - 10px) / 2;
         width: 10px;
         height: 10px;
         border-radius: 5px;
@@ -74,27 +76,28 @@ export component QuackJobCard inherits Rectangle {
     // Two-line label + stage/status/error.
     Text {
         x: 50px;
-        y: 14px;
-        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 148px : root.show-cancel ? 148px : 96px);
+        y: root.compact ? 11px : 14px;
+        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
         text: root.job.label;
-        font-size: 24px;
+        font-size: root.compact ? 22px : 24px;
         font-weight: 500;
         color: Theme.text;
         overflow: elide;
     }
     Text {
         x: 50px;
-        y: 47px;
-        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 148px : root.show-cancel ? 148px : 96px);
+        y: root.compact ? 42px : 47px;
+        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
         text: root.is-ready ? "Ready"
             : root.is-failed ? (root.job.error != "" ? root.job.error : "Failed")
+            : root.is-cancelled ? "Cancelled"
             : (root.job.stage != "" ? root.job.stage : "Working…");
-        font-size: 19px;
+        font-size: root.compact ? 18px : 19px;
         color: root.is-failed ? Theme.danger : Theme.text-2;
         overflow: elide;
     }
 
-    // Running / Queued right-side percentage (+ optional quiet Cancel button in Jobs sheet).
+    // Running / Queued right-side percentage (+ optional quiet Cancel button in Jobs sheet / Tray).
     if root.is-running: Text {
         x: parent.width - (root.show-cancel ? 78px : 24px) - self.width;
         y: 0;
@@ -109,7 +112,7 @@ export component QuackJobCard inherits Rectangle {
 
     if root.is-running && root.show-cancel: Rectangle {
         x: parent.width - 62px;
-        y: 18px;
+        y: (parent.height - 48px) / 2;
         width: 48px;
         height: 48px;
 
@@ -140,31 +143,91 @@ export component QuackJobCard inherits Rectangle {
         }
     }
 
-    // Ready: single solid accent action button ("Play" or "Switch").
-    if root.is-ready: Rectangle {
-        x: parent.width - 20px - self.width;
-        y: 19px;
-        width: max(96px, act-lbl.preferred-width + 40px);
+    // Ready: solid accent action button ("Play" / "Open") + quiet Dismiss (×) button.
+    if root.is-ready: HorizontalLayout {
+        x: parent.width - 16px - self.preferred-width;
+        y: (parent.height - 46px) / 2;
+        width: self.preferred-width;
         height: 46px;
-        border-radius: 10px;
-        background: act-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
-        border-width: 0px;
+        spacing: 8px;
 
-        act-lbl := Text {
+        Rectangle {
+            width: max(88px, act-lbl.preferred-width + 36px);
+            height: 46px;
+            border-radius: 10px;
+            background: act-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+            border-width: 0px;
+
+            act-lbl := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.job.action-label != "" ? root.job.action-label : "Open";
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.on-accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            act-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.action-clicked(root.job.id);
+                }
+            }
+        }
+
+        Rectangle {
+            width: 46px;
+            height: 46px;
+            border-radius: 10px;
+            background: ready-dismiss-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            Icon {
+                x: 13px;
+                y: 13px;
+                width: 20px;
+                height: 20px;
+                source: Icons.close-36;
+                color: Theme.text-2;
+            }
+
+            ready-dismiss-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.dismiss-clicked(root.job.id);
+                }
+            }
+        }
+    }
+
+    // Cancelled: quiet Dismiss button so cancelled tasks can always be cleared.
+    if root.is-cancelled: Rectangle {
+        x: parent.width - 18px - self.width;
+        y: (parent.height - 44px) / 2;
+        width: max(100px, cancel-dismiss-lbl.preferred-width + 32px);
+        height: 44px;
+        border-radius: 10px;
+        background: cancel-dismiss-touch.pressed ? Theme.surface-3 : transparent;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        cancel-dismiss-lbl := Text {
             width: parent.width;
             height: parent.height;
-            text: root.job.action-label != "" ? root.job.action-label : "Open";
-            font-size: 20px;
-            font-weight: 600;
-            color: Theme.on-accent;
+            text: "Dismiss";
+            font-size: 19px;
+            font-weight: 500;
+            color: Theme.text-2;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
 
-        act-touch := TouchArea {
+        cancel-dismiss-touch := TouchArea {
             clicked => {
                 Feedback.tap();
-                root.action-clicked(root.job.id);
+                root.dismiss-clicked(root.job.id);
             }
         }
     }
@@ -172,7 +235,7 @@ export component QuackJobCard inherits Rectangle {
     // Failed: quiet Retry + Dismiss buttons.
     if root.is-failed: HorizontalLayout {
         x: parent.width - 18px - self.preferred-width;
-        y: 20px;
+        y: (parent.height - 44px) / 2;
         width: self.preferred-width;
         height: 44px;
         spacing: 10px;
@@ -325,7 +388,7 @@ export component QuackJobCornerArc inherits Rectangle {
     }
 }
 
-// Restrained overlay sheet listing background tasks (Cancel / Play / Switch / Retry / Dismiss).
+// Restrained overlay sheet listing background tasks (Cancel / Play / Switch / Retry / Dismiss / Clear all).
 export component QuackJobsSheet inherits Rectangle {
     in property <[JobCardRow]> jobs: [];
     callback close();
@@ -333,6 +396,7 @@ export component QuackJobsSheet inherits Rectangle {
     callback cancel-clicked(string);
     callback retry-clicked(string);
     callback dismiss-clicked(string);
+    callback clear-all-clicked();
 
     property <length> card-h: clamp(118px + root.jobs.length * 96px, 240px, 560px);
 
@@ -365,13 +429,41 @@ export component QuackJobsSheet inherits Rectangle {
         Text {
             x: 28px;
             y: 0;
-            width: parent.width - 104px;
+            width: parent.width - 220px;
             height: 76px;
             text: "Background tasks";
             font-size: 28px;
             font-weight: 600;
             color: Theme.text;
             vertical-alignment: center;
+        }
+
+        // Clear all finished tasks button (tucked left of Close button).
+        if root.jobs.length > 0: Rectangle {
+            x: parent.width - 78px - self.width;
+            y: 18px;
+            width: max(108px, clear-all-lbl.preferred-width + 28px);
+            height: 40px;
+            border-radius: 10px;
+            background: clear-all-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+
+            clear-all-lbl := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Clear all";
+                font-size: 18px;
+                font-weight: 500;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            clear-all-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.clear-all-clicked();
+                }
+            }
         }
 
         // Quiet Close button at top-right of sheet.

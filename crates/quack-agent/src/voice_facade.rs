@@ -195,7 +195,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("timer")
-            .with_description("Manage kitchen timers.")
+            .with_description("Manage timers.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -270,11 +270,11 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("jobs")
-            .with_description("List or cancel background creation jobs.")
+            .with_description("List, cancel, dismiss, or clear background tasks.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "cancel"] },
+                    "action": { "type": "string", "enum": ["list", "cancel", "dismiss", "clear"] },
                     "job_id": { "type": "string" }
                 },
                 "required": ["action"]
@@ -812,6 +812,12 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                         .ok_or_else(|| "jobs cancel requires job_id".to_string())?;
                     Ok(("jobs.cancel".into(), json!({ "job_id": job_id })))
                 }
+                "dismiss" => {
+                    let job_id = non_empty_str(&obj, "job_id")
+                        .ok_or_else(|| "jobs dismiss requires job_id".to_string())?;
+                    Ok(("jobs.dismiss".into(), json!({ "job_id": job_id })))
+                }
+                "clear" => Ok(("jobs.clear".into(), json!({}))),
                 other => Err(format!("unsupported jobs action '{other}'")),
             }
         }
@@ -1394,6 +1400,20 @@ mod tests {
 
         assert!(
             resolve_voice_facade_call("weather", json!({ "action": "set_location" })).is_err()
+        );
+    }
+
+    #[test]
+    fn voice_facade_schemas_contain_zero_kitchen_identity_claims() {
+        let dir = tempdir().unwrap();
+        let rt = Arc::new(
+            QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(dir.path())).unwrap(),
+        );
+        let defs = voice_facade_tool_definitions(&rt);
+        let serialized = serde_json::to_string(&defs).unwrap().to_ascii_lowercase();
+        assert!(
+            !serialized.contains("kitchen"),
+            "voice facade tool schemas must remain room-agnostic: {serialized}"
         );
     }
 }
