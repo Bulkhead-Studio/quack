@@ -131,17 +131,24 @@ pub fn set_character<S: Screen>(app: &S, c: &Character, lang: &str) {
     app.set_phrase_idle(&p.idle);
 }
 
-/// Everything that depends on the language; returns the locale in use (English if `lang`
+pub(super) const DEVICE_NAME: &str = "Quack";
+
+/// The initial screen text, with a character only for the legacy presentation; returns the locale in use (English if `lang`
 /// has none).
 pub fn set_language<S: Screen>(
     app: &S,
-    c: &Character,
+    c: Option<&Character>,
     locales: &Path,
     lang: &str,
 ) -> Result<Locale, String> {
     let text = locale::load_or_english(locales, lang).map_err(|e| e.join("; "))?;
-    set_character(app, c, lang);
-    set_body_text(app, &text, &c.name);
+    if let Some(c) = c {
+        set_character(app, c, lang);
+        set_mouth(app, c);
+    } else {
+        app.set_character_name(DEVICE_NAME);
+    }
+    set_body_text(app, &text, c.map_or(DEVICE_NAME, |c| c.name.as_str()));
     Ok(text)
 }
 

@@ -344,7 +344,7 @@ fn drain_commands(commands: &Receiver<UiCommand>, mut apply: impl FnMut(UiComman
 
 /// What the UI loop needs besides the screen.
 pub struct UiContext {
-    pub character: Rc<character::Character>,
+    pub character: Option<Rc<character::Character>>,
     pub opts: UiOptions,
     pub core: Sender<CoreEvent>,
     pub commands: Receiver<UiCommand>,

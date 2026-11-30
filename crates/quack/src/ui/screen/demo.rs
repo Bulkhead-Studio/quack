@@ -577,7 +577,7 @@ impl<S: Screen> Ui<S> {
                 more_timers: &more,
                 paused: l.text("paused"),
             };
-            let name = &self.character.name;
+            let name = self.display_name();
             // house-done-card(s): the "done" card first in the band, after its pop-up.
             let done = (d.house == 1 && d.house_card_only).then(|| {
                 let first = if d.house_group {
@@ -675,7 +675,7 @@ impl<S: Screen> Ui<S> {
             }
             if d.ha == 2 {
                 p.done = true;
-                p.status = word(&l, "ha_ready", &self.character.name);
+                p.status = word(&l, "ha_ready", self.display_name());
             }
             drop(p);
             self.render_ha();

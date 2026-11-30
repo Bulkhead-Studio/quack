@@ -276,7 +276,7 @@ pub struct Ui<S: Screen> {
     mirror: RefCell<Option<super::mirror_video::Mirror>>,
     /// The sender's picture's aspect ratio: UxPlay reports it before mirroring starts.
     mirror_aspect: Cell<Option<f32>>,
-    character: Rc<Character>,
+    character: Option<Rc<Character>>,
     opts: UiOptions,
     locale: RefCell<Locale>,
     poses: RefCell<HashMap<State, Image>>,
@@ -450,39 +450,35 @@ fn dim(image: &Image, bg: Rgb, alpha: f32) -> Image {
 }
 
 impl<S: Screen> Ui<S> {
-    /// Sets the character, the language, the callbacks and the first view (offline until
-    /// Home Assistant connects).
+    /// Sets the language, callbacks and first view.
     pub fn new(
         screen: S,
-        character: Rc<Character>,
+        character: impl Into<Option<Rc<Character>>>,
         opts: UiOptions,
         core: Sender<CoreEvent>,
     ) -> Result<Rc<Self>, String> {
-        let locale = set_language(&screen, &character, &opts.locales, &opts.language)?;
-        set_mouth(&screen, &character);
+        let character = character.into().filter(|_| !opts.quack_managed_character);
+        let locale = set_language(&screen, character.as_deref(), &opts.locales, &opts.language)?;
         screen.set_notifications_hidden(false);
         let now = Instant::now();
         let demo = opts.demo.is_some();
-        let animated = opts.screen.animations && !demo && !opts.quack_managed_character;
-        // The loading animation first, then what the home needs, then the states.
-        let mut wanted: Vec<Animation> = Vec::new();
-        if animated {
+        let animated = character
+            .as_deref()
+            .filter(|_| opts.screen.animations && !demo);
+        let loading = animated.is_some_and(|c| c.animation("loading").is_some());
+        let incoming = animated.and_then(|c| {
             // The night's sheet (~19 MB decoded) only around the night: Ui::night_sheets.
-            for name in character::ANIMATIONS
+            let wanted: Vec<_> = character::ANIMATIONS
                 .iter()
-                .filter(|n| !NIGHT_CLIPS.contains(n))
-            {
-                if let Some(a) = character.animation(name) {
-                    wanted.push(a.clone());
-                }
-            }
-        }
-        let loading = animated && character.animation("loading").is_some();
+                .filter(|name| !NIGHT_CLIPS.contains(name))
+                .filter_map(|name| c.animation(name).cloned())
+                .collect();
+            (!wanted.is_empty()).then(|| anim::load_in_background(wanted, c.background))
+        });
         let motion = Motion {
             seq: Sequencer::new(now),
             clips: HashMap::new(),
-            incoming: (!wanted.is_empty())
-                .then(|| anim::load_in_background(wanted, character.background)),
+            incoming,
             playhead: None,
             shown: Show::Pose,
             awake: Awake::new(opts.screen.awake_seconds),
@@ -578,7 +574,7 @@ impl<S: Screen> Ui<S> {
         *ui.this.borrow_mut() = Rc::downgrade(&ui);
         ui.wire();
         ui.start_wifi();
-        if !ui.opts.quack_managed_character {
+        if ui.character.is_some() {
             ui.screen.set_error_pose(ui.pose(State::Error));
         }
         match ui.opts.demo.clone() {
@@ -645,7 +641,7 @@ impl<S: Screen> Ui<S> {
     }
 
     fn set_pose(&self, app: &S, state: State) {
-        if self.opts.quack_managed_character {
+        if self.character.is_none() {
             return;
         }
         if state == State::Idle && self.desk.borrow().night_shown {
@@ -657,12 +653,15 @@ impl<S: Screen> Ui<S> {
     }
 
     fn pose(&self, state: State) -> Image {
+        let Some(character) = self.character.as_deref() else {
+            return Image::default();
+        };
         let mut cache = self.poses.borrow_mut();
         cache
             .entry(state)
             .or_insert_with(|| {
-                let (path, crop) = self.character.pose(state);
-                load_pose(path, crop, self.character.background).unwrap_or_else(|e| {
+                let (path, crop) = character.pose(state);
+                load_pose(path, crop, character.background).unwrap_or_else(|e| {
                     log::warn!("pose {}: {e}", state.name());
                     Image::default()
                 })
@@ -672,15 +671,18 @@ impl<S: Screen> Ui<S> {
 
     /// The character asleep: its `sleeping` pose, or idle dimmed (made once).
     fn night_pose(&self) -> Image {
+        let Some(character) = self.character.as_deref() else {
+            return Image::default();
+        };
         if let Some(i) = self.night_pose.borrow().as_ref() {
             return i.clone();
         }
-        let image = if self.character.has_pose(State::Sleeping) {
+        let image = if character.has_pose(State::Sleeping) {
             self.pose(State::Sleeping)
         } else {
             dim(
                 &self.pose(State::Idle),
-                self.character.background,
+                character.background,
                 NIGHT_DIM,
             )
         };
@@ -727,21 +729,19 @@ impl<S: Screen> Ui<S> {
         self.screen.set_starting(loading);
         let (screen, pose) = view(p);
         let pose = if loading { State::Idle } else { pose };
-        let lang = self.locale.borrow().code.clone();
-        let phrases = self.character.phrases(&lang);
-        let custom_idle = self
-            .desk
-            .borrow()
-            .wake_phrase
-            .as_ref()
-            .map(|w| format!("Say \"{w}\""));
-        self.screen.set_phrase_idle(if p == Phase::Offline {
-            &phrases.offline
-        } else if let Some(ref idle) = custom_idle {
-            idle
-        } else {
-            &phrases.idle
-        });
+        let locale = self.locale.borrow();
+        let idle = self.desk.borrow().wake_phrase.as_ref().map(|wake| format!("Say \"{wake}\""));
+        let phrases = self.character.as_deref().map(|c| c.phrases(&locale.code));
+        let phrase = match (p, phrases, idle.as_deref()) {
+            (Phase::Offline, Some(phrases), _) => Some(phrases.offline.as_str()),
+            (_, _, Some(idle)) => Some(idle),
+            (_, Some(phrases), _) => Some(phrases.idle.as_str()),
+            _ => None,
+        };
+        if let Some(phrase) = phrase {
+            self.screen.set_phrase_idle(phrase);
+        }
+        drop(locale);
         self.screen.set_state(screen);
         self.update_night(now);
         self.set_pose(&self.screen, pose);
@@ -759,7 +759,8 @@ impl<S: Screen> Ui<S> {
                 Phase::Offline => Mode::Still,
                 _ => self
                     .character
-                    .state_animation(pose)
+                    .as_ref()
+                    .and_then(|c| c.state_animation(pose))
                     .and_then(|a| anim::static_name(&a.name))
                     .map_or(Mode::Still, Mode::Loop),
             }
@@ -783,7 +784,13 @@ impl<S: Screen> Ui<S> {
     }
 
     pub fn character_name(&self) -> String {
-        self.character.name.clone()
+        self.display_name().to_owned()
+    }
+
+    fn display_name(&self) -> &str {
+        self.character
+            .as_deref()
+            .map_or(helpers::DEVICE_NAME, |c| c.name.as_str())
     }
 
     /// The answer being spoken does not fit the conversation bar over Home Assistant's view.
@@ -794,7 +801,9 @@ impl<S: Screen> Ui<S> {
     /// The character's face: a square around the mouth of the idle pose (the swipe chip, the
     /// conversation bar).
     pub fn face(&self) -> Image {
-        let c = &self.character;
+        let Some(c) = self.character.as_deref() else {
+            return Image::default();
+        };
         let (path, _) = c.pose(State::Idle);
         let m = c.mouth;
         let side = (m.width() * 2).max(64);
@@ -1104,6 +1113,9 @@ impl<S: Screen> Ui<S> {
             self.screen.set_frame(Image::default());
             return;
         };
+        let Some(character) = self.character.as_deref() else {
+            return;
+        };
         let Some(c) = m.clips.get(clip).cloned() else {
             return;
         };
@@ -1111,7 +1123,7 @@ impl<S: Screen> Ui<S> {
             || m.playhead.is_none();
         if new_clip {
             m.playhead = Some(Playhead::new(c.clone()));
-            let (x, y, w, h) = self.frame_rect(&c.anim);
+            let (x, y, w, h) = self.frame_rect(character, &c.anim);
             self.screen.set_frame_rect(x, y, w, h);
         }
         m.shown = show;
@@ -1154,7 +1166,7 @@ impl<S: Screen> Ui<S> {
     }
 
     /// The animation's rect (pose pixels) on screen, scaled and placed like its pose.
-    fn frame_rect(&self, a: &Animation) -> (f32, f32, f32, f32) {
+    fn frame_rect(&self, character: &Character, a: &Animation) -> (f32, f32, f32, f32) {
         let state = match a.name.as_str() {
             // The night clips are aligned on idle too (they start or end there).
             "loading" | "wake" | "idle" | "fall_asleep" | "sleeping" | "wake_from_sleep" => {
@@ -1162,7 +1174,7 @@ impl<S: Screen> Ui<S> {
             }
             _ => view(self.view.get()).1,
         };
-        let (_, crop) = self.character.pose(state);
+        let (_, crop) = character.pose(state);
         let scale = self.screen.get_character_height() / crop.height() as f32;
         let left = self.screen.get_character_cx() - crop.width() as f32 * scale / 2.0;
         let top = self.screen.get_character_top();
@@ -1293,11 +1305,7 @@ impl<S: Screen> Ui<S> {
                 let clean = phrase.trim().to_string();
                 let next = (!clean.is_empty()).then_some(clean);
                 self.desk.borrow_mut().wake_phrase = next.clone();
-                let display_name = if self.opts.quack_managed_character {
-                    "Quack"
-                } else {
-                    self.character.name.as_str()
-                };
+                let display_name = self.display_name();
                 let loc = self.locale.borrow();
                 set_body_text_with_wake(
                     &self.screen,

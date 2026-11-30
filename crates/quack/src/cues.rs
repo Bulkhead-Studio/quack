@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
-//! The body's sounds. A character brings its own as `<character>/sounds/<name>.wav` (Alfred's
-//! are made by `tools/make-sounds.py`: soft struck notes; replace any file by hand); a missing or
-//! unreadable file falls back to a plain synthesized tone, so the body always has every sound.
+//! System cues live in the binary and are available without a creative pack.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use audio::Clip;
-
-/// Peak level of the fallback tones: 0.5 of full scale = -6 dBFS (before the volume).
-pub const AMP: f32 = 0.5;
 
 /// Every sound the body makes, by what it means.
 pub struct Cues {
@@ -34,25 +29,29 @@ pub struct Cues {
 }
 
 impl Cues {
-    /// The plain synthesized tones only.
+    /// The bundled system cues.
     pub fn new() -> Cues {
+        macro_rules! cue {
+            ($name:literal) => {
+                Clip::from_wav_bytes(include_bytes!(concat!(
+                    "../assets/system-cues/", $name, ".wav"
+                )))
+                .expect(concat!("invalid built-in system cue: ", $name))
+            };
+        }
         Cues {
-            wake: Clip::tones(&[(660.0, 120), (880.0, 160)], 0, AMP),
-            error: Clip::tones(&[(880.0, 120), (660.0, 160)], 0, AMP),
-            bell: Clip::tones(&[(1319.0, 150), (1319.0, 150), (1319.0, 400)], 80, AMP),
-            success: Clip::tones(
-                &[(523.0, 70), (659.0, 70), (784.0, 70), (1047.0, 300)],
-                10,
-                AMP,
-            ),
-            reminder: Clip::tones(&[(659.0, 120), (784.0, 120), (1047.0, 200)], 30, AMP),
-            tap: Clip::tones(&[(1200.0, 15)], 0, AMP * 0.3),
-            home: Clip::tones(&[(784.0, 90), (523.0, 160)], 10, AMP * 0.6),
-            tick: Clip::tones(&[(1500.0, 12)], 0, AMP * 0.25),
+            wake: cue!("wake"),
+            error: cue!("error"),
+            bell: cue!("bell"),
+            success: cue!("success"),
+            reminder: cue!("reminder"),
+            tap: cue!("tap"),
+            home: cue!("home"),
+            tick: cue!("tick"),
         }
     }
 
-    /// The character's `sounds/` directory over the plain tones.
+    /// Optional WAV overrides, with bundled cues for missing or unreadable files.
     pub fn load(dir: &Path) -> Cues {
         let mut c = Cues::new();
         let mut found = 0;
@@ -75,7 +74,7 @@ impl Cues {
                     *slot = clip;
                     found += 1;
                 }
-                Err(e) => log::warn!("sound {}: {e}: the plain tone instead", path.display()),
+                Err(e) => log::warn!("sound {}: {e}: using the bundled cue", path.display()),
             }
         }
         if found > 0 {

@@ -162,13 +162,6 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
         log::warn!(event = "renderer_fallback"; "running with the software renderer after the GPU renderer failed");
     }
 
-    let character = match character::load(Path::new(&cfg.character.dir)) {
-        Ok(c) => Rc::new(c),
-        Err(e) => {
-            log::error!("character {}: {}", cfg.character.dir, e.join("; "));
-            return ExitCode::from(exit::DATA);
-        }
-    };
     let state_dir = cfg.state_dir();
     let settings = Settings::in_dir(&state_dir);
     let language = cfg.character.language.clone();
@@ -177,6 +170,16 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
     let kind = renderer::choose(&cfg.ui.renderer);
     let rotation = renderer::rotation(&cfg.ui.rotation, kind);
     let demo = a.state.as_deref().and_then(Demo::parse);
+    // The explicit screenshot/demo route may still use an installed creative pack.
+    let character = demo.as_ref().and_then(|_| {
+        match character::load(Path::new(&cfg.character.dir)) {
+            Ok(c) => Some(Rc::new(c)),
+            Err(e) => {
+                log::warn!("demo character {}: {}", cfg.character.dir, e.join("; "));
+                None
+            }
+        }
+    });
     let quack_managed_character = demo.is_none();
     let opts = UiOptions {
         locales: cfg.paths.locales_dir.clone().into(),
@@ -261,12 +264,23 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
     }
 }
 
+/// Retain the wire name of older directed HA events, including custom names when their
+/// metadata is still present. The stock alias survives removal of the pack directory.
+fn legacy_ha_event_device(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("character.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|manifest| manifest.get("name")?.as_str().map(str::to_owned))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Alfred".to_owned())
+}
+
 /// Starts audio, wake words and the core, then runs the screen.
 fn go<S: Screen>(
     a: &args::Args,
     cfg: &Config,
     prepared: Prepared<S>,
-    character: Rc<character::Character>,
+    character: Option<Rc<character::Character>>,
     opts: UiOptions,
     settings: Settings,
 ) -> ExitCode {
@@ -470,7 +484,6 @@ fn go<S: Screen>(
         bell_gap: Duration::from_secs_f32(cfg.timers.bell_gap_seconds.max(0.0)),
         fps: cfg.ui.fps,
         screenshot_dir: cfg.ui.screenshot_dir.clone().into(),
-        sounds_dir: Some(std::path::Path::new(&cfg.character.dir).join("sounds")),
         aec_enabled: cfg.audio.aec,
         stop_word_enabled,
         ..Default::default()
@@ -694,7 +707,7 @@ fn go<S: Screen>(
             let hc = quack::ha::hub::HubConfig {
                 url: cfg.home_assistant.url.clone(),
                 auth: std::sync::Arc::new(cfg.ha_auth()),
-                device: character.name.clone(),
+                device: legacy_ha_event_device(Path::new(&cfg.character.dir)),
             };
             match quack::ha::hub::spawn(hc, signals::stop_requested) {
                 Ok((rx, tx, _)) => Some((rx, tx)),

@@ -50,6 +50,9 @@ impl<S: Screen> Ui<S> {
         {
             return;
         }
+        let Some(character) = self.character.as_deref() else {
+            return;
+        };
         let (on, start, end) = self.desk.borrow().night;
         let t = now_unix() as i64;
         let hour = |dt: i64| local_hm(t + dt).0[..2].parse::<u32>().unwrap_or(0);
@@ -61,11 +64,11 @@ impl<S: Screen> Ui<S> {
         if want && !have && m.incoming.is_none() {
             let anims: Vec<Animation> = NIGHT_CLIPS
                 .iter()
-                .filter_map(|n| self.character.animation(n).cloned())
+                .filter_map(|n| character.animation(n).cloned())
                 .collect();
             if !anims.is_empty() {
                 log::info!(event = "night_sheets", on = true; "night animations: decoding");
-                m.incoming = Some(anim::load_in_background(anims, self.character.background));
+                m.incoming = Some(anim::load_in_background(anims, character.background));
             }
         } else if !want && have {
             for n in NIGHT_CLIPS {
@@ -338,16 +341,16 @@ impl<S: Screen> Ui<S> {
         *self.wifi_name.borrow_mut() = self.wifi_cache.ssid();
         self.trigger_wifi_refresh();
         self.refresh_desk();
-        let name = self.character.name.clone();
+        let name = helpers::DEVICE_NAME;
         let (setup, no_url) = {
             let l = self.locale.borrow();
             let setup = self.opts.link.clone().map(|mut s| {
-                s.name = name.clone();
-                s.done_text = word(&l, "link_page_done", &name);
-                s.failed_text = word(&l, "link_page_failed", &name);
+                s.name = name.to_owned();
+                s.done_text = word(&l, "link_page_done", name);
+                s.failed_text = word(&l, "link_page_failed", name);
                 s
             });
-            (setup, word(&l, "setup_no_url", &name))
+            (setup, word(&l, "setup_no_url", name))
         };
         let linked = self.ha_linked.get();
         let Some(setup) = setup else {
@@ -358,7 +361,7 @@ impl<S: Screen> Ui<S> {
             Ok(link) => {
                 let qr = qr_image(&link.authorize_url);
                 let status = if linked {
-                    word(&self.locale.borrow(), "setup_already", &name)
+                    word(&self.locale.borrow(), "setup_already", name)
                 } else {
                     String::new()
                 };
@@ -369,7 +372,7 @@ impl<S: Screen> Ui<S> {
                 log::warn!(event = "ha_link"; "Home Assistant link: {e}");
                 let l = self.locale.borrow();
                 self.screen
-                    .set_setup_link(None, &word(&l, "setup_cannot", &name), false);
+                    .set_setup_link(None, &word(&l, "setup_cannot", name), false);
             }
         }
     }
@@ -420,7 +423,7 @@ impl<S: Screen> Ui<S> {
                 let l = self.locale.borrow();
                 self.screen.set_setup_link(
                     None,
-                    &word(&l, "setup_opening", &self.character.name),
+                    &word(&l, "setup_opening", helpers::DEVICE_NAME),
                     true,
                 );
                 drop(l);
@@ -431,7 +434,7 @@ impl<S: Screen> Ui<S> {
             Some(l) => l.poll(),
             None => return,
         };
-        let name = self.character.name.clone();
+        let name = helpers::DEVICE_NAME;
         match ev {
             Some(crate::ha::link::LinkEvent::Linked) => {
                 self.link.borrow_mut().take();
@@ -439,7 +442,7 @@ impl<S: Screen> Ui<S> {
                 self.ha_linked.set(true);
                 let l = self.locale.borrow();
                 self.screen
-                    .set_setup_link(None, &word(&l, "setup_linked", &name), true);
+                    .set_setup_link(None, &word(&l, "setup_linked", name), true);
                 drop(l);
                 self.refresh_settings();
                 crate::ui::webview::request_login();
@@ -449,7 +452,7 @@ impl<S: Screen> Ui<S> {
             Some(crate::ha::link::LinkEvent::Failed(_)) => {
                 let l = self.locale.borrow();
                 self.screen
-                    .set_setup_link(None, &word(&l, "setup_failed", &name), false);
+                    .set_setup_link(None, &word(&l, "setup_failed", name), false);
             }
             None => {}
         }
@@ -593,7 +596,7 @@ impl<S: Screen> Ui<S> {
                 } else {
                     "setup_card_fix"
                 };
-                let name = &self.character.name;
+                let name = helpers::DEVICE_NAME;
                 (
                     word(&l, &format!("{k}_title"), name),
                     word(&l, &format!("{k}_text"), name),
