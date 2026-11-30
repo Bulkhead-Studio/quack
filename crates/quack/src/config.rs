@@ -327,7 +327,7 @@ pub struct CharacterCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct WakeWordCfg {
-    /// "" = <character.dir>/wakeword/<first *.json>; else the path of a manifest.
+    /// Empty selects an installed or enrolled wake word. A path selects a specific model.
     pub model: String,
     /// Local stop words ("stop", plus language-matched built-ins like "basta" and any
     /// `<state_dir>/stopwords/` mWW `.json` or Rustpotter `.rpw` drop-ins), heard only while
@@ -831,11 +831,6 @@ impl Config {
                 .to_string_lossy()
                 .into_owned();
         }
-        if self.wake_word.model.is_empty() {
-            if let Some(m) = first_manifest(&Path::new(&self.character.dir).join("wakeword")) {
-                self.wake_word.model = m.to_string_lossy().into_owned();
-            }
-        }
         if self.quack.characters_dir.is_empty() {
             let parent = Path::new(&self.character.dir)
                 .parent()
@@ -1259,17 +1254,6 @@ fn clean(p: &Path) -> String {
         .into_owned()
 }
 
-/// The first `*.json` of a directory, alphabetically.
-pub fn first_manifest(dir: &Path) -> Option<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    v.sort();
-    v.into_iter().next()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1375,11 +1359,7 @@ mod tests {
         assert_eq!(c.screen.backlight, "");
         assert_eq!(c.satellite.allowed, vec!["192.0.2.10".to_string()]);
         assert_eq!(PathBuf::from(&c.paths.state_dir), d.join("state"));
-        assert!(
-            c.wake_word.model.ends_with("okay_alfred.json"),
-            "{}",
-            c.wake_word.model
-        );
+        assert!(c.wake_word.model.is_empty());
     }
 
     #[test]

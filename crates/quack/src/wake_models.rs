@@ -5,7 +5,7 @@
 //! Post-install pluggable wake-word model discovery and multi-slot resolution.
 //!
 //! Scans user-writable `<state_dir>/wakewords/`, system `/opt/home-companion/wakewords/`
-//! (or `<character_dir>/../../wakewords/`), and `<character_dir>/wakeword/` for BOTH:
+//! (or `<character_dir>/../../wakewords/`), and explicitly configured paths for BOTH:
 //! - `microWakeWord v2` (`<name>.json` + `<name>.tflite`)
 //! - On-device enrolled or dropped-in `Rustpotter` (`<name>.quack-wake.json` + `<name>.rpw`,
 //!   multi-cluster `<name>__v2.rpw`, or bare `<name>.rpw`)
@@ -224,7 +224,7 @@ fn scan_dir(
 
 /// Discover all valid installed wake-word models (both `microWakeWord v2` `.tflite` and
 /// `Rustpotter` `.rpw`). User drop-ins/recordings in `<state_dir>/wakewords/` take priority
-/// over system models and character defaults.
+/// over system models.
 pub fn discover_wake_models(
     state_dir: &Path,
     character_dir: &Path,
@@ -276,8 +276,13 @@ pub fn discover_wake_models_with_config(
         }
     }
 
-    // 4. Character's built-in default wakeword directory.
-    scan_dir(&character_dir.join("wakeword"), true, &mut seen, &mut out);
+    // Source-tree runs resolve the same standalone model as release bundles.
+    scan_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../wakeword/fixtures/okay_nabu"),
+        true,
+        &mut seen,
+        &mut out,
+    );
 
     // 5. Declarative `[[quack.wake.models]]` additions & overrides.
     let mut by_id: HashMap<String, usize> = out
@@ -491,10 +496,8 @@ fn base_lang(tag: &str) -> Option<String> {
 }
 
 /// Discover active local stop-word models (`microWakeWord v2` `.json` + `.tflite` and
-/// `Rustpotter` `.rpw` / `.quack-wake.json`), supporting both built-in English `"Stop"` (with
-/// fallback to `alfred/stopword` for characters without their own `stopword/` pack) and
-/// multilingual stop words matching the household's configured languages or dropped into
-/// `<state_dir>/stopwords/`.
+/// `Rustpotter` `.rpw` / `.quack-wake.json`). User drop-ins take priority over the
+/// standalone English model and optional language models.
 #[allow(clippy::too_many_arguments)]
 pub fn discover_stop_models(
     state_dir: &Path,
@@ -533,21 +536,7 @@ pub fn discover_stop_models(
     // 1. User-writable multilingual drop-ins (`<state_dir>/stopwords/`, mWW or Rustpotter .rpw).
     scan_dir(&state_dir.join("stopwords"), false, &mut seen, &mut out);
 
-    // 2. Active character's own stopword pack.
-    scan_dir(&character_dir.join("stopword"), true, &mut seen, &mut out);
-
-    // 3. Shared built-in stopword fallback (`<characters_dir>/alfred/stopword/`) so non-Alfred
-    //    characters (`bramble`, `truffle`, `tumble`, BYOC) always get local "Stop" support.
-    if !characters_dir.as_os_str().is_empty() {
-        scan_dir(
-            &characters_dir.join("alfred").join("stopword"),
-            true,
-            &mut seen,
-            &mut out,
-        );
-    }
-
-    // 4. Standalone system stop words. The current install can omit every character kit.
+    // Standalone system stop words. The current install can omit every character kit.
     for install_root in [
         characters_dir.parent(),
         character_dir.parent().and_then(Path::parent),
@@ -567,9 +556,26 @@ pub fn discover_stop_models(
         }
     }
 
-    // 5. Repo dev-tree fallback when running with a custom/temporary character dir.
+    // Standalone source-tree fallback.
     let repo_characters = character::repo_characters();
-    scan_dir(&repo_characters.join("../wakewords/en"), true, &mut seen, &mut out);
+    scan_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords/en"),
+        true,
+        &mut seen,
+        &mut out,
+    );
+    // Compatibility with older installations of optional language stop models.
+    scan_dir(&character_dir.join("stopword"), true, &mut seen, &mut out);
+
+    if !characters_dir.as_os_str().is_empty() {
+        scan_dir(
+            &characters_dir.join("alfred").join("stopword"),
+            true,
+            &mut seen,
+            &mut out,
+        );
+    }
+
     scan_dir(&repo_characters.join("alfred/stopword"), true, &mut seen, &mut out);
 
     let mut active_langs: HashSet<String> = spoken_languages
@@ -646,7 +652,11 @@ mod tests {
         .unwrap();
 
         let models = discover_wake_models(&state_dir, &char_dir, "");
-        assert_eq!(models.len(), 3);
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(|model| model.id != "okay_alfred"));
+        let explicit_path = char_dir.join("wakeword/okay_alfred.json");
+        let explicit = discover_wake_models(&state_dir, &char_dir, explicit_path.to_str().unwrap());
+        assert!(explicit.iter().any(|model| model.manifest_path == explicit_path));
         // User-recorded appears first.
         assert_eq!(models[0].id, "quack_he");
         assert_eq!(models[0].engine, WakeEngineKind::Rustpotter);
@@ -655,7 +665,7 @@ mod tests {
         assert!(!models[0].read_only);
 
         let active = resolve_active_wake_models(
-            &models,
+            &explicit,
             &["okay_nabu".into(), "quack_he".into(), "okay_alfred".into()],
             None,
             &[],

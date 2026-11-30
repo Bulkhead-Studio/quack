@@ -142,10 +142,7 @@ pub fn wake_model(cfg: &config::Config) -> Result<wakeword::Model, String> {
         return wakeword::Model::load(&chosen.manifest_path).map_err(|e| e.to_string());
     }
     if cfg.wake_word.model.is_empty() {
-        return Err(format!(
-            "no wake word model: {}/wakeword has no *.json and wake_word.model is empty",
-            cfg.character.dir
-        ));
+        return Err("no installed wake word model or configured manifest".to_owned());
     }
     wakeword::Model::load(std::path::Path::new(&cfg.wake_word.model)).map_err(|e| e.to_string())
 }
