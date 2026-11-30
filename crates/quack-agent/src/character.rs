@@ -200,6 +200,23 @@ impl CharacterCatalog {
         self.packs.lock().unwrap().get(id).cloned()
     }
 
+    pub(crate) fn resolve_story_guest(
+        &self,
+        reference: &str,
+        disabled: &BTreeSet<String>,
+    ) -> Option<CharacterPack> {
+        let packs = self.packs.lock().unwrap();
+        if let Some(pack) = packs.get(reference) {
+            return (!disabled.contains(&pack.id)).then(|| pack.clone());
+        }
+        let name = reference.to_lowercase();
+        let mut matching = packs.values().filter(|pack| {
+            !disabled.contains(&pack.id) && pack.name.trim().to_lowercase() == name
+        });
+        let pack = matching.next()?;
+        matching.next().is_none().then(|| pack.clone())
+    }
+
     pub fn list(
         &self,
         active_id: &str,

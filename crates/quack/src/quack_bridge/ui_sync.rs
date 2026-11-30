@@ -7,15 +7,9 @@
 use super::*;
 
 impl QuackApplianceController {
-    /// Synchronously project the current `QuackRuntime` state onto a Slint `Screen`
-    /// (and optional dynamic `CharacterSwitcher`).
-    pub fn sync_runtime_to_screen(
-        &self,
-        screen: &impl Screen,
-        char_switcher: Option<&mut CharacterSwitcher>,
-    ) {
-        let empty = HashMap::new();
-        self.sync_runtime_to_screen_with_thumbs(screen, char_switcher, &empty, None, false);
+    /// Project the current runtime state onto a Slint screen.
+    pub fn sync_runtime_to_screen(&self, screen: &impl Screen) {
+        self.project_runtime_to_screen(screen, None, false);
         let ctx = &self.runtime.ctx;
         Self::project_sound_library(
             screen,
@@ -25,15 +19,11 @@ impl QuackApplianceController {
         );
     }
 
-    /// Project the current `QuackRuntime` state using cached portraits and active Sounds artwork.
-    /// Character switches are non-blocking when `async_switch` is true.
-    pub(super) fn sync_runtime_to_screen_with_thumbs(
+    pub(super) fn project_runtime_to_screen(
         &self,
         screen: &impl Screen,
-        char_switcher: Option<&mut CharacterSwitcher>,
-        char_thumbs: &HashMap<String, Image>,
         sound_image: Option<(&str, &Image)>,
-        async_switch: bool,
+        live_driver: bool,
     ) {
         let ctx = &self.runtime.ctx;
         let settings = ctx.settings.get();
@@ -49,7 +39,7 @@ impl QuackApplianceController {
         screen.set_clock_face(ui_clock_face);
         screen.set_accent_preset(settings.accent.as_str());
         screen.set_apps_layout(ui_launcher);
-        if !async_switch {
+        if !live_driver {
             screen.set_night(focus.is_sleep(), "", false);
             screen.set_dnd(focus.is_quiet(), crate::ui::focus_line(focus));
         }
@@ -170,119 +160,11 @@ impl QuackApplianceController {
             airplay_status: airplay_status.to_string(),
             revision: settings.revision as i32,
             can_undo: undo_depth > 0,
-            presence_auto_sync: settings.presence_auto_sync,
         });
         screen.set_airplay_meta(&self.airplay_device_name, self.airplay_hls_enabled);
         screen.set_dial_name(&self.airplay_device_name);
 
-        // 2. Active Character & Character Library (off-by-default on pure #000000).
-        let roster = self.roster.lock().unwrap().clone();
-        let selected = roster.as_ref().map(|roster| {
-            roster.gathering_with_options(
-                settings.presence_auto_sync,
-                &settings.custom_family_group,
-                &settings.disabled_characters,
-                self.presence_config.effective_max_members(),
-            )
-        }).unwrap_or_default();
-        let single_member = selected.first().filter(|_| selected.len() == 1);
-        let character_id = single_member.map_or(settings.active_character_id.as_str(), |member| member.slug.as_str());
-        screen.set_character_id(character_id);
-        screen.set_character_scale(
-            self.stage_role(roster.as_ref(), character_id).single_stage_scale(),
-        );
-        if settings.character_visible {
-            if let Some(switcher) = char_switcher {
-                // On the ordinary Clock the mood stage supplies Sleep/DND and
-                // Idle images. A warm re-show can avoid reading secondary
-                // images until a legacy screen or a voice turn needs them.
-                let hydrate_warm_now = !async_switch
-                    || screen.get_page() != "home"
-                    || screen.get_state() != "home"
-                    || settings.focus_mode != FocusMode::Off
-                    || roster.as_ref().is_none_or(|roster| roster.installed_member(character_id).is_none());
-                if let Err(err) = switcher.request_switch_with_warm_hydration(
-                    screen, character_id, &self.language, hydrate_warm_now,
-                ) {
-                    log::debug!("character switch: {err}");
-                } else if !async_switch && !switcher.is_ready_for(character_id) {
-                    let _ = switcher.wait_and_apply(
-                        screen,
-                        character::State::Idle,
-                        Duration::from_secs(3),
-                    );
-                    switcher.finish_transition(screen);
-                }
-                screen.set_character_visible(switcher.is_ready());
-            } else if let Some(pack) = ctx.characters.get(character_id) {
-                screen.set_character_name(&pack.name);
-                if let Some((r, g, b)) = parse_hex_rgb(&pack.background) {
-                    screen.set_character_background(Color::from_rgb_u8(r, g, b));
-                }
-                screen.set_character_visible(!async_switch);
-            }
-        } else {
-            let was_visible = screen.get_character_visible();
-            screen.set_character_visible(false);
-            if let Some(switcher) = char_switcher
-                && (was_visible || switcher.has_stage())
-            {
-                switcher.evict_active(screen);
-            }
-        }
-
-        let lead_id = settings.effective_lead_character_id().to_string();
-        let mut characters = ctx.characters.list_with_lead(
-            &settings.active_character_id,
-            &lead_id,
-            settings.character_visible,
-            &settings.disabled_characters,
-        );
-        characters.sort_by(|a, b| {
-            (self.stage_role(roster.as_ref(), &a.id).is_extra(), &a.name, &a.id)
-                .cmp(&(self.stage_role(roster.as_ref(), &b.id).is_extra(), &b.name, &b.id))
-        });
-        let ids: Vec<_> = characters.iter().map(|c| c.id.clone()).collect();
-        let depth = self.stage_depth_order(roster.as_ref(), &ids, &settings);
-        let char_tiles: Vec<CharacterTileView> = characters
-            .into_iter()
-            .map(|c| {
-                let (r, g, b) = parse_hex_rgb(&c.background).unwrap_or((0x03, 0x05, 0x0d));
-                let thumb = char_thumbs.get(&c.id).cloned().unwrap_or_default();
-                let family_group_included = if !c.enabled {
-                    false
-                } else if settings.presence_auto_sync {
-                    settings.custom_family_group.contains(&c.id)
-                } else if !settings.custom_family_group.is_empty() {
-                    settings.custom_family_group.contains(&c.id)
-                } else {
-                    settings.character_visible && settings.active_character_id == c.id
-                };
-                let role = self.stage_role(roster.as_ref(), &c.id);
-                let profile = quack_agent::character::height_profile(role.as_str()).unwrap();
-                let height_cm = self.stage_height(roster.as_ref(), &settings, &c.id, role);
-                CharacterTileView {
-                    family_group_included,
-                    height_cm: height_cm.round() as i32,
-                    height_min_cm: i32::from(profile.min_cm),
-                    height_max_cm: i32::from(profile.max_cm),
-                    depth_index: depth.iter().position(|id| id == &c.id).unwrap_or(0) as i32,
-                    id: c.id,
-                    name: c.name,
-                    bg: Color::from_rgb_u8(r, g, b),
-                    thumb,
-                    active: c.active,
-                    is_lead: c.is_lead,
-                    voice_name: c.resolved_voice,
-                    enabled: c.enabled,
-                    generating: false,
-                    stage: String::new(),
-                    progress: 1.0,
-                    just_settled: false,
-                }
-            })
-            .collect();
-        screen.set_character_library_tiles(&char_tiles);
+        screen.set_character_visible(false);
 
         // 3. Unified JobRegistry -> Clock & Jobs sheet.
         let job_views: Vec<JobCardView> = ctx
@@ -290,12 +172,12 @@ impl QuackApplianceController {
             .list(None, None)
             .jobs
             .into_iter()
+            .filter(|job| job.kind != "character.create")
             .map(|j| {
                 let status = job_status_str(j.status).to_string();
                 let action_label = if j.status == JobStatus::Ready {
                     match j.kind.as_str() {
                         "sounds.create" => "Play".to_string(),
-                        "character.create" => "Meet".to_string(),
                         _ => "Open".to_string(),
                     }
                 } else {
@@ -365,7 +247,7 @@ impl QuackApplianceController {
         screen.set_companion_linked_count(ctx.family_link.linked_peer_count() as i32);
 
         // Home models are only needed while the app is open.
-        if !async_switch {
+        if !live_driver {
             self.project_home(screen);
         }
 
@@ -450,24 +332,11 @@ impl QuackApplianceController {
     }
 }
 
-pub(super) fn phase_to_character_state(phase: crate::core::Phase) -> character::State {
-    match phase {
-        crate::core::Phase::Listening => character::State::Listening,
-        crate::core::Phase::Thinking => character::State::Thinking,
-        crate::core::Phase::Speaking => character::State::Speaking,
-        crate::core::Phase::Error => character::State::Error,
-        crate::core::Phase::Ringing => character::State::TimerFinished,
-        crate::core::Phase::Offline => character::State::Offline,
-        crate::core::Phase::Home => character::State::Idle,
-    }
-}
-
 pub(super) fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
     match app.trim().to_ascii_lowercase().as_str() {
         "clock" | "home_clock" => Some("home"),
         "apps" | "launcher" => Some("apps"),
         "sounds" | "sounds-library" => Some("sounds-library"),
-        "characters" | "character-library" => Some("character-library"),
         "home" | "home-app" => Some("home-app"),
         "youtube" => Some("youtube"),
         "airplay" => Some("airplay"),
@@ -494,6 +363,7 @@ pub(super) fn clock_face_to_ui(face: ClockFace) -> &'static str {
         ClockFace::MintLight => "minimal",
         ClockFace::Analog => "analog",
         ClockFace::Night => "night",
+        ClockFace::Eyes => "eyes",
     }
 }
 

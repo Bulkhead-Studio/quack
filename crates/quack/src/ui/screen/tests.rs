@@ -50,7 +50,7 @@ fn mirror_edge_swipe_only_handles_input_while_mirroring_is_visible() {
 }
 
 #[test]
-fn quack_control_tray_uses_the_absent_bluetooth_slot_when_proxy_is_active() {
+fn quack_control_tray_reports_the_live_bluetooth_proxy_as_read_only() {
     use slint::Model as _;
 
     let dir = std::env::temp_dir().join(format!("quack-control-bt-{}", std::process::id()));
@@ -90,22 +90,12 @@ fn quack_control_tray_uses_the_absent_bluetooth_slot_when_proxy_is_active() {
         .finish_refresh(BtStatus::BtProxy { active: true }, Some(false));
     ui.refresh_control();
 
-    let keys: Vec<_> = ui
-        .screen
-        .get_control_tiles()
-        .iter()
-        .map(|tile| tile.key.to_string())
-        .collect();
-    assert!(
-        !keys.iter().any(|key| key == "bluetooth"),
-        "Quack must not show the always-on proxy tile"
-    );
-    let ha = keys
-        .iter()
-        .position(|key| key == "ha")
-        .expect("Home Assistant tile");
-    assert_eq!(ha, 1, "Home Assistant keeps the Bluetooth slot");
-    assert_eq!(keys[2], "airplay", "remaining tile order stays unchanged");
+    let tiles: Vec<_> = ui.screen.get_control_tiles().iter().collect();
+    let keys: Vec<_> = tiles.iter().map(|tile| tile.key.as_str()).collect();
+    assert_eq!(keys, ["wifi", "bluetooth", "mic", "focus", "presence", "settings"]);
+    assert_eq!(tiles[1].label.as_str(), "Bluetooth");
+    assert_eq!(tiles[1].status.as_str(), "Active");
+    assert!(tiles[1].enabled && tiles[1].on && !tiles[1].tappable);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

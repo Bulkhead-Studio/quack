@@ -15,6 +15,7 @@ import { Feedback } from "components.slint";
 // Every clip: true container keeps border-radius: 0px so FemtoVG uses zero-allocation scissor clipping.
 export component QuackFlipTile inherits Rectangle {
     in property <string> digits: "07";
+    in property <bool> big: false;
     in property <bool> compact-stage: false;
     in property <bool> stacked-portrait: false;
     in property <bool> still: false;
@@ -22,8 +23,12 @@ export component QuackFlipTile inherits Rectangle {
     in property <float> debug-flip-t: -1.0;
     in property <string> debug-prev-digits: "";
 
-    property <string> prev-digits: root.digits;
-    property <string> shown-digits: root.digits;
+    property <string> prev-digits;
+    property <string> shown-digits;
+    init => {
+        root.prev-digits = root.digits;
+        root.shown-digits = root.digits;
+    }
     property <bool> flipping: false;
     property <float> flip-t: 1.0;
     property <bool> debug-active: root.debug-flip-t >= 0.0 && root.debug-flip-t < 0.999;
@@ -46,8 +51,6 @@ export component QuackFlipTile inherits Rectangle {
     property <float> e2: 1.0 - (1.0 - root.p2) * (1.0 - root.p2);
     property <float> scale2: max(0.02, cos((1.0 - root.e2) * 90deg));
 
-    width: root.stacked-portrait ? 316px : root.compact-stage ? 210px : 248px;
-    height: root.stacked-portrait ? 236px : root.compact-stage ? 194px : 228px;
     border-radius: root.stacked-portrait ? 30px : root.compact-stage ? 22px : 26px;
     background: Theme.surface;
     border-width: 1.5px;
@@ -138,7 +141,7 @@ export component QuackFlipTile inherits Rectangle {
             height: root.height;
             text: root.shown-digits;
             font-family: "Inter Tnum";
-            font-size: root.compact-stage ? 126px : 152px;
+            font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
             font-weight: 300;
             letter-spacing: -3px;
             color: Theme.text;
@@ -175,7 +178,7 @@ export component QuackFlipTile inherits Rectangle {
                 height: root.height;
                 text: root.to-digits;
                 font-family: "Inter Tnum";
-                font-size: root.compact-stage ? 126px : 152px;
+                font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
                 color: Theme.text;
@@ -215,7 +218,7 @@ export component QuackFlipTile inherits Rectangle {
                 height: root.height;
                 text: root.from-digits;
                 font-family: "Inter Tnum";
-                font-size: root.compact-stage ? 126px : 152px;
+                font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
                 color: Theme.text;
@@ -257,7 +260,7 @@ export component QuackFlipTile inherits Rectangle {
                 height: root.height;
                 text: root.from-digits;
                 font-family: "Inter Tnum";
-                font-size: root.compact-stage ? 126px : 152px;
+                font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
                 color: Theme.text;
@@ -306,7 +309,7 @@ export component QuackFlipTile inherits Rectangle {
                 height: root.height;
                 text: root.from-digits;
                 font-family: "Inter Tnum";
-                font-size: root.compact-stage ? 126px : 152px;
+                font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
                 color: Theme.text;
@@ -356,7 +359,7 @@ export component QuackFlipTile inherits Rectangle {
                 height: root.height;
                 text: root.to-digits;
                 font-family: "Inter Tnum";
-                font-size: root.compact-stage ? 126px : 152px;
+                font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
                 color: Theme.text;
@@ -398,7 +401,7 @@ export component QuackFlipTile inherits Rectangle {
                 height: root.height;
                 text: root.to-digits;
                 font-family: "Inter Tnum";
-                font-size: root.compact-stage ? 126px : 152px;
+                font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
                 color: Theme.text;
@@ -453,6 +456,8 @@ export struct FlipClockCover {
 export component QuackFlipClock inherits Rectangle {
     in property <string> hours: "07";
     in property <string> minutes: "24";
+    in property <bool> big: false;
+    in property <int> rows: 0;
     in property <bool> compact-stage: false;
     in property <bool> stacked: false;
     in property <bool> still: false;
@@ -468,8 +473,8 @@ export component QuackFlipClock inherits Rectangle {
             || x + w + 2px > root.opaque-cover.right || y + h + 2px > root.opaque-cover.bottom;
     }
 
-    property <length> tile-w: root.stacked ? 316px : root.compact-stage ? 210px : 248px;
-    property <length> tile-h: root.stacked ? 236px : root.compact-stage ? 194px : 228px;
+    property <length> tile-w: root.big ? (root.stacked ? 694px : 570px) : root.stacked ? 316px : root.compact-stage ? 210px : 248px;
+    property <length> tile-h: root.big ? (root.stacked ? 492px - root.rows * 49px : 520px - root.rows * 82px) : root.stacked ? 236px : root.compact-stage ? 194px : 228px;
     property <length> gap: root.stacked ? 22px : root.compact-stage ? 32px : 36px;
 
     width: root.stacked ? self.tile-w : self.tile-w * 2 + self.gap;
@@ -490,6 +495,9 @@ export component QuackFlipClock inherits Rectangle {
         visible: root.tile-visible(self.x, self.y, self.width, self.height);
         digits: root.hours;
         compact-stage: root.compact-stage;
+        big: root.big;
+        width: root.tile-w;
+        height: root.tile-h;
         stacked-portrait: root.stacked;
         still: root.still;
         gpu-transforms: root.gpu-transforms;
@@ -519,6 +527,9 @@ export component QuackFlipClock inherits Rectangle {
         visible: root.tile-visible(self.x, self.y, self.width, self.height);
         digits: root.minutes;
         compact-stage: root.compact-stage;
+        big: root.big;
+        width: root.tile-w;
+        height: root.tile-h;
         stacked-portrait: root.stacked;
         still: root.still;
         gpu-transforms: root.gpu-transforms;
@@ -661,7 +672,7 @@ export component QuackMinimalClock inherits Rectangle {
     property <length> dot-sz: max(7px, round(root.digit-size * 0.056 / 1px) * 1px);
     property <length> dot-gap: round(root.digit-size * 0.19 / 1px) * 1px;
 
-    width: root.stacked ? 340px : horiz.preferred-width;
+    width: root.stacked ? max(340px, root.stacked-size * 1.45) : horiz.preferred-width;
     height: root.stacked ? root.stacked-size * 2 + 24px : round(root.digit-size * 1.06 / 1px) * 1px;
 
     horiz := HorizontalLayout {
@@ -757,6 +768,46 @@ export component QuackMinimalClock inherits Rectangle {
     }
 }
 
+// The eyes lift on approach. Between blinks the face does no animation work.
+export component QuackEyesClock inherits Rectangle {
+    in property <string> time;
+    in property <bool> attentive;
+    in property <bool> still;
+    property <bool> blinking: false;
+    Timer {
+        interval: 5400ms;
+        running: root.visible && !root.still;
+        triggered => { root.blinking = true; }
+    }
+    Timer {
+        interval: 110ms;
+        running: root.blinking;
+        triggered => { root.blinking = false; }
+    }
+    for side in 2: Rectangle {
+        width: root.width * 0.144;
+        height: root.blinking ? self.width * 0.18
+            : self.width * (root.attentive ? 1.33 : (side == 0 ? 0.86 : 0.94));
+        x: root.width * (side == 0 ? 0.32 : 0.68) - self.width / 2;
+        y: root.height * (root.attentive ? 0.36 : 0.41) - self.height / 2;
+        border-radius: min(self.height, self.width) / 2;
+        background: Theme.text;
+        animate height { duration: root.still ? 0ms : root.blinking ? 65ms : 190ms; easing: ease-out; }
+        animate y { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+    }
+    Text {
+        y: root.height * 0.74;
+        width: parent.width;
+        height: root.height * 0.24;
+        text: root.time;
+        color: Theme.text-2;
+        font-family: "Inter Tnum";
+        font-size: min(64px, root.height * 0.17);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 // Visual Clock Face Gallery & Editor overlay (opened by long-pressing the Clock or Settings -> Clock Face).
 // Swipe horizontally across Minimal, Flip, Analog, and Night with live preview + simple household toggles.
 export component QuackClockEditorOverlay inherits Rectangle {
@@ -777,7 +828,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
 
     property <int> selected-index: root.clock-face == "flip" ? 1
         : root.clock-face == "analog" ? 2
-        : root.clock-face == "night" ? 3 : 0;
+        : root.clock-face == "night" ? 3 : root.clock-face == "eyes" ? 4 : 0;
     property <length> drag-x: 0px;
     property <bool> dragging: false;
 
@@ -798,8 +849,10 @@ export component QuackClockEditorOverlay inherits Rectangle {
             root.clock-face = "flip";
         } else if (idx == 2) {
             root.clock-face = "analog";
-        } else {
+        } else if (idx == 3) {
             root.clock-face = "night";
+        } else {
+            root.clock-face = "eyes";
         }
         root.clock-face-changed(root.clock-face);
     }
@@ -820,7 +873,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 root.drag-x = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 if (root.dragging) {
-                    if (root.drag-x < -64px && root.selected-index < 3) {
+                    if (root.drag-x < -64px && root.selected-index < 4) {
                         Feedback.tap();
                         root.select-face(root.selected-index + 1);
                     } else if (root.drag-x > 64px && root.selected-index > 0) {
@@ -832,7 +885,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                     if (self.mouse-x < (parent.width - root.gallery-card-w) / 2 && root.selected-index > 0) {
                         Feedback.tap();
                         root.select-face(root.selected-index - 1);
-                    } else if (self.mouse-x > (parent.width + root.gallery-card-w) / 2 && root.selected-index < 3) {
+                    } else if (self.mouse-x > (parent.width + root.gallery-card-w) / 2 && root.selected-index < 4) {
                         Feedback.tap();
                         root.select-face(root.selected-index + 1);
                     }
@@ -920,7 +973,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
 
-        for face-idx in 4: Rectangle {
+        for face-idx in 5: Rectangle {
             property <int> rel: face-idx - root.selected-index;
             property <bool> is-center: self.rel == 0;
             property <length> card-w: min(660px, parent.width - 140px);
@@ -999,6 +1052,16 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 horizontal-alignment: center;
             }
 
+            if face-idx == 4: QuackEyesClock {
+                width: 376px;
+                height: 206px;
+                x: (parent.width - self.width) / 2;
+                y: 44px;
+                time: root.disp-clock;
+                attentive: true;
+                still: root.still || !root.open || root.selected-index != 4;
+            }
+
             // Optional date line in preview (not shown on dim Night face).
             if root.show-date && face-idx != 3: Text {
                 x: 24px;
@@ -1018,7 +1081,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 width: parent.width - 48px;
                 text: face-idx == 0 ? "Minimal"
                     : face-idx == 1 ? "Flip"
-                    : face-idx == 2 ? "Analog" : "Night";
+                    : face-idx == 2 ? "Analog" : face-idx == 3 ? "Night" : "Eyes";
                 font-size: 24px;
                 font-weight: 500;
                 color: face-idx == root.selected-index ? Theme.text : Theme.text-2;
@@ -1031,7 +1094,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 text: face-idx == 0 ? "Quiet Inter light numerals"
                     : face-idx == 1 ? "Obsidian split-flap tiles"
                     : face-idx == 2 ? "Precision analog dial"
-                    : "Dim and still for bedtime";
+                    : face-idx == 3 ? "Dim and still for bedtime" : "Eyes that lift on approach";
                 font-size: 16px;
                 color: Theme.text-3;
                 horizontal-alignment: center;
@@ -1047,7 +1110,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
         height: 48px;
         spacing: 2px;
 
-        for dot-idx in 4: Rectangle {
+        for dot-idx in 5: Rectangle {
             width: root.selected-index == dot-idx ? 48px : 36px;
             height: 48px;
             animate width {

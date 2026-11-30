@@ -112,13 +112,7 @@ impl<S: Screen> Ui<S> {
         if self.opts.demo.is_some() {
             return;
         }
-        // Bluetooth Proxy is always on silently in Quack mode; keep its background cache and
-        // probe, but reserve its Control Tray slot for Home Assistant.
-        let bt_status = if self.opts.quack_managed_character {
-            BtStatus::Absent
-        } else {
-            self.bt_cache.status()
-        };
+        let bt_status = self.bt_cache.status();
         let lens_covered = self.bt_cache.lens_covered();
         let bluetooth = match bt_status {
             BtStatus::Absent => None,
@@ -158,27 +152,19 @@ impl<S: Screen> Ui<S> {
         let w = |k: &str| l.text(k).to_string();
         let mut tiles = crate::ui::control::tiles(&st, &w);
 
-        // In stock UI, adapt the Bluetooth tile to live `btproxy.service` / BlueZ status, or hide
-        // it cleanly when neither exists (shifting HA into slot 1 so the next tile stays at slot 4).
+        // The stock tray retains its historical adapter-dependent layout.
         match bt_status {
-            BtStatus::BtProxy { active } => {
-                if let Some(t) = tiles.iter_mut().find(|t| t.key == "bluetooth") {
-                    t.label = "Bluetooth Proxy".to_string();
-                    t.status = if active { "Active" } else { "Off" }.to_string();
-                    t.on = active;
-                    t.enabled = true;
-                    t.tappable = false;
+            BtStatus::BtProxy { active } | BtStatus::BlueZ { active } => {
+                if let Some(tile) = tiles.iter_mut().find(|tile| tile.key == "bluetooth") {
+                    if matches!(bt_status, BtStatus::BtProxy { .. })
+                        && !self.opts.quack_managed_character
+                    {
+                        tile.label = "Bluetooth Proxy".into();
+                    }
+                    tile.status = if active { "Active" } else { "Off" }.into();
                 }
             }
-            BtStatus::BlueZ { active } => {
-                if let Some(t) = tiles.iter_mut().find(|t| t.key == "bluetooth") {
-                    t.status = if active { "Active" } else { "Off" }.to_string();
-                    t.on = active;
-                    t.enabled = true;
-                    t.tappable = false;
-                }
-            }
-            BtStatus::Absent => {
+            BtStatus::Absent if !self.opts.quack_managed_character => {
                 if let Some(bt_idx) = tiles.iter().position(|t| t.key == "bluetooth") {
                     if let Some(ha_idx) = tiles.iter().position(|t| t.key == "ha") {
                         let ha_tile = tiles.remove(ha_idx);
@@ -188,31 +174,7 @@ impl<S: Screen> Ui<S> {
                     }
                 }
             }
-        }
-
-        // In Quack mode, keep the Camera tile clear and tappable (never a silent no-op):
-        // show "Shutter closed" / "Off" / "Ready" from the non-blocking cache.
-        if self.opts.quack_managed_character {
-            if let Some(t) = tiles.iter_mut().find(|t| t.key == "camera") {
-                if self.photo_rx.borrow().is_some() {
-                    t.on = true;
-                } else if lens_covered == Some(true) {
-                    t.status = "Shutter closed".to_string();
-                    t.on = false;
-                    t.enabled = true;
-                    t.tappable = true;
-                } else if !self.camera_allowed() {
-                    t.status = "Off".to_string();
-                    t.on = false;
-                    t.enabled = true;
-                    t.tappable = true;
-                } else {
-                    t.status = "Ready".to_string();
-                    t.on = true;
-                    t.enabled = true;
-                    t.tappable = true;
-                }
-            }
+            BtStatus::Absent => {}
         }
 
         self.screen.set_control(

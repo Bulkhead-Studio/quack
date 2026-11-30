@@ -13,12 +13,15 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 SCREENS = """
-01-clock-default 02-clock-character 03-control-tray-open 04-settings
-05-characters-picker 06-home-128-entities 07-sounds-grid 08-sounds-active
+01-clock-default 02-clock-controls 03-control-tray-open 04-settings
+06-home-128-entities 07-sounds-grid 08-sounds-active
 09-voice-listening 10-voice-thinking 11-voice-speaking 12-apps-grid
 13-youtube 14-night-mode 15-dnd-mode
 """.split()
-CONTENT = set(SCREENS[3:8] + SCREENS[11:13])
+CONTENT = {
+    "04-settings", "06-home-128-entities", "07-sounds-grid", "08-sounds-active",
+    "12-apps-grid", "13-youtube",
+}
 FORBIDDEN = re.compile(r"\btake[ -]1\b|482-910", re.IGNORECASE)
 
 
@@ -76,19 +79,14 @@ def audit(directory, manifest):
             if keys.count("focus") != 1 or {"night", "dnd"}.intersection(keys):
                 failures.append(f"{label}: expected one Focus tile, got {keys}")
         focus = {
-            "04-settings": ("off", False, False, "idle"),
-            "14-night-mode": ("sleep", True, True, "sleep"),
-            "15-dnd-mode": ("do_not_disturb", False, True, "dnd"),
+            "04-settings": ("off", False, False),
+            "14-night-mode": ("sleep", True, True),
+            "15-dnd-mode": ("do_not_disturb", False, True),
         }.get(label)
         if focus is not None:
-            observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd", "stage_mood"))
+            observed = tuple(snap.get(key) for key in ("focus_mode", "night", "dnd"))
             if observed != focus:
                 failures.append(f"{label}: expected Focus state {focus}, got {observed}")
-        if label == "15-dnd-mode" and (
-            snap.get("stage_mood") != "dnd" or snap.get("stage_pose") != "Muted"
-            or not snap.get("stage_sprites")
-        ):
-            failures.append(f"{label}: expected a visible stage sprite in the integrated Muted pose")
 
         expected_file = f"{label}.png"
         try:

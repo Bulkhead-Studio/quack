@@ -142,33 +142,6 @@ pub struct SoundPackTileView {
     pub just_settled: bool,
 }
 
-/// One installed character Pack tile in the Character Library (compact downscaled portrait thumb).
-#[derive(Debug, Clone, Default)]
-pub struct CharacterTileView {
-    pub family_group_included: bool,
-    /// Back-to-front rank (0 is farthest/back).
-    pub depth_index: i32,
-    /// Configured display height in centimeters; zero selects the role or household default.
-    pub height_cm: i32,
-    pub height_min_cm: i32,
-    pub height_max_cm: i32,
-    pub id: String,
-    pub name: String,
-    pub bg: Color,
-    pub thumb: Image,
-    pub active: bool,
-    pub is_lead: bool,
-    pub voice_name: String,
-    pub enabled: bool,
-    pub generating: bool,
-    pub stage: String,
-    pub progress: f32,
-    pub just_settled: bool,
-}
-
-/// Alias for callers referring to [`CharacterTileView`] as `CharacterLibraryTileView`.
-pub type CharacterLibraryTileView = CharacterTileView;
-
 /// One background creation/generation task row shown on Clock cards and in the Jobs sheet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobCardView {
@@ -269,7 +242,6 @@ pub(crate) fn focus_line(mode: quack_agent::state::FocusMode) -> &'static str {
 /// Snapshot of the v0 Quack Settings page (`page == "quack-settings"`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackSettingsView {
-    pub presence_auto_sync: bool,
     pub clock_face: String,
     pub apps_layout: String,
     pub speech_pace: String,
@@ -481,6 +453,7 @@ pub struct CanvasStageView {
     pub rtl: bool,
     pub has_wpe_frame: bool,
     pub wpe_frame: Image,
+    pub story_illustration: Image,
     pub options: Vec<CanvasOptionItemView>,
 }
 
@@ -495,6 +468,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_state(&self) -> String;
     fn set_page(&self, s: &str);
     fn get_page(&self) -> String;
+    /// Restore the route that was visible before the camera wall opened.
+    fn camera_wall_closed(&self);
     #[cfg(feature = "qa")]
     fn qa_snapshot(&self) -> serde_json::Value;
     #[cfg(feature = "qa")]
@@ -599,8 +574,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_photo_open(&self, f: impl Fn(usize) + 'static);
     fn on_control_refresh(&self, f: impl Fn() + 'static);
     fn on_focus_changed(&self, f: impl Fn(String) + 'static);
-    fn on_orientation_mode_changed(&self, f: impl Fn(String) + 'static);
-    fn on_rotation_lock_toggled(&self, f: impl Fn() + 'static);
     fn set_volume_level(&self, percent: u8);
     fn set_volume_settings(&self, percent: u8, revision: i32, can_undo: bool);
     fn set_sounds_pinned(&self, pinned: bool);
@@ -645,6 +618,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
 
     fn on_state_changed(&self, f: impl Fn(&Self, String) + 'static);
     fn on_page_changed(&self, f: impl Fn(String) + 'static);
+    fn on_shell_history(&self, f: impl Fn(String, i32, bool) -> String + 'static);
     fn on_talk_clicked(&self, f: impl Fn() + 'static);
     fn on_character_touched(&self, f: impl Fn() + 'static);
     fn on_stop_clicked(&self, f: impl Fn() + 'static);
@@ -731,10 +705,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_character_visible(&self, visible: bool);
     fn set_quack_character_managed(&self, managed: bool);
     fn get_character_visible(&self) -> bool;
-    fn on_character_visible_changed(&self, f: impl Fn(bool) + 'static);
     fn set_character_id(&self, id: &str);
     fn get_character_id(&self) -> String;
-    fn on_character_switch_requested(&self, f: impl Fn(String) + 'static);
     fn set_outgoing_pose(&self, i: Image);
     fn set_character_swap_t(&self, t: f32);
     fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]);
@@ -742,16 +714,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn sounds_tile_count(&self) -> usize;
     fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static);
     fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static);
-    fn set_character_library_tiles(&self, tiles: &[CharacterTileView]);
-    fn upsert_character_tile(&self, tile: CharacterTileView) -> usize;
-    fn character_tile_count(&self) -> usize;
-    fn set_character_ready_text(&self, text: &str);
-    fn on_presence_auto_sync_changed(&self, f: impl Fn(bool) + 'static);
-    fn on_family_group_toggled(&self, f: impl Fn(String, bool) + 'static);
-    fn on_character_lead_selected(&self, f: impl Fn(String) + 'static);
-    fn on_character_depth_move(&self, f: impl Fn(String, i32) + 'static);
-    fn on_character_height_changed(&self, f: impl Fn(String, i32) + 'static);
-    fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static);
     fn set_jobs(&self, jobs: &[JobCardView]);
     fn set_jobs_sheet_open(&self, open: bool);
     fn get_jobs_sheet_open(&self) -> bool;
@@ -760,6 +722,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_job_cancel_clicked(&self, f: impl Fn(String) + 'static);
     fn on_job_retry_clicked(&self, f: impl Fn(String) + 'static);
     fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static);
+    fn reveal_clock_controls(&self);
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
     fn set_accent_preset(&self, preset: &str);
@@ -957,7 +920,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_canvas_stage(&self, stage: &CanvasStageView);
     fn on_quack_play_open_pack(&self, f: impl Fn(String) + 'static);
     fn on_quack_play_toggle_pin(&self, f: impl Fn(String) + 'static);
-    fn on_quack_play_back(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_close(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static);
@@ -1216,7 +1178,6 @@ macro_rules! impl_screen {
                     "brightness": self.get_quack_brightness(),
                     "character_visible": self.get_character_visible(),
                     "character_ready": self.get_character_visible() && self.get_pose().size().width > 0,
-                    "character_thumbnails": self.get_character_library_tiles().iter().filter(|tile| tile.thumb.size().width > 0).count(),
                     "sounds_thumbnails": self.get_sounds_library_packs().iter().filter(|tile| tile.thumb.size().width > 0).count(),
                     "family_gathering": self.get_qa_gathering_active(),
                     "home_tile_count": tiles.row_count(),
@@ -1329,6 +1290,9 @@ macro_rules! impl_screen {
 
             fn get_page(&self) -> String {
                 $m::CompanionWindow::get_page(self).into()
+            }
+            fn camera_wall_closed(&self) {
+                $m::CompanionWindow::invoke_camera_wall_closed(self);
             }
             fn get_dialog(&self) -> String {
                 $m::CompanionWindow::get_dialog(self).into()
@@ -1804,12 +1768,6 @@ macro_rules! impl_screen {
             fn on_focus_changed(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_focus_changed(self, move |mode| f(mode.into()));
             }
-            fn on_orientation_mode_changed(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_orientation_mode_changed(self, move |mode| f(mode.into()));
-            }
-            fn on_rotation_lock_toggled(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_rotation_lock_toggled(self, f);
-            }
             fn set_volume_level(&self, percent: u8) {
                 $m::CompanionWindow::set_volume(self, i32::from(percent));
             }
@@ -1944,6 +1902,11 @@ macro_rules! impl_screen {
             }
             fn on_page_changed(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_page_changed(self, move |s| f(s.into()))
+            }
+            fn on_shell_history(&self, f: impl Fn(String, i32, bool) -> String + 'static) {
+                $m::CompanionWindow::on_shell_history(self, move |page, direction, commit| {
+                    f(page.into(), direction, commit).into()
+                })
             }
             fn on_talk_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_talk_clicked(self, f)
@@ -2158,17 +2121,11 @@ macro_rules! impl_screen {
             fn get_character_visible(&self) -> bool {
                 $m::CompanionWindow::get_character_visible(self)
             }
-            fn on_character_visible_changed(&self, f: impl Fn(bool) + 'static) {
-                $m::CompanionWindow::on_character_visible_changed(self, f)
-            }
             fn set_character_id(&self, id: &str) {
                 $m::CompanionWindow::set_character_id(self, id.into())
             }
             fn get_character_id(&self) -> String {
                 $m::CompanionWindow::get_character_id(self).into()
-            }
-            fn on_character_switch_requested(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_character_switch_requested(self, move |s| f(s.into()))
             }
             fn set_outgoing_pose(&self, i: Image) {
                 $m::CompanionWindow::set_outgoing_pose(self, i)
@@ -2235,128 +2192,6 @@ macro_rules! impl_screen {
             fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_sounds_pin_toggled(self, move |s| f(s.into()))
             }
-            fn set_character_library_tiles(&self, tiles: &[CharacterTileView]) {
-                let rows: Vec<$m::CharacterTile> = tiles
-                    .iter()
-                    .map(|t| $m::CharacterTile {
-                        family_group_included: t.family_group_included,
-                        depth_index: t.depth_index,
-                        height_cm: t.height_cm,
-                        height_min_cm: t.height_min_cm,
-                        height_max_cm: t.height_max_cm,
-                        id: t.id.as_str().into(),
-                        name: t.name.as_str().into(),
-                        bg: t.bg,
-                        thumb: t.thumb.clone(),
-                        active: t.active,
-                        is_lead: t.is_lead,
-                        voice_name: t.voice_name.as_str().into(),
-                        enabled: t.enabled,
-                        generating: t.generating,
-                        stage: t.stage.as_str().into(),
-                        progress: t.progress.clamp(0.0, 1.0),
-                        just_settled: t.just_settled,
-                    })
-                    .collect();
-                let current = $m::CompanionWindow::get_character_library_tiles(self);
-                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::CharacterTile>>() {
-                    if vm.row_count() == rows.len()
-                        && (0..rows.len()).all(|idx| vm.row_data(idx).as_ref().is_some_and(|old| {
-                            old.id == rows[idx].id
-                                && old.family_group_included == rows[idx].family_group_included
-                                && old.depth_index == rows[idx].depth_index
-                                && old.height_cm == rows[idx].height_cm
-                                && old.height_min_cm == rows[idx].height_min_cm
-                                && old.height_max_cm == rows[idx].height_max_cm
-                                && old.name == rows[idx].name
-                                && old.bg == rows[idx].bg
-                                && old.thumb == rows[idx].thumb
-                                && old.active == rows[idx].active
-                                && old.is_lead == rows[idx].is_lead
-                                && old.voice_name == rows[idx].voice_name
-                                && old.enabled == rows[idx].enabled
-                                && old.generating == rows[idx].generating
-                                && old.stage == rows[idx].stage
-                                && old.progress == rows[idx].progress
-                                && old.just_settled == rows[idx].just_settled
-                        })) {
-                        return;
-                    }
-                    if vm.row_count() == rows.len()
-                        && (0..rows.len()).all(|idx| vm.row_data(idx).as_ref().is_some_and(|old| old.id == rows[idx].id)) {
-                        for (idx, row) in rows.into_iter().enumerate() {
-                            vm.set_row_data(idx, row);
-                        }
-                        return;
-                    }
-                }
-                $m::CompanionWindow::set_character_library_tiles(self, model!(rows))
-            }
-            fn upsert_character_tile(&self, tile: CharacterTileView) -> usize {
-                let row = $m::CharacterTile {
-                    family_group_included: tile.family_group_included,
-                    depth_index: tile.depth_index,
-                    height_cm: tile.height_cm,
-                    height_min_cm: tile.height_min_cm,
-                    height_max_cm: tile.height_max_cm,
-                    id: tile.id.as_str().into(),
-                    name: tile.name.as_str().into(),
-                    bg: tile.bg,
-                    thumb: tile.thumb,
-                    active: tile.active,
-                    is_lead: tile.is_lead,
-                    voice_name: tile.voice_name.as_str().into(),
-                    enabled: tile.enabled,
-                    generating: tile.generating,
-                    stage: tile.stage.as_str().into(),
-                    progress: tile.progress.clamp(0.0, 1.0),
-                    just_settled: tile.just_settled,
-                };
-                let current = $m::CompanionWindow::get_character_library_tiles(self);
-                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::CharacterTile>>() {
-                    for idx in 0..vm.row_count() {
-                        if let Some(existing) = vm.row_data(idx) {
-                            if existing.id == row.id {
-                                vm.set_row_data(idx, row);
-                                return idx;
-                            }
-                        }
-                    }
-                    let idx = vm.row_count();
-                    vm.push(row);
-                    return idx;
-                }
-                $m::CompanionWindow::set_character_library_tiles(self, model!(vec![row]));
-                0
-            }
-            fn character_tile_count(&self) -> usize {
-                $m::CompanionWindow::get_character_library_tiles(self).row_count()
-            }
-            fn set_character_ready_text(&self, text: &str) {
-                $m::CompanionWindow::set_character_ready_text(self, text.into())
-            }
-            fn on_presence_auto_sync_changed(&self, f: impl Fn(bool) + 'static) {
-                $m::CompanionWindow::on_presence_auto_sync_changed(self, f)
-            }
-            fn on_family_group_toggled(&self, f: impl Fn(String, bool) + 'static) {
-                $m::CompanionWindow::on_family_group_toggled(self, move |id, included| {
-                    f(id.into(), included)
-                })
-            }
-            fn on_character_lead_selected(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_character_lead_selected(self, move |id| f(id.into()))
-            }
-            fn on_character_depth_move(&self, f: impl Fn(String, i32) + 'static) {
-                $m::CompanionWindow::on_character_depth_move(self, move |id, rank| f(id.into(), rank))
-            }
-            fn on_character_height_changed(&self, f: impl Fn(String, i32) + 'static) {
-                $m::CompanionWindow::on_character_height_changed(self, move |id, height| f(id.into(), height))
-            }
-            fn on_character_enabled_toggled(&self, f: impl Fn(String, bool) + 'static) {
-                $m::CompanionWindow::on_character_enabled_toggled(self, move |id, en| {
-                    f(id.into(), en)
-                })
-            }
             fn set_jobs(&self, jobs: &[JobCardView]) {
                 let mut badge_count = 0i32;
                 let mut any_running = false;
@@ -2420,6 +2255,9 @@ macro_rules! impl_screen {
             }
             fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_job_dismiss_clicked(self, move |id| f(id.into()))
+            }
+            fn reveal_clock_controls(&self) {
+                $m::CompanionWindow::invoke_reveal_clock_controls(self);
             }
             fn set_clock_face(&self, face: &str) {
                 $m::CompanionWindow::set_clock_face(self, face.into())
@@ -2827,7 +2665,6 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_music_lyric_next2(self, next2.into());
             }
             fn set_quack_settings(&self, v: &QuackSettingsView) {
-                $m::CompanionWindow::set_presence_auto_sync(self, v.presence_auto_sync);
                 $m::CompanionWindow::set_clock_face(self, v.clock_face.as_str().into());
                 $m::CompanionWindow::set_apps_layout(self, v.apps_layout.as_str().into());
                 $m::CompanionWindow::set_quack_speech_pace(self, v.speech_pace.as_str().into());
@@ -3238,6 +3075,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_canvas_rtl(self, stage.rtl);
                 $m::CompanionWindow::set_quack_canvas_has_wpe_frame(self, stage.has_wpe_frame);
                 $m::CompanionWindow::set_quack_canvas_wpe_frame(self, stage.wpe_frame.clone());
+                $m::CompanionWindow::set_quack_canvas_story_illustration(self, stage.story_illustration.clone());
                 let rows: Vec<$m::CanvasOptionItem> = stage
                     .options
                     .iter()
@@ -3259,9 +3097,6 @@ macro_rules! impl_screen {
             }
             fn on_quack_play_toggle_pin(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_quack_play_toggle_pin(self, move |s| f(s.into()))
-            }
-            fn on_quack_play_back(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_quack_play_back(self, f)
             }
             fn on_quack_canvas_close(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_canvas_close(self, f)

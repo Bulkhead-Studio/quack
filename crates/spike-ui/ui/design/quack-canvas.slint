@@ -319,6 +319,7 @@ export component QuackCanvasStage inherits Rectangle {
     in property <bool> still: false;
     in property <bool> has-wpe-frame: false;
     in property <image> wpe-frame;
+    in property <image> story-illustration;
     in property <image> character-avatar;
     in property <bool> has-character-avatar: false;
     in property <[CanvasOptionItem]> options: [];
@@ -865,8 +866,24 @@ export component QuackCanvasStage inherits Rectangle {
                 height: max(220px, parent.height - 156px);
                 border-radius: 16px;
                 background: Theme.surface;
+                property <bool> illustrated: root.story-illustration.width > 0;
+                property <length> art-w: illustrated ? (root.portrait ? self.width - 56px : min(self.width * 0.29, 320px)) : 0px;
+                property <length> art-h: illustrated ? min(self.height * 0.42, 340px) : 0px;
+
+                if root.story-illustration.width > 0: Image {
+                    x: root.portrait ? 28px : (root.rtl ? parent.width - self.width - 28px : 28px);
+                    y: root.portrait ? 28px : (parent.height - self.height) / 2;
+                    width: parent.art-w;
+                    height: root.portrait ? parent.art-h : min(360px, parent.height - 56px);
+                    source: root.story-illustration;
+                    image-fit: contain;
+                }
 
                 VerticalLayout {
+                    x: root.portrait || root.rtl ? 0px : parent.art-w;
+                    y: root.portrait ? parent.art-h : 0px;
+                    width: root.portrait ? parent.width : parent.width - parent.art-w;
+                    height: root.portrait ? parent.height - parent.art-h : parent.height;
                     padding: 28px;
                     spacing: 14px;
                     alignment: center;

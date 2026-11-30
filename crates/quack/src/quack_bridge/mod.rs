@@ -4,7 +4,7 @@
 
 //! Project Quack pure-Rust appliance bridge: connects `quack-agent`'s unified `QuackRuntime`,
 //! direct realtime `VoiceSession` loop, and inbound Streamable HTTP MCP server to the Slint
-//! `Screen` (`CompanionWindow`) and dynamic `CharacterSwitcher`.
+//! `Screen` (`CompanionWindow`).
 //!
 //! Design guarantees:
 //! - **Zero Wyoming / Zero Vosk Reflex dependency:** Direct voice turns stream PCM16 / prompts
@@ -46,7 +46,7 @@ use quack_agent::youtube::{
     YouTubeStatus, YouTubeViewerBackend,
 };
 use serde_json::{Value, json};
-use slint::{Color, Image};
+use slint::Image;
 
 use crate::camera_ui::CameraPrivacyMonitor;
 use crate::config::{Config, FocusCfg, QuackWakeCfg};
@@ -55,18 +55,15 @@ mod canvas_ui;
 #[path = "../screensaver_ui.rs"]
 mod screensaver_ui;
 use crate::core::{CoreEvent, MicControl, UiCommand, UiEvent};
-use crate::presence::{self, GatheringSpriteLoader, PresenceConfig, PresenceRoster, StageDirector, StageMood};
+use crate::presence::{self, PresenceConfig, PresenceRoster};
 use crate::ui::auto_presence::{
     AutoPresenceEngine, AutoPresenceSourceKind, PresenceAction, PresenceContext, PresencePolicy,
     PresenceSignal, PresenceZone, default_sources,
 };
 use crate::ui::bidi::wrap_rtl_isolate;
-use crate::ui::character_switch::{
-    CharacterPackMeta, CharacterSwitcher, discover_character_packs,
-};
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
-    CardView, CharacterTileView, HomeControlSheetView, HomeSceneView, HomeTileView, JobCardView,
+    CardView, HomeControlSheetView, HomeSceneView, HomeTileView, JobCardView,
     MusicView, QuackAutoPresenceView, QuackSettingsView, QuackWeatherDayView,
     QuackWeatherHourView, QuackWeatherView, Screen, SoundPackTileView, TimerLineView,
     WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView,
@@ -179,7 +176,6 @@ pub struct QuackApplianceController {
     airplay_device_name: String,
     airplay_hls_enabled: bool,
     ui_dirty: UiDirtyWake,
-    discovered_packs: Arc<Mutex<Vec<CharacterPackMeta>>>,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
     voice_speaking: Arc<AtomicBool>,
@@ -192,7 +188,6 @@ pub struct QuackApplianceController {
     active_home_sheet: Mutex<Option<String>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
-    stage_animations: bool,
     focus_config: FocusCfg,
     state_dir: PathBuf,
     character_dir: PathBuf,
@@ -310,10 +305,9 @@ impl QuackApplianceController {
                 }
             }
         });
-        let discovered_packs = discover_character_packs(&characters_dir);
         let initial_roster = PresenceRoster::from_entities(
             std::iter::empty(),
-            &discovered_packs,
+            &[],
             &cfg.quack.presence,
         );
         #[cfg(feature = "qa")]
@@ -338,7 +332,6 @@ impl QuackApplianceController {
             airplay_hls_enabled: cfg.airplay.enabled
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
             ui_dirty,
-            discovered_packs: Arc::new(Mutex::new(discovered_packs)),
             touch_tx,
             youtube_pairing: Mutex::new(None),
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
@@ -356,7 +349,6 @@ impl QuackApplianceController {
             active_lyrics: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
-            stage_animations: cfg.screen.animations,
             focus_config: cfg.quack.focus.clone(),
             state_dir: cfg.state_dir(),
             character_dir: PathBuf::from(&cfg.character.dir),
@@ -643,11 +635,9 @@ impl QuackApplianceController {
         let ctx = Arc::clone(&self.runtime.ctx);
         let dirty = self.ui_dirty.clone();
         let roster = Arc::clone(&self.roster);
-        let discovered_packs = Arc::clone(&self.discovered_packs);
         let presence_config = Arc::new(self.presence_config.clone());
         let focus_config = Arc::new(self.focus_config.clone());
         let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
-        let characters_dir = self.characters_dir.clone();
         let state_dir = self.state_dir.clone();
         let character_dir = self.character_dir.clone();
         let configured_wake_model = self.configured_wake_model.clone();
@@ -658,11 +648,9 @@ impl QuackApplianceController {
                 let worker_ctx = Arc::clone(&ctx);
                 let config = config.clone();
                 let roster = Arc::clone(&roster);
-                let discovered_packs = Arc::clone(&discovered_packs);
                 let presence_config = Arc::clone(&presence_config);
                 let focus_config = Arc::clone(&focus_config);
                 let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
-                let characters_dir = characters_dir.clone();
                 let state_dir = state_dir.clone();
                 let character_dir = character_dir.clone();
                 let configured_wake_model = configured_wake_model.clone();
@@ -705,23 +693,15 @@ impl QuackApplianceController {
                             }
                         }
                     }
-                    let auto_sync = worker_ctx.settings.get().presence_auto_sync;
-                    let kits = discover_character_packs(&characters_dir);
-                    *discovered_packs.lock().unwrap() = kits.clone();
                     let roster_next = PresenceRoster::from_entities(
                         entities
                             .iter()
-                            .filter(|entity| {
-                                auto_sync
-                                    || presence_config.guest_entity.as_deref()
-                                        == Some(entity.entity_id.as_str())
-                            })
                             .map(|entity| presence::HaEntity {
                                 entity_id: &entity.entity_id,
                                 state: &entity.state,
                                 friendly_name: Some(&entity.friendly_name),
                             }),
-                        &kits,
+                        &[],
                         &presence_config,
                     );
                     *roster.lock().unwrap() = Some(roster_next);
@@ -771,8 +751,6 @@ impl QuackApplianceController {
         &self.state_dir
     }
 
-
-
     pub fn set_ui_wake_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
         self.ui_dirty.set_callback(cb);
     }
@@ -787,10 +765,6 @@ impl QuackApplianceController {
 
     pub(crate) fn ui_dirty_flag(&self) -> Arc<AtomicBool> {
         self.ui_dirty.dirty_flag()
-    }
-
-    pub(crate) fn discovered_character_packs(&self) -> Vec<CharacterPackMeta> {
-        self.discovered_packs.lock().unwrap().clone()
     }
 
     pub(crate) fn screensaver_syncing(&self) -> bool {

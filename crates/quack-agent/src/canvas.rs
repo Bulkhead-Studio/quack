@@ -19,15 +19,16 @@ use crate::security::sha256_hex;
 use crate::backup::write_file_atomic_durable;
 use crate::canvas_templates::{
     CanvasCommandSpec, ChoiceOption, ChoiceQuizPack, CreativeCanvasPayload, FastPackPayload,
-    MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound,
+    MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo,
     TemplateKind, build_default_story_pack, build_sounds_memory_pack, build_sounds_quiz_pack,
     is_safe_slug, normalize_canvas_lang, render_mint_error_card_html, render_template_html,
     sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
 };
+use crate::character::CharacterCatalog;
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackSearchHit};
 use crate::policy::{check_family_safe, sanitize_text};
-use crate::state::FocusMode;
+use crate::state::{FocusMode, SettingsStore};
 
 /// Built-in Tier 0 offline game pack IDs.
 pub const BUILTIN_GUESS_SOUND_ID: &str = "builtin-guess-sound";
@@ -852,6 +853,8 @@ pub struct CanvasSessionSnapshot {
     pub pinned: bool,
     pub html: String,
     pub payload: Option<FastPackPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cameo: Option<StoryCameo>,
     pub commands: Vec<CanvasCommandSpec>,
     pub score: u32,
     pub total_rounds: u32,
@@ -882,6 +885,7 @@ impl Default for CanvasSessionSnapshot {
             pinned: false,
             html: String::new(),
             payload: None,
+            cameo: None,
             commands: Vec::new(),
             score: 0,
             total_rounds: 0,
@@ -912,6 +916,7 @@ impl CanvasSessionSnapshot {
             "rtl": self.rtl,
             "template_kind": self.template_kind,
             "pack_id": self.pack_id,
+            "cameo_character_id": self.cameo.as_ref().map(|cameo| &cameo.id),
             "pinned": self.pinned,
             "html_bytes": self.html.len(),
             "commands": self.commands,
@@ -953,6 +958,7 @@ pub struct CanvasShowRequest {
     pub lang: Option<String>,
     pub age_band: Option<String>,
     pub character_id: Option<String>,
+    pub cameo_character_id: Option<String>,
     pub creative: bool,
     pub update_current: bool,
     pub force_new: bool,
@@ -966,6 +972,7 @@ pub struct CanvasService {
     jobs: Arc<JobRegistry>,
     focus_mode: Mutex<FocusMode>,
     focus_reader: RwLock<Option<Arc<dyn Fn() -> FocusMode + Send + Sync>>>,
+    story_cast: RwLock<Option<(Arc<CharacterCatalog>, Arc<SettingsStore>)>>,
     generator: RwLock<Arc<dyn CanvasGenerator>>,
     voice_sink: RwLock<Arc<dyn CanvasVoiceSink>>,
     generation_timeout: Duration,
@@ -984,6 +991,7 @@ impl CanvasService {
             jobs,
             focus_mode: Mutex::new(FocusMode::Off),
             focus_reader: RwLock::new(None),
+            story_cast: RwLock::new(None),
             generator: RwLock::new(Arc::new(FixtureCanvasGenerator)),
             voice_sink: RwLock::new(Arc::new(NoopCanvasVoiceSink)),
             generation_timeout: DEFAULT_CANVAS_JOB_TIMEOUT,
@@ -1005,6 +1013,47 @@ impl CanvasService {
 
     pub fn set_focus_reader(&self, reader: Arc<dyn Fn() -> FocusMode + Send + Sync>) {
         *self.focus_reader.write().unwrap() = Some(reader);
+    }
+
+    pub(crate) fn set_story_cast(
+        &self,
+        characters: Arc<CharacterCatalog>,
+        settings: Arc<SettingsStore>,
+    ) {
+        *self.story_cast.write().unwrap() = Some((characters, settings));
+    }
+
+    fn resolve_story_cameo(&self, reference: &str) -> Result<StoryCameo, String> {
+        let unavailable = || {
+            "story cameo requires a unique enabled Character Pack ID or display name".to_string()
+        };
+        let reference = reference.trim();
+        if reference.is_empty() || reference.chars().count() > 128 {
+            return Err(unavailable());
+        }
+        let (characters, settings) = self.story_cast.read().unwrap().clone().ok_or_else(unavailable)?;
+        let pack = characters
+            .resolve_story_guest(reference, &settings.get().disabled_characters)
+            .ok_or_else(unavailable)?;
+        let id = pack.id.as_str();
+        if !is_safe_slug(id, 48) || id != id.trim() {
+            return Err(unavailable());
+        }
+        let root = characters.characters_dir().canonicalize().map_err(|_| unavailable())?;
+        let expected_pack_dir = root.join(id);
+        let art = ["rig/idle.webp", "poses/idle.png", "poses/idle.webp"]
+            .into_iter()
+            .find(|relative| {
+                pack.dir.join(relative).canonicalize().ok().is_some_and(|path| {
+                    path.starts_with(&expected_pack_dir) && path.is_file()
+                })
+            })
+            .ok_or_else(|| "story cameo has no local idle artwork".to_string())?;
+        Ok(StoryCameo {
+            id: id.to_string(),
+            name: sanitize_text(&pack.name, 48),
+            image_uri: format!("quack-asset://characters/{id}/{art}"),
+        })
     }
 
     pub fn set_focus_mode(&self, mode: FocusMode) {
@@ -1141,6 +1190,7 @@ impl CanvasService {
                 Some(pack_id.to_string()),
                 true,
                 pack_id.to_string(),
+                None,
             ));
         }
 
@@ -1154,6 +1204,7 @@ impl CanvasService {
                 Some(rec.id),
                 rec.pinned,
                 rec.title,
+                None,
             ));
         }
 
@@ -1176,6 +1227,36 @@ impl CanvasService {
     pub async fn show(self: &Arc<Self>, req: CanvasShowRequest) -> Result<Value, String> {
         self.ensure_not_sleep()?;
         let lang = normalize_canvas_lang(req.lang.as_deref().unwrap_or("en")).to_string();
+
+        if let Some(id) = req.cameo_character_id.as_deref() {
+            if req.pack_id.as_deref() != Some(BUILTIN_DUCK_STORY_ID)
+                || req.creative
+                || req.update_current
+                || req.force_new
+            {
+                return Err("cameo_character_id requires the built-in duck story".into());
+            }
+            let cameo = self.resolve_story_cameo(id)?;
+            let mut payload = build_default_story_pack(&lang);
+            if let FastPackPayload::SpotlightStory(story) = &mut payload {
+                cameo.illustrate(story);
+            }
+            let html = render_template_html(&payload)?;
+            let snap = self.activate_fast_pack(
+                payload,
+                html,
+                "builtin_template",
+                Some(BUILTIN_DUCK_STORY_ID.to_string()),
+                true,
+                BUILTIN_DUCK_STORY_ID.to_string(),
+                Some(cameo),
+            );
+            return Ok(json!({
+                "status": "shown",
+                "cached": true,
+                "session": snap.summary_json(),
+            }));
+        }
 
         if let Some(ref pid) = req.pack_id {
             let snap = self.open_builtin_or_pack(pid, &lang, req.character_id.as_deref())?;
@@ -1355,6 +1436,7 @@ impl CanvasService {
                         None,
                         false,
                         brief_bg.clone(),
+                        None,
                     );
                     let sink = svc.voice_sink.read().unwrap().clone();
                     sink.on_canvas_prompt(
@@ -2083,7 +2165,7 @@ impl CanvasService {
         pinned: Option<bool>,
         tags: Option<&str>,
     ) -> Result<CanvasPackRecord, String> {
-        let (pack_id, title, tier, template_kind, lang, mut html, mut payload, current_pinned) = {
+        let (pack_id, title, tier, template_kind, lang, mut html, mut payload, current_pinned, has_cameo) = {
             let inner = self.inner.lock().unwrap();
             if !inner.snapshot.active || inner.snapshot.html.is_empty() {
                 return Err("no active canvas session to save".into());
@@ -2115,10 +2197,16 @@ impl CanvasService {
                 inner.snapshot.html.clone(),
                 inner.snapshot.payload.clone(),
                 inner.snapshot.pinned,
+                inner.snapshot.cameo.is_some(),
             )
         };
 
-        if let Some(ref mut p) = payload {
+        if has_cameo {
+            let mut base = build_default_story_pack(&lang);
+            base.set_title(title.clone());
+            html = render_template_html(&base)?;
+            payload = Some(base);
+        } else if let Some(ref mut p) = payload {
             if p.title() != title {
                 p.set_title(title.clone());
                 if let Ok(rendered) = render_template_html(p) {
@@ -2220,6 +2308,7 @@ impl CanvasService {
         pack_id: Option<String>,
         pinned: bool,
         brief: String,
+        cameo: Option<StoryCameo>,
     ) -> CanvasSessionSnapshot {
         let sink = self.voice_sink.read().unwrap().clone();
         let snap = {
@@ -2270,6 +2359,7 @@ impl CanvasService {
                 pinned,
                 html,
                 payload: Some(payload),
+                cameo,
                 commands,
                 score: 0,
                 total_rounds,
@@ -2326,6 +2416,7 @@ impl CanvasService {
                 pinned,
                 html: wrapped_html,
                 payload: None,
+                cameo: None,
                 commands: creative.commands,
                 score: 0,
                 total_rounds: 0,
@@ -2715,6 +2806,10 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                                 .get("character_id")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
+                            cameo_character_id: args
+                                .get("cameo_character_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
                             creative: args
                                 .get("creative")
                                 .and_then(Value::as_bool)
@@ -2741,6 +2836,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                     "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"], "description": "Fast-Path template kind." },
                     "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Activity language." },
                     "age_band": { "type": "string", "enum": ["toddler", "early", "older"], "description": "Kid difficulty level." },
+                    "cameo_character_id": { "type": "string", "description": "An enabled Character Pack ID or exact display name explicitly invited into builtin-duck-story. The current assistant narrates." },
                     "creative": { "type": "boolean", "description": "Use Tier 2 Creative HTML generation instead of a Fast-Path template." },
                     "update_current": { "type": "boolean", "description": "Modify the currently displayed Creative HTML canvas." },
                     "force_new": { "type": "boolean", "description": "Bypass FTS5 cache and generate a fresh pack." },
@@ -3077,6 +3173,126 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &link_path).unwrap();
             assert!(svc.pack_index().resolve_contained_path("evil-link.html").is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn spotlight_story_rejects_an_unavailable_cameo_without_replacing_the_activity() {
+        let (_dir, svc, _sink) = make_service();
+        let original = svc
+            .open_builtin_or_pack(BUILTIN_SOUND_MEMORY_ID, "en", None)
+            .unwrap();
+        let show = canvas_tools(Arc::clone(&svc))
+            .into_iter()
+            .find(|tool| tool.name() == "canvas.show")
+            .unwrap();
+        let args = json!({
+            "pack_id": BUILTIN_DUCK_STORY_ID,
+            "cameo_character_id": "missing",
+        });
+        let ctx = Arc::new(QuackToolContext::new(
+            CallerPrincipal::TouchUi,
+            "canvas.show",
+            args.clone(),
+        ));
+        assert!(show.execute(ctx, args).await.is_err());
+        assert_eq!(svc.snapshot().session_id, original.session_id);
+    }
+
+    #[tokio::test]
+    async fn invited_character_guides_story_branches_without_switching_the_narrator() {
+        use crate::state::SettingsPatch;
+        use crate::voice_facade::resolve_voice_facade_call;
+
+        let (dir, svc, _sink) = make_service();
+        let root = dir.path().join("characters");
+        let install_guest = |id: &str| {
+            let pack = root.join(id);
+            fs::create_dir_all(pack.join("poses")).unwrap();
+            fs::write(
+                pack.join("character.toml"),
+                format!("format = 1\nid = \"{id}\"\nname = \"Story Guest\"\n"),
+            )
+            .unwrap();
+            fs::copy(
+                CharacterCatalog::default_dir().join("alfred/poses/idle.png"),
+                pack.join("poses/idle.png"),
+            )
+            .unwrap();
+        };
+        install_guest("guest");
+        let settings = Arc::new(SettingsStore::open(dir.path()).unwrap());
+        let cast = Arc::new(CharacterCatalog::scan(&root));
+        svc.set_story_cast(Arc::clone(&cast), Arc::clone(&settings));
+        let original = settings.get();
+        let show = canvas_tools(Arc::clone(&svc))
+            .into_iter()
+            .find(|tool| tool.name() == "canvas.show")
+            .unwrap();
+        let (tool, args) = resolve_voice_facade_call(
+            "canvas_show",
+            json!({
+                "brief": "Tell the duck story with Story Guest",
+                "pack_id": BUILTIN_DUCK_STORY_ID,
+                "cameo_character_id": "story guest",
+            }),
+        )
+        .unwrap();
+        let ctx = Arc::new(QuackToolContext::new(
+            CallerPrincipal::FamilyVoice,
+            &tool,
+            args.clone(),
+        ));
+        let shown = show.execute(ctx.clone(), args.clone()).await.unwrap();
+        assert_eq!(shown["session"]["cameo_character_id"], "guest");
+        let snap = svc.snapshot();
+        assert!(snap.html.contains("quack-asset://characters/guest/poses/idle.png"));
+        let Some(FastPackPayload::SpotlightStory(story)) = snap.payload else {
+            panic!("expected Spotlight Story");
+        };
+        assert!(story.scenes[0].body.contains("Story Guest meets the little duck"));
+        for branch in ["pond", "meadow"] {
+            let round = svc.snapshot().round_id;
+            svc.interact("choose_branch", json!({ "id": branch }), Some(round))
+                .unwrap();
+            let selected = svc.snapshot();
+            let scene = &story.scenes[selected.round_index as usize];
+            assert_eq!(scene.id, branch);
+            assert!(scene.body.contains("Story Guest"));
+            assert_eq!(
+                scene.image_uri.as_deref(),
+                Some("quack-asset://characters/guest/poses/idle.png")
+            );
+            svc.interact("restart", json!({}), Some(selected.round_id))
+                .unwrap();
+        }
+        let saved = svc.save_active_pack(Some("Duck story"), None, None).unwrap();
+        let replay = svc.open_builtin_or_pack(&saved.id, "en", None).unwrap();
+        assert!(!replay.html.contains("Story Guest"));
+        assert!(replay.cameo.is_none());
+        assert_eq!(original.revision, settings.get().revision);
+        assert_eq!(original.active_character_id, settings.get().active_character_id);
+        assert_eq!(
+            original.effective_lead_character_id(),
+            settings.get().effective_lead_character_id()
+        );
+        install_guest("duplicate-guest");
+        cast.refresh();
+        assert!(show.execute(ctx.clone(), args.clone()).await.is_err());
+        assert_eq!(svc.snapshot().session_id, replay.session_id);
+
+        let mut by_id = args;
+        by_id["cameo_character_id"] = json!("guest");
+        let shown = show.execute(ctx.clone(), by_id.clone()).await.unwrap();
+        assert_eq!(shown["session"]["cameo_character_id"], "guest");
+        let active_session = svc.snapshot().session_id;
+        settings
+            .patch(SettingsPatch {
+                disabled_characters: Some(["guest".to_string()].into_iter().collect()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(show.execute(ctx, by_id).await.is_err());
+        assert_eq!(svc.snapshot().session_id, active_session);
     }
 
     #[tokio::test]

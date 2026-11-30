@@ -858,6 +858,7 @@ impl QuackRuntime {
             Arc::clone(&pack_index),
             Arc::clone(&jobs),
         ));
+        canvas.set_story_cast(Arc::clone(&characters), Arc::clone(&settings));
         canvas.set_generator(Arc::new(System2CanvasGenerator {
             router: Arc::clone(&system2),
             fallback: FixtureCanvasGenerator,
@@ -967,9 +968,7 @@ impl QuackRuntime {
                 if t.name().starts_with("home.") && !self.home_configured() {
                     return false;
                 }
-                if !principal.is_maintainer()
-                    && matches!(t.name(), "agent.turn" | "device.diagnostics" | "device.snapshot")
-                {
+                if !principal.is_maintainer() && crate::policy::maintainer_only_tool(t.name()) {
                     return false;
                 }
                 if principal == CallerPrincipal::FamilyVoice
@@ -1294,6 +1293,16 @@ impl QuackRuntime {
     }
 }
 
+fn settings_output(settings: &crate::state::DeviceSettings, maintainer: bool) -> Value {
+    let mut output = json!(settings);
+    if !maintainer && let Some(fields) = output.as_object_mut() {
+        for key in crate::state::MAINTENANCE_SETTINGS {
+            fields.remove(*key);
+        }
+    }
+    output
+}
+
 fn tool_err(msg: impl Into<String>) -> AdkError {
     AdkError::new(
         ErrorComponent::Tool,
@@ -1454,18 +1463,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let s = c.settings.get();
-                    let bg = c
-                        .characters
-                        .effective_stage_background(&s.active_character_id, s.character_visible);
-                    let jobs = c.jobs.list_visible(None, None, CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer());
+                    let jobs = c.jobs.list_visible(
+                        None,
+                        None,
+                        CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer(),
+                    );
                     let mut out = json!({
                         "active_app": s.active_app,
                         "clock_face": s.clock_face.as_str(),
                         "accent": s.accent.as_str(),
                         "launcher": s.launcher.as_str(),
-                        "active_character_id": s.active_character_id,
-                        "character_visible": s.character_visible,
-                        "stage_background": bg,
                         "volume": s.volume,
                         "brightness": s.brightness,
                         "night_mode": s.night_mode,
@@ -1596,11 +1603,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "settings.get",
             "Read revisioned device settings, including focus_mode and legacy night_mode, and undo stack depth.",
-            move |_tctx, _args| {
+            move |tctx, _args| {
                 let c = c.clone();
                 async move {
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
                     Ok(json!({
-                        "settings": c.settings.get(),
+                        "settings": settings_output(&c.settings.get(), maintainer),
                         "undo_depth": c.settings.undo_depth(),
                     }))
                 }
@@ -1620,9 +1628,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "settings.patch",
             "Patch device settings atomically with optional expected_revision check and undo support.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
                     let custom_family_group = args
                         .get("custom_family_group")
                         .map(|group| serde_json::from_value::<Vec<String>>(group.clone()))
@@ -1906,7 +1915,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         c.set_locale(updated.locale.clone());
                     }
                     Ok(json!({
-                        "settings": updated,
+                        "settings": settings_output(&updated, maintainer),
                         "undo_depth": c.settings.undo_depth(),
                     }))
                 }
@@ -1922,44 +1931,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "night_mode": { "type": "boolean", "description": "Legacy Sleep Focus toggle. focus_mode takes precedence." },
                     "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                     "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
-                    "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                    "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night", "eyes"] },
                     "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
                     "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
-                    "character_visible": { "type": "boolean", "description": "Toggle stage-left character visibility." },
-                    "lead_character_id": { "type": "string", "description": "Dedicated Assistant Lead voice & persona character ID (empty string reverts to active character)." },
-                    "presence_auto_sync": { "type": "boolean", "description": "Use Home Assistant presence for Family Gathering." },
-                    "custom_family_group": { "type": "array", "items": { "type": "string" }, "description": "Replace the pinned character IDs for Family Gathering." },
-                    "character_order": { "type": "array", "items": { "type": "string" }, "description": "Back-to-front stage depth order of character IDs (index 0 = back)." },
-                    "character_order_move": {
-                        "type": "object",
-                        "properties": { "id": { "type": "string" }, "delta": { "type": "integer" } },
-                        "required": ["id", "delta"],
-                        "description": "Shift one character back (negative delta) or forward (positive delta) in stage depth order."
-                    },
-                    "character_heights_cm": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "cm": { "type": "integer", "minimum": 1, "maximum": 999 }
-                            },
-                            "required": ["id"]
-                        },
-                        "description": "Set height overrides in centimeters. An item with only an ID resets that character."
-                    },
-                    "family_group_member": {
-                        "type": "object",
-                        "properties": { "id": { "type": "string" }, "included": { "type": "boolean" } },
-                        "required": ["id", "included"],
-                        "description": "Add or remove one pinned character."
-                    },
                     "muted": { "type": "boolean", "description": "Software mute state." },
                     "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
                     "wake_word": { "type": "string", "description": "Legacy single wake word model ID or path (empty resets to default)." },
                     "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
                     "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
-                    "orientation_mode": { "type": "string", "enum": ["auto", "landscape", "portrait"] },
                     "screensaver_enabled": { "type": "boolean", "description": "Enable ambient photo screensaver after idle timeout." },
                     "screensaver_idle_seconds": { "type": "integer", "description": "Idle seconds before screensaver starts (0..3600)." },
                     "screensaver_slide_seconds": { "type": "integer", "description": "Seconds per photo slide (5..300)." },
@@ -2089,18 +2068,19 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "settings.undo",
             "Atomically restore the previous settings revision from the persisted undo stack.",
-            move |_tctx, _args| {
+            move |tctx, _args| {
                 let c = c.clone();
                 async move {
-                    let restored = c.settings.undo().map_err(tool_err)?;
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
+                    let restored = c.settings.undo_with_maintenance_access(maintainer).map_err(tool_err)?;
                     // Sync active character RAM state with restored settings.
-                    if restored.character_visible {
+                    if maintainer && restored.character_visible {
                         let _ = c.characters.activate(&restored.active_character_id, true);
-                    } else {
+                    } else if maintainer {
                         let _ = c.characters.evict_ram();
                     }
                     Ok(json!({
-                        "settings": restored,
+                        "settings": settings_output(&restored, maintainer),
                         "undo_depth": c.settings.undo_depth(),
                     }))
                 }
@@ -2120,17 +2100,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, _args| async move {
                 Ok(json!({
                     "display": { "width": 1280, "height": 800 },
-                    "clock_faces": ["flip", "mint_light", "analog", "night"],
+                    "clock_faces": ["flip", "mint_light", "analog", "night", "eyes"],
                     "launchers": ["carousel", "watch", "grid"],
-                    "character_visible_default": false,
                     "backgrounds": {
-                        "default": "#000000",
-                        "character_stage": "#03050d"
+                        "default": "#000000"
                     },
                     "validation": {
                         "clock_scale_min": 0.75,
                         "clock_scale_max_default": 1.5,
-                        "clock_scale_max_with_character": 1.35,
                         "rtl_required": true,
                         "required_controls": ["stop", "talk"]
                     }
@@ -2151,11 +2128,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "layout.preview",
             "Validate and stage a declarative layout preview (overflow, RTL, night legibility, required controls).",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
                     let cur = c.settings.get();
-                    let proposal = parse_layout_proposal(&args, &cur)?;
+                    let proposal = parse_layout_proposal(&args, &cur, maintainer)?;
                     let validation = c.settings.preview_layout(proposal);
                     Ok(serde_json::to_value(validation).unwrap())
                 }
@@ -2164,9 +2142,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night", "eyes"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
-                "character_visible": { "type": "boolean" },
                 "clock_scale": { "type": "number" },
                 "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                 "night_mode": { "type": "boolean" },
@@ -2183,9 +2160,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "layout.apply",
             "Apply a staged layout preview or validated layout specification atomically.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
+                    let maintainer = CallerPrincipal::from_user_id(tctx.user_id()).is_maintainer();
                     let preview_id = args.get("preview_id").and_then(Value::as_str);
                     let expected_revision = args.get("expected_revision").and_then(Value::as_u64);
                     let direct = if preview_id.is_none()
@@ -2195,16 +2173,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             || args.get("clock_scale").is_some())
                     {
                         let cur = c.settings.get();
-                        Some(parse_layout_proposal(&args, &cur)?)
+                        Some(parse_layout_proposal(&args, &cur, maintainer)?)
                     } else {
                         None
                     };
                     let (settings, validation) = c
                         .settings
-                        .apply_layout(preview_id, direct, expected_revision)
+                        .apply_layout_with_pack_access(preview_id, direct, expected_revision, maintainer)
                         .map_err(tool_err)?;
                     Ok(json!({
-                        "settings": settings,
+                        "settings": settings_output(&settings, maintainer),
                         "validation": validation,
                     }))
                 }
@@ -2215,9 +2193,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "preview_id": { "type": "string", "description": "ID returned by layout.preview." },
                 "expected_revision": { "type": "integer" },
-                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
+                "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night", "eyes"] },
                 "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
-                "character_visible": { "type": "boolean" },
                 "clock_scale": { "type": "number" },
                 "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                 "night_mode": { "type": "boolean" }
@@ -2256,7 +2233,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "app.open",
-            "Open a Quack App screen (clock, sounds, home, youtube, airplay, photos, play, settings, timers, characters, apps, cameras).",
+            "Open a Quack App screen (clock, sounds, home, youtube, airplay, photos, play, settings, timers, apps, cameras).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -2266,6 +2243,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or("")
                         .trim()
                         .to_ascii_lowercase();
+                    if crate::state::retired_character_app(&raw_app) {
+                        return Err(tool_err("the character library has been retired"));
+                    }
                     let app = match raw_app.as_str() {
                         "games" | "game" => "play".to_string(),
                         _ => raw_app,
@@ -2326,7 +2306,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "app": {
                     "type": "string",
-                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "photos", "weather", "play", "settings", "timers", "characters", "apps", "cameras"],
+                    "enum": ["clock", "sounds", "home", "youtube", "airplay", "photos", "weather", "play", "settings", "timers", "apps", "cameras"],
                     "description": "App identifier to open."
                 }
             },
@@ -6399,7 +6379,11 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
     }
 }
 
-fn parse_layout_proposal(args: &Value, cur: &crate::state::DeviceSettings) -> AdkResult<LayoutProposal> {
+fn parse_layout_proposal(
+    args: &Value,
+    cur: &crate::state::DeviceSettings,
+    maintainer: bool,
+) -> AdkResult<LayoutProposal> {
     let clock_face = match args.get("clock_face").and_then(Value::as_str) {
         Some(s) => ClockFace::parse(s).ok_or_else(|| tool_err(format!("invalid clock_face '{s}'")))?,
         None => cur.clock_face,
@@ -6414,7 +6398,7 @@ fn parse_layout_proposal(args: &Value, cur: &crate::state::DeviceSettings) -> Ad
         character_visible: args
             .get("character_visible")
             .and_then(Value::as_bool)
-            .unwrap_or(cur.character_visible),
+            .unwrap_or(maintainer && cur.character_visible),
         clock_scale: args
             .get("clock_scale")
             .and_then(Value::as_f64)
@@ -7596,9 +7580,20 @@ mod tests {
         assert_eq!(initial.output["mode"], "auto");
         assert_eq!(initial.output["active_stance"], "landscape");
 
+        for principal in [CallerPrincipal::FamilyVoice, CallerPrincipal::TouchUi] {
+            for (tool, args) in [
+                ("display_orientation_set", json!({"mode": "portrait"})),
+                ("settings.patch", json!({"orientation_mode": "landscape"})),
+            ] {
+                assert!(!rt.invoke(principal, tool, args).await.ok, "{tool}");
+            }
+            assert!(!rt.list_tools(principal).iter().any(|t| t.name() == "display.orientation_set"));
+        }
+        assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Auto);
+
         let portrait = rt
             .invoke(
-                CallerPrincipal::FamilyVoice,
+                CallerPrincipal::MaintainerCli,
                 "display_orientation_set",
                 json!({ "mode": "portrait" }),
             )
@@ -7609,7 +7604,7 @@ mod tests {
 
         let patched = rt
             .invoke(
-                CallerPrincipal::TouchUi,
+                CallerPrincipal::ExternalMcp,
                 "settings.patch",
                 json!({ "orientation_mode": "landscape" }),
             )
@@ -7617,15 +7612,16 @@ mod tests {
         assert!(patched.ok, "{:?}", patched.output);
         assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Landscape);
 
+        assert!(!rt.invoke(CallerPrincipal::TouchUi, "settings.undo", json!({})).await.ok);
         let undone = rt
-            .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+            .invoke(CallerPrincipal::ExternalMcp, "settings.undo", json!({}))
             .await;
         assert!(undone.ok, "{:?}", undone.output);
         assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Portrait);
 
         let back_auto = rt
             .invoke(
-                CallerPrincipal::TouchUi,
+                CallerPrincipal::ExternalMcp,
                 "display.orientation_set",
                 json!({ "mode": "auto" }),
             )
@@ -8418,6 +8414,109 @@ mod tests {
             .await;
         assert!(undone.ok, "{:?}", undone.output);
         assert_eq!(undone.output["settings"]["accent"], "ivory");
+    }
+
+    #[tokio::test]
+    async fn household_routes_hide_pack_controls_and_reject_raw_calls() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let original = rt.ctx.settings.get();
+        for principal in [CallerPrincipal::TouchUi, CallerPrincipal::FamilyVoice] {
+            assert!(
+                !rt.list_tools(principal)
+                    .iter()
+                    .any(|t| t.name().starts_with("character."))
+            );
+            for tool in [
+                "character.list",
+                "character.set",
+                "character_set_enabled",
+                "character.create",
+            ] {
+                let result = rt
+                    .invoke(
+                        principal,
+                        tool,
+                        json!({"id": "alfred", "name": "Owl", "enabled": true}),
+                    )
+                    .await;
+                assert!(!result.ok, "{tool}: {:?}", result.output);
+                assert_eq!(
+                    result.output["code"], "quack.policy.principal_denied",
+                    "{tool}"
+                );
+            }
+            for app in ["characters", "character-library", "library"] {
+                let result = rt.invoke(principal, "app.open", json!({"app": app})).await;
+                assert!(!result.ok, "{app}");
+                assert!(result.output["error"].as_str().unwrap().contains("retired"));
+            }
+            for tool in ["settings.patch", "layout.preview", "layout.apply"] {
+                let result = rt
+                    .invoke(principal, tool, json!({"character_visible": true}))
+                    .await;
+                assert!(!result.ok, "{tool}");
+                let schema = rt.resolve_tool(tool).unwrap().parameters_schema().unwrap();
+                assert!(schema["properties"].get("character_visible").is_none());
+            }
+            let result = rt.invoke(principal, "settings.get", json!({})).await;
+            assert!(result.ok);
+            assert_eq!(result.output["settings"]["volume"], original.volume);
+            for key in crate::state::MAINTENANCE_SETTINGS {
+                assert!(result.output["settings"].get(*key).is_none(), "{key}");
+            }
+        }
+        assert_eq!(rt.ctx.settings.get(), original);
+        let apps = rt
+            .invoke(CallerPrincipal::TouchUi, "app.list", json!({}))
+            .await;
+        assert!(
+            !apps.output["apps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("characters"))
+        );
+        let opened = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "app.open",
+                json!({"app": "airplay"}),
+            )
+            .await;
+        assert_eq!(opened.output["active_app"], "airplay");
+        for principal in [CallerPrincipal::MaintainerCli, CallerPrincipal::ExternalMcp] {
+            assert!(
+                rt.list_tools(principal)
+                    .iter()
+                    .any(|t| t.name() == "character.create")
+            );
+            assert!(rt.invoke(principal, "character.list", json!({})).await.ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn household_cannot_apply_maintenance_character_preview_or_undo_pack_settings() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let maint = CallerPrincipal::MaintainerCli;
+        let touch = CallerPrincipal::TouchUi;
+        let preview = rt
+            .invoke(maint, "layout.preview", json!({"character_visible": true}))
+            .await;
+        assert_eq!(preview.output["valid"], true);
+        let id = json!({"preview_id": preview.output["preview_id"]});
+        assert!(!rt.invoke(touch, "layout.apply", id.clone()).await.ok);
+        assert!(rt.invoke(maint, "layout.apply", id).await.ok);
+        assert!(!rt.invoke(touch, "settings.undo", json!({})).await.ok);
+        assert!(rt.ctx.settings.get().character_visible);
+        let layout = rt
+            .invoke(touch, "layout.apply", json!({"clock_scale": 1.45}))
+            .await;
+        assert!(layout.ok, "{:?}", layout.output);
+        assert!(rt.ctx.settings.get().character_visible);
+        assert!(rt.invoke(touch, "settings.undo", json!({})).await.ok);
+        assert!(rt.invoke(maint, "settings.undo", json!({})).await.ok);
+        assert!(!rt.ctx.settings.get().character_visible);
     }
 
     #[tokio::test]

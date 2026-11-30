@@ -451,26 +451,6 @@ input[type="range"] {
   background: var(--card-alt);
 }
 
-.char-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 10px;
-}
-
-.char-card {
-  padding: 12px;
-  border-radius: 12px;
-  background: var(--card-alt);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.char-card.active {
-  background: var(--surface-hi);
-  box-shadow: inset 0 0 0 1.5px var(--accent);
-}
-
 .slider-group {
   display: flex;
   flex-direction: column;

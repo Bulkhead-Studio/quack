@@ -10,7 +10,7 @@ use quack_agent::state::FocusMode;
 /// One tile as the screen draws it (`ControlRow` in companion.slint).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlTileView {
-    /// Picks the icon: "wifi", "bluetooth", "airplay", "mic", "night", "dnd", "ha".
+    /// Identifies the tile action and icon.
     pub key: &'static str,
     pub label: String,
     pub status: String,
@@ -63,7 +63,7 @@ pub fn tiles(s: &ControlState, w: &dyn Fn(&str) -> String) -> Vec<ControlTileVie
         status,
         on,
         enabled,
-        tappable: key != "wifi",
+        tappable: key != "wifi" && key != "bluetooth",
     };
     let mut v = vec![
         tile(
@@ -89,11 +89,6 @@ pub fn tiles(s: &ControlState, w: &dyn Fn(&str) -> String) -> Vec<ControlTileVie
                 true,
             ),
         },
-        match &s.airplay {
-            None => tile("airplay", "cc_airplay", w("cc_off"), false, true),
-            Some(src) if src.is_empty() => tile("airplay", "cc_airplay", w("cc_ready"), true, true),
-            Some(src) => tile("airplay", "cc_airplay", src.clone(), true, true),
-        },
         if s.mic_switch_off {
             ControlTileView {
                 tappable: false,
@@ -110,50 +105,68 @@ pub fn tiles(s: &ControlState, w: &dyn Fn(&str) -> String) -> Vec<ControlTileVie
         },
     ];
     if let Some(mode) = s.focus {
-        v.push(ControlTileView {
-            key: "focus",
-            label: "Focus".into(),
-            status: match mode {
-                FocusMode::Off => "Off",
-                FocusMode::DoNotDisturb => "Do Not Disturb",
-                FocusMode::Sleep => "Sleep",
-            }.into(),
-            on: mode.is_quiet(),
-            enabled: true,
-            tappable: true,
-        });
-    } else {
         v.extend([
-            tile(
-                "night",
-                "cc_night",
-                if s.night_now {
-                    w("cc_on")
-                } else {
-                    w("cc_night_from").replace("{from}", &s.night_from)
-                },
-                s.night_now,
-                true,
-            ),
-            match &s.dnd {
-                None => tile("dnd", "cc_dnd", w("cc_off"), false, true),
-                Some(until) => tile(
-                    "dnd",
-                    "cc_dnd",
-                    w("cc_until").replace("{t}", until),
-                    true,
-                    true,
-                ),
+            ControlTileView {
+                key: "focus",
+                label: "Focus".into(),
+                status: match mode {
+                    FocusMode::Off => "Off",
+                    FocusMode::DoNotDisturb => "Do Not Disturb",
+                    FocusMode::Sleep => "Sleep",
+                }
+                .into(),
+                on: mode.is_quiet(),
+                enabled: true,
+                tappable: true,
             },
+            ControlTileView {
+                key: "presence",
+                label: "Presence".into(),
+                status: String::new(),
+                on: false,
+                enabled: true,
+                tappable: true,
+            },
+            tile("settings", "settings", String::new(), false, true),
         ]);
+        return v;
     }
-    v.push(
-        match s.ha {
-            None => tile("ha", "ha_short", w("cc_not_linked"), false, true),
-            Some(true) => tile("ha", "ha_short", w("cc_linked"), true, true),
-            Some(false) => tile("ha", "ha_short", w("cc_check"), false, true),
+    v.insert(
+        2,
+        match &s.airplay {
+            None => tile("airplay", "cc_airplay", w("cc_off"), false, true),
+            Some(src) if src.is_empty() => tile("airplay", "cc_airplay", w("cc_ready"), true, true),
+            Some(src) => tile("airplay", "cc_airplay", src.clone(), true, true),
         },
     );
+    v.extend([
+        tile(
+            "night",
+            "cc_night",
+            if s.night_now {
+                w("cc_on")
+            } else {
+                w("cc_night_from").replace("{from}", &s.night_from)
+            },
+            s.night_now,
+            true,
+        ),
+        match &s.dnd {
+            None => tile("dnd", "cc_dnd", w("cc_off"), false, true),
+            Some(until) => tile(
+                "dnd",
+                "cc_dnd",
+                w("cc_until").replace("{t}", until),
+                true,
+                true,
+            ),
+        },
+    ]);
+    v.push(match s.ha {
+        None => tile("ha", "ha_short", w("cc_not_linked"), false, true),
+        Some(true) => tile("ha", "ha_short", w("cc_linked"), true, true),
+        Some(false) => tile("ha", "ha_short", w("cc_check"), false, true),
+    });
     match s.camera {
         None => {}
         Some(Camera::Ready) => v.push(tile(
@@ -193,6 +206,33 @@ mod tests {
             k => k,
         }
         .to_string()
+    }
+
+    #[test]
+    fn quack_tray_keeps_six_slots_even_without_bluetooth() {
+        let mut s = ControlState {
+            focus: Some(FocusMode::Sleep),
+            mic_switch_off: true,
+            airplay: Some("Sender".into()),
+            ha: Some(true),
+            camera: Some(Camera::Ready),
+            ..Default::default()
+        };
+        for bluetooth in [None, Some(false), Some(true)] {
+            s.bluetooth = bluetooth;
+            let t = tiles(&s, &w);
+            let keys: Vec<_> = t.iter().map(|t| t.key).collect();
+            assert_eq!(
+                keys,
+                ["wifi", "bluetooth", "mic", "focus", "presence", "settings"]
+            );
+            assert_eq!(t[1].enabled, bluetooth.is_some());
+            assert_eq!(t[1].on, bluetooth == Some(true));
+            assert!(!t[1].tappable);
+            assert!(!t[2].tappable, "the physical mute switch has priority");
+            assert_eq!(t[3].status, "Sleep");
+            assert!(t[4].tappable && t[5].tappable);
+        }
     }
 
     #[test]

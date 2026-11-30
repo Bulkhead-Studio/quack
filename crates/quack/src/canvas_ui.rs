@@ -20,8 +20,9 @@ use slint::Image;
 use crate::quack_bridge::QuackApplianceController;
 use crate::ui::webview::canvas::{
     CanvasAssetRoots, CanvasBackendMode, CanvasBridgeEvent, CanvasViewport, CanvasWebConfig,
-    CanvasWebController, DEFAULT_IDLE_TEARDOWN,
+    CanvasWebController, DEFAULT_IDLE_TEARDOWN, resolve_quack_asset,
 };
+use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Screen};
 
 const LIBRARY_SYNC_INTERVAL: Duration = Duration::from_millis(500);
@@ -37,6 +38,8 @@ pub struct CanvasUiState {
     last_cards: Vec<CanvasLibraryCardView>,
     last_html_fingerprint: Option<(u64, usize, u64)>,
     last_stage_fingerprint: Option<StageFingerprint>,
+    story_illustration_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
+    story_illustration: Image,
     active_sfx: Option<SourceId>,
 }
 
@@ -71,6 +74,8 @@ impl CanvasUiState {
             last_cards: Vec::new(),
             last_html_fingerprint: None,
             last_stage_fingerprint: None,
+            story_illustration_rx: None,
+            story_illustration: Image::default(),
             active_sfx: None,
         }
     }
@@ -113,12 +118,6 @@ impl CanvasUiState {
                     }
                     c2.mark_ui_dirty();
                 });
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_quack_play_back(move || {
-                c.invoke_touch("app.open", json!({ "app": "apps" }));
             });
         }
         {
@@ -178,6 +177,8 @@ impl CanvasUiState {
                 self.last_session_id = 0;
                 self.last_round_id = 0;
                 self.last_stage_fingerprint = None;
+                self.story_illustration_rx = None;
+                self.story_illustration = Image::default();
                 screen.set_canvas_stage(&empty_canvas_stage());
             }
             self.last_page_was_play = screen.get_page() == "play";
@@ -233,6 +234,34 @@ impl CanvasUiState {
 
         let snap = canvas_svc.snapshot();
         if snap.active {
+            if self.last_session_id != snap.session_id {
+                self.story_illustration = Image::default();
+                self.story_illustration_rx = snap.cameo.as_ref().map(|cameo| {
+                    let roots = self.web.roots().clone();
+                    let uri = cameo.image_uri.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    controller.tokio_handle().spawn_blocking(move || {
+                        let art = resolve_quack_asset(&roots, &uri)
+                            .ok()
+                            .and_then(|(path, _)| super::media::decode_pack_image(&path, (480, 480)));
+                        let _ = tx.send(art);
+                    });
+                    rx
+                });
+            }
+            if let Some(rx) = self.story_illustration_rx.as_mut() {
+                match rx.try_recv() {
+                    Ok(art) => {
+                        self.story_illustration = art.map(DecodedRgba::into_image).unwrap_or_default();
+                        self.story_illustration_rx = None;
+                        self.last_stage_fingerprint = None;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        self.story_illustration_rx = None;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
             if !snap.html.is_empty() {
                 let fp = (snap.session_id, snap.html.len(), hash_str(&snap.html));
                 if self.last_html_fingerprint != Some(fp) {
@@ -250,7 +279,7 @@ impl CanvasUiState {
                 } else {
                     Vec::new()
                 };
-                let view = build_stage_view(&snap, &deck_cards);
+                let view = build_stage_view(&snap, &deck_cards, &self.story_illustration);
                 screen.set_canvas_stage(&view);
                 self.last_stage_fingerprint = Some(stage_fp);
             }
@@ -269,6 +298,8 @@ impl CanvasUiState {
             self.last_round_id = 0;
             self.last_html_fingerprint = None;
             self.last_stage_fingerprint = None;
+            self.story_illustration_rx = None;
+            self.story_illustration = Image::default();
         }
 
         self.web.idle_teardown_if_due(Instant::now());
@@ -429,6 +460,7 @@ fn empty_canvas_stage() -> CanvasStageView {
         rtl: false,
         has_wpe_frame: false,
         wpe_frame: Image::default(),
+        story_illustration: Image::default(),
         options: Vec::new(),
     }
 }
@@ -436,6 +468,7 @@ fn empty_canvas_stage() -> CanvasStageView {
 fn build_stage_view(
     snap: &CanvasSessionSnapshot,
     memory_deck: &[(usize, String, String)],
+    cameo_illustration: &Image,
 ) -> CanvasStageView {
     let template_kind = match snap.template_kind {
         Some(TemplateKind::ChoiceQuiz) => "choice_quiz".to_string(),
@@ -446,6 +479,7 @@ fn build_stage_view(
 
     let mut prompt = String::new();
     let mut story_body = String::new();
+    let mut story_illustration = Image::default();
     let mut hint_text = String::new();
     let mut has_audio = false;
     let mut options = Vec::new();
@@ -524,6 +558,11 @@ fn build_stage_view(
             if let Some(scene) = story.scenes.get(snap.round_index as usize) {
                 prompt = scene.heading.clone();
                 story_body = scene.body.clone();
+                if snap.cameo.as_ref().is_some_and(|cameo| {
+                    scene.image_uri.as_deref() == Some(cameo.image_uri.as_str())
+                }) {
+                    story_illustration = cameo_illustration.clone();
+                }
                 has_audio = scene.audio_cue.is_some();
                 options = scene
                     .choices
@@ -576,6 +615,7 @@ fn build_stage_view(
         rtl: snap.rtl,
         has_wpe_frame: false,
         wpe_frame: Image::default(),
+        story_illustration,
         options,
     }
 }

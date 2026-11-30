@@ -217,10 +217,6 @@
     $("val-brightness").textContent = bright + "%";
     $("btn-mute").textContent = settings.muted ? "Unmute" : "Mute";
 
-    const orient = settings.orientation_mode || "auto";
-    document.querySelectorAll("[data-orient]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.orient === orient);
-    });
     const rawClock = settings.clock_face || "mint_light";
     const clockFace = rawClock === "mint_light" ? "minimal" : rawClock;
     document.querySelectorAll("[data-clock]").forEach((b) => {
@@ -231,7 +227,6 @@
     renderTimers((data.timers && data.timers.timers) || []);
     renderAlbums((data.screensaver && data.screensaver.albums) || []);
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
-    renderCharacters(data.characters || {});
     renderAuthProviders((data.auth && data.auth.providers) || []);
     renderMusicWake(data.music || {}, data.wake || {});
     renderPairedDevices(data.paired_devices || []);
@@ -429,57 +424,6 @@
     progress.textContent = "Done: " + uploaded + " uploaded, " + skipped + " skipped (already synced).";
     await loadSyncedPhotos();
     await loadAppState();
-  }
-
-  function renderCharacters(charsData) {
-    $("toggle-char-visible").checked = Boolean(charsData.visible);
-    const grid = $("characters-grid");
-    grid.innerHTML = "";
-    const list = charsData.characters || [];
-    list.forEach((c) => {
-      const card = document.createElement("div");
-      card.className = "char-card" + (c.is_lead || c.active ? " active" : "");
-      const title = document.createElement("div");
-      title.textContent = (c.name || c.id) + (c.is_lead ? " · Main" : "");
-      const meta = document.createElement("div");
-      meta.className = "muted small";
-      const voicePart = c.resolved_voice ? " · Voice: " + c.resolved_voice : "";
-      meta.textContent = (c.poses_count ?? 0) + " poses" + voicePart;
-      const actions = document.createElement("div");
-      actions.className = "row gap-xs wrap";
-
-      const leadBtn = document.createElement("button");
-      leadBtn.className = "btn btn-sm " + (c.is_lead ? "btn-primary" : "btn-secondary");
-      leadBtn.type = "button";
-      leadBtn.textContent = c.is_lead ? "Main Voice" : "Set Lead";
-      leadBtn.disabled = Boolean(c.is_lead);
-      leadBtn.addEventListener("click", async () => {
-        await invokeTool("settings.patch", { lead_character_id: c.id });
-        await loadAppState();
-      });
-
-      const useBtn = document.createElement("button");
-      useBtn.className = "btn btn-sm " + (c.active ? "btn-primary" : "btn-secondary");
-      useBtn.type = "button";
-      useBtn.textContent = c.active ? "Active" : "Show";
-      useBtn.addEventListener("click", async () => {
-        await invokeTool("character.set", { id: c.id, visible: true });
-        await loadAppState();
-      });
-
-      const enBtn = document.createElement("button");
-      enBtn.className = "btn btn-ghost btn-sm";
-      enBtn.type = "button";
-      enBtn.textContent = c.enabled === false ? "Enable" : "In Rotation";
-      enBtn.addEventListener("click", async () => {
-        await invokeTool("character.set_enabled", { id: c.id, enabled: c.enabled === false });
-        await loadAppState();
-      });
-
-      actions.append(leadBtn, useBtn, enBtn);
-      card.append(title, meta, actions);
-      grid.appendChild(card);
-    });
   }
 
   async function searchSounds() {
@@ -1403,7 +1347,7 @@
     }
     if (name === "photos") {
       loadSyncedPhotos();
-    } else if (name === "stage") {
+    } else if (name === "sounds") {
       searchSounds();
     } else if (name === "accounts") {
       loadBackupStatus();
@@ -1457,13 +1401,6 @@
     document.querySelectorAll("[data-focus]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await invokeTool("focus.set", { mode: btn.dataset.focus });
-        await loadAppState();
-      });
-    });
-
-    document.querySelectorAll("[data-orient]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        await invokeTool("display.orientation_set", { mode: btn.dataset.orient });
         await loadAppState();
       });
     });
@@ -1570,11 +1507,6 @@
       $("shared-album-url").value = "";
       await loadAppState();
       showToast("Album linked");
-    });
-
-    $("toggle-char-visible").addEventListener("change", async () => {
-      await invokeTool("settings.patch", { character_visible: $("toggle-char-visible").checked });
-      await loadAppState();
     });
 
     $("form-add-family-event").addEventListener("submit", async (e) => {

@@ -12,73 +12,6 @@ impl QuackApplianceController {
     pub fn wire_screen_callbacks(screen: &impl Screen, controller: Arc<QuackApplianceController>) {
         {
             let c = Arc::clone(&controller);
-            screen.on_character_visible_changed(move |visible| {
-                c.invoke_touch("settings.patch", json!({ "character_visible": visible }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_presence_auto_sync_changed(move |enabled| {
-                c.invoke_touch("settings.patch", json!({ "presence_auto_sync": enabled }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_character_depth_move(move |id, rank| {
-                let settings = c.runtime.ctx.settings.get();
-                let mut ids = c.runtime.ctx.characters.list(
-                    &settings.active_character_id,
-                    settings.character_visible,
-                    &settings.disabled_characters,
-                ).into_iter().map(|kit| kit.id).collect::<Vec<_>>();
-                ids.sort();
-                let roster = c.roster.lock().unwrap();
-                let mut order = c.stage_depth_order(roster.as_ref(), &ids, &settings);
-                if let Some(index) = order.iter().position(|member| member == &id) {
-                    order.remove(index);
-                    order.insert((rank.max(0) as usize).min(order.len()), id);
-                    c.invoke_touch("settings.patch", json!({ "character_order": order }));
-                }
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_character_height_changed(move |id, cm| {
-                c.invoke_touch("settings.patch", json!({ "character_heights_cm": [{ "id": id, "cm": cm }] }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_family_group_toggled(move |id, included| {
-                c.invoke_touch(
-                    "settings.patch",
-                    json!({ "family_group_member": { "id": id, "included": included } }),
-                );
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_character_lead_selected(move |id| {
-                c.invoke_touch("settings.patch", json!({ "lead_character_id": id }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_character_switch_requested(move |id| {
-                c.invoke_touch("character.set", json!({ "id": id }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_character_enabled_toggled(move |id, enabled| {
-                c.invoke_touch(
-                    "character.set_enabled",
-                    json!({ "id": id, "enabled": enabled }),
-                );
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
             screen.on_apps_layout_changed(move |layout| {
                 c.invoke_touch("settings.patch", json!({ "launcher": layout }));
             });
@@ -130,29 +63,6 @@ impl QuackApplianceController {
                         Err(err) => log::warn!("quack: dismiss family note: {err}"),
                     }
                 }
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_orientation_mode_changed(move |mode| {
-                c.invoke_touch("display.orientation_set", json!({ "mode": mode }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_rotation_lock_toggled(move || {
-                let current_mode = c.runtime.ctx.settings.get().orientation_mode;
-                let next = if current_mode == quack_agent::state::OrientationMode::Auto {
-                    let stance = c.runtime.ctx.orientation_snapshot().active_stance;
-                    if stance == "portrait" {
-                        "portrait"
-                    } else {
-                        "landscape"
-                    }
-                } else {
-                    "auto"
-                };
-                c.invoke_touch("display.orientation_set", json!({ "mode": next }));
             });
         }
         {
@@ -367,7 +277,10 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_pack_opened(move |pack_id| {
-                c.invoke_touch("sounds.play", json!({ "subject": pack_id }));
+                c.invoke_touch(
+                    "sounds.play",
+                    json!({ "subject": pack_id, "parent_surface": "sounds" }),
+                );
             });
         }
         {
@@ -379,7 +292,7 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_back(move || {
-                c.invoke_touch("sounds.close", json!({"return_to_library": true}));
+                c.invoke_touch("sounds.close", json!({}));
             });
         }
         {

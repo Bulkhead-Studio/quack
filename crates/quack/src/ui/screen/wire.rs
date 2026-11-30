@@ -6,6 +6,46 @@
 
 use super::*;
 
+struct ShellHistory {
+    pages: Vec<String>,
+    position: usize,
+}
+
+impl ShellHistory {
+    fn observe(&mut self, page: String) {
+        if page == "mirror" || self.pages[self.position] == page {
+            return;
+        }
+        self.pages.truncate(self.position + 1);
+        if self.pages.len() == 32 {
+            self.pages.remove(1); // Keep the initial Clock as the start of history.
+        }
+        self.pages.push(page);
+        self.position = self.pages.len() - 1;
+    }
+
+    fn visit(&mut self, page: String, direction: i32, commit: bool) -> String {
+        self.observe(page);
+        // A pointer-down can look up the Back underlay without moving the cursor.
+        let position = match direction {
+            -1 => self.position.saturating_sub(1),
+            1 => (self.position + 1).min(self.pages.len() - 1),
+            0 => self.pages[..=self.position]
+                .iter()
+                .rposition(|page| page == "home")
+                .unwrap_or(self.position),
+            _ => self.position,
+        };
+        if position == self.position {
+            return String::new();
+        }
+        if commit {
+            self.position = position;
+        }
+        self.pages[position].clone()
+    }
+}
+
 impl<S: Screen> Ui<S> {
     pub(super) fn wire(self: &Rc<Self>) {
         self.screen.set_home_compact(self.home_compact.get());
@@ -27,8 +67,18 @@ impl<S: Screen> Ui<S> {
             };
             ui.set_pose(app, state);
         });
+        let history = Rc::new(RefCell::new(ShellHistory {
+            pages: vec!["home".into()],
+            position: 0,
+        }));
+        let shell_history = Rc::clone(&history);
+        self.screen
+            .on_shell_history(move |page, direction, commit| {
+                shell_history.borrow_mut().visit(page, direction, commit)
+            });
         let ui = Rc::downgrade(self);
         self.screen.on_page_changed(move |page| {
+            history.borrow_mut().observe(page.clone());
             record_user_activity();
             if let Some(ui) = ui.upgrade() {
                 ui.desk.borrow_mut().touched = Some(Instant::now());

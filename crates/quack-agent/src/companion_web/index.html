@@ -96,19 +96,12 @@
             <input id="range-brightness" type="range" min="5" max="100" value="75">
           </div>
           <div class="mt-md">
-            <span class="label-text">Orientation</span>
-            <div class="segmented mt-xs" id="orientation-controls">
-              <button class="seg-btn" data-orient="auto" type="button">Auto</button>
-              <button class="seg-btn" data-orient="landscape" type="button">Landscape</button>
-              <button class="seg-btn" data-orient="portrait" type="button">Portrait</button>
-            </div>
-          </div>
-          <div class="mt-md">
             <span class="label-text">Clock Face</span>
             <div class="segmented mt-xs" id="clock-controls">
               <button class="seg-btn" data-clock="minimal" type="button">Minimal</button>
               <button class="seg-btn" data-clock="flip" type="button">Flip</button>
               <button class="seg-btn" data-clock="analog" type="button">Analog</button>
+              <button class="seg-btn" data-clock="eyes" type="button">Eyes</button>
               <button class="seg-btn" data-clock="night" type="button">Night</button>
             </div>
           </div>
@@ -377,18 +370,7 @@
         </div>
       </section>
 
-      <section id="tab-stage" class="tab-panel hidden">
-        <div class="card">
-          <div class="card-head">
-            <h2>Companion Stage</h2>
-            <label class="switch">
-              <input id="toggle-char-visible" type="checkbox">
-              <span>Show Character</span>
-            </label>
-          </div>
-          <div id="characters-grid" class="char-grid mt-sm"></div>
-        </div>
-
+      <section id="tab-sounds" class="tab-panel hidden">
         <div class="card">
           <div class="card-head">
             <h2>Sounds Library</h2>
@@ -539,7 +521,7 @@
     <button class="tab-btn active" data-tab="home" type="button">Home</button>
     <button class="tab-btn" data-tab="photos" type="button">Photos</button>
     <button class="tab-btn" data-tab="family" type="button">Family</button>
-    <button class="tab-btn" data-tab="stage" type="button">Stage</button>
+    <button class="tab-btn" data-tab="sounds" type="button">Sounds</button>
     <button class="tab-btn" data-tab="accounts" type="button">Accounts</button>
   </nav>
 </body>
