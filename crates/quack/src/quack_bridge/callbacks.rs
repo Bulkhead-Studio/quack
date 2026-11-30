@@ -134,29 +134,6 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
-            screen.on_orientation_mode_changed(move |mode| {
-                c.invoke_touch("display.orientation_set", json!({ "mode": mode }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_rotation_lock_toggled(move || {
-                let current_mode = c.runtime.ctx.settings.get().orientation_mode;
-                let next = if current_mode == quack_agent::state::OrientationMode::Auto {
-                    let stance = c.runtime.ctx.orientation_snapshot().active_stance;
-                    if stance == "portrait" {
-                        "portrait"
-                    } else {
-                        "landscape"
-                    }
-                } else {
-                    "auto"
-                };
-                c.invoke_touch("display.orientation_set", json!({ "mode": next }));
-            });
-        }
-        {
-            let c = Arc::clone(&controller);
             screen.on_sounds_again(move || {
                 c.invoke_touch("sounds.replay", json!({}));
             });

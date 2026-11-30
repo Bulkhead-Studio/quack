@@ -131,8 +131,10 @@ fn settle(screen: &CompanionWindow, component: &str) {
 }
 
 fn open_grid_app(screen: &CompanionWindow, label: &str, width: f32, height: f32) {
-    let x = width / 2.0;
-    touch(screen, &[(x, height - 18.0), (x, height - 62.0), (x, height - 135.0), (x, height - 252.0)]);
+    touch(screen, &[(width / 2.0, height / 2.0)]);
+    tick(250);
+    tap_element(screen, ElementHandle::find_by_accessible_label(screen, "Apps")
+        .next().expect("Apps dock button"));
     assert_eq!(screen.get_page(), "apps");
     settle(screen, "QuackAppsLauncher");
     tap_element(screen, ElementHandle::find_by_accessible_label(screen, label)
@@ -196,17 +198,14 @@ fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
         for (launcher, page, shell, row, expected, scroll_x, scroll_y) in [
             ("Home", "home-app", "QuackMintHomeApp", "MintDeviceTile",
                 if width > height { 16 } else { 8 }, 590.0, 520.0),
-            ("Settings", "character-library", "QuackCharacterLibrary", "CharacterLibraryCard",
+            ("Characters", "character-library", "QuackCharacterLibrary", "CharacterLibraryCard",
                 character_count, 280.0, 435.0),
         ] {
             let open = || {
-                open_grid_app(&screen, launcher, width as f32, height as f32);
-                if launcher == "Settings" {
-                    assert_eq!(screen.get_page(), "quack-settings");
-                    settle(&screen, "QuackSettingsPage");
-                    tap_element(&screen, ElementHandle::find_by_element_id(
-                        &screen, "QuackSettingsPage::lib-touch"
-                    ).next().expect("Library & Group button"));
+                if launcher == "Home" {
+                    open_grid_app(&screen, launcher, width as f32, height as f32);
+                } else {
+                    screen.set_page("character-library".into());
                 }
                 assert_eq!(screen.get_page(), page);
                 settle(&screen, shell);
@@ -220,13 +219,13 @@ fn home_and_character_rows_leave_clock_and_return_at_the_same_scroll() {
             }
             let before = first_row_y(&screen, row);
             // The portrait Home page fits its eight tiles without scrolling.
-            if width > height || launcher == "Settings" {
+            if width > height || launcher == "Characters" {
                 touch(&screen, &[(scroll_x, scroll_y), (scroll_x, scroll_y - 45.0),
                     (scroll_x, scroll_y - 95.0), (scroll_x, scroll_y - 160.0)]);
                 tick(1000);
             }
             let after = first_row_y(&screen, row);
-            if width > height || launcher == "Settings" {
+            if width > height || launcher == "Characters" {
                 assert!(after < before - 20.0, "{page} did not scroll, {before} -> {after}");
             }
 

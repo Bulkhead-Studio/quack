@@ -11,13 +11,9 @@ import { Icon, Feedback } from "components.slint";
 import { QuackPageHeader, QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
 
 export component QuackSettingsPage inherits Rectangle {
-    in property <bool> presence-auto-sync: true;
-    in property <string> presence-auto-summary: "";
-    callback presence-auto-sync-changed(bool);
     callback open-presence-setup();
     in-out property <string> clock-face: "minimal";
     in-out property <string> apps-layout: "grid";
-    in property <string> active-character: "Alfred";
     in-out property <string> speech-pace: "normal";
     in-out property <int> volume: 65;
     in-out property <int> brightness: 80;
@@ -28,9 +24,6 @@ export component QuackSettingsPage inherits Rectangle {
     in property <string> wake-word-subtitle: "1 of 4 active";
     in property <bool> wake-word-switchable: true;
     callback wake-word-cycled();
-    in-out property <string> orientation-mode: "auto";
-    in property <bool> orientation-sensor-available: true;
-    callback orientation-mode-changed(string);
     callback open-wake-words();
     in property <string> ha-status: "Connected";
     in property <string> youtube-status: "TV code";
@@ -57,7 +50,6 @@ export component QuackSettingsPage inherits Rectangle {
     callback clock-face-changed(string);
     callback open-clock-editor();
     callback apps-layout-changed(string);
-    callback open-characters();
     callback speech-pace-changed(string);
     callback volume-changed(int);
     callback brightness-changed(int);
@@ -71,8 +63,8 @@ export component QuackSettingsPage inherits Rectangle {
     property <length> col-gap: 28px;
     property <length> col-w: root.portrait ? root.width - root.side-pad * 2
         : (root.width - root.side-pad * 2 - root.col-gap) / 2;
-    property <length> left-panel-h: 344px;
-    property <length> right-panel-h: 320px + (root.camera-available ? 79px : 0px);
+    property <length> left-panel-h: 230px;
+    property <length> right-panel-h: 243px + (root.camera-available ? 79px : 0px);
     property <length> restart-row-y: 28px + (root.portrait
         ? root.left-panel-h + 24px + 28px + root.right-panel-h
         : max(root.left-panel-h, root.right-panel-h)) + 20px;
@@ -299,56 +291,6 @@ export component QuackSettingsPage inherits Rectangle {
                     }
                 }
             }
-
-            Rectangle {
-                x: 20px;
-                y: 229px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            // Row 3: Orientation (3 columns Auto|Landscape|Portrait when sensor available, else exact 2 columns Landscape|Portrait)
-            Rectangle {
-                x: 0;
-                y: 230px;
-                width: parent.width;
-                height: 114px;
-
-                Text {
-                    x: 20px;
-                    y: 16px;
-                    text: "Orientation";
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                }
-                Text {
-                    x: parent.width - 20px - self.preferred-width;
-                    y: 18px;
-                    text: root.orientation-sensor-available ? "Follows stand angle" : "Manual lock";
-                    font-size: 15px;
-                    color: Theme.text-3;
-                }
-                QuackSegmentedBar {
-                    x: 20px;
-                    y: 54px;
-                    width: parent.width - 40px;
-                    opt0: root.orientation-sensor-available ? "Auto" : "Landscape";
-                    opt1: root.orientation-sensor-available ? "Landscape" : "Portrait";
-                    opt2: root.orientation-sensor-available ? "Portrait" : "";
-                    selected: root.orientation-sensor-available
-                        ? (root.orientation-mode == "portrait" ? 2 : root.orientation-mode == "landscape" ? 1 : 0)
-                        : (root.orientation-mode == "portrait" ? 1 : 0);
-                    still: root.still;
-                    picked(i) => {
-                        root.orientation-mode = root.orientation-sensor-available
-                            ? (i == 2 ? "portrait" : i == 1 ? "landscape" : "auto")
-                            : (i == 1 ? "portrait" : "landscape");
-                        root.orientation-mode-changed(root.orientation-mode);
-                    }
-                }
-            }
         }
 
         // ---- Right / Lower Group: Household & Voice ----
@@ -372,98 +314,19 @@ export component QuackSettingsPage inherits Rectangle {
             border-width: 0px;
             clip: true;
 
-            // Row 1: Characters
+            // Auto Presence
             Rectangle {
                 x: 0;
                 y: 0;
                 width: parent.width;
-                height: 76px;
-                background: lib-touch.pressed ? Theme.surface-2 : transparent;
-
-                lib-touch := TouchArea {
-                    accessible-role: button;
-                    accessible-label: "Library & Group";
-                    clicked => {
-                        Feedback.tap();
-                        root.open-characters();
-                    }
-                }
-
-                Text {
-                    x: 20px;
-                    y: 14px;
-                    width: parent.width - 210px;
-                    text: "Characters";
-                    font-size: 19px;
-                    font-weight: 500;
-                    color: Theme.text;
-                    overflow: elide;
-                }
-                Text {
-                    x: 20px;
-                    y: 42px;
-                    width: parent.width - 210px;
-                    text: root.active-character;
-                    font-size: 14px;
-                    color: Theme.text-2;
-                    overflow: elide;
-                }
-
-                HorizontalLayout {
-                    x: parent.width - 16px - self.preferred-width;
-                    y: 0;
-                    width: self.preferred-width;
-                    height: parent.height;
-                    spacing: 4px;
-                    alignment: end;
-
-                    Text {
-                        text: "Library & Group";
-                        font-size: 16px;
-                        font-weight: 500;
-                        color: Theme.text-2;
-                        vertical-alignment: center;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Icon {
-                            width: 18px;
-                            height: 18px;
-                            source: Icons.chevron-right-28;
-                            color: Theme.text-3;
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                x: 20px;
-                y: 76px;
-                width: parent.width - 40px;
-                height: 1px;
-                background: Theme.line;
-            }
-
-            // Row 2: Presence Auto-Sync
-            Rectangle {
-                x: 0;
-                y: 77px;
-                width: parent.width;
                 height: 82px;
                 background: presence-touch.pressed ? Theme.surface-2 : transparent;
-
-                presence-touch := TouchArea {
-                    clicked => {
-                        Feedback.tap();
-                        root.presence-auto-sync-changed(!root.presence-auto-sync);
-                    }
-                }
 
                 Text {
                     x: 20px;
                     y: 16px;
-                    width: parent.width - 224px;
-                    text: "Presence Auto-Sync";
+                    width: parent.width - 64px;
+                    text: "Presence";
                     color: Theme.text;
                     font-size: 19px;
                     font-weight: 500;
@@ -472,72 +335,42 @@ export component QuackSettingsPage inherits Rectangle {
                 Text {
                     x: 20px;
                     y: 44px;
-                    width: parent.width - 224px;
-                    text: root.presence-auto-summary != "" ? root.presence-auto-summary : "Match characters to who's home";
+                    width: parent.width - 64px;
+                    text: "Auto Wake and room sensing";
                     color: Theme.text-3;
                     font-size: 14px;
                     overflow: elide;
                 }
-
-                Rectangle {
-                    x: parent.width - 20px - 56px - 12px - 108px;
-                    y: (parent.height - 40px) / 2;
-                    width: 108px;
-                    height: 40px;
-                    border-radius: 10px;
-                    transform-scale: presence-setup-touch.pressed ? 0.96 : 1.0;
-                    background: presence-setup-touch.pressed ? Theme.surface-3 : Theme.surface-2;
-                    border-width: 0px;
-
-                    animate transform-scale {
-                        duration: root.still ? 0ms : 140ms;
-                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                    }
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Auto Wake";
-                        font-size: 16px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    presence-setup-touch := TouchArea {
-                        accessible-role: button;
-                        accessible-label: "Auto Wake";
-                        clicked => {
-                            Feedback.tap();
-                            root.open-presence-setup();
-                        }
-                    }
+                Icon {
+                    x: parent.width - 36px;
+                    y: (parent.height - self.height) / 2;
+                    width: 18px;
+                    height: 18px;
+                    source: Icons.chevron-right-28;
+                    color: Theme.text-3;
                 }
-
-                QuackToggleSwitch {
-                    x: parent.width - 20px - 56px;
-                    y: (parent.height - 32px) / 2;
-                    checked: root.presence-auto-sync;
-                    still: root.still;
-                    toggled(en) => {
-                        root.presence-auto-sync-changed(en);
+                presence-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Auto Wake";
+                    clicked => {
+                        Feedback.tap();
+                        root.open-presence-setup();
                     }
                 }
             }
 
             Rectangle {
                 x: 20px;
-                y: 159px;
+                y: 82px;
                 width: parent.width - 40px;
                 height: 1px;
                 background: Theme.line;
             }
 
-            // Row 3: Wake Words
+            // Wake Words
             Rectangle {
                 x: 0;
-                y: 160px;
+                y: 83px;
                 width: parent.width;
                 height: 76px;
                 background: wake-touch.pressed ? Theme.surface-2 : transparent;
@@ -600,16 +433,16 @@ export component QuackSettingsPage inherits Rectangle {
 
             Rectangle {
                 x: 20px;
-                y: 236px;
+                y: 159px;
                 width: parent.width - 40px;
                 height: 1px;
                 background: Theme.line;
             }
 
-            // Row 4: Screen Saver
+            // Screen Saver
             Rectangle {
                 x: 0;
-                y: 237px;
+                y: 160px;
                 width: parent.width;
                 height: 83px;
                 background: screensaver-card-touch.pressed ? Theme.surface-2 : transparent;
@@ -693,16 +526,16 @@ export component QuackSettingsPage inherits Rectangle {
 
             if root.camera-available: Rectangle {
                 x: 20px;
-                y: 320px;
+                y: 243px;
                 width: parent.width - 40px;
                 height: 1px;
                 background: Theme.line;
             }
 
-            // Row 5 (when camera-available): Allow Camera
+            // Camera privacy
             if root.camera-available: Rectangle {
                 x: 0;
-                y: 321px;
+                y: 244px;
                 width: parent.width;
                 height: 78px;
                 background: camera-touch.pressed ? Theme.surface-2 : transparent;
