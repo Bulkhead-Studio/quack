@@ -151,29 +151,12 @@ impl QuackUiDriver {
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
         let s = &lease.saved_settings;
-        let current = self.controller.runtime.ctx.settings.get();
-        let mut heights = current.character_heights_cm.keys()
-            .map(|id| (id.clone(), None))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        heights.extend(s.character_heights_cm.iter().map(|(id, &cm)| (id.clone(), Some(cm))));
-        let heights = heights
-            .into_iter()
-            .map(|(id, height)| match height {
-                Some(cm) => json!({ "id": id, "cm": cm }),
-                None => json!({ "id": id }),
-            })
-            .collect::<Vec<_>>();
         self.invoke_qa_restore(
             "settings.patch",
             json!({
                 "focus_mode": s.focus_mode.as_str(),
-                "character_visible": s.character_visible,
                 "clock_face": s.clock_face,
                 "accent": s.accent.as_str(),
-                "presence_auto_sync": s.presence_auto_sync,
-                "custom_family_group": s.custom_family_group,
-                "character_order": s.character_order,
-                "character_heights_cm": heights,
                 "launcher": s.launcher,
                 "brightness": s.brightness,
                 "screensaver_enabled": s.screensaver_enabled,
