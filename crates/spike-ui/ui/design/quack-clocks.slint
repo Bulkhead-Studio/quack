@@ -1,0 +1,1195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Project Quack clock faces (Flip, Analog, Minimal) and Clock Face Gallery & Editor overlay.
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Feedback } from "components.slint";
+
+// Single obsidian split-flap tile for the Flip Clock face.
+// Uses solid rounded upper/lower halves instead of a clipped gradient so software & GPU renderers
+// both produce razor-clean rounded corners with zero corner bleed.
+// Every clip: true container keeps border-radius: 0px so FemtoVG uses zero-allocation scissor clipping.
+export component QuackFlipTile inherits Rectangle {
+    in property <string> digits: "07";
+    in property <bool> compact-stage: false;
+    in property <bool> stacked-portrait: false;
+    in property <bool> still: false;
+    in property <bool> gpu-transforms: false;
+    in property <float> debug-flip-t: -1.0;
+    in property <string> debug-prev-digits: "";
+
+    property <string> prev-digits: root.digits;
+    property <string> shown-digits: root.digits;
+    property <bool> flipping: false;
+    property <float> flip-t: 1.0;
+    property <bool> debug-active: root.debug-flip-t >= 0.0 && root.debug-flip-t < 0.999;
+    property <float> active-t: root.debug-active ? clamp(root.debug-flip-t, 0.0, 1.0) : root.flip-t;
+    property <bool> is-flipping: !root.still && (root.debug-active || (root.flipping && root.flip-t < 0.999));
+    property <string> from-digits: (root.debug-active && root.debug-prev-digits != "") ? root.debug-prev-digits : root.prev-digits;
+    property <string> to-digits: root.shown-digits;
+
+    property <length> inner-w: root.width - 4px;
+    property <length> mid-y: round(root.height / 2 / 1px) * 1px;
+    property <length> top-h: root.mid-y - 3px;
+    property <length> bot-y: root.mid-y + 2px;
+    property <length> bot-h: root.height - root.bot-y - 2px;
+    property <length> inner-r: max(0px, root.border-radius - 2px);
+
+    property <float> p1: clamp(root.active-t * 2.0, 0.0, 1.0);
+    property <float> e1: root.p1 * root.p1;
+    property <float> scale1: max(0.02, cos(root.e1 * 90deg));
+    property <float> p2: clamp((root.active-t - 0.5) * 2.0, 0.0, 1.0);
+    property <float> e2: 1.0 - (1.0 - root.p2) * (1.0 - root.p2);
+    property <float> scale2: max(0.02, cos((1.0 - root.e2) * 90deg));
+
+    width: root.stacked-portrait ? 316px : root.compact-stage ? 210px : 248px;
+    height: root.stacked-portrait ? 236px : root.compact-stage ? 194px : 228px;
+    border-radius: root.stacked-portrait ? 30px : root.compact-stage ? 22px : 26px;
+    background: Theme.surface;
+    border-width: 1.5px;
+    border-color: Theme.line;
+
+    changed digits => {
+        if (root.still || root.digits == root.shown-digits) {
+            root.prev-digits = root.digits;
+            root.shown-digits = root.digits;
+            root.flipping = false;
+            flip-kick.running = false;
+            root.flip-t = 1.0;
+        } else {
+            root.prev-digits = root.shown-digits;
+            root.shown-digits = root.digits;
+            root.flipping = true;
+            flip-kick.running = true;
+            root.flip-t = 0.0;
+        }
+    }
+
+    changed still => {
+        if (root.still) {
+            root.prev-digits = root.digits;
+            root.shown-digits = root.digits;
+            root.flipping = false;
+            flip-kick.running = false;
+            root.flip-t = 1.0;
+        }
+    }
+
+    flip-kick := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.flip-t = 1.0;
+        }
+    }
+
+    animate flip-t {
+        duration: (root.still || !root.flipping || flip-kick.running) ? 0ms : 440ms;
+        easing: linear;
+    }
+
+    animate width {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate height {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate border-radius {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    // Resting state (unchanged, zero extra clip/layer cost when idle).
+    if !root.is-flipping: Rectangle {
+        width: root.width;
+        height: root.height;
+
+        // Subtle upper-flap obsidian lift (cleanly rounded inside border).
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.inner-w;
+            height: root.top-h;
+            border-top-left-radius: root.inner-r;
+            border-top-right-radius: root.inner-r;
+            background: #14161f;
+        }
+
+        // Subtle lower-flap deeper obsidian plate.
+        Rectangle {
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: root.bot-h;
+            border-bottom-left-radius: root.inner-r;
+            border-bottom-right-radius: root.inner-r;
+            background: #0c0e14;
+        }
+
+        Text {
+            width: root.width;
+            height: root.height;
+            text: root.shown-digits;
+            font-family: "Inter Tnum";
+            font-size: root.compact-stage ? 126px : 152px;
+            font-weight: 300;
+            letter-spacing: -3px;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Active split-flap transition state.
+    if root.is-flipping: Rectangle {
+        width: root.width;
+        height: root.height;
+
+        // 1. Static Upper Half (reveals incoming to-digits).
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.inner-w;
+            height: root.top-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #14161f;
+            }
+
+            Text {
+                x: -2px;
+                y: -2px;
+                width: root.width;
+                height: root.height;
+                text: root.to-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #000000.with-alpha(root.active-t < 0.5 ? 0.30 * (1.0 - root.p1) : 0.0);
+            }
+        }
+
+        // 2. Static Lower Half (holds outgoing from-digits under cast hinge shadow).
+        Rectangle {
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: root.bot-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #0c0e14;
+            }
+
+            Text {
+                x: -2px;
+                y: -root.bot-y;
+                width: root.width;
+                height: root.height;
+                text: root.from-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #000000.with-alpha(root.active-t < 0.5 ? 0.52 * root.e1 : 0.52 * (1.0 - root.e2));
+            }
+        }
+
+        // 3a. Phase 1 Falling Upper Flap — FemtoVG GPU transform-scale-y path.
+        if root.active-t < 0.5 && root.gpu-transforms: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.inner-w;
+            height: root.top-h;
+            clip: true;
+            transform-origin: { x: root.inner-w / 2, y: root.top-h };
+            transform-scale-y: root.scale1;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #14161f;
+            }
+
+            Text {
+                x: -2px;
+                y: -2px;
+                width: root.width;
+                height: root.height;
+                text: root.from-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #000000.with-alpha(0.45 * (1.0 - root.scale1));
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: #efe9df.with-alpha(0.14);
+            }
+        }
+
+        // 3b. Phase 1 Falling Upper Flap — software/headless clipped hinge-fold fallback.
+        if root.active-t < 0.5 && !root.gpu-transforms: Rectangle {
+            property <length> flap-h: max(2px, round(root.top-h * root.scale1 / 1px) * 1px);
+            property <length> bevel-inset: (root.top-h - self.flap-h) < root.inner-r ? (root.inner-r - (root.top-h - self.flap-h)) * 0.6 : 0px;
+            x: 2px;
+            y: 2px + root.top-h - self.flap-h;
+            width: root.inner-w;
+            height: self.flap-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #14161f;
+            }
+
+            Text {
+                x: -2px;
+                y: parent.flap-h - root.top-h - 2px;
+                width: root.width;
+                height: root.height;
+                text: root.from-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-top-left-radius: root.inner-r;
+                border-top-right-radius: root.inner-r;
+                background: #000000.with-alpha(0.42 * (1.0 - root.scale1));
+            }
+
+            Rectangle {
+                x: parent.bevel-inset;
+                y: 0px;
+                width: parent.width - 2 * parent.bevel-inset;
+                height: 2px;
+                background: Theme.accent.with-alpha(0.28 * clamp((1.0 - root.scale1) * 16.0, 0.0, 1.0));
+            }
+        }
+
+        // 4a. Phase 2 Unfolding Lower Flap — FemtoVG GPU transform-scale-y path.
+        if root.active-t >= 0.5 && root.gpu-transforms: Rectangle {
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: root.bot-h;
+            clip: true;
+            transform-origin: { x: root.inner-w / 2, y: 0px };
+            transform-scale-y: root.scale2;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #0c0e14;
+            }
+
+            Text {
+                x: -2px;
+                y: -root.bot-y;
+                width: root.width;
+                height: root.height;
+                text: root.to-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #efe9df.with-alpha(0.08 * (1.0 - root.scale2));
+            }
+        }
+
+        // 4b. Phase 2 Unfolding Lower Flap — software/headless clipped hinge-fold fallback.
+        if root.active-t >= 0.5 && !root.gpu-transforms: Rectangle {
+            property <length> flap-h: max(2px, round(root.bot-h * root.scale2 / 1px) * 1px);
+            property <length> bevel-inset: (root.bot-h - self.flap-h) < root.inner-r ? (root.inner-r - (root.bot-h - self.flap-h)) * 0.6 : 0px;
+            x: 2px;
+            y: root.bot-y;
+            width: root.inner-w;
+            height: self.flap-h;
+            clip: true;
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #0c0e14;
+            }
+
+            Text {
+                x: -2px;
+                y: -root.bot-y;
+                width: root.width;
+                height: root.height;
+                text: root.to-digits;
+                font-family: "Inter Tnum";
+                font-size: root.compact-stage ? 126px : 152px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-bottom-left-radius: root.inner-r;
+                border-bottom-right-radius: root.inner-r;
+                background: #efe9df.with-alpha(0.08 * (1.0 - root.scale2));
+            }
+
+            Rectangle {
+                x: parent.bevel-inset;
+                y: parent.height - 2px;
+                width: parent.width - 2 * parent.bevel-inset;
+                height: 2px;
+                background: Theme.accent.with-alpha(0.26 * (1.0 - root.scale2));
+            }
+        }
+    }
+
+    // Tactile split-flap horizontal seam across the middle of the tile (drawn above resting & active flaps).
+    Rectangle {
+        x: 2px;
+        y: round((parent.height - 3px) / 2 / 1px) * 1px;
+        width: parent.width - 4px;
+        height: 3px;
+        background: #000000;
+    }
+    Rectangle {
+        x: 2px;
+        y: round((parent.height - 3px) / 2 / 1px) * 1px + 3px;
+        width: parent.width - 4px;
+        height: 1px;
+        background: #ffffff0c;
+    }
+}
+
+export struct FlipClockCover {
+    left: length,
+    top: length,
+    right: length,
+    bottom: length,
+}
+
+// Two split-flap tiles with subtle centered colon dots (horizontal in landscape/stage,
+// monumental stacked HH over MM in calm default portrait mode).
+export component QuackFlipClock inherits Rectangle {
+    in property <string> hours: "07";
+    in property <string> minutes: "24";
+    in property <bool> compact-stage: false;
+    in property <bool> stacked: false;
+    in property <bool> still: false;
+    in property <bool> gpu-transforms: false;
+    in property <float> debug-flip-t: -1.0;
+    in property <string> debug-prev-minutes: "";
+    // An opaque rectangle in this clock's coordinates. Its default empty area covers nothing.
+    in property <FlipClockCover> opaque-cover;
+
+    function tile-visible(x: length, y: length, w: length, h: length) -> bool {
+        // Leave room for anti-aliased edges.
+        return x - 2px < root.opaque-cover.left || y - 2px < root.opaque-cover.top
+            || x + w + 2px > root.opaque-cover.right || y + h + 2px > root.opaque-cover.bottom;
+    }
+
+    property <length> tile-w: root.stacked ? 316px : root.compact-stage ? 210px : 248px;
+    property <length> tile-h: root.stacked ? 236px : root.compact-stage ? 194px : 228px;
+    property <length> gap: root.stacked ? 22px : root.compact-stage ? 32px : 36px;
+
+    width: root.stacked ? self.tile-w : self.tile-w * 2 + self.gap;
+    height: root.stacked ? self.tile-h * 2 + self.gap : self.tile-h;
+
+    animate width {
+        duration: root.still ? 0ms : 260ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate height {
+        duration: root.still ? 0ms : 260ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    QuackFlipTile {
+        x: 0;
+        y: 0;
+        visible: root.tile-visible(self.x, self.y, self.width, self.height);
+        digits: root.hours;
+        compact-stage: root.compact-stage;
+        stacked-portrait: root.stacked;
+        still: root.still;
+        gpu-transforms: root.gpu-transforms;
+    }
+
+    // Two subtle 8px separator dots centered between the hour and minute tiles (horizontal mode).
+    if !root.stacked: Rectangle {
+        x: root.tile-w + (root.gap - 8px) / 2;
+        y: root.height / 2 - 22px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.text-3;
+    }
+    if !root.stacked: Rectangle {
+        x: root.tile-w + (root.gap - 8px) / 2;
+        y: root.height / 2 + 14px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.text-3;
+    }
+
+    QuackFlipTile {
+        x: root.stacked ? 0px : root.tile-w + root.gap;
+        y: root.stacked ? root.tile-h + root.gap : 0px;
+        visible: root.tile-visible(self.x, self.y, self.width, self.height);
+        digits: root.minutes;
+        compact-stage: root.compact-stage;
+        stacked-portrait: root.stacked;
+        still: root.still;
+        gpu-transforms: root.gpu-transforms;
+        debug-flip-t: root.debug-flip-t;
+        debug-prev-digits: root.debug-prev-minutes;
+    }
+}
+
+// Clean obsidian-and-ivory Slint Analog Clock dial (still in Night mode).
+export component QuackAnalogClock inherits Rectangle {
+    in property <string> hours: "07";
+    in property <string> minutes: "24";
+    in property <bool> compact-stage: false;
+    in property <bool> still: false;
+    in property <length> dial-size: self.compact-stage ? 228px : 264px;
+
+    property <float> h-val: mod(max(0, root.hours.to-float()), 12);
+    property <float> m-val: clamp(root.minutes.to-float(), 0, 59);
+    property <angle> minute-angle: root.m-val * 6deg;
+    property <angle> hour-angle: (root.h-val + root.m-val / 60.0) * 30deg;
+
+    animate hour-angle {
+        duration: root.still ? 0ms : 340ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate minute-angle {
+        duration: (root.still || root.m-val == 0) ? 0ms : 340ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    width: root.dial-size;
+    height: root.dial-size;
+    border-radius: root.dial-size / 2;
+    background: Theme.bg;
+    border-width: 1.5px;
+    border-color: Theme.line;
+
+    animate width {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate height {
+        duration: root.still ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    // Subtle inner chapter ring.
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: parent.width - 20px;
+        height: parent.height - 20px;
+        border-radius: self.width / 2;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
+
+    // 12 hour markers: crisp 12 o'clock baton, 3/6/9 cardinal accents, intermediate muted dots.
+    for i in 12: Rectangle {
+        property <bool> twelve: i == 0;
+        property <bool> cardinal: mod(i, 3) == 0;
+        property <angle> a: i * 30deg;
+        property <length> r: root.width * 0.405;
+        property <length> mark-w: self.twelve ? 4px : (self.cardinal ? 7px : 4px);
+        property <length> mark-h: self.twelve ? 12px : (self.cardinal ? 7px : 4px);
+        x: root.width / 2 + self.r * sin(self.a) - self.mark-w / 2;
+        y: root.height / 2 - self.r * cos(self.a) - self.mark-h / 2;
+        width: self.mark-w;
+        height: self.mark-h;
+        border-radius: min(self.mark-w, self.mark-h) / 2;
+        background: self.cardinal ? Theme.accent : Theme.text-3;
+    }
+
+    // Hour hand (warm ivory, rounded cap).
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 200;
+        viewbox-height: 200;
+        fill: transparent;
+        stroke: Theme.text;
+        stroke-width: 7px;
+        stroke-line-cap: round;
+        commands: "M 100 100 L "
+            + (100 + 50 * sin(root.hour-angle)) + " "
+            + (100 - 50 * cos(root.hour-angle));
+    }
+
+    // Minute hand (accent, crisp precision length).
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 200;
+        viewbox-height: 200;
+        fill: transparent;
+        stroke: Theme.accent;
+        stroke-width: 4px;
+        stroke-line-cap: round;
+        commands: "M 100 100 L "
+            + (100 + 74 * sin(root.minute-angle)) + " "
+            + (100 - 74 * cos(root.minute-angle));
+    }
+
+    // Center pivot cap.
+    Rectangle {
+        x: (parent.width - 14px) / 2;
+        y: (parent.height - 14px) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Theme.accent;
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: #0c0e14;
+        }
+    }
+}
+
+// Refined Minimal Light clock face: crisp tabular light numerals with two circular optical colon dots
+// in horizontal mode, or a monumental stacked HH / MM composition with a subtle gold hairline in portrait.
+export component QuackMinimalClock inherits Rectangle {
+    in property <string> hours: "07";
+    in property <string> minutes: "24";
+    in property <bool> stacked: false;
+    in property <bool> dim: false;
+    in property <length> digit-size: 224px;
+    in property <length> stacked-size: 204px;
+    in property <bool> still: false;
+
+    property <length> colon-w: round(root.digit-size * 0.22 / 1px) * 1px;
+    property <length> dot-sz: max(7px, round(root.digit-size * 0.056 / 1px) * 1px);
+    property <length> dot-gap: round(root.digit-size * 0.19 / 1px) * 1px;
+
+    width: root.stacked ? 340px : horiz.preferred-width;
+    height: root.stacked ? root.stacked-size * 2 + 24px : round(root.digit-size * 1.06 / 1px) * 1px;
+
+    horiz := HorizontalLayout {
+        visible: !root.stacked;
+        x: 0;
+        y: 0;
+        width: self.preferred-width;
+        height: root.height;
+        spacing: 0px;
+        alignment: center;
+
+        Text {
+            text: root.hours;
+            font-family: "Inter Tnum";
+            font-size: root.digit-size;
+            font-weight: 300;
+            letter-spacing: -5px;
+            color: root.dim ? Theme.night : Theme.text;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            width: root.colon-w;
+            height: root.height;
+
+            Rectangle {
+                x: (parent.width - root.dot-sz) / 2;
+                y: parent.height / 2 - root.dot-gap / 2 - root.dot-sz;
+                width: root.dot-sz;
+                height: root.dot-sz;
+                border-radius: root.dot-sz / 2;
+                background: root.dim ? Theme.night : Theme.text.with-alpha(0.42);
+            }
+
+            Rectangle {
+                x: (parent.width - root.dot-sz) / 2;
+                y: parent.height / 2 + root.dot-gap / 2;
+                width: root.dot-sz;
+                height: root.dot-sz;
+                border-radius: root.dot-sz / 2;
+                background: root.dim ? Theme.night : Theme.text.with-alpha(0.42);
+            }
+        }
+
+        Text {
+            text: root.minutes;
+            font-family: "Inter Tnum";
+            font-size: root.digit-size;
+            font-weight: 300;
+            letter-spacing: -5px;
+            color: root.dim ? Theme.night : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.stacked: Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: root.stacked-size;
+        text: root.hours;
+        font-family: "Inter Tnum";
+        font-size: root.stacked-size;
+        font-weight: 300;
+        letter-spacing: -4px;
+        color: root.dim ? Theme.night : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.stacked: Rectangle {
+        x: (parent.width - 56px) / 2;
+        y: root.stacked-size + 11px;
+        width: 56px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.dim ? Theme.night.with-alpha(0.5) : Theme.accent.with-alpha(0.55);
+    }
+
+    if root.stacked: Text {
+        x: 0;
+        y: root.stacked-size + 24px;
+        width: parent.width;
+        height: root.stacked-size;
+        text: root.minutes;
+        font-family: "Inter Tnum";
+        font-size: root.stacked-size;
+        font-weight: 300;
+        letter-spacing: -4px;
+        color: root.dim ? Theme.night : Theme.text.with-alpha(0.86);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Visual Clock Face Gallery & Editor overlay (opened by long-pressing the Clock or Settings -> Clock Face).
+// Swipe horizontally across Minimal, Flip, Analog, and Night with live preview + simple household toggles.
+export component QuackClockEditorOverlay inherits Rectangle {
+    in-out property <bool> open: false;
+    in-out property <string> clock-face: "minimal";
+    in property <string> clock-text: "07:24";
+    in property <string> clock-hours: "07";
+    in property <string> clock-minutes: "24";
+    in property <string> date-text: "Tuesday 3 November";
+    in-out property <bool> show-date: true;
+    in-out property <bool> use-24h: true;
+    in property <bool> still: false;
+    in property <bool> gpu-transforms: false;
+    callback clock-face-changed(string);
+    callback show-date-changed(bool);
+    callback use-24h-changed(bool);
+    callback closed();
+
+    property <int> selected-index: root.clock-face == "flip" ? 1
+        : root.clock-face == "analog" ? 2
+        : root.clock-face == "night" ? 3 : 0;
+    property <length> drag-x: 0px;
+    property <bool> dragging: false;
+
+    // Live 12h / 24h preview formatting.
+    property <int> raw-h: clamp(round(root.clock-hours.to-float()), 0, 23);
+    property <int> h12: mod(root.raw-h, 12) == 0 ? 12 : mod(root.raw-h, 12);
+    property <string> disp-hours: root.use-24h
+        ? root.clock-hours
+        : (root.h12 < 10 ? "0" + root.h12 : "" + root.h12);
+    property <string> disp-clock: root.use-24h
+        ? root.clock-text
+        : (root.h12 + ":" + root.clock-minutes);
+
+    function select-face(idx: int) {
+        if (idx <= 0) {
+            root.clock-face = "minimal";
+        } else if (idx == 1) {
+            root.clock-face = "flip";
+        } else if (idx == 2) {
+            root.clock-face = "analog";
+        } else {
+            root.clock-face = "night";
+        }
+        root.clock-face-changed(root.clock-face);
+    }
+
+    width: 100%;
+    height: 100%;
+    background: #000000eb;
+    visible: root.open;
+
+    // Stationary swipe & side-card tap area across the gallery (kept stationary outside the
+    // translating face cards so dragging never causes self-moving TouchArea jitter).
+    property <length> gallery-card-w: min(660px, root.width - 140px);
+    TouchArea {
+        enabled: root.open;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.dragging = false;
+                root.drag-x = 0px;
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                if (root.dragging) {
+                    if (root.drag-x < -64px && root.selected-index < 3) {
+                        Feedback.tap();
+                        root.select-face(root.selected-index + 1);
+                    } else if (root.drag-x > 64px && root.selected-index > 0) {
+                        Feedback.tap();
+                        root.select-face(root.selected-index - 1);
+                    }
+                } else if (ev.kind == PointerEventKind.up
+                    && self.mouse-y >= root.body-y && self.mouse-y <= root.body-y + 420px) {
+                    if (self.mouse-x < (parent.width - root.gallery-card-w) / 2 && root.selected-index > 0) {
+                        Feedback.tap();
+                        root.select-face(root.selected-index - 1);
+                    } else if (self.mouse-x > (parent.width + root.gallery-card-w) / 2 && root.selected-index < 3) {
+                        Feedback.tap();
+                        root.select-face(root.selected-index + 1);
+                    }
+                }
+                root.dragging = false;
+                root.drag-x = 0px;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                if (abs(self.mouse-x - self.pressed-x) > 12px) {
+                    root.dragging = true;
+                }
+                if (root.dragging) {
+                    root.drag-x = clamp(self.mouse-x - self.pressed-x, -260px, 260px);
+                }
+            }
+        }
+    }
+
+    property <length> body-y: max(96px, round((root.height - 564px) / 2 / 1px) * 1px);
+
+    // Top bar: title + solid accent Done button.
+    Text {
+        x: 24px;
+        y: 22px;
+        width: parent.width - 160px;
+        height: 48px;
+        text: "Clock Face";
+        font-size: 32px;
+        font-weight: 600;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        x: parent.width - 24px - self.width;
+        y: 22px;
+        width: 108px;
+        height: 48px;
+        border-radius: 12px;
+        transform-scale: done-touch.pressed ? 0.96 : 1.0;
+        background: done-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+        border-width: 0px;
+
+        animate transform-scale {
+            duration: root.still ? 0ms : 140ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: "Done";
+            font-size: 19px;
+            font-weight: 600;
+            color: Theme.on-accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        done-touch := TouchArea {
+            enabled: root.open;
+            accessible-role: button;
+            accessible-label: "Done";
+            clicked => {
+                Feedback.tap();
+                root.open = false;
+                root.closed();
+            }
+        }
+    }
+
+    // Horizontal swipe gallery of 4 real faces (Minimal, Flip, Analog, Night).
+    Rectangle {
+        x: 0;
+        y: root.body-y;
+        width: parent.width;
+        height: 444px;
+        clip: true;
+        transform-scale: root.open ? 1.0 : 0.97;
+
+        animate transform-scale {
+            duration: root.still ? 0ms : 220ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        for face-idx in 4: Rectangle {
+            property <int> rel: face-idx - root.selected-index;
+            property <bool> is-center: self.rel == 0;
+            property <length> card-w: min(660px, parent.width - 140px);
+            property <length> card-h: 400px;
+
+            x: (parent.width - self.card-w) / 2 + self.rel * (self.card-w + 48px) + root.drag-x;
+            y: self.is-center ? 16px : 34px;
+            width: self.card-w;
+            height: self.card-h;
+            border-radius: 24px;
+            background: face-idx == 3 ? Theme.bg : Theme.surface;
+            border-width: self.is-center ? 2px : 1px;
+            border-color: self.is-center ? Theme.accent.with-alpha(0.85) : Theme.line;
+            opacity: self.is-center ? 1.0 : (abs(self.rel) == 1 ? 0.45 : 0.0);
+            transform-scale: self.is-center ? 1.0 : 0.92;
+
+            animate x {
+                duration: (root.still || root.dragging) ? 0ms : 340ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+            animate y {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+            animate opacity {
+                duration: root.still ? 0ms : 260ms;
+                easing: ease-out;
+            }
+            animate transform-scale {
+                duration: root.still ? 0ms : 320ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            // Live Face 0: Minimal (default)
+            if face-idx == 0: QuackMinimalClock {
+                x: (parent.width - self.width) / 2;
+                y: root.show-date ? 62px : 90px;
+                hours: root.disp-hours;
+                minutes: root.clock-minutes;
+                digit-size: 136px;
+                still: root.still;
+            }
+
+            // Live Face 1: Flip
+            if face-idx == 1: QuackFlipClock {
+                x: (parent.width - self.width) / 2;
+                y: root.show-date ? 46px : 74px;
+                hours: root.disp-hours;
+                minutes: root.clock-minutes;
+                compact-stage: true;
+                still: root.still;
+                gpu-transforms: root.gpu-transforms;
+            }
+
+            // Live Face 2: Analog
+            if face-idx == 2: QuackAnalogClock {
+                x: (parent.width - self.width) / 2;
+                y: root.show-date ? 30px : 52px;
+                dial-size: 224px;
+                hours: root.clock-hours;
+                minutes: root.clock-minutes;
+                still: root.still;
+            }
+
+            // Live Face 3: Night (dim, still)
+            if face-idx == 3: Text {
+                x: 0;
+                y: 88px;
+                width: parent.width;
+                text: root.disp-clock;
+                font-family: "Inter Tnum";
+                font-size: 136px;
+                font-weight: 300;
+                letter-spacing: -3px;
+                color: Theme.night;
+                horizontal-alignment: center;
+            }
+
+            // Optional date line in preview (not shown on dim Night face).
+            if root.show-date && face-idx != 3: Text {
+                x: 24px;
+                y: face-idx == 2 ? 270px : 262px;
+                width: parent.width - 48px;
+                text: root.date-text;
+                font-size: 22px;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            // Face name & subtitle anchored cleanly at bottom of preview card.
+            Text {
+                x: 24px;
+                y: parent.height - 76px;
+                width: parent.width - 48px;
+                text: face-idx == 0 ? "Minimal"
+                    : face-idx == 1 ? "Flip"
+                    : face-idx == 2 ? "Analog" : "Night";
+                font-size: 24px;
+                font-weight: 500;
+                color: face-idx == root.selected-index ? Theme.text : Theme.text-2;
+                horizontal-alignment: center;
+            }
+            Text {
+                x: 24px;
+                y: parent.height - 42px;
+                width: parent.width - 48px;
+                text: face-idx == 0 ? "Quiet Inter light numerals"
+                    : face-idx == 1 ? "Obsidian split-flap tiles"
+                    : face-idx == 2 ? "Precision analog dial"
+                    : "Dim and still for bedtime";
+                font-size: 16px;
+                color: Theme.text-3;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    // Interactive pagination dots (48x48px touch targets around crisp 10px pills).
+    HorizontalLayout {
+        x: (parent.width - self.preferred-width) / 2;
+        y: root.body-y + 433px;
+        width: self.preferred-width;
+        height: 48px;
+        spacing: 2px;
+
+        for dot-idx in 4: Rectangle {
+            width: root.selected-index == dot-idx ? 48px : 36px;
+            height: 48px;
+            animate width {
+                duration: root.still ? 0ms : 220ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 19px;
+                width: root.selected-index == dot-idx ? 28px : 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: root.selected-index == dot-idx ? Theme.accent : Theme.surface-3;
+                animate width {
+                    duration: root.still ? 0ms : 220ms;
+                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                }
+                animate background {
+                    duration: root.still ? 0ms : 180ms;
+                    easing: ease-out;
+                }
+            }
+            TouchArea {
+                enabled: root.open;
+                accessible-role: button;
+                accessible-label: dot-idx == 0 ? "Minimal" : dot-idx == 1 ? "Flip" : dot-idx == 2 ? "Analog" : "Night";
+                clicked => {
+                    Feedback.tap();
+                    root.select-face(dot-idx);
+                }
+            }
+        }
+    }
+
+    // Simple household toggles: Show Date & 24-Hour Time (no nerd toggles).
+    HorizontalLayout {
+        x: (parent.width - self.preferred-width) / 2;
+        y: root.body-y + 498px;
+        width: self.preferred-width;
+        height: 56px;
+        spacing: 16px;
+
+        // Toggle 1: Show Date
+        Rectangle {
+            width: 224px;
+            height: 56px;
+            border-radius: 12px;
+            transform-scale: date-toggle-touch.pressed ? 0.96 : 1.0;
+            background: root.show-date
+                ? (date-toggle-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+                : (date-toggle-touch.pressed ? Theme.surface-3 : Theme.surface-2);
+            border-width: 0px;
+
+            animate transform-scale { duration: root.still ? 0ms : 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+                alignment: center;
+
+                Rectangle {
+                    width: 10px;
+                    height: 56px;
+                    Rectangle {
+                        x: 0;
+                        y: 23px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: root.show-date ? Theme.on-accent : Theme.text-3;
+                    }
+                }
+                Text {
+                    text: root.show-date ? "Date · On" : "Date · Off";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: root.show-date ? Theme.on-accent : Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
+
+            date-toggle-touch := TouchArea {
+                enabled: root.open;
+                clicked => {
+                    Feedback.tap();
+                    root.show-date = !root.show-date;
+                    root.show-date-changed(root.show-date);
+                }
+            }
+        }
+
+        // Toggle 2: 24-Hour Time
+        Rectangle {
+            width: 224px;
+            height: 56px;
+            border-radius: 12px;
+            transform-scale: h24-toggle-touch.pressed ? 0.96 : 1.0;
+            background: root.use-24h
+                ? (h24-toggle-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+                : (h24-toggle-touch.pressed ? Theme.surface-3 : Theme.surface-2);
+            border-width: 0px;
+
+            animate transform-scale { duration: root.still ? 0ms : 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: root.still ? 0ms : 180ms; easing: ease-out; }
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+                alignment: center;
+
+                Rectangle {
+                    width: 10px;
+                    height: 56px;
+                    Rectangle {
+                        x: 0;
+                        y: 23px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: root.use-24h ? Theme.on-accent : Theme.text-3;
+                    }
+                }
+                Text {
+                    text: root.use-24h ? "24-Hour · On" : "12-Hour · On";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: root.use-24h ? Theme.on-accent : Theme.text-2;
+                    vertical-alignment: center;
+                }
+            }
+
+            h24-toggle-touch := TouchArea {
+                enabled: root.open;
+                clicked => {
+                    Feedback.tap();
+                    root.use-24h = !root.use-24h;
+                    root.use-24h-changed(root.use-24h);
+                }
+            }
+        }
+    }
+}

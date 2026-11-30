@@ -1,0 +1,1718 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Project Quack full-bleed Sounds overlay, Grid Apps Launcher, Sounds Library, and Character Library.
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackCornerButton, QuackPageHeader, GlassActionButton } from "quack-components.slint";
+
+// Full-bleed 1280x800 Quack Voices (Sounds) overlay.
+// Default playback is ultra-clean: photo, bottom contrast scrim, title + subtitle, optional tiny
+// sparkle badge for AI-generated Packs, and quiet top-right toggle (NO "Recording" badge).
+// Tapping anywhere or pressing the top-right toggle fades in icon-only circular glass controls.
+export component QuackSoundsOverlay inherits Rectangle {
+    in property <image> image;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> generated: false;
+    in property <bool> pinned: false;
+    in property <string> toast;
+    in-out property <bool> controls-visible: false;
+    in property <bool> still: false;
+    callback again();
+    callback different();
+    callback pin-toggled();
+    callback stop();
+    callback back();
+
+    property <bool> show-subtitle: root.subtitle != ""
+        && root.subtitle != "take-1"
+        && root.subtitle != "take-2"
+        && root.subtitle != "take-3";
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+    clip: true;
+
+    // Auto-hide revealed glass action controls after 4s of inactivity so artwork stays uncluttered.
+    controls-hide-timer := Timer {
+        interval: 4000ms;
+        running: root.controls-visible;
+        triggered => {
+            root.controls-visible = false;
+        }
+    }
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.image;
+        image-fit: cover;
+    }
+
+    // Subtle top vignette so top-corner icons remain legible over bright skies/water.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 168px;
+        background: @linear-gradient(180deg, #00000066 0%, #00000000 100%);
+    }
+
+    // Smooth dark bottom contrast scrim for high-contrast lower-left typography.
+    Rectangle {
+        x: 0;
+        y: parent.height - 460px;
+        width: parent.width;
+        height: 460px;
+        background: @linear-gradient(180deg, #00000000 0%, #00000038 34%, #000000ba 74%, #000000eb 100%);
+    }
+
+    // Tap anywhere on the full-bleed photo to toggle icon-only circular controls.
+    TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.controls-visible = !root.controls-visible;
+        }
+    }
+
+    // Crisp top-left circular glass Back button (always 1-tap reachable; exact 52px matching sliders).
+    back-wrap := Rectangle {
+        x: 22px;
+        y: 18px;
+        width: 64px;
+        height: 64px;
+        opacity: root.controls-visible ? 1.0 : 0.78;
+        animate opacity {
+            duration: root.still ? 0ms : 240ms;
+            easing: ease-out;
+        }
+
+        QuackCornerButton {
+            x: 0;
+            y: 0;
+            circle-size: 52px;
+            icon-size: 24px;
+            icon: QuackIcons.arrow-left;
+            glass: true;
+            enabled-touch: true;
+            clicked => {
+                Feedback.back();
+                root.back();
+            }
+        }
+    }
+
+    // Tiny subtle circular AI-generated sparkle badge (ONLY when generated == true; NO "Recording" badge).
+    if root.generated: Rectangle {
+        x: parent.width - 144px;
+        y: 28px;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: #0a0c11a8;
+        border-width: 1.5px;
+        border-color: Theme.accent.with-alpha(0.6);
+
+        Icon {
+            x: 11px;
+            y: 11px;
+            width: 22px;
+            height: 22px;
+            source: QuackIcons.sparkle;
+            color: Theme.accent;
+        }
+    }
+
+    // Consistent quiet top-right corner toggle button.
+    QuackCornerButton {
+        x: parent.width - 86px;
+        y: 18px;
+        icon: QuackIcons.sliders;
+        glass: true;
+        active: root.controls-visible;
+        opacity: root.controls-visible ? 1.0 : 0.78;
+        clicked => {
+            root.controls-visible = !root.controls-visible;
+        }
+    }
+
+    // Lower-left title, optional subtitle (collapsed cleanly when empty), and optional toast pill.
+    Rectangle {
+        x: 44px;
+        y: parent.height - 36px - 196px;
+        width: min(820px, parent.width - (root.controls-visible ? 328px : 88px));
+        height: 196px;
+
+        VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 8px;
+            alignment: end;
+
+            Text {
+                width: parent.width;
+                text: root.title;
+                font-size: 54px;
+                font-weight: 500;
+                letter-spacing: -1px;
+                color: #ffffff;
+                overflow: elide;
+            }
+
+            if root.show-subtitle: Text {
+                width: parent.width;
+                text: root.subtitle;
+                font-size: 24px;
+                color: #efe9dfcc;
+                overflow: elide;
+            }
+
+            if root.toast != "": Rectangle {
+                width: toast-row.preferred-width;
+                height: 40px;
+                border-radius: 20px;
+                background: #03050dc4;
+                border-width: 1.5px;
+                border-color: Theme.accent.with-alpha(0.6);
+
+                toast-row := HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Rectangle {
+                        width: 16px;
+                        height: 40px;
+                        Icon {
+                            x: 0;
+                            y: 12px;
+                            width: 16px;
+                            height: 16px;
+                            source: QuackIcons.sparkle;
+                            color: Theme.accent;
+                        }
+                    }
+
+                    Text {
+                        text: root.toast;
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Lower-right row of 3 circular glass icon-only buttons: opaque slide-in/out (zero parent-opacity ghosting).
+    controls-row := Rectangle {
+        x: parent.width - 36px - 248px;
+        y: root.controls-visible ? parent.height - 36px - 76px : parent.height + 24px;
+        width: 248px;
+        height: 76px;
+        visible: self.y < parent.height;
+
+        animate y {
+            duration: root.still ? 0ms : 220ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        // 1. Dice — Different
+        different-button := GlassActionButton {
+            accessible-role: button;
+            accessible-label: "Different";
+            x: 0;
+            y: 4px;
+            diameter: 68px;
+            icon-size: 30px;
+            icon: QuackIcons.dice;
+            fill-color: #0a0c11b8;
+            ring-color: Theme.text.with-alpha(0.24);
+            icon-color: Theme.text;
+            still: root.still;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                controls-hide-timer.running = false;
+                controls-hide-timer.running = true;
+                root.different();
+            }
+        }
+
+        // 2. Replay — Again (solid accent primary glass action)
+        GlassActionButton {
+            x: 86px;
+            y: 0;
+            diameter: 76px;
+            icon-size: 34px;
+            icon: QuackIcons.replay;
+            fill-color: Theme.accent;
+            ring-color: Theme.accent;
+            ring-width: 0px;
+            icon-color: Theme.on-accent;
+            still: root.still;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                controls-hide-timer.running = false;
+                controls-hide-timer.running = true;
+                root.again();
+            }
+        }
+
+        // 3. Pin — Pin/Unpin sound pack
+        GlassActionButton {
+            x: 180px;
+            y: 4px;
+            diameter: 68px;
+            icon-size: 28px;
+            icon: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+            fill-color: root.pinned ? Theme.accent : #0a0c11b8;
+            ring-color: root.pinned ? Theme.accent : Theme.text.with-alpha(0.24);
+            ring-width: root.pinned ? 0px : 1.5px;
+            icon-color: root.pinned ? Theme.on-accent : Theme.text;
+            still: root.still;
+            enabled-touch: root.controls-visible;
+            clicked => {
+                controls-hide-timer.running = false;
+                controls-hide-timer.running = true;
+                root.pin-toggled();
+            }
+        }
+    }
+}
+
+// Helper tile for the bounded Grid Apps launcher.
+component GridAppTile inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> still: false;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    width: 280px;
+    height: 184px;
+    border-radius: 16px;
+    transform-scale: touch.pressed ? 0.96 : 1.0;
+    background: touch.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: 0px;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    Icon {
+        x: (parent.width - 44px) / 2;
+        y: 42px;
+        width: 44px;
+        height: 44px;
+        source: root.icon;
+        color: Theme.text;
+    }
+
+    Text {
+        x: 16px;
+        y: 112px;
+        width: parent.width - 32px;
+        text: root.label;
+        font-size: 24px;
+        font-weight: 500;
+        color: Theme.text;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Bounded Grid-Only Apps Launcher (pure #000000 canvas, NEVER shows character).
+// Strictly capped to 3×3 tiles in landscape (876×588px centered) and 2×5 tiles in portrait
+// (554×992px centered) so all apps fit cleanly within safe stage bounds in both orientations.
+export component QuackAppsLauncher inherits Rectangle {
+    in-out property <string> layout-mode: "grid";
+    in-out property <int> focus-index: 0;
+    in property <bool> ha-configured: true;
+    in property <bool> cameras-available: false;
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback layout-changed(string);
+    callback app-opened(string);
+    callback back();
+    callback sounds-clicked();
+    callback talk-clicked();
+
+    property <bool> portrait: root.width < root.height;
+    property <length> tile-w: root.portrait ? 268px : 280px;
+    property <length> tile-h: 184px;
+    property <length> tile-gap: 18px;
+    property <int> max-cols: root.portrait ? 2 : 3;
+    property <length> grid-max-w: root.max-cols * root.tile-w + (root.max-cols - 1) * root.tile-gap;
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+
+    QuackPageHeader {
+        title: "Apps";
+        still: root.still;
+        back => { root.back(); }
+    }
+
+    // ---- Bounded Centered Multi-Row Grid (Landscape: 3×3 · Portrait: 2×≤5) ----
+    Rectangle {
+        x: (parent.width - min(root.grid-max-w, parent.width - 80px)) / 2;
+        y: 104px;
+        width: min(root.grid-max-w, parent.width - 80px);
+        height: parent.height - 136px;
+        clip: true;
+
+        // Landscape: 3 columns × 3 rows centered inside 1280×800 safe stage.
+        if !root.portrait: VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: root.tile-gap;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.sounds-note;
+                    label: "Sounds";
+                    clicked => { root.app-opened("sounds"); }
+                }
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.weather;
+                    label: "Weather";
+                    clicked => { root.app-opened("weather"); }
+                }
+
+                if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.home-house;
+                    label: "Home";
+                    clicked => { root.app-opened("home"); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.youtube-play;
+                    label: "YouTube";
+                    clicked => { root.app-opened("youtube"); }
+                }
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.dice;
+                    label: "Games";
+                    clicked => { root.app-opened("play"); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.photos-frame;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
+                }
+
+                if root.cameras-available: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.rtsp-cam;
+                    label: "Cameras";
+                    clicked => { root.app-opened("cameras"); }
+                }
+
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+        }
+
+        // Portrait: 2 columns × ≤5 rows (5×184 + 4×18 = 992px <= 1144px safe stage).
+        if root.portrait: VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: root.tile-gap;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.sounds-note;
+                    label: "Sounds";
+                    clicked => { root.app-opened("sounds"); }
+                }
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.weather;
+                    label: "Weather";
+                    clicked => { root.app-opened("weather"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.home-house;
+                    label: "Home";
+                    clicked => { root.app-opened("home"); }
+                }
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.youtube-play;
+                    label: "YouTube";
+                    clicked => { root.app-opened("youtube"); }
+                }
+                if !root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.airplay;
+                    label: "AirPlay";
+                    clicked => { root.app-opened("airplay"); }
+                }
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.dice;
+                    label: "Games";
+                    clicked => { root.app-opened("play"); }
+                }
+                if !root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.photos-frame;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                if root.ha-configured: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.photos-frame;
+                    label: "Photos";
+                    clicked => { root.app-opened("photos"); }
+                }
+                if root.cameras-available: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.rtsp-cam;
+                    label: "Cameras";
+                    clicked => { root.app-opened("cameras"); }
+                }
+                if !root.ha-configured || !root.cameras-available: GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+            if root.ha-configured && root.cameras-available: HorizontalLayout {
+                spacing: root.tile-gap;
+                alignment: center;
+                GridAppTile {
+                    width: root.tile-w;
+                    height: root.tile-h;
+                    still: root.still;
+                    icon: QuackIcons.settings-cog;
+                    label: "Settings";
+                    clicked => { root.app-opened("settings"); }
+                }
+            }
+        }
+    }
+}
+
+// One Pack tile in the Quack Voices Grid Library (320x200 thumbnail only — zero full-res RAM decode).
+export struct SoundPackTile {
+    id: string,
+    title: string,
+    subtitle: string,
+    thumb: image,
+    pinned: bool,
+    generated: bool,
+    generating: bool,
+    stage: string,
+    progress: float,
+    just-settled: bool,
+}
+
+// Single 16:10 obsidian card in the Quack Voices Grid Library (supports reactive in-place
+// generating state -> 60 fps crossfade morph into the real thumbnail card).
+component SoundLibraryCard inherits Rectangle {
+    in property <SoundPackTile> pack;
+    in property <bool> still: false;
+    callback opened(string);
+    callback pin-toggled(string);
+
+    property <float> pct: clamp(root.pack.progress, 0.06, 0.999);
+
+    width: 356px;
+    height: 222px;
+    border-radius: 22px;
+    transform-scale: tile-touch.pressed ? 0.96 : 1.0;
+    background: Theme.surface;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    // Inner clipped media plate (smoothly fades in at 60 fps when generating -> false).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 21px;
+        background: Theme.surface;
+        clip: true;
+        opacity: root.pack.generating ? 0.0 : 1.0;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.pack.thumb;
+            image-fit: cover;
+        }
+
+        // Subtle top vignette for top-corner badge / pin legibility.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 68px;
+            background: @linear-gradient(180deg, #00000066 0%, #00000000 100%);
+        }
+
+        // Smooth bottom dark scrim for high-contrast lower-left typography.
+        Rectangle {
+            x: 0;
+            y: parent.height - 118px;
+            width: parent.width;
+            height: 118px;
+            background: @linear-gradient(180deg, #00000000 0%, #00000080 42%, #000000eb 100%);
+        }
+
+        // Tap anywhere on the card body to open full-bleed 1280x800 Quack Voices offline.
+        tile-touch := TouchArea {
+            enabled: !root.pack.generating;
+            clicked => {
+                Feedback.tap();
+                root.opened(root.pack.id);
+            }
+        }
+
+        // Tiny subtle sparkle badge ONLY on AI-generated Packs (NO "Recording" badge).
+        if root.pack.generated: Rectangle {
+            x: 12px;
+            y: 12px;
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: #0a0c11b8;
+            border-width: 1.5px;
+            border-color: Theme.accent.with-alpha(0.65);
+
+            Icon {
+                x: 9px;
+                y: 9px;
+                width: 16px;
+                height: 16px;
+                source: QuackIcons.sparkle;
+                color: Theme.accent;
+            }
+        }
+
+        // Clean circular Pin toggle (solid accent when pinned, dark glass when unpinned).
+        Rectangle {
+            x: parent.width - 54px;
+            y: 4px;
+            width: 50px;
+            height: 50px;
+
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 38px;
+                height: 38px;
+                border-radius: 19px;
+                background: root.pack.pinned
+                    ? (pin-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+                    : (pin-touch.pressed ? #1a1e28d0 : #0a0c11b8);
+                border-width: root.pack.pinned ? 0px : 1.5px;
+                border-color: Theme.text.with-alpha(0.22);
+
+                Icon {
+                    x: 10px;
+                    y: 10px;
+                    width: 18px;
+                    height: 18px;
+                    source: root.pack.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+                    color: root.pack.pinned ? Theme.on-accent : Theme.text;
+                }
+            }
+
+            pin-touch := TouchArea {
+                enabled: !root.pack.generating;
+                clicked => {
+                    Feedback.tap();
+                    root.pin-toggled(root.pack.id);
+                }
+            }
+        }
+
+        // Lower-left crisp ivory title + muted multilingual subtitle.
+        Text {
+            x: 16px;
+            y: root.pack.subtitle != "" ? parent.height - 64px : parent.height - 44px;
+            width: parent.width - 32px;
+            text: root.pack.title;
+            font-size: 24px;
+            font-weight: 500;
+            color: #ffffff;
+            overflow: elide;
+        }
+        if root.pack.subtitle != "": Text {
+            x: 16px;
+            y: parent.height - 34px;
+            width: parent.width - 32px;
+            text: root.pack.subtitle;
+            font-size: 16px;
+            color: #efe9dfcc;
+            overflow: elide;
+        }
+    }
+
+    // Reactive in-place generating card overlay (quiet obsidian + circular progress arc + live stage + 2px edge).
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 21px;
+        background: Theme.surface;
+        opacity: root.pack.generating ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        // Centered quiet circular progress arc.
+        Rectangle {
+            x: (parent.width - 52px) / 2;
+            y: 44px;
+            width: 52px;
+            height: 52px;
+            border-radius: 26px;
+            background: Theme.surface-2;
+            border-width: 2px;
+            border-color: Theme.line;
+
+            Path {
+                x: 0;
+                y: 0;
+                width: 52px;
+                height: 52px;
+                viewbox-width: 52;
+                viewbox-height: 52;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 2.5px;
+                commands: "M 26 2 A 24 24 0 " + (root.pct > 0.5 ? "1" : "0") + " 1 "
+                    + (26 + 24 * sin(360deg * root.pct)) + " "
+                    + (26 - 24 * cos(360deg * root.pct));
+            }
+
+            Icon {
+                x: 17px;
+                y: 17px;
+                width: 18px;
+                height: 18px;
+                source: QuackIcons.sparkle;
+                color: Theme.accent;
+            }
+        }
+
+        Text {
+            x: 20px;
+            y: 114px;
+            width: parent.width - 40px;
+            text: root.pack.title;
+            font-size: 22px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 20px;
+            y: 146px;
+            width: parent.width - 40px;
+            text: root.pack.stage != "" ? root.pack.stage : "Creating…";
+            font-size: 17px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+
+        // Neatly inset 2px lower progress edge (zero corner bleed).
+        Rectangle {
+            x: 22px;
+            y: parent.height - 6px;
+            width: parent.width - 44px;
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.line;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: max(4px, parent.width * clamp(root.pack.progress, 0.0, 1.0));
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.accent;
+            }
+        }
+    }
+
+    // Anti-aliased outer corner mask so software + GPU renderers both clip bright thumbnails cleanly.
+    Icon {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        source: QuackIcons.card-mask-sound;
+        color: #000000;
+    }
+
+    // Crisp outer border ring drawn above clipped media (accent hairline on pinned or just-settled).
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 22px;
+        border-width: (root.pack.pinned || root.pack.just-settled) ? 1.5px : 1px;
+        border-color: root.pack.just-settled ? Theme.accent
+            : root.pack.pinned ? Theme.accent.with-alpha(0.7) : Theme.line;
+        animate border-color {
+            duration: root.still ? 0ms : 320ms;
+            easing: ease-out;
+        }
+    }
+}
+
+// Quack Voices Grid Library (pure #000000, NEVER shows character, 320x200 thumbnails only).
+export component QuackSoundsLibrary inherits Rectangle {
+    in property <[SoundPackTile]> packs: [];
+    in-out property <length> scroll-y: 0px;
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback pack-opened(string);
+    callback pin-toggled(string);
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    property <bool> portrait: root.width < root.height;
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <length> grid-x: root.portrait ? 34px : 82px;
+    property <length> grid-w: root.width - root.grid-x * 2;
+    property <length> card-gap: root.portrait ? 20px : 24px;
+    property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+
+    QuackPageHeader {
+        title: "Sounds";
+        still: root.still;
+        back => { root.back(); }
+    }
+
+    // 3-column (landscape) or 2-column (portrait) 16:10 visual grid (reclaimed full height).
+    Flickable {
+        x: root.grid-x;
+        y: 102px;
+        width: root.grid-w;
+        height: root.height - 126px;
+        content-height: max(self.height, ceil(root.packs.length / root.grid-cols) * (222px + root.card-gap) - root.card-gap);
+        viewport-y <=> root.scroll-y;
+
+        for p[i] in root.packs: SoundLibraryCard {
+            width: root.card-w;
+            x: mod(i, root.grid-cols) * (root.card-w + root.card-gap);
+            y: floor(i / root.grid-cols) * (222px + root.card-gap);
+            pack: p;
+            still: root.still;
+            opened(id) => {
+                root.pack-opened(id);
+            }
+            pin-toggled(id) => {
+                root.pin-toggled(id);
+            }
+        }
+    }
+}
+
+// One installed character Pack tile in the Character Library (compact portrait thumbnail only).
+export struct CharacterTile {
+    family-group-included: bool,
+    depth-index: int,
+    height-cm: int,
+    height-min-cm: int,
+    height-max-cm: int,
+    id: string,
+    name: string,
+    bg: color,
+    thumb: image,
+    active: bool,
+    is-lead: bool,
+    voice-name: string,
+    enabled: bool,
+    generating: bool,
+    stage: string,
+    progress: float,
+    just-settled: bool,
+}
+
+// Single clean 1-tap portrait card in the Character Library grid:
+// - Upper portrait plate with small active corner dot and 48x48 `...` edit button.
+// - Lower title + simple status (`On stage` / `When home` / `Off`).
+// - Tapping the card directly toggles/cycles the character on stage; tapping `...` or
+//   long-pressing opens the Layer / Height detail sheet.
+component CharacterLibraryCard inherits Rectangle {
+    in property <CharacterTile> item;
+    in property <bool> presence-auto-sync: true;
+    in property <bool> still: false;
+    callback selected(string);
+    callback enabled-toggled(string, bool);
+    callback family-group-toggled(string, bool);
+    callback edit-requested(string);
+
+    property <float> pct: clamp(root.item.progress, 0.06, 0.999);
+    // Presence mode 3-state: 0 = Off, 1 = When Home, 2 = Always On.
+    property <int> presence-state: !root.item.enabled ? 0
+        : root.item.family-group-included ? 2 : 1;
+    // Manual mode On/Off: exact single source of truth from Rust custom_family_group.
+    property <bool> manual-on: root.item.family-group-included;
+    property <bool> card-lit: root.presence-auto-sync ? root.item.enabled : root.manual-on;
+    property <bool> long-pressed-fired: false;
+
+    width: 204px;
+    height: 316px;
+    border-radius: 16px;
+    transform-scale: card-touch.pressed ? 0.96 : 1.0;
+    background: root.item.generating ? Theme.surface
+        : (card-touch.pressed ? Theme.surface-3 : (root.card-lit ? Theme.surface-2 : Theme.surface));
+    border-width: 0px;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate background {
+        duration: root.still ? 0ms : 160ms;
+        easing: ease-out;
+    }
+
+    long-press-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (!root.item.generating && card-touch.pressed) {
+                root.long-pressed-fired = true;
+                Feedback.tap();
+                root.edit-requested(root.item.id);
+            }
+        }
+    }
+
+    // Face-free clipped portrait plate matching the character's declared background.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 244px;
+        border-radius: 16px;
+        background: root.item.bg;
+        clip: true;
+        opacity: root.item.generating ? 0.0 : 1.0;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        Image {
+            x: 0;
+            y: 6px;
+            width: parent.width;
+            height: parent.height - 6px;
+            source: root.item.thumb;
+            image-fit: contain;
+            opacity: root.card-lit ? 1.0 : 0.38;
+        }
+
+        // Small corner Main Voice lead dot (top-left, strictly one character).
+        if root.item.is-lead: Rectangle {
+            x: 12px;
+            y: 12px;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.accent;
+        }
+    }
+
+    // Clean lower metadata: 21px name + simple status (`On stage` / `When home` / `Off` + `Main`).
+    if !root.item.generating: Text {
+        x: 14px;
+        y: 254px;
+        width: parent.width - 28px;
+        text: root.item.name;
+        font-size: 21px;
+        font-weight: 500;
+        color: root.card-lit || root.item.is-lead ? Theme.text : Theme.text-2;
+        overflow: elide;
+    }
+
+    if !root.item.generating: Text {
+        x: 14px;
+        y: 284px;
+        width: parent.width - 28px;
+        text: root.presence-auto-sync
+            ? (root.presence-state == 2
+                ? (root.item.is-lead ? "On stage · Main" : "On stage")
+                : root.presence-state == 1
+                    ? (root.item.is-lead ? "When home · Main" : "When home")
+                    : (root.item.is-lead ? "Main voice" : "Off"))
+            : (root.manual-on
+                ? (root.item.is-lead ? "On stage · Main" : "On stage")
+                : (root.item.is-lead ? "Main voice" : "Off"));
+        font-size: 15px;
+        font-weight: 500;
+        color: root.item.is-lead ? Theme.accent : (root.card-lit ? Theme.text-2 : Theme.text-3);
+        overflow: elide;
+    }
+
+    // Whole card tap toggles/cycles the character on stage (declared before corner edit touch).
+    card-touch := TouchArea {
+        enabled: !root.item.generating;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.long-pressed-fired = false;
+                long-press-timer.running = true;
+            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                long-press-timer.running = false;
+            }
+        }
+        clicked => {
+            long-press-timer.running = false;
+            if (root.long-pressed-fired) {
+                root.long-pressed-fired = false;
+            } else {
+                Feedback.tap();
+                if (root.presence-auto-sync) {
+                    if (root.presence-state == 0) {
+                        root.enabled-toggled(root.item.id, true);
+                        if (root.item.family-group-included) {
+                            root.family-group-toggled(root.item.id, false);
+                        }
+                    } else if (root.presence-state == 1) {
+                        root.family-group-toggled(root.item.id, true);
+                    } else {
+                        root.family-group-toggled(root.item.id, false);
+                        root.enabled-toggled(root.item.id, false);
+                    }
+                } else {
+                    root.family-group-toggled(root.item.id, !root.manual-on);
+                }
+            }
+        }
+    }
+
+    // Top-right 48x48 `...` edit corner button (opens Layer & Height detail sheet).
+    if !root.item.generating: Rectangle {
+        x: parent.width - 48px;
+        y: 0px;
+        width: 48px;
+        height: 48px;
+
+        Rectangle {
+            x: 8px;
+            y: 8px;
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            background: edit-touch.pressed ? Theme.surface-3 : #0a0c11a8;
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "···";
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        edit-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: "Edit " + root.item.name;
+            clicked => {
+                Feedback.tap();
+                root.edit-requested(root.item.id);
+            }
+        }
+    }
+
+    // Reactive in-place generating card overlay (quiet surface + circular progress arc + live stage).
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 16px;
+        background: Theme.surface;
+        opacity: root.item.generating ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity {
+            duration: root.still ? 0ms : 320ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        Rectangle {
+            x: (parent.width - 56px) / 2;
+            y: 56px;
+            width: 56px;
+            height: 56px;
+            border-radius: 28px;
+            background: Theme.surface-2;
+            border-width: 2px;
+            border-color: Theme.line;
+
+            Path {
+                x: 0;
+                y: 0;
+                width: 56px;
+                height: 56px;
+                viewbox-width: 56;
+                viewbox-height: 56;
+                fill: transparent;
+                stroke: Theme.accent;
+                stroke-width: 2.5px;
+                commands: "M 28 2 A 26 26 0 " + (root.pct > 0.5 ? "1" : "0") + " 1 "
+                    + (28 + 26 * sin(360deg * root.pct)) + " "
+                    + (28 - 26 * cos(360deg * root.pct));
+            }
+
+            Icon {
+                x: 19px;
+                y: 19px;
+                width: 18px;
+                height: 18px;
+                source: QuackIcons.sparkle;
+                color: Theme.accent;
+            }
+        }
+
+        Text {
+            x: 14px;
+            y: 134px;
+            width: parent.width - 28px;
+            text: root.item.name;
+            font-size: 21px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 14px;
+            y: 166px;
+            width: parent.width - 28px;
+            text: root.item.stage != "" ? root.item.stage : "Creating…";
+            font-size: 16px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: 20px;
+            y: parent.height - 8px;
+            width: parent.width - 40px;
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.line;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: max(4px, parent.width * clamp(root.item.progress, 0.0, 1.0));
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.accent;
+            }
+        }
+    }
+}
+
+// Character Library (pure #000000, character stage OFF, compact portrait thumbnails + detail sheet).
+export component QuackCharacterLibrary inherits Rectangle {
+    in property <[CharacterTile]> characters: [];
+    // Only the cards go away when hidden. The Flickable keeps its scroll position.
+    in property <bool> mount-cards: true;
+    in property <bool> presence-auto-sync: true;
+    in property <string> ready-text: "";
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback character-selected(string);
+    callback character-lead-selected(string);
+    callback character-enabled-toggled(string, bool);
+    callback family-group-toggled(string, bool);
+    callback character-depth-move(string, int);
+    callback character-height-changed(string, int);
+    callback presence-auto-sync-changed(bool);
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    property <bool> portrait: root.width < root.height;
+    property <int> grid-cols: root.portrait ? 3 : 5;
+    property <string> editing-id: "";
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+
+    QuackPageHeader {
+        title: "Characters";
+        still: root.still;
+        back => { root.back(); }
+
+        // Top-right 10px mode toggle between Auto Home Presence and Manual Multi-Select.
+        Rectangle {
+            width: mode-txt.preferred-width + 32px;
+            height: 44px;
+            border-radius: 10px;
+            background: mode-touch.pressed
+                ? (root.presence-auto-sync ? Theme.surface-3 : Theme.accent.darker(0.12))
+                : (root.presence-auto-sync ? Theme.surface-2 : Theme.accent);
+            border-width: 0px;
+
+            mode-txt := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.presence-auto-sync ? "Auto · Home" : "Multi-Select";
+                font-size: 16px;
+                font-weight: 500;
+                color: root.presence-auto-sync ? Theme.text : Theme.on-accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            mode-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.presence-auto-sync-changed(!root.presence-auto-sync);
+                }
+            }
+        }
+    }
+
+    // Optional subtle ready pill when a background character.create Pack finishes.
+    if root.ready-text != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 92px;
+        width: ready-row.preferred-width;
+        height: 38px;
+        border-radius: 12px;
+        background: Theme.surface-2;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        ready-row := HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 16px;
+            spacing: 8px;
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 38px;
+                Icon {
+                    x: 0;
+                    y: 11px;
+                    width: 16px;
+                    height: 16px;
+                    source: QuackIcons.sparkle;
+                    color: Theme.accent;
+                }
+            }
+
+            Text {
+                text: root.ready-text;
+                font-size: 18px;
+                font-weight: 500;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Responsive scrollable 5-column (landscape) or 3-column (portrait) portrait card grid.
+    Rectangle {
+        x: root.portrait ? 74px : 90px;
+        y: root.ready-text != "" ? 140px : 104px;
+        width: root.width - self.x * 2;
+        height: root.height - self.y - 24px;
+        clip: true;
+
+        char-grid := Flickable {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            content-height: max(self.height, ceil(root.characters.length / root.grid-cols) * 336px - 20px);
+
+            property <length> single-row-y: root.characters.length <= root.grid-cols ? (self.height - 316px) / 2 : 0px;
+            property <length> row-offset-x: root.characters.length < root.grid-cols
+                ? (self.width - (root.characters.length * 204px + max(0, root.characters.length - 1) * 20px)) / 2
+                : 0px;
+
+            for c[i] in (root.mount-cards ? root.characters : []): CharacterLibraryCard {
+                x: char-grid.row-offset-x + mod(i, root.grid-cols) * (204px + 20px);
+                y: char-grid.single-row-y + floor(i / root.grid-cols) * (316px + 20px);
+                item: c;
+                presence-auto-sync: root.presence-auto-sync;
+                still: root.still;
+                selected(id) => {
+                    root.character-selected(id);
+                }
+                family-group-toggled(id, included) => {
+                    root.family-group-toggled(id, included);
+                }
+                enabled-toggled(id, en) => {
+                    root.character-enabled-toggled(id, en);
+                }
+                edit-requested(id) => {
+                    root.editing-id = id;
+                }
+            }
+        }
+    }
+
+    // Inline Detail Sheet for Layer (Back / Front) & Height (- / +) controls.
+    if root.editing-id != "": Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.scrim;
+
+        TouchArea {
+            accessible-role: button;
+            accessible-label: "Close character editor";
+            clicked => {
+                Feedback.back();
+                root.editing-id = "";
+            }
+        }
+
+        for c in root.characters: Rectangle {
+            visible: c.id == root.editing-id;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(460px, parent.width - 48px);
+            height: 454px;
+            border-radius: 20px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            // Swallow clicks inside the sheet.
+            TouchArea {}
+
+            Text {
+                x: 24px;
+                y: 22px;
+                width: parent.width - 136px;
+                height: 44px;
+                text: c.name;
+                font-size: 26px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                x: parent.width - 24px - 88px;
+                y: 22px;
+                width: 88px;
+                height: 44px;
+                border-radius: 10px;
+                background: sheet-done-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Done";
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Theme.on-accent;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                sheet-done-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Done";
+                    clicked => {
+                        Feedback.tap();
+                        root.editing-id = "";
+                    }
+                }
+            }
+
+            // Main Voice Lead section (Dedicated Assistant Lead in Group & Solo mode)
+            Text {
+                x: 24px;
+                y: 86px;
+                text: "MAIN VOICE";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 1.2px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: parent.width - 24px - self.preferred-width;
+                y: 86px;
+                text: c.voice-name != "" ? c.voice-name : "Default";
+                font-size: 14px;
+                color: c.is-lead ? Theme.accent : Theme.text-2;
+            }
+
+            Rectangle {
+                x: 24px;
+                y: 114px;
+                width: parent.width - 48px;
+                height: 56px;
+                border-radius: 12px;
+                background: lead-touch.pressed
+                    ? (c.is-lead ? Theme.accent.darker(0.12) : Theme.surface-3)
+                    : (c.is-lead ? Theme.accent : Theme.surface-2);
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: c.is-lead ? "Main voice · Active" : "Set as main voice";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: c.is-lead ? Theme.on-accent : Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                lead-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: c.is-lead ? "Main voice active" : "Set as main voice";
+                    enabled: !c.is-lead;
+                    clicked => {
+                        Feedback.tap();
+                        root.character-lead-selected(c.id);
+                    }
+                }
+            }
+
+            // Layer section
+            Text {
+                x: 24px;
+                y: 192px;
+                text: "LAYER";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 1.2px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: parent.width - 24px - self.preferred-width;
+                y: 192px;
+                text: "Order " + (c.depth-index + 1);
+                font-family: "Inter Tnum";
+                font-size: 14px;
+                color: Theme.text-2;
+            }
+
+            HorizontalLayout {
+                x: 24px;
+                y: 220px;
+                width: parent.width - 48px;
+                height: 56px;
+                spacing: 12px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 56px;
+                    border-radius: 12px;
+                    background: back-layer-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Back";
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    back-layer-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Move character backward";
+                        clicked => {
+                            Feedback.tap();
+                            root.character-depth-move(c.id, max(0, c.depth-index - 1));
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 56px;
+                    border-radius: 12px;
+                    background: front-layer-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Front";
+                        font-size: 20px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    front-layer-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Move character forward";
+                        clicked => {
+                            Feedback.tap();
+                            root.character-depth-move(c.id, c.depth-index + 1);
+                        }
+                    }
+                }
+            }
+
+            // Height section
+            Text {
+                x: 24px;
+                y: 298px;
+                text: "HEIGHT";
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 1.2px;
+                color: Theme.text-3;
+            }
+            Text {
+                x: parent.width - 24px - self.preferred-width;
+                y: 294px;
+                text: (c.height-cm > 0 ? c.height-cm : 170) + " cm";
+                font-family: "Inter Tnum";
+                font-size: 20px;
+                font-weight: 600;
+                color: Theme.text;
+            }
+
+            HorizontalLayout {
+                x: 24px;
+                y: 328px;
+                width: parent.width - 48px;
+                height: 56px;
+                spacing: 12px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 56px;
+                    border-radius: 12px;
+                    background: dec-h-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "−";
+                        font-size: 28px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    dec-h-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Decrease character height";
+                        clicked => {
+                            Feedback.tap();
+                            root.character-height-changed(c.id, max(c.height-min-cm > 0 ? c.height-min-cm : 1, (c.height-cm > 0 ? c.height-cm : 170) - 5));
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 56px;
+                    border-radius: 12px;
+                    background: inc-h-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "+";
+                        font-size: 28px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    inc-h-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Increase character height";
+                        clicked => {
+                            Feedback.tap();
+                            root.character-height-changed(c.id, min(c.height-max-cm > 0 ? c.height-max-cm : 999, (c.height-cm > 0 ? c.height-cm : 170) + 5));
+                        }
+                    }
+                }
+            }
+
+            // Secondary button: Set as Primary / Select on Stage
+            Rectangle {
+                x: 24px;
+                y: 398px;
+                width: parent.width - 48px;
+                height: 40px;
+                border-radius: 10px;
+                background: primary-touch.pressed ? Theme.surface-3 : transparent;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: c.active ? "Currently active on stage" : "Set as active character";
+                    font-size: 16px;
+                    font-weight: 500;
+                    color: c.active ? Theme.text-3 : Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                primary-touch := TouchArea {
+                    enabled: !c.active;
+                    clicked => {
+                        Feedback.tap();
+                        root.character-selected(c.id);
+                    }
+                }
+            }
+        }
+    }
+}

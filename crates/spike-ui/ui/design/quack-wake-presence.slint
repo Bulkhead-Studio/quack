@@ -1,0 +1,1271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Project Quack pluggable multilingual Wake Words manager, 3-tap recorder, and Auto Presence setup overlay.
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackPageHeader, QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
+
+// ---- 5. Pluggable Multilingual Wake Words Manager & 3-Tap On-Device Recorder ----
+
+export struct WakeWordRow {
+    id: string,
+    phrase: string,
+    subtitle: string,
+    active: bool,
+    user-recorded: bool,
+    can-add-voice: bool,
+    read-only: bool,
+}
+
+export struct WakePresetRow {
+    language-code: string,
+    language-label: string,
+    phrase: string,
+}
+
+component WakeWordCard inherits Rectangle {
+    in property <WakeWordRow> item;
+    in property <bool> still: false;
+    callback toggled(string, bool);
+    callback add-voice(string);
+    callback deleted(string);
+
+    property <bool> asking-delete: false;
+
+    height: 136px;
+    border-radius: 16px;
+    background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: 0px;
+
+    card-touch := TouchArea {
+        clicked => {
+            root.asking-delete = false;
+            Feedback.tap();
+            root.toggled(root.item.id, !root.item.active);
+        }
+    }
+
+    Text {
+        x: 20px;
+        y: 16px;
+        width: parent.width - 112px;
+        text: root.item.phrase;
+        font-size: 20px;
+        font-weight: 500;
+        color: Theme.text;
+        overflow: elide;
+    }
+
+    Text {
+        x: 20px;
+        y: 44px;
+        width: parent.width - 112px;
+        text: root.item.subtitle;
+        font-size: 14px;
+        color: root.item.active ? Theme.accent : Theme.text-3;
+        overflow: elide;
+    }
+
+    QuackToggleSwitch {
+        x: parent.width - 20px - 56px;
+        y: 22px;
+        checked: root.item.active;
+        still: root.still;
+        toggled(on) => {
+            root.asking-delete = false;
+            root.toggled(root.item.id, on);
+        }
+    }
+
+    if root.item.user-recorded || !root.item.read-only: HorizontalLayout {
+        x: 20px;
+        y: 78px;
+        height: 44px;
+        spacing: 10px;
+        alignment: start;
+
+        if root.item.user-recorded && root.item.can-add-voice: Rectangle {
+            width: add-voice-txt.preferred-width + 28px;
+            height: 44px;
+            border-radius: 10px;
+            background: add-voice-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            add-voice-txt := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "+ Voice";
+                font-size: 16px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            add-voice-touch := TouchArea {
+                clicked => {
+                    root.asking-delete = false;
+                    Feedback.tap();
+                    root.add-voice(root.item.id);
+                }
+            }
+        }
+
+        if !root.item.read-only: Rectangle {
+            width: del-txt.preferred-width + 28px;
+            height: 44px;
+            border-radius: 10px;
+            background: root.asking-delete
+                ? (del-touch.pressed ? Theme.danger.darker(0.12) : Theme.danger)
+                : (del-touch.pressed ? Theme.danger.with-alpha(0.28) : Theme.heat-tint);
+            border-width: 0px;
+
+            del-txt := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.asking-delete ? "Delete?" : "Delete";
+                font-size: 16px;
+                font-weight: root.asking-delete ? 600 : 500;
+                color: root.asking-delete ? Theme.on-accent : Theme.danger;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            del-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    if (root.asking-delete) {
+                        root.asking-delete = false;
+                        root.deleted(root.item.id);
+                    } else {
+                        root.asking-delete = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component QuackWakeWordsPage inherits Rectangle {
+    in property <[WakeWordRow]> items: [];
+    in property <int> active-count: 1;
+    in property <int> max-active: 4;
+    in property <string> sensitivity: "normal";
+    in property <string> toast: "";
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback wake-toggled(string, bool);
+    callback add-voice-clicked(string);
+    callback delete-clicked(string);
+    callback sensitivity-changed(string);
+    callback record-new-clicked();
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    property <int> cols: root.width >= 900px ? 2 : 1;
+    property <length> pad-x: root.width >= 900px ? 48px : 32px;
+    out property <length> record-button-x: root.width - 24px - record-button.width;
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+
+    QuackPageHeader {
+        title: "Wake Words";
+        still: root.still;
+        back => { root.back(); }
+
+        Text {
+            text: root.active-count + " of " + root.max-active + " active";
+            font-size: 15px;
+            font-weight: 500;
+            color: Theme.text-2;
+            vertical-alignment: center;
+        }
+
+        record-button := Rectangle {
+            width: max(156px, rec-btn-txt.preferred-width + 32px);
+            height: 44px;
+            border-radius: 10px;
+            transform-scale: rec-btn-touch.pressed ? 0.96 : 1.0;
+            background: rec-btn-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+            border-width: 0px;
+            animate transform-scale {
+                duration: root.still ? 0ms : 140ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            rec-btn-txt := Text {
+                width: parent.width;
+                height: parent.height;
+                text: "+ Record New";
+                font-size: 18px;
+                font-weight: 600;
+                color: Theme.on-accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            rec-btn-touch := TouchArea {
+                clicked => {
+                    Feedback.tap();
+                    root.record-new-clicked();
+                }
+            }
+        }
+    }
+
+    // Optional calm toast line (e.g. "Up to 4 wake words can be active at once").
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 88px;
+        width: min(parent.width - 120px, toast-txt.preferred-width + 36px);
+        height: 36px;
+        border-radius: 10px;
+        background: Theme.surface-2;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        toast-txt := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.toast;
+            font-size: 15px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // Scrollable fluid 2-column (landscape) / 1-column (portrait) wake-word card grid.
+    wake-flick := Flickable {
+        x: root.pad-x;
+        y: root.toast != "" ? 132px : 100px;
+        width: parent.width - root.pad-x * 2;
+        height: (parent.height - 132px) - self.y;
+        property <length> card-w: (self.width - (root.cols - 1) * 20px) / root.cols;
+        content-height: max(self.height, ceil(root.items.length / root.cols) * 152px - 16px);
+
+        for row[i] in root.items: WakeWordCard {
+            x: mod(i, root.cols) * (wake-flick.card-w + 20px);
+            y: floor(i / root.cols) * 152px;
+            width: wake-flick.card-w;
+            item: row;
+            still: root.still;
+            toggled(id, on) => { root.wake-toggled(id, on); }
+            add-voice(id) => { root.add-voice-clicked(id); }
+            deleted(id) => { root.delete-clicked(id); }
+        }
+    }
+
+    // Bottom Sensitivity bar (reclaimed space, no bottom dock).
+    Rectangle {
+        x: root.pad-x;
+        y: parent.height - 116px;
+        width: parent.width - root.pad-x * 2;
+        height: 92px;
+        border-radius: 16px;
+        background: Theme.surface;
+        border-width: 0px;
+
+        Text {
+            x: 20px;
+            y: 12px;
+            text: "SENSITIVITY";
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: Theme.text-3;
+        }
+        QuackSegmentedBar {
+            x: 20px;
+            y: 38px;
+            width: parent.width - 40px;
+            height: 44px;
+            opt0: "Less";
+            opt1: "Normal";
+            opt2: "More";
+            still: root.still;
+            selected: root.sensitivity == "less" ? 0 : root.sensitivity == "more" ? 2 : 1;
+            picked(i) => {
+                root.sensitivity-changed(i == 0 ? "less" : i == 2 ? "more" : "normal");
+            }
+        }
+    }
+}
+
+export component QuackWakeEnrollOverlay inherits Rectangle {
+    in property <int> step: 1;
+    in property <string> phase: "choose_preset";
+    in property <string> phrase: "Hey Quack";
+    in property <string> status-title: "Choose a wake phrase";
+    in property <string> feedback: "";
+    in property <bool> feedback-error: false;
+    in property <int> takes-done: 0;
+    in property <int> takes-total: 4;
+    in property <int> voice-clusters: 0;
+    in property <bool> can-add-voice: false;
+    in property <int> test-hits: 0;
+    in property <bool> heard-flash: false;
+    in property <bool> can-save: false;
+    in property <int> selected-preset: 0;
+    in property <bool> custom-selected: false;
+    in property <[WakePresetRow]> presets: [];
+    in property <[float]> wave: [0.08, 0.12, 0.2, 0.35, 0.5, 0.7, 0.85, 0.95, 0.9, 0.75, 0.55, 0.4, 0.28, 0.18, 0.12, 0.08];
+    in property <bool> still: false;
+    callback preset-selected(int);
+    callback custom-selected-clicked();
+    callback start-recording();
+    callback add-another-voice();
+    callback re-record();
+    callback save-clicked();
+    callback cancel-clicked();
+
+    width: 100%;
+    height: 100%;
+    background: #000000e6;
+
+    // Swallow taps behind the enrollment modal.
+    TouchArea {}
+
+    modal := Rectangle {
+        width: min(760px, parent.width - 48px);
+        height: 556px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 20px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: root.heard-flash ? Theme.accent : Theme.line;
+        animate border-color { duration: root.still ? 0ms : 200ms; easing: ease-out; }
+
+        // Step eyebrow + close button.
+        Text {
+            x: 32px;
+            y: 26px;
+            text: root.step == 1 ? "STEP 1 OF 3" : root.step == 2 ? "STEP 2 OF 3" : "STEP 3 OF 3";
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: Theme.accent;
+        }
+
+        Rectangle {
+            x: parent.width - 22px - 44px;
+            y: 18px;
+            width: 44px;
+            height: 44px;
+            border-radius: 10px;
+            background: close-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            Icon {
+                x: 11px;
+                y: 11px;
+                width: 22px;
+                height: 22px;
+                source: Icons.close-36;
+                color: Theme.text-2;
+            }
+            close-touch := TouchArea {
+                clicked => {
+                    Feedback.back();
+                    root.cancel-clicked();
+                }
+            }
+        }
+
+        // ---- Step 1: 1-tap localized Quack preset chips + Custom ----
+        if root.step == 1: Rectangle {
+            x: 32px;
+            y: 58px;
+            width: parent.width - 64px;
+            height: parent.height - 86px;
+
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                text: "Record a Wake Word";
+                font-size: 30px;
+                font-weight: 600;
+                color: Theme.text;
+            }
+            Text {
+                x: 0;
+                y: 42px;
+                width: parent.width;
+                text: "Choose a phrase in your language, or record your own";
+                font-size: 15px;
+                color: Theme.text-3;
+            }
+
+            // 2-column preset chips (household's spoken languages + Custom).
+            property <length> chip-w: (self.width - 18px) / 2;
+            for p[i] in root.presets: Rectangle {
+                property <bool> is-picked: !root.custom-selected && root.selected-preset == i;
+                x: mod(i, 2) * (parent.chip-w + 18px);
+                y: 86px + floor(i / 2) * 102px;
+                width: parent.chip-w;
+                height: 86px;
+                border-radius: 14px;
+                background: is-picked ? Theme.accent : Theme.surface-2;
+                border-width: 0px;
+
+                Text {
+                    x: 22px;
+                    y: 16px;
+                    width: parent.width - 44px;
+                    text: p.phrase;
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: is-picked ? Theme.on-accent : Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    x: 22px;
+                    y: 48px;
+                    width: parent.width - 44px;
+                    text: p.language-label;
+                    font-size: 14px;
+                    color: is-picked ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
+                    overflow: elide;
+                }
+                TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.preset-selected(i);
+                    }
+                }
+            }
+
+            // Custom phrase chip in the next grid slot (max 4 chips total).
+            Rectangle {
+                property <int> idx: min(root.presets.length, 3);
+                x: mod(self.idx, 2) * (parent.chip-w + 18px);
+                y: 86px + floor(self.idx / 2) * 102px;
+                width: parent.chip-w;
+                height: 86px;
+                border-radius: 14px;
+                background: root.custom-selected ? Theme.accent : Theme.surface-2;
+                border-width: 0px;
+
+                Text {
+                    x: 22px;
+                    y: 16px;
+                    width: parent.width - 44px;
+                    text: "Custom Phrase";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: root.custom-selected ? Theme.on-accent : Theme.text;
+                }
+                Text {
+                    x: 22px;
+                    y: 48px;
+                    width: parent.width - 44px;
+                    text: "Say any 2–3 word phrase";
+                    font-size: 14px;
+                    color: root.custom-selected ? Theme.on-accent.with-alpha(0.76) : Theme.text-3;
+                }
+                TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.custom-selected-clicked();
+                    }
+                }
+            }
+
+            // Footer buttons: Cancel + Start Recording.
+            HorizontalLayout {
+                x: 0;
+                y: parent.height - 54px;
+                width: parent.width;
+                height: 50px;
+                spacing: 14px;
+                alignment: end;
+
+                Rectangle {
+                    width: 140px;
+                    height: 50px;
+                    border-radius: 10px;
+                    background: s1-cancel.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-width: 0px;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Cancel";
+                        font-size: 19px;
+                        font-weight: 500;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    s1-cancel := TouchArea {
+                        clicked => {
+                            Feedback.back();
+                            root.cancel-clicked();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 210px;
+                    height: 50px;
+                    border-radius: 10px;
+                    background: s1-start.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+                    border-width: 0px;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Start Recording";
+                        font-size: 19px;
+                        font-weight: 600;
+                        color: Theme.on-accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    s1-start := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.start-recording();
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Step 2: Hands-free 4-take voice capture with live wave & dots ----
+        if root.step == 2: Rectangle {
+            x: 32px;
+            y: 62px;
+            width: parent.width - 64px;
+            height: parent.height - 90px;
+
+            Text {
+                x: 0;
+                y: 8px;
+                width: parent.width;
+                text: root.phrase;
+                font-size: 36px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: 0;
+                y: 62px;
+                width: parent.width;
+                text: root.status-title;
+                font-size: 20px;
+                color: Theme.accent;
+                horizontal-alignment: center;
+            }
+
+            // Live 16-bar audio level meter.
+            Rectangle {
+                x: (parent.width - 280px) / 2;
+                y: 122px;
+                width: 280px;
+                height: 112px;
+
+                for v[i] in root.wave: Rectangle {
+                    x: i * 18px;
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 10px + clamp(v, 0.0, 1.0) * 94px;
+                    border-radius: 4px;
+                    background: root.phase == "recording"
+                        ? Theme.accent
+                        : Theme.accent.with-alpha(0.38 + 0.55 * clamp(v, 0.0, 1.0));
+                }
+            }
+
+            // 4 take progress dots.
+            HorizontalLayout {
+                x: (parent.width - self.preferred-width) / 2;
+                y: 266px;
+                height: 18px;
+                spacing: 18px;
+                for idx in root.takes-total: Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: idx < root.takes-done ? Theme.accent : Theme.surface-2;
+                    border-width: idx == root.takes-done ? 2px : 1px;
+                    border-color: idx <= root.takes-done ? Theme.accent : Theme.line;
+                }
+            }
+
+            Text {
+                x: 24px;
+                y: 312px;
+                width: parent.width - 48px;
+                text: root.feedback;
+                font-size: 20px;
+                color: root.feedback-error ? Theme.warn : Theme.text-2;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                x: (parent.width - 156px) / 2;
+                y: parent.height - 54px;
+                width: 156px;
+                height: 50px;
+                border-radius: 10px;
+                background: s2-cancel.pressed ? Theme.surface-3 : Theme.surface-2;
+                border-width: 0px;
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Cancel";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                s2-cancel := TouchArea {
+                    clicked => {
+                        Feedback.back();
+                        root.cancel-clicked();
+                    }
+                }
+            }
+        }
+
+        // ---- Step 3: Live verification ("Say it now" -> "Heard it!") + Add Voice + Save ----
+        if root.step == 3: Rectangle {
+            x: 32px;
+            y: 62px;
+            width: parent.width - 64px;
+            height: parent.height - 90px;
+
+            Text {
+                x: 0;
+                y: 8px;
+                width: parent.width;
+                text: root.phrase;
+                font-size: 36px;
+                font-weight: 500;
+                color: Theme.text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            // Confirmation / test status badge.
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 64px;
+                width: max(220px, s3-stat.preferred-width + 44px);
+                height: 40px;
+                border-radius: 10px;
+                background: (root.heard-flash || root.test-hits > 0) ? Theme.accent : Theme.surface-2;
+                border-width: 0px;
+
+                s3-stat := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.status-title;
+                    font-size: 19px;
+                    font-weight: 600;
+                    color: (root.heard-flash || root.test-hits > 0) ? Theme.on-accent : Theme.text-2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Live sound wave during testing.
+            Rectangle {
+                x: (parent.width - 280px) / 2;
+                y: 136px;
+                width: 280px;
+                height: 112px;
+
+                for v[i] in root.wave: Rectangle {
+                    x: i * 18px;
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 10px + clamp(v, 0.0, 1.0) * 94px;
+                    border-radius: 4px;
+                    background: root.heard-flash
+                        ? Theme.accent
+                        : Theme.accent.with-alpha(0.32 + 0.52 * clamp(v, 0.0, 1.0));
+                }
+            }
+
+            Text {
+                x: 24px;
+                y: 286px;
+                width: parent.width - 48px;
+                text: root.feedback;
+                font-size: 20px;
+                color: root.feedback-error ? Theme.warn : Theme.text-2;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            Text {
+                x: 24px;
+                y: 332px;
+                width: parent.width - 48px;
+                text: root.voice-clusters == 1
+                    ? "1 voice recorded · add another household voice for best accuracy"
+                    : root.voice-clusters + " voices recorded";
+                font-size: 14px;
+                color: Theme.text-3;
+                horizontal-alignment: center;
+            }
+
+            // Footer buttons: [+ Add Voice]  [Re-record]  [Save & Turn On]
+            HorizontalLayout {
+                x: 0;
+                y: parent.height - 54px;
+                width: parent.width;
+                height: 50px;
+                spacing: 14px;
+                alignment: center;
+
+                if root.can-add-voice: Rectangle {
+                    width: 176px;
+                    height: 50px;
+                    border-radius: 10px;
+                    background: s3-add.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-width: 0px;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "+ Add Voice";
+                        font-size: 19px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    s3-add := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.add-another-voice();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 152px;
+                    height: 50px;
+                    border-radius: 10px;
+                    background: s3-redo.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-width: 0px;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Re-record";
+                        font-size: 19px;
+                        font-weight: 500;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    s3-redo := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.re-record();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 210px;
+                    height: 50px;
+                    border-radius: 10px;
+                    opacity: root.can-save ? 1.0 : 0.45;
+                    background: s3-save.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+                    border-width: 0px;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Save & Turn On";
+                        font-size: 19px;
+                        font-weight: 600;
+                        color: Theme.on-accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    s3-save := TouchArea {
+                        enabled: root.can-save;
+                        clicked => {
+                            Feedback.tap();
+                            root.save-clicked();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component QuackPresenceSetupOverlay inherits Rectangle {
+    in property <bool> portrait: false;
+    in property <bool> still: false;
+    in property <string> zone-label: "Room";
+    in property <string> sensor-status: "VCNL4200 IR · Ready";
+    in-out property <bool> auto-wake: true;
+    in-out property <bool> dark-sleep: false;
+    in-out property <bool> wave-gestures: true;
+    in-out property <bool> ultrasonic: false;
+    in-out property <bool> ultrasonic-pet-pause: true;
+    in-out property <int> empty-sleep-secs: 300;
+
+    callback close-requested();
+    callback auto-wake-changed(bool);
+    callback dark-sleep-changed(bool);
+    callback wave-gestures-changed(bool);
+    callback ultrasonic-changed(bool);
+    callback ultrasonic-pet-pause-changed(bool);
+    callback empty-sleep-secs-changed(int);
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // Separate dim scrim sibling so the modal card never inherits parent opacity.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        opacity: 0.78;
+    }
+
+    TouchArea {
+        accessible-role: button;
+        accessible-label: "Close Presence Setup";
+        clicked => {
+            Feedback.tap();
+            root.close-requested();
+        }
+    }
+
+    Rectangle {
+        width: min(760px, parent.width - 48px);
+        height: root.portrait ? 690px : 636px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.surface;
+        border-radius: 20px;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        // Swallow taps inside the modal card so they do not hit the backdrop scrim.
+        TouchArea {}
+
+        // Header (y: 22px)
+        Text {
+            x: 28px;
+            y: 22px;
+            text: "AUTO PRESENCE";
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: Theme.text-3;
+        }
+        Text {
+            x: 28px;
+            y: 42px;
+            width: parent.width - 310px;
+            text: "Presence & Auto-Wake";
+            font-size: 26px;
+            font-weight: 600;
+            color: Theme.text;
+            overflow: elide;
+        }
+
+        Rectangle {
+            x: parent.width - 24px - 96px - 12px - self.width;
+            y: 28px;
+            width: clamp(zone-badge-txt.preferred-width + 24px, 68px, 160px);
+            height: 36px;
+            border-radius: 10px;
+            background: Theme.surface-2;
+            border-width: 0px;
+
+            zone-badge-txt := Text {
+                width: parent.width - 16px;
+                height: parent.height;
+                x: 8px;
+                text: root.zone-label;
+                font-size: 14px;
+                font-weight: 500;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Rectangle {
+            x: parent.width - 24px - 96px;
+            y: 24px;
+            width: 96px;
+            height: 44px;
+            border-radius: 10px;
+            transform-scale: presence-done-touch.pressed ? 0.96 : 1.0;
+            background: presence-done-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
+            border-width: 0px;
+
+            animate transform-scale {
+                duration: root.still ? 0ms : 140ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "Done";
+                font-size: 18px;
+                font-weight: 600;
+                color: Theme.on-accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            presence-done-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Done";
+                clicked => {
+                    Feedback.tap();
+                    root.close-requested();
+                }
+            }
+        }
+
+        // Row 1 (y: 96px, height: 82px): Auto-Wake & Wave
+        Rectangle {
+            x: 24px;
+            y: 96px;
+            width: parent.width - 48px;
+            height: 82px;
+            border-radius: 14px;
+            background: auto-wake-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            auto-wake-row-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Auto-Wake & Wave";
+                clicked => {
+                    Feedback.tap();
+                    root.auto-wake = !root.auto-wake;
+                    root.auto-wake-changed(root.auto-wake);
+                }
+            }
+
+            Text {
+                x: 20px;
+                y: 16px;
+                width: parent.width - 116px;
+                text: "Auto-Wake & Wave";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 20px;
+                y: 44px;
+                width: parent.width - 116px;
+                text: "Wake on approach or bezel hand-wave";
+                font-size: 14px;
+                color: Theme.text-3;
+                overflow: elide;
+            }
+            QuackToggleSwitch {
+                x: parent.width - 20px - 56px;
+                y: (parent.height - 32px) / 2;
+                checked: root.auto-wake;
+                still: root.still;
+                toggled(en) => {
+                    root.auto-wake = en;
+                    root.auto-wake-changed(en);
+                }
+            }
+        }
+
+        // Row 2 (y: 190px, height: 82px): Touchless Wave Gestures
+        Rectangle {
+            x: 24px;
+            y: 190px;
+            width: parent.width - 48px;
+            height: 82px;
+            border-radius: 14px;
+            background: wave-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            wave-row-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Touchless Wave Gestures";
+                clicked => {
+                    Feedback.tap();
+                    root.wave-gestures = !root.wave-gestures;
+                    root.wave-gestures-changed(root.wave-gestures);
+                }
+            }
+
+            Text {
+                x: 20px;
+                y: 16px;
+                width: parent.width - 116px;
+                text: "Touchless Wave Gestures";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 20px;
+                y: 44px;
+                width: parent.width - 116px;
+                text: "Wave to snooze ringing timers or pause media";
+                font-size: 14px;
+                color: Theme.text-3;
+                overflow: elide;
+            }
+            QuackToggleSwitch {
+                x: parent.width - 20px - 56px;
+                y: (parent.height - 32px) / 2;
+                checked: root.wave-gestures;
+                still: root.still;
+                toggled(en) => {
+                    root.wave-gestures = en;
+                    root.wave-gestures-changed(en);
+                }
+            }
+        }
+
+        // Row 3 (y: 284px, height: 122px): Sleep When Dark or Empty + 4 delay chips
+        Rectangle {
+            x: 24px;
+            y: 284px;
+            width: parent.width - 48px;
+            height: 122px;
+            border-radius: 14px;
+            background: dark-sleep-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            dark-sleep-row-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Sleep When Dark or Empty";
+                clicked => {
+                    Feedback.tap();
+                    root.dark-sleep = !root.dark-sleep;
+                    root.dark-sleep-changed(root.dark-sleep);
+                }
+            }
+
+            Text {
+                x: 20px;
+                y: 14px;
+                width: parent.width - 116px;
+                text: "Sleep When Dark or Empty";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 20px;
+                y: 42px;
+                width: parent.width - 116px;
+                text: "Fade backlight off when room is dark/empty";
+                font-size: 14px;
+                color: Theme.text-3;
+                overflow: elide;
+            }
+            QuackToggleSwitch {
+                x: parent.width - 20px - 56px;
+                y: 21px;
+                checked: root.dark-sleep;
+                still: root.still;
+                toggled(en) => {
+                    root.dark-sleep = en;
+                    root.dark-sleep-changed(en);
+                }
+            }
+
+            HorizontalLayout {
+                x: 20px;
+                y: 70px;
+                width: parent.width - 40px;
+                height: 44px;
+                spacing: 10px;
+                opacity: root.dark-sleep ? 1.0 : 0.42;
+
+                for chip in [
+                    { secs: 60, label: "1m" },
+                    { secs: 120, label: "2m" },
+                    { secs: 300, label: "5m" },
+                    { secs: 900, label: "15m" },
+                ]: Rectangle {
+                    property <bool> is-selected: root.empty-sleep-secs == chip.secs;
+                    horizontal-stretch: 1;
+                    height: 44px;
+                    border-radius: 12px;
+                    transform-scale: chip-touch.pressed && root.dark-sleep ? 0.95 : 1.0;
+                    background: is-selected ? Theme.accent : (chip-touch.pressed && root.dark-sleep ? Theme.surface-3 : Theme.surface);
+                    border-width: 0px;
+                    animate transform-scale { duration: root.still ? 0ms : 110ms; easing: ease-out; }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: chip.label;
+                        font-size: 16px;
+                        font-weight: is-selected ? 600 : 400;
+                        color: is-selected ? Theme.on-accent : Theme.text-2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    chip-touch := TouchArea {
+                        enabled: root.dark-sleep;
+                        accessible-role: button;
+                        accessible-label: "Empty sleep " + chip.label;
+                        clicked => {
+                            Feedback.tap();
+                            root.empty-sleep-secs = chip.secs;
+                            root.empty-sleep-secs-changed(chip.secs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Row 4 (y: 418px, height: 82px): Ultrasonic Approach (Beta)
+        Rectangle {
+            x: 24px;
+            y: 418px;
+            width: parent.width - 48px;
+            height: 82px;
+            border-radius: 14px;
+            background: ultrasonic-row-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            ultrasonic-row-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Ultrasonic Approach";
+                clicked => {
+                    Feedback.tap();
+                    root.ultrasonic = !root.ultrasonic;
+                    root.ultrasonic-changed(root.ultrasonic);
+                }
+            }
+
+            Text {
+                x: 20px;
+                y: 16px;
+                width: parent.width - 116px;
+                text: "Ultrasonic Approach (Beta)";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 20px;
+                y: 44px;
+                width: parent.width - 116px;
+                text: "Quiet 18.5–21.5 kHz pulses · off in Sleep";
+                font-size: 14px;
+                color: Theme.text-3;
+                overflow: elide;
+            }
+            QuackToggleSwitch {
+                x: parent.width - 20px - 56px;
+                y: (parent.height - 32px) / 2;
+                checked: root.ultrasonic;
+                still: root.still;
+                toggled(en) => {
+                    root.ultrasonic = en;
+                    root.ultrasonic-changed(en);
+                }
+            }
+        }
+
+        // Row 5 (y: 512px, height: 74px): Pause Around Pets (dimmed/disabled when Ultrasonic is off)
+        Rectangle {
+            x: 24px;
+            y: 512px;
+            width: parent.width - 48px;
+            height: 74px;
+            border-radius: 14px;
+            opacity: root.ultrasonic ? 1.0 : 0.45;
+            background: pet-pause-row-touch.pressed && root.ultrasonic ? Theme.surface-3 : Theme.surface-2;
+            border-width: 0px;
+
+            pet-pause-row-touch := TouchArea {
+                enabled: root.ultrasonic;
+                accessible-role: button;
+                accessible-label: "Pause Around Pets";
+                clicked => {
+                    Feedback.tap();
+                    root.ultrasonic-pet-pause = !root.ultrasonic-pet-pause;
+                    root.ultrasonic-pet-pause-changed(root.ultrasonic-pet-pause);
+                }
+            }
+
+            Text {
+                x: 20px;
+                y: 12px;
+                width: parent.width - 116px;
+                text: "Pause Around Pets";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 20px;
+                y: 40px;
+                width: parent.width - 116px;
+                text: "Pause ultrasonic when only pets are home";
+                font-size: 14px;
+                color: Theme.text-3;
+                overflow: elide;
+            }
+            QuackToggleSwitch {
+                x: parent.width - 20px - 56px;
+                y: (parent.height - 32px) / 2;
+                checked: root.ultrasonic-pet-pause;
+                enabled: root.ultrasonic;
+                still: root.still;
+                toggled(en) => {
+                    root.ultrasonic-pet-pause = en;
+                    root.ultrasonic-pet-pause-changed(en);
+                }
+            }
+        }
+
+        // Footer (y: 598px)
+        Text {
+            x: 28px;
+            y: 598px;
+            width: parent.width - 56px;
+            text: root.sensor-status;
+            font-size: 13px;
+            color: Theme.text-3;
+            overflow: elide;
+        }
+    }
+}

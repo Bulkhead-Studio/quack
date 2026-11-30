@@ -31,17 +31,31 @@ import { Theme, Grid } from "design/tokens.slint";
 import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
-    QuackCornerButton, QuackPageHeader, QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackHomeDock, QuackClockEditorOverlay,
-    QuackStartupOverlay,
-    QuackVoiceToolPill, QuackSoundsOverlay, QuackAppsLauncher,
-    QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile,
-    JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet,
-    QuackCalendarGlanceCard,
-    YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp, QuackSettingsPage,
-    QuackApproachGlancePill, QuackPresenceSetupOverlay,
-    WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay
+    QuackCornerButton, QuackPageHeader, QuackHomeDock, QuackStartupOverlay,
+    QuackVoiceToolPill, QuackCalendarGlanceCard, QuackApproachGlancePill
 } from "design/quack-components.slint";
-export { SoundPackTile, CharacterTile, JobCardRow, HomeTileRow, HomeSceneRow, YouTubeVideoRow, WakeWordRow, WakePresetRow } from "design/quack-components.slint";
+import {
+    QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
+} from "design/quack-clocks.slint";
+import {
+    QuackSoundsOverlay, QuackAppsLauncher,
+    QuackSoundsLibrary, SoundPackTile, QuackCharacterLibrary, CharacterTile
+} from "design/quack-libraries.slint";
+export { SoundPackTile, CharacterTile } from "design/quack-libraries.slint";
+import {
+    JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet
+} from "design/quack-jobs-home.slint";
+export { JobCardRow, HomeTileRow, HomeSceneRow } from "design/quack-jobs-home.slint";
+import {
+    YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp
+} from "design/quack-media.slint";
+export { YouTubeVideoRow } from "design/quack-media.slint";
+import { QuackSettingsPage } from "design/quack-settings.slint";
+import {
+    WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay,
+    QuackPresenceSetupOverlay
+} from "design/quack-wake-presence.slint";
+export { WakeWordRow, WakePresetRow } from "design/quack-wake-presence.slint";
 import {
     ScreensaverAlbumRow, ScreensaverSlideSlot,
     QuackScreensaverOverlay, QuackScreensaverSetupOverlay
@@ -61,325 +75,11 @@ export { CasaBridge, CasaMenuRow } from "casa.slint";
 export { Feedback, Status } from "design/components.slint";
 export { Grid } from "design/tokens.slint";
 
-// One tile of the control center: `key` picks its icon ("wifi", "bluetooth", "airplay", "mic",
-// "night", "ha"); the words come from the body (crates/home-companion/src/ui/control.rs).
-export struct ControlRow {
-    key: string,
-    label: string,
-    status: string,
-    on: bool,
-    enabled: bool,
-    tappable: bool,
-}
-
-// A card of the home's middle band, in priority order (Rust picks at most three):
-// "status" (the body's own problem), "setup" (Home Assistant needs the user), "message", "reminder"
-// (due, OK), "timer", "more" (more timers), "alarm", "music", "answer" (the last long answer).
-export struct CardRow {
-    kind: string,
-    title: string,
-    text: string,
-    left: string,
-    remaining: float,
-    paused: bool,
-}
-
-// A timer of the timers page.
-export struct TimerRow {
-    id: string,
-    name: string,
-    detail: string,
-    left: string,
-    remaining: float,
-    paused: bool,
-}
-
-// An alarm: `days` as a sentence ("Lunedì – venerdì").
-export struct AlarmRow {
-    id: int,
-    time: string,
-    days: string,
-    on: bool,
-}
-
-// A line of the conversations page: "sep" (a session: "Oggi · 14:02 · Home Assistant"),
-// "user" or "character".
-export struct ChatRow {
-    kind: string,
-    text: string,
-}
-
-// A check of Settings → Home Assistant: level 0 ok, 1 warn, 2 bad, 3 skipped, 4 not checked;
-// `repair` = a "Repair" on the row.
-export struct HaRow {
-    id: string,
-    label: string,
-    detail: string,
-    level: int,
-    repair: bool,
-}
-
-// The body's words in the user's language (locales/*.toml, `[text]`, same names).
-export struct Words {
-    talk: string,
-    stop: string,
-    ok: string,
-    conversations: string,
-    music: string,
-    timers_alarms: string,
-    new_timer: string,
-    new_alarm: string,
-    start: string,
-    save: string,
-    cancel: string,
-    close: string,
-    retry: string,
-    later: string,
-    start_over: string,
-    clear: string,
-    clear_question: string,
-    clear_text: string,
-    chat_empty: string,
-    timers_section: string,
-    alarms_section: string,
-    timers_empty: string,
-    alarms_empty: string,
-    minutes: string,
-    undo: string,
-    plus_minute: string,
-    timer_finished: string,
-    touch_to_stop: string,
-    say_or_touch_to_stop: string,
-    section_device: string,
-    brains: string,
-    save_conversations: string,
-    volume: string,
-    screen: string,
-    info: string,
-    suspend_row: string,
-    suspend_hint: string,
-    night_mode: string,
-    night_from: string,
-    night_to: string,
-    night_hint: string,
-    home_compact: string,
-    false_wake: string,
-    home_compact_off: string,
-    home_compact_on: string,
-    wake_sensitivity: string,
-    wake_less: string,
-    wake_normal: string,
-    wake_more: string,
-    setup_title: string,
-    setup_subtitle: string,
-    setup_step1: string,
-    setup_step2: string,
-    setup_step3: string,
-    ha_unavailable: string,
-    ha_unavailable_text: string,
-    error_hint: string,
-    alarm: string,
-    reminders_section: string,
-    ha_intro: string,
-    ha_configure: string,
-    ha_check: string,
-    ha_repair: string,
-    ha_unlink: string,
-    ha_unlink_question: string,
-    ha_working_short: string,
-    ha_working: string,
-    ha_working_wait: string,
-    mirror: string,
-    mirror_back: string,
-    mirror_waiting: string,
-    mirror_stop: string,
-    first_welcome: string,
-    yes: string,
-    no: string,
-    ask_executing: string,
-    camera: string,
-    camera_shoot: string,
-    camera_covered: string,
-    camera_starting: string,
-    photos: string,
-    photos_empty: string,
-    photo_delete: string,
-    photo_delete_question: string,
-    dnd: string,
-}
-
-// A check of Settings → Home Assistant: a coloured dot, what, the detail; "Repair" when the row
-// differs because of a choice made in Home Assistant.
-component HaCheck inherits Rectangle {
-    in property <HaRow> check;
-    in property <string> repair-label;
-    in property <bool> enabled: true;
-    callback repair();
-    height: max(76px, label.preferred-height + detail.preferred-height + 32px);
-    border-radius: 16px;
-    background: Theme.surface;
-    Rectangle {
-        x: 24px;
-        y: 24px;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
-        background: root.check.level == 0 ? Theme.ok : root.check.level == 1 ? Theme.warn
-            : root.check.level == 2 ? Theme.danger : transparent;
-        border-width: root.check.level >= 3 ? 2px : 0px;
-        border-color: Theme.text-3;
-    }
-    label := Text {
-        x: 60px;
-        y: 12px;
-        width: parent.width - self.x - (root.check.repair ? 176px : 24px);
-        text: root.check.label;
-        font-size: 24px;
-        color: root.check.level >= 3 ? Theme.text-2 : Theme.text;
-        wrap: word-wrap;
-    }
-    detail := Text {
-        x: 60px;
-        y: 12px + label.preferred-height + 4px;
-        width: label.width;
-        text: root.check.detail;
-        font-size: 20px;
-        color: Theme.text-3;
-        wrap: word-wrap;
-    }
-    if root.check.repair: PillButton {
-        x: parent.width - 12px - self.width;
-        y: (parent.height - self.height) / 2;
-        width: 152px;
-        label: root.repair-label;
-        clicked => {
-            if root.enabled {
-                root.repair();
-            }
-        }
-    }
-}
-
-// A row of the setup page: an icon on the first line, the text wrapping under itself.
-component SetupRow inherits HorizontalLayout {
-    in property <image> icon;
-    in property <string> text;
-    in property <color> color;
-    // Words for sentences; anywhere for an address (a DNS name is one long word).
-    in property <TextWrap> wrap: word-wrap;
-    spacing: 12px;
-    VerticalLayout {
-        alignment: start;
-        padding-top: 4px;
-        Icon {
-            width: 28px;
-            height: 28px;
-            source: root.icon;
-            color: root.color;
-        }
-    }
-    Text {
-        horizontal-stretch: 1;
-        text: root.text;
-        font-size: 24px;
-        color: root.color;
-        wrap: root.wrap;
-        min-height: 36px;
-        vertical-alignment: center;
-    }
-}
-
-// The way home over the mirrored screen: Home Assistant's view's home button (gold ring, deep
-// fill, white house), a size smaller (72 px against 96).
-component MirrorHomeButton inherits Rectangle {
-    callback clicked;
-    in property <bool> enabled-touch: true;
-    width: 72px;
-    height: 72px;
-    border-radius: self.width / 2;
-    background: home-touch.pressed ? Theme.accent-deep.brighter(0.5) : Theme.accent-deep;
-    border-color: Theme.accent.with-alpha(0.9);
-    border-width: 2px;
-    Icon {
-        x: 19px;
-        y: 19px;
-        width: 34px;
-        height: 34px;
-        source: Icons.home-44;
-        color: Theme.text;
-    }
-    home-touch := TouchArea {
-        enabled: root.enabled-touch;
-        clicked => {
-            Feedback.back();
-            root.clicked();
-        }
-    }
-}
-
-// The camera's frame (4:3, the photo's shape): the live mirror or a photo, a notice instead
-// when there is no picture, the countdown's number over it, the shot's flash, a line on it.
-component PhotoFrame inherits Rectangle {
-    in property <image> picture;
-    in property <bool> shown;
-    in property <string> notice;
-    in property <string> count;
-    in property <bool> flash;
-    in property <string> caption;
-    width: 640px;
-    height: 480px;
-    border-radius: 20px;
-    clip: true;
-    background: Theme.surface;
-    if root.shown: Image {
-        width: parent.width;
-        height: parent.height;
-        source: root.picture;
-        image-fit: cover;
-    }
-    if root.notice != "": Text {
-        x: 32px;
-        width: parent.width - 64px;
-        height: parent.height;
-        text: root.notice;
-        font-size: 26px;
-        color: Theme.text-2;
-        wrap: word-wrap;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    if root.count != "": Text {
-        width: parent.width;
-        height: parent.height;
-        text: root.count;
-        font-size: 220px;
-        font-weight: 700;
-        color: Theme.text;
-        stroke: Theme.bg.with-alpha(0.6);
-        stroke-width: 4px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    if root.flash: Rectangle {
-        background: #ffffffcc;
-    }
-    if root.caption != "": Rectangle {
-        y: parent.height - self.height - 20px;
-        x: (parent.width - self.width) / 2;
-        height: 48px;
-        width: caption-text.preferred-width + 40px;
-        border-radius: 24px;
-        background: Theme.bg.with-alpha(0.75);
-        caption-text := Text {
-            x: 20px;
-            height: parent.height;
-            text: root.caption;
-            font-size: 20px;
-            color: Theme.text;
-            vertical-alignment: center;
-        }
-    }
-}
+import {
+    ControlRow, CardRow, TimerRow, AlarmRow, ChatRow, HaRow, Words,
+    HaCheck, SetupRow, MirrorHomeButton, PhotoFrame
+} from "design/companion-types.slint";
+export { ControlRow, CardRow, TimerRow, AlarmRow, ChatRow, HaRow, Words } from "design/companion-types.slint";
 
 export component CompanionWindow inherits Window {
     preferred-width: 1280px;

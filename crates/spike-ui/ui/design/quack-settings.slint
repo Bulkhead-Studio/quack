@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Project Quack Settings page (Quiet Hardware tonal layout, responsive Flickable).
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, Feedback } from "components.slint";
+import { QuackPageHeader, QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
+
+export component QuackSettingsPage inherits Rectangle {
+    in property <bool> presence-auto-sync: true;
+    in property <string> presence-auto-summary: "";
+    callback presence-auto-sync-changed(bool);
+    callback open-presence-setup();
+    in-out property <string> clock-face: "minimal";
+    in-out property <string> apps-layout: "grid";
+    in property <string> active-character: "Alfred";
+    in-out property <string> speech-pace: "normal";
+    in-out property <int> volume: 65;
+    in-out property <int> brightness: 80;
+    in property <string> focus-mode: "off";
+    in property <string> focus-subtitle: "";
+    callback focus-changed(string);
+    in property <string> wake-word-label: "Okay Quack";
+    in property <string> wake-word-subtitle: "1 of 4 active";
+    in property <bool> wake-word-switchable: true;
+    callback wake-word-cycled();
+    in-out property <string> orientation-mode: "auto";
+    in property <bool> orientation-sensor-available: true;
+    callback orientation-mode-changed(string);
+    callback open-wake-words();
+    in property <string> ha-status: "Connected";
+    in property <string> youtube-status: "TV code";
+    in property <string> calendar-status: "Linked";
+    in property <string> airplay-status: "HLS ready";
+    in property <int> revision: 4;
+    in property <bool> camera-available: false;
+    in property <bool> camera-allow: false;
+    in property <string> camera-status: "";
+    callback camera-allow-changed(bool);
+    in-out property <bool> screensaver-enabled: false;
+    in property <string> screensaver-summary: "Off";
+    callback screensaver-enabled-changed(bool);
+    callback open-screensaver-setup();
+    in property <int> companion-paired-count: 0;
+    in property <bool> companion-pending-approval: false;
+    callback open-companion();
+    // Kept for backward compatibility; settings.undo is voice/MCP-only (no persistent top-right button).
+    in property <bool> can-undo: true;
+    in property <bool> still: false;
+    in property <string> talk-label: "Talk";
+    callback clock-face-changed(string);
+    callback open-clock-editor();
+    callback apps-layout-changed(string);
+    callback open-characters();
+    callback speech-pace-changed(string);
+    callback volume-changed(int);
+    callback brightness-changed(int);
+    callback undo-clicked();
+    callback back();
+    callback talk-clicked();
+    callback apps-clicked();
+
+    property <bool> portrait: root.width < root.height;
+    property <length> side-pad: root.portrait ? 32px : 48px;
+    property <length> col-gap: 28px;
+    property <length> col-w: root.portrait ? root.width - root.side-pad * 2
+        : (root.width - root.side-pad * 2 - root.col-gap) / 2;
+    property <length> left-panel-h: 344px;
+    property <length> right-panel-h: 320px + (root.camera-available ? 79px : 0px);
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+
+    QuackPageHeader {
+        title: "Settings";
+        still: root.still;
+        back => { root.back(); }
+
+        Rectangle {
+            width: companion-row.preferred-width;
+            height: 44px;
+            border-radius: 10px;
+            transform-scale: companion-touch.pressed ? 0.96 : 1.0;
+            background: root.companion-pending-approval
+                ? (companion-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+                : (companion-touch.pressed ? Theme.surface-3 : Theme.surface-2);
+            border-width: 0px;
+
+            animate transform-scale {
+                duration: root.still ? 0ms : 140ms;
+                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+            }
+
+            companion-row := HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                alignment: center;
+
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        width: 18px;
+                        height: 18px;
+                        source: Icons.qrcode-28;
+                        color: root.companion-pending-approval ? Theme.on-accent : Theme.text-2;
+                    }
+                }
+
+                Text {
+                    text: root.portrait ? "Phone" : "Companion";
+                    font-size: 16px;
+                    font-weight: 500;
+                    color: root.companion-pending-approval ? Theme.on-accent : Theme.text;
+                    vertical-alignment: center;
+                }
+
+                if root.companion-pending-approval || root.companion-paired-count > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.companion-pending-approval ? Theme.on-accent : Theme.ok;
+                    }
+                }
+            }
+
+            companion-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: root.portrait ? "Phone" : "Phone Companion";
+                clicked => {
+                    Feedback.tap();
+                    root.open-companion();
+                }
+            }
+        }
+    }
+
+    // Scrollable grouped tonal panels (2 columns landscape, 1 column portrait).
+    Flickable {
+        x: 0;
+        y: 92px;
+        width: parent.width;
+        height: parent.height - 104px;
+        content-height: max(self.height,
+            root.portrait ? (28px + root.left-panel-h + 24px + 28px + root.right-panel-h + 24px)
+                          : (28px + max(root.left-panel-h, root.right-panel-h) + 24px));
+
+        // ---- Left / Upper Group: Display & Focus ----
+        Text {
+            x: root.side-pad + 4px;
+            y: 0px;
+            text: "DISPLAY & FOCUS";
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: Theme.text-3;
+        }
+
+        Rectangle {
+            x: root.side-pad;
+            y: 26px;
+            width: root.col-w;
+            height: root.left-panel-h;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 0px;
+            clip: true;
+
+            // Row 1: Clock Face
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 114px;
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    text: "Clock Face";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                }
+
+                Rectangle {
+                    x: parent.width - 12px - gallery-row.preferred-width;
+                    y: 10px;
+                    width: gallery-row.preferred-width;
+                    height: 36px;
+                    border-radius: 8px;
+                    background: gallery-touch.pressed ? Theme.surface-2 : transparent;
+
+                    gallery-row := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        alignment: center;
+
+                        Text {
+                            text: "Gallery";
+                            font-size: 16px;
+                            font-weight: 500;
+                            color: gallery-touch.pressed ? Theme.text : Theme.text-2;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                width: 18px;
+                                height: 18px;
+                                source: Icons.chevron-right-28;
+                                color: Theme.text-3;
+                            }
+                        }
+                    }
+
+                    gallery-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Gallery";
+                        clicked => {
+                            Feedback.tap();
+                            root.open-clock-editor();
+                        }
+                    }
+                }
+
+                QuackSegmentedBar {
+                    x: 20px;
+                    y: 54px;
+                    width: parent.width - 40px;
+                    opt0: "Minimal";
+                    opt1: "Flip";
+                    opt2: "Analog";
+                    opt3: "Night";
+                    still: root.still;
+                    selected: root.clock-face == "flip" ? 1
+                        : root.clock-face == "analog" ? 2
+                        : root.clock-face == "night" ? 3 : 0;
+                    picked(i) => {
+                        root.clock-face = i == 1 ? "flip"
+                            : i == 2 ? "analog"
+                            : i == 3 ? "night" : "minimal";
+                        root.clock-face-changed(root.clock-face);
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 114px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            // Row 2: Focus
+            Rectangle {
+                x: 0;
+                y: 115px;
+                width: parent.width;
+                height: 114px;
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    text: "Focus";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                }
+                Text {
+                    x: parent.width - 20px - self.preferred-width;
+                    y: 18px;
+                    text: root.focus-subtitle;
+                    font-size: 15px;
+                    color: Theme.text-3;
+                }
+                QuackSegmentedBar {
+                    x: 20px;
+                    y: 54px;
+                    width: parent.width - 40px;
+                    opt0: "Off";
+                    opt1: "DND";
+                    opt2: "Sleep";
+                    selected: root.focus-mode == "sleep" ? 2 : root.focus-mode == "do_not_disturb" ? 1 : 0;
+                    still: root.still;
+                    picked(i) => {
+                        root.focus-changed(i == 2 ? "sleep" : i == 1 ? "do_not_disturb" : "off");
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 229px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            // Row 3: Orientation (3 columns Auto|Landscape|Portrait when sensor available, else exact 2 columns Landscape|Portrait)
+            Rectangle {
+                x: 0;
+                y: 230px;
+                width: parent.width;
+                height: 114px;
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    text: "Orientation";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                }
+                Text {
+                    x: parent.width - 20px - self.preferred-width;
+                    y: 18px;
+                    text: root.orientation-sensor-available ? "Follows stand angle" : "Manual lock";
+                    font-size: 15px;
+                    color: Theme.text-3;
+                }
+                QuackSegmentedBar {
+                    x: 20px;
+                    y: 54px;
+                    width: parent.width - 40px;
+                    opt0: root.orientation-sensor-available ? "Auto" : "Landscape";
+                    opt1: root.orientation-sensor-available ? "Landscape" : "Portrait";
+                    opt2: root.orientation-sensor-available ? "Portrait" : "";
+                    selected: root.orientation-sensor-available
+                        ? (root.orientation-mode == "portrait" ? 2 : root.orientation-mode == "landscape" ? 1 : 0)
+                        : (root.orientation-mode == "portrait" ? 1 : 0);
+                    still: root.still;
+                    picked(i) => {
+                        root.orientation-mode = root.orientation-sensor-available
+                            ? (i == 2 ? "portrait" : i == 1 ? "landscape" : "auto")
+                            : (i == 1 ? "portrait" : "landscape");
+                        root.orientation-mode-changed(root.orientation-mode);
+                    }
+                }
+            }
+        }
+
+        // ---- Right / Lower Group: Household & Voice ----
+        Text {
+            x: root.portrait ? (root.side-pad + 4px) : (root.side-pad + root.col-w + root.col-gap + 4px);
+            y: root.portrait ? (26px + root.left-panel-h + 24px) : 0px;
+            text: "HOUSEHOLD & VOICE";
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: Theme.text-3;
+        }
+
+        Rectangle {
+            x: root.portrait ? root.side-pad : (root.side-pad + root.col-w + root.col-gap);
+            y: root.portrait ? (26px + root.left-panel-h + 50px) : 26px;
+            width: root.col-w;
+            height: root.right-panel-h;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 0px;
+            clip: true;
+
+            // Row 1: Characters
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 76px;
+                background: lib-touch.pressed ? Theme.surface-2 : transparent;
+
+                lib-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Library & Group";
+                    clicked => {
+                        Feedback.tap();
+                        root.open-characters();
+                    }
+                }
+
+                Text {
+                    x: 20px;
+                    y: 14px;
+                    width: parent.width - 210px;
+                    text: "Characters";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    x: 20px;
+                    y: 42px;
+                    width: parent.width - 210px;
+                    text: root.active-character;
+                    font-size: 14px;
+                    color: Theme.text-2;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    x: parent.width - 16px - self.preferred-width;
+                    y: 0;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    spacing: 4px;
+                    alignment: end;
+
+                    Text {
+                        text: "Library & Group";
+                        font-size: 16px;
+                        font-weight: 500;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            width: 18px;
+                            height: 18px;
+                            source: Icons.chevron-right-28;
+                            color: Theme.text-3;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 76px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            // Row 2: Presence Auto-Sync
+            Rectangle {
+                x: 0;
+                y: 77px;
+                width: parent.width;
+                height: 82px;
+                background: presence-touch.pressed ? Theme.surface-2 : transparent;
+
+                presence-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.presence-auto-sync-changed(!root.presence-auto-sync);
+                    }
+                }
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    width: parent.width - 224px;
+                    text: "Presence Auto-Sync";
+                    color: Theme.text;
+                    font-size: 19px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+                Text {
+                    x: 20px;
+                    y: 44px;
+                    width: parent.width - 224px;
+                    text: root.presence-auto-summary != "" ? root.presence-auto-summary : "Match characters to who's home";
+                    color: Theme.text-3;
+                    font-size: 14px;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 20px - 56px - 12px - 108px;
+                    y: (parent.height - 40px) / 2;
+                    width: 108px;
+                    height: 40px;
+                    border-radius: 10px;
+                    transform-scale: presence-setup-touch.pressed ? 0.96 : 1.0;
+                    background: presence-setup-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-width: 0px;
+
+                    animate transform-scale {
+                        duration: root.still ? 0ms : 140ms;
+                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Auto Wake";
+                        font-size: 16px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    presence-setup-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Auto Wake";
+                        clicked => {
+                            Feedback.tap();
+                            root.open-presence-setup();
+                        }
+                    }
+                }
+
+                QuackToggleSwitch {
+                    x: parent.width - 20px - 56px;
+                    y: (parent.height - 32px) / 2;
+                    checked: root.presence-auto-sync;
+                    still: root.still;
+                    toggled(en) => {
+                        root.presence-auto-sync-changed(en);
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 159px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            // Row 3: Wake Words
+            Rectangle {
+                x: 0;
+                y: 160px;
+                width: parent.width;
+                height: 76px;
+                background: wake-touch.pressed ? Theme.surface-2 : transparent;
+
+                wake-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Manage";
+                    clicked => {
+                        Feedback.tap();
+                        root.open-wake-words();
+                    }
+                }
+
+                Text {
+                    x: 20px;
+                    y: 14px;
+                    width: parent.width - 150px;
+                    text: "Wake Words";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    x: 20px;
+                    y: 42px;
+                    width: parent.width - 150px;
+                    text: root.wake-word-label + " · " + root.wake-word-subtitle;
+                    font-size: 14px;
+                    color: Theme.text-2;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    x: parent.width - 16px - self.preferred-width;
+                    y: 0;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    spacing: 4px;
+                    alignment: end;
+
+                    Text {
+                        text: "Manage";
+                        font-size: 16px;
+                        font-weight: 500;
+                        color: Theme.text-2;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            width: 18px;
+                            height: 18px;
+                            source: Icons.chevron-right-28;
+                            color: Theme.text-3;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 20px;
+                y: 236px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            // Row 4: Screen Saver
+            Rectangle {
+                x: 0;
+                y: 237px;
+                width: parent.width;
+                height: 83px;
+                background: screensaver-card-touch.pressed ? Theme.surface-2 : transparent;
+
+                screensaver-card-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Screen Saver";
+                    clicked => {
+                        Feedback.tap();
+                        root.open-screensaver-setup();
+                    }
+                }
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    width: parent.width - 208px;
+                    text: "Screen Saver";
+                    font-size: 19px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    x: 20px;
+                    y: 44px;
+                    width: parent.width - 208px;
+                    text: root.screensaver-summary;
+                    font-size: 14px;
+                    color: Theme.text-3;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 20px - 56px - 12px - 92px;
+                    y: (parent.height - 40px) / 2;
+                    width: 92px;
+                    height: 40px;
+                    border-radius: 10px;
+                    transform-scale: configure-touch.pressed ? 0.96 : 1.0;
+                    background: configure-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+                    border-width: 0px;
+
+                    animate transform-scale {
+                        duration: root.still ? 0ms : 140ms;
+                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    }
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Set Up";
+                        font-size: 16px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    configure-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Set Up";
+                        clicked => {
+                            Feedback.tap();
+                            root.open-screensaver-setup();
+                        }
+                    }
+                }
+
+                QuackToggleSwitch {
+                    x: parent.width - 20px - 56px;
+                    y: (parent.height - 32px) / 2;
+                    checked: root.screensaver-enabled;
+                    still: root.still;
+                    toggled(en) => {
+                        root.screensaver-enabled = en;
+                        root.screensaver-enabled-changed(en);
+                    }
+                }
+            }
+
+            if root.camera-available: Rectangle {
+                x: 20px;
+                y: 320px;
+                width: parent.width - 40px;
+                height: 1px;
+                background: Theme.line;
+            }
+
+            // Row 5 (when camera-available): Allow Camera
+            if root.camera-available: Rectangle {
+                x: 0;
+                y: 321px;
+                width: parent.width;
+                height: 78px;
+                background: camera-touch.pressed ? Theme.surface-2 : transparent;
+
+                camera-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.camera-allow-changed(!root.camera-allow);
+                    }
+                }
+
+                Text {
+                    x: 20px;
+                    y: 14px;
+                    width: parent.width - 116px;
+                    text: "Allow Camera";
+                    color: Theme.text;
+                    font-size: 19px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+                Text {
+                    x: 20px;
+                    y: 42px;
+                    width: parent.width - 116px;
+                    text: root.camera-allow
+                        ? (root.camera-status != "" ? root.camera-status : "Ready")
+                        : "Camera disabled";
+                    color: root.camera-allow ? Theme.accent : Theme.text-3;
+                    font-size: 14px;
+                    overflow: elide;
+                }
+                QuackToggleSwitch {
+                    x: parent.width - 20px - 56px;
+                    y: (parent.height - 32px) / 2;
+                    checked: root.camera-allow;
+                    still: root.still;
+                    toggled(allow) => {
+                        root.camera-allow-changed(allow);
+                    }
+                }
+            }
+        }
+    }
+}
