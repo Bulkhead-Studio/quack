@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 const DEFAULT_BOOT_DIR: &str = "/usr/share/quack/boot";
 const DEFAULT_IIO_DIR: &str = "/sys/bus/iio/devices";
 const DEFAULT_FB_DEV: &str = "/dev/fb0";
-const DEFAULT_ORIENT_STATE: &str = "/var/lib/quack/boot/last-orientation";
+const DEFAULT_ORIENT_STATE: &str = "/var/lib/quack/settled-orientation";
 const DEFAULT_FBCON_BLINK: &str = "/sys/class/graphics/fbcon/cursor_blink";
 
 const DEFAULT_FB_POLL_MS: u64 = 5_000;

@@ -25,7 +25,10 @@ const EXT4_MAGIC_OFFSET: usize = 0x38;
 const EXT4_UUID_OFFSET: usize = 0x68;
 const EXT4_MAGIC: u16 = 0xEF53;
 
-const MAX_SPLASH_BYTES: u64 = 16 * 1024 * 1024;
+// build-boot-splash.py emits a tightly packed BGRX frame for the ThinkSmart View.
+const SPLASH_WIDTH: u64 = 800;
+const SPLASH_HEIGHT: u64 = 1280;
+const SPLASH_ROW_BYTES: u64 = SPLASH_WIDTH * 4;
 const BLOCK_DEV_PREFIXES: &[&str] = &["mmcblk", "dm-", "nvme", "vd", "sd"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,14 +370,37 @@ fn scan_block_dir(dev_dir: &Path, target_uuid: &str) -> io::Result<Option<PathBu
     Ok(None)
 }
 
-fn try_early_fb_splash(splash_path: &Path, fb_path: &Path) -> io::Result<bool> {
+fn try_early_fb_splash(splash_path: &Path, fb_path: &Path, layout: &Path) -> io::Result<bool> {
     let meta = match fs::symlink_metadata(splash_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err),
     };
-    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_SPLASH_BYTES {
-        return Ok(false);
+    if !meta.file_type().is_file() || meta.len() != SPLASH_ROW_BYTES * SPLASH_HEIGHT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong splash frame size"));
+    }
+
+    // The bootloader may expose packed RGB888; writing four bytes per pixel would corrupt
+    // the inherited frame before the write reaches the end of framebuffer memory.
+    let read = |attr| fs::read_to_string(layout.join(attr));
+    let bpp = read("bits_per_pixel")?;
+    let stride = read("stride")?;
+    let size = read("virtual_size")?;
+    if bpp.trim() != "32"
+        || stride.trim().parse() != Ok(SPLASH_ROW_BYTES)
+        || size.trim().split_once(',').is_none_or(|(w, h)| {
+            w.trim().parse() != Ok(SPLASH_WIDTH) || h.trim().parse() != Ok(SPLASH_HEIGHT)
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "incompatible framebuffer: {} bpp, stride {}, size {}",
+                bpp.trim(),
+                stride.trim(),
+                size.trim()
+            ),
+        ));
     }
 
     let mut src = File::open(splash_path)?;
@@ -412,12 +438,15 @@ mod linux_pid1 {
     use super::*;
 
     fn log_kmsg(msg: &str) {
+        log_kmsg_at(6, msg);
+    }
+
+    fn log_kmsg_at(priority: u8, msg: &str) {
         if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
-            // /dev/kmsg treats each write() syscall as a separate log record; format into one
-            // buffer so priority, prefix, and body stay together as a single kmsg entry.
-            let line = format!("<6>quack-init: {msg}\n");
+            // Each write is one record. Keep its priority, tag and message together.
+            let line = format!("<{priority}>quack-init: {msg}\n");
             let _ = f.write_all(line.as_bytes());
-        } else {
+        } else if priority < 7 {
             eprintln!("quack-init: {msg}");
         }
     }
@@ -685,8 +714,14 @@ mod linux_pid1 {
             None,
         )?;
 
-        if let Err(err) = try_early_fb_splash(Path::new("/splash.bgrx"), Path::new("/dev/fb0")) {
-            log_kmsg(&format!("splash skipped: {err}"));
+        if let Err(err) = try_early_fb_splash(
+            Path::new("/splash.bgrx"),
+            Path::new("/dev/fb0"),
+            Path::new("/sys/class/graphics/fb0"),
+        ) {
+            // The optional framebuffer may still be owned by simplefb. Keep this diagnostic
+            // in the journal without drawing it over the inherited bootloader splash.
+            log_kmsg_at(7, &format!("splash skipped: {err}"));
         }
 
         let cmdline_str = fs::read_to_string("/proc/cmdline")?;
@@ -791,6 +826,27 @@ mod tests {
         sb[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2].copy_from_slice(&magic.to_le_bytes());
         sb[EXT4_UUID_OFFSET..EXT4_UUID_OFFSET + 16].copy_from_slice(&uuid);
         img
+    }
+
+    #[test]
+    fn early_splash_preserves_packed_rgb_and_writes_complete_bgrx() {
+        let tmp = TempDir::new("splash");
+        let splash = tmp.path().join("splash.bgrx");
+        let fb = tmp.path().join("fb0");
+        let frame = vec![0x5a; (SPLASH_ROW_BYTES * SPLASH_HEIGHT) as usize];
+        fs::write(&splash, &frame).unwrap();
+        fs::write(&fb, b"existing bootloader frame").unwrap();
+        fs::write(tmp.path().join("bits_per_pixel"), "24\n").unwrap();
+        fs::write(tmp.path().join("stride"), "2400\n").unwrap();
+        fs::write(tmp.path().join("virtual_size"), "800,1280\n").unwrap();
+        let err = try_early_fb_splash(&splash, &fb, tmp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(fs::read(&fb).unwrap(), b"existing bootloader frame");
+
+        fs::write(tmp.path().join("bits_per_pixel"), "32\n").unwrap();
+        fs::write(tmp.path().join("stride"), "3200\n").unwrap();
+        assert!(try_early_fb_splash(&splash, &fb, tmp.path()).unwrap());
+        assert_eq!(fs::read(&fb).unwrap(), frame);
     }
 
     #[test]
