@@ -22,12 +22,13 @@ const MAX_PENDING: usize = 8;
 const SAMPLE_COUNT: usize = 3;
 const QUARANTINE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-// Cosine thresholds apply only to the model above. The gap between novelty and
-// confidence is deliberately left unclassified.
-const NOVELTY_CEILING: f32 = 0.55;
-const MATCH_FLOOR: f32 = 0.78;
-const PROMOTION_FLOOR: f32 = 0.80;
-const RUNNER_UP_MARGIN: f32 = 0.12;
+// These cosine thresholds were selected using four-second LibriSpeech clips for
+// this model. Leave a gap between novelty and confidence, and require the weaker
+// anchor to clear the runner-up margin.
+const NOVELTY_CEILING: f32 = 0.50;
+const MATCH_FLOOR: f32 = 0.60;
+const PROMOTION_FLOOR: f32 = 0.60;
+const RUNNER_UP_MARGIN: f32 = 0.15;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SpeakerProfileId(String);
@@ -444,10 +445,10 @@ mod tests {
         let mut store = SpeakerProfiles::open(&path).unwrap();
         let now = Instant::now();
         let first = promote(&mut store, 1, 1.0, 0.0, now);
-        let second = promote(&mut store, 5, 0.5, 0.866, now);
+        let second = promote(&mut store, 5, 0.48, 0.88, now);
         let before = fs::read(&path).unwrap();
         for request in 9..20 {
-            let ambiguous = voice(0.866, 0.5, 0.001 * request as f32);
+            let ambiguous = voice(0.86, 0.51, 0.001 * request as f32);
             assert_eq!(store.identify(&ambiguous), None);
             assert_eq!(observe(&mut store, request, Some(&ambiguous), now), None);
         }
@@ -458,7 +459,7 @@ mod tests {
             Some(first)
         );
         assert_eq!(
-            observe(&mut store, 21, Some(&voice(0.5, 0.866, 0.0)), now),
+            observe(&mut store, 21, Some(&voice(0.48, 0.88, 0.0)), now),
             Some(second)
         );
     }
@@ -506,9 +507,9 @@ mod tests {
         let now = Instant::now();
         for (request, sample) in [
             voice(1.0, 0.0, 0.0),
-            voice(0.5, 0.866, 0.0),
-            voice(0.866, 0.5, 0.01),
-            voice(0.866, 0.5, 0.02),
+            voice(0.48, 0.88, 0.0),
+            voice(0.86, 0.51, 0.01),
+            voice(0.86, 0.51, 0.02),
         ]
         .iter()
         .enumerate()
