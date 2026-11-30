@@ -402,15 +402,28 @@ fn cached_whale_has_one_intro_and_one_effect_on_tool_replay() {
     app.settle(Duration::from_millis(700));
     let pcm = app.player.tap_samples(48_000 * 8);
     let intro = active_ranges(&pcm, 240.0, 4000.0);
+    // StreamResampler holds up to ~10 ms (1 frame) until TurnComplete calls finish()
+    // after the 280 ms dedup wait, so count sustained spoken bursts (>= 50 ms) and
+    // verify total active frames match one 180 ms intro rather than two.
+    let intro_bursts: Vec<_> = intro.iter().filter(|r| r.len() >= 5).collect();
+    let intro_frames: usize = intro.iter().map(|r| r.len()).sum();
     let effect = active_ranges(&pcm, 48_000.0 / 440.0, 2200.0);
-    eprintln!("cached whale: intro={intro:?}, effect={effect:?}, duplicate response={repeated}");
+    eprintln!(
+        "cached whale: intro={intro:?} (bursts={}, frames={intro_frames}), effect={effect:?}, duplicate response={repeated}",
+        intro_bursts.len()
+    );
+    assert!(!repeated, "duplicate tool call produced a second tool response");
     assert_eq!(voice.prompt_count(), initial_prompts);
     assert_eq!(
-        (intro.len(), effect.len()),
+        (intro_bursts.len(), effect.len()),
         (1, 1),
         "mixer starts from duplicate tool response={repeated}, intro={intro:?}, effect={effect:?}"
     );
-    assert!(intro[0].end <= effect[0].start);
+    assert!(
+        (14..=22).contains(&intro_frames),
+        "expected one ~180 ms intro (14..=22 10ms frames), got {intro_frames} ({intro:?})"
+    );
+    assert!(intro.last().unwrap().end <= effect[0].start);
     assert!(app.pcm.iter().all(|sample| *sample == 0));
     assert_eq!(
         json!(

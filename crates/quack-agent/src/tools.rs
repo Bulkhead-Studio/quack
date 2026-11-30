@@ -7539,9 +7539,19 @@ mod tests {
         assert_eq!(initial.output["mode"], "auto");
         assert_eq!(initial.output["active_stance"], "landscape");
 
-        let portrait = rt
+        let voice_denied = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
+                "display_orientation_set",
+                json!({ "mode": "portrait" }),
+            )
+            .await;
+        assert!(!voice_denied.ok, "{:?}", voice_denied.output);
+        assert_eq!(voice_denied.output["code"], "quack.policy.principal_denied");
+
+        let portrait = rt
+            .invoke(
+                CallerPrincipal::MaintainerCli,
                 "display_orientation_set",
                 json!({ "mode": "portrait" }),
             )
