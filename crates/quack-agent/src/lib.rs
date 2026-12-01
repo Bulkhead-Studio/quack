@@ -71,7 +71,7 @@ pub use cloud_media::{
 };
 pub use companion::{
     CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, PairedDeviceSummary,
-    PendingPairRequest, mdns_fqdn, start_companion_server,
+    PendingPairRequest, mdns_fqdn, resolve_provider_api_key, start_companion_server,
 };
 pub use events::{
     AmbientMoment, AmbientMomentKind, EventBusSnapshot, EventEnvelope, MomentPolicy, QuackEvent,

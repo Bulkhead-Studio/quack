@@ -3174,6 +3174,51 @@ fn build_auth_status(path: &Path) -> Value {
     json!({ "providers": providers })
 }
 
+fn resolve_provider_api_key_with_env(
+    state_dir: &Path,
+    provider_id: &str,
+    env_var: &str,
+    env_lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let provider_id = provider_id.trim();
+    if !provider_id.is_empty() {
+        let auth_path = state_dir.join("ai-auth.json");
+        if let Ok(saved) = load_ai_auth(&auth_path)
+            && let Some(entry) = saved.providers.get(provider_id)
+        {
+            let trimmed = entry.credential.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let env_var = env_var.trim();
+    if env_var.is_empty() {
+        return None;
+    }
+    let env_val = env_lookup(env_var)?;
+    let trimmed = env_val.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve a provider's API key using the same precedence as [`build_auth_status`]:
+/// `<state_dir>/ai-auth.json` (`providers[provider_id].credential`, trimmed and non-empty)
+/// first, falling back to `std::env::var(env_var)` (trimmed and non-empty).
+///
+/// Never logs or prints secret values.
+pub fn resolve_provider_api_key(
+    state_dir: &Path,
+    provider_id: &str,
+    env_var: &str,
+) -> Option<String> {
+    resolve_provider_api_key_with_env(state_dir, provider_id, env_var, |name| {
+        std::env::var(name).ok()
+    })
+}
+
 async fn handle_auth_provider(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
@@ -6637,5 +6682,135 @@ mod tests {
         assert_eq!(unauth_tool.status().as_u16(), 401);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn resolve_provider_api_key_prefers_saved_ai_auth_and_trims() {
+        let dir = tempdir().unwrap();
+        let saved_key = ["companion", "gemini", "key", "4242"].join("-");
+        let mut auth = PersistedAiAuth::default();
+        auth.providers.insert(
+            "gemini".to_string(),
+            StoredAuthCredential {
+                credential: format!("  {saved_key}  "),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_000,
+            },
+        );
+        let auth_path = dir.path().join("ai-auth.json");
+        save_ai_auth(&auth_path, &auth).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let resolved = resolve_provider_api_key(
+            dir.path(),
+            "gemini",
+            "QUACK_TEST_UNSET_PROVIDER_KEY_SAVED",
+        );
+        assert_eq!(resolved.as_deref(), Some(saved_key.as_str()));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_falls_back_to_env_when_not_saved() {
+        let dir = tempdir().unwrap();
+        let env_key = ["env", "gemini", "fallback", "7777"].join("-");
+        let env_var = "QUACK_TEST_RESOLVE_PROVIDER_API_KEY_FALLBACK";
+        // SAFETY: dedicated test-only environment variable name not shared with other tests.
+        unsafe {
+            std::env::set_var(env_var, format!("  {env_key}  "));
+        }
+        let resolved = resolve_provider_api_key(dir.path(), "gemini", env_var);
+        // SAFETY: restore dedicated test-only environment variable.
+        unsafe {
+            std::env::remove_var(env_var);
+        }
+        assert_eq!(resolved.as_deref(), Some(env_key.as_str()));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_saved_overrides_env() {
+        let dir = tempdir().unwrap();
+        let saved_key = ["saved", "override", "key", "1111"].join("-");
+        let env_key = ["env", "shadowed", "key", "2222"].join("-");
+        let mut auth = PersistedAiAuth::default();
+        auth.providers.insert(
+            "gemini".to_string(),
+            StoredAuthCredential {
+                credential: saved_key.clone(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_001,
+            },
+        );
+        save_ai_auth(&dir.path().join("ai-auth.json"), &auth).unwrap();
+
+        let resolved = resolve_provider_api_key_with_env(
+            dir.path(),
+            "gemini",
+            "GEMINI_API_KEY",
+            |_| Some(env_key.clone()),
+        );
+        assert_eq!(resolved.as_deref(), Some(saved_key.as_str()));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_returns_none_when_missing_empty_or_control_chars() {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            resolve_provider_api_key(
+                dir.path(),
+                "gemini",
+                "QUACK_TEST_UNSET_PROVIDER_KEY_MISSING",
+            ),
+            None
+        );
+
+        // Whitespace-only or control-char saved credentials are ignored (falling back to env).
+        let mut auth = PersistedAiAuth::default();
+        auth.providers.insert(
+            "gemini".to_string(),
+            StoredAuthCredential {
+                credential: "   ".to_string(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_002,
+            },
+        );
+        auth.providers.insert(
+            "openai".to_string(),
+            StoredAuthCredential {
+                credential: "bad\ncred".to_string(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_002,
+            },
+        );
+        save_ai_auth(&dir.path().join("ai-auth.json"), &auth).unwrap();
+
+        assert_eq!(
+            resolve_provider_api_key_with_env(dir.path(), "gemini", "GEMINI_API_KEY", |_| {
+                Some("   ".to_string())
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_provider_api_key_with_env(dir.path(), "openai", "OPENAI_API_KEY", |_| {
+                Some("bad\r\nenv".to_string())
+            }),
+            None
+        );
+        let fallback_key = ["clean", "env", "key", "3333"].join("-");
+        assert_eq!(
+            resolve_provider_api_key_with_env(dir.path(), "gemini", "GEMINI_API_KEY", |_| {
+                Some(fallback_key.clone())
+            }),
+            Some(fallback_key)
+        );
     }
 }

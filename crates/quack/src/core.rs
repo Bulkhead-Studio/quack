@@ -916,6 +916,16 @@ impl Core {
 
     /// Starts a live voice turn, optionally using a language hint from the wake word.
     fn start_conversation(&mut self, trigger: VoiceTrigger, wake_language_hint: Option<String>) {
+        if !self.quack.has_voice_api_key() {
+            let notice = self.quack.voice_api_key_setup_notice();
+            log::info!(
+                event = "quack_voice_not_configured",
+                trigger = trigger.name();
+                "Project Quack voice not configured: missing AI API key"
+            );
+            self.ui(UiCommand::PackReady(notice));
+            return;
+        }
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
         }
@@ -947,6 +957,9 @@ impl Core {
                 log::warn!(event = "quack_voice_start_error", error = e.as_str(); "Project Quack direct voice unavailable: {e}");
                 self.cue("error");
                 self.set_phase(Phase::Error);
+                if let Some(notice) = voice_start_error_notice(&e) {
+                    self.ui(UiCommand::PackReady(notice));
+                }
             }
         }
     }
@@ -2023,6 +2036,25 @@ fn quack_wake_barge_in_allowed(phase: Phase, quack_mode: bool) -> bool {
     quack_mode && matches!(phase, Phase::Speaking | Phase::Thinking)
 }
 
+/// Short, calm on-screen notice when a live voice turn cannot start due to a missing provider key.
+fn voice_start_error_notice(err: &str) -> Option<String> {
+    if !err.contains("missing voice API key") {
+        return None;
+    }
+    let (article, provider) = if err.contains("'openai'") || err.contains("OPENAI_API_KEY") {
+        ("an", "OpenAI")
+    } else if err.contains("'anthropic'") || err.contains("ANTHROPIC_API_KEY") {
+        ("an", "Anthropic")
+    } else if err.contains("'openrouter'") || err.contains("OPENROUTER_API_KEY") {
+        ("an", "OpenRouter")
+    } else {
+        ("a", "Gemini")
+    };
+    Some(format!(
+        "Voice needs {article} {provider} API key — add it in Phone Companion."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2581,5 +2613,109 @@ mod tests {
         assert_eq!(state.percent, 5);
         assert!(!state.muted);
         assert!(!player.is_speaker_muted());
+    }
+
+    #[test]
+    fn voice_start_error_notice_formats_missing_provider_keys() {
+        assert_eq!(
+            voice_start_error_notice(
+                "missing voice API key for provider 'gemini' (not in ai-auth.json or env GEMINI_API_KEY)"
+            )
+            .as_deref(),
+            Some("Voice needs a Gemini API key — add it in Phone Companion.")
+        );
+        assert_eq!(
+            voice_start_error_notice(
+                "missing voice API key for provider 'openai' (not in ai-auth.json or env OPENAI_API_KEY)"
+            )
+            .as_deref(),
+            Some("Voice needs an OpenAI API key — add it in Phone Companion.")
+        );
+        assert_eq!(
+            voice_start_error_notice(
+                "missing voice API key for provider 'anthropic' (not in ai-auth.json or env ANTHROPIC_API_KEY)"
+            )
+            .as_deref(),
+            Some("Voice needs an Anthropic API key — add it in Phone Companion.")
+        );
+        assert_eq!(
+            voice_start_error_notice(
+                "missing voice API key for provider 'openrouter' (not in ai-auth.json or env OPENROUTER_API_KEY)"
+            )
+            .as_deref(),
+            Some("Voice needs an OpenRouter API key — add it in Phone Companion.")
+        );
+        assert_eq!(voice_start_error_notice("network timeout"), None);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn missing_voice_api_key_does_not_enter_error_and_surfaces_calm_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        config.quack.api_key_env = "QUACK_TEST_CORE_MISSING_VOICE_KEY".into();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        // Drain initial startup UI commands.
+        let _: Vec<_> = commands.try_iter().collect();
+        let initial_turn = quack.runtime().ctx.sessions.current_turn_id();
+
+        // 1. Tap Talk without AI credentials: stays on Home, zero wake/error cues, calm setup notice.
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.quack_voice.is_none());
+        assert!(core.summary.cues.is_empty(), "must not play wake or error chime");
+        assert!(!core.summary.phases.contains(&Phase::Error));
+        assert_eq!(quack.runtime().ctx.sessions.current_turn_id(), initial_turn);
+        let emitted: Vec<UiCommand> = commands.try_iter().collect();
+        assert!(!emitted.contains(&UiCommand::View(Phase::Error)));
+        assert!(emitted.contains(&UiCommand::PackReady(
+            "Voice needs a Gemini API key — add it in Phone Companion.".into()
+        )));
+
+        // 2. Wake word without AI credentials: stays on Home, returns mic to Wake, calm setup notice.
+        core.handle(CoreEvent::WakeWord(wakeword::Detection {
+            name: "okay_quack".into(),
+            probability: 0.95,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.quack_voice.is_none());
+        assert_eq!(mic.mode(), MicMode::Wake);
+        assert!(core.summary.cues.is_empty());
+        assert!(!core.summary.phases.contains(&Phase::Error));
+        let wake_emitted: Vec<UiCommand> = commands.try_iter().collect();
+        assert!(!wake_emitted.contains(&UiCommand::View(Phase::Error)));
+        assert!(wake_emitted.contains(&UiCommand::PackReady(
+            "Voice needs a Gemini API key — add it in Phone Companion.".into()
+        )));
     }
 }
