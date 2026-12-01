@@ -750,7 +750,13 @@ impl Core {
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
                     self.quack_followup = false;
-                    if self.cfg.aec_enabled {
+                    if self.quack_active_sound.is_some() {
+                        // Never unpause the mic while a Sound Pack clip is actively playing:
+                        // loud animal/vehicle effects would stream into Gemini Live and trigger
+                        // phantom hallucinations or replay loops.
+                        self.quack_mic_paused = true;
+                        self.d.mic.set(MicMode::Off);
+                    } else if self.cfg.aec_enabled {
                         // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
                         // streaming open so the user can talk over Quack naturally for instant
                         // server-side barge-in (`VoiceEvent::Interrupted`).
@@ -776,7 +782,7 @@ impl Core {
                 }
             }
             CoreEvent::QuackVoiceResumeListening => {
-                if self.quack_voice.is_some() {
+                if self.quack_voice.is_some() && self.quack_active_sound.is_none() {
                     self.resume_quack_listening();
                 }
             }
@@ -1028,6 +1034,9 @@ impl Core {
             }
             Phase::Listening => {
                 if self.quack_voice.is_some() {
+                    if let Some(sid) = self.quack_active_sound.take() {
+                        self.d.player.stop(sid);
+                    }
                     // User spoke the wake word while already in Listening/follow-up state:
                     // unpause mic, refresh idle deadline, and acknowledge instead of ignoring.
                     self.quack_mic_paused = false;
@@ -1059,7 +1068,7 @@ impl Core {
         let Some(handle) = &self.quack_voice else {
             return;
         };
-        if self.quack_mic_paused {
+        if self.quack_mic_paused || self.quack_active_sound.is_some() {
             return;
         }
         // Keep streaming while Thinking (server VAD / barge-in), and also while Speaking when
@@ -2717,5 +2726,94 @@ mod tests {
         assert!(wake_emitted.contains(&UiCommand::PackReady(
             "Voice needs a Gemini API key — add it in Phone Companion.".into()
         )));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn active_sound_keeps_mic_paused_across_speaking_and_resume_until_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player,
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(voice.clone());
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert!(core.quack_voice.is_some());
+        assert_eq!(mic.mode(), MicMode::Stream);
+        assert!(!core.quack_mic_paused);
+
+        // Sound Pack begins playing: mic must immediately pause (`MicMode::Off`).
+        let sound_id = audio::SourceId(42);
+        core.handle(CoreEvent::QuackSoundStarted(sound_id));
+        assert_eq!(core.quack_active_sound, Some(sound_id));
+        assert!(core.quack_mic_paused);
+        assert_eq!(mic.mode(), MicMode::Off);
+
+        // Even with `aec_enabled = true`, QuackVoiceSpeaking MUST NOT unpause the mic while a
+        // Sound Pack clip is actively playing.
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert!(
+            core.quack_mic_paused,
+            "QuackVoiceSpeaking unpaused mic during active Sound Pack"
+        );
+        assert_eq!(
+            mic.mode(),
+            MicMode::Off,
+            "QuackVoiceSpeaking switched mic to Stream during active Sound Pack"
+        );
+
+        // Likewise, QuackVoiceResumeListening MUST NOT unpause the mic while the Sound Pack plays.
+        core.handle(CoreEvent::QuackVoiceResumeListening);
+        assert!(
+            core.quack_mic_paused,
+            "QuackVoiceResumeListening unpaused mic during active Sound Pack"
+        );
+        assert_eq!(
+            mic.mode(),
+            MicMode::Off,
+            "QuackVoiceResumeListening switched mic to Stream during active Sound Pack"
+        );
+
+        // Once AudioEvent::Finished retires the Sound Pack, Core clears `quack_active_sound` and
+        // resumes follow-up listening cleanly.
+        core.handle(CoreEvent::Audio(AudioEvent::Finished(sound_id)));
+        assert_eq!(core.quack_active_sound, None);
+        assert!(!core.quack_mic_paused);
+        assert_eq!(mic.mode(), MicMode::Stream);
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.quack_followup);
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
 }

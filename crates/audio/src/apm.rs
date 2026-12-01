@@ -24,8 +24,10 @@ pub const AEC_REVERB_TAIL_MS: u32 = 450;
 pub const AEC_FRAME_SAMPLES: usize = (CAPTURE_RATE / 100) as usize;
 /// Number of 10 ms frames covering [`AEC_REVERB_TAIL_MS`].
 const TAIL_FRAMES_10MS: u32 = AEC_REVERB_TAIL_MS / 10;
-/// Maximum queued 16 kHz reference samples (200 ms) to bound memory and prevent stale drift.
-const MAX_REF_SAMPLES: usize = (CAPTURE_RATE as usize) / 5;
+/// Maximum queued 16 kHz reference samples (40 ms = two 20 ms periods).
+/// Kept strictly below ALSA's 80 ms playback buffer so thread scheduling jitter can never
+/// push the reference stream behind the acoustic echo (non-causal negative delay).
+const MAX_REF_SAMPLES: usize = AEC_FRAME_SAMPLES * 4;
 
 /// Feature-independent snapshot of WebRTC AEC3 internal metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -170,10 +172,8 @@ impl AecRefBus {
         delay_frames: Option<i64>,
         decimator: &mut Decimator48To16,
     ) {
-        if active {
-            self.tail_remaining_10ms
-                .store(TAIL_FRAMES_10MS, Ordering::Release);
-        } else if self.tail_remaining_10ms.load(Ordering::Acquire) == 0 {
+        let was_idle = self.tail_remaining_10ms.load(Ordering::Acquire) == 0;
+        if !active && was_idle {
             return;
         }
 
@@ -188,6 +188,10 @@ impl AecRefBus {
         let frames_10ms = (decimated.len() / AEC_FRAME_SAMPLES).max(1) as u32;
         if !decimated.is_empty() {
             let mut q = crate::lock(&self.queue);
+            if active && was_idle {
+                // Flush any stale unread tail from a previous burst before starting fresh.
+                q.clear();
+            }
             q.extend(decimated);
             if q.len() > MAX_REF_SAMPLES {
                 let excess = q.len() - MAX_REF_SAMPLES;
@@ -195,8 +199,15 @@ impl AecRefBus {
             }
         }
 
-        if !active {
-            // Count down the 450 ms reverb tail; once 0, gate closes without resetting AEC3.
+        if active {
+            // Open the capture gate only after fresh reference samples are queued so capture
+            // never opens on an empty queue and injects false zeros at speech onset.
+            self.tail_remaining_10ms
+                .store(TAIL_FRAMES_10MS, Ordering::Release);
+        } else {
+            // Count down the 450 ms reverb tail; once 0, close the gate and clear any residual
+            // tail samples so repeated short bursts never accumulate queue lag.
+            let mut closed = false;
             let mut cur = self.tail_remaining_10ms.load(Ordering::Acquire);
             while cur > 0 {
                 let next = cur.saturating_sub(frames_10ms);
@@ -206,18 +217,27 @@ impl AecRefBus {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        closed = next == 0;
+                        break;
+                    }
                     Err(actual) => cur = actual,
                 }
+            }
+            if closed {
+                crate::lock(&self.queue).clear();
             }
         }
     }
 
     /// Pops one 10 ms (160-sample) far-end reference frame for AEC3, filling zeros if the
-    /// queue momentarily drains during the reverb tail. Returns the current delay estimate (ms).
+    /// queue momentarily drains during the reverb tail. Returns the current delay estimate (ms),
+    /// adjusted for any extra period buffered in the reference queue.
     #[allow(dead_code)]
     pub fn pop_render_frame(&self, dst: &mut [f32; AEC_FRAME_SAMPLES]) -> u16 {
         let mut q = crate::lock(&self.queue);
+        let extra_samples = q.len().saturating_sub(AEC_FRAME_SAMPLES * 2);
+        let extra_ms = ((extra_samples * 1000) / CAPTURE_RATE as usize) as u16;
         if q.len() >= AEC_FRAME_SAMPLES {
             for d in dst.iter_mut() {
                 *d = q.pop_front().unwrap_or(0.0);
@@ -229,7 +249,7 @@ impl AecRefBus {
             }
             dst[n..].fill(0.0);
         }
-        self.delay_ms()
+        self.delay_ms().saturating_sub(extra_ms)
     }
 }
 
@@ -1057,6 +1077,121 @@ mod tests {
         assert!(
             lin_dt_bad < 1.0 && dt_bad_ret < 0.10,
             "negative control (misaligned 650 ms double-talk) must show unconverged failure, got lin={lin_dt_bad:.2} dB ret={dt_bad_ret:.3}"
+        );
+    }
+
+    #[test]
+    fn aec_bus_never_accumulates_stale_queue_across_multiple_bursts() {
+        let bus = AecRefBus::new(48_000);
+        let mut dec = Decimator48To16::new(48_000);
+        let silent = vec![0i16; 960 * 2];
+        let loud = vec![10_000i16; 960 * 2];
+        let mut rf = [0.0f32; AEC_FRAME_SAMPLES];
+
+        // Simulate 15 short playback bursts (UI taps, wake chimes, short replies) separated by
+        // silence longer than the 450 ms reverb tail. Every burst must drain cleanly so stale
+        // samples never accumulate in the reference queue.
+        for _burst in 0..15 {
+            for _ in 0..5 {
+                bus.push_playback(&loud, 2, true, Some(3840), &mut dec);
+                if bus.is_active() {
+                    bus.pop_render_frame(&mut rf);
+                    bus.pop_render_frame(&mut rf);
+                }
+            }
+            for _ in 0..30 {
+                bus.push_playback(&silent, 2, false, Some(3840), &mut dec);
+                if bus.is_active() {
+                    bus.pop_render_frame(&mut rf);
+                    bus.pop_render_frame(&mut rf);
+                }
+            }
+            assert!(!bus.is_active());
+        }
+
+        // Start a fresh burst with a recognizable marker sample: capture must observe it
+        // immediately, NOT 200 ms later behind stale unread samples from previous bursts.
+        let marker = vec![16_000i16; 960 * 2];
+        bus.push_playback(&marker, 2, true, Some(3840), &mut dec);
+        assert!(bus.is_active());
+        let delay = bus.pop_render_frame(&mut rf);
+        let max_amp = rf.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_amp > 0.3,
+            "stale reference queue delayed fresh playback burst (max_amp={max_amp}, delay={delay}ms)"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn webrtc_aec3_cancels_echo_after_many_prior_playback_bursts() {
+        // Reproduces Unit 01's exact failure mode: after 12 prior short playback bursts
+        // (taps/chimes/replies) separated by idle gaps, ALSA playback has 80 ms delay (3840 frames)
+        // and capture adds 20 ms (100 ms true acoustic round-trip delay). AEC3 must still stay
+        // strictly causal and achieve > 15 dB ERLE.
+        let bus = AecRefBus::new(48_000);
+        let mut dec = Decimator48To16::new(48_000);
+        let mut aec = Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3");
+        let silent_48k = vec![0i16; 960 * 2];
+        let chime_48k = vec![8_000i16; 960 * 2];
+
+        for _burst in 0..12 {
+            for _ in 0..5 {
+                bus.push_playback(&chime_48k, 2, true, Some(3840), &mut dec);
+                let mut cap = vec![0i16; 320];
+                aec.process_if_active(&mut cap, &bus).unwrap();
+            }
+            for _ in 0..30 {
+                bus.push_playback(&silent_48k, 2, false, Some(3840), &mut dec);
+                let mut cap = vec![0i16; 320];
+                aec.process_if_active(&mut cap, &bus).unwrap();
+            }
+        }
+
+        let mut rng: u32 = 0x51A5_7EEDu32;
+        let mut lp1 = 0.0f32;
+        let mut lp2 = 0.0f32;
+        let mut echo_delay = VecDeque::from(vec![0i16; 1600]); // 100 ms true round-trip delay
+        let mut in_tail = 0.0f64;
+        let mut out_tail = 0.0f64;
+
+        for period in 0..150 {
+            let mut play_48k = Vec::with_capacity(960 * 2);
+            let mut play_16k = Vec::with_capacity(320);
+            for i in 0..960 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((rng >> 16) as i16) as f32 / 32768.0;
+                lp1 += 0.28 * (white - lp1);
+                lp2 += 0.28 * (lp1 - lp2);
+                let s = (lp2 * 45_000.0).clamp(-24_000.0, 24_000.0) as i16;
+                play_48k.push(s);
+                play_48k.push(s);
+                if i % 3 == 0 {
+                    play_16k.push(s);
+                }
+            }
+            bus.push_playback(&play_48k, 2, true, Some(3840), &mut dec);
+            let mut mic_frame = Vec::with_capacity(320);
+            for &s in &play_16k {
+                echo_delay.push_back((s as f32 * 0.5) as i16);
+                mic_frame.push(echo_delay.pop_front().unwrap_or(0));
+            }
+            let in_e: f64 = mic_frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            aec.process_if_active(&mut mic_frame, &bus).unwrap();
+            let out_e: f64 = mic_frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            if period >= 100 {
+                in_tail += in_e;
+                out_tail += out_e;
+            }
+        }
+        let erle_db = 10.0 * (in_tail / out_tail.max(1.0)).log10();
+        eprintln!(
+            "AEC3 post-12-bursts test (100ms true / 80ms ALSA): erle_db={erle_db:.2} dB, stats={:?}",
+            aec.stats()
+        );
+        assert!(
+            erle_db > 15.0,
+            "expected WebRTC AEC3 > 15 dB ERLE after 12 prior playback bursts, got {erle_db:.2} dB"
         );
     }
 }

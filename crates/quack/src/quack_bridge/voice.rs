@@ -579,10 +579,11 @@ impl QuackApplianceController {
             let system_instruction =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
+            let voice = resolve_live_voice(&runtime);
             let cfg = VoiceSessionConfig {
                 model: model.clone(),
                 system_instruction,
-                voice: quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE.to_owned(),
+                voice,
                 tools,
                 manual_vad: false,
             };
@@ -1312,9 +1313,17 @@ impl QuackApplianceController {
                                     audio_drain_rx.is_some() || turn_complete_pending,
                                 );
                             }
-                            if memory_socket_used && !in_flight_tools.is_empty() {
-                                // Do not rotate the capability before its original tool reply.
-                                // The provider emits completion again after receiving that result.
+                            let awaiting_tool_reply = !in_flight_tools.is_empty()
+                                && (memory_socket_used
+                                    || (!speaking_notified
+                                        && answer.is_empty()
+                                        && audio_feeder.is_none()));
+                            if awaiting_tool_reply {
+                                // Do not rotate the turn, advance `provider_turn`, or release
+                                // pending Sound Packs before in-flight tools finish and deliver
+                                // `toolResponse` (Gemini 3.x Live emits a silent sub-turn
+                                // `turnComplete` alongside `toolCall`, then emits completion
+                                // again after its spoken reply).
                                 continue;
                             }
                             provider_turn = provider_turn.wrapping_add(1);
@@ -1763,6 +1772,15 @@ pub(super) async fn drain_voice_audio(
     }
 }
 
+pub(super) fn resolve_live_voice(runtime: &QuackRuntime) -> String {
+    let settings = runtime.ctx.settings.get();
+    runtime.ctx.characters.resolve_voice(
+        settings.effective_lead_character_id(),
+        quack_agent::voice::GEMINI_LIVE_VOICES,
+        quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE,
+    )
+}
+
 pub(super) fn speech_pace_label(pace: f32) -> &'static str {
     if pace < 0.9 {
         "calm"
@@ -2083,5 +2101,66 @@ mod capture_tests {
         // Must report true twice without consuming the injected transport.
         assert!(controller.has_voice_api_key());
         assert!(controller.has_voice_api_key());
+    }
+
+    #[test]
+    fn resolve_live_voice_uses_lead_character_preference_and_defaults_to_aoede() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars_dir = dir.path().join("characters");
+        let png = quack_agent::sounds_pipeline::encode_solid_png(32, 32, [3, 5, 13]).unwrap();
+
+        let bramble = chars_dir.join("bramble");
+        std::fs::create_dir_all(bramble.join("poses")).unwrap();
+        std::fs::write(bramble.join("poses/idle.png"), &png).unwrap();
+        std::fs::write(
+            bramble.join("character.toml"),
+            "format = 1\nid = \"bramble\"\nname = \"Bramble\"\n[colors]\nbackground = \"#03050d\"\n[voice]\nprefer = [\"onyx\", \"charon\", \"orus\"]\n",
+        )
+        .unwrap();
+
+        let plain = chars_dir.join("plain");
+        std::fs::create_dir_all(plain.join("poses")).unwrap();
+        std::fs::write(plain.join("poses/idle.png"), &png).unwrap();
+        std::fs::write(
+            plain.join("character.toml"),
+            "format = 1\nid = \"plain\"\nname = \"Plain\"\n[colors]\nbackground = \"#03050d\"\n",
+        )
+        .unwrap();
+
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.characters_dir = Some(chars_dir);
+        let rt = QuackRuntime::new(rt_cfg).unwrap();
+
+        // Character without `[voice]` falls back to calm default (`Aoede`, never cartoony `Puck`).
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("plain".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Aoede");
+        assert_ne!(resolve_live_voice(&rt), "Puck");
+
+        // Character with `[voice] prefer` resolves its matching Gemini Live voice (`Charon`).
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("bramble".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Charon");
+
+        // Explicit `lead_character_id` takes precedence over `active_character_id`.
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("plain".into()),
+                lead_character_id: Some("bramble".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Charon");
     }
 }

@@ -42,7 +42,10 @@ pub use crate::voice_facade::ToolDefinition;
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-3.8-live";
 
 /// Default fallback prebuilt voice name for Gemini Live sessions.
-pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Puck";
+///
+/// Chosen via 0 dB EN/HE/RU evaluation across all 8 Gemini Live voices for a warm, calm,
+/// natural household cadence rather than high-pitched/cartoony `"Puck"`.
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Aoede";
 
 /// Supported prebuilt voice names for Gemini Live native-audio sessions.
 pub const GEMINI_LIVE_VOICES: &[&str] = &[
@@ -122,23 +125,35 @@ impl Default for PcmUplinkBatcher {
 }
 
 /// Tuned Gemini Live server-side VAD (`realtimeInputConfig.automaticActivityDetection`)
-/// for snappy smart-display turn-taking and immediate barge-in.
+/// for echo-resistant smart-display turn-taking and intentional barge-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceVadConfig {
-    /// `START_SENSITIVITY_HIGH` captures immediate post-wake and soft kitchen speech cleanly.
+    /// Start-of-speech sensitivity (`START_SENSITIVITY_LOW` resists residual echo & room clatter).
     pub start_of_speech_sensitivity: &'static str,
-    /// `END_SENSITIVITY_HIGH` triggers model response promptly after the user stops speaking.
+    /// End-of-speech sensitivity (`END_SENSITIVITY_LOW` avoids clipping natural mid-sentence pauses).
     pub end_of_speech_sensitivity: &'static str,
     /// Leading audio kept before detected speech start (preserves hard initial consonants).
     pub prefix_padding_ms: u32,
-    /// Trailing silence required for end-of-speech (450 ms saves ~500–800 ms over default ~1 s+).
+    /// Trailing silence required for end-of-speech (700 ms balances latency vs. turn completeness).
     pub silence_duration_ms: u32,
     /// Server-side barge-in handling (`START_OF_ACTIVITY_INTERRUPTS`).
     pub activity_handling: &'static str,
 }
 
 impl VoiceVadConfig {
-    /// Low-latency kitchen smart-display preset (snappy end-of-speech + immediate barge-in).
+    /// Echo-resistant household smart-display default: resists speaker echo self-barge-in and
+    /// mid-sentence cutoffs while preserving natural human barge-in.
+    pub const fn balanced() -> Self {
+        Self {
+            start_of_speech_sensitivity: "START_SENSITIVITY_LOW",
+            end_of_speech_sensitivity: "END_SENSITIVITY_LOW",
+            prefix_padding_ms: 200,
+            silence_duration_ms: 700,
+            activity_handling: "START_OF_ACTIVITY_INTERRUPTS",
+        }
+    }
+
+    /// Aggressive low-latency preset (intended for quiet close-mic or headphone environments).
     pub const fn snappy() -> Self {
         Self {
             start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
@@ -152,7 +167,7 @@ impl VoiceVadConfig {
 
 impl Default for VoiceVadConfig {
     fn default() -> Self {
-        Self::snappy()
+        Self::balanced()
     }
 }
 
@@ -170,7 +185,7 @@ pub struct VoiceConnectOptions {
     /// native-audio voice turns never stall on internal thinking; `None` omits `thinkingConfig`.
     pub thinking_budget: Option<u32>,
     /// Tuned server-side VAD (`realtimeInputConfig.automaticActivityDetection`) when
-    /// `VoiceSessionConfig::manual_vad` is `false`. Defaults to `Some(VoiceVadConfig::snappy())`;
+    /// `VoiceSessionConfig::manual_vad` is `false`. Defaults to `Some(VoiceVadConfig::balanced())`;
     /// `None` defers to server defaults.
     pub vad: Option<VoiceVadConfig>,
 }
@@ -181,7 +196,7 @@ impl Default for VoiceConnectOptions {
             resume_handle: None,
             uplink_batch_ms: DEFAULT_UPLINK_BATCH_MS,
             thinking_budget: Some(0),
-            vad: Some(VoiceVadConfig::snappy()),
+            vad: Some(VoiceVadConfig::balanced()),
         }
     }
 }
@@ -523,6 +538,8 @@ pub struct TungsteniteGeminiLiveSession {
     source: Mutex<futures_util::stream::SplitStream<RawWs>>,
     queue: Mutex<VecDeque<VoiceEvent>>,
     manual_vad: bool,
+    suppress_tool_call_turn_complete: bool,
+    pending_tool_turn_complete: AtomicBool,
     connected: AtomicBool,
     uplink: std::sync::Mutex<PcmUplinkBatcher>,
 }
@@ -536,6 +553,17 @@ pub struct TungsteniteGeminiLiveSession {
 /// must be omitted.
 pub fn gemini_live_supports_thinking_budget(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("gemini-2.5")
+}
+
+/// Whether a Gemini Live model emits an intermediate `serverContent.turnComplete: true`
+/// immediately after emitting `toolCall` (before receiving `toolResponse` and generating
+/// its post-tool spoken reply).
+///
+/// Empirically confirmed on `models/gemini-3.8-live` (2 `turnComplete` frames per tool turn:
+/// one for the tool-call sub-turn and one after the post-tool spoken reply), whereas
+/// `gemini-2.5-*` emits only a single `turnComplete` at the very end.
+pub fn gemini_live_emits_tool_call_turn_complete(model: &str) -> bool {
+    !gemini_live_supports_thinking_budget(model)
 }
 
 /// Normalize a tool response payload for Gemini Live `toolResponse.functionResponses[].response`.
@@ -826,6 +854,8 @@ impl TungsteniteGeminiLiveSession {
             source: Mutex::new(source),
             queue: Mutex::new(initial_queue),
             manual_vad: cfg.manual_vad,
+            suppress_tool_call_turn_complete: gemini_live_emits_tool_call_turn_complete(&cfg.model),
+            pending_tool_turn_complete: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
         })
@@ -913,8 +943,7 @@ impl TungsteniteGeminiLiveSession {
                 .unwrap_or(false)
             {
                 events.push(VoiceEvent::Interrupted);
-            }
-            if sc
+            } else if sc
                 .get("turnComplete")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -1043,6 +1072,26 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
         loop {
             if let Some(evt) = self.queue.lock().await.pop_front() {
+                match &evt {
+                    VoiceEvent::ToolCall { .. } if self.suppress_tool_call_turn_complete => {
+                        self.pending_tool_turn_complete.store(true, Ordering::Release);
+                    }
+                    VoiceEvent::AudioPcm24k(_)
+                    | VoiceEvent::OutputTranscript(_)
+                    | VoiceEvent::Interrupted
+                    | VoiceEvent::ToolCallCancelled(_) => {
+                        self.pending_tool_turn_complete.store(false, Ordering::Release);
+                    }
+                    VoiceEvent::TurnComplete
+                        if self.pending_tool_turn_complete.swap(false, Ordering::AcqRel) =>
+                    {
+                        // Gemini 3.x Live emits a sub-turn `turnComplete` right after `toolCall`
+                        // before generating its post-`toolResponse` spoken reply; absorb it so
+                        // callers only observe the true end of the assistant's turn.
+                        continue;
+                    }
+                    _ => {}
+                }
                 return Ok(Some(evt));
             }
             let mut src = self.source.lock().await;
@@ -1978,25 +2027,27 @@ mod tests {
         assert_eq!(fresh["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
         assert!(fresh.get("enableAffectiveDialog").is_none());
         assert!(fresh.get("proactivity").is_none());
+        assert_eq!(DEFAULT_GEMINI_LIVE_VOICE, "Aoede");
+        assert_eq!(VoiceVadConfig::default(), VoiceVadConfig::balanced());
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
             false
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["startOfSpeechSensitivity"],
-            "START_SENSITIVITY_HIGH"
+            "START_SENSITIVITY_LOW"
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
-            "END_SENSITIVITY_HIGH"
+            "END_SENSITIVITY_LOW"
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],
-            120
+            200
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
-            450
+            700
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["activityHandling"],
@@ -2734,5 +2785,159 @@ mod tests {
             assert!(res.ok, "{:?}", res.output);
             assert_eq!(res.output["status"], "confirmation_required");
         }
+    }
+
+    #[test]
+    fn interrupted_and_turn_complete_in_same_frame_emits_only_interrupted() {
+        let events = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"serverContent":{"interrupted":true,"turnComplete":true}}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(events.as_slice(), [VoiceEvent::Interrupted]),
+            "expected only VoiceEvent::Interrupted, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_38_live_absorbs_tool_call_subturn_complete_before_and_after_tool_response() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // setup
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .await
+                .unwrap();
+
+            // Case 1a: toolCall + immediate pre-tool turnComplete BEFORE client sends toolResponse.
+            ws.send(Message::Text(
+                r#"{"toolCall":{"functionCalls":[{"id":"c1","name":"sounds","args":{"action":"play","subject":"duck"}}]}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"generationComplete":true,"turnComplete":true}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            // Receive toolResponse for c1, then emit post-tool spoken reply + real turnComplete.
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                r#"{"serverContent":{"outputTranscription":{"text":"Here's a duck."},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(r#"{"serverContent":{"turnComplete":true}}"#.into()))
+                .await
+                .unwrap();
+
+            // Case 1b: toolCall -> fast client sends toolResponse FIRST -> in-flight pre-tool
+            // turnComplete arrives right AFTER toolResponse (Unit 01 turn 43 race!).
+            ws.send(Message::Text(
+                r#"{"toolCall":{"functionCalls":[{"id":"c2","name":"sounds","args":{"action":"replay"}}]}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // fast toolResponse arrives before pre-tool turnComplete
+            ws.send(Message::Text(r#"{"serverContent":{"turnComplete":true}}"#.into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"outputTranscription":{"text":"Again!"},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQID"}}]}}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(r#"{"serverContent":{"turnComplete":true}}"#.into()))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: "models/gemini-3.8-live".to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        assert!(gemini_live_emits_tool_call_turn_complete(&cfg.model));
+        assert!(!gemini_live_emits_tool_call_turn_complete(
+            "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        ));
+
+        let url = format!("ws://{addr}");
+        let connected = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .unwrap();
+        let s = connected.session;
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+
+        // Turn 1 (Case 1a): ToolCall -> send_tool_response -> must NOT receive premature TurnComplete!
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c1"
+        ));
+        s.send_tool_response("c1", "sounds", json!({"status": "playing"}))
+            .await
+            .unwrap();
+        let next1 = s.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(
+                next1,
+                Some(VoiceEvent::AudioPcm24k(_)) | Some(VoiceEvent::OutputTranscript(_))
+            ),
+            "pre-tool TurnComplete must be absorbed before post-tool reply, got {next1:?}"
+        );
+        // Drain remaining event(s) until real TurnComplete.
+        let mut saw_tc1 = false;
+        for _ in 0..4 {
+            if matches!(
+                s.next_event(Duration::from_secs(2)).await.unwrap(),
+                Some(VoiceEvent::TurnComplete)
+            ) {
+                saw_tc1 = true;
+                break;
+            }
+        }
+        assert!(saw_tc1, "expected final post-tool TurnComplete for turn 1");
+
+        // Turn 2 (Case 1b): ToolCall -> fast send_tool_response -> in-flight pre-tool TurnComplete
+        // must ALSO be absorbed before post-tool audio!
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c2"
+        ));
+        s.send_tool_response("c2", "sounds", json!({"status": "replaying"}))
+            .await
+            .unwrap();
+        let next2 = s.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(
+                next2,
+                Some(VoiceEvent::AudioPcm24k(_)) | Some(VoiceEvent::OutputTranscript(_))
+            ),
+            "in-flight pre-tool TurnComplete after fast toolResponse must be absorbed, got {next2:?}"
+        );
+        let mut saw_tc2 = false;
+        for _ in 0..4 {
+            if matches!(
+                s.next_event(Duration::from_secs(2)).await.unwrap(),
+                Some(VoiceEvent::TurnComplete)
+            ) {
+                saw_tc2 = true;
+                break;
+            }
+        }
+        assert!(saw_tc2, "expected final post-tool TurnComplete for turn 2");
+        let _ = s.close().await;
+        server.await.unwrap();
     }
 }
