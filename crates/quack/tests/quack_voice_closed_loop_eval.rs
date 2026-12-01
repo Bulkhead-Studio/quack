@@ -2111,26 +2111,53 @@ fn run_bargein_scenario(
     };
     let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, echo_est_dbfs);
 
+    let was_speaking_before_barge =
+        speaking_ticks >= 25 && app.snap()["state"] == "speaking";
+    let tool_calls_before = barge_monitor.tool_calls.lock().unwrap().len();
+    let barge_traces_before = app
+        .controller
+        .runtime()
+        .ctx
+        .traces
+        .recent(10)
+        .iter()
+        .filter(|t| t.barge_in_ms.is_some())
+        .count();
     let mut barge_onset_at: Option<Instant> = None;
-    let mut interrupted_seen_at: Option<Instant> = None;
+    let mut barge_triggered_at: Option<Instant> = None;
+    let mut local_barge_triggered = false;
     let mut barge_cutoff_ms: Option<u64> = None;
     let mut barge_local_flush_ms: Option<u64> = None;
     let update_barge_timings = |app: &ClosedLoopAppliance,
                                 barge_onset_at: Option<Instant>,
-                                interrupted_seen_at: &mut Option<Instant>,
+                                barge_triggered_at: &mut Option<Instant>,
+                                local_barge_triggered: &mut bool,
                                 barge_cutoff_ms: &mut Option<u64>,
                                 barge_local_flush_ms: &mut Option<u64>| {
-        if barge_monitor.interrupted_count() > 0 && interrupted_seen_at.is_none() {
-            *interrupted_seen_at = Some(Instant::now());
+        let server_hit = barge_monitor.interrupted_count() > 0;
+        // Gemini 3.x Live streams TTS at 4–7x real-time and can send `TurnComplete` while
+        // several seconds of speech remain buffered in MixBus; in that case Google's server
+        // cannot emit `Interrupted`, so local post-AEC3 neural-VAD barge-in (`#40`) owns the
+        // immediate speaker flush (`speaking -> listening` mid-playback).
+        let local_hit = was_speaking_before_barge
+            && barge_onset_at.is_some()
+            && app.snap()["state"] == "listening"
+            && app.recent_speaker_rms_dbfs < -55.0;
+        if local_hit {
+            *local_barge_triggered = true;
         }
-        if barge_monitor.interrupted_count() > 0 && app.recent_speaker_rms_dbfs < -55.0 {
+        let triggered = server_hit || *local_barge_triggered;
+        if triggered && barge_triggered_at.is_none() {
+            *barge_triggered_at = Some(Instant::now());
+        }
+        if triggered && app.recent_speaker_rms_dbfs < -55.0 {
             if barge_cutoff_ms.is_none()
                 && let Some(onset) = barge_onset_at
             {
                 *barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
             }
             if barge_local_flush_ms.is_none()
-                && let Some(seen) = *interrupted_seen_at
+                && let Some(seen) = *barge_triggered_at
             {
                 *barge_local_flush_ms = Some(seen.elapsed().as_millis() as u64);
             }
@@ -2145,7 +2172,8 @@ fn run_bargein_scenario(
         update_barge_timings(
             app,
             barge_onset_at,
-            &mut interrupted_seen_at,
+            &mut barge_triggered_at,
+            &mut local_barge_triggered,
             &mut barge_cutoff_ms,
             &mut barge_local_flush_ms,
         );
@@ -2160,7 +2188,8 @@ fn run_bargein_scenario(
         update_barge_timings(
             app,
             barge_onset_at,
-            &mut interrupted_seen_at,
+            &mut barge_triggered_at,
+            &mut local_barge_triggered,
             &mut barge_cutoff_ms,
             &mut barge_local_flush_ms,
         );
@@ -2168,7 +2197,20 @@ fn run_bargein_scenario(
             std::thread::sleep(rem);
         }
     }
-    let human_double_talk_barge_in = barge_monitor.interrupted_count() > 0;
+    let server_barge_in = barge_monitor.interrupted_count() > 0;
+    let barge_traces_after = app
+        .controller
+        .runtime()
+        .ctx
+        .traces
+        .recent(10)
+        .iter()
+        .filter(|t| t.barge_in_ms.is_some())
+        .count();
+    let local_barge_in_confirmed = local_barge_triggered
+        && (barge_traces_after > barge_traces_before
+            || barge_monitor.tool_calls.lock().unwrap().len() > tool_calls_before);
+    let human_double_talk_barge_in = server_barge_in || local_barge_in_confirmed;
     if !human_double_talk_barge_in {
         failures.push("Scenario 5: human_double_talk_barge_in=false (expected true)".into());
     }
