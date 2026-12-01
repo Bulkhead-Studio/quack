@@ -85,9 +85,9 @@ impl WakeSensitivityLevel {
 
     pub fn rustpotter_delta(self) -> f32 {
         match self {
-            Self::Less => 0.05,
+            Self::Less => 0.04,
             Self::Normal => 0.0,
-            Self::More => -0.05,
+            Self::More => -0.04,
         }
     }
 }
@@ -505,16 +505,22 @@ impl RustpotterGroup {
         let mut by_dim: BTreeMap<u16, Vec<(WakeModelMeta, Vec<WakewordRef>, WakeSensitivityLevel)>> =
             BTreeMap::new();
         for spec in slots {
-            let legacy_v1_sidecar = spec
+            let legacy_sidecar_version = spec
                 .meta
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".quack-wake.json"))
-                && std::fs::read_to_string(&spec.meta.path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<crate::enroll::QuackWakeSidecar>(&raw).ok())
-                    .is_some_and(|sc| sc.version < crate::enroll::QUACK_WAKE_SIDECAR_VERSION);
+                .then(|| {
+                    std::fs::read_to_string(&spec.meta.path)
+                        .ok()
+                        .and_then(|raw| {
+                            serde_json::from_str::<crate::enroll::QuackWakeSidecar>(&raw).ok()
+                        })
+                        .map(|sc| sc.version)
+                })
+                .flatten()
+                .filter(|&v| v < crate::enroll::QUACK_WAKE_SIDECAR_VERSION);
             let paths = if spec.meta.cluster_paths.is_empty() {
                 vec![spec.meta.path.clone()]
             } else {
@@ -527,13 +533,13 @@ impl RustpotterGroup {
                     Ok(mut rpw) => {
                         if let Some(cut) = spec.detector_cfg.cutoff {
                             rpw.threshold = Some(cut);
-                        } else if legacy_v1_sidecar {
+                        } else if let Some(legacy_ver) = legacy_sidecar_version {
                             let neg = neg_pcm
                                 .get_or_insert_with(crate::enroll::synthetic_kitchen_negative_pcm);
                             let (th, avg_th, pos_med, peak_neg) =
                                 crate::rustpotter_ref::calibrate_cluster_thresholds(&rpw, neg);
                             log::info!(
-                                "wake_slot_recalibrated: {} ({}) legacy v1 -> th={th:.3} avg_th={avg_th:.3} (pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
+                                "wake_slot_recalibrated: {} ({}) legacy v{legacy_ver} -> th={th:.3} avg_th={avg_th:.3} (pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
                                 spec.meta.id,
                                 p.display()
                             );
@@ -573,8 +579,8 @@ impl RustpotterGroup {
             for (meta, clusters, s) in entries {
                 sens = s;
                 let n_clusters = clusters.len();
-                let first_th = clusters.first().and_then(|c| c.threshold).unwrap_or(0.49);
-                let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.34);
+                let first_th = clusters.first().and_then(|c| c.threshold).unwrap_or(0.46);
+                let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.36);
                 if let Err(e) = spotter.add_slot(clusters) {
                     log::warn!(
                         "wake_slot_load_error: skipping rustpotter slot {}: {e}",
@@ -1034,6 +1040,113 @@ mod tests {
             .find_map(|c| mgr.feed(c).unwrap())
             .expect("expected okay_alfred hit among concurrent slots");
         assert_eq!(hit.id, "okay_alfred");
+    }
+
+    #[test]
+    fn legacy_v2_sidecar_auto_recalibrates_on_load_and_sensitivity_delta_is_004() {
+        use crate::enroll::{QuackWakeSidecar, inspect_rustpotter_entry, synthetic_kitchen_negative_pcm};
+
+        assert!((WakeSensitivityLevel::More.rustpotter_delta() - (-0.04)).abs() < 1e-6);
+        assert!((WakeSensitivityLevel::Normal.rustpotter_delta() - 0.0).abs() < 1e-6);
+        assert!((WakeSensitivityLevel::Less.rustpotter_delta() - 0.04).abs() < 1e-6);
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-legacy-v2-recal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_take = |f0: f32, f1: f32, ms: usize| -> Vec<i16> {
+            let n = (SAMPLE_RATE as usize * ms) / 1000;
+            let mut out = Vec::with_capacity(n);
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = i as f32 / n as f32;
+                let env = (t * std::f32::consts::PI).sin().powf(0.4);
+                let syl = 0.4 + 0.6 * (3.0 * std::f32::consts::PI * t).sin().abs();
+                let f = f0 + (f1 - f0) * t;
+                phase += std::f32::consts::TAU * f / SAMPLE_RATE as f32;
+                let s = (phase.sin() + 0.4 * (2.3 * phase).sin()) * 0.7 * env * syl * 0.34;
+                out.push((s * 32767.0).clamp(-32767.0, 32767.0) as i16);
+            }
+            out
+        };
+        let t1 = make_take(240.0, 920.0, 820);
+        let t2 = make_take(244.0, 928.0, 835);
+        let t3 = make_take(238.0, 915.0, 810);
+        let t4 = make_take(242.0, 924.0, 828);
+
+        // Persist an over-tight legacy v2 `.rpw` + `.quack-wake.json` (`th=0.538`).
+        let legacy_rpw = WakewordRef::build_from_pcm_takes(
+            "hey_quack".into(),
+            &[&t1, &t2, &t3, &t4],
+            Some(0.538),
+            Some(0.398),
+            RPW_DEFAULT_MFCC_SIZE,
+        )
+        .unwrap();
+        let rpw_path = dir.join("hey_quack.rpw");
+        legacy_rpw.save_to_file(&rpw_path).unwrap();
+        let sidecar = QuackWakeSidecar {
+            version: 2,
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: WakeEngineKind::Rustpotter,
+            language_hint: Some("en".into()),
+            clusters: vec!["hey_quack.rpw".into()],
+            calibrated_threshold: 0.538,
+            calibrated_avg_threshold: 0.398,
+            created_unix: 1_700_000_000,
+        };
+        let sidecar_path = dir.join("hey_quack.quack-wake.json");
+        std::fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&sidecar).unwrap(),
+        )
+        .unwrap();
+
+        let meta = inspect_rustpotter_entry(&sidecar_path, true, false).unwrap();
+        let spec = WakeSlotSpec {
+            meta,
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut group = RustpotterGroup::new(&[spec]).unwrap();
+        assert_eq!(group.slot_count(), 1);
+
+        // Replay the phrase and verify the emitted detection carries the recalibrated threshold
+        // (<= 0.48 instead of legacy 0.538).
+        let mut stream = vec![0i16; 16_000];
+        stream.extend_from_slice(&make_take(241.0, 922.0, 825));
+        stream.extend(std::iter::repeat_n(0i16, 24_000));
+        let mut at = 0u64;
+        let mut hit = None;
+        for chunk in stream.chunks(320) {
+            if let Some(d) = group.feed(chunk, at).unwrap() {
+                hit = Some(d);
+                break;
+            }
+            at += chunk.len() as u64;
+        }
+        let det = hit.expect("legacy v2 sidecar must detect after auto-recalibration");
+        assert!(
+            det.threshold <= 0.48,
+            "legacy v2 sidecar must auto-recalibrate below 0.48 on load (got {:.3})",
+            det.threshold
+        );
+
+        // Zero false positives on synthetic kitchen negative clip.
+        group.reset();
+        let neg = synthetic_kitchen_negative_pcm();
+        let mut neg_at = 0u64;
+        for chunk in neg.chunks(320) {
+            let fp = group.feed(chunk, neg_at).unwrap();
+            assert!(fp.is_none(), "false positive on negative clip: {fp:?}");
+            neg_at += chunk.len() as u64;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -666,8 +666,8 @@ impl EnrollWorker {
                     self.phase = WorkerPhase::WaitingForSpeech;
                     self.feedback = match done {
                         1 => "Great! Say it again".into(),
-                        2 => "Nice — try a little further back".into(),
-                        _ => "One more time!".into(),
+                        2 => "Step back an arm's length and say it again".into(),
+                        _ => "One more time from a bit further back".into(),
                     };
                     self.feedback_is_error = false;
                     self.publish_snapshot();
@@ -1034,12 +1034,23 @@ mod tests {
 
         // Feed 4 consistent spoken takes separated by trailing silence.
         let silence_gap = vec![4i16; 9_600];
+        let expected_prompts = [
+            "Great! Say it again",
+            "Step back an arm's length and say it again",
+            "One more time from a bit further back",
+        ];
         for k in 0..4 {
             let take = make_vocal_take(280.0 + k as f32 * 4.0, 900.0 + k as f32 * 8.0, 820);
             send_pcm(&frame_tx, &take, &mut idx);
             send_pcm(&frame_tx, &silence_gap, &mut idx);
             if k < 3 {
                 wait_until(&ctrl, &format!("take {}", k + 1), |s| s.takes_done == (k + 1) as i32);
+                assert_eq!(
+                    ctrl.snapshot().feedback,
+                    expected_prompts[k],
+                    "unexpected Step 2 prompt after take {}",
+                    k + 1
+                );
             }
         }
         wait_until(&ctrl, "testing", |s| s.phase == "testing");

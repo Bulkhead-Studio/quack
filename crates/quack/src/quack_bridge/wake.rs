@@ -12,6 +12,12 @@ impl QuackApplianceController {
         self.wake_models.lock().unwrap().clone()
     }
 
+    /// Monotonic generation bumped on every enrollment save or wake model mutation so
+    /// `QuackUiDriver` hot-reloads active slots even when the active wake-word ID list is unchanged.
+    pub fn wake_reload_generation(&self) -> u64 {
+        self.wake_reload_generation.load(Ordering::Acquire)
+    }
+
     /// Re-scan wake word directories off the UI thread so post-install drop-ins & recordings appear live.
     pub fn refresh_wake_models(&self) {
         let discovered = crate::wake_models::discover_wake_models_with_config(
@@ -21,6 +27,8 @@ impl QuackApplianceController {
             &self.wake_cfg,
         );
         *self.wake_models.lock().unwrap() = discovered;
+        self.wake_reload_generation.fetch_add(1, Ordering::AcqRel);
+        self.mark_ui_dirty();
     }
 
     /// Attach live VCNL4200 Active Force and 48 kHz ultrasonic sonar hardware handles for `QuackUiDriver`.
@@ -51,6 +59,7 @@ impl QuackApplianceController {
         let configured_wake_model = self.configured_wake_model.clone();
         let wake_cfg = self.wake_cfg.clone();
         let wake_models = Arc::clone(&self.wake_models);
+        let wake_reload_generation = Arc::clone(&self.wake_reload_generation);
         let runtime = Arc::clone(&self.runtime);
         let touch_tx = self.touch_tx.clone();
         let wake_toast = Arc::clone(&self.wake_toast);
@@ -102,6 +111,7 @@ impl QuackApplianceController {
                     Instant::now() + Duration::from_secs(5),
                 ));
             }
+            wake_reload_generation.fetch_add(1, Ordering::AcqRel);
             ui_dirty.mark();
         });
         let ctrl = Arc::new(WakeEnrollController::spawn(
@@ -221,6 +231,7 @@ pub(super) struct QuackWakeBackend {
     pub(super) configured_wake_model: String,
     pub(super) wake_cfg: QuackWakeCfg,
     pub(super) wake_models: Arc<Mutex<Vec<crate::wake_models::WakeWordModelInfo>>>,
+    pub(super) wake_reload_generation: Arc<AtomicU64>,
     pub(super) wake_enroll: Arc<Mutex<Option<Arc<WakeEnrollController>>>>,
     pub(super) runtime: Arc<QuackRuntime>,
     pub(super) ui_dirty: UiDirtyWake,
@@ -342,6 +353,7 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
                 ..Default::default()
             });
         }
+        self.wake_reload_generation.fetch_add(1, Ordering::AcqRel);
         self.ui_dirty.mark();
         Ok(removed)
     }

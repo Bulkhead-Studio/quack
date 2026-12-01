@@ -227,29 +227,123 @@ pub fn trim_and_validate_take(
     })
 }
 
-/// Deterministic ~6 s synthetic multi-band speech/kitchen negative clip for on-device calibration
-/// (zero extra fixture files on disk).
+/// Deterministic ~10 s synthetic multi-condition speech/kitchen negative clip for on-device
+/// calibration (zero extra fixture files on disk):
+/// - 0..2 s: lower-pitch conversational speech formants
+/// - 2..4 s: higher-pitch conversational speech formants + fricatives
+/// - 4..6 s: rapid multi-talker overlapping syllables / kitchen babble
+/// - 6..8 s: broadband running faucet water + range-hood fan rumble
+/// - 8..10 s: sharp metallic dish clinks + cutlery clatter over distant speech
 pub fn synthetic_kitchen_negative_pcm() -> Vec<i16> {
-    let total = SAMPLE_RATE as usize * 6;
+    let sr = SAMPLE_RATE as usize;
+    let total = sr * 10;
     let mut out = Vec::with_capacity(total);
     let mut rng: u32 = 0x51A7_9E3D;
+    let mut pink_lp = 0.0f32;
+    let mut prev_noise = 0.0f32;
+    let mut ph_a = 0.0f32;
+    let mut ph_b = 0.0f32;
+    let mut ph_f1 = 0.0f32;
+    let mut ph_f2 = 0.0f32;
+    let mut ph_f3 = 0.0f32;
+    let inv_sr = 1.0 / SAMPLE_RATE as f32;
+
     for i in 0..total {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        // LCG white noise for broadband kitchen clatter/water.
+        let t = i as f32 * inv_sr;
+        // LCG white noise + 1-pole low-pass (water/fan) + 1st-diff high-pass (fricatives).
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-        let noise = ((rng >> 16) as i16) as f32 / 32768.0;
-        // Speech-like formant modulation + dish clink bursts.
-        let formant = (2.0 * PI * 180.0 * t).sin() * 0.25
-            + (2.0 * PI * 620.0 * t).sin() * 0.20
-            + (2.0 * PI * 1850.0 * t).sin() * 0.12;
-        let syllable_env = (2.0 * PI * 3.7 * t).sin().max(0.0);
-        let clink = if (i % 19_200) < 240 {
-            (2.0 * PI * 3400.0 * t).sin() * 0.45
-        } else {
-            0.0
+        let white = ((rng >> 16) as i16) as f32 / 32768.0;
+        pink_lp = pink_lp * 0.92 + white * 0.08;
+        let fric = (white - prev_noise) * 0.5;
+        prev_noise = white;
+
+        let seg = i / (sr * 2);
+        let s = match seg {
+            0 => {
+                // Lower-pitch conversational speech formants (F0 ~110..145 Hz, gliding F1/F2/F3).
+                let f0 = 125.0 + 18.0 * (2.0 * PI * 1.1 * t).sin();
+                let f1 = 520.0 + 210.0 * (2.0 * PI * 2.3 * t).sin();
+                let f2 = 1480.0 + 520.0 * (2.0 * PI * 1.7 * t).cos();
+                let f3 = 2550.0 + 220.0 * (2.0 * PI * 0.9 * t).sin();
+                ph_a += 2.0 * PI * f0 * inv_sr;
+                ph_f1 += 2.0 * PI * f1 * inv_sr;
+                ph_f2 += 2.0 * PI * f2 * inv_sr;
+                ph_f3 += 2.0 * PI * f3 * inv_sr;
+                let syl =
+                    ((2.0 * PI * 3.8 * t).sin() + 0.35 * (2.0 * PI * 5.7 * t).sin()).max(0.0);
+                let voice = 0.30 * ph_a.sin()
+                    + 0.28 * ph_f1.sin()
+                    + 0.22 * ph_f2.sin()
+                    + 0.12 * ph_f3.sin();
+                voice * syl * 0.42 + pink_lp * 0.12 + white * 0.03
+            }
+            1 => {
+                // Higher-pitch conversational speech (F0 ~215..295 Hz) + consonant fricatives.
+                let f0 = 255.0 + 38.0 * (2.0 * PI * 1.4 * t).sin();
+                let f1 = 680.0 + 240.0 * (2.0 * PI * 2.9 * t).cos();
+                let f2 = 1920.0 + 580.0 * (2.0 * PI * 2.1 * t).sin();
+                let f3 = 3050.0 + 280.0 * (2.0 * PI * 1.3 * t).cos();
+                ph_a += 2.0 * PI * f0 * inv_sr;
+                ph_f1 += 2.0 * PI * f1 * inv_sr;
+                ph_f2 += 2.0 * PI * f2 * inv_sr;
+                ph_f3 += 2.0 * PI * f3 * inv_sr;
+                let syl = (2.0 * PI * 4.3 * t).sin().max(0.0);
+                let fric_gate = if (i % 3_680) < 420 { 1.0 } else { 0.0 };
+                let voice = 0.28 * ph_a.sin()
+                    + 0.26 * ph_f1.sin()
+                    + 0.22 * ph_f2.sin()
+                    + 0.14 * ph_f3.sin();
+                voice * syl * 0.40 + fric * fric_gate * 0.22 + white * 0.03
+            }
+            2 => {
+                // Rapid overlapping syllables / multi-talker kitchen babble.
+                let f0_a = 140.0 + 25.0 * (2.0 * PI * 2.2 * t).sin();
+                let f0_b = 235.0 + 35.0 * (2.0 * PI * 2.7 * t).cos();
+                let f1 = 610.0 + 260.0 * (2.0 * PI * 4.1 * t).sin();
+                let f2 = 1680.0 + 640.0 * (2.0 * PI * 3.3 * t).cos();
+                ph_a += 2.0 * PI * f0_a * inv_sr;
+                ph_b += 2.0 * PI * f0_b * inv_sr;
+                ph_f1 += 2.0 * PI * f1 * inv_sr;
+                ph_f2 += 2.0 * PI * f2 * inv_sr;
+                let syl_a = (2.0 * PI * 5.3 * t).sin().max(0.0);
+                let syl_b = (2.0 * PI * 6.7 * t + 1.1).sin().max(0.0);
+                let talk_a = (0.35 * ph_a.sin() + 0.30 * ph_f1.sin()) * syl_a;
+                let talk_b = (0.32 * ph_b.sin() + 0.28 * ph_f2.sin()) * syl_b;
+                (talk_a + talk_b) * 0.45 + fric * 0.08 + pink_lp * 0.14
+            }
+            3 => {
+                // Broadband running tap water + range hood fan rumble.
+                let fan = 0.16 * (2.0 * PI * 60.0 * t).sin()
+                    + 0.12 * (2.0 * PI * 120.0 * t).sin()
+                    + 0.07 * (2.0 * PI * 240.0 * t).sin();
+                let water_surge = 0.7 + 0.3 * (2.0 * PI * 0.85 * t).sin();
+                fan + (white * 0.20 + pink_lp * 0.55 + fric * 0.14) * water_surge
+            }
+            _ => {
+                // Sharp metallic dish clinks / cutlery clatter over distant background speech.
+                let clink_pos = i % 6_400;
+                let clink_env = if clink_pos < 960 {
+                    (-(clink_pos as f32) / 190.0).exp()
+                } else {
+                    0.0
+                };
+                let clink_alt = (i / 6_400) % 2;
+                let (c1, c2) = if clink_alt == 0 {
+                    (2650.0, 4150.0)
+                } else {
+                    (3350.0, 5400.0)
+                };
+                let clink = clink_env
+                    * (0.42 * (2.0 * PI * c1 * t).sin() + 0.28 * (2.0 * PI * c2 * t).sin());
+                let bg_f0 = 175.0 + 22.0 * (2.0 * PI * 1.6 * t).sin();
+                ph_a += 2.0 * PI * bg_f0 * inv_sr;
+                ph_f1 += 2.0 * PI * (580.0 + 180.0 * (2.0 * PI * 2.5 * t).sin()) * inv_sr;
+                let bg_syl = (2.0 * PI * 3.9 * t).sin().max(0.0);
+                let bg = (0.26 * ph_a.sin() + 0.24 * ph_f1.sin()) * bg_syl * 0.28;
+                clink + bg + white * 0.06
+            }
         };
-        let s = (formant * syllable_env * 0.35 + noise * 0.08 + clink).clamp(-0.9, 0.9);
-        out.push((s * 32767.0) as i16);
+        out.push((s.clamp(-0.92, 0.92) * 32767.0) as i16);
     }
     out
 }
@@ -270,8 +364,8 @@ pub struct QuackWakeSidecar {
     pub created_unix: i64,
 }
 
-/// Current managed sidecar schema version (`2`: real LOO positive + unclamped negative calibration).
-pub const QUACK_WAKE_SIDECAR_VERSION: u32 = 2;
+/// Current managed sidecar schema version (`3`: far-field-calibrated P75 + centroid scoring).
+pub const QUACK_WAKE_SIDECAR_VERSION: u32 = 3;
 
 /// Builds and calibrates a [`WakewordRef`] speaker cluster from validated takes.
 /// Returns `(cluster, threshold, pos_median, peak_neg)`.
@@ -372,8 +466,8 @@ pub fn save_enrolled_wakeword(
                 .map(|l| normalize_iso_lang(&l))
                 .filter(|l| !l.is_empty()),
             clusters: Vec::new(),
-            calibrated_threshold: cluster.threshold.unwrap_or(0.49),
-            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.34),
+            calibrated_threshold: cluster.threshold.unwrap_or(0.46),
+            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.36),
             created_unix: now_unix,
         };
         (sc, format!("{id}.rpw"))
@@ -630,5 +724,25 @@ mod tests {
         assert!(delete_user_wakeword(&dir, "quack_he").unwrap());
         assert!(!meta2.path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_kitchen_negative_covers_10s_and_sidecar_is_v3() {
+        assert_eq!(QUACK_WAKE_SIDECAR_VERSION, 3);
+        let neg = synthetic_kitchen_negative_pcm();
+        assert!(
+            neg.len() >= SAMPLE_RATE as usize * 10,
+            "expected >= 10 s synthetic kitchen negative clip, got {} samples",
+            neg.len()
+        );
+        // Every 2 s acoustic segment must have non-trivial energy (no dead/silent tail).
+        let seg_len = SAMPLE_RATE as usize * 2;
+        for (idx, seg) in neg.chunks_exact(seg_len).enumerate() {
+            let db = frame_rms_dbfs(seg);
+            assert!(
+                db > -32.0 && db < -4.0,
+                "segment {idx} RMS out of realistic range: {db:.1} dBFS"
+            );
+        }
     }
 }

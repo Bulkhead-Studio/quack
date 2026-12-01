@@ -759,16 +759,22 @@ impl CompiledCluster {
             return ClusterScoreDetail::Below;
         }
         let unified = aggregate_scores(score_buf, score_mode);
-        if avg_score >= avg_th && unified >= th {
+        let effective = if self.avg.is_some() && avg_th > 0.0 && avg_score >= avg_th {
+            unified.max(0.55 * avg_score + 0.45 * unified)
+        } else {
+            unified
+        };
+        let unified_floor = (th - 0.035).max(0.38).min(th);
+        if avg_score >= avg_th && effective >= th && unified >= unified_floor {
             ClusterScoreDetail::Hit {
-                score: unified,
+                score: effective,
                 threshold: th,
                 avg_score,
                 avg_threshold: avg_th,
             }
-        } else if unified >= th * 0.78 {
+        } else if effective >= th * 0.78 {
             ClusterScoreDetail::NearMiss {
-                score: unified,
+                score: effective,
                 threshold: th,
                 avg_score,
                 avg_threshold: avg_th,
@@ -843,16 +849,19 @@ impl Default for RustpotterSpotterConfig {
     fn default() -> Self {
         Self {
             mfcc_size: RPW_DEFAULT_MFCC_SIZE,
-            threshold: 0.49,
-            avg_threshold: 0.34,
-            min_scores: 4,
+            threshold: 0.46,
+            avg_threshold: 0.36,
+            min_scores: 5,
             eager: false,
-            score_mode: ScoreMode::Median,
+            score_mode: ScoreMode::P75,
             band_size: RPW_DEFAULT_BAND_SIZE,
             score_ref: RPW_DEFAULT_SCORE_REF,
             vad_mode: Some(VadMode::Easy),
             vad_hang_frames: 150, // 1.5 s hang (vs upstream 5.0 s)
-            gain_normalizer: true,
+            // MFCCs with c0 dropped + utterance mean normalization + cosine DTW are already
+            // scale-invariant, and capture runs WebRTC AGC2; a rolling time-varying gain
+            // normalizer distorts mid-utterance MFCC slopes relative to enrollment takes.
+            gain_normalizer: false,
             min_gain: 0.25,
             max_gain: 2.0,
         }
@@ -956,7 +965,7 @@ impl RustpotterSpotter {
             }
         }
         let compiled: Vec<CompiledCluster> = clusters.iter().map(CompiledCluster::from_ref).collect();
-        // Use Median when a cluster has >=3 takes, Average for smaller drop-in files.
+        // Use configured score_mode (default P75) when a cluster has >=3 takes, Average for smaller drop-in files.
         let min_takes = compiled.iter().map(|c| c.samples.len()).min().unwrap_or(1);
         let score_mode = if min_takes >= 3 {
             self.cfg.score_mode
@@ -1230,9 +1239,9 @@ impl RustpotterSpotter {
             }
             self.near_active = None;
             self.near_gap = 0;
-            // Settle window after peak match: 80..180 ms (fast, snappy response while still
+            // Settle window after peak match: 60..120 ms (snappy response while still
             // letting the best-scoring alignment win across nearby frames).
-            self.countdown = (self.max_mfcc_frames / 5).clamp(8, 18);
+            self.countdown = (self.max_mfcc_frames / 5).clamp(6, 12);
         } else if let Some(nm) = best_near {
             self.record_near_miss(nm);
         } else if self.near_active.is_some() {
@@ -1473,7 +1482,7 @@ pub fn calibrate_against_negatives(
     let dim = rpw.mfcc_size as usize;
     let cluster = CompiledCluster::from_ref(rpw);
     let score_mode = if cluster.samples.len() >= 3 {
-        ScoreMode::Median
+        ScoreMode::P75
     } else {
         ScoreMode::Average
     };
@@ -1499,7 +1508,7 @@ pub fn calibrate_against_negatives(
         for slice in slices.iter().take(n_slices) {
             window.push_back(slice[..dim].to_vec());
             if window.len() >= cluster.max_frames {
-                if let Some((score, _)) = cluster.raw_score(
+                if let Some((unified, avg_score)) = cluster.raw_score(
                     &window,
                     dim,
                     RPW_DEFAULT_BAND_SIZE,
@@ -1508,25 +1517,30 @@ pub fn calibrate_against_negatives(
                     &mut scratch,
                     &mut score_buf,
                 ) {
-                    peak_neg = peak_neg.max(score);
+                    let effective = if cluster.avg.is_some() {
+                        unified.max(0.55 * avg_score + 0.45 * unified)
+                    } else {
+                        unified
+                    };
+                    peak_neg = peak_neg.max(effective);
                 }
                 window.pop_front();
             }
         }
     }
-    let calibrated_th = base_threshold.max((peak_neg + 0.08).min(0.72));
-    let calibrated_avg = base_avg_threshold.max((peak_neg - 0.05).clamp(0.28, 0.55));
+    let calibrated_th = base_threshold.max((peak_neg + 0.11).min(0.58));
+    let calibrated_avg = base_avg_threshold.max((peak_neg + 0.07).clamp(0.32, 0.43));
     (calibrated_th, calibrated_avg, peak_neg)
 }
 
-/// Calibrates `(threshold, avg_threshold, pos_median, peak_neg)` jointly from the cluster's
-/// leave-one-out positive scores and unclamped negative background scores.
+/// Calibrates `(threshold, avg_threshold, pos_median, peak_neg)` jointly from negative
+/// separation and far-field attenuation margin (never over-tightening clean close-mic takes).
 pub fn calibrate_cluster_thresholds(
     rpw: &WakewordRef,
     negative_pcm: &[i16],
 ) -> (f32, f32, f32, f32) {
     let score_mode = if rpw.samples_features.len() >= 3 {
-        ScoreMode::Median
+        ScoreMode::P75
     } else {
         ScoreMode::Average
     };
@@ -1540,10 +1554,13 @@ pub fn calibrate_cluster_thresholds(
         let min = pos_scores[0];
         (med, min)
     };
-    let safe_floor = (peak_neg + 0.08).clamp(0.42, 0.68);
-    let pos_target = (pos_min * 0.88).min(pos_med * 0.88).clamp(0.44, 0.56);
-    let threshold = safe_floor.max(pos_target).min(0.68);
-    let avg_threshold = (threshold - 0.14).max(peak_neg * 0.85).clamp(0.28, 0.45);
+    let safe_floor = (peak_neg + 0.11).clamp(0.41, 0.52);
+    let pos_farfield_target = (pos_min * 0.74).min(pos_med * 0.74).clamp(0.42, 0.465);
+    let base_threshold = safe_floor.max(pos_farfield_target).min(0.50);
+    // Clean close-mic takes never push threshold above 0.50; only genuinely high negative
+    // similarity (`peak_neg + 0.11 > 0.50`) raises threshold further, capped at 0.58.
+    let threshold = base_threshold.max((peak_neg + 0.11).min(0.58));
+    let avg_threshold = (threshold - 0.08).max(peak_neg + 0.07).clamp(0.32, 0.43);
     (threshold, avg_threshold, pos_med, peak_neg)
 }
 
@@ -1731,5 +1748,317 @@ mod tests {
         assert!(near.score < near.threshold);
         assert!(near.score >= near.threshold * 0.78);
         assert!(near.frames >= 2);
+    }
+
+    fn apply_far_field_degradation(pcm: &[i16], atten_db: f32, speed_ratio: f32) -> Vec<i16> {
+        // 1. Slight speed warp via linear interpolation (models natural speech-rate variance).
+        let out_len = ((pcm.len() as f32) / speed_ratio).round().max(1.0) as usize;
+        let mut warped = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let src = i as f32 * speed_ratio;
+            let idx = (src.floor() as usize).min(pcm.len().saturating_sub(1));
+            let next = (idx + 1).min(pcm.len().saturating_sub(1));
+            let frac = src - idx as f32;
+            let s = pcm[idx] as f32 * (1.0 - frac) + pcm[next] as f32 * frac;
+            warped.push(s);
+        }
+        // 2. Early room reflections (15 ms, 32 ms, 55 ms) + attenuation + gentle kitchen floor.
+        let gain = 10.0f32.powf(atten_db / 20.0);
+        let d1 = (SAMPLE_RATE as usize * 15) / 1000;
+        let d2 = (SAMPLE_RATE as usize * 32) / 1000;
+        let d3 = (SAMPLE_RATE as usize * 55) / 1000;
+        let mut rng: u32 = 0x1357_2468;
+        let mut out = Vec::with_capacity(warped.len());
+        for i in 0..warped.len() {
+            let dry = warped[i];
+            let r1 = if i >= d1 { warped[i - d1] * 0.24 } else { 0.0 };
+            let r2 = if i >= d2 { warped[i - d2] * 0.14 } else { 0.0 };
+            let r3 = if i >= d3 { warped[i - d3] * 0.08 } else { 0.0 };
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let floor = (((rng >> 16) as i16) as f32 / 32768.0) * 18.0;
+            let mixed = (dry + r1 + r2 + r3) * gain + floor;
+            out.push(mixed.clamp(-32767.0, 32767.0) as i16);
+        }
+        out
+    }
+
+    #[test]
+    fn clean_close_mic_calibration_does_not_overtighten_and_detects_far_field_with_zero_neg_fp() {
+        // Verify default spotter settings match far-field tuning invariants.
+        let default_cfg = RustpotterSpotterConfig::default();
+        assert_eq!(default_cfg.score_mode, ScoreMode::P75);
+        assert_eq!(default_cfg.min_scores, 5);
+        assert!(!default_cfg.gain_normalizer);
+
+        // 4 very clean, consistent close-mic takes (high LOO pos_med > 0.62, low peak_neg).
+        let take1 = synth_chirp_phrase(240.0, 920.0, 820, 0.36);
+        let take2 = synth_chirp_phrase(244.0, 928.0, 835, 0.35);
+        let take3 = synth_chirp_phrase(238.0, 915.0, 810, 0.38);
+        let take4 = synth_chirp_phrase(242.0, 924.0, 828, 0.34);
+
+        // Verify mathematical scale invariance of MFCC extraction under -18 dB attenuation:
+        // ln(k^2 * P) = ln(k^2) + ln(P), and DCT-II for k >= 1 annihilates any constant offset.
+        let atten_gain = 10.0f32.powf(-18.0 / 20.0);
+        let mut ext_orig = FastMfccExtractor::new(RPW_DEFAULT_MFCC_SIZE);
+        let mut ext_quiet = FastMfccExtractor::new(RPW_DEFAULT_MFCC_SIZE);
+        let mut max_float_err = 0.0f32;
+        for chunk in take1.chunks_exact(RPW_FRAME_SAMPLES) {
+            let mut f_orig = [0.0f32; RPW_FRAME_SAMPLES];
+            let mut f_quiet = [0.0f32; RPW_FRAME_SAMPLES];
+            for i in 0..RPW_FRAME_SAMPLES {
+                f_orig[i] = chunk[i] as f32 / 32768.0;
+                f_quiet[i] = f_orig[i] * atten_gain;
+            }
+            let mut m_orig = Vec::new();
+            let mut m_quiet = Vec::new();
+            ext_orig.process_frame_30ms(&f_orig, |v| m_orig.push(v.to_vec()));
+            ext_quiet.process_frame_30ms(&f_quiet, |v| m_quiet.push(v.to_vec()));
+            for (a, b) in m_orig.iter().zip(m_quiet.iter()) {
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    max_float_err = max_float_err.max((x - y).abs());
+                }
+            }
+        }
+        assert!(
+            max_float_err < 1e-3,
+            "MFCCs with c0 dropped must be mathematically scale-invariant under -18 dB (max_err={max_float_err})"
+        );
+
+        let take1_minus18db: Vec<i16> = take1
+            .iter()
+            .map(|&s| ((s as f32 * atten_gain).round()).clamp(-32767.0, 32767.0) as i16)
+            .collect();
+        let pcm16_consistency =
+            score_take_consistency(&take1, &take1_minus18db, RPW_DEFAULT_MFCC_SIZE).unwrap();
+        assert!(
+            pcm16_consistency > 0.72,
+            "quantized -18 dB PCM16 replay must retain high DTW consistency (got {pcm16_consistency:.3})"
+        );
+
+        let mut rpw = WakewordRef::build_from_pcm_takes(
+            "hey_quack".into(),
+            &[&take1, &take2, &take3, &take4],
+            None,
+            None,
+            RPW_DEFAULT_MFCC_SIZE,
+        )
+        .unwrap();
+        let neg = crate::enroll::synthetic_kitchen_negative_pcm();
+        let (th, avg_th, pos_med, peak_neg) = calibrate_cluster_thresholds(&rpw, &neg);
+        assert!(pos_med > 0.62, "expected clean close-mic pos_med > 0.62, got {pos_med}");
+        assert!(
+            th <= 0.48,
+            "clean close-mic takes must NOT over-tighten threshold above 0.48 (got th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})"
+        );
+        assert!(
+            (0.32..=0.43).contains(&avg_th),
+            "expected calibrated avg_th in 0.32..=0.43, got {avg_th:.3}"
+        );
+
+        rpw.threshold = Some(th);
+        rpw.avg_threshold = Some(avg_th);
+        let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig::default());
+        spotter.add_slot(vec![rpw]).unwrap();
+
+        // Far-field replay: -18 dB attenuation + room reverb + 5% speech-rate warp.
+        let far_field = apply_far_field_degradation(&take1, -18.0, 1.05);
+        let mut stream = vec![0i16; 16_000];
+        stream.extend_from_slice(&far_field);
+        stream.extend(std::iter::repeat_n(0i16, 24_000));
+        let hit = stream
+            .chunks(320)
+            .find_map(|c| spotter.feed_i16(c))
+            .expect("attenuated (-18 dB) + reverb + speed-warped far-field replay must detect");
+        assert!(hit.score >= hit.threshold);
+
+        // Multi-condition synthetic kitchen negative clip must yield ZERO false positives.
+        spotter.reset();
+        let fp = neg.chunks(320).find_map(|c| spotter.feed_i16(c));
+        assert!(
+            fp.is_none(),
+            "synthetic kitchen negative clip produced false positive: {fp:?} (th={th:.3}, peak_neg={peak_neg:.3})"
+        );
+    }
+
+    #[test]
+    fn real_speech_fixture_far_field_recall_and_negative_rejection() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let train_paths = [
+            root.join("fixtures/nabu/okay_nabu_lessac_plain.wav"),
+            root.join("fixtures/nabu/okay_nabu_lessac_fast.wav"),
+            root.join("fixtures/nabu/okay_nabu_lessac_comma.wav"),
+            root.join("fixtures/nabu/okay_nabu_lessac_slow.wav"),
+        ];
+        let test_path = root.join("fixtures/nabu/okay_nabu_lessac_comma_slow.wav");
+        if !train_paths.iter().all(|p| p.is_file()) || !test_path.is_file() {
+            return;
+        }
+        let trim_speech = |raw: &[i16]| -> Vec<i16> {
+            let floor = crate::enroll::estimate_ambient_floor_dbfs(&raw[..raw.len().min(3200)]);
+            crate::enroll::trim_and_validate_take(raw, floor, None)
+                .map(|v| v.pcm)
+                .unwrap_or_else(|_| raw.to_vec())
+        };
+        let takes: Vec<Vec<i16>> = train_paths
+            .iter()
+            .map(|p| trim_speech(&crate::wav::read_16k(p, Some(0)).unwrap()))
+            .collect();
+        let slices: Vec<&[i16]> = takes.iter().map(Vec::as_slice).collect();
+        let (rpw, th, pos_med, peak_neg) =
+            crate::enroll::build_calibrated_cluster("okay_nabu", &slices).unwrap();
+        assert!(
+            th <= 0.50,
+            "real speech calibration should stay far-field friendly (th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})"
+        );
+
+        let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig::default());
+        spotter.add_slot(vec![rpw]).unwrap();
+
+        // Held-out take degraded to far-field (-18 dB + early reflections).
+        let held_out = crate::wav::read_16k(&test_path, Some(0)).unwrap();
+        let far_field = apply_far_field_degradation(&held_out, -18.0, 1.0);
+        let mut stream = vec![0i16; 16_000];
+        stream.extend_from_slice(&far_field);
+        stream.extend(std::iter::repeat_n(0i16, 24_000));
+        let hit = stream
+            .chunks(320)
+            .find_map(|c| spotter.feed_i16(c))
+            .expect("held-out far-field real speech utterance must detect");
+        assert!(hit.score >= hit.threshold);
+
+        // Zero false positives across synthetic kitchen negative clip and real speech negatives.
+        spotter.reset();
+        let neg = crate::enroll::synthetic_kitchen_negative_pcm();
+        assert!(
+            neg.chunks(320).find_map(|c| spotter.feed_i16(c)).is_none(),
+            "synthetic kitchen negative clip triggered false positive on real speech model"
+        );
+        for neg_name in ["fuori1.wav", "fuori2.wav", "fuori3.wav", "ora.wav"] {
+            let p = root.join("fixtures/negatives").join(neg_name);
+            if !p.is_file() {
+                continue;
+            }
+            spotter.reset();
+            let mut neg_audio = vec![0i16; 8_000];
+            neg_audio.extend_from_slice(&crate::wav::read_16k(&p, Some(0)).unwrap());
+            neg_audio.extend(std::iter::repeat_n(0i16, 16_000));
+            let fp = neg_audio.chunks(320).find_map(|c| spotter.feed_i16(c));
+            assert!(fp.is_none(), "real negative {neg_name} triggered FP: {fp:?}");
+        }
+    }
+
+    #[test]
+    fn centroid_boost_promotes_far_field_agreement_but_enforces_unified_floor() {
+        // Construct a minimal synthetic cluster where `avg` matches the probe cleanly (high
+        // `avg_score`) while individual takes sit slightly below `th` (mirroring real kitchen
+        // telemetry: unified=0.472, avg=0.489 vs th=0.48).
+        let dim = 16usize;
+        let frames = 24usize;
+        let make_pattern = |phase_shift: f32| -> Vec<Vec<f32>> {
+            let mut m: Vec<Vec<f32>> = (0..frames)
+                .map(|t| {
+                    (0..dim)
+                        .map(|j| (t as f32 * 0.31 + j as f32 * 0.73 + phase_shift).sin())
+                        .collect()
+                })
+                .collect();
+            normalize_nested_in_place(&mut m);
+            m
+        };
+        let avg = make_pattern(0.0);
+        let probe = make_pattern(0.08);
+        // Mix `avg` with an orthogonal feature pattern so individual takes score near ~0.45..0.55
+        // while `avg` stays strongly aligned with `probe` (> 0.70).
+        let mut shifted_take: Vec<Vec<f32>> = (0..frames)
+            .map(|t| {
+                (0..dim)
+                    .map(|j| {
+                        let a = (t as f32 * 0.31 + j as f32 * 0.73).sin();
+                        let ortho = (t as f32 * 1.13 - j as f32 * 1.91).cos();
+                        0.45 * a + 0.89 * ortho
+                    })
+                    .collect()
+            })
+            .collect();
+        normalize_nested_in_place(&mut shifted_take);
+
+        let mut samples_features = HashMap::new();
+        samples_features.insert("take_1.wav".into(), shifted_take.clone());
+        samples_features.insert("take_2.wav".into(), shifted_take.clone());
+        samples_features.insert("take_3.wav".into(), shifted_take.clone());
+        let rpw = WakewordRef {
+            name: "centroid_test".into(),
+            avg_features: Some(avg),
+            samples_features,
+            threshold: None,
+            avg_threshold: Some(0.36),
+            rms_level: 0.1,
+            mfcc_size: dim as u16,
+        };
+        let cluster = CompiledCluster::from_ref(&rpw);
+        let ring: VecDeque<Vec<f32>> = probe.into();
+        let mut scratch = RollingDtwScratch::new(frames + 4, dim);
+        let mut buf = Vec::with_capacity(4);
+        let (unified, avg_score) = cluster
+            .raw_score(
+                &ring,
+                dim,
+                RPW_DEFAULT_BAND_SIZE,
+                RPW_DEFAULT_SCORE_REF,
+                ScoreMode::P75,
+                &mut scratch,
+                &mut buf,
+            )
+            .unwrap();
+        assert!(
+            avg_score > unified + 0.05,
+            "expected centroid avg_score ({avg_score:.3}) > unified ({unified:.3})"
+        );
+        let blended = 0.55 * avg_score + 0.45 * unified;
+
+        // Case 1: `th` sits above `unified` by 0.02 (< 0.035) and below `blended` -> Hit!
+        let th_hit = (unified + 0.02).min(blended - 0.005);
+        assert!(th_hit > unified && th_hit < blended);
+        let mut c_hit = cluster;
+        c_hit.threshold = Some(th_hit);
+        match c_hit.score_detail(
+            &ring,
+            dim,
+            0.36,
+            0.46,
+            0.0,
+            RPW_DEFAULT_BAND_SIZE,
+            RPW_DEFAULT_SCORE_REF,
+            ScoreMode::P75,
+            &mut scratch,
+            &mut buf,
+        ) {
+            ClusterScoreDetail::Hit { score, .. } => {
+                assert!((score - blended).abs() < 1e-4, "score={score} blended={blended}");
+            }
+            _ => panic!("expected centroid-boosted Hit when unified within 0.035 of th"),
+        }
+
+        // Case 2: `th` sits > 0.035 above `unified` -> MUST NOT hit even when blended >= th!
+        let th_reject = (unified + 0.05).min(blended - 0.002);
+        if th_reject > unified + 0.036 && th_reject < blended {
+            c_hit.threshold = Some(th_reject);
+            let detail = c_hit.score_detail(
+                &ring,
+                dim,
+                0.36,
+                0.46,
+                0.0,
+                RPW_DEFAULT_BAND_SIZE,
+                RPW_DEFAULT_SCORE_REF,
+                ScoreMode::P75,
+                &mut scratch,
+                &mut buf,
+            );
+            assert!(
+                !matches!(detail, ClusterScoreDetail::Hit { .. }),
+                "unified below th - 0.035 must not be boosted into a Hit"
+            );
+        }
     }
 }
