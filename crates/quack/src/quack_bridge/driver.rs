@@ -85,8 +85,6 @@ pub struct QuackUiDriver {
     pub(super) voice_configured: Arc<AtomicBool>,
     pub(super) voice_configured_refreshing: Arc<AtomicBool>,
     pub(super) voice_configured_projected: Option<bool>,
-    pub(super) boot_at: Instant,
-    pub(super) thumb_prewarm_started: bool,
     #[cfg(feature = "qa")]
     pub(super) qa: QaDriverState,
 }
@@ -207,8 +205,6 @@ impl QuackUiDriver {
             voice_configured: Arc::new(AtomicBool::new(initial_voice_configured)),
             voice_configured_refreshing: Arc::new(AtomicBool::new(false)),
             voice_configured_projected: None,
-            boot_at: Instant::now(),
-            thumb_prewarm_started: false,
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
@@ -302,10 +298,12 @@ impl QuackUiDriver {
         let mut ready = false;
         self.project_cameras(screen, phase);
         let page = screen.get_page();
+        let on_sounds_library = is_sound_library_page(&page);
         if page != self.last_library_page {
-            if is_sound_library_page(&self.last_library_page) {
-                // Retry missing thumbnail files on the next visit.
-                self.sound_assets_revision = None;
+            if is_sound_library_page(&self.last_library_page) && !on_sounds_library {
+                // Evict decoded grid thumbnails on exit so 280+ pack libraries stay at 0 MiB
+                // RGBA residency while idle on Clock / Home / Voice.
+                self.evict_sound_library_assets(screen);
             }
             self.last_library_page = page.clone();
         }
@@ -319,17 +317,26 @@ impl QuackUiDriver {
         };
         if let Some(thumbnails) = assets {
             self.asset_rx = None;
-            ready = true;
-            if !thumbnails.is_empty() {
-                self.sound_library_projection = None;
-            }
-            for (id, image) in thumbnails {
-                self.sound_thumbs.insert(id, image.into_image());
+            if on_sounds_library {
+                ready = true;
+                if !thumbnails.is_empty() {
+                    self.sound_library_projection = None;
+                }
+                for (id, image) in thumbnails {
+                    self.sound_thumbs.insert(id, image.into_image());
+                }
+            } else {
+                drop(thumbnails);
+                super::media::trim_allocator_heap();
             }
         }
-        self.maybe_start_thumb_prewarm(night, phase);
-        if is_sound_library_page(&page) {
+        if on_sounds_library {
             self.project_sound_library_if_changed(screen);
+        } else if !self.sound_thumbs.is_empty()
+            || self.sound_library_projection.is_some()
+            || self.asset_rx.is_some()
+        {
+            self.evict_sound_library_assets(screen);
         }
         if let Some(rx) = &mut self.sound_image_rx
             && let Ok(image) = rx.try_recv()
@@ -380,6 +387,15 @@ impl QuackUiDriver {
         {
             self.project(screen);
             self.last_sync = Instant::now();
+            let post_page = screen.get_page();
+            if !is_sound_library_page(&post_page)
+                && (!self.sound_thumbs.is_empty()
+                    || self.sound_library_projection.is_some()
+                    || self.asset_rx.is_some())
+            {
+                self.evict_sound_library_assets(screen);
+                self.last_library_page = post_page;
+            }
         } else if volume_only {
             screen.set_volume_level(settings.volume);
             screen.set_volume_settings(

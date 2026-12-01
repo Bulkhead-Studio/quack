@@ -150,6 +150,23 @@ mod tests {
         driver.poll(screen, phase);
         assert_eq!(screen.get_page(), "sounds-library");
         assert_eq!(row().unwrap().title, "Búho");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while row().unwrap().thumb.size().width == 0 && Instant::now() < deadline {
+            driver.poll(screen, phase);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!driver.sound_thumbs.is_empty());
+
+        // Leaving Sounds Library must immediately evict decoded thumbnails and clear the Slint
+        // model so large Sound Pack libraries hold 0 MiB of uncompressed RGBA while idle.
+        open("clock");
+        driver.poll(screen, phase);
+        assert!(driver.sound_thumbs.is_empty(), "thumbnails must evict on leaving Sounds");
+        assert_eq!(
+            screen.get_sounds_library_packs().row_count(),
+            0,
+            "Slint Sounds model must clear on leaving Sounds"
+        );
     }
 
     #[test]

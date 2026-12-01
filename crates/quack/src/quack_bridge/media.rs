@@ -113,21 +113,21 @@ impl QuackUiDriver {
         });
     }
 
-    pub(super) fn maybe_start_thumb_prewarm(&mut self, night: bool, phase: crate::core::Phase) {
-        const PREWARM_DELAY: Duration = Duration::from_millis(1500);
-        if self.thumb_prewarm_started
-            || night
-            || phase.in_conversation()
-            || self.asset_rx.is_some()
-            || self.boot_at.elapsed() < PREWARM_DELAY
-        {
-            return;
-        }
-        self.thumb_prewarm_started = true;
-        if self.sound_thumbs.is_empty() {
-            let revision = self.controller.runtime.ctx.sounds.packs_revision();
-            self.load_sound_library_assets();
-            self.sound_assets_revision = Some(revision);
+    /// Release all decoded Sounds Library grid thumbnails and clear the Slint model when
+    /// leaving the Sounds Library page so large pack catalogs (280+ packs) hold 0 MiB of
+    /// uncompressed RGBA bitmaps while idle on Clock/Home/Voice.
+    pub(super) fn evict_sound_library_assets(&mut self, screen: &impl Screen) {
+        let had_data = !self.sound_thumbs.is_empty()
+            || self.sound_library_projection.is_some()
+            || self.asset_rx.is_some();
+        self.asset_rx = None;
+        self.sound_thumbs.clear();
+        self.sound_thumbs.shrink_to_fit();
+        self.sound_library_projection = None;
+        self.sound_assets_revision = None;
+        if had_data {
+            screen.set_sounds_library_packs(&[]);
+            trim_allocator_heap();
         }
     }
 
@@ -465,9 +465,12 @@ impl QuackUiDriver {
         self.sound_quiet_at = None;
 
         let Some(active) = active else {
-            self.sound_image = None;
+            let had_image = self.sound_image.take().is_some();
             self.sound_image_pending_path = None;
             self.sound_image_rx = None;
+            if had_image {
+                trim_allocator_heap();
+            }
             return;
         };
         let (clip_tx, clip_rx) = tokio::sync::oneshot::channel();
@@ -552,6 +555,13 @@ impl QuackUiDriver {
     }
 }
 
+pub(super) fn trim_allocator_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
 pub(super) fn decode_sound_thumbnails(
     packs: Vec<SoundPackEntry>,
     packs_dir: &Path,
@@ -569,7 +579,7 @@ pub(super) fn decode_sound_thumbnails(
                 PathBuf::from(pack.visual_path),
             ]
             .iter()
-            .find_map(|path| decode_pack_image(path, (300, 188)))?;
+            .find_map(|path| decode_pack_image(path, (200, 125)))?;
             Some((pack.id, image))
         })
         .collect()
