@@ -731,6 +731,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_job_retry_clicked(&self, f: impl Fn(String) + 'static);
     fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static);
     fn reveal_clock_controls(&self);
+    fn reveal_clock_controls_from_presence(&self);
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
     fn set_accent_preset(&self, preset: &str);
@@ -2331,6 +2332,9 @@ macro_rules! impl_screen {
             }
             fn reveal_clock_controls(&self) {
                 $m::CompanionWindow::invoke_reveal_clock_controls(self);
+            }
+            fn reveal_clock_controls_from_presence(&self) {
+                $m::CompanionWindow::invoke_reveal_clock_controls_from_presence(self);
             }
             fn set_clock_face(&self, face: &str) {
                 $m::CompanionWindow::set_clock_face(self, face.into())

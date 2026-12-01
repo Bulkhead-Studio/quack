@@ -914,9 +914,17 @@ impl<S: Screen> Ui<S> {
             }
             m.awake.wake(now);
         }
-        if matches!(why, WakeSource::Key(_) | WakeSource::Signal | WakeSource::HomeAssistant
-            | WakeSource::Resume | WakeSource::Conversation | WakeSource::Presence) {
+        if matches!(
+            why,
+            WakeSource::Key(_)
+                | WakeSource::Signal
+                | WakeSource::HomeAssistant
+                | WakeSource::Resume
+                | WakeSource::Conversation
+        ) {
             self.screen.reveal_clock_controls();
+        } else if why == WakeSource::Presence {
+            self.screen.reveal_clock_controls_from_presence();
         }
         if self.update_night(now) {
             self.show(self.view.get());

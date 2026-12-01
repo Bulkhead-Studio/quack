@@ -351,6 +351,8 @@ export component CompanionWindow inherits Window {
         }
     }
     changed norm-page => {
+        root.home-body-dragging = false;
+        root.control-edge-pressed = false;
         if (!root.is-night && !root.still && !root.back-dragging) {
             root.page-snapping = true;
             root.page-settle = 0.0;
@@ -1277,8 +1279,10 @@ export component CompanionWindow inherits Window {
             Feedback.back();
             return;
         }
-        if (direction == 0 && root.norm-page == "home") {
-            root.hide-clock-controls();
+        if (root.norm-page == "home") {
+            if (direction == 0) {
+                root.hide-clock-controls();
+            }
             return;
         }
         if (direction == 1 && (root.has-back-overlay || root.sounds-title != "")) {
@@ -1385,22 +1389,73 @@ export component CompanionWindow inherits Window {
 
     // Only deliberate interaction or an approach reveals household controls.
     property <int> clock-controls-seconds: 0;
+    // Manual-hide cooldown (seconds) and latch so VCNL4200 IR flutter / Wave wakes
+    // cannot pop notifications back open right after swiping down on Home.
+    in-out property <int> clock-controls-hide-cooldown: 0;
+    out property <bool> clock-controls-suppressed-near: false;
+    out property <bool> home-body-dragging: false;
+    property <bool> control-edge-pressed: false;
     out property <bool> clock-controls-shown: root.clock-controls-seconds > 0 && !root.is-night;
     public function reveal-clock-controls() {
-        if (root.norm-page == "home" && !root.is-night) {
+        if (root.norm-page == "home" && !root.is-night
+            && !root.control-open && !root.control-dragging && !root.control-edge-pressed
+            && !root.clock-editor-open) {
+            root.clock-controls-hide-cooldown = 0;
+            root.clock-controls-suppressed-near = false;
             root.clock-controls-seconds = 15;
         }
     }
-    public function hide-clock-controls() { root.clock-controls-seconds = 0; }
+    public function reveal-clock-controls-from-presence() {
+        if (root.norm-page != "home" || root.is-night
+            || root.control-open || root.control-dragging || root.control-edge-pressed
+            || root.clock-editor-open || root.home-body-dragging
+            || root.clock-controls-hide-cooldown > 0 || root.clock-controls-suppressed-near) {
+            return;
+        }
+        root.clock-controls-seconds = 15;
+    }
+    public function hide-clock-controls() {
+        root.clock-controls-seconds = 0;
+        root.clock-controls-hide-cooldown = 8;
+        root.clock-controls-suppressed-near = root.quack-presence-near;
+    }
     Timer {
         interval: 1s;
-        running: root.clock-controls-shown && root.desk && !root.control-open && !root.clock-editor-open;
+        running: root.clock-controls-shown && root.desk && !root.control-open
+            && !root.clock-editor-open && !root.home-body-dragging;
         triggered => { root.clock-controls-seconds = max(0, root.clock-controls-seconds - 1); }
     }
-    changed quack-presence-near => {
-        if (root.quack-presence-near && root.quack-presence-auto-wake) { root.reveal-clock-controls(); }
+    Timer {
+        interval: 1s;
+        running: root.clock-controls-hide-cooldown > 0;
+        triggered => {
+            root.clock-controls-hide-cooldown = max(0, root.clock-controls-hide-cooldown - 1);
+            if (root.clock-controls-hide-cooldown == 0 && !root.quack-presence-near) {
+                root.clock-controls-suppressed-near = false;
+            }
+        }
     }
-    changed is-night => { root.hide-clock-controls(); }
+    changed clock-controls-hide-cooldown => {
+        if (root.clock-controls-hide-cooldown <= 0 && !root.quack-presence-near) {
+            root.clock-controls-suppressed-near = false;
+        }
+    }
+    changed quack-presence-near => {
+        if (!root.quack-presence-near) {
+            if (root.clock-controls-hide-cooldown <= 0) {
+                root.clock-controls-suppressed-near = false;
+            }
+        } else if (root.clock-controls-hide-cooldown > 0) {
+            root.clock-controls-suppressed-near = true;
+        } else if (root.quack-presence-auto-wake) {
+            root.reveal-clock-controls-from-presence();
+        }
+    }
+    changed is-night => {
+        root.clock-controls-seconds = 0;
+        root.home-body-dragging = false;
+        root.control-edge-pressed = false;
+    }
 
     // This opaque transform contains every native page and overlay during rotation.
     orient-stage := Rectangle {
@@ -1421,12 +1476,14 @@ export component CompanionWindow inherits Window {
         transform-scale: 1 - 0.06 * root.covered;
 
     // iPhone-style Home body gesture surface (y > 68px; top tip strip handles y <= 68px):
-    // - Stationary tap -> reveal controls; 500ms hold -> clock editor; horizontal swipe -> shell history.
+    // - Stationary tap -> reveal controls; 500ms hold -> clock editor; Home is shell root (no back/forward).
     // - Swipe down when idle -> live Control Tray pull-down from anywhere on Home.
     // - Swipe down when expanded (controls/notifications visible) -> cleanly hide controls first;
     //   a second swipe down on the now-idle Home opens the Control Tray.
     TouchArea {
         property <bool> drag-started-expanded: false;
+        property <length> last-dy: 0px;
+        property <length> last-abs-dx: 0px;
         enabled: home-view.home-active && root.shell-gestures-enabled
             && (!root.control-open || root.control-dragging) && !root.clock-editor-open;
         x: root.desk-x;
@@ -1435,8 +1492,11 @@ export component CompanionWindow inherits Window {
         height: root.height - 68px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
+                root.home-body-dragging = true;
                 home-view.lp-armed = true;
                 self.drag-started-expanded = root.clock-controls-shown;
+                self.last-dy = 0px;
+                self.last-abs-dx = 0px;
                 root.control-dragging = false;
                 root.control-open-notified = false;
                 root.control-max-dy = 0px;
@@ -1447,7 +1507,12 @@ export component CompanionWindow inherits Window {
                 let stationary = home-view.lp-armed
                     && abs(dx) <= 14px
                     && abs(dy) <= 14px;
+                let hide-swipe = self.drag-started-expanded && (
+                    (dy > 48px && dy > abs(dx) * 1.15)
+                    || (dy <= 8px && self.last-dy > 48px && self.last-dy > self.last-abs-dx * 1.15)
+                );
                 home-view.lp-armed = false;
+                root.home-body-dragging = false;
                 if (root.control-dragging) {
                     if (ev.kind == PointerEventKind.up
                         && root.control-max-dy > 64px
@@ -1466,19 +1531,24 @@ export component CompanionWindow inherits Window {
                 } else if (ev.kind == PointerEventKind.up) {
                     if (stationary) {
                         root.reveal-clock-controls();
-                    } else if (self.drag-started-expanded && dy > 48px && dy > abs(dx) * 1.15) {
+                    } else if (hide-swipe) {
                         root.hide-clock-controls();
-                    } else if (abs(dx) > 84px && abs(dx) > abs(dy) * 1.15) {
-                        root.move-shell(dx > 0px ? -1 : 1);
+                    } else if ((root.has-back-overlay || root.sounds-title != "")
+                        && dx > 84px && dx > abs(dy) * 1.15) {
+                        root.move-shell(-1);
                     }
                 }
                 self.drag-started-expanded = false;
+                self.last-dy = 0px;
+                self.last-abs-dx = 0px;
             }
         }
         moved => {
             if (self.pressed) {
                 let dx = self.mouse-x - self.pressed-x;
                 let dy = self.mouse-y - self.pressed-y;
+                self.last-dy = dy;
+                self.last-abs-dx = abs(dx);
                 if (abs(dx) > 14px || abs(dy) > 14px) {
                     home-view.lp-armed = false;
                 }
@@ -1597,6 +1667,7 @@ export component CompanionWindow inherits Window {
             running: home-view.lp-armed && home-view.home-active && !root.control-open && !root.clock-editor-open;
             triggered => {
                 home-view.lp-armed = false;
+                root.home-body-dragging = false;
                 Feedback.tap();
                 root.clock-editor-open = true;
             }
@@ -4376,11 +4447,13 @@ export component CompanionWindow inherits Window {
         height: 28px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
+                root.control-edge-pressed = true;
                 root.control-dragging = false;
                 root.control-open-notified = false;
                 root.control-max-dy = 0px;
                 root.control-drag-y = -control.height;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.control-edge-pressed = false;
                 if (ev.kind == PointerEventKind.up && root.control-dragging
                     && root.control-max-dy > 64px
                     && root.control-max-dy > abs(self.mouse-x - self.pressed-x) * 1.15) {
@@ -4423,11 +4496,13 @@ export component CompanionWindow inherits Window {
         height: (root.norm-page == "home" && !root.quack-canvas-active) ? 68px : 36px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
+                root.control-edge-pressed = true;
                 root.control-dragging = false;
                 root.control-open-notified = false;
                 root.control-max-dy = 0px;
                 root.control-drag-y = -control.height;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.control-edge-pressed = false;
                 if (ev.kind == PointerEventKind.up && root.control-dragging
                     && root.control-max-dy > 64px
                     && root.control-max-dy > abs(self.mouse-x - self.pressed-x) * 1.15) {

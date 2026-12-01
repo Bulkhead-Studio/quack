@@ -2851,3 +2851,387 @@ fn check_sounds_overlay_and_tray(
         "{label}: Apps grid must not render floating QuackJobCornerArc"
     );
 }
+
+#[test]
+fn lane_3_home_presence_swipe_down_race_stays_hidden() {
+    use quack::settings::FirstStart;
+    use quack::ui::backlight::WakeSource;
+    use quack::ui::screen::{ScreenOptions, Ui, UiOptions};
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::rc::Rc;
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "quack-lane3-presence-race-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let fb_win = prepared.fb_window();
+    let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(state_dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, alfred, opts, core_tx).expect("Ui::new");
+    let w = &ui.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_clock_face(w, "minimal");
+    Screen::set_clock(w, "09:41");
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+
+    let far = quack::ui::QuackAutoPresenceView {
+        near: false,
+        auto_wake: true,
+        ..Default::default()
+    };
+    let near = quack::ui::QuackAutoPresenceView {
+        near: true,
+        auto_wake: true,
+        ..Default::default()
+    };
+
+    for (width, height, label) in [(1280u32, 800u32, "landscape"), (800, 1280, "portrait")] {
+        if let Some(ref fb) = fb_win {
+            fb.set_size(slint::PhysicalSize::new(width, height));
+        }
+        w.set_control_open(false);
+        w.set_quack_auto_presence(&far);
+        slint::platform::update_timers_and_animations();
+        w.invoke_hide_clock_controls();
+        w.set_clock_controls_hide_cooldown(0);
+        slint::platform::update_timers_and_animations();
+        let _ = w.window().take_snapshot();
+        assert!(!w.get_clock_controls_shown(), "{label}: starts idle");
+
+        let cx = width as f32 * 0.5;
+
+        // 1. Presence approach on clean idle Home reveals controls cleanly.
+        w.set_quack_auto_presence(&near);
+        slint::platform::update_timers_and_animations();
+        assert!(
+            w.get_clock_controls_shown(),
+            "{label}: initial presence approach on idle Home must reveal controls"
+        );
+
+        // 2. User swipes down on Home while near -> hides notifications/controls & latches suppression.
+        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
+        assert!(
+            !w.get_clock_controls_shown(),
+            "{label}: swipe-down on expanded Home must hide notifications/controls"
+        );
+        assert!(!w.get_control_open(), "{label}: swipe-down on expanded Home must not open tray");
+        assert_eq!(
+            w.get_clock_controls_hide_cooldown(),
+            8,
+            "{label}: manual hide must arm 8s cooldown"
+        );
+        assert!(
+            w.get_clock_controls_suppressed_near(),
+            "{label}: manual hide while near must latch presence suppression"
+        );
+
+        // 3. Race A: VCNL4200 IR flutter (true -> false -> true), direct presence reveal, AND
+        //    WakeSource::Presence wave must NOT snap notifications back open!
+        w.set_quack_auto_presence(&far);
+        slint::platform::update_timers_and_animations();
+        assert!(
+            w.get_clock_controls_suppressed_near(),
+            "{label}: brief IR drop during cooldown must not clear suppression early"
+        );
+        w.set_quack_auto_presence(&near);
+        slint::platform::update_timers_and_animations();
+        w.invoke_reveal_clock_controls_from_presence();
+        ui.wake(WakeSource::Presence);
+        slint::platform::update_timers_and_animations();
+        assert!(
+            !w.get_clock_controls_shown(),
+            "{label}: IR flutter + WakeSource::Presence after swipe-down must NOT re-popup controls"
+        );
+
+        // 4. Staying near past cooldown expiry keeps presence suppressed until user leaves.
+        w.set_clock_controls_hide_cooldown(1);
+        slint::platform::update_timers_and_animations();
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(1150) {
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            w.get_clock_controls_hide_cooldown(),
+            0,
+            "{label}: 1s Slint timer must tick cooldown down to 0"
+        );
+        assert!(
+            w.get_clock_controls_suppressed_near(),
+            "{label}: staying near past cooldown must keep suppression latched"
+        );
+        w.invoke_reveal_clock_controls_from_presence();
+        ui.wake(WakeSource::Presence);
+        assert!(
+            !w.get_clock_controls_shown(),
+            "{label}: Wave wake while still near after hide must NOT re-popup controls"
+        );
+
+        // 5. Walking away (near = false) after cooldown clears suppression -> returning auto-reveals!
+        w.set_quack_auto_presence(&far);
+        slint::platform::update_timers_and_animations();
+        assert!(
+            !w.get_clock_controls_suppressed_near(),
+            "{label}: walking away after cooldown must clear suppression"
+        );
+        w.set_quack_auto_presence(&near);
+        slint::platform::update_timers_and_animations();
+        assert!(
+            w.get_clock_controls_shown(),
+            "{label}: returning after walking away + cooldown must auto-reveal controls again"
+        );
+
+        // 6. Walking away DURING cooldown clears suppression once the 1s timer expires.
+        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
+        assert!(!w.get_clock_controls_shown());
+        w.set_quack_auto_presence(&far);
+        slint::platform::update_timers_and_animations();
+        assert!(w.get_clock_controls_suppressed_near());
+        w.set_clock_controls_hide_cooldown(1);
+        slint::platform::update_timers_and_animations();
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(1150) {
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(w.get_clock_controls_hide_cooldown(), 0);
+        assert!(
+            !w.get_clock_controls_suppressed_near(),
+            "{label}: cooldown expiry while already far must clear suppression"
+        );
+
+        // 7. Race B: Starting Control Tray pull-down on idle Home (with cooldown == 0 & unsuppressed!)
+        //    while IR fires on pointer-down AND mid-drag must keep controls hidden & open tray cleanly.
+        let button = PointerEventButton::Left;
+        let start = LogicalPosition::new(cx, 260.0);
+        w.window().dispatch_event(WindowEvent::PointerMoved { position: start });
+        w.window().dispatch_event(WindowEvent::PointerPressed { position: start, button });
+        assert!(w.get_home_body_dragging(), "{label}: home-body-dragging armed on press");
+        // Pulse presence before control-dragging threshold (0..12px) AND mid-drag (> 12px).
+        w.set_quack_auto_presence(&near);
+        slint::platform::update_timers_and_animations();
+        w.invoke_reveal_clock_controls_from_presence();
+        ui.wake(WakeSource::Presence);
+        assert!(
+            !w.get_clock_controls_shown(),
+            "{label}: presence pulse on pointer-down must not reveal controls mid-drag"
+        );
+        for step in 1..=8 {
+            let y = 260.0 + 25.0 * step as f32;
+            w.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(cx, y),
+            });
+            if step == 4 {
+                w.set_quack_auto_presence(&far);
+                slint::platform::update_timers_and_animations();
+                w.set_quack_auto_presence(&near);
+                slint::platform::update_timers_and_animations();
+                w.invoke_reveal_clock_controls_from_presence();
+                ui.wake(WakeSource::Presence);
+                assert!(
+                    !w.get_clock_controls_shown(),
+                    "{label}: presence pulse mid Control Tray drag must keep controls hidden"
+                );
+            }
+        }
+        w.window().dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(cx, 460.0),
+            button,
+        });
+        slint::platform::update_timers_and_animations();
+        assert!(!w.get_home_body_dragging(), "{label}: home-body-dragging cleared on release");
+        assert!(w.get_control_open(), "{label}: Control Tray must open cleanly");
+        assert!(
+            !w.get_clock_controls_shown(),
+            "{label}: clock controls must stay hidden behind open Control Tray"
+        );
+
+        // 8. Close tray, hide with cooldown active, and verify deliberate tap DOES reveal immediately.
+        w.set_control_open(false);
+        w.invoke_hide_clock_controls();
+        slint::platform::update_timers_and_animations();
+        assert!(w.get_clock_controls_hide_cooldown() > 0);
+        let _ = w.window().take_snapshot();
+        lane_b_dispatch_tap(w.window(), cx, 260.0);
+        assert!(
+            w.get_clock_controls_shown(),
+            "{label}: deliberate tap must immediately clear cooldown and reveal controls"
+        );
+        assert_eq!(w.get_clock_controls_hide_cooldown(), 0);
+        assert!(!w.get_clock_controls_suppressed_near());
+    }
+
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn lane_3_home_back_and_forward_swipes_never_leave_home() {
+    use quack::settings::FirstStart;
+    use quack::ui::screen::{ScreenOptions, Ui, UiOptions};
+    use std::rc::Rc;
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "quack-lane3-home-back-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let fb_win = prepared.fb_window();
+    let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).expect("alfred"));
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(state_dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, alfred, opts, core_tx).expect("Ui::new");
+    let w = &ui.screen;
+    Screen::set_still(w, true);
+    Screen::set_night(w, false, "", false);
+    Screen::set_clock_face(w, "minimal");
+    Screen::set_clock(w, "09:41");
+    Screen::set_state(w, "home");
+
+    let goto = |page: &str| {
+        Screen::set_page(w, page);
+        slint::platform::update_timers_and_animations();
+    };
+
+    for (width, height, label) in [(1280u32, 800u32, "landscape"), (800, 1280, "portrait")] {
+        if let Some(ref fb) = fb_win {
+            fb.set_size(slint::PhysicalSize::new(width, height));
+        }
+        let mid_y = height as f32 * 0.5;
+
+        // Reproduce Bug #5: navigate home -> apps -> quack-settings -> home (flushing each page).
+        goto("home");
+        goto("apps");
+        goto("quack-settings");
+        goto("home");
+        let _ = w.window().take_snapshot();
+        assert_eq!(w.get_page().as_str(), "home", "{label}: starts on home");
+
+        // Left-edge Back swipe (x: 20 -> 260) on Home must stay on "home".
+        lane_b_dispatch_swipe(w.window(), 20.0, mid_y, 260.0, mid_y, 10);
+        assert_eq!(
+            w.get_page().as_str(),
+            "home",
+            "{label}: left-edge Back swipe on Home must stay on home"
+        );
+
+        // Right-edge Forward swipe on Home must stay on "home".
+        lane_b_dispatch_swipe(
+            w.window(),
+            width as f32 - 20.0,
+            mid_y,
+            width as f32 - 260.0,
+            mid_y,
+            10,
+        );
+        assert_eq!(
+            w.get_page().as_str(),
+            "home",
+            "{label}: right-edge Forward swipe on Home must stay on home"
+        );
+
+        // Horizontal swipes on Home body (both directions) must stay on "home".
+        lane_b_dispatch_swipe(w.window(), 200.0, mid_y, 500.0, mid_y, 10);
+        assert_eq!(
+            w.get_page().as_str(),
+            "home",
+            "{label}: rightward body swipe on Home must stay on home"
+        );
+        lane_b_dispatch_swipe(w.window(), 500.0, mid_y, 200.0, mid_y, 10);
+        assert_eq!(
+            w.get_page().as_str(),
+            "home",
+            "{label}: leftward body swipe on Home must stay on home"
+        );
+
+        // App-to-app Back/Forward STILL works cleanly (home -> apps -> quack-settings -> back -> forward).
+        goto("apps");
+        goto("quack-settings");
+        let _ = w.window().take_snapshot();
+        lane_b_dispatch_swipe(w.window(), 20.0, mid_y, 260.0, mid_y, 10);
+        assert_eq!(
+            w.get_page().as_str(),
+            "apps",
+            "{label}: Back from quack-settings must return to apps"
+        );
+        lane_b_dispatch_swipe(
+            w.window(),
+            width as f32 - 20.0,
+            mid_y,
+            width as f32 - 260.0,
+            mid_y,
+            10,
+        );
+        assert_eq!(
+            w.get_page().as_str(),
+            "quack-settings",
+            "{label}: Forward from apps must return to quack-settings"
+        );
+        // Back twice returns to home, and further Back/Forward stays on home.
+        lane_b_dispatch_swipe(w.window(), 20.0, mid_y, 260.0, mid_y, 10);
+        assert_eq!(w.get_page().as_str(), "apps");
+        lane_b_dispatch_swipe(w.window(), 20.0, mid_y, 260.0, mid_y, 10);
+        assert_eq!(w.get_page().as_str(), "home");
+        lane_b_dispatch_swipe(w.window(), 20.0, mid_y, 260.0, mid_y, 10);
+        assert_eq!(w.get_page().as_str(), "home");
+        lane_b_dispatch_swipe(
+            w.window(),
+            width as f32 - 20.0,
+            mid_y,
+            width as f32 - 260.0,
+            mid_y,
+            10,
+        );
+        assert_eq!(w.get_page().as_str(), "home");
+    }
+
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

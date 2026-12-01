@@ -127,6 +127,10 @@ def run_shell_gesture_checks(client, dispatch, check, grab, record_clip):
             observe("tray-dismiss", "quack-settings")
             swipe([width // 2, height - 32], [width // 2, height - 240])
             observe("clock-up", "home")
+            swipe([32, height // 2], [240, height // 2])
+            observe("home-back-stays-home", "home")
+            swipe([width - 32, height // 2], [width - 240, height // 2])
+            observe("home-forward-stays-home", "home")
             swipe([width // 2, height - 32], [width // 2, height - 240])
             observe("clock-up-no-op", "home")
     finally:
