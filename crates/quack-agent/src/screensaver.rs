@@ -58,6 +58,8 @@ pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ASSET_TIMEOUT: Duration = Duration::from_secs(20);
 const QR_LINK_TTL_SECONDS: u64 = 300;
 const QR_IMPORT_TIMEOUT: Duration = Duration::from_secs(35);
+const MAX_GOOGLE_REDIRECT_HOPS: usize = 5;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub(crate) const QR_LINK_PATH: &str = "/screensaver/link";
 pub(crate) const QR_LINK_MAX_BODY_BYTES: usize = 8 * 1024;
 pub const DEFAULT_SHAREDSTREAMS_HOST: &str = "p01-sharedstreams.icloud.com";
@@ -73,7 +75,7 @@ pub enum ScreensaverError {
     MissingSecret,
     #[error("invalid iCloud shared album token or link")]
     InvalidToken,
-    #[error("rejected untrusted iCloud host")]
+    #[error("rejected untrusted host")]
     UntrustedHost,
     #[error("invalid screensaver source or URL: {0}")]
     InvalidSource(String),
@@ -85,6 +87,22 @@ pub enum ScreensaverError {
     Network(String),
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+impl ScreensaverError {
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::InvalidPlaceholder => "invalid_placeholder",
+            Self::MissingSecret => "missing_secret",
+            Self::InvalidToken => "invalid_token",
+            Self::UntrustedHost => "untrusted_host",
+            Self::InvalidSource(_) => "invalid_source",
+            Self::AlbumNotFound(_) => "album_not_found",
+            Self::ImageRejected(_) => "image_rejected",
+            Self::Network(_) => "network",
+            Self::Storage(_) => "storage",
+        }
+    }
 }
 
 const fn default_true() -> bool {
@@ -423,8 +441,194 @@ fn resolve_secret_value(raw: &str) -> Result<String, ScreensaverError> {
     }
 }
 
+const KNOWN_ICLOUD_HOSTS: &[&str] = &[
+    "icloud.com",
+    "www.icloud.com",
+    "photos.icloud.com",
+    "share.icloud.com",
+];
+const KNOWN_GOOGLE_PHOTOS_HOSTS: &[&str] = &["photos.app.goo.gl", "photos.google.com"];
+const ICLOUD_PHOTOS_LINK_HELP: &str = "That is an iCloud Photos link, not a Shared Album. In Apple Photos, create a Shared Album, turn on Public Website, and paste its icloud.com/sharedalbum/ link.";
+const GOOGLE_PRIVATE_ALBUM_HELP: &str = "That is a private Google Photos album link. Open the album in Google Photos, tap Share -> Create link, and paste the photos.app.goo.gl or /share/ link.";
+
+fn is_invisible_bidi_or_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn strip_invisible_bidi(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !is_invisible_bidi_or_format(*c))
+        .collect()
+}
+
+fn strip_matching_wrappers(mut s: &str) -> &str {
+    loop {
+        let next = if let Some(inner) = s.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
+            inner
+        } else if let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+            inner
+        } else if let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            inner
+        } else if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            inner
+        } else if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+            inner
+        } else {
+            break;
+        };
+        s = next.trim();
+    }
+    s
+}
+
+fn strip_prose_token_punctuation(token: &str) -> &str {
+    let mut s = token.trim_matches(|c| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\''));
+    loop {
+        if s.ends_with("..") {
+            break;
+        }
+        if let Some(trimmed) = s
+            .strip_suffix(',')
+            .or_else(|| s.strip_suffix('!'))
+            .or_else(|| s.strip_suffix('.'))
+        {
+            s = trimmed;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn bare_allowlisted_host<'a>(candidate: &str, allowed_hosts: &[&'a str]) -> Option<&'a str> {
+    let lower = candidate.to_ascii_lowercase();
+    for &host in allowed_hosts {
+        if lower
+            .strip_prefix(host)
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(host);
+        }
+    }
+    None
+}
+
+fn is_url_like_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+        || bare_allowlisted_host(token, KNOWN_ICLOUD_HOSTS).is_some()
+        || bare_allowlisted_host(token, KNOWN_GOOGLE_PHOTOS_HOSTS).is_some()
+}
+
+/// Extract a single link or token candidate from user input, supporting share-sheet text wrapping
+/// one URL while rejecting ambiguous multi-URL inputs and control characters.
+fn extract_link_candidate(input: &str) -> Option<String> {
+    let cleaned = strip_invisible_bidi(input);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    if !trimmed.chars().any(char::is_whitespace) {
+        let unwrapped = strip_matching_wrappers(trimmed);
+        return (!unwrapped.is_empty()).then(|| unwrapped.to_string());
+    }
+    let mut url_tokens: Vec<String> = Vec::new();
+    for part in trimmed.split_whitespace() {
+        let cleaned_part = strip_prose_token_punctuation(part);
+        if !cleaned_part.is_empty() && is_url_like_token(cleaned_part) {
+            url_tokens.push(cleaned_part.to_string());
+        }
+    }
+    if url_tokens.len() == 1 {
+        url_tokens.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn is_bcp47_locale_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    if bytes.len() == 2 {
+        return bytes.iter().all(|b| b.is_ascii_alphabetic());
+    }
+    if let Some((lang, region)) = seg.split_once('-').or_else(|| seg.split_once('_')) {
+        return lang.len() == 2
+            && lang.bytes().all(|b| b.is_ascii_alphabetic())
+            && (2..=4).contains(&region.len())
+            && region.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    false
+}
+
+fn authority_has_userinfo(raw: &str) -> bool {
+    raw.split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .is_some_and(|auth| auth.contains('@'))
+}
+
+/// Strictly parse an allowlisted share URL, normalizing missing scheme or `http://` -> `https://`
+/// ONLY when the host is strictly in `allowed_hosts` with zero userinfo and zero explicit port.
+fn parse_allowlisted_https_url(
+    candidate: &str,
+    allowed_hosts: &[&str],
+) -> Result<(Url, String), ScreensaverError> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+    {
+        return Err(ScreensaverError::InvalidSource("invalid share URL".into()));
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if bare_allowlisted_host(trimmed, allowed_hosts).is_some() {
+        format!("https://{trimmed}")
+    } else {
+        return Err(ScreensaverError::InvalidSource("invalid share URL".into()));
+    };
+    if authority_has_explicit_port(&normalized) || authority_has_userinfo(&normalized) {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let mut url = Url::parse(&normalized)
+        .map_err(|_| ScreensaverError::InvalidSource("invalid share URL".into()))?;
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    let host = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or(ScreensaverError::UntrustedHost)?;
+    if !allowed_hosts.contains(&host.as_str()) {
+        return Err(ScreensaverError::UntrustedHost);
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            url.set_scheme("https")
+                .map_err(|_| ScreensaverError::UntrustedHost)?;
+        }
+        _ => return Err(ScreensaverError::UntrustedHost),
+    }
+    Ok((url, host))
+}
+
 fn is_valid_icloud_token(token: &str) -> bool {
-    (10..=48).contains(&token.len())
+    (10..=64).contains(&token.len())
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -433,36 +637,38 @@ fn is_valid_icloud_token(token: &str) -> bool {
 /// Parse and strictly validate an iCloud Shared Album token or share URL.
 ///
 /// Accepts:
-/// - Bare token (`B0N59UlCqEPDuj`)
-/// - Legacy hash URL (`https://www.icloud.com/sharedalbum/#<TOKEN>`)
-/// - Post-2025 hashless URLs (`https://www.icloud.com/sharedalbum/<TOKEN>` and
-///   `https://photos.icloud.com/shared/album/<TOKEN>`, optional trailing `/` or query string).
+/// - Bare token (`B0N59UlCqEPDuj` or `#B0N59UlCqEPDuj`)
+/// - Legacy hash URL (`https://www.icloud.com/sharedalbum/#<TOKEN>`, optional locale prefix like
+///   `/sharedalbum/en-us/#<TOKEN>` or `/sharedalbum/he-il/#<TOKEN>`, optional `;<photoGuid>` suffix)
+/// - Post-2025 hashless URLs (`https://www.icloud.com/sharedalbum/<TOKEN>`,
+///   `https://www.icloud.com/sharedalbum/en-gb/<TOKEN>`, and
+///   `https://photos.icloud.com/shared/album/<TOKEN>`, optional trailing `/` or query string)
+/// - Share-sheet prose containing one allowlisted iCloud URL, bare allowlisted host without scheme,
+///   or `http://` upgraded to `https://` strictly for allowlisted Apple iCloud hosts.
 pub fn parse_icloud_shared_album_token(input: &str) -> Result<String, ScreensaverError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(ScreensaverError::InvalidToken);
-    }
+    let candidate = extract_link_candidate(input).ok_or(ScreensaverError::InvalidToken)?;
 
-    if !trimmed.contains("://")
-        && !trimmed.contains('/')
-        && !trimmed.contains('#')
-        && !trimmed.contains('?')
-        && !trimmed.contains(':')
-        && !trimmed.chars().any(char::is_whitespace)
+    if !candidate.contains("://")
+        && !candidate.contains('/')
+        && !candidate.contains('?')
+        && !candidate.contains(':')
+        && !candidate.chars().any(char::is_whitespace)
     {
-        return is_valid_icloud_token(trimmed)
-            .then(|| trimmed.to_string())
+        let raw = candidate.strip_prefix('#').unwrap_or(&candidate);
+        let tok = raw.split(';').next().unwrap_or("");
+        return is_valid_icloud_token(tok)
+            .then(|| tok.to_string())
             .ok_or(ScreensaverError::InvalidToken);
     }
 
-    let url = Url::parse(trimmed).map_err(|_| ScreensaverError::InvalidToken)?;
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
-        return Err(ScreensaverError::InvalidToken);
+    let (url, host) = parse_allowlisted_https_url(&candidate, KNOWN_ICLOUD_HOSTS)
+        .map_err(|_| ScreensaverError::InvalidToken)?;
+
+    if host == "share.icloud.com" {
+        return Err(ScreensaverError::InvalidSource(
+            ICLOUD_PHOTOS_LINK_HELP.into(),
+        ));
     }
-    let host = url
-        .host_str()
-        .map(str::to_ascii_lowercase)
-        .ok_or(ScreensaverError::InvalidToken)?;
 
     let segments: Vec<&str> = url
         .path_segments()
@@ -470,31 +676,66 @@ pub fn parse_icloud_shared_album_token(input: &str) -> Result<String, Screensave
         .filter(|s| !s.is_empty())
         .collect();
 
+    fn extract_frag_token(frag: &str) -> &str {
+        frag.split(['?', '&', ';'])
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+    }
+
     let token = match host.as_str() {
         "www.icloud.com" | "icloud.com" => {
-            if segments.first().copied() != Some("sharedalbum") {
+            let segs = if segments.len() >= 2 && is_bcp47_locale_segment(segments[0]) {
+                &segments[1..]
+            } else {
+                &segments[..]
+            };
+            if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("photos")) {
+                return Err(ScreensaverError::InvalidSource(
+                    ICLOUD_PHOTOS_LINK_HELP.into(),
+                ));
+            }
+            if !segs
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("sharedalbum"))
+            {
                 return Err(ScreensaverError::InvalidToken);
             }
+            let mut rest = &segs[1..];
+            if rest.first().is_some_and(|s| is_bcp47_locale_segment(s)) {
+                rest = &rest[1..];
+            }
             if let Some(frag) = url.fragment().filter(|f| !f.trim().is_empty()) {
-                if segments.len() != 1 {
+                if !rest.is_empty() {
                     return Err(ScreensaverError::InvalidToken);
                 }
-                let raw_frag = frag.split('?').next().unwrap_or("");
-                raw_frag.trim_matches('/')
-            } else if segments.len() == 2 {
-                segments[1]
+                extract_frag_token(frag)
+            } else if rest.len() == 1 {
+                rest[0].split(';').next().unwrap_or("")
             } else {
                 return Err(ScreensaverError::InvalidToken);
             }
         }
         "photos.icloud.com" => {
-            if segments.len() != 3 || segments[0] != "shared" || segments[1] != "album" {
+            let segs = if segments.len() >= 2 && is_bcp47_locale_segment(segments[0]) {
+                &segments[1..]
+            } else {
+                &segments[..]
+            };
+            if segs.len() == 3
+                && segs[0].eq_ignore_ascii_case("shared")
+                && segs[1].eq_ignore_ascii_case("album")
+            {
+                segs[2].split(';').next().unwrap_or("")
+            } else if segs.len() == 2
+                && segs[0].eq_ignore_ascii_case("shared")
+                && segs[1].eq_ignore_ascii_case("album")
+                && let Some(frag) = url.fragment().filter(|f| !f.trim().is_empty())
+            {
+                extract_frag_token(frag)
+            } else {
                 return Err(ScreensaverError::InvalidToken);
             }
-            if url.fragment().is_some_and(|f| !f.trim().is_empty()) {
-                return Err(ScreensaverError::InvalidToken);
-            }
-            segments[2]
         }
         _ => return Err(ScreensaverError::InvalidToken),
     };
@@ -579,50 +820,27 @@ fn is_valid_google_key_segment(s: &str) -> bool {
 /// Strictly parse and validate a Google Photos Shared Album link.
 ///
 /// Accepts:
-/// - `https://photos.app.goo.gl/<alnum_- key>`
-/// - `https://photos.google.com/share/<id>?key=<key>` (and optional `/u/0/share/<id>...`)
+/// - `https://photos.app.goo.gl/<alnum_- key>` (optional trailing `/` or query string)
+/// - `https://photos.google.com/share/<id>?key=<key>` (and optional `/u/<n>/share/<id>...`)
+/// - Single-photo links inside a shared album (`/share/<id>/photo/<pid>?key=<key>` or
+///   `/u/<n>/share/<id>/photo/<pid>?key=<key>`), normalized to `/share/<id>?key=<key>`
+/// - Share-sheet text wrapping one link, bare allowlisted host, or `http://` upgraded to `https://`
+///   strictly for allowlisted Google Photos hosts, with harmless fragments stripped.
 ///
-/// Enforces `https` scheme only, no userinfo, no custom/explicit port, no fragments,
-/// strict host allowlist, and non-empty share path.
+/// Always returns a canonical `https://` URL without userinfo, explicit port, or fragment.
 pub fn parse_google_photos_share_url(input: &str) -> Result<String, ScreensaverError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(char::is_whitespace)
-        || trimmed.contains("..")
-        || trimmed.contains('\\')
-    {
-        return Err(ScreensaverError::InvalidSource(
-            "invalid Google Photos share URL".into(),
-        ));
-    }
-    if authority_has_explicit_port(trimmed) {
-        return Err(ScreensaverError::UntrustedHost);
-    }
-    let url = Url::parse(trimmed)
-        .map_err(|_| ScreensaverError::InvalidSource("invalid Google Photos share URL".into()))?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ScreensaverError::InvalidSource(
-            "Google Photos share URL must be clean https without userinfo, port, or fragment"
-                .into(),
-        ));
-    }
+    let candidate = extract_link_candidate(input)
+        .ok_or_else(|| ScreensaverError::InvalidSource("invalid Google Photos share URL".into()))?;
+    let (mut url, host) = parse_allowlisted_https_url(&candidate, KNOWN_GOOGLE_PHOTOS_HOSTS)?;
+    url.set_fragment(None);
 
-    let host = url
-        .host_str()
-        .map(str::to_ascii_lowercase)
-        .ok_or(ScreensaverError::UntrustedHost)?;
-
-    let segments: Vec<&str> = url
+    let segments: Vec<String> = url
         .path_segments()
         .ok_or_else(|| ScreensaverError::InvalidSource("invalid Google Photos path".into()))?
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .collect();
-    if segments.is_empty() || segments.contains(&"..") || segments.contains(&".") {
+    if segments.is_empty() || segments.iter().any(|s| s == ".." || s == ".") {
         return Err(ScreensaverError::InvalidSource(
             "Google Photos share URL must have a valid non-empty path".into(),
         ));
@@ -630,26 +848,59 @@ pub fn parse_google_photos_share_url(input: &str) -> Result<String, ScreensaverE
 
     match host.as_str() {
         "photos.app.goo.gl" => {
-            if segments.len() != 1 || !is_valid_google_key_segment(segments[0]) {
+            if segments.len() != 1 || !is_valid_google_key_segment(&segments[0]) {
                 return Err(ScreensaverError::InvalidSource(
                     "photos.app.goo.gl link must have a single valid key segment".into(),
                 ));
             }
+            url.set_path(&format!("/{}", segments[0]));
         }
         "photos.google.com" => {
-            let share_id = if segments.len() == 2 && segments[0] == "share" {
-                segments[1]
-            } else if segments.len() == 4
-                && segments[0] == "u"
-                && !segments[1].is_empty()
-                && segments[1].bytes().all(|b| b.is_ascii_digit())
-                && segments[2] == "share"
-            {
-                segments[3]
-            } else {
-                return Err(ScreensaverError::InvalidSource(
-                    "photos.google.com share link must use /share/<id> or /u/<n>/share/<id>".into(),
-                ));
+            let is_account_prefix = |s0: &str, s1: &str| {
+                s0 == "u" && !s1.is_empty() && s1.bytes().all(|b| b.is_ascii_digit())
+            };
+            let (share_id, normalize_to_share_root) = match segments.as_slice() {
+                [s0, id] if s0 == "share" => (id.as_str(), false),
+                [s0, n, s2, id] if is_account_prefix(s0, n) && s2 == "share" => (id.as_str(), false),
+                [s0, id, s2, pid] if s0 == "share" && s2 == "photo" => {
+                    if !is_valid_google_key_segment(pid) {
+                        return Err(ScreensaverError::InvalidSource(
+                            "invalid Google Photos photo id".into(),
+                        ));
+                    }
+                    (id.as_str(), true)
+                }
+                [s0, n, s2, id, s4, pid]
+                    if is_account_prefix(s0, n) && s2 == "share" && s4 == "photo" =>
+                {
+                    if !is_valid_google_key_segment(pid) {
+                        return Err(ScreensaverError::InvalidSource(
+                            "invalid Google Photos photo id".into(),
+                        ));
+                    }
+                    (id.as_str(), true)
+                }
+                [s0, ..] if s0 == "album" => {
+                    return Err(ScreensaverError::InvalidSource(
+                        GOOGLE_PRIVATE_ALBUM_HELP.into(),
+                    ));
+                }
+                [s0, n, s2, ..] if is_account_prefix(s0, n) && s2 == "album" => {
+                    return Err(ScreensaverError::InvalidSource(
+                        GOOGLE_PRIVATE_ALBUM_HELP.into(),
+                    ));
+                }
+                [s0, s1, ..] if s0 == "lr" && s1 == "album" => {
+                    return Err(ScreensaverError::InvalidSource(
+                        GOOGLE_PRIVATE_ALBUM_HELP.into(),
+                    ));
+                }
+                _ => {
+                    return Err(ScreensaverError::InvalidSource(
+                        "photos.google.com share link must use /share/<id> or /u/<n>/share/<id>"
+                            .into(),
+                    ));
+                }
             };
             if !is_valid_google_key_segment(share_id) {
                 return Err(ScreensaverError::InvalidSource(
@@ -662,6 +913,9 @@ pub fn parse_google_photos_share_url(input: &str) -> Result<String, ScreensaverE
                         "invalid Google Photos share key parameter".into(),
                     ));
                 }
+            }
+            if normalize_to_share_root {
+                url.set_path(&format!("/share/{share_id}"));
             }
         }
         _ => return Err(ScreensaverError::UntrustedHost),
@@ -1075,12 +1329,23 @@ struct WebassetResponse {
     items: HashMap<String, WebassetItem>,
 }
 
-fn is_video_derivative_key(key: &str) -> bool {
+fn is_unsupported_derivative_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    lower.ends_with('p') && lower[..lower.len().saturating_sub(1)].bytes().all(|b| b.is_ascii_digit())
+    (lower.len() >= 2
+        && lower.ends_with('p')
+        && lower[..lower.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit()))
         || lower.contains("video")
         || lower.contains("mpeg")
         || lower.contains("mov")
+        || lower.contains("mp4")
+        || lower.contains("m4v")
+        || lower.contains("hevc")
+        || lower.contains("heic")
+        || lower.contains("heif")
+        || lower.contains("avif")
+        || lower.contains("livephoto")
 }
 
 fn select_image_derivative(photo: &WebstreamPhoto) -> Option<(String, &WebstreamDerivative)> {
@@ -1089,43 +1354,62 @@ fn select_image_derivative(photo: &WebstreamPhoto) -> Option<(String, &Webstream
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("video"));
 
-    let mut candidates: Vec<(&String, &WebstreamDerivative)> = photo
+    let base_candidates: Vec<(&String, &WebstreamDerivative)> = photo
         .derivatives
         .iter()
         .filter(|(k, d)| {
             if d.checksum.trim().is_empty() {
                 return false;
             }
-            if is_video_derivative_key(k) {
+            if is_unsupported_derivative_key(k) {
                 return false;
             }
             if is_video_asset {
                 let kl = k.to_ascii_lowercase();
-                let is_poster_key = kl.contains("poster")
-                    || kl.bytes().all(|b| b.is_ascii_digit());
+                let is_poster_key =
+                    kl.contains("poster") || kl.bytes().all(|b| b.is_ascii_digit());
                 if !is_poster_key {
                     return false;
                 }
             }
-            d.width.unwrap_or(0) > 0 && d.height.unwrap_or(0) > 0
+            true
         })
         .collect();
 
-    if candidates.is_empty() {
+    if base_candidates.is_empty() {
         return None;
     }
 
-    // Prefer smallest image derivative with max(w, h) >= 1280.
+    let mut candidates: Vec<(&String, &WebstreamDerivative)> = base_candidates
+        .iter()
+        .copied()
+        .filter(|(_, d)| d.width.unwrap_or(0) > 0 && d.height.unwrap_or(0) > 0)
+        .collect();
+
+    if candidates.is_empty() {
+        // Fallback when Apple omits width/height metadata on derivatives: prefer numeric JPEG keys.
+        let mut unsized_candidates = base_candidates;
+        unsized_candidates.sort_by_key(|(k, d)| {
+            let is_numeric = !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit());
+            (!is_numeric, d.file_size.unwrap_or(u64::MAX))
+        });
+        let (k, d) = unsized_candidates[0];
+        return Some((k.clone(), d));
+    }
+
+    // Prefer smallest image derivative with max(w, h) >= 1280, preferring numeric JPEG keys.
     let mut hi_res: Vec<_> = candidates
         .iter()
         .copied()
         .filter(|(_, d)| d.width.unwrap_or(0).max(d.height.unwrap_or(0)) >= 1280)
         .collect();
     if !hi_res.is_empty() {
-        hi_res.sort_by_key(|(_, d)| {
+        hi_res.sort_by_key(|(k, d)| {
+            let is_numeric = !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit());
             let w = d.width.unwrap_or(0);
             let h = d.height.unwrap_or(0);
             (
+                !is_numeric,
                 w.max(h),
                 u64::from(w) * u64::from(h),
                 d.file_size.unwrap_or(u64::MAX),
@@ -1135,11 +1419,12 @@ fn select_image_derivative(photo: &WebstreamPhoto) -> Option<(String, &Webstream
         return Some((k.clone(), d));
     }
 
-    // Fallback: largest image derivative available.
-    candidates.sort_by_key(|(_, d)| {
+    // Fallback: largest image derivative available (prefer numeric JPEG keys on ties).
+    candidates.sort_by_key(|(k, d)| {
+        let is_numeric = !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit());
         let w = d.width.unwrap_or(0);
         let h = d.height.unwrap_or(0);
-        (w.max(h), u64::from(w) * u64::from(h))
+        (w.max(h), u64::from(w) * u64::from(h), is_numeric)
     });
     let (k, d) = candidates.pop()?;
     Some((k.clone(), d))
@@ -1226,7 +1511,9 @@ impl IcloudSharedAlbumProvider {
         endpoint_name: &str,
         body: &Value,
     ) -> Result<(Vec<u8>, String), ScreensaverError> {
-        for attempt in 0..2 {
+        let payload = serde_json::to_string(body)
+            .map_err(|e| ScreensaverError::Network(format!("encode sharedstreams body: {e}")))?;
+        for attempt in 0..3 {
             let current_host = self.shard_host.lock().unwrap().clone();
             let url = self.endpoint_url(&current_host, token, endpoint_name)?;
             let resp = self
@@ -1234,13 +1521,20 @@ impl IcloudSharedAlbumProvider {
                 .post(url)
                 .header("Origin", "https://www.icloud.com")
                 .header("Referer", "https://www.icloud.com/")
+                .header("Accept", "application/json")
+                .header("Accept-Encoding", "identity")
                 .header("Content-Type", "text/plain")
-                .json(body)
+                .body(payload.clone())
                 .send()
                 .await
-                .map_err(|e| ScreensaverError::Network(format!("sharedstreams request failed: {e}")))?;
+                .map_err(|e| {
+                    ScreensaverError::Network(format!(
+                        "sharedstreams request failed: {}",
+                        e.without_url()
+                    ))
+                })?;
 
-            if resp.status().as_u16() == 330 && attempt == 0 {
+            if resp.status().as_u16() == 330 && attempt < 2 {
                 let header_host = resp
                     .headers()
                     .get("x-apple-mme-host")
@@ -1264,9 +1558,14 @@ impl IcloudSharedAlbumProvider {
             }
 
             if !resp.status().is_success() {
+                let code = resp.status().as_u16();
+                if matches!(code, 401 | 403 | 404) {
+                    return Err(ScreensaverError::Network(format!(
+                        "sharedstreams {endpoint_name} HTTP {code} (album not found or Public Website is turned off in iCloud Shared Album settings)"
+                    )));
+                }
                 return Err(ScreensaverError::Network(format!(
-                    "sharedstreams {endpoint_name} HTTP {}",
-                    resp.status().as_u16()
+                    "sharedstreams {endpoint_name} HTTP {code}"
                 )));
             }
             let bytes = read_response_limited(resp, MAX_MANIFEST_BYTES).await?;
@@ -1329,7 +1628,7 @@ impl IcloudSharedAlbumProvider {
             .get(target_url)
             .send()
             .await
-            .map_err(|e| ScreensaverError::Network(format!("cdn download failed: {e}")))?;
+            .map_err(|e| ScreensaverError::Network(format!("cdn download failed: {}", e.without_url())))?;
         if !resp.status().is_success() {
             return Err(ScreensaverError::Network(format!(
                 "cdn download HTTP {}",
@@ -1560,6 +1859,7 @@ fn extract_balanced_json_slice(s: &str) -> Option<&str> {
 fn collect_google_entries_from_value(
     val: &Value,
     seen_guids: &mut HashSet<String>,
+    seen_paths: &mut HashSet<String>,
     out: &mut Vec<GoogleSharedPhotoEntry>,
 ) {
     match val {
@@ -1575,6 +1875,9 @@ fn collect_google_entries_from_value(
                 && is_google_photo_candidate_url(raw_url)
             {
                 let base_url = strip_google_cdn_size_suffix(raw_url);
+                let url_path = Url::parse(&base_url)
+                    .map(|u| u.path().to_string())
+                    .unwrap_or_else(|_| base_url.clone());
                 let width = media
                     .get(1)
                     .and_then(Value::as_u64)
@@ -1587,7 +1890,7 @@ fn collect_google_entries_from_value(
                     .unwrap_or(0);
                 let taken_at_epoch =
                     extract_creation_epoch_from_slice(&arr[2..arr.len().min(6)]);
-                if seen_guids.insert(uid.to_string()) {
+                if seen_guids.insert(uid.to_string()) && seen_paths.insert(url_path) {
                     out.push(GoogleSharedPhotoEntry {
                         guid: uid.to_string(),
                         base_url,
@@ -1623,7 +1926,7 @@ fn collect_google_entries_from_value(
                     .unwrap_or(0);
                 let taken_at_epoch =
                     extract_creation_epoch_from_slice(&arr[1..arr.len().min(6)]);
-                if seen_guids.insert(guid.clone()) {
+                if seen_guids.insert(guid.clone()) && seen_paths.insert(url_path) {
                     out.push(GoogleSharedPhotoEntry {
                         guid,
                         base_url,
@@ -1657,7 +1960,7 @@ fn collect_google_entries_from_value(
                     .unwrap_or(0);
                 let taken_at_epoch =
                     extract_creation_epoch_from_slice(&arr[3..arr.len().min(7)]);
-                if seen_guids.insert(guid.clone()) {
+                if seen_guids.insert(guid.clone()) && seen_paths.insert(url_path) {
                     out.push(GoogleSharedPhotoEntry {
                         guid,
                         base_url,
@@ -1671,12 +1974,12 @@ fn collect_google_entries_from_value(
             }
 
             for item in arr {
-                collect_google_entries_from_value(item, seen_guids, out);
+                collect_google_entries_from_value(item, seen_guids, seen_paths, out);
             }
         }
         Value::Object(map) => {
             for v in map.values() {
-                collect_google_entries_from_value(v, seen_guids, out);
+                collect_google_entries_from_value(v, seen_guids, seen_paths, out);
             }
         }
         _ => {}
@@ -1687,6 +1990,7 @@ fn collect_google_entries_from_value(
 pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry> {
     let mut entries = Vec::new();
     let mut seen_guids = HashSet::new();
+    let mut seen_paths = HashSet::new();
 
     // 1. Primary path: scan AF_initDataCallback(...) blocks and parse their `data:` JSON payloads.
     let mut search_from = 0usize;
@@ -1697,18 +2001,24 @@ pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry>
         let mut parsed_block = false;
         while let Some(data_rel) = tail[cursor..].find("data") {
             let after_key = &tail[cursor + data_rel + 4..];
-            let trimmed_key = after_key.trim_start_matches('"').trim_start();
+            let trimmed_key = after_key.trim_start_matches(['"', '\'']).trim_start();
             if let Some(after_colon) = trimmed_key.strip_prefix(':') {
                 let mut rhs = after_colon.trim_start();
                 if let Some(fn_rest) = rhs.strip_prefix("function")
                     && let Some(ret_pos) = fn_rest.find("return")
+                    && ret_pos < 64
                 {
                     rhs = fn_rest[ret_pos + "return".len()..].trim_start();
                 }
                 if let Some(json_slice) = extract_balanced_json_slice(rhs)
                     && let Ok(val) = serde_json::from_str::<Value>(json_slice)
                 {
-                    collect_google_entries_from_value(&val, &mut seen_guids, &mut entries);
+                    collect_google_entries_from_value(
+                        &val,
+                        &mut seen_guids,
+                        &mut seen_paths,
+                        &mut entries,
+                    );
                     parsed_block = true;
                     break;
                 }
@@ -1724,7 +2034,12 @@ pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry>
             && let Some(json_slice) = extract_balanced_json_slice(&tail[arr_pos..])
             && let Ok(val) = serde_json::from_str::<Value>(json_slice)
         {
-            collect_google_entries_from_value(&val, &mut seen_guids, &mut entries);
+            collect_google_entries_from_value(
+                &val,
+                &mut seen_guids,
+                &mut seen_paths,
+                &mut entries,
+            );
         }
         search_from = block_start;
     }
@@ -1740,7 +2055,12 @@ pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry>
                     || json_slice.contains("/p/"))
                     && let Ok(val) = serde_json::from_str::<Value>(json_slice)
                 {
-                    collect_google_entries_from_value(&val, &mut seen_guids, &mut entries);
+                    collect_google_entries_from_value(
+                        &val,
+                        &mut seen_guids,
+                        &mut seen_paths,
+                        &mut entries,
+                    );
                 }
                 idx = pos + json_slice.len();
             } else {
@@ -1857,7 +2177,8 @@ impl GooglePhotosSharedAlbumProvider {
         if let Some(base) = &self.base_url_override {
             let base_url = Url::parse(base)
                 .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
-            if let Ok(parsed) = Url::parse(&resolved) {
+            let normalized = parse_google_photos_share_url(&resolved).unwrap_or(resolved);
+            if let Ok(parsed) = Url::parse(&normalized) {
                 let mut rel = parsed.path().to_string();
                 if let Some(q) = parsed.query() {
                     rel.push('?');
@@ -1868,7 +2189,7 @@ impl GooglePhotosSharedAlbumProvider {
                     .map_err(|_| ScreensaverError::InvalidSource("invalid mock share path".into()))
             } else {
                 base_url
-                    .join(resolved.trim_start_matches('/'))
+                    .join(normalized.trim_start_matches('/'))
                     .map_err(|_| ScreensaverError::InvalidSource("invalid mock share path".into()))
             }
         } else {
@@ -1878,9 +2199,22 @@ impl GooglePhotosSharedAlbumProvider {
     }
 
     fn validate_redirect_url(&self, current: &Url, location: &str) -> Result<Url, ScreensaverError> {
-        let resolved = current
+        let mut resolved = current
             .join(location.trim())
             .map_err(|_| ScreensaverError::UntrustedHost)?;
+        resolved.set_fragment(None);
+        if let Some(host) = resolved.host_str().map(str::to_ascii_lowercase) {
+            if host == "accounts.google.com" {
+                return Err(ScreensaverError::InvalidSource(
+                    "Google Photos redirected to sign-in — make sure link sharing is enabled (Share -> Create link)".into(),
+                ));
+            }
+            if host == "consent.google.com" {
+                return Err(ScreensaverError::InvalidSource(
+                    "Google Photos redirected to a consent page; verify the album is publicly shared".into(),
+                ));
+            }
+        }
         if let Some(base) = &self.base_url_override {
             let base_url = Url::parse(base)
                 .map_err(|_| ScreensaverError::InvalidSource("invalid mock base url".into()))?;
@@ -1952,20 +2286,29 @@ impl PhotoProvider for GooglePhotosSharedAlbumProvider {
         let mut current_url = self.resolve_initial_url()?;
         let mut html_bytes: Option<Vec<u8>> = None;
 
-        for hop in 0..=2 {
+        for hop in 0..=MAX_GOOGLE_REDIRECT_HOPS {
             let resp = self
                 .manifest_client
                 .get(current_url.clone())
-                .header("Accept", "text/html,application/xhtml+xml")
+                .header("User-Agent", BROWSER_USER_AGENT)
+                .header(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Accept-Encoding", "identity")
                 .send()
                 .await
                 .map_err(|e| {
-                    ScreensaverError::Network(format!("google photos share request failed: {e}"))
+                    ScreensaverError::Network(format!(
+                        "google photos share request failed: {}",
+                        e.without_url()
+                    ))
                 })?;
 
             let status = resp.status();
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-                if hop == 2 {
+                if hop == MAX_GOOGLE_REDIRECT_HOPS {
                     return Err(ScreensaverError::Network(
                         "google photos share exceeded redirect limit".into(),
                     ));
@@ -1984,9 +2327,14 @@ impl PhotoProvider for GooglePhotosSharedAlbumProvider {
             }
 
             if !status.is_success() {
+                let code = status.as_u16();
+                if matches!(code, 401 | 403 | 404) {
+                    return Err(ScreensaverError::Network(format!(
+                        "google photos share HTTP {code} (album not found or link sharing is off)"
+                    )));
+                }
                 return Err(ScreensaverError::Network(format!(
-                    "google photos share HTTP {}",
-                    status.as_u16()
+                    "google photos share HTTP {code}"
                 )));
             }
             html_bytes = Some(read_response_limited(resp, MAX_MANIFEST_BYTES).await?);
@@ -2055,7 +2403,9 @@ impl PhotoProvider for GooglePhotosSharedAlbumProvider {
             .get(target_url)
             .send()
             .await
-            .map_err(|e| ScreensaverError::Network(format!("google cdn download failed: {e}")))?;
+            .map_err(|e| {
+                ScreensaverError::Network(format!("google cdn download failed: {}", e.without_url()))
+            })?;
         if !resp.status().is_success() {
             return Err(ScreensaverError::Network(format!(
                 "google cdn download HTTP {}",
@@ -4077,7 +4427,10 @@ impl ScreensaverService {
                 priority,
                 ..
             } => {
-                let mock = self.mock_overrides.lock().unwrap().get(id).cloned();
+                let overrides = self.mock_overrides.lock().unwrap();
+                let mock = overrides.get(id).cloned();
+                #[cfg(test)]
+                let mock = mock.or_else(|| overrides.get(share_url).cloned());
                 Ok(Arc::new(GooglePhotosSharedAlbumProvider::new(
                     id.clone(),
                     label.clone(),
@@ -4845,13 +5198,15 @@ impl ScreensaverService {
                 }
             }
             "http_plugin" | "plugin" => {
-                let parsed = Url::parse(url_or_token.trim())
+                let candidate = extract_link_candidate(url_or_token)
+                    .ok_or_else(|| ScreensaverError::InvalidSource("invalid endpoint url".into()))?;
+                let parsed = Url::parse(&candidate)
                     .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint url".into()))?;
                 validate_plugin_url(&parsed, true)?;
                 ScreensaverSourceConfig::HttpPlugin {
                     id: id.clone(),
                     label: clean_label,
-                    endpoint: url_or_token.trim().trim_end_matches('/').to_string(),
+                    endpoint: candidate.trim_end_matches('/').to_string(),
                     bearer_token: None,
                     enabled: true,
                     priority: default_priority_plugin(),
@@ -6092,39 +6447,87 @@ impl ScreensaverService {
     ) -> Result<(PhotoManifest, String, ProcessedPhoto), ScreensaverError> {
         let provider = self.build_provider(source, None)?;
         let mut manifest = provider.sync_manifest(None).await?;
+        let mut last_candidate_err: Option<&'static str> = None;
         // Limit setup work independently of album size. The normal sync can fetch the rest.
         for asset in manifest.assets.iter().take(4) {
-            let Ok(bytes) = provider.fetch_asset(asset, MAX_ASSET_BYTES).await else {
-                continue;
+            let bytes = match provider.fetch_asset(asset, MAX_ASSET_BYTES).await {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = provider.kind(),
+                        error_kind = err.kind_label(),
+                        "QR album preview asset download failed"
+                    );
+                    last_candidate_err = Some(err.kind_label());
+                    continue;
+                }
             };
             let processed = tokio::task::spawn_blocking(move || {
                 process_and_strip_photo(&bytes, DEFAULT_MAX_LONG_EDGE)
             })
             .await
             .map_err(|e| ScreensaverError::Storage(format!("image worker join: {e}")))?;
-            if let Ok(photo) = processed {
-                let guid = asset.guid.clone();
-                manifest.assets.retain(|asset| asset.guid == guid);
-                manifest.cursor = None;
-                return Ok((manifest, guid, photo));
+            match processed {
+                Ok(photo) => {
+                    let guid = asset.guid.clone();
+                    manifest.assets.retain(|asset| asset.guid == guid);
+                    manifest.cursor = None;
+                    return Ok((manifest, guid, photo));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        provider = provider.kind(),
+                        error_kind = err.kind_label(),
+                        "QR album preview asset decode failed"
+                    );
+                    last_candidate_err = Some(err.kind_label());
+                }
             }
         }
-        Err(ScreensaverError::InvalidSource("no usable photos found".into()))
+        tracing::warn!(
+            provider = provider.kind(),
+            manifest_assets = manifest.assets.len(),
+            last_error = last_candidate_err.unwrap_or("empty_manifest"),
+            "QR album import found no usable photos"
+        );
+        Err(ScreensaverError::InvalidSource(
+            "no usable photos found".into(),
+        ))
     }
 
     async fn import_qr_album(
         &self,
         nonce: &str,
         source: ScreensaverSourceConfig,
-    ) -> Result<String, &'static str> {
-        let _import = self.qr_import.try_lock().map_err(|_| "An import is already running. Try again shortly.")?;
+        user_provided_label: bool,
+    ) -> Result<String, String> {
+        let _import = self
+            .qr_import
+            .try_lock()
+            .map_err(|_| "An import is already running. Try again shortly.".to_string())?;
         if self.qr_link_result(nonce) != Some(false) {
-            return Err("Open a new QR link on Quack.");
+            return Err("Open a new QR link on Quack.".to_string());
         }
-        let (manifest, guid, photo) = tokio::time::timeout(QR_IMPORT_TIMEOUT, self.first_qr_photo(&source))
-            .await
-            .map_err(|_| "The photo provider took too long. Try again.")?
-            .map_err(|_| "No photo could be imported. Check the share link and try again.")?;
+        let provider_kind = source.kind();
+        let (manifest, guid, photo) =
+            tokio::time::timeout(QR_IMPORT_TIMEOUT, self.first_qr_photo(&source))
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        provider = provider_kind,
+                        "QR album import timed out waiting for photo provider"
+                    );
+                    "The photo provider took too long. Try again.".to_string()
+                })?
+                .map_err(|err| {
+                    tracing::warn!(
+                        provider = provider_kind,
+                        error_kind = err.kind_label(),
+                        detail = %redacted_error_detail(&err),
+                        "QR album import failed"
+                    );
+                    user_facing_qr_import_error(provider_kind, &err)
+                })?;
 
         // Claim the commit before touching storage. Dismissal can revoke a pending
         // session, and the UI never needs to wait for a claimed commit to finish.
@@ -6135,63 +6538,186 @@ impl ScreensaverService {
                     && session.deadline > std::time::Instant::now()
                     && constant_time_eq_str(nonce, &session.info.session_id)
             }) else {
-                return Err("Open a new QR link on Quack.");
+                return Err("Open a new QR link on Quack.".to_string());
             };
             session.import = QrImportState::Committing;
         }
         let id = source.id().to_string();
+        let mut source = source;
+        if !user_provided_label && !manifest.album_name.trim().is_empty() {
+            let discovered = sanitize_text(&manifest.album_name, 64).trim().to_string();
+            if !discovered.is_empty() {
+                match &mut source {
+                    ScreensaverSourceConfig::IcloudSharedAlbum { label, .. }
+                    | ScreensaverSourceConfig::GooglePhotosSharedAlbum { label, .. }
+                    | ScreensaverSourceConfig::LocalFolder { label, .. }
+                    | ScreensaverSourceConfig::HttpPlugin { label, .. } => {
+                        *label = discovered;
+                    }
+                }
+            }
+        }
         let label = source.label().to_string();
         let protect = guid.clone();
-        let saved = self.commit_manifest_and_assets(&manifest, vec![(guid, photo)])
+        let saved = self
+            .commit_manifest_and_assets(&manifest, vec![(guid, photo)])
             .and_then(|_| self.enforce_cache_budget_protecting(&[(&id, &protect)]))
             .and_then(|_| self.persist_album(source))
             .and_then(|_| self.rebuild_scheduler(&self.config.album_mix));
-        if saved.is_err() && let Err(error) = self.remove_album(&id) {
-            tracing::warn!(%error, "failed to clean up incomplete QR photo import");
+        if let Err(ref err) = saved {
+            tracing::warn!(
+                provider = provider_kind,
+                error_kind = err.kind_label(),
+                "QR album persistence failed"
+            );
+            if let Err(error) = self.remove_album(&id) {
+                tracing::warn!(%error, "failed to clean up incomplete QR photo import");
+            }
         }
-        if let Some(session) = self.qr_session.lock().unwrap().as_mut()
+        if let Some(session) = self
+            .qr_session
+            .lock()
+            .unwrap()
+            .as_mut()
             .filter(|session| constant_time_eq_str(nonce, &session.info.session_id))
         {
-            session.import = if saved.is_ok() { QrImportState::Linked } else { QrImportState::Pending };
+            session.import = if saved.is_ok() {
+                QrImportState::Linked
+            } else {
+                QrImportState::Pending
+            };
         }
-        saved.map_err(|_| "Quack could not save the album. Try again.")?;
+        saved.map_err(|_| "Quack could not save the album. Try again.".to_string())?;
         Ok(label)
     }
 }
 
+fn detect_known_provider(url_or_token: &str) -> Option<&'static str> {
+    let candidate = extract_link_candidate(url_or_token)?;
+    if bare_allowlisted_host(&candidate, KNOWN_GOOGLE_PHOTOS_HOSTS).is_some() {
+        return Some("google_photos_shared_album");
+    }
+    if bare_allowlisted_host(&candidate, KNOWN_ICLOUD_HOSTS).is_some() {
+        return Some("icloud_shared_album");
+    }
+    if let Ok(url) = Url::parse(&candidate)
+        && let Some(host) = url.host_str().map(str::to_ascii_lowercase)
+    {
+        if KNOWN_GOOGLE_PHOTOS_HOSTS.contains(&host.as_str()) {
+            return Some("google_photos_shared_album");
+        }
+        if KNOWN_ICLOUD_HOSTS.contains(&host.as_str()) {
+            return Some("icloud_shared_album");
+        }
+    }
+    None
+}
+
+fn redacted_input_host(url_or_token: &str) -> String {
+    let Some(candidate) = extract_link_candidate(url_or_token) else {
+        return "<empty-or-multi>".to_string();
+    };
+    if let Some(host) = bare_allowlisted_host(&candidate, KNOWN_ICLOUD_HOSTS)
+        .or_else(|| bare_allowlisted_host(&candidate, KNOWN_GOOGLE_PHOTOS_HOSTS))
+    {
+        return host.to_string();
+    }
+    if let Ok(url) = Url::parse(&candidate) {
+        return url
+            .host_str()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "<no-host>".to_string());
+    }
+    "<token-or-text>".to_string()
+}
+
+fn redacted_error_detail(err: &ScreensaverError) -> String {
+    match err {
+        ScreensaverError::Network(msg) => {
+            // Network errors from reqwest already have URLs stripped via without_url(), and HTTP
+            // status messages contain only endpoint names + status codes.
+            sanitize_text(msg, 140)
+        }
+        ScreensaverError::InvalidSource(msg) => sanitize_text(msg, 140),
+        ScreensaverError::ImageRejected(msg) => sanitize_text(msg, 140),
+        _ => err.kind_label().to_string(),
+    }
+}
+
+fn user_facing_qr_validation_error(err: &ScreensaverError) -> String {
+    match err {
+        ScreensaverError::InvalidToken => {
+            "Invalid iCloud Shared Album link or token. Open your Shared Album in Apple Photos, turn on Public Website, and paste its icloud.com/sharedalbum/ link.".to_string()
+        }
+        ScreensaverError::UntrustedHost => {
+            "That link host or format is not allowed. Paste an official iCloud Shared Album link, Google Photos share link, or LAN photo feed URL.".to_string()
+        }
+        ScreensaverError::InvalidSource(msg) => msg.clone(),
+        _ => "Check the provider, album name, and share link, then try again.".to_string(),
+    }
+}
+
+fn user_facing_qr_import_error(provider_kind: &str, err: &ScreensaverError) -> String {
+    match err {
+        ScreensaverError::InvalidSource(msg) if msg == "no usable photos found" => {
+            "No photo could be imported. Check that the album has photos and Public Website or link sharing is turned on.".to_string()
+        }
+        ScreensaverError::InvalidSource(msg) => format!("No photo could be imported: {msg}"),
+        ScreensaverError::InvalidToken => {
+            "No photo could be imported: invalid iCloud Shared Album link or token.".to_string()
+        }
+        ScreensaverError::UntrustedHost => {
+            "No photo could be imported: the link redirected to an untrusted host.".to_string()
+        }
+        ScreensaverError::Network(msg) => {
+            if msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 404") {
+                match provider_kind {
+                    "icloud_shared_album" => {
+                        "No photo could be imported: iCloud could not open this Shared Album. Make sure Public Website is turned on in iCloud Shared Album settings.".to_string()
+                    }
+                    "google_photos_shared_album" => {
+                        "No photo could be imported: Google Photos could not open this shared album. Make sure link sharing is enabled (Share -> Create link).".to_string()
+                    }
+                    _ => "No photo could be imported: the photo feed returned an access error."
+                        .to_string(),
+                }
+            } else {
+                "No photo could be imported: could not reach the photo provider. Check the link and internet connection, then try again.".to_string()
+            }
+        }
+        _ => "No photo could be imported. Check the share link and try again.".to_string(),
+    }
+}
+
 fn infer_album_kind(url_or_token: &str, kind: Option<&str>) -> String {
+    let detected = detect_known_provider(url_or_token);
     let explicit = kind
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(str::to_ascii_lowercase);
     if let Some(k) = explicit {
+        if let Some(known) = detected
+            && matches!(
+                k.as_str(),
+                "icloud"
+                    | "icloud_shared_album"
+                    | "google_photos"
+                    | "google_photos_shared_album"
+                    | "http_plugin"
+                    | "plugin"
+            )
+        {
+            return known.to_string();
+        }
         return k;
     }
-    let trimmed = url_or_token.trim();
-    if let Ok(url) = Url::parse(trimmed)
-        && let Some(host) = url.host_str().map(str::to_ascii_lowercase)
+    if let Some(known) = detected {
+        return known.to_string();
+    }
+    if let Some(candidate) = extract_link_candidate(url_or_token)
+        && let Ok(url) = Url::parse(&candidate)
+        && matches!(url.scheme(), "http" | "https")
     {
-        if matches!(host.as_str(), "photos.app.goo.gl" | "photos.google.com") {
-            return "google_photos_shared_album".to_string();
-        }
-        if matches!(
-            host.as_str(),
-            "www.icloud.com" | "icloud.com" | "photos.icloud.com"
-        ) {
-            return "icloud_shared_album".to_string();
-        }
-        if matches!(url.scheme(), "http" | "https") {
-            return "http_plugin".to_string();
-        }
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("photos.app.goo.gl/") || lower.contains("photos.google.com/") {
-        return "google_photos_shared_album".to_string();
-    }
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        if lower.contains("icloud.com/") {
-            return "icloud_shared_album".to_string();
-        }
         return "http_plugin".to_string();
     }
     "icloud_shared_album".to_string()
@@ -6329,14 +6855,16 @@ button{{width:100%;margin-top:18px;padding:13px;border:0;border-radius:12px;back
 <input type="hidden" name="s" value="{nonce}">
 <label for="kind">Photo Provider</label>
 <select id="kind" name="kind">
+<option value="auto" selected>Auto-detect from link</option>
 <option value="icloud_shared_album">iCloud Shared Album (Public Link)</option>
 <option value="google_photos_shared_album">Google Photos Shared Album (Share Link)</option>
 <option value="http_plugin">Photo Feed / Bridge (Immich, HTTP Plugin)</option>
 </select>
-<label for="label">Album Name</label>
-<input id="label" name="label" type="text" placeholder="Family Memories" required maxlength="64">
+<label for="label">Album Name (optional)</label>
+<input id="label" name="label" type="text" placeholder="Family Memories" maxlength="64">
 <label for="url_or_token">Album Link, Token, or Feed Endpoint</label>
-<input id="url_or_token" name="url_or_token" type="text" placeholder="https://www.icloud.com/sharedalbum/#... or https://photos.app.goo.gl/..." required maxlength="256">
+<input id="url_or_token" name="url_or_token" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="https://www.icloud.com/sharedalbum/#... or https://photos.app.goo.gl/..." required maxlength="2048">
+<p style="margin:8px 0 0;font-size:12px;color:#8e99b2">iCloud: use a Shared Album with Public Website turned on. Google Photos: use Share &rarr; Create link.</p>
 <button type="submit">Link Album</button>
 </form>
 </div>
@@ -6444,24 +6972,49 @@ pub(crate) async fn handle_qr_link(
         };
 
         // The LAN form never authorizes local files or loopback/link-local feed endpoints.
-        let kind = infer_album_kind(&url_or_token, Some(&kind));
+        let submitted_kind = kind;
+        let kind = infer_album_kind(&url_or_token, Some(&submitted_kind));
+        let user_provided_label = !sanitize_text(&label, 64).trim().is_empty();
         let source = match kind.as_str() {
             "icloud" | "icloud_shared_album" | "google_photos" | "google_photos_shared_album" => {
                 ScreensaverService::album_source(&label, &url_or_token, Some(&kind))
             }
-            "http_plugin" | "plugin" => Url::parse(url_or_token.trim())
-                .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint URL".into()))
+            "http_plugin" | "plugin" => extract_link_candidate(&url_or_token)
+                .ok_or_else(|| ScreensaverError::InvalidSource("invalid endpoint URL".into()))
+                .and_then(|cand| {
+                    Url::parse(&cand)
+                        .map_err(|_| ScreensaverError::InvalidSource("invalid endpoint URL".into()))
+                })
                 .and_then(|url| validate_plugin_url(&url, false))
                 .and_then(|_| ScreensaverService::album_source(&label, &url_or_token, Some(&kind))),
-            _ => Err(ScreensaverError::InvalidSource("unsupported photo provider".into())),
+            _ => Err(ScreensaverError::InvalidSource(
+                "unsupported photo provider".into(),
+            )),
         };
-        let Ok(source) = source else {
-            return ("400 Bad Request", qr_form_html(&nonce, Some("Check the provider, album name, and share link, then try again.")));
+        let source = match source {
+            Ok(source) => source,
+            Err(err) => {
+                tracing::warn!(
+                    submitted_kind = %submitted_kind,
+                    inferred_kind = %kind,
+                    input_host = %redacted_input_host(&url_or_token),
+                    error_kind = err.kind_label(),
+                    "QR photo album link validation failed"
+                );
+                let msg = user_facing_qr_validation_error(&err);
+                return ("400 Bad Request", qr_form_html(&nonce, Some(&msg)));
+            }
         };
 
-        return match svc.import_qr_album(&nonce, source).await {
+        return match svc
+            .import_qr_album(&nonce, source, user_provided_label)
+            .await
+        {
             Ok(label) => ("200 OK", qr_success_html(&label)),
-            Err(message) => ("422 Unprocessable Content", qr_form_html(&nonce, Some(message))),
+            Err(message) => (
+                "422 Unprocessable Content",
+                qr_form_html(&nonce, Some(&message)),
+            ),
         };
     }
 
@@ -6502,7 +7055,31 @@ mod tests {
             "B0N59UlCqEPDuj"
         );
         assert_eq!(
+            parse_icloud_shared_album_token("#B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
             parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("http://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("www.icloud.com/sharedalbum/#B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/en-us/#B0N59UlCqEPDuj").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/he-il/#B0N59UlCqEPDuj;12345-UUID").unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token("https://www.icloud.com/sharedalbum/en-gb/B0N59UlCqEPDuj/").unwrap(),
             "B0N59UlCqEPDuj"
         );
         assert_eq!(
@@ -6517,17 +7094,52 @@ mod tests {
             parse_icloud_shared_album_token("https://photos.icloud.com/shared/album/B0N59UlCqEPDuj_2026/").unwrap(),
             "B0N59UlCqEPDuj_2026"
         );
+        assert_eq!(
+            parse_icloud_shared_album_token(
+                "Summer Trip https://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj;9F3E-UUID"
+            )
+            .unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+        assert_eq!(
+            parse_icloud_shared_album_token(
+                "\u{200E}https://www.icloud.com/sharedalbum/he-il/#B0N59UlCqEPDuj\u{200F}"
+            )
+            .unwrap(),
+            "B0N59UlCqEPDuj"
+        );
+
+        // Apple iCloud Photos links (not Shared Albums) must yield explicit guidance.
+        for icloud_photos_link in [
+            "https://www.icloud.com/photos/#0a1B2c3D4e5F6g7H",
+            "https://www.icloud.com/en-us/photos/#/iclink/0a1B2c3D4e5F",
+            "https://share.icloud.com/photos/0a1B2c3D4e5F6g7H",
+            "share.icloud.com/photos/0a1B2c3D4e5F6g7H",
+        ] {
+            let err = parse_icloud_shared_album_token(icloud_photos_link).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Shared Album") && msg.contains("Public Website"),
+                "expected explicit Shared Album + Public Website guidance for '{icloud_photos_link}', got '{msg}'"
+            );
+        }
 
         for bad in [
             "",
             "short",
-            "http://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj",
+            "http://evil.com/sharedalbum/#B0N59UlCqEPDuj",
             "https://evil.com/sharedalbum/#B0N59UlCqEPDuj",
             "https://www.icloud.com.evil.com/sharedalbum/B0N59UlCqEPDuj",
             "https://user:pass@www.icloud.com/sharedalbum/B0N59UlCqEPDuj",
+            "https://@www.icloud.com/sharedalbum/B0N59UlCqEPDuj",
             "https://www.icloud.com:8443/sharedalbum/B0N59UlCqEPDuj",
+            "https://www.icloud.com:443/sharedalbum/B0N59UlCqEPDuj",
+            "http://www.icloud.com:80/sharedalbum/B0N59UlCqEPDuj",
             "https://www.icloud.com/sharedalbum/bad$token!",
+            "https://www.icloud.com/sharedalbum/../../etc/passwd",
+            "https://www.icloud.com/sharedalbum/notlocale/B0N59UlCqEPDuj",
             "https://photos.icloud.com/other/B0N59UlCqEPDuj",
+            "https://evil.com/a https://www.icloud.com/sharedalbum/#B0N59UlCqEPDuj",
             "javascript:alert(1)",
         ] {
             assert!(
@@ -7308,6 +7920,19 @@ mod tests {
             "https://photos.app.goo.gl/AbCdEf12345_-"
         );
         assert_eq!(
+            parse_google_photos_share_url("http://photos.app.goo.gl/AbCdEf12345").unwrap(),
+            "https://photos.app.goo.gl/AbCdEf12345"
+        );
+        assert_eq!(
+            parse_google_photos_share_url("photos.app.goo.gl/AbCdEf12345/").unwrap(),
+            "https://photos.app.goo.gl/AbCdEf12345"
+        );
+        assert_eq!(
+            parse_google_photos_share_url("https://photos.app.goo.gl/AbCdEf12345?si=xyz#frag")
+                .unwrap(),
+            "https://photos.app.goo.gl/AbCdEf12345?si=xyz"
+        );
+        assert_eq!(
             parse_google_photos_share_url(
                 "https://photos.google.com/share/AF1QipN_album_123?key=Gv1sRgCK"
             )
@@ -7321,21 +7946,57 @@ mod tests {
             .unwrap(),
             "https://photos.google.com/u/0/share/AF1QipN_album_123?key=Gv1sRgCK"
         );
+        // Single-photo deep-links inside a shared album normalize to /share/<id>?key=<key>.
+        assert_eq!(
+            parse_google_photos_share_url(
+                "https://photos.google.com/share/AF1QipN_album_123/photo/AF1QipM_photo_999?key=Gv1sRgCK#section"
+            )
+            .unwrap(),
+            "https://photos.google.com/share/AF1QipN_album_123?key=Gv1sRgCK"
+        );
+        assert_eq!(
+            parse_google_photos_share_url(
+                "http://photos.google.com/u/1/share/AF1QipN_album_123/photo/AF1QipM_photo_999?key=Gv1sRgCK"
+            )
+            .unwrap(),
+            "https://photos.google.com/share/AF1QipN_album_123?key=Gv1sRgCK"
+        );
+        assert_eq!(
+            parse_google_photos_share_url(
+                "Family Vacation\n\u{200E}https://photos.app.goo.gl/AbCdEf12345.\u{200E}"
+            )
+            .unwrap(),
+            "https://photos.app.goo.gl/AbCdEf12345"
+        );
+
+        let priv_err =
+            parse_google_photos_share_url("https://photos.google.com/album/AF1QipPrivate123")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            priv_err.contains("Create link"),
+            "expected helpful private Google album message, got '{priv_err}'"
+        );
 
         for bad_share in [
             "",
-            "http://photos.app.goo.gl/AbCdEf12345",
+            "http://evil.com/AbCdEf12345",
             "https://photos.app.goo.gl/",
             "https://photos.app.goo.gl/a/b",
             "https://photos.google.com/",
             "https://photos.google.com/share/",
             "https://photos.google.com/other/AF1QipN_album",
+            "https://photos.google.com/share/AF1QipN/../secret?key=abc",
+            "https://photos.google.com/share/AF1QipN/photo/bad$id?key=abc",
             "https://photos.app.goo.gl:443/AbCdEf12345",
+            "http://photos.app.goo.gl:80/AbCdEf12345",
             "https://photos.google.com:8443/share/AF1QipN?key=abc",
             "https://user:pass@photos.app.goo.gl/AbCdEf12345",
-            "https://photos.app.goo.gl/AbCdEf12345#frag",
+            "https://@photos.app.goo.gl/AbCdEf12345",
             "https://photos.app.goo.gl.evil.com/AbCdEf12345",
+            "https://evil.com/x https://photos.app.goo.gl/AbCdEf12345",
             "https://127.0.0.1/share/AF1QipN",
+            "http://127.0.0.1/share/AF1QipN",
             "https://[::1]/share/AF1QipN",
             "javascript:alert(1)",
         ] {
@@ -8152,5 +8813,351 @@ mod tests {
             .unwrap();
         assert_eq!(hidden_guids, vec![shown_guid]);
         assert_eq!(svc.hidden_count(), 1);
+    }
+
+    #[test]
+    fn infer_album_kind_auto_overrides_mismatched_dropdown_and_handles_share_links() {
+        assert_eq!(
+            infer_album_kind(
+                "https://photos.app.goo.gl/AbCdEf12345",
+                Some("icloud_shared_album")
+            ),
+            "google_photos_shared_album"
+        );
+        assert_eq!(
+            infer_album_kind(
+                "https://photos.google.com/share/AF1QipN/photo/AF1QipM?key=Gv1sRgCK",
+                Some("icloud_shared_album")
+            ),
+            "google_photos_shared_album"
+        );
+        assert_eq!(
+            infer_album_kind(
+                "https://www.icloud.com/sharedalbum/he-il/#B0N59UlCqEPDuj;12345",
+                Some("google_photos_shared_album")
+            ),
+            "icloud_shared_album"
+        );
+        assert_eq!(
+            infer_album_kind(
+                "https://share.icloud.com/photos/0a1B2c3D4e5F",
+                Some("auto")
+            ),
+            "icloud_shared_album"
+        );
+        assert_eq!(
+            infer_album_kind("Summer Trip photos.app.goo.gl/AbCdEf12345", None),
+            "google_photos_shared_album"
+        );
+        assert_eq!(
+            infer_album_kind("www.icloud.com/sharedalbum/#B0N59UlCqEPDuj", Some("http_plugin")),
+            "icloud_shared_album"
+        );
+        assert_eq!(
+            infer_album_kind("http://192.0.2.10:8080/photos", Some("auto")),
+            "http_plugin"
+        );
+    }
+
+    #[test]
+    fn icloud_derivative_selector_skips_heic_and_prefers_jpeg_derivatives() {
+        let photo: WebstreamPhoto = serde_json::from_value(json!({
+            "photoGuid": "guid-heic",
+            "derivatives": {
+                "2048_HEIC": { "checksum": "cs-heic", "width": 2048, "height": 1536, "fileSize": 180000 },
+                "2048": { "checksum": "cs-jpeg", "width": 2048, "height": 1536, "fileSize": 320000 },
+                "LivePhotoVideo": { "checksum": "cs-live", "width": 1920, "height": 1080, "fileSize": 900000 }
+            }
+        }))
+        .unwrap();
+        let (key, deriv) = select_image_derivative(&photo).expect("selected jpeg derivative");
+        assert_eq!(key, "2048");
+        assert_eq!(deriv.checksum, "cs-jpeg");
+
+        // Fallback when width/height metadata are omitted on derivatives.
+        let unsized_photo: WebstreamPhoto = serde_json::from_value(json!({
+            "photoGuid": "guid-unsized",
+            "derivatives": {
+                "720p": { "checksum": "cs-vid" },
+                "2048": { "checksum": "cs-unsized-jpg" }
+            }
+        }))
+        .unwrap();
+        let (key2, deriv2) = select_image_derivative(&unsized_photo).expect("unsized fallback");
+        assert_eq!(key2, "2048");
+        assert_eq!(deriv2.checksum, "cs-unsized-jpg");
+    }
+
+    #[test]
+    fn google_photos_html_parser_handles_single_quoted_data_and_dedups_cover() {
+        let html = r#"<script>AF_initDataCallback({key: 'ds:1', hash: '2', 'data':function(){return [null, [["uid-1", ["https://lh3.googleusercontent.com/pw/COVER_AND_FIRST=w400-h300", 1600, 1200], 1720000000000]], ["album-id", "Title", ["https://lh3.googleusercontent.com/pw/COVER_AND_FIRST=w800-h600", 1600, 1200]]]}});</script>"#;
+        let entries = parse_google_photos_share_html(html);
+        assert_eq!(entries.len(), 1, "cover photo must not duplicate first photo");
+        assert_eq!(entries[0].guid, "uid-1");
+        assert_eq!(
+            entries[0].base_url,
+            "https://lh3.googleusercontent.com/pw/COVER_AND_FIRST"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_photos_follows_multi_hop_redirect_with_fragment_and_blocks_signin() {
+        let dir = tempdir().unwrap();
+        let jpeg = Arc::new(make_test_jpeg(1280, 800, [50, 90, 130]));
+        let hops = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let jpeg_srv = Arc::clone(&jpeg);
+        let hops_srv = Arc::clone(&hops);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let j = Arc::clone(&jpeg_srv);
+                let h = Arc::clone(&hops_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                    let resp = match target {
+                        "/HopStart" => {
+                            h.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 302 Found\r\nLocation: https://photos.app.goo.gl/HopOne#frag1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        "/HopOne" => {
+                            h.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 302 Found\r\nLocation: http://photos.google.com/u/0/share/MultiHopAlbum/photo/Photo123?key=ValidKey#frag2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        "/share/MultiHopAlbum?key=ValidKey" => {
+                            h.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 302 Found\r\nLocation: https://photos.google.com/share/MultiHopFinal?key=ValidKey\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        "/share/MultiHopFinal?key=ValidKey" => {
+                            let html = r#"<html><head><meta property="og:title" content="Multi Hop Album"></head><body><script>AF_initDataCallback({key:'ds:1',data:[null,[["gp-mh-1",["https://lh3.googleusercontent.com/pw/MH_PHOTO=w400",1280,800],1700000000000]]]});</script></body></html>"#;
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html)
+                        }
+                        "/SignInRedirect" => {
+                            "HTTP/1.1 302 Found\r\nLocation: https://accounts.google.com/ServiceLogin?continue=https://photos.google.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        p if p.starts_with("/pw/MH_PHOTO") => {
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", j.len());
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(&j).await;
+                            return;
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = GooglePhotosSharedAlbumProvider::new(
+            "gp-mh",
+            "Multi Hop",
+            "https://photos.app.goo.gl/HopStart",
+            15,
+            Some(format!("http://127.0.0.1:{port}")),
+        )
+        .unwrap();
+        let manifest = provider.sync_manifest(None).await.unwrap();
+        assert_eq!(hops.load(Ordering::SeqCst), 3);
+        assert_eq!(manifest.album_name, "Multi Hop Album");
+        assert_eq!(manifest.assets.len(), 1);
+
+        let signin_provider = GooglePhotosSharedAlbumProvider::new(
+            "gp-signin",
+            "Private",
+            "https://photos.app.goo.gl/SignInRedirect",
+            15,
+            Some(format!("http://127.0.0.1:{port}")),
+        )
+        .unwrap();
+        let err = signin_provider.sync_manifest(None).await.unwrap_err().to_string();
+        assert!(
+            err.contains("sign-in"),
+            "expected sign-in guidance without following accounts.google.com, got '{err}'"
+        );
+        let _ = dir;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn handle_qr_link_auto_overrides_mismatched_kind_and_enforces_form_and_ssrf_invariants() {
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig::default(),
+            &dir.path().join("state"),
+            &dir.path().join("cache"),
+            false,
+        )
+        .unwrap();
+
+        let session = svc.start_qr_link_session(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8080);
+
+        // 1. GET form defaults to auto-detect and permits long Google Photos URLs (>= 1024).
+        let (status, form_html) =
+            handle_qr_link(&svc, "GET", &format!("s={}", session.session_id), "", b"").await;
+        assert_eq!(status, "200 OK");
+        assert!(form_html.contains(r#"<option value="auto" selected>"#));
+        assert!(form_html.contains(r#"maxlength="2048""#));
+
+        // 2. Pasting an Apple iCloud Photos link (not Shared Album) surfaces clear guidance.
+        let (status, body) = handle_qr_link(
+            &svc,
+            "POST",
+            &format!("s={}", session.session_id),
+            "application/x-www-form-urlencoded",
+            b"kind=icloud_shared_album&label=&url_or_token=https%3A%2F%2Fshare.icloud.com%2Fphotos%2F0a1B2c3D4e5F",
+        )
+        .await;
+        assert_eq!(status, "400 Bad Request");
+        assert!(body.contains("Shared Album") && body.contains("Public Website"));
+
+        // 3. LAN QR form still rejects loopback HTTP plugin endpoints and local_folder.
+        let (status, _) = handle_qr_link(
+            &svc,
+            "POST",
+            &format!("s={}", session.session_id),
+            "application/x-www-form-urlencoded",
+            b"kind=http_plugin&label=Local&url_or_token=http%3A%2F%2F127.0.0.1%3A8765%2Fmcp",
+        )
+        .await;
+        assert_eq!(status, "400 Bad Request");
+
+        let (status, _) = handle_qr_link(
+            &svc,
+            "POST",
+            &format!("s={}", session.session_id),
+            "application/x-www-form-urlencoded",
+            b"kind=local_folder&label=Etc&url_or_token=%2Fetc",
+        )
+        .await;
+        assert_eq!(status, "400 Bad Request");
+
+        // 4. Dropdown left on icloud_shared_album while pasting a Google Photos URL succeeds!
+        let jpeg = Arc::new(make_test_jpeg(1280, 800, [80, 100, 140]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let jpeg_srv = Arc::clone(&jpeg);
+        let gp_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let j = Arc::clone(&jpeg_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                    if target == "/MismatchKey123" {
+                        let html = r#"<html><head><meta property="og:title" content="Auto Detected Google Album"></head><body><script>AF_initDataCallback({key:'ds:1',data:[null,[["gp-auto-1",["https://lh3.googleusercontent.com/pw/AUTO_PHOTO=w400",1280,800],1700000000000]]]});</script></body></html>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target.starts_with("/pw/AUTO_PHOTO") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            j.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&j).await;
+                    } else if target == "/B0PublicOff123/sharedstreams/webstream" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if target == "/B0MismatchTok1/sharedstreams/webstream" {
+                        let body = json!({
+                            "streamName": "iCloud Locale Album",
+                            "photos": [{
+                                "photoGuid": "ic-1",
+                                "derivatives": {
+                                    "1600": { "checksum": "cs-ic-1", "width": 1280, "height": 800, "fileSize": j.len() }
+                                }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if target == "/B0MismatchTok1/sharedstreams/webasseturls" {
+                        let body = json!({
+                            "locations": { "cvws.icloud-content.com": { "hosts": ["cvws.icloud-content.com"] } },
+                            "items": { "cs-ic-1": { "url_location": "cvws.icloud-content.com", "url_path": "/pw/AUTO_PHOTO" } }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        svc.set_mock_base_url(
+            "https://photos.app.goo.gl/MismatchKey123",
+            format!("http://127.0.0.1:{port}"),
+        );
+        let (status, ok_html) = handle_qr_link(
+            &svc,
+            "POST",
+            &format!("s={}", session.session_id),
+            "application/x-www-form-urlencoded",
+            b"kind=icloud_shared_album&label=&url_or_token=https%3A%2F%2Fphotos.app.goo.gl%2FMismatchKey123",
+        )
+        .await;
+        assert_eq!(status, "200 OK", "mismatched dropdown must auto-override to Google Photos: {ok_html}");
+        assert!(ok_html.contains("Auto Detected Google Album"));
+        let albums = svc.list_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].kind, "google_photos_shared_album");
+        assert_eq!(albums[0].label, "Auto Detected Google Album");
+        assert_eq!(albums[0].cached_count, 1);
+
+        // 5. Reverse dropdown mismatch (google_photos_shared_album + iCloud locale deep-link)
+        //    verifies both iCloud 404 Public Website guidance and successful override import.
+        let session2 =
+            svc.start_qr_link_session(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8080);
+        svc.set_mock_base_url("B0PublicOff123", format!("http://127.0.0.1:{port}"));
+        let (status, err_html) = handle_qr_link(
+            &svc,
+            "POST",
+            &format!("s={}", session2.session_id),
+            "application/x-www-form-urlencoded",
+            b"kind=google_photos_shared_album&label=&url_or_token=https%3A%2F%2Fwww.icloud.com%2Fsharedalbum%2Fhe-il%2F%23B0PublicOff123%3Bphoto-uuid",
+        )
+        .await;
+        assert_eq!(status, "422 Unprocessable Content");
+        assert!(
+            err_html.contains("No photo could be imported") && err_html.contains("Public Website"),
+            "expected Public Website guidance on iCloud 404, got: {err_html}"
+        );
+
+        svc.set_mock_base_url("B0MismatchTok1", format!("http://127.0.0.1:{port}"));
+        let (status, ok_ic_html) = handle_qr_link(
+            &svc,
+            "POST",
+            &format!("s={}", session2.session_id),
+            "application/x-www-form-urlencoded",
+            b"kind=google_photos_shared_album&label=&url_or_token=https%3A%2F%2Fwww.icloud.com%2Fsharedalbum%2Fhe-il%2F%23B0MismatchTok1%3Bphoto-uuid",
+        )
+        .await;
+        assert_eq!(status, "200 OK", "mismatched dropdown must auto-override to iCloud: {ok_ic_html}");
+        assert!(ok_ic_html.contains("iCloud Locale Album"));
+
+        gp_server.abort();
     }
 }

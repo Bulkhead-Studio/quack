@@ -2162,7 +2162,7 @@
       const urlInput = $("shared-album-url");
       const labelInput = $("shared-album-label");
       const submitBtn = $("btn-add-shared-submit");
-      const rawUrl = urlInput.value.trim();
+      const rawUrl = urlInput.value.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "").trim();
       const rawLabel = labelInput.value.trim();
       if (!rawUrl) {
         setAddAlbumStatus("Paste an iCloud Shared Album link, Google Photos link, or bare iCloud token.", "error");
@@ -2196,8 +2196,10 @@
 
         const effectiveErr = syncErr || (syncResult && syncResult.last_error);
         if (effectiveErr) {
+          const hasGuidance = /Public Website|link sharing|sign-in|Shared Album/i.test(effectiveErr);
           setAddAlbumStatus(
-            "Album saved, but sync failed: " + effectiveErr + " Check that the link is valid and Public Website is turned on.",
+            "Album saved, but sync failed: " + effectiveErr +
+              (hasGuidance ? "" : " Check that the link is valid and Public Website or link sharing is turned on."),
             "warn"
           );
           showToast("Album added with sync issue", "error");
