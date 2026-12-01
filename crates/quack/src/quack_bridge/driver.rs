@@ -25,7 +25,7 @@ pub struct QuackUiDriver {
     pub(super) sound_clip_rx: Option<tokio::sync::oneshot::Receiver<Option<Arc<Clip>>>>,
     pub(super) pending_sound: Option<Arc<Clip>>,
     pub(super) sound_quiet_at: Option<Instant>,
-    pub(super) asset_rx: Option<tokio::sync::oneshot::Receiver<Vec<(String, DecodedRgba)>>>,
+    pub(super) asset_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<(String, DecodedRgba)>>>,
     pub(super) last_library_page: String,
     pub(super) home_projection: Option<HomeProjection>,
     pub(super) camera_wall_open: bool,
@@ -307,28 +307,37 @@ impl QuackUiDriver {
             }
             self.last_library_page = page.clone();
         }
-        let assets = match self.asset_rx.as_mut().map(|rx| rx.try_recv()) {
-            Some(Ok(assets)) => Some(assets),
-            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
-                self.asset_rx = None;
-                None
+        let mut streamed_thumbs = false;
+        let mut asset_closed = false;
+        if let Some(rx) = self.asset_rx.as_mut() {
+            loop {
+                match rx.try_recv() {
+                    Ok(batch) => {
+                        if on_sounds_library {
+                            if !batch.is_empty() {
+                                streamed_thumbs = true;
+                                for (id, image) in batch {
+                                    self.sound_thumbs.insert(id, image.into_image());
+                                }
+                            }
+                        } else {
+                            drop(batch);
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        asset_closed = true;
+                        break;
+                    }
+                }
             }
-            _ => None,
-        };
-        if let Some(thumbnails) = assets {
+        }
+        if asset_closed {
             self.asset_rx = None;
-            if on_sounds_library {
-                ready = true;
-                if !thumbnails.is_empty() {
-                    self.sound_library_projection = None;
-                }
-                for (id, image) in thumbnails {
-                    self.sound_thumbs.insert(id, image.into_image());
-                }
-            } else {
-                drop(thumbnails);
-                super::media::trim_allocator_heap();
-            }
+        }
+        if streamed_thumbs {
+            ready = true;
+            self.sound_library_projection = None;
         }
         if on_sounds_library {
             self.project_sound_library_if_changed(screen);
