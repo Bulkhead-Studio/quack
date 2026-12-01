@@ -49,8 +49,15 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
     def assert_topbar_bounds(label_to_check=None, role="Text"):
         read_btn = require_label("Read thread", "Button")
         stop_btn = require_label("Stop", "Button")
-        read_bottom = read_btn["bounds"][1] + read_btn["bounds"][3]
-        stop_bottom = stop_btn["bounds"][1] + stop_btn["bounds"][3]
+        read_top = read_btn["bounds"][1]
+        stop_top = stop_btn["bounds"][1]
+        read_bottom = read_top + read_btn["bounds"][3]
+        stop_bottom = stop_top + stop_btn["bounds"][3]
+        if read_top < 8.0 or stop_top < 8.0:
+            raise AssertionError(
+                f"docked voice bar controls clipped above top bezel (bar not settled): "
+                f"read_top={read_top:.1f}, stop_top={stop_top:.1f}"
+            )
         if read_bottom > 124.0 or stop_bottom > 124.0:
             raise AssertionError(
                 f"docked voice bar controls overflow 124px top band: "
@@ -113,6 +120,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             grab(f"09-voice-stage-before-{orientation}", annotate=False, expected_size=size)
             client.call("qa.voice", step="start")
             client.call("qa.wait_for", page="home", state="listening", settled=True, timeout_ms=3000)
+            assert_topbar_bounds()
             grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
             compact = bright_color_pixels(portrait)
             tap("Read thread")

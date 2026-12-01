@@ -740,6 +740,9 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_ha_configured(&self, configured: bool);
     fn set_voice_tool_pill(&self, text: &str, ok: bool, undo_shown: bool);
     fn on_voice_tool_undo(&self, f: impl Fn() + 'static);
+    fn is_voice_bar_settled(&self) -> bool {
+        true
+    }
     fn set_sounds_fullbleed(
         &self,
         title: &str,
@@ -1271,6 +1274,8 @@ macro_rules! impl_screen {
                     obj.insert("companion_pending_code".into(), serde_json::json!(self.get_quack_companion_pending_code().as_str()));
                     obj.insert("companion_pending_device".into(), serde_json::json!(self.get_quack_companion_pending_device().as_str()));
                     obj.insert("voice_configured".into(), serde_json::json!(self.get_quack_voice_configured()));
+                    obj.insert("voice_bar_height".into(), serde_json::json!(self.get_qa_voice_bar_height()));
+                    obj.insert("voice_bar_settled".into(), serde_json::json!(self.get_qa_voice_bar_settled()));
                     obj.insert("calendar_glance_shown".into(), serde_json::json!(self.get_calendar_glance_shown()));
                     obj.insert("calendar_glance_kind".into(), serde_json::json!(self.get_calendar_glance_kind().as_str()));
                     obj.insert("calendar_glance_title".into(), serde_json::json!(self.get_calendar_glance_title().as_str()));
@@ -1645,6 +1650,9 @@ macro_rules! impl_screen {
             }
             fn set_voice_keep_reading(&self, keep: bool) {
                 $m::CompanionWindow::set_voice_keep_reading(self, keep);
+            }
+            fn is_voice_bar_settled(&self) -> bool {
+                $m::CompanionWindow::get_qa_voice_bar_settled(self)
             }
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
                 set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows)

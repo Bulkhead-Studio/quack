@@ -1226,6 +1226,10 @@ export component CompanionWindow inherits Window {
     // Voice error text is strictly gated on `root.state == "error"` (never flashes during fade-out).
     out property <bool> qa-voice-error-visible: root.conversation && !root.voice-dismissed
         && root.state == "error";
+    out property <length> qa-voice-bar-height: root.voice-bar-height;
+    out property <bool> qa-voice-bar-settled: !root.voice-bar-visible
+        ? root.voice-bar-height <= 0.5px
+        : root.voice-bar-height >= (root.voice-tool-text != "" || root.show-false-wake ? 117.5px : 75.5px);
     property <bool> control-open-notified: false;
     property <length> control-max-dy: 0px;
     property <length> control-close-max-dy: 0px;
@@ -1958,7 +1962,7 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        if root.clock-controls-shown && !root.quack-voice-configured && !root.is-night: Rectangle {
+        if root.clock-controls-shown && !root.quack-voice-configured && !root.is-night && !root.voice-bar-visible: Rectangle {
             x: root.desk-cx - self.width / 2;
             y: root.home-dock-y - 52px + (1.0 - home-view.boot-dock) * 32px;
             width: min(root.desk-width - 48px, voice-setup-row.preferred-width);

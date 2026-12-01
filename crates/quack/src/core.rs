@@ -1151,7 +1151,10 @@ impl Core {
     }
 
     fn on_mic(&mut self, f: CaptureFrame, wake_preroll: bool) {
-        if self.quack_voice.is_none() || !self.duplex.can_stream_mic(self.cfg.aec_enabled) {
+        let now = Instant::now();
+        if self.quack_voice.is_none()
+            || !self.duplex.can_stream_mic_at(now, self.cfg.aec_enabled)
+        {
             return;
         }
         // Keep streaming while Thinking (server VAD / barge-in), and also while Speaking when
@@ -1165,7 +1168,6 @@ impl Core {
             // an early ordinary tool call before InputTranscriptComplete stays inside capture.
             handle.push_capture_frame(&f, !wake_preroll && self.phase != Phase::Speaking);
         }
-        let now = Instant::now();
         let run_vad = !wake_preroll
             && (self.duplex.can_local_barge_in(now, self.cfg.aec_enabled)
                 || (self.phase == Phase::Listening

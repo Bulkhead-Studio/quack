@@ -36,6 +36,10 @@ pub struct FollowupPolicy {
     /// Sound Pack onset grace window before arming local neural-VAD barge-in during `MediaPlaying`
     /// so WebRTC AEC3 settles on loud animal/vehicle onset transients.
     pub media_barge_in_grace: Duration,
+    /// Post-Sound-Pack acoustic reverb tail mute after `AudioEvent::Finished` before reopening
+    /// Gemini mic uplink, preventing decaying hardware-FIFO / room reverb tails from leaking as
+    /// spurious 1-syllable follow-up ASR ("Ja.", "Sí.").
+    pub media_tail_mute: Duration,
 }
 
 impl Default for FollowupPolicy {
@@ -49,6 +53,7 @@ impl Default for FollowupPolicy {
             media_max: Duration::from_secs(8),
             speaking_barge_in_grace: Duration::from_millis(350),
             media_barge_in_grace: Duration::from_millis(450),
+            media_tail_mute: Duration::from_millis(420),
         }
     }
 }
@@ -101,6 +106,9 @@ pub struct DuplexTurnController {
     /// True while Gemini mic uplink is paused (either pre-media `QuackVoicePauseMic`,
     /// active `MediaPlaying`, or `Speaking` without WebRTC AEC3).
     mic_uplink_paused: bool,
+    /// Optional acoustic tail unmute timestamp after a Sound Pack finishes so decaying hardware
+    /// FIFO / room reverb never reaches Gemini Live as phantom follow-up syllables.
+    uplink_unmute_at: Option<Instant>,
 }
 
 impl Default for DuplexTurnController {
@@ -116,6 +124,7 @@ impl DuplexTurnController {
             epoch: 0,
             policy,
             mic_uplink_paused: false,
+            uplink_unmute_at: None,
         }
     }
 
@@ -192,6 +201,14 @@ impl DuplexTurnController {
         }
     }
 
+    /// Time-aware uplink gate that also enforces the post-Sound-Pack acoustic reverb tail mute.
+    pub fn can_stream_mic_at(&self, now: Instant, aec_enabled: bool) -> bool {
+        if !self.can_stream_mic(aec_enabled) {
+            return false;
+        }
+        self.uplink_unmute_at.is_none_or(|until| now >= until)
+    }
+
     /// True when the active `Listening` deadline has elapsed.
     pub fn is_listen_expired(&self, now: Instant) -> bool {
         matches!(self.state, DuplexState::Listening { deadline, .. } if now >= deadline)
@@ -231,6 +248,7 @@ impl DuplexTurnController {
     pub fn start_listening(&mut self, now: Instant) -> u64 {
         let epoch = self.next_epoch();
         self.mic_uplink_paused = false;
+        self.uplink_unmute_at = None;
         self.state = DuplexState::Listening {
             epoch,
             followup: false,
@@ -251,6 +269,7 @@ impl DuplexTurnController {
             self.policy.conversation_base
         };
         self.mic_uplink_paused = false;
+        self.uplink_unmute_at = media_origin.then(|| now + self.policy.media_tail_mute);
         self.state = DuplexState::Listening {
             epoch,
             followup: true,
@@ -268,6 +287,7 @@ impl DuplexTurnController {
         }
         let epoch = self.next_epoch();
         self.mic_uplink_paused = false;
+        self.uplink_unmute_at = None;
         self.state = DuplexState::Thinking { epoch };
         Some(epoch)
     }
@@ -283,6 +303,7 @@ impl DuplexTurnController {
         }
         let epoch = self.next_epoch();
         self.mic_uplink_paused = !aec_enabled;
+        self.uplink_unmute_at = None;
         self.state = DuplexState::Speaking {
             epoch,
             started_at: now,
@@ -467,6 +488,7 @@ impl DuplexTurnController {
     pub fn reset_idle(&mut self) {
         self.next_epoch();
         self.mic_uplink_paused = false;
+        self.uplink_unmute_at = None;
         self.state = DuplexState::Idle;
     }
 
@@ -691,5 +713,26 @@ mod tests {
         );
         assert!(ctrl.is_listening());
         assert_eq!(ctrl.active_sound(), None);
+    }
+
+    #[test]
+    fn media_finished_mutes_reverb_tail_while_barge_in_streams_immediately() {
+        let mut ctrl = DuplexTurnController::default();
+        let t0 = Instant::now();
+        let sid = SourceId(88);
+        ctrl.on_media_started(sid, t0);
+        assert!(ctrl.on_media_finished(sid, t0 + Duration::from_secs(2), true));
+        let done_at = t0 + Duration::from_secs(2);
+        // Trailing acoustic/FIFO tail (420 ms) is muted before uplink resumes.
+        assert!(!ctrl.can_stream_mic_at(done_at, true));
+        assert!(!ctrl.can_stream_mic_at(done_at + Duration::from_millis(419), true));
+        assert!(ctrl.can_stream_mic_at(done_at + Duration::from_millis(420), true));
+
+        // Explicit local barge-in unmutes immediately (0 ms delay) so user's words stream.
+        let sid2 = SourceId(89);
+        let t2 = done_at + Duration::from_secs(1);
+        ctrl.on_media_started(sid2, t2);
+        assert_eq!(ctrl.on_media_barge_in(t2 + Duration::from_secs(1)), Some(sid2));
+        assert!(ctrl.can_stream_mic_at(t2 + Duration::from_secs(1), true));
     }
 }
