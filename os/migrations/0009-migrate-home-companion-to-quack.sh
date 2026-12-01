@@ -94,6 +94,20 @@ fi
 # 2. Preserve custom drop-ins from home-companion*.service.d/ before refreshing units
 #    so secrets (quack-secrets.conf), camera perms, Mesa GMEM, and QUACK_SILENT_STARTUP
 #    overrides are active before daemon-reload / service start.
+dropin_target_mode() {
+    local src="$1"
+    local base src_mode
+    base="$(basename "$src")"
+    src_mode="$(stat -c '%a' "$src" 2>/dev/null || echo '644')"
+    case "${base,,}" in
+        *secret*)
+            printf '%04o\n' "$(( 0$src_mode & 0600 ))"
+            return
+            ;;
+    esac
+    printf '%04o\n' "$(( 0$src_mode & 0644 ))"
+}
+
 if [ -d "$UNITS_DIR/home-companion.service.d" ]; then
     shopt -s nullglob
     for dropin in "$UNITS_DIR/home-companion.service.d"/*.conf; do
@@ -103,13 +117,17 @@ if [ -d "$UNITS_DIR/home-companion.service.d" ]; then
         fi
         dst="$UNITS_DIR/quack.service.d/$base"
         if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+            dst_mode="$(dropin_target_mode "$dropin")"
             mkdir -p "$UNITS_DIR/quack.service.d"
-            sed -e 's/-g home-companion/-g quack/g' \
-                -e 's/chgrp home-companion/chgrp quack/g' \
-                -e 's/chown home-companion/chown quack/g' \
-                "$dropin" > "$dst.tmp"
-            chmod 0644 "$dst.tmp"
-            mv -f "$dst.tmp" "$dst"
+            (
+                umask 077
+                sed -e 's/-g home-companion/-g quack/g' \
+                    -e 's/chgrp home-companion/chgrp quack/g' \
+                    -e 's/chown home-companion/chown quack/g' \
+                    "$dropin" > "$dst.tmp"
+                chmod "$dst_mode" "$dst.tmp"
+                mv -f "$dst.tmp" "$dst"
+            )
         fi
     done
     shopt -u nullglob
@@ -121,7 +139,14 @@ if [ -d "$UNITS_DIR/home-companion-web.service.d" ]; then
         base="$(basename "$dropin")"
         dst="$UNITS_DIR/quack-web.service.d/$base"
         if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
-            install -D -m 0644 "$dropin" "$dst"
+            dst_mode="$(dropin_target_mode "$dropin")"
+            mkdir -p "$UNITS_DIR/quack-web.service.d"
+            (
+                umask 077
+                cp "$dropin" "$dst.tmp"
+                chmod "$dst_mode" "$dst.tmp"
+                mv -f "$dst.tmp" "$dst"
+            )
         fi
     done
     shopt -u nullglob

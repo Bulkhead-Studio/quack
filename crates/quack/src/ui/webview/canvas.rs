@@ -775,6 +775,7 @@ impl CanvasWebController {
 
         let scale_str = format!("{:.3}", f64::from(self.config.scale_milli) / 1000.0);
         let mut cmd = Command::new(&binary);
+        crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
         cmd.arg("--canvas")
             .arg("--socket")
             .arg(&socket_path)

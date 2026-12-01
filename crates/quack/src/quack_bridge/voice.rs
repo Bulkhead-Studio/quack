@@ -419,13 +419,16 @@ impl LiveVoiceTurnHandle {
     }
 }
 
-pub(super) fn voice_provider_id_for_env(api_key_env: &str) -> &'static str {
+pub(super) fn voice_provider_id_for_env(api_key_env: &str) -> Option<&'static str> {
     match api_key_env.trim() {
-        "GEMINI_API_KEY" => "gemini",
-        "OPENAI_API_KEY" => "openai",
-        "ANTHROPIC_API_KEY" => "anthropic",
-        "OPENROUTER_API_KEY" => "openrouter",
-        _ => "gemini",
+        "OPENAI_API_KEY"
+        | "ANTHROPIC_API_KEY"
+        | "OPENROUTER_API_KEY"
+        | "FAL_KEY"
+        | "ELEVENLABS_API_KEY" => None,
+        // `start_live_voice_turn` connects strictly to Google Gemini Live, so only Gemini/custom
+        // env names may resolve the `"gemini"` credential from `ai-auth.json`.
+        "" | "GEMINI_API_KEY" | "GOOGLE_API_KEY" | _ => Some("gemini"),
     }
 }
 
@@ -439,7 +442,12 @@ impl QuackApplianceController {
     /// Resolves the live voice provider API key from `<state_dir>/ai-auth.json` first,
     /// falling back to `self.api_key_env` in the process environment.
     pub(super) fn resolve_voice_api_key(&self) -> Result<String, String> {
-        let provider_id = voice_provider_id_for_env(&self.api_key_env);
+        let Some(provider_id) = voice_provider_id_for_env(&self.api_key_env) else {
+            return Err(format!(
+                "unsupported voice provider env {} (live voice only supports Gemini)",
+                self.api_key_env
+            ));
+        };
         quack_agent::companion::resolve_provider_api_key(
             &self.state_dir,
             provider_id,
@@ -467,10 +475,8 @@ impl QuackApplianceController {
     /// Short, calm household setup notice for the configured voice provider when no key is set.
     pub fn voice_api_key_setup_notice(&self) -> String {
         let (article, provider) = match voice_provider_id_for_env(&self.api_key_env) {
-            "openai" => ("an", "OpenAI"),
-            "anthropic" => ("an", "Anthropic"),
-            "openrouter" => ("an", "OpenRouter"),
-            _ => ("a", "Gemini"),
+            Some("gemini") | None => ("a", "Gemini"),
+            Some(_) => ("a", "Gemini"),
         };
         format!("Voice needs {article} {provider} API key — add it in Phone Companion.")
     }
@@ -1770,7 +1776,9 @@ pub(super) fn speech_pace_label(pace: f32) -> &'static str {
 pub(super) fn remove_model_confirmation(arguments: &mut Value) {
     // A model-generated tool argument cannot attest to the user's confirmation.
     if let Some(params) = arguments.as_object_mut() {
-        params.remove("confirmed");
+        params.retain(|k, _| {
+            !quack_agent::policy::sanitize_text(k, 128).eq_ignore_ascii_case("confirmed")
+        });
     }
 }
 
@@ -1898,12 +1906,74 @@ mod capture_tests {
     }
 
     #[test]
-    fn voice_provider_id_maps_known_env_vars_and_defaults_to_gemini() {
-        assert_eq!(voice_provider_id_for_env("GEMINI_API_KEY"), "gemini");
-        assert_eq!(voice_provider_id_for_env("OPENAI_API_KEY"), "openai");
-        assert_eq!(voice_provider_id_for_env("ANTHROPIC_API_KEY"), "anthropic");
-        assert_eq!(voice_provider_id_for_env("OPENROUTER_API_KEY"), "openrouter");
-        assert_eq!(voice_provider_id_for_env("CUSTOM_VOICE_KEY"), "gemini");
+    fn voice_provider_id_maps_gemini_and_blocks_cross_provider_env_vars() {
+        assert_eq!(voice_provider_id_for_env("GEMINI_API_KEY"), Some("gemini"));
+        assert_eq!(voice_provider_id_for_env("GOOGLE_API_KEY"), Some("gemini"));
+        assert_eq!(voice_provider_id_for_env("CUSTOM_VOICE_KEY"), Some("gemini"));
+        assert_eq!(voice_provider_id_for_env("OPENAI_API_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("ANTHROPIC_API_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("OPENROUTER_API_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("FAL_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("ELEVENLABS_API_KEY"), None);
+    }
+
+    #[test]
+    fn non_gemini_env_vars_never_pull_other_provider_keys_into_gemini_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let openai_key = ["test", "openai", "wrong", "provider"].join("-");
+        let anthropic_key = ["test", "anthropic", "wrong", "provider"].join("-");
+        let openrouter_key = ["test", "openrouter", "wrong", "provider"].join("-");
+        let auth_json = serde_json::json!({
+            "providers": {
+                "openai": {
+                    "credential": openai_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                },
+                "anthropic": {
+                    "credential": anthropic_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                },
+                "openrouter": {
+                    "credential": openrouter_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                }
+            }
+        });
+        let auth_path = dir.path().join("ai-auth.json");
+        std::fs::write(&auth_path, serde_json::to_vec(&auth_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        for env_name in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"] {
+            let mut cfg = crate::config::Config::default();
+            cfg.paths.state_dir = dir.path().display().to_string();
+            cfg.quack.api_key_env = env_name.into();
+            let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+            let controller =
+                QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+            assert!(!controller.has_voice_api_key(), "{env_name} must not resolve");
+            assert!(controller.resolve_voice_api_key().is_err(), "{env_name} must error");
+        }
+    }
+
+    #[test]
+    fn remove_model_confirmation_strips_invisible_and_case_variants() {
+        let mut args = serde_json::json!({
+            "entity_id": "light.kitchen",
+            "confirmed": true,
+            "CONFIRMED": true,
+            "conf\u{200B}irmed": true,
+        });
+        remove_model_confirmation(&mut args);
+        let obj = args.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj.get("entity_id").and_then(Value::as_str), Some("light.kitchen"));
     }
 
     #[test]

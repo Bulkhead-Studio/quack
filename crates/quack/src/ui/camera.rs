@@ -143,7 +143,9 @@ pub fn capture(dir: &Path) -> Result<PathBuf, String> {
     let tmp = dir.join(".capture.mjpeg");
     let _ = std::fs::remove_file(&tmp);
     let started = Instant::now();
-    let mut child = Command::new("gst-launch-1.0")
+    let mut cmd = Command::new("gst-launch-1.0");
+    crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+    let mut child = cmd
         .args([
             "-q",
             "libcamerasrc",
@@ -244,7 +246,9 @@ pub struct Live {
 
 impl Live {
     pub fn start() -> Result<Live, String> {
-        let mut child = Command::new("gst-launch-1.0")
+        let mut cmd = Command::new("gst-launch-1.0");
+        crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+        let mut child = cmd
             .args([
                 "-q",
                 "libcamerasrc",
@@ -399,6 +403,60 @@ pub fn photos(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 12_000;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Bounded local image file decode with header-only dimension validation to block decompression bombs.
+pub(crate) fn decode_bounded_image(path: &Path) -> Result<image::DynamicImage, String> {
+    decode_bounded_image_with_limit(path, MAX_IMAGE_FILE_BYTES)
+}
+
+fn decode_bounded_image_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<image::DynamicImage, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cap = file
+        .metadata()
+        .map(|m| m.len().min(max_bytes) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{}: image exceeds {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    decode_bounded_image_bytes(&bytes, path)
+}
+
+fn decode_bounded_image_bytes(bytes: &[u8], path: &Path) -> Result<image::DynamicImage, String> {
+    let (img_w, img_h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .into_dimensions()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if img_w == 0
+        || img_h == 0
+        || img_w > MAX_IMAGE_DIMENSION
+        || img_h > MAX_IMAGE_DIMENSION
+        || u64::from(img_w) * u64::from(img_h) > MAX_IMAGE_PIXELS
+    {
+        return Err(format!(
+            "{}: rejecting oversized or empty image ({img_w}x{img_h})",
+            path.display()
+        ));
+    }
+    image::load_from_memory(bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// The photo for the screen, decoded here (off the UI thread) and at most `w` x `h`: not with
 /// `Image::load_from_path`, whose cache by path would keep 5 MB of RGBA after the preview.
 pub fn preview(
@@ -406,8 +464,7 @@ pub fn preview(
     w: u32,
     h: u32,
 ) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let img = decode_bounded_image(path)?;
     let rgba = img.thumbnail(w, h).to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok(slint::SharedPixelBuffer::clone_from_slice(
@@ -466,5 +523,38 @@ mod tests {
         let bits = [0x10u8, 0x02, 0, 0];
         assert!(bit(&bits, 4) && bit(&bits, 9));
         assert!(!bit(&bits, 8) && !bit(&bits, 40));
+    }
+
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut buf = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        buf.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let crc = crc32fast::hash(&ihdr);
+        buf.extend_from_slice(&ihdr);
+        buf.extend_from_slice(&crc.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn image_bomb_guards_reject_oversized_dimensions_and_byte_cap() {
+        let p = Path::new("bomb.png");
+        let wide = png_header_only(MAX_IMAGE_DIMENSION + 1, 1);
+        assert!(decode_bounded_image_bytes(&wide, p).is_err());
+
+        let too_many_pixels = png_header_only(8001, 8001);
+        assert!(decode_bounded_image_bytes(&too_many_pixels, p).is_err());
+
+        let zero = png_header_only(0, 10);
+        assert!(decode_bounded_image_bytes(&zero, p).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let big_file = dir.path().join("too-big.png");
+        std::fs::write(&big_file, vec![0u8; 64]).unwrap();
+        let err = decode_bounded_image_with_limit(&big_file, 32).unwrap_err();
+        assert!(err.contains("exceeds 32 bytes"), "{err}");
     }
 }

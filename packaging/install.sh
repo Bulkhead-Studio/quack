@@ -213,7 +213,7 @@ say "quack $BUNDLE_VERSION"
 # in a subshell: os-release's variables (NAME, VERSION...) stay out of this script
 # shellcheck disable=SC1091
 OS=$(. /etc/os-release && echo "${ID:-}-${VERSION_ID:-} ${PRETTY_NAME:-unknown}")
-case "$OS" in debian-13\ *) ;; *) die "needs Debian 13 (trixie); this is ${OS#* }" ;; esac
+case "$OS" in debian-13\ *|quackos-*) ;; *) die "needs Debian 13 (trixie) or QuackOS; this is ${OS#* }" ;; esac
 [ -d /run/systemd/system ] || die "needs systemd"
 installed mesa-freedreno || die "mesa-freedreno is not installed: quack needs thinksmart-view-debian's Mesa (v0.3-rc3 or later)"
 note "Debian 13 arm64, mesa-freedreno $(pkg_version mesa-freedreno)"
@@ -756,8 +756,8 @@ EOF
     put "$HERE/packaging/quack-camera-gate.service" "$UNITS/quack-camera-gate.service" 0644
     put "$HERE/packaging/quack-camera-publisher.service" "$UNITS/quack-camera-publisher.service" 0644
     put "$HERE/packaging/mediamtx.service" "$UNITS/mediamtx.service" 0644
-    # Create /run/quack-camera at boot via tmpfiles.d and use optional ReadWritePaths=-/run/quack-camera
-    # so quack.service never hits 226/NAMESPACE on cold boot before ExecStartPre runs.
+    # Create /run/quack-camera at boot via tmpfiles.d and use optional ReadWritePaths=-/run/quack-camera/handoff
+    # so quack.service never hits 226/NAMESPACE on cold boot and cannot alter shutter/refs.
     if [ -n "$DRY" ]; then
         note "write /etc/tmpfiles.d/quack-camera.conf and $UNITS/quack.service.d/20-quack-camera-orientation.conf"
     else
@@ -767,14 +767,15 @@ EOF
             cat > /etc/tmpfiles.d/quack-camera.conf.new <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
-d /run/quack-camera 0775 root quack -
+d /run/quack-camera 0755 root root -
+d /run/quack-camera/handoff 0755 quack quack -
 EOF
             mv -f /etc/tmpfiles.d/quack-camera.conf.new /etc/tmpfiles.d/quack-camera.conf
             cat > "$UNITS/quack.service.d/20-quack-camera-orientation.conf.new" <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 [Service]
-ReadWritePaths=-/run/quack-camera
+ReadWritePaths=-/run/quack-camera/handoff
 EOF
             mv -f "$UNITS/quack.service.d/20-quack-camera-orientation.conf.new" \
                 "$UNITS/quack.service.d/20-quack-camera-orientation.conf"

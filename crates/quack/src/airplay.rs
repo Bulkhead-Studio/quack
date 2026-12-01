@@ -835,6 +835,7 @@ impl Music {
             args.push("1".into());
         }
         let mut c = Command::new(&self.0.cfg.uxplay);
+        apply_safe_subprocess_env(&mut c, &["UXPLAY_"]);
         c.args(&args)
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
             .env("GST_DEBUG", "2")
@@ -1444,6 +1445,78 @@ pub fn volume_percent(db: f32) -> u8 {
     ((db.clamp(-30.0, 0.0) + 30.0) / 30.0 * 100.0).round() as u8
 }
 
+/// Parent-environment keys forwarded to helper subprocesses after `.env_clear()`.
+const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "MESA_SHADER_CACHE_DIR",
+    "MESA_SHADER_CACHE_MAX_SIZE",
+    "MESA_NO_ERROR",
+    "FD_MESA_DEBUG",
+    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+    "WEBKIT_SKIA_MSAA_SAMPLE_COUNT",
+    "WEBKIT_SKIA_CPU_PAINTING_THREADS",
+    "GST_PLUGIN_PATH_1_0",
+    "GST_PLUGIN_FEATURE_RANK",
+    "GST_REGISTRY",
+    "QUACK_WEB_AUDIO_SOCKET",
+    "PULSE_SERVER",
+    "ALSA_CONFIG_PATH",
+    "LIBGL_ALWAYS_SOFTWARE",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+];
+
+fn is_safe_subprocess_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
+    SAFE_SUBPROCESS_ENV_KEYS.contains(&key)
+        || extra_prefixes.iter().any(|prefix| key.starts_with(prefix))
+}
+
+/// Clears `cmd`'s environment and copies only explicitly allowlisted keys (and optional
+/// prefix-matched keys such as `"UXPLAY_"` for UxPlay) from the parent process environment.
+pub(crate) fn apply_safe_subprocess_env(cmd: &mut Command, extra_prefixes: &[&str]) {
+    cmd.env_clear();
+    for (key, val) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| is_safe_subprocess_env_key(k, extra_prefixes))
+        {
+            cmd.env(key, val);
+        }
+    }
+}
+
+/// Rejects loopback, unspecified, link-local, multicast, broadcast, or port-0 DACP endpoints
+/// so mDNS answers cannot redirect TCP requests to localhost or cloud/host metadata services.
+fn validate_dacp_addr(addr: SocketAddr) -> Result<SocketAddr, String> {
+    use quack_agent::security::{HttpSchemePolicy, SsrfPolicy, is_blocked_ip};
+
+    if addr.port() == 0 {
+        return Err(format!("{addr}: DACP port 0 is not allowed"));
+    }
+    let policy = SsrfPolicy {
+        scheme: HttpSchemePolicy::HttpAndHttps,
+        allow_loopback: false,
+        allow_private_lan: true,
+        allow_cgnat: false,
+        allow_query_or_fragment: true,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: false,
+    };
+    if is_blocked_ip(addr.ip(), policy) {
+        return Err(format!("{addr}: DACP target IP blocked by SSRF guard"));
+    }
+    Ok(addr)
+}
+
 /// The sender's DACP service through avahi-daemon (it already hears the network's mDNS):
 /// `busctl` asks its D-Bus API, the system bus allows that to anyone.
 fn resolve_dacp(id: &str) -> Result<SocketAddr, String> {
@@ -1473,8 +1546,9 @@ fn resolve_dacp(id: &str) -> Result<SocketAddr, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    parse_resolved(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| format!("{name}: no address"))
+    let addr = parse_resolved(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| format!("{name}: no address"))?;
+    validate_dacp_addr(addr)
 }
 
 /// The sender's DACP-ID header drops leading zeros, its service name has all 16 digits.
@@ -1494,6 +1568,7 @@ pub fn parse_resolved(json: &str) -> Option<SocketAddr> {
 
 /// One DACP command; the HTTP status.
 fn dacp_get(addr: SocketAddr, cmd: &str, active_remote: &str) -> Result<u16, String> {
+    let addr = validate_dacp_addr(addr)?;
     let mut s =
         TcpStream::connect_timeout(&addr, DACP_TIMEOUT).map_err(|e| format!("{addr}: {e}"))?;
     let _ = s.set_nodelay(true);
@@ -1888,5 +1963,60 @@ mod tests {
             near_start.optimistic_seek_target(VideoAction::BackTen, None, t0),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn dacp_get_rejects_loopback_link_local_multicast_unspecified_and_port_zero() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback = listener.local_addr().unwrap();
+        assert!(dacp_get(loopback, "play", "1").is_err());
+
+        let imds_addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)), 80);
+        let lan_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50));
+        let lan_port_zero = SocketAddr::new(lan_ip, 0);
+        let lan_valid = SocketAddr::new(lan_ip, 3689);
+        assert!(dacp_get(imds_addr, "play", "1").is_err(), "IMDS must be blocked");
+        assert!(dacp_get(lan_port_zero, "play", "1").is_err(), "port 0 must be blocked");
+
+        for blocked in [
+            "127.0.0.1:3689",
+            "[::1]:3689",
+            "[::ffff:127.0.0.1]:3689",
+            "[fe80::1]:3689",
+            "0.0.0.0:3689",
+            "[::]:3689",
+            "224.0.0.1:3689",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(dacp_get(addr, "play", "1").is_err(), "{blocked} must be blocked");
+        }
+        assert!(validate_dacp_addr(lan_valid).is_ok());
+        assert!(validate_dacp_addr("192.0.2.7:49813".parse().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn subprocess_env_allowlist_blocks_credentials() {
+        for secret in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "FAL_KEY",
+            "ELEVENLABS_API_KEY",
+            "QUACK_HA_TOKEN",
+            "QUACK_MCP_TOKEN",
+            "QUACK_IMAGEN_API_KEY",
+        ] {
+            assert!(!is_safe_subprocess_env_key(secret, &[]), "{secret} leaked");
+            assert!(
+                !is_safe_subprocess_env_key(secret, &["UXPLAY_"]),
+                "{secret} leaked to uxplay"
+            );
+        }
+        assert!(is_safe_subprocess_env_key("PATH", &[]));
+        assert!(is_safe_subprocess_env_key("QUACK_WEB_AUDIO_SOCKET", &[]));
+        assert!(!is_safe_subprocess_env_key("UXPLAY_HLS_KEY", &[]));
+        assert!(is_safe_subprocess_env_key("UXPLAY_HLS_KEY", &["UXPLAY_"]));
     }
 }

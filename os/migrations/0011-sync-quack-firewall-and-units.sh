@@ -118,8 +118,8 @@ EOF
     fi
 fi
 
-# 2. Ensure /etc/tmpfiles.d/quack-camera.conf creates /run/quack-camera before quack.service
-#    constructs its mount namespace (eliminates cold-boot 226/NAMESPACE failure).
+# 2. Ensure /etc/tmpfiles.d/quack-camera.conf creates /run/quack-camera (0755 root:root) and
+#    /run/quack-camera/handoff (0755 quack:quack) before quack.service constructs its mount namespace.
 TMP_TMPFILES="$(mktemp "${TMPDIR:-/tmp}/quack-0011-tmpfiles.XXXXXX")"
 if [ -f "$SHARE_OS/quack-camera.tmpfiles.conf" ]; then
     cp "$SHARE_OS/quack-camera.tmpfiles.conf" "$TMP_TMPFILES"
@@ -127,7 +127,8 @@ else
     cat > "$TMP_TMPFILES" <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
-d /run/quack-camera 0775 root quack -
+d /run/quack-camera 0755 root root -
+d /run/quack-camera/handoff 0755 quack quack -
 EOF
 fi
 if write_if_changed "$TMP_TMPFILES" "$TMPFILES_FILE" 0644; then
@@ -137,14 +138,14 @@ if write_if_changed "$TMP_TMPFILES" "$TMPFILES_FILE" 0644; then
 fi
 rm -f "$TMP_TMPFILES"
 
-# 3. Rewrite ReadWritePaths=/run/quack-camera -> ReadWritePaths=-/run/quack-camera in
-#    20-quack-camera-orientation.conf so missing /run/quack-camera never triggers 226/NAMESPACE.
+# 3. Rewrite ReadWritePaths=/run/quack-camera (or -/run/quack-camera) -> ReadWritePaths=-/run/quack-camera/handoff
+#    in 20-quack-camera-orientation.conf idempotently so quack can write orientation without touching shutter/refs.
 for dropin in \
     "$UNITS_DIR/quack.service.d/20-quack-camera-orientation.conf" \
     "$UNITS_DIR/home-companion.service.d/20-quack-camera-orientation.conf"; do
     if [ -f "$dropin" ] && grep -Eq '^[[:space:]]*ReadWritePaths=.*/run/quack-camera' "$dropin"; then
         TMP_DROPIN="$(mktemp "${TMPDIR:-/tmp}/quack-0011-dropin.XXXXXX")"
-        sed -E 's|(ReadWritePaths=[^#]*)(/run/quack-camera)|\1-\2|g; s|--/run/quack-camera|-/run/quack-camera|g' \
+        sed -E 's@(ReadWritePaths=([^#]*[[:space:]])?)-?/run/quack-camera(/handoff)?([[:space:]]|$)@\1-/run/quack-camera/handoff\4@g' \
             "$dropin" > "$TMP_DROPIN"
         if write_if_changed "$TMP_DROPIN" "$dropin" 0644; then
             SYSTEMD_CHANGED=1

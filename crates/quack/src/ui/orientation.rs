@@ -14,7 +14,7 @@ use quack_agent::state::OrientationMode;
 use serde::{Deserialize, Serialize};
 
 /// Default runtime state file read by `packaging/quack-camera-publisher`.
-pub const CAMERA_ORIENTATION_FILE: &str = "/run/quack-camera/orientation";
+pub const CAMERA_ORIENTATION_FILE: &str = "/run/quack-camera/handoff/orientation";
 
 /// Last settled stance, read by the next boot splash and used when the sensor is inconclusive.
 pub const SETTLED_ORIENTATION_FILE: &str = "/var/lib/quack/settled-orientation";
@@ -348,7 +348,7 @@ impl OrientationClassifier {
     }
 }
 
-/// Best-effort atomic write of `/run/quack-camera/orientation` so `quack-camera-publisher`
+/// Best-effort atomic write of `/run/quack-camera/handoff/orientation` so `quack-camera-publisher`
 /// knows whether the chassis is currently standing in `"portrait"` or `"landscape"`.
 /// Always call from a background worker thread, never the Slint UI thread.
 pub fn write_camera_orientation_file(path: &Path, stance: &str) {
@@ -509,7 +509,16 @@ mod tests {
 
     #[test]
     fn write_camera_orientation_file_is_atomic() {
+        assert_eq!(
+            CAMERA_ORIENTATION_FILE,
+            "/run/quack-camera/handoff/orientation"
+        );
         let dir = std::env::temp_dir().join(format!("quack-orient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let missing = dir.join("missing").join("orientation");
+        write_camera_orientation_file(&missing, "portrait");
+        assert!(!missing.exists());
+
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("orientation");
         write_camera_orientation_file(&p, "portrait");

@@ -275,7 +275,9 @@ impl SpotifyConnectSupervisor {
             .and_then(|_| write_librespot_onevent_script(state_dir));
 
         let args = build_librespot_args(cfg, device_name, &cache_dir, onevent_script.as_deref());
-        let mut child = match Command::new(bin)
+        let mut cmd = Command::new(bin);
+        crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+        let mut child = match cmd
             .args(&args)
             .env("QUACK_SPOTIFY_SOCK", &sock_path)
             .stdin(Stdio::null())

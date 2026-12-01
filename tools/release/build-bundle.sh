@@ -53,8 +53,7 @@ export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS="${JOBS:-6}"
 export PKG_CONFIG_SYSROOT_DIR=/ PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig PKG_CONFIG_ALLOW_CROSS=1
 
 echo "== binaries ($TARGET)"
-cargo build -q --release --target $TARGET -p quack --no-default-features --features fbdev,gpu
-git checkout -q Cargo.lock 2>/dev/null || true
+cargo build -q --locked --release --target $TARGET -p quack --no-default-features --features fbdev,gpu
 
 rm -rf "$STAGE" "$OUT/$NAME.tar.gz"
 mkdir -p "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/licenses" "$STAGE/source"

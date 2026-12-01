@@ -1098,8 +1098,7 @@ pub fn decode_slide_off_thread(
 }
 
 fn decode_photo_path(path: &Path, max_edge: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::ui::camera::decode_bounded_image(path).ok()?;
     let resized = if img.width() > max_edge || img.height() > max_edge {
         img.resize(max_edge, max_edge, FilterType::Triangle)
     } else {

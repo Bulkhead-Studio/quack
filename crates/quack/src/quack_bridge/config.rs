@@ -139,6 +139,18 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn sanitize_env_api_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Build the production visual provider chain, resolving Gemini and OpenAI keys from
 /// `<state_dir>/ai-auth.json` (Phone Companion) with process environment fallback.
 pub(super) fn build_visual_provider(
@@ -157,9 +169,13 @@ pub(super) fn build_visual_provider(
         "inaturalist".to_string(),
         Arc::new(HttpVisualProvider::inaturalist_default()?),
     ));
-    if let Some(key) = env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| {
-        quack_agent::companion::resolve_provider_api_key(state_dir, "gemini", "GEMINI_API_KEY")
-    }) {
+    if let Some(key) = std::env::var("QUACK_IMAGEN_API_KEY")
+        .ok()
+        .and_then(|v| sanitize_env_api_key(&v))
+        .or_else(|| {
+            quack_agent::companion::resolve_provider_api_key(state_dir, "gemini", "GEMINI_API_KEY")
+        })
+    {
         let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
             .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
         chain.push((
@@ -346,5 +362,27 @@ mod tests {
         assert!(names.contains(&"inaturalist"));
         assert!(names.contains(&"gemini-image"));
         assert!(names.contains(&"openai-images"));
+    }
+
+    #[test]
+    fn sanitize_env_api_key_rejects_control_characters() {
+        assert_eq!(
+            sanitize_env_api_key("  valid-key-123  ").as_deref(),
+            Some("valid-key-123")
+        );
+        for bad in [
+            "",
+            "   ",
+            "key\r\nX-Injected: 1",
+            "key\nvalue",
+            "key\rvalue",
+            "key\0",
+            "key\x1b[31m",
+        ] {
+            assert!(
+                sanitize_env_api_key(bad).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

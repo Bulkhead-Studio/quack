@@ -1153,6 +1153,7 @@ fn spawn_receiver(
             )
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             let mut c = Command::new("ffmpeg");
+            crate::airplay::apply_safe_subprocess_env(&mut c, &[]);
             c.args(&args);
             c
         }
@@ -1166,6 +1167,7 @@ fn spawn_receiver(
             )
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             let mut c = Command::new("gst-launch-1.0");
+            crate::airplay::apply_safe_subprocess_env(&mut c, &[]);
             c.args(&args)
                 .env(
                     "GST_PLUGIN_FEATURE_RANK",

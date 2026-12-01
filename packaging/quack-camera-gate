@@ -12,6 +12,7 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 
 SW_CAMERA_LENS_COVER = 0x09
 EV_SW = 0x05
@@ -32,12 +33,29 @@ def find_shutter_device():
 
 
 def set_state(closed: bool):
-    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    state_dir = os.path.dirname(STATE_PATH)
+    os.makedirs(state_dir, exist_ok=True)
     val = "closed" if closed else "open"
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        f.write(val + "\n")
-    os.replace(tmp, STATE_PATH)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=state_dir,
+            prefix=".shutter.",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(val + "\n")
+            f.flush()
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, STATE_PATH)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     print(f"quack-camera-gate: shutter={val}", flush=True)
     if closed:
         subprocess.run(
