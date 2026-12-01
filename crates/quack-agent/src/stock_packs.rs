@@ -41,9 +41,9 @@ pub const STOCK_PACKS_VERSION: &str = "v2.5";
 pub const STOCK_PACKS_RELEASE_URL: &str =
     "https://github.com/Guydada/quack/releases/download/sound-packs-v2.5/quack-sound-packs-v2.5.tar";
 
-/// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v2.5.tar` (282 packs, 162,816,000 bytes).
+/// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v2.5.tar` (282 packs, 156,979,200 bytes).
 pub const STOCK_PACKS_SHA256: &str =
-    "58c85935641f2961617b10ca2fa062497bcc135b7c629dcb3e43549bcf949caf";
+    "21df9799eb6369e7bb5f000362a90a5d0e30b972d2854fc44106c84755c154db";
 
 /// Stamp file written atomically inside `<packs_dir>` once stock packs are synced or stamped.
 pub const STOCK_PACKS_STAMP_FILE: &str = ".stock-packs-sync.json";
