@@ -184,6 +184,7 @@ fn tagged_pcm(axis: u8, jitter: u8) -> Vec<u8> {
 fn build_eval_runtime(data_dir: &Path, helper: &Path) -> Result<Arc<QuackRuntime>, String> {
     let mut cfg = QuackRuntimeConfig::new(data_dir);
     cfg.voice_memory_helper = Some(helper.to_path_buf());
+    cfg.allow_media_fixtures = true;
     cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
     cfg.safety.allowed_ha_entities = [
         "light.kitchen",

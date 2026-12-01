@@ -2251,10 +2251,33 @@ mod tests {
         )
         .unwrap();
 
-        // 1. No-HA runtime: facade exposes 19 consolidated tools (<= MAX_FACADE_SCHEMA_BYTES),
-        //    omitting home_control, agent_turn, device_diagnostics, device_snapshot, events_*, and screensaver_*.
+        // 0. Stock unconfigured runtime hides `home_control`, `youtube`, and `music` (16 tools)
+        //    and fails YouTube/music requests honestly without returning fake fixtures.
+        let mut unconfigured_cfg = QuackRuntimeConfig::new(dir.path().join("unconfigured"));
+        unconfigured_cfg.characters_dir = Some(chars_dir.clone());
+        let rt_unconfigured = QuackRuntime::new(unconfigured_cfg).unwrap();
+        let unconf_defs = voice_tool_definitions(&rt_unconfigured);
+        let unconf_names: Vec<&str> = unconf_defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(unconf_names.len(), 16);
+        assert!(!unconf_names.contains(&"home_control"));
+        assert!(!unconf_names.contains(&"youtube"));
+        assert!(!unconf_names.contains(&"music"));
+        assert!(unconf_names.contains(&"media_stop"));
+        let unconf_ys = rt_unconfigured
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube_search",
+                json!({ "query": "lullaby" }),
+            )
+            .await;
+        assert!(!unconf_ys.ok);
+
+        // 1. No-HA runtime with test media fixtures enabled: facade exposes 18 consolidated tools
+        //    (<= MAX_FACADE_SCHEMA_BYTES), omitting home_control, agent_turn, device_diagnostics,
+        //    device_snapshot, events_*, and screensaver_*.
         let mut cfg = QuackRuntimeConfig::new(dir.path().join("no_ha"));
         cfg.characters_dir = Some(chars_dir.clone());
+        cfg.allow_media_fixtures = true;
         let rt_no_ha = QuackRuntime::new(cfg).unwrap();
         let facade_defs = voice_tool_definitions(&rt_no_ha);
         let facade_metrics = crate::voice_facade::measure_tool_definitions(&facade_defs);
@@ -2411,6 +2434,7 @@ mod tests {
         // 2. With HA configured: facade exposes 20 tools including `home_control` & `family`,
         //    and granular generator exposes `home_set`, while `agent_turn` stays omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));
+        cfg_ha.allow_media_fixtures = true;
         cfg_ha.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
         let ha_facade_defs = voice_tool_definitions(&rt_ha);

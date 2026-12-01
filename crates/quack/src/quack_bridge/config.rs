@@ -315,11 +315,15 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
                 std::env::var("QUACK_YOUTUBE_CLIENT_SECRET").ok(),
             )
         });
-    let yt = YouTubeService::with_backend(
-        Arc::new(FixtureYouTubeProvider::default()),
-        viewer_backend,
-        device_flow,
-    )?;
+    let yt = if let Some(invidious_url) = env_non_empty("QUACK_INVIDIOUS_URL") {
+        let provider = Arc::new(quack_agent::youtube::HttpInvidiousProvider::new(
+            invidious_url,
+            None,
+        )?);
+        YouTubeService::with_backend(provider, viewer_backend, device_flow)?
+    } else {
+        YouTubeService::unconfigured(viewer_backend, device_flow)?
+    };
     rt_cfg.youtube_service = Some(Arc::new(yt));
 
     Ok(rt_cfg)

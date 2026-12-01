@@ -567,6 +567,7 @@ pub struct QuackRuntimeConfig {
     pub screensaver_config: ScreensaverConfig,
     pub screensaver_cache_dir: Option<PathBuf>,
     pub screensaver_demo_fixtures: bool,
+    pub allow_media_fixtures: bool,
     pub safety: SafetyConfig,
     pub locale: LocaleConfig,
     pub strict_disk_packs: bool,
@@ -599,6 +600,7 @@ impl QuackRuntimeConfig {
             screensaver_config: ScreensaverConfig::default(),
             screensaver_cache_dir: None,
             screensaver_demo_fixtures: false,
+            allow_media_fixtures: false,
             safety: SafetyConfig::default(),
             locale: LocaleConfig::default(),
             strict_disk_packs: false,
@@ -858,11 +860,25 @@ impl QuackRuntime {
             jobs.clone(),
         )?);
 
-        let youtube = cfg
-            .youtube_service
-            .unwrap_or_else(|| Arc::new(YouTubeService::with_fixture()));
+        let youtube = cfg.youtube_service.unwrap_or_else(|| {
+            if cfg.allow_media_fixtures {
+                Arc::new(YouTubeService::with_fixture())
+            } else {
+                Arc::new(
+                    YouTubeService::unconfigured(
+                        crate::youtube::YouTubeViewerBackend::WpeTv,
+                        None,
+                    )
+                    .expect("unconfigured YouTubeService init"),
+                )
+            }
+        });
+        let mut music_config = cfg.music_config;
+        if cfg.allow_media_fixtures {
+            music_config.allow_fixture_fallback = true;
+        }
         let music = Arc::new(
-            MusicService::from_config(&cfg.music_config, &cfg.data_dir)
+            MusicService::from_config(&music_config, &cfg.data_dir)
                 .map_err(|err| err.to_string())?,
         );
         let calendar = cfg
@@ -1023,6 +1039,14 @@ impl QuackRuntime {
 
     pub fn home_configured(&self) -> bool {
         self.ctx.home_configured()
+    }
+
+    pub fn youtube_configured(&self) -> bool {
+        self.ctx.youtube.is_configured()
+    }
+
+    pub fn music_configured(&self) -> bool {
+        self.ctx.music.is_voice_configured()
     }
 
     /// List all registered `adk_core::Tool` definitions (optionally filtered for a principal).
@@ -7745,7 +7769,9 @@ mod tests {
     #[tokio::test]
     async fn music_tools_and_voice_intents_work() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.allow_media_fixtures = true;
+        let rt = QuackRuntime::new(cfg).unwrap();
 
         // Voice intent routing for Spotify, YouTube Music, lyrics, and default player.
         let (t1, a1) = route_utterance_to_tool("play bohemian rhapsody on spotify", false).unwrap();
@@ -7819,6 +7845,35 @@ mod tests {
             .await;
         assert!(stop.ok);
         assert_eq!(stop.output["stopped_music"], true);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_runtime_youtube_and_music_fail_without_fixtures() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        assert!(!rt.youtube_configured());
+        assert!(!rt.music_configured());
+
+        let yt_search = rt
+            .invoke(CallerPrincipal::FamilyVoice, "youtube.search", json!({ "query": "ducks" }))
+            .await;
+        assert!(!yt_search.ok);
+        let yt_play = rt
+            .invoke(CallerPrincipal::FamilyVoice, "youtube.play", json!({ "query": "Five Little Ducks" }))
+            .await;
+        assert!(!yt_play.ok);
+        let music_play = rt
+            .invoke(CallerPrincipal::FamilyVoice, "music.play", json!({ "query": "jazz" }))
+            .await;
+        assert!(!music_play.ok);
+        let music_spotify = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "Bohemian Rhapsody", "provider": "spotify" }),
+            )
+            .await;
+        assert!(!music_spotify.ok);
     }
 
     #[tokio::test]

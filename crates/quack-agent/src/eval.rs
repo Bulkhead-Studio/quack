@@ -450,6 +450,7 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
 pub async fn run_golden_eval() -> Result<GoldenEvalReport, String> {
     let tmp_dir = std::env::temp_dir().join(format!("quack-eval-{}", uuid::Uuid::new_v4()));
     let mut cfg = QuackRuntimeConfig::new(&tmp_dir);
+    cfg.allow_media_fixtures = true;
     let characters = tmp_dir.join("characters");
     let provider = FixtureCharacterKitProvider::default();
     for (id, name) in [("alfred", "Alfred"), ("alex", "Alex")] {
@@ -1431,6 +1432,7 @@ async fn build_ab_eval_runtime(
     let mut cfg = QuackRuntimeConfig::new(data_dir);
     cfg.characters_dir = Some(characters_dir.to_path_buf());
     cfg.screensaver_demo_fixtures = true;
+    cfg.allow_media_fixtures = true;
     cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
     cfg.safety.allowed_ha_entities = [
         "light.kitchen",

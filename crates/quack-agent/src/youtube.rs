@@ -111,8 +111,31 @@ pub struct YouTubeVideo {
 /// Pluggable async YouTube catalog provider.
 #[async_trait]
 pub trait YouTubeCatalogProvider: Send + Sync {
+    fn is_configured(&self) -> bool {
+        true
+    }
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String>;
     async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String>;
+}
+
+/// Fail-closed YouTube catalog provider used when no real search backend (e.g. Invidious)
+/// is configured on the device. Never returns canned/fixture videos.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredYouTubeProvider;
+
+#[async_trait]
+impl YouTubeCatalogProvider for UnconfiguredYouTubeProvider {
+    fn is_configured(&self) -> bool {
+        false
+    }
+
+    async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<YouTubeVideo>, String> {
+        Err("YouTube search is not configured on this device".into())
+    }
+
+    async fn get_video(&self, _video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+        Ok(None)
+    }
 }
 
 /// Deterministic offline YouTube catalog fixture (EN/HE/RU household friendly).
@@ -528,9 +551,24 @@ impl YouTubeService {
         })
     }
 
+    pub fn unconfigured(
+        viewer_backend: YouTubeViewerBackend,
+        device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
+    ) -> Result<Self, String> {
+        Self::with_backend(
+            Arc::new(UnconfiguredYouTubeProvider),
+            viewer_backend,
+            device_flow_cfg,
+        )
+    }
+
     pub fn with_fixture() -> Self {
         Self::new(Arc::new(FixtureYouTubeProvider::default()), None)
             .expect("fixture YouTubeService init")
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.provider.is_configured()
     }
 
     pub fn viewer_backend(&self) -> YouTubeViewerBackend {
@@ -1094,5 +1132,20 @@ mod tests {
             parsed.thumb_url,
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
         );
+    }
+
+    #[tokio::test]
+    async fn unconfigured_service_never_returns_fixture_videos() {
+        let yt = YouTubeService::unconfigured(YouTubeViewerBackend::WpeTv, None).unwrap();
+        assert!(!yt.is_configured());
+        let search_err = yt.search("ducks", 5).await.unwrap_err();
+        assert!(search_err.contains("not configured"));
+        let play_err = yt.play(None, Some("Five Little Ducks")).await.unwrap_err();
+        assert!(play_err.contains("not configured"));
+        let by_id_err = yt.play(Some("qkDuckSng01"), None).await.unwrap_err();
+        assert!(by_id_err.contains("not found"));
+
+        let fixture = YouTubeService::with_fixture();
+        assert!(fixture.is_configured());
     }
 }

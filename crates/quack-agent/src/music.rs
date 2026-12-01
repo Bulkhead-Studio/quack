@@ -58,6 +58,8 @@ pub enum MusicError {
     AccountNotFound(String),
     #[error("authentication required: {0}")]
     AuthRequired(String),
+    #[error("music service unavailable: {0}")]
+    Unavailable(String),
     #[error("unsupported operation for {provider}: {detail}")]
     Unsupported { provider: String, detail: String },
     #[error("music backend error: {0}")]
@@ -230,6 +232,10 @@ pub struct MusicConfig {
     pub idle_revert_minutes: u32,
     /// Declarative list of active music providers (`[[quack.music.sources]]`).
     pub sources: Vec<MusicSourceConfig>,
+    /// Test/eval-only fallback to deterministic fixture tracks when no real music account or
+    /// HTTP plugin backend is connected. Must remain `false` in production.
+    #[serde(default)]
+    pub allow_fixture_fallback: bool,
 }
 
 impl Default for MusicConfig {
@@ -239,6 +245,7 @@ impl Default for MusicConfig {
             default_account: None,
             idle_revert_minutes: 45,
             sources: Vec::new(),
+            allow_fixture_fallback: false,
         }
     }
 }
@@ -695,6 +702,9 @@ pub trait MusicProvider: Send + Sync {
     fn priority(&self) -> u8;
     fn capabilities(&self) -> MusicCapabilities;
     fn discovery_info(&self) -> DiscoveryAdvertisement;
+    fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+        false
+    }
 
     async fn search(
         &self,
@@ -733,11 +743,16 @@ pub struct SpotifyProvider {
     cfg: MusicSourceConfig,
     client: reqwest::Client,
     api_base: String,
+    allow_fixture_fallback: bool,
     fixture_tracks: Vec<MusicTrack>,
 }
 
 impl SpotifyProvider {
     pub fn new(cfg: MusicSourceConfig) -> Self {
+        Self::with_fixture_fallback(cfg, false)
+    }
+
+    pub fn with_fixture_fallback(cfg: MusicSourceConfig, allow_fixture_fallback: bool) -> Self {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
@@ -776,6 +791,7 @@ impl SpotifyProvider {
             cfg,
             client,
             api_base: DEFAULT_SPOTIFY_API_BASE.into(),
+            allow_fixture_fallback,
             fixture_tracks,
         }
     }
@@ -846,6 +862,13 @@ impl MusicProvider for SpotifyProvider {
         }
     }
 
+    fn has_usable_backend(&self, account: Option<&MusicAccount>) -> bool {
+        self.allow_fixture_fallback
+            || account
+                .and_then(|a| a.access_token.as_deref())
+                .is_some_and(|t| !t.trim().is_empty())
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -853,7 +876,10 @@ impl MusicProvider for SpotifyProvider {
         account: Option<&MusicAccount>,
     ) -> Result<Vec<MusicTrack>, MusicError> {
         let limit = limit.clamp(1, 20);
-        if let Some(token) = account.and_then(|a| a.access_token.as_deref()) {
+        if let Some(token) = account
+            .and_then(|a| a.access_token.as_deref())
+            .filter(|t| !t.trim().is_empty())
+        {
             let url = format!("{}/search", self.api_base);
             let resp = self
                 .client
@@ -874,8 +900,20 @@ impl MusicProvider for SpotifyProvider {
                     .map_err(|e| MusicError::Backend(format!("spotify search json: {e}")))?;
                 return Ok(parse_spotify_tracks(&body, self.id(), limit));
             }
+            if !self.allow_fixture_fallback {
+                return Err(MusicError::Backend(format!(
+                    "spotify search HTTP {}",
+                    resp.status()
+                )));
+            }
         }
-        Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit))
+        if self.allow_fixture_fallback {
+            Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit))
+        } else {
+            Err(MusicError::AuthRequired(
+                "Spotify account is not linked for voice search; cast from Spotify on the same Wi-Fi or link an account first.".into(),
+            ))
+        }
     }
 
     async fn play(
@@ -883,7 +921,10 @@ impl MusicProvider for SpotifyProvider {
         track: &MusicTrack,
         account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
-        if let Some(token) = account.and_then(|a| a.access_token.as_deref()) {
+        if let Some(token) = account
+            .and_then(|a| a.access_token.as_deref())
+            .filter(|t| !t.trim().is_empty())
+        {
             let url = format!("{}/me/player/play", self.api_base);
             let resp = self
                 .client
@@ -901,6 +942,17 @@ impl MusicProvider for SpotifyProvider {
                     handoff_url: None,
                 });
             }
+            if !self.allow_fixture_fallback {
+                return Err(MusicError::Backend(format!(
+                    "spotify play HTTP {}",
+                    resp.status()
+                )));
+            }
+        }
+        if !self.allow_fixture_fallback {
+            return Err(MusicError::AuthRequired(
+                "Spotify account is not linked for voice playback; cast from Spotify on the same Wi-Fi or link an account first.".into(),
+            ));
         }
         Ok(PlaybackDispatch {
             started: true,
@@ -997,11 +1049,16 @@ impl MusicProvider for SpotifyProvider {
 pub struct YouTubeMusicProvider {
     cfg: MusicSourceConfig,
     client: reqwest::Client,
+    allow_fixture_fallback: bool,
     fixture_tracks: Vec<MusicTrack>,
 }
 
 impl YouTubeMusicProvider {
     pub fn new(cfg: MusicSourceConfig) -> Self {
+        Self::with_fixture_fallback(cfg, false)
+    }
+
+    pub fn with_fixture_fallback(cfg: MusicSourceConfig, allow_fixture_fallback: bool) -> Self {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
@@ -1052,6 +1109,7 @@ impl YouTubeMusicProvider {
         Self {
             cfg,
             client,
+            allow_fixture_fallback,
             fixture_tracks,
         }
     }
@@ -1127,17 +1185,30 @@ impl MusicProvider for YouTubeMusicProvider {
         }
     }
 
+    fn has_usable_backend(&self, account: Option<&MusicAccount>) -> bool {
+        self.allow_fixture_fallback
+            || account
+                .and_then(|a| a.access_token.as_deref())
+                .is_some_and(|t| !t.trim().is_empty())
+    }
+
     async fn search(
         &self,
         query: &str,
         limit: usize,
         _account: Option<&MusicAccount>,
     ) -> Result<Vec<MusicTrack>, MusicError> {
-        Ok(filter_fixture_tracks(
-            &self.fixture_tracks,
-            query,
-            limit.clamp(1, 20),
-        ))
+        if self.allow_fixture_fallback {
+            Ok(filter_fixture_tracks(
+                &self.fixture_tracks,
+                query,
+                limit.clamp(1, 20),
+            ))
+        } else {
+            Err(MusicError::Unavailable(
+                "No music service is connected on this device".into(),
+            ))
+        }
     }
 
     async fn play(
@@ -1145,6 +1216,11 @@ impl MusicProvider for YouTubeMusicProvider {
         track: &MusicTrack,
         _account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
+        if !self.allow_fixture_fallback {
+            return Err(MusicError::Unavailable(
+                "No music service is connected on this device".into(),
+            ));
+        }
         let mode = if self.kind() == MusicProviderKind::YouTubeMusic {
             "youtube_music_audio"
         } else {
@@ -1328,11 +1404,16 @@ pub struct AppleMusicProvider {
     cfg: MusicSourceConfig,
     client: reqwest::Client,
     itunes_url: String,
+    allow_fixture_fallback: bool,
     fixture_tracks: Vec<MusicTrack>,
 }
 
 impl AppleMusicProvider {
     pub fn new(cfg: MusicSourceConfig) -> Self {
+        Self::with_fixture_fallback(cfg, false)
+    }
+
+    pub fn with_fixture_fallback(cfg: MusicSourceConfig, allow_fixture_fallback: bool) -> Self {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
@@ -1358,6 +1439,7 @@ impl AppleMusicProvider {
             cfg,
             client,
             itunes_url: DEFAULT_ITUNES_SEARCH_URL.into(),
+            allow_fixture_fallback,
             fixture_tracks,
         }
     }
@@ -1418,12 +1500,32 @@ impl MusicProvider for AppleMusicProvider {
         }
     }
 
+    fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+        self.allow_fixture_fallback
+            || self
+                .cfg
+                .plugin_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+    }
+
     async fn search(
         &self,
         query: &str,
         limit: usize,
         _account: Option<&MusicAccount>,
     ) -> Result<Vec<MusicTrack>, MusicError> {
+        if !self.allow_fixture_fallback
+            && self
+                .cfg
+                .plugin_url
+                .as_deref()
+                .is_none_or(|u| u.trim().is_empty())
+        {
+            return Err(MusicError::Unavailable(
+                "No music service is connected on this device".into(),
+            ));
+        }
         let limit = limit.clamp(1, 20);
         if let Ok(resp) = self
             .client
@@ -1444,7 +1546,13 @@ impl MusicProvider for AppleMusicProvider {
                 return Ok(tracks);
             }
         }
-        Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit))
+        if self.allow_fixture_fallback {
+            Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit))
+        } else {
+            Err(MusicError::Unavailable(
+                "Apple Music search returned no results".into(),
+            ))
+        }
     }
 
     async fn play(
@@ -1603,6 +1711,10 @@ impl MusicProvider for HttpPluginMusicProvider {
             remote_transport: true,
             exact_lyrics_clock: true,
         }
+    }
+
+    fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+        true
     }
 
     fn discovery_info(&self) -> DiscoveryAdvertisement {
@@ -1865,11 +1977,15 @@ impl MusicService {
                 continue;
             }
             let provider: Arc<dyn MusicProvider> = match src.kind {
-                MusicProviderKind::Spotify => Arc::new(SpotifyProvider::new(src)),
-                MusicProviderKind::YouTubeMusic | MusicProviderKind::YouTube => {
-                    Arc::new(YouTubeMusicProvider::new(src))
+                MusicProviderKind::Spotify => {
+                    Arc::new(SpotifyProvider::with_fixture_fallback(src, config.allow_fixture_fallback))
                 }
-                MusicProviderKind::AppleMusic => Arc::new(AppleMusicProvider::new(src)),
+                MusicProviderKind::YouTubeMusic | MusicProviderKind::YouTube => Arc::new(
+                    YouTubeMusicProvider::with_fixture_fallback(src, config.allow_fixture_fallback),
+                ),
+                MusicProviderKind::AppleMusic => Arc::new(
+                    AppleMusicProvider::with_fixture_fallback(src, config.allow_fixture_fallback),
+                ),
                 MusicProviderKind::HttpPlugin => Arc::new(HttpPluginMusicProvider::new(src)?),
             };
             providers.push(provider);
@@ -1907,6 +2023,22 @@ impl MusicService {
 
     pub fn accounts(&self) -> &Arc<MusicAccountStore> {
         &self.accounts
+    }
+
+    /// True ONLY when at least one enabled provider has a real usable voice backend
+    /// (`allow_fixture_fallback`, configured `HttpPlugin` / Apple plugin bridge, a linked
+    /// account with an active credential, or an active receiver playback session).
+    pub fn is_voice_configured(&self) -> bool {
+        {
+            let np = self.now_playing.lock().unwrap();
+            if np.playing || np.paused {
+                return true;
+            }
+        }
+        self.providers.iter().any(|p| {
+            let account = self.accounts.active_for(p.id());
+            p.has_usable_backend(account.as_ref())
+        })
     }
 
     pub fn default_provider_id(&self) -> Option<String> {
@@ -2022,24 +2154,35 @@ impl MusicService {
         }
         let mut combined = Vec::new();
         let mut seen = BTreeMap::<String, ()>::new();
+        let mut last_err: Option<MusicError> = None;
         for p in &self.providers {
             let account = self.accounts.active_for(p.id());
             // Isolated failure domain: one offline provider never blocks the rest.
-            if let Ok(tracks) = p.search(query, limit, account.as_ref()).await {
-                for t in tracks {
-                    let key = format!(
-                        "{}::{}",
-                        t.title.to_ascii_lowercase(),
-                        t.artist.to_ascii_lowercase()
-                    );
-                    if seen.insert(key, ()).is_none() {
-                        combined.push(t);
-                        if combined.len() >= limit {
-                            return Ok(combined);
+            match p.search(query, limit, account.as_ref()).await {
+                Ok(tracks) => {
+                    for t in tracks {
+                        let key = format!(
+                            "{}::{}",
+                            t.title.to_ascii_lowercase(),
+                            t.artist.to_ascii_lowercase()
+                        );
+                        if seen.insert(key, ()).is_none() {
+                            combined.push(t);
+                            if combined.len() >= limit {
+                                return Ok(combined);
+                            }
                         }
                     }
                 }
+                Err(err) => {
+                    last_err = Some(err);
+                }
             }
+        }
+        if combined.is_empty()
+            && let Some(err) = last_err
+        {
+            return Err(err);
         }
         Ok(combined)
     }
@@ -2652,6 +2795,7 @@ mod tests {
         let cfg = MusicConfig {
             default_provider: Some("youtube_music".into()),
             default_account: Some("Household".into()),
+            allow_fixture_fallback: true,
             ..Default::default()
         };
         let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
@@ -2912,5 +3056,38 @@ mod tests {
         );
         assert!(svc.control_now_playing("dead_plugin", MusicTransportAction::Stop).await.is_err());
         assert!(svc.now_playing().playing);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_music_service_never_returns_fixture_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig::default();
+        assert!(!cfg.allow_fixture_fallback);
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        assert!(!svc.is_voice_configured());
+
+        assert!(svc.search("jazz", None, 5).await.is_err());
+        assert!(svc.play("bohemian rhapsody", Some("spotify"), None).await.is_err());
+        assert!(svc.play("chill beats", Some("youtube_music"), None).await.is_err());
+        assert!(svc.play("get lucky", Some("apple_music"), None).await.is_err());
+        assert!(svc.play("jazz", None, None).await.is_err());
+
+        // Linking a Spotify account with an access token enables voice configuration.
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "sp-1".into(),
+                provider_id: "spotify".into(),
+                provider_kind: MusicProviderKind::Spotify,
+                display_name: "Family".into(),
+                handle: None,
+                auth_method: AuthMethod::PkceBounceQr,
+                active: true,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("live-oauth-token".into()),
+                refresh_token: None,
+                expires_at_epoch: None,
+            })
+            .unwrap();
+        assert!(svc.is_voice_configured());
     }
 }

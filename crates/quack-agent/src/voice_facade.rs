@@ -120,32 +120,36 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
             })),
     );
 
-    defs.push(
-        ToolDefinition::new("music")
-            .with_description("Use discover for general music requests; play for a named song, artist or playlist.")
-            .with_parameters(json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics"] },
-                    "query": { "type": "string", "description": "Search or show/hide lyrics." },
-                    "provider": { "type": "string" }
-                },
-                "required": ["action"]
-            })),
-    );
+    if runtime.music_configured() {
+        defs.push(
+            ToolDefinition::new("music")
+                .with_description("Use discover for general music requests; play for a named song, artist or playlist.")
+                .with_parameters(json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics"] },
+                        "query": { "type": "string", "description": "Search or show/hide lyrics." },
+                        "provider": { "type": "string" }
+                    },
+                    "required": ["action"]
+                })),
+        );
+    }
 
-    defs.push(
-        ToolDefinition::new("youtube")
-            .with_description("Search, play, or control YouTube videos.")
-            .with_parameters(json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "close"] },
-                    "query": { "type": "string" }
-                },
-                "required": ["action"]
-            })),
-    );
+    if runtime.youtube_configured() {
+        defs.push(
+            ToolDefinition::new("youtube")
+                .with_description("Search, play, or control YouTube videos.")
+                .with_parameters(json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "close"] },
+                        "query": { "type": "string" }
+                    },
+                    "required": ["action"]
+                })),
+        );
+    }
 
     defs.push(
         ToolDefinition::new("cameras")
@@ -925,6 +929,7 @@ mod tests {
         let mut cfg = QuackRuntimeConfig::new(dir.join("runtime"));
         cfg.characters_dir = Some(chars_dir);
         cfg.screensaver_demo_fixtures = true;
+        cfg.allow_media_fixtures = true;
         cfg.home_adapter = Some(Arc::new(mock_ha));
         cfg.safety.allowed_ha_entities = [
             "light.kitchen",
@@ -1120,19 +1125,30 @@ mod tests {
 
         let rt_no_ha = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("no_ha"))).unwrap();
         let defs_no_ha = voice_facade_tool_definitions(&rt_no_ha);
-        assert_eq!(defs_no_ha.len(), 18);
+        assert_eq!(defs_no_ha.len(), 16);
         assert!(!defs_no_ha.iter().any(|d| d.name == "character"));
         assert!(!defs_no_ha.iter().any(|d| d.name == "home_control"));
+        assert!(!defs_no_ha.iter().any(|d| d.name == "youtube"));
+        assert!(!defs_no_ha.iter().any(|d| d.name == "music"));
+        assert!(defs_no_ha.iter().any(|d| d.name == "media_stop"));
         assert!(defs_no_ha.iter().any(|d| d.name == "family"));
         assert!(defs_no_ha.iter().any(|d| d.name == "weather"));
         let metrics_no_ha = measure_tool_definitions(&defs_no_ha);
-        assert_eq!(metrics_no_ha.tool_count, 18);
+        assert_eq!(metrics_no_ha.tool_count, 16);
         assert!(
             metrics_no_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
             "no-HA schema_bytes {} > {}",
             metrics_no_ha.schema_bytes,
             MAX_FACADE_SCHEMA_BYTES
         );
+
+        let mut cfg_media_no_ha = QuackRuntimeConfig::new(dir.path().join("media_no_ha"));
+        cfg_media_no_ha.allow_media_fixtures = true;
+        let rt_media_no_ha = QuackRuntime::new(cfg_media_no_ha).unwrap();
+        let defs_media_no_ha = voice_facade_tool_definitions(&rt_media_no_ha);
+        assert_eq!(defs_media_no_ha.len(), 18);
+        assert!(defs_media_no_ha.iter().any(|d| d.name == "youtube"));
+        assert!(defs_media_no_ha.iter().any(|d| d.name == "music"));
 
         let rt_ha = build_full_test_runtime(dir.path());
         let defs_ha = voice_facade_tool_definitions(&rt_ha);

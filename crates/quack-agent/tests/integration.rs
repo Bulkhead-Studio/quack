@@ -296,6 +296,9 @@ fn quackctl_cli_subcommands_roundtrip() {
     let prompt = String::from_utf8(out.stdout).unwrap();
     assert!(prompt.contains("# Persona"));
     assert!(prompt.contains("# Local Sounds Packs"));
+    assert!(prompt.contains("local packs installed"));
+    assert!(prompt.contains("baby or toddler babbling"));
+    assert!(!prompt.contains("- available:"));
 
     // 4. quackctl eval
     let out = Command::new(bin)
@@ -1876,4 +1879,52 @@ async fn cloud_media_http_providers_end_to_end_sounds_create_pipeline() {
     assert_eq!(rec["status"], "ready");
     assert_eq!(rec["progress"], 1.0);
     assert_eq!(rec["result_ref"], "otter-splashing");
+}
+
+#[tokio::test]
+async fn unconfigured_media_tools_are_gated_from_voice_facade_and_fail_honestly() {
+    use quack_agent::voice_facade::{
+        MAX_FACADE_SCHEMA_BYTES, measure_tool_definitions, voice_facade_tool_definitions,
+    };
+
+    let dir = tempdir().unwrap();
+    let rt_unconfigured =
+        QuackRuntime::new(QuackRuntimeConfig::new(dir.path().join("unconfigured"))).unwrap();
+    assert!(!rt_unconfigured.youtube_configured());
+    assert!(!rt_unconfigured.music_configured());
+
+    let unconf_defs = voice_facade_tool_definitions(&rt_unconfigured);
+    assert!(!unconf_defs.iter().any(|d| d.name == "youtube"));
+    assert!(!unconf_defs.iter().any(|d| d.name == "music"));
+    assert!(unconf_defs.iter().any(|d| d.name == "media_stop"));
+    assert!(measure_tool_definitions(&unconf_defs).schema_bytes <= MAX_FACADE_SCHEMA_BYTES);
+
+    let yt_err = rt_unconfigured
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.play",
+            json!({ "query": "Five Little Ducks" }),
+        )
+        .await;
+    assert!(!yt_err.ok);
+    let music_err = rt_unconfigured
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({ "query": "Midnight Kitchen Jazz" }),
+        )
+        .await;
+    assert!(!music_err.ok);
+
+    let mut cfg_configured = QuackRuntimeConfig::new(dir.path().join("configured"));
+    cfg_configured.allow_media_fixtures = true;
+    let rt_configured = QuackRuntime::new(cfg_configured).unwrap();
+    assert!(rt_configured.youtube_configured());
+    assert!(rt_configured.music_configured());
+
+    let conf_defs = voice_facade_tool_definitions(&rt_configured);
+    assert!(conf_defs.iter().any(|d| d.name == "youtube"));
+    assert!(conf_defs.iter().any(|d| d.name == "music"));
+    assert!(conf_defs.iter().any(|d| d.name == "media_stop"));
+    assert!(measure_tool_definitions(&conf_defs).schema_bytes <= MAX_FACADE_SCHEMA_BYTES);
 }

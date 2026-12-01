@@ -32,6 +32,30 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Always reply strictly in the exact language the user just spoke (choosing ONLY from the configured household spoken languages), even when tool names, tool outputs, or JSON fields are in English. Never drift into unconfigured languages on noisy or far-field speech.\n\
+- This is a shared family room that may have a baby or toddler babbling or family members talking to each other; treat speech ONLY in the configured household languages clearly addressed to Quack as requests, and if you hear indistinct baby babbling, coos, or side-chatter not directed at Quack, stay calm and brief without calling tools or replaying sounds.\n\
+- If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`) when declared.\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, ALWAYS call `sounds` with `action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`, `subject: \"computer\"`) first—even if you are unsure whether it is installed locally—so the device can either play it immediately or return `cache_miss` to create it.\n\
+- For sound playback, wait until the tool results are final. Say at most one brief 2–4 word lead-in (if `presentation.variant_label` is present, naturally name that specific breed, species, or subtype in the user's language, e.g. \"Here's a Labrador!\"), then let the device play the effect. NEVER imitate the sound yourself.\n\
+- On a Sounds `cache_miss`, use the existing `create_job` if present (otherwise call `sounds` with `action: \"create\"` before speaking). Look at `available_packs`: if one installed sound is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain in a few words why that installed sound is similar, and call `sounds` (`action: \"play\"`) for that similar pack (NEVER imitate sounds yourself). If nothing installed is genuinely similar, do not force a match—say you don't have it yet, sit tight while you create it, and you'll tell them when it's done.\n\
+- For \"again\" call `sounds(action=\"replay\")`; for \"a different one\" call `sounds(action=\"different\")`; to dismiss the sound screen call `sounds(action=\"close\")`.\n\
+- For interactive quizzes, kid mini-games, illustrated stories, or visual diagrams, call `canvas_show`. Once a canvas is open, steer it live in <50 ms with `canvas_interact` (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom commands listed in `# Live Device State`) and dismiss with `canvas_close` or `media_stop`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n\
+- For music requests (when `music` is available), call `music` (`play`, `pause`, `resume`, `next`, `previous`, `stop`, `lyrics`). For YouTube (when `youtube` is available), call `youtube`. For cameras call `cameras`. For the photo screen saver call `photos`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if `home_control` is available), call `home_control` (`action: \"set\"` or `\"scene\"`) with the exact `entity_id` from the Home Integration list. Call `home_control(action=\"list\")` if unsure.\n\
+- For volume, brightness, Focus (`off`, `do_not_disturb`, `sleep`), or undo, call `device_control`.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
+
+/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
+/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
+const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
+- Always reply strictly in the exact language the user just spoke (choosing ONLY from the configured household spoken languages), even when tool names, tool outputs, or JSON fields are in English. Never drift into unconfigured languages on noisy or far-field speech.\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
 - Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
 - When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
@@ -48,11 +72,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
 - Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
-- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
-
-/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
-/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
-const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
     "\
 - Always reply strictly in the exact language the user just spoke (matching the configured household spoken languages), even when tool names, tool outputs, or JSON fields are in English.\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
@@ -548,15 +568,12 @@ impl PromptAssembler {
 
         out.push_str("\n# Local Sounds Packs\n");
         if snapshot.sounds_packs.is_empty() {
-            out.push_str("- (none installed; call sounds.create to add)\n");
+            out.push_str("- 0 local packs installed; call sounds(action=\"play\") or sounds(action=\"create\") for any requested sound.\n");
         } else {
-            let joined = snapshot
-                .sounds_packs
-                .iter()
-                .map(|p| sanitize_text(p, 64))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("- available: {joined}\n"));
+            out.push_str(&format!(
+                "- {} local packs installed (plus on-demand creation via cache_miss). Always call sounds(action=\"play\", subject=...) for any requested animal, vehicle, or object—do not pre-filter against a fixed list.\n",
+                snapshot.sounds_packs.len()
+            ));
         }
 
         if !snapshot.home_entities.is_empty() {
@@ -624,7 +641,9 @@ mod tests {
         let prompt = assembler.assemble(&snap, &mem, Some("duck"));
         assert!(prompt.contains("Custom Quack Persona."));
         assert!(prompt.contains("light.kitchen"));
-        assert!(prompt.contains("duck, dump-truck"));
+        assert!(prompt.contains("# Local Sounds Packs"));
+        assert!(prompt.contains("2 local packs installed"));
+        assert!(!prompt.contains("duck, dump-truck"));
         assert!(prompt.contains("The kids love duck"));
         assert!(prompt.contains("- Photos: idle | albums=[Landscapes, Portraits] | on_this_day=2"));
         assert!(prompt.contains("- Family: linked_units=1 | upcoming=[Alex's Birthday (Today)]"));
@@ -692,6 +711,10 @@ mod tests {
         assert!(DEFAULT_VOICE_RULES_MD.contains("cache_miss"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("conversation_end"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("trailing wake-word fragment"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("baby or toddler babbling"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("when `music` is available"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("when `youtube` is available"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("ALWAYS call `sounds` with `action: \"play\"`"));
 
         // Untouched legacy defaults on disk are upgraded; a household edit is kept.
         let dir = tempdir().unwrap();
@@ -759,5 +782,39 @@ mod tests {
             std::fs::read_to_string(dir.path().join("persona.md")).unwrap(),
             "Custom household persona.\n"
         );
+    }
+
+    #[test]
+    fn local_sounds_packs_section_stays_compact_without_dumping_280_pack_names() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        let packs: Vec<String> = (0..285).map(|i| format!("pack-slug-{i:03}")).collect();
+        let snap = PromptContextSnapshot {
+            local_time: "2026-12-01 18:00".into(),
+            active_app: "clock".into(),
+            clock_face: "minimal".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: packs,
+            home_entities: vec![],
+            photos_summary: None,
+            family_summary: None,
+            active_canvas: None,
+            locale: LocaleConfig::default(),
+            wake_language_hint: None,
+            voice_memory_mode: None,
+        };
+        let prompt = assembler.assemble(&snap, &mem, None);
+        assert!(prompt.contains("# Local Sounds Packs"));
+        assert!(prompt.contains("285 local packs installed"));
+        assert!(prompt.contains("do not pre-filter against a fixed list"));
+        assert!(!prompt.contains("pack-slug-000"));
+        assert!(!prompt.contains("pack-slug-284"));
     }
 }
