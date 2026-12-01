@@ -336,14 +336,43 @@ impl fmt::Debug for CalendarService {
     }
 }
 
+fn build_ical_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    ensure_rustls_crypto_provider();
+    let allow_local_http = cfg!(test);
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("too many HTTP redirects");
+        }
+        let ssrf = crate::security::SsrfPolicy {
+            scheme: if allow_local_http {
+                crate::security::HttpSchemePolicy::HttpAndHttps
+            } else {
+                crate::security::HttpSchemePolicy::HttpsOnly
+            },
+            allow_loopback: allow_local_http,
+            allow_private_lan: false,
+            allow_cgnat: false,
+            allow_query_or_fragment: true,
+            block_local_tld: !allow_local_http,
+            block_internal_tld: !allow_local_http,
+            block_env_placeholders: false,
+        };
+        if let Err(err) = crate::security::validate_parsed_ssrf_url(attempt.url(), ssrf) {
+            return attempt.error(err.to_string());
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("init calendar http client: {e}"))
+}
+
 impl CalendarService {
     /// Unlinked calendar service (hidden cleanly in Clock, status, and prompt).
     pub fn unlinked() -> Self {
-        ensure_rustls_crypto_provider();
-        let http = reqwest::Client::builder()
-            .timeout(DEFAULT_ICAL_TIMEOUT)
-            .build()
-            .expect("calendar http client");
+        let http = build_ical_http_client(DEFAULT_ICAL_TIMEOUT).expect("calendar http client");
         Self {
             feed_url: None,
             http,
@@ -358,11 +387,7 @@ impl CalendarService {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err("Calendar iCal feed URL must start with http:// or https://".into());
         }
-        ensure_rustls_crypto_provider();
-        let http = reqwest::Client::builder()
-            .timeout(timeout.unwrap_or(DEFAULT_ICAL_TIMEOUT))
-            .build()
-            .map_err(|e| format!("init calendar http client: {e}"))?;
+        let http = build_ical_http_client(timeout.unwrap_or(DEFAULT_ICAL_TIMEOUT))?;
         Ok(Self {
             feed_url: Some(url),
             http,
@@ -418,12 +443,12 @@ impl CalendarService {
     }
 
     async fn fetch_feed(&self, url: &str) -> Result<Vec<CalendarEvent>, String> {
-        let resp = self
+        let mut resp = self
             .http
             .get(url)
             .send()
             .await
-            .map_err(|e| format!("ical fetch error: {e}"))?;
+            .map_err(|e| format!("ical fetch error: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("ical HTTP {}", resp.status()));
         }
@@ -432,12 +457,16 @@ impl CalendarService {
         {
             return Err("ical response exceeds 2 MiB cap".into());
         }
-        let bytes = resp
-            .bytes()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("ical body read error: {e}"))?;
-        if bytes.len() > MAX_ICAL_BODY_BYTES {
-            return Err("ical body exceeds 2 MiB cap".into());
+            .map_err(|e| format!("ical body read error: {}", e.without_url()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ICAL_BODY_BYTES {
+                return Err("ical body exceeds 2 MiB cap".into());
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let text = String::from_utf8_lossy(&bytes);
         Ok(parse_ics(&text))
@@ -537,5 +566,17 @@ mod tests {
         let dbg = format!("{linked:?}");
         assert!(!dbg.contains("private-secret-token-999"));
         assert!(dbg.contains("<redacted>"));
+
+        // Fetch error redacts private feed URL.
+        let bad = CalendarService::from_feed_url(
+            "http://127.0.0.1:1/private-secret-token-999/basic.ics",
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap();
+        let err = bad
+            .fetch_feed("http://127.0.0.1:1/private-secret-token-999/basic.ics")
+            .await
+            .unwrap_err();
+        assert!(!err.contains("private-secret-token-999"), "{err}");
     }
 }

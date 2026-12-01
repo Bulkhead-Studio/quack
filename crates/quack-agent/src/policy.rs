@@ -82,6 +82,190 @@ pub(crate) fn maintainer_only_tool(name: &str) -> bool {
         )
 }
 
+/// Deterministic canonical-tool allowlist for [`CallerPrincipal::FamilyVoice`].
+///
+/// Denies all `link.*`, `layout.*`, `display.*`, `character.*`, `events.*`, `family.*`,
+/// `agent.turn`, `device.diagnostics`, `device.snapshot`, `settings.patch` (handled only for
+/// narrow voice brightness/night_mode), `wake.delete`/`wake.set_active`,
+/// `music.account_link`/`music.account_switch`, `cameras.save_preset`/`cameras.delete_preset`,
+/// and `screensaver.add_album`/`remove_album`/`set_albums`/`sync_now`.
+pub fn is_allowed_for_family_voice(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "memory"
+            | crate::voice_facade::REQUEST_RESTART_TOOL
+            | "device.status"
+            | "speaker.volume"
+            | "settings.get"
+            | "settings.undo"
+            | "focus.get"
+            | "focus.set"
+            | "app.list"
+            | "app.open"
+            | "media.stop"
+            | "timer.set"
+            | "timer.list"
+            | "timer.cancel"
+            | "sounds.play"
+            | "sounds.search"
+            | "sounds.pin"
+            | "sounds.replay"
+            | "sounds.different"
+            | "sounds.close"
+            | "sounds.create"
+            | "conversation.end"
+            | "clock.now"
+            | "jobs.list"
+            | "jobs.cancel"
+            | "jobs.dismiss"
+            | "jobs.clear"
+            | "youtube.open"
+            | "youtube.search"
+            | "youtube.play"
+            | "youtube.control"
+            | "calendar.next"
+            | "music.providers"
+            | "music.status"
+            | "music.search"
+            | "music.play"
+            | "music.control"
+            | "music.lyrics"
+            | "music.set_default"
+            | "wake.set_sensitivity"
+            | "screensaver.status"
+            | "screensaver.start"
+            | "screensaver.stop"
+            | "screensaver.next"
+            | "screensaver.prev"
+            | "screensaver.pause"
+            | "photos"
+            | "family"
+            | "weather.get"
+            | "weather.show"
+            | "weather.set_location"
+            | "home.list"
+            | "home.get"
+            | "home.set"
+            | "home.scene"
+            | "cameras.list"
+            | "cameras.open"
+            | "cameras.show"
+            | "cameras.set_layout"
+            | "cameras.set_audio"
+            | "cameras.close"
+            | "cameras.refresh"
+            | "canvas.list"
+            | "canvas.show"
+            | "canvas.interact"
+            | "canvas.save"
+            | "canvas.close"
+    )
+}
+
+fn is_voice_safe_settings_patch(clean_args: &Value) -> bool {
+    let Some(obj) = clean_args.as_object() else {
+        return false;
+    };
+    !obj.is_empty()
+        && obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "brightness" | "night_mode"))
+}
+
+/// Enforce non-maintainer restrictions on `screensaver.add_album` (blocks local dir reads & loopback SSRF).
+pub(crate) fn is_screensaver_add_album_allowed_for_principal(
+    principal: CallerPrincipal,
+    args: &Value,
+) -> bool {
+    if principal.is_maintainer() {
+        return true;
+    }
+    if principal == CallerPrincipal::FamilyVoice || principal == CallerPrincipal::FamilyPeer {
+        return false;
+    }
+    let kind_lower = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        kind_lower.as_str(),
+        "local_folder" | "local" | "folder" | "dir"
+    ) {
+        return false;
+    }
+    let url_or_token = args
+        .get("url_or_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let lower_raw = url_or_token.to_ascii_lowercase();
+    if url_or_token.starts_with('/')
+        || url_or_token.starts_with("~/")
+        || url_or_token.starts_with("\\\\")
+        || lower_raw.starts_with("file://")
+    {
+        return false;
+    }
+    let plugin_ssrf_policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
+        allow_loopback: false,
+        allow_private_lan: true,
+        allow_cgnat: true,
+        allow_query_or_fragment: true,
+        block_local_tld: false,
+        block_internal_tld: true,
+        block_env_placeholders: false,
+    };
+    let check_candidate = |candidate: &str| -> bool {
+        let lower = candidate.to_ascii_lowercase();
+        if candidate.starts_with('/')
+            || candidate.starts_with("~/")
+            || candidate.starts_with("\\\\")
+            || lower.starts_with("file://")
+        {
+            return false;
+        }
+        if let Ok(parsed) = reqwest::Url::parse(candidate) {
+            if parsed.scheme() == "file" {
+                return false;
+            }
+            if matches!(parsed.scheme(), "http" | "https") {
+                if let Some(host) = parsed.host_str()
+                    && crate::security::is_loopback_host(host)
+                {
+                    return false;
+                }
+                if crate::security::validate_parsed_ssrf_url(&parsed, plugin_ssrf_policy).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if !check_candidate(url_or_token) {
+        return false;
+    }
+    for token in url_or_token.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')'));
+        if !trimmed.is_empty() && !check_candidate(trimmed) {
+            return false;
+        }
+    }
+    if matches!(kind_lower.as_str(), "http_plugin" | "plugin") {
+        let has_valid_http_url = url_or_token
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')')))
+            .any(|t| {
+                reqwest::Url::parse(t).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+            });
+        if !has_valid_http_url {
+            return false;
+        }
+    }
+    true
+}
+
 /// Gate classification for Home Assistant entities and commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,7 +300,12 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            never_domains: vec!["alarm_control_panel".into(), "lock".into()],
+            never_domains: vec![
+                "alarm_control_panel".into(),
+                "lock".into(),
+                "security".into(),
+                "camera".into(),
+            ],
             confirm_domains: vec!["cover".into(), "valve".into()],
             never_cover_classes: vec!["garage".into(), "gate".into(), "door".into()],
             confirm_words: Vec::new(),
@@ -290,6 +479,28 @@ pub fn sanitize_text(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Strip `"confirmed"` and any Unicode invisible/whitespace-smuggled equivalents
+/// (e.g. `"conf\u{200B}irmed"`, `"confirmed\u{202E}"`, `"conf\u{E0001}irmed"`) from JSON args.
+pub fn strip_confirmed_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                let normalized = sanitize_text(k, 128);
+                !normalized.trim().eq_ignore_ascii_case("confirmed")
+            });
+            for v in map.values_mut() {
+                strip_confirmed_keys(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_confirmed_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Recursively sanitize all string values inside a JSON payload.
 pub fn sanitize_json(value: Value, max_chars_per_string: usize) -> Value {
     match value {
@@ -442,7 +653,16 @@ impl EnhancedPlugin for QuackPolicyPlugin {
         }
 
         // Compare normalized keys, exactly as they will reach tool execution.
-        let clean_args = sanitize_json(args, 2048);
+        // Only exact literal `"confirmed": true` in raw args may authorize `Gate::Confirm`;
+        // invisible-char/BiDi/tag smuggled keys (e.g. `"conf\u{200B}irmed": true`) must never
+        // gain `"confirmed": true` after `sanitize_json`.
+        let raw_confirmed = args.get("confirmed").and_then(Value::as_bool) == Some(true);
+        let mut clean_args = sanitize_json(args, 2048);
+        if !raw_confirmed {
+            if let Some(map) = clean_args.as_object_mut() {
+                map.retain(|k, _| !k.trim().eq_ignore_ascii_case("confirmed"));
+            }
+        }
         let maintenance_setting = matches!(
             tool_name,
             "settings.patch" | "layout.preview" | "layout.apply"
@@ -451,24 +671,18 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             .any(|key| clean_args.get(*key).is_some());
 
         // 1. Principal restrictions (never widen grants from prompt or room strings).
+        let family_voice_denied = principal == CallerPrincipal::FamilyVoice
+            && !is_allowed_for_family_voice(tool_name)
+            && !(tool_name == "settings.patch" && is_voice_safe_settings_patch(&clean_args));
         let denied_for_principal = (!principal.is_maintainer()
             && (maintainer_only_tool(tool_name) || maintenance_setting))
             || (tool_name == "memory" && principal != CallerPrincipal::FamilyVoice)
             || (tool_name == crate::voice_facade::REQUEST_RESTART_TOOL
                 && principal != CallerPrincipal::FamilyVoice)
-            || (principal == CallerPrincipal::FamilyVoice
-                && matches!(
-                    tool_name,
-                    "screensaver.add_album"
-                        | "screensaver.remove_album"
-                        | "screensaver.set_albums"
-                        | "screensaver.sync_now"
-                        | "events.recent"
-                        | "events.moment_action"
-                ));
-        let retired_voice_control = principal == CallerPrincipal::FamilyVoice
-            && (tool_name.starts_with("character.") || tool_name == "display.orientation_set");
-        if denied_for_principal || retired_voice_control {
+            || family_voice_denied
+            || (tool_name == "screensaver.add_album"
+                && !is_screensaver_add_album_allowed_for_principal(principal, &clean_args));
+        if denied_for_principal {
             self.traces.record_policy_denial();
             return Err(AdkError::new(
                 ErrorComponent::Guardrail,
@@ -957,5 +1171,144 @@ mod tests {
             assert!(err.message.contains("FamilyPeer principal may only access scoped /api/link/* endpoints"));
         }
         assert_eq!(traces.counters().policy_denials, 4);
+    }
+
+    #[tokio::test]
+    async fn family_voice_allowlist_denies_sensitive_tools() {
+        let safety = Arc::new(Mutex::new(SafetyConfig::default()));
+        let traces = Arc::new(TraceStore::default());
+        let mgr = build_policy_manager(safety, traces.clone());
+
+        for (tool_name, args) in [
+            ("link.create_invite", json!({})),
+            ("link.join", json!({})),
+            ("link.set_shared_albums", json!({})),
+            ("link.update", json!({})),
+            ("link.unlink", json!({})),
+            ("wake.delete", json!({"id": "quack_he"})),
+            ("wake.set_active", json!({"ids": []})),
+            ("music.account_link", json!({"provider": "spotify"})),
+            ("music.account_switch", json!({"account": "alt"})),
+            ("cameras.save_preset", json!({"name": "p1"})),
+            ("cameras.delete_preset", json!({"preset": "p1"})),
+            ("family.event_remove", json!({"id": "e1"})),
+            ("family.note_dismiss", json!({"id": "n1"})),
+            ("settings.patch", json!({})),
+            ("settings.patch", json!({"accent": "glacier"})),
+            ("settings.patch", json!({"character_visible": true})),
+            ("layout.preview", json!({})),
+            ("layout.apply", json!({})),
+            ("display.orientation_get", json!({})),
+            ("display.orientation_set", json!({"mode": "portrait"})),
+            ("character.list", json!({})),
+            ("events.recent", json!({})),
+            ("agent.turn", json!({"text": "hi"})),
+            ("device.diagnostics", json!({})),
+            ("device.snapshot", json!({})),
+        ] {
+            let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool(tool_name));
+            let ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+                CallerPrincipal::FamilyVoice,
+                tool_name,
+                args.clone(),
+            ));
+            let err = mgr
+                .run_before_tool_call(tool, args, ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.category,
+                ErrorCategory::Forbidden,
+                "expected Forbidden for {tool_name}"
+            );
+            assert_eq!(
+                err.code, "quack.policy.principal_denied",
+                "expected principal_denied for {tool_name}"
+            );
+        }
+        assert!(!is_allowed_for_family_voice("settings.patch"));
+        assert!(!is_allowed_for_family_voice("link.create_invite"));
+        assert!(!is_allowed_for_family_voice("device.diagnostics"));
+    }
+
+    #[tokio::test]
+    async fn gate_confirm_blocks_invisible_char_confirmed_key_smuggling() {
+        let mut cfg = SafetyConfig::default();
+        cfg.allowed_ha_entities
+            .insert("cover.living_room_shutter".into());
+        let safety = Arc::new(Mutex::new(cfg));
+        let traces = Arc::new(TraceStore::default());
+        let mgr = build_policy_manager(safety, traces);
+        let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool("home.set"));
+
+        for smuggled_key in ["conf\u{200B}irmed", "conf\u{E0001}irmed", "confirmed\u{202E}"] {
+            let mut map = serde_json::Map::new();
+            map.insert("entity_id".into(), json!("cover.living_room_shutter"));
+            map.insert("action".into(), json!("close"));
+            map.insert(smuggled_key.into(), json!(true));
+            let args = Value::Object(map);
+
+            let ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+                CallerPrincipal::FamilyVoice,
+                "home.set",
+                args.clone(),
+            ));
+            let res = mgr
+                .run_before_tool_call(tool.clone(), args, ctx)
+                .await
+                .unwrap();
+            match res {
+                BeforeToolCallResult::ShortCircuit(v) => {
+                    assert_eq!(
+                        v["status"], "confirmation_required",
+                        "smuggled key {smuggled_key:?} bypassed Gate::Confirm"
+                    );
+                }
+                BeforeToolCallResult::Continue(v) => {
+                    panic!("smuggled key {smuggled_key:?} must not Continue: {v}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn touch_ui_denied_screensaver_add_album_local_dir_and_loopback_ssrf() {
+        let safety = Arc::new(Mutex::new(SafetyConfig::default()));
+        let traces = Arc::new(TraceStore::default());
+        let mgr = build_policy_manager(safety, traces);
+        let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool("screensaver.add_album"));
+
+        for args in [
+            json!({ "label": "Secrets", "url_or_token": "/etc", "kind": "local_folder" }),
+            json!({ "label": "File", "url_or_token": "file:///etc/passwd" }),
+            json!({ "label": "Loopback", "url_or_token": "http://127.0.0.1:8765", "kind": "http_plugin" }),
+            json!({ "label": "LoopbackAuto", "url_or_token": "http://localhost:8765/feed" }),
+            json!({ "label": "LoopbackV6", "url_or_token": "http://[::1]:8765/feed", "kind": "http_plugin" }),
+        ] {
+            let ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+                CallerPrincipal::TouchUi,
+                "screensaver.add_album",
+                args.clone(),
+            ));
+            let err = mgr
+                .run_before_tool_call(tool.clone(), args, ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(err.category, ErrorCategory::Forbidden);
+            assert_eq!(err.code, "quack.policy.principal_denied");
+        }
+
+        // MaintainerCli can still configure local_folder if needed.
+        let maint_args = json!({ "label": "Local", "url_or_token": "/tmp", "kind": "local_folder" });
+        let maint_ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+            CallerPrincipal::MaintainerCli,
+            "screensaver.add_album",
+            maint_args.clone(),
+        ));
+        let ok = mgr
+            .run_before_tool_call(tool, maint_args, maint_ctx)
+            .await
+            .unwrap();
+        assert!(matches!(ok, BeforeToolCallResult::Continue(_)));
     }
 }

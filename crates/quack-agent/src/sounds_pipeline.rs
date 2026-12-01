@@ -288,8 +288,33 @@ impl BoundedHttpProvider {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Self, String> {
+        let allow_local_http = cfg!(test);
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.error("too many HTTP redirects");
+            }
+            let ssrf = crate::security::SsrfPolicy {
+                scheme: if allow_local_http {
+                    crate::security::HttpSchemePolicy::HttpAndHttps
+                } else {
+                    crate::security::HttpSchemePolicy::HttpsOnly
+                },
+                allow_loopback: allow_local_http,
+                allow_private_lan: false,
+                allow_cgnat: false,
+                allow_query_or_fragment: true,
+                block_local_tld: !allow_local_http,
+                block_internal_tld: !allow_local_http,
+                block_env_placeholders: false,
+            };
+            if let Err(err) = crate::security::validate_parsed_ssrf_url(attempt.url(), ssrf) {
+                return attempt.error(err.to_string());
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(policy)
             .build()
             .map_err(|e| format!("http client init: {e}"))?;
         Ok(Self {
@@ -299,6 +324,30 @@ impl BoundedHttpProvider {
             max_bytes,
         })
     }
+}
+
+async fn read_bounded_http_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("{label} exceeds max_bytes ({max_bytes})"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{label} body error: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} exceeds max_bytes ({max_bytes})"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 #[async_trait]
@@ -314,19 +363,13 @@ impl VisualProvider for BoundedHttpProvider {
             .query(&[("subject", subject), ("qualifier", qualifier.unwrap_or(""))])
             .send()
             .await
-            .map_err(|e| format!("visual http error: {e}"))?;
+            .map_err(|e| format!("visual http error: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("visual http status {}", resp.status()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("visual body error: {e}"))?;
-        if bytes.len() > self.max_bytes {
-            return Err(format!("visual exceeds max_bytes ({})", self.max_bytes));
-        }
+        let bytes = read_bounded_http_bytes(resp, self.max_bytes, "visual").await?;
         Ok(VisualAsset {
-            bytes: bytes.to_vec(),
+            bytes,
             extension: "jpg".into(),
             generated: true,
             provenance: self.visual_endpoint.clone(),
@@ -347,19 +390,13 @@ impl AudioProvider for BoundedHttpProvider {
             .query(&[("subject", subject), ("qualifier", qualifier.unwrap_or(""))])
             .send()
             .await
-            .map_err(|e| format!("audio http error: {e}"))?;
+            .map_err(|e| format!("audio http error: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("audio http status {}", resp.status()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("audio body error: {e}"))?;
-        if bytes.len() > self.max_bytes {
-            return Err(format!("audio exceeds max_bytes ({})", self.max_bytes));
-        }
+        let bytes = read_bounded_http_bytes(resp, self.max_bytes, "audio").await?;
         Ok(AudioAsset {
-            bytes: bytes.to_vec(),
+            bytes,
             generated: true,
             provenance: self.audio_endpoint.clone(),
         })
@@ -997,17 +1034,33 @@ impl SoundsPipeline {
             .get(canonical_id)?
             .ok_or_else(|| format!("pack '{canonical_id}' not found in FTS5 index"))?;
 
-        let archive_path = if let Some(ref uri) = rec.archive_uri {
+        let Some(ref adir) = self.archive_dir else {
+            return Err("rehydrate_unavailable: no archive configured for pack".into());
+        };
+        let canonical_archive_dir = std::fs::canonicalize(adir)
+            .map_err(|e| format!("rehydrate_unavailable: archive directory invalid: {e}"))?;
+
+        let raw_archive_path = if let Some(ref uri) = rec.archive_uri {
             if let Some(path_str) = uri.strip_prefix("file://") {
                 PathBuf::from(path_str)
             } else {
                 PathBuf::from(uri)
             }
-        } else if let Some(ref adir) = self.archive_dir {
-            adir.join(canonical_id)
         } else {
-            return Err("rehydrate_unavailable: no archive configured for pack".into());
+            adir.join(canonical_id)
         };
+
+        let archive_path = std::fs::canonicalize(&raw_archive_path).map_err(|_| {
+            format!(
+                "rehydrate_unavailable: archive directory '{}' missing",
+                raw_archive_path.display()
+            )
+        })?;
+        if !archive_path.starts_with(&canonical_archive_dir) {
+            return Err(
+                "rehydrate_unavailable: archive path escapes configured archive directory".into(),
+            );
+        }
 
         if !archive_path.is_dir() || !archive_path.join("manifest.json").is_file() {
             return Err(format!(
@@ -2087,6 +2140,9 @@ pub fn validate_and_compact_visual_with_thumb(
 
 /// Fast deterministic edge-saliency focal point estimator (`0.0..=1.0`) for portrait framing.
 pub fn estimate_focal_point_from_bytes(bytes: &[u8]) -> (f32, f32) {
+    if check_image_header_bounds(bytes, "focal point").is_err() {
+        return (0.5, 0.5);
+    }
     let Ok(img) = image::load_from_memory(bytes) else {
         return (0.5, 0.5);
     };
@@ -2397,7 +2453,12 @@ fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
         .flatten()
     {
         let p = entry.path();
-        if p.is_file() {
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|e| format!("stat {}: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink '{}' forbidden in pack directory", p.display()));
+        }
+        if meta.is_file() {
             std::fs::copy(&p, dst.join(entry.file_name()))
                 .map_err(|e| format!("copy {}: {e}", p.display()))?;
         }
@@ -3129,6 +3190,92 @@ mod tests {
             pipeline.pop_ready_event().is_none(),
             "duplicate PackReadyEvent must be deduped"
         );
+    }
+
+    #[tokio::test]
+    async fn archive_rehydrate_symlink_focal_bomb_and_bounded_http_guards() {
+        let dir = tempdir().unwrap();
+        let bomb = encode_png_header_only(20_000, 20_000);
+        assert_eq!(estimate_focal_point_from_bytes(&bomb), (0.5, 0.5));
+
+        #[cfg(unix)]
+        {
+            let src_dir = dir.path().join("src");
+            let dst_dir = dir.path().join("dst");
+            let outside_file = dir.path().join("secret.txt");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::write(&outside_file, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside_file, src_dir.join("leak.txt")).unwrap();
+            let err = copy_dir_files(&src_dir, &dst_dir).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
+
+        // rehydrate_from_archive rejects archive_uri escaping configured archive_dir.
+        let archive_dir = dir.path().join("archive");
+        let escaped_dir = dir.path().join("escaped_pack");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::fs::create_dir_all(&escaped_dir).unwrap();
+        std::fs::write(escaped_dir.join("manifest.json"), "{}").unwrap();
+        let catalog = Arc::new(SoundsCatalog::with_default_packs());
+        let pack_index = Arc::new(PackIndex::open(&dir.path().join("packs.db")).unwrap());
+        pack_index
+            .upsert(&crate::pack_index::PackRecord {
+                canonical_id: "escaped".into(),
+                subject: "escaped".into(),
+                title: "Escaped".into(),
+                aliases_en: "escaped".into(),
+                aliases_he: String::new(),
+                aliases_ru: String::new(),
+                qualifier: String::new(),
+                tags: String::new(),
+                generated: true,
+                pinned: false,
+                size_bytes: 0,
+                last_played_at: 0,
+                local_path: None,
+                thumb_path: None,
+                archive_uri: Some(format!("file://{}", escaped_dir.display())),
+                visual_format: "jpeg".into(),
+                audio_format: "wav".into(),
+                sha256: String::new(),
+            })
+            .unwrap();
+        let pipeline = SoundsPipeline::new(
+            dir.path().join("packs"),
+            Some(archive_dir),
+            PackBudget::default(),
+            Arc::new(FixtureVisualProvider::default()),
+            Arc::new(FixtureAudioProvider::default()),
+            catalog,
+            pack_index,
+            Arc::new(SessionManager::default()),
+            Arc::new(JobRegistry::new()),
+        )
+        .unwrap();
+        let err = pipeline.rehydrate_from_archive("escaped").await.unwrap_err();
+        assert!(err.contains("escapes"), "{err}");
+
+        // BoundedHttpProvider enforces chunked streaming cap even without Content-Length.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let provider = BoundedHttpProvider::new(
+            format!("http://{addr}/v"),
+            format!("http://{addr}/a"),
+            Duration::from_secs(2),
+            16,
+        )
+        .unwrap();
+        let err = provider.fetch_visual("duck", None).await.unwrap_err();
+        assert!(err.contains("exceeds max_bytes"), "{err}");
     }
 }
 

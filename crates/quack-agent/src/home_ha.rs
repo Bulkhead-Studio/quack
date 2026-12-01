@@ -232,6 +232,7 @@ impl HttpHomeAssistantAdapter {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("init HA http client: {e}"))?;
 

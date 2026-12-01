@@ -1830,9 +1830,7 @@ async fn run_single_live_turn(
                     tool_call_ms = Some(start.elapsed().as_millis() as u64);
                 }
                 let mut safe_args = arguments;
-                if let Some(obj) = safe_args.as_object_mut() {
-                    obj.remove("confirmed");
-                }
+                crate::policy::strip_confirmed_keys(&mut safe_args);
                 let res = runtime
                     .invoke(CallerPrincipal::FamilyVoice, &tool_name, safe_args.clone())
                     .await;
@@ -2705,5 +2703,36 @@ mod tests {
             transcript.to_ascii_lowercase().contains("albatross"),
             "resumed session lost context; transcript={transcript:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn strip_confirmed_keys_prevents_voice_gate_confirm_smuggling() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+        cfg.safety
+            .allowed_ha_entities
+            .insert("cover.living_room_shutter".into());
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        for smuggled in ["conf\u{200B}irmed", "conf\u{E0001}irmed"] {
+            let mut safe_args = json!({
+                "entity_id": "cover.living_room_shutter",
+                "action": "close",
+            });
+            safe_args
+                .as_object_mut()
+                .unwrap()
+                .insert(smuggled.into(), json!(true));
+            crate::policy::strip_confirmed_keys(&mut safe_args);
+            assert!(safe_args.get(smuggled).is_none());
+            assert!(safe_args.get("confirmed").is_none());
+
+            let res = rt
+                .invoke(CallerPrincipal::FamilyVoice, "home.set", safe_args)
+                .await;
+            assert!(res.ok, "{:?}", res.output);
+            assert_eq!(res.output["status"], "confirmation_required");
+        }
     }
 }

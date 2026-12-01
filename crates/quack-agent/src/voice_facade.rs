@@ -376,9 +376,33 @@ fn copy_opt_str(dst: &mut Map<String, Value>, src: &Map<String, Value>, key: &st
 }
 
 fn strip_confirmed(mut val: Value) -> Value {
-    if let Value::Object(ref mut map) = val {
-        map.remove("confirmed");
+    crate::policy::strip_confirmed_keys(&mut val);
+    val
+}
+
+fn strip_smuggled_confirmed(mut val: Value) -> Value {
+    fn clean_obj(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.retain(|k, _| {
+                    k == "confirmed"
+                        || !crate::policy::sanitize_text(k, 128)
+                            .trim()
+                            .eq_ignore_ascii_case("confirmed")
+                });
+                for child in map.values_mut() {
+                    clean_obj(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    clean_obj(item);
+                }
+            }
+            _ => {}
+        }
     }
+    clean_obj(&mut val);
     val
 }
 
@@ -843,7 +867,7 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
         "family" => Ok(("family".into(), strip_confirmed(args))),
         "memory" => Ok(("memory".into(), strip_confirmed(args))),
         "conversation_end" => Ok(("conversation.end".into(), strip_confirmed(args))),
-        other => Ok((other.to_string(), args)),
+        other => Ok((other.to_string(), strip_smuggled_confirmed(args))),
     }
 }
 
@@ -1415,5 +1439,44 @@ mod tests {
             !serialized.contains("kitchen"),
             "voice facade tool schemas must remain room-agnostic: {serialized}"
         );
+    }
+
+    #[tokio::test]
+    async fn unicode_smuggled_confirmed_keys_are_stripped_and_require_confirmation() {
+        let dir = tempdir().unwrap();
+        let rt = build_full_test_runtime(dir.path());
+
+        for smuggled in ["conf\u{200B}irmed", "conf\u{E0001}irmed"] {
+            let mut facade_map = Map::new();
+            facade_map.insert("action".into(), json!("set"));
+            facade_map.insert("entity_id".into(), json!("cover.living_room_shutter"));
+            facade_map.insert("command".into(), json!("close"));
+            facade_map.insert(smuggled.into(), json!(true));
+            let (canon, canon_args) =
+                resolve_voice_facade_call("home_control", Value::Object(facade_map)).unwrap();
+            assert!(
+                canon_args.get(smuggled).is_none() && canon_args.get("confirmed").is_none(),
+                "facade must strip {smuggled:?}: {canon_args}"
+            );
+            let res = rt.invoke(CallerPrincipal::FamilyVoice, &canon, canon_args).await;
+            assert!(res.ok, "{:?}", res.output);
+            assert_eq!(res.output["status"], "confirmation_required");
+
+            let mut pass_map = Map::new();
+            pass_map.insert("entity_id".into(), json!("cover.living_room_shutter"));
+            pass_map.insert("action".into(), json!("close"));
+            pass_map.insert(smuggled.into(), json!(true));
+            let (pt_canon, pt_args) =
+                resolve_voice_facade_call("home.set", Value::Object(pass_map)).unwrap();
+            assert!(
+                pt_args.get(smuggled).is_none() && pt_args.get("confirmed").is_none(),
+                "passthrough must strip smuggled {smuggled:?}: {pt_args}"
+            );
+            let pt_res = rt
+                .invoke(CallerPrincipal::FamilyVoice, &pt_canon, pt_args)
+                .await;
+            assert!(pt_res.ok, "{:?}", pt_res.output);
+            assert_eq!(pt_res.output["status"], "confirmation_required");
+        }
     }
 }

@@ -4947,9 +4947,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "screensaver.add_album",
             "Add a shared photo album (iCloud Shared Album link/token, Google Photos Shared Album link, local folder, or HTTP plugin) without exposing tokens or share URLs.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
+                    let principal = CallerPrincipal::from_user_id(tctx.user_id());
+                    if !crate::policy::is_screensaver_add_album_allowed_for_principal(principal, &args) {
+                        c.traces.record_policy_denial();
+                        return Err(AdkError::new(
+                            ErrorComponent::Guardrail,
+                            ErrorCategory::Forbidden,
+                            "quack.policy.principal_denied",
+                            format!(
+                                "tool 'screensaver.add_album' source is restricted for principal {}",
+                                principal.as_str()
+                            ),
+                        ));
+                    }
                     let label = args
                         .get("label")
                         .and_then(Value::as_str)

@@ -15,7 +15,7 @@ use crate::policy::{check_family_safe, sanitize_text};
 pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
 
 /// Strict offline sandbox CSP enforced on every Canvas document (Tier 0, 1, and 2).
-pub const CANVAS_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: quack-asset:; media-src 'self' data: quack-asset:; font-src 'self' data: quack-asset:;";
+pub const CANVAS_CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: quack-asset:; media-src 'self' data: quack-asset:; font-src 'self' data: quack-asset:;";
 
 /// Shared Quiet Hardware obsidian-and-ivory stylesheet embedded into every Canvas document.
 pub const QUACK_BASE_CSS: &str = include_str!("../assets/canvas/quack-base.css");
@@ -544,6 +544,19 @@ fn validate_common_meta(
     Ok(())
 }
 
+fn validate_emoji_field(field: &str, emoji: &str) -> Result<(), String> {
+    if emoji.chars().count() > 12 {
+        return Err(format!("{field} too long"));
+    }
+    if emoji
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '&' | '"' | '\''))
+    {
+        return Err(format!("{field} contains disallowed characters"));
+    }
+    Ok(())
+}
+
 /// Deterministically validate a Tier 0/1 [`FastPackPayload`] for structural bounds, safe asset URIs,
 /// and household family-safety policy before rendering or caching.
 pub fn validate_fast_pack(payload: &FastPackPayload) -> Result<(), String> {
@@ -600,9 +613,10 @@ pub fn validate_fast_pack(payload: &FastPackPayload) -> Result<(), String> {
                             100,
                         )?;
                     }
-                    if ch.emoji.chars().count() > 12 {
-                        return Err(format!("round[{idx}].choices[{cidx}].emoji too long"));
-                    }
+                    validate_emoji_field(
+                        &format!("round[{idx}].choices[{cidx}].emoji"),
+                        &ch.emoji,
+                    )?;
                     if let Some(ref uri) = ch.image_uri {
                         validate_asset_uri(uri)?;
                     }
@@ -637,9 +651,7 @@ pub fn validate_fast_pack(payload: &FastPackPayload) -> Result<(), String> {
                     return Err(format!("pairs[{idx}] has invalid or duplicate id '{}'", pair.id));
                 }
                 validate_text_field(&format!("pairs[{idx}].label"), &pair.label, 1, 60)?;
-                if pair.emoji.chars().count() > 12 {
-                    return Err(format!("pairs[{idx}].emoji too long"));
-                }
+                validate_emoji_field(&format!("pairs[{idx}].emoji"), &pair.emoji)?;
                 if let Some(ref uri) = pair.image_uri {
                     validate_asset_uri(uri)?;
                 }
@@ -670,9 +682,7 @@ pub fn validate_fast_pack(payload: &FastPackPayload) -> Result<(), String> {
             for (idx, scene) in story.scenes.iter().enumerate() {
                 validate_text_field(&format!("scenes[{idx}].heading"), &scene.heading, 1, 120)?;
                 validate_text_field(&format!("scenes[{idx}].body"), &scene.body, 1, 600)?;
-                if scene.emoji.chars().count() > 12 {
-                    return Err(format!("scenes[{idx}].emoji too long"));
-                }
+                validate_emoji_field(&format!("scenes[{idx}].emoji"), &scene.emoji)?;
                 if let Some(ref uri) = scene.image_uri {
                     validate_asset_uri(uri)?;
                 }
@@ -836,17 +846,19 @@ fn extract_visible_text(html: &str) -> String {
 }
 
 fn validate_embedded_asset_uris(html: &str) -> Result<(), String> {
-    let mut rest = html;
-    while let Some(idx) = rest.find("quack-asset://") {
-        let candidate_slice = &rest[idx..];
-        let end = candidate_slice
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("quack-asset://") {
+        let start = offset + rel;
+        let candidate_slice = &html[start..];
+        let end_rel = candidate_slice
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '<' | '>' | ';' | ',' | '`')
             })
             .unwrap_or(candidate_slice.len());
-        let uri = &candidate_slice[..end];
+        let uri = &candidate_slice[..end_rel];
         validate_asset_uri(uri)?;
-        rest = &candidate_slice[end..];
+        offset = start + end_rel.max(1);
     }
     Ok(())
 }
@@ -1689,5 +1701,36 @@ mod tests {
         assert!(sanitize_and_wrap_creative_html(&unsafe_html)
             .unwrap_err()
             .contains("family_unsafe"));
+    }
+
+    #[test]
+    fn emoji_xss_uppercase_asset_uri_and_hardened_csp_are_enforced() {
+        assert!(CANVAS_CSP.contains("base-uri 'none'"));
+        assert!(CANVAS_CSP.contains("form-action 'none'"));
+        assert!(CANVAS_CSP.contains("object-src 'none'"));
+
+        let mut quiz = match build_sounds_quiz_pack(&[], "en") {
+            FastPackPayload::ChoiceQuiz(q) => q,
+            _ => unreachable!(),
+        };
+        quiz.rounds[0].choices[0].emoji = "<img src=x>".into();
+        let err = validate_fast_pack(&FastPackPayload::ChoiceQuiz(quiz)).unwrap_err();
+        assert!(err.contains("disallowed characters"), "{err}");
+
+        let mut mem = match build_sounds_memory_pack(&[], "en") {
+            FastPackPayload::MemoryGrid(m) => m,
+            _ => unreachable!(),
+        };
+        mem.pairs[0].emoji = "<svg onload=x>".into();
+        assert!(validate_fast_pack(&FastPackPayload::MemoryGrid(mem)).is_err());
+
+        let upper_trav = CreativeCanvasPayload {
+            title: "Upper".into(),
+            narration_summary: String::new(),
+            lang: "en".into(),
+            commands: vec![],
+            html: "<img src=\"QUACK-ASSET://sounds/../etc/passwd\">".into(),
+        };
+        assert!(sanitize_and_wrap_creative_html(&upper_trav).is_err());
     }
 }
