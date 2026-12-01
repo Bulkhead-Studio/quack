@@ -38,7 +38,9 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         capture = client.call("qa.screenshot", annotate=False, include_base64=True)
         assert capture["snapshot"]["silent_lease_active"], "pixel check requires a silent QA lease"
         with Image.open(BytesIO(base64.b64decode(capture["png_base64"]))) as png:
-            bounds = (36, 324, 764, 950) if portrait else (36, 32, 250, 620)
+            # Inspect the Clock stage below the docked 76px top voice bar (whose left cyan
+            # waveform occupies y=24..52 in landscape).
+            bounds = (36, 324, 764, 950) if portrait else (36, 84, 250, 620)
             _, saturation, value = png.crop(bounds).convert("HSV").split()
             strong = saturation.point(lambda n: 255 if n >= 128 else 0)
             bright = value.point(lambda n: 255 if n >= 68 else 0)
@@ -110,7 +112,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             idle = bright_color_pixels(portrait)
             grab(f"09-voice-stage-before-{orientation}", annotate=False, expected_size=size)
             client.call("qa.voice", step="start")
-            client.call("qa.wait_for", page="home", state="listening", timeout_ms=3000)
+            client.call("qa.wait_for", page="home", state="listening", settled=True, timeout_ms=3000)
             grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
             compact = bright_color_pixels(portrait)
             tap("Read thread")
