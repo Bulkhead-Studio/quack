@@ -1888,8 +1888,10 @@ fn collect_google_entries_from_value(
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0);
-                let taken_at_epoch =
-                    extract_creation_epoch_from_slice(&arr[2..arr.len().min(6)]);
+                let taken_at_epoch = arr
+                    .get(2..arr.len().min(6))
+                    .map(extract_creation_epoch_from_slice)
+                    .unwrap_or(0);
                 if seen_guids.insert(uid.to_string()) && seen_paths.insert(url_path) {
                     out.push(GoogleSharedPhotoEntry {
                         guid: uid.to_string(),
@@ -1924,8 +1926,10 @@ fn collect_google_entries_from_value(
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0);
-                let taken_at_epoch =
-                    extract_creation_epoch_from_slice(&arr[1..arr.len().min(6)]);
+                let taken_at_epoch = arr
+                    .get(1..arr.len().min(6))
+                    .map(extract_creation_epoch_from_slice)
+                    .unwrap_or(0);
                 if seen_guids.insert(guid.clone()) && seen_paths.insert(url_path) {
                     out.push(GoogleSharedPhotoEntry {
                         guid,
@@ -1958,8 +1962,10 @@ fn collect_google_entries_from_value(
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0);
-                let taken_at_epoch =
-                    extract_creation_epoch_from_slice(&arr[3..arr.len().min(7)]);
+                let taken_at_epoch = arr
+                    .get(3..arr.len().min(7))
+                    .map(extract_creation_epoch_from_slice)
+                    .unwrap_or(0);
                 if seen_guids.insert(guid.clone()) && seen_paths.insert(url_path) {
                     out.push(GoogleSharedPhotoEntry {
                         guid,
@@ -1988,17 +1994,28 @@ fn collect_google_entries_from_value(
 
 /// Pure-Rust `AF_initDataCallback` / embedded JSON parser for Google Photos Shared Album HTML.
 pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry> {
+    const MAX_AF_CALLBACK_BLOCKS: usize = 64;
+    const MAX_FALLBACK_ARRAY_PROBES: usize = 128;
+    const MAX_PARSE_SCAN_BYTES: usize = MAX_MANIFEST_BYTES * 2;
+
     let mut entries = Vec::new();
     let mut seen_guids = HashSet::new();
     let mut seen_paths = HashSet::new();
 
     // 1. Primary path: scan AF_initDataCallback(...) blocks and parse their `data:` JSON payloads.
     let mut search_from = 0usize;
+    let mut callback_blocks = 0usize;
+    let mut bytes_scanned = 0usize;
     while let Some(rel) = html[search_from..].find("AF_initDataCallback(") {
+        callback_blocks += 1;
+        if callback_blocks > MAX_AF_CALLBACK_BLOCKS || bytes_scanned > MAX_PARSE_SCAN_BYTES {
+            break;
+        }
         let block_start = search_from + rel + "AF_initDataCallback(".len();
         let tail = &html[block_start..];
         let mut cursor = 0usize;
         let mut parsed_block = false;
+        let mut next_search_from = block_start;
         while let Some(data_rel) = tail[cursor..].find("data") {
             let after_key = &tail[cursor + data_rel + 4..];
             let trimmed_key = after_key.trim_start_matches(['"', '\'']).trim_start();
@@ -2010,46 +2027,72 @@ pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry>
                 {
                     rhs = fn_rest[ret_pos + "return".len()..].trim_start();
                 }
-                if let Some(json_slice) = extract_balanced_json_slice(rhs)
-                    && let Ok(val) = serde_json::from_str::<Value>(json_slice)
-                {
+                if rhs.starts_with('[') || rhs.starts_with('{') {
+                    if let Some(json_slice) = extract_balanced_json_slice(rhs) {
+                        bytes_scanned = bytes_scanned.saturating_add(json_slice.len());
+                        if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+                            collect_google_entries_from_value(
+                                &val,
+                                &mut seen_guids,
+                                &mut seen_paths,
+                                &mut entries,
+                            );
+                            parsed_block = true;
+                            let offset = (json_slice.as_ptr() as usize)
+                                .saturating_sub(html.as_ptr() as usize);
+                            next_search_from =
+                                offset.saturating_add(json_slice.len()).max(block_start);
+                            break;
+                        }
+                    } else {
+                        bytes_scanned = bytes_scanned.saturating_add(rhs.len());
+                        break;
+                    }
+                }
+            }
+            cursor += data_rel + 4;
+            if cursor > 512 || bytes_scanned > MAX_PARSE_SCAN_BYTES {
+                break;
+            }
+        }
+        if !parsed_block
+            && bytes_scanned <= MAX_PARSE_SCAN_BYTES
+            && let Some(arr_pos) = tail.find('[')
+            && arr_pos < 256
+        {
+            let slice = &tail[arr_pos..];
+            if let Some(json_slice) = extract_balanced_json_slice(slice) {
+                bytes_scanned = bytes_scanned.saturating_add(json_slice.len());
+                if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
                     collect_google_entries_from_value(
                         &val,
                         &mut seen_guids,
                         &mut seen_paths,
                         &mut entries,
                     );
-                    parsed_block = true;
-                    break;
+                    next_search_from =
+                        block_start.saturating_add(arr_pos).saturating_add(json_slice.len());
                 }
-            }
-            cursor += data_rel + 4;
-            if cursor > 512 {
-                break;
+            } else {
+                bytes_scanned = bytes_scanned.saturating_add(slice.len());
             }
         }
-        if !parsed_block
-            && let Some(arr_pos) = tail.find('[')
-            && arr_pos < 256
-            && let Some(json_slice) = extract_balanced_json_slice(&tail[arr_pos..])
-            && let Ok(val) = serde_json::from_str::<Value>(json_slice)
-        {
-            collect_google_entries_from_value(
-                &val,
-                &mut seen_guids,
-                &mut seen_paths,
-                &mut entries,
-            );
-        }
-        search_from = block_start;
+        search_from = next_search_from;
     }
 
     // 2. Fallback: scan embedded top-level JSON arrays if no AF_initDataCallback entries matched.
     if entries.is_empty() {
         let mut idx = 0usize;
+        let mut probes = 0usize;
+        let mut fallback_scanned = 0usize;
         while let Some(rel) = html[idx..].find('[') {
+            probes += 1;
+            if probes > MAX_FALLBACK_ARRAY_PROBES || fallback_scanned > MAX_PARSE_SCAN_BYTES {
+                break;
+            }
             let pos = idx + rel;
             if let Some(json_slice) = extract_balanced_json_slice(&html[pos..]) {
+                fallback_scanned = fallback_scanned.saturating_add(json_slice.len());
                 if (json_slice.contains("googleusercontent.com")
                     || json_slice.contains("/pw/")
                     || json_slice.contains("/p/"))
@@ -2064,7 +2107,8 @@ pub fn parse_google_photos_share_html(html: &str) -> Vec<GoogleSharedPhotoEntry>
                 }
                 idx = pos + json_slice.len();
             } else {
-                idx = pos + 1;
+                // Unclosed bracket to EOF: stop scanning remaining tails to avoid O(N^2) CPU DoS.
+                break;
             }
         }
     }
@@ -2344,9 +2388,11 @@ impl PhotoProvider for GooglePhotosSharedAlbumProvider {
         let bytes = html_bytes.ok_or_else(|| {
             ScreensaverError::Network("google photos share did not produce response body".into())
         })?;
-        let html = String::from_utf8_lossy(&bytes);
+        let html = String::from_utf8_lossy(&bytes).into_owned();
         let album_name = extract_og_title(&html).unwrap_or_else(|| self.label.clone());
-        let parsed_entries = parse_google_photos_share_html(&html);
+        let parsed_entries = tokio::task::spawn_blocking(move || parse_google_photos_share_html(&html))
+            .await
+            .map_err(|e| ScreensaverError::Network(format!("google photos html parser worker: {e}")))?;
 
         let mut assets = Vec::with_capacity(parsed_entries.len());
         let mut seen_guids = HashSet::new();
@@ -2716,6 +2762,14 @@ fn same_http_origin(a: &Url, b: &Url) -> bool {
 }
 
 fn validate_plugin_url(url: &Url, allow_loopback: bool) -> Result<(), ScreensaverError> {
+    if url.as_str().contains("${")
+        || url.as_str().contains("$%7B")
+        || url.as_str().contains("$%7b")
+    {
+        return Err(ScreensaverError::InvalidSource(
+            "environment variable placeholders are forbidden in URLs".into(),
+        ));
+    }
     let policy = crate::security::SsrfPolicy {
         scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
         allow_loopback,
@@ -2723,8 +2777,8 @@ fn validate_plugin_url(url: &Url, allow_loopback: bool) -> Result<(), Screensave
         allow_cgnat: true,
         allow_query_or_fragment: true,
         block_local_tld: false,
-        block_internal_tld: false,
-        block_env_placeholders: false,
+        block_internal_tld: true,
+        block_env_placeholders: true,
     };
     crate::security::validate_parsed_ssrf_url(url, policy)
         .map_err(|e| ScreensaverError::InvalidSource(e.to_string()))
@@ -2765,6 +2819,11 @@ impl HttpPluginPhotoProvider {
         priority: u32,
     ) -> Result<Self, ScreensaverError> {
         let ep = endpoint.into();
+        if ep.contains("${") {
+            return Err(ScreensaverError::InvalidSource(
+                "environment variable placeholders are forbidden in URLs".into(),
+            ));
+        }
         let url = Url::parse(ep.trim())
             .map_err(|_| ScreensaverError::InvalidSource("invalid http plugin endpoint".into()))?;
         validate_plugin_url(&url, true)?;
@@ -2822,7 +2881,7 @@ impl PhotoProvider for HttpPluginPhotoProvider {
         let resp = req
             .send()
             .await
-            .map_err(|e| ScreensaverError::Network(format!("plugin manifest request: {e}")))?;
+            .map_err(|e| ScreensaverError::Network(format!("plugin manifest request: {}", e.without_url())))?;
         if !resp.status().is_success() {
             return Err(ScreensaverError::Network(format!(
                 "plugin manifest HTTP {}",
@@ -2891,6 +2950,11 @@ impl PhotoProvider for HttpPluginPhotoProvider {
             .plugin_url
             .as_deref()
             .ok_or_else(|| ScreensaverError::InvalidSource("plugin asset missing url".into()))?;
+        if raw_url.contains("${") {
+            return Err(ScreensaverError::InvalidSource(
+                "environment variable placeholders are forbidden in URLs".into(),
+            ));
+        }
         let url = Url::parse(raw_url)
             .map_err(|_| ScreensaverError::InvalidSource("invalid plugin asset url".into()))?;
         validate_plugin_url(&url, endpoint_is_loopback)?;
@@ -2902,7 +2966,7 @@ impl PhotoProvider for HttpPluginPhotoProvider {
         let resp = req
             .send()
             .await
-            .map_err(|e| ScreensaverError::Network(format!("plugin asset request: {e}")))?;
+            .map_err(|e| ScreensaverError::Network(format!("plugin asset request: {}", e.without_url())))?;
         if !resp.status().is_success() {
             return Err(ScreensaverError::Network(format!(
                 "plugin asset HTTP {}",
@@ -6763,23 +6827,8 @@ fn save_dynamic_albums(
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| ScreensaverError::Storage(format!("serialize dynamic albums: {e}")))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| ScreensaverError::Storage(format!("write tmp album store: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| ScreensaverError::Storage(format!("chmod 0600 tmp album store: {e}")))?;
-    }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| ScreensaverError::Storage(format!("rename album store: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| ScreensaverError::Storage(format!("chmod 0600 album store: {e}")))?;
-    }
+    crate::backup::write_file_atomic_durable(path, &bytes, 0o600)
+        .map_err(|e| ScreensaverError::Storage(format!("write album store: {e}")))?;
     Ok(())
 }
 
@@ -9159,5 +9208,64 @@ mod tests {
         assert!(ok_ic_html.contains("iCloud Locale Album"));
 
         gp_server.abort();
+    }
+
+    #[test]
+    fn google_photos_html_parser_handles_short_shape_2b_arrays_without_panic() {
+        let html_len1 = r#"<script>AF_initDataCallback({key: 'ds:1', data: [["https://lh3.googleusercontent.com/pw/ABC_LEN1"]]});</script>"#;
+        let e1 = parse_google_photos_share_html(html_len1);
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1[0].base_url, "https://lh3.googleusercontent.com/pw/ABC_LEN1");
+        assert_eq!(e1[0].taken_at_epoch, 0);
+
+        let html_len2 = r#"<script>AF_initDataCallback({key: 'ds:1', data: [["https://lh3.googleusercontent.com/pw/ABC_LEN2", 1200]]});</script>"#;
+        let e2 = parse_google_photos_share_html(html_len2);
+        assert_eq!(e2.len(), 1);
+        assert_eq!(e2[0].width, 1200);
+        assert_eq!(e2[0].height, 0);
+        assert_eq!(e2[0].taken_at_epoch, 0);
+    }
+
+    #[test]
+    fn google_photos_html_parser_bounds_unbalanced_brackets_in_linear_time() {
+        let payload = "[".repeat(512 * 1024);
+        let started = std::time::Instant::now();
+        let entries = parse_google_photos_share_html(&payload);
+        let elapsed = started.elapsed();
+        assert!(entries.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "unbalanced brackets took {elapsed:?}, expected < 100ms"
+        );
+    }
+
+    #[test]
+    fn validate_plugin_url_blocks_internal_metadata_and_env_placeholders() {
+        let metadata_url = Url::parse("http://metadata.google.internal/computeMetadata/v1/").unwrap();
+        assert!(validate_plugin_url(&metadata_url, true).is_err());
+
+        let placeholder_url = Url::parse("https://photos.example.com/${SECRET}").unwrap();
+        assert!(validate_plugin_url(&placeholder_url, true).is_err());
+
+        assert!(
+            HttpPluginPhotoProvider::new(
+                "p1",
+                "Plugin",
+                "https://photos.example.com/${SECRET}",
+                None,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            HttpPluginPhotoProvider::new(
+                "p2",
+                "Plugin",
+                "http://metadata.google.internal/",
+                None,
+                1,
+            )
+            .is_err()
+        );
     }
 }

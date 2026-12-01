@@ -63,6 +63,7 @@ const MAX_SYNC_SOUND_PACKS: usize = 128;
 const MAX_SYNC_PACK_FILES: usize = 32;
 const MAX_SYNC_PACK_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SYNC_PACK_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_SYNC_SESSION_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SYNC_PACK_REL_DEPTH: usize = 3;
 const MAX_NOTE_CHARS: usize = 140;
 const DEFAULT_NOTE_TTL_HOURS: u64 = 24;
@@ -1887,7 +1888,7 @@ impl FamilyLinkService {
         let events_synced = if capabilities.share_events {
             let mut sanitized_events = Vec::new();
             let mut seen_ids = HashSet::new();
-            for ev in feed.events {
+            for ev in feed.events.into_iter().take(256) {
                 if validate_event_date(ev.month, ev.day, ev.year, ev.recurring_yearly).is_err() {
                     continue;
                 }
@@ -1956,7 +1957,7 @@ impl FamilyLinkService {
             }
 
             let mut expected_files = HashSet::new();
-            for item in feed.shared_photos {
+            for item in feed.shared_photos.into_iter().take(500) {
                 if !is_sha256_hex(&item.sha256) {
                     continue;
                 }
@@ -2442,8 +2443,12 @@ impl FamilyLinkService {
         let mut packs_installed = Vec::new();
         let mut packs_skipped_existing = Vec::new();
         let mut packs_rejected = Vec::new();
+        let mut session_bytes_downloaded = 0u64;
 
         for entry in catalog.packs.into_iter().take(MAX_SYNC_SOUND_PACKS) {
+            if session_bytes_downloaded >= MAX_SYNC_SESSION_BYTES {
+                break;
+            }
             let clean_id = match validate_sound_pack_id(&entry.pack_id) {
                 Ok(id) => id,
                 Err(_) => {
@@ -2488,6 +2493,13 @@ impl FamilyLinkService {
             let mut download_ok = true;
             let file_endpoint = format!("{base_url}/api/link/sound-pack-file");
             for file in &validated_files {
+                if !is_allowed_synced_pack_rel_path(&file.rel_path)
+                    || session_bytes_downloaded.saturating_add(file.size_bytes)
+                        > MAX_SYNC_SESSION_BYTES
+                {
+                    download_ok = false;
+                    break;
+                }
                 let file_resp = match self
                     .http
                     .get(&file_endpoint)
@@ -2516,7 +2528,18 @@ impl FamilyLinkService {
                         break;
                     }
                 };
-                if bytes.len() as u64 != file.size_bytes || sha256_hex(&bytes) != file.sha256 {
+                session_bytes_downloaded =
+                    session_bytes_downloaded.saturating_add(bytes.len() as u64);
+                if session_bytes_downloaded > MAX_SYNC_SESSION_BYTES
+                    || bytes.len() as u64 != file.size_bytes
+                    || sha256_hex(&bytes) != file.sha256
+                {
+                    download_ok = false;
+                    break;
+                }
+                if is_synced_pack_image_path(&file.rel_path)
+                    && crate::screensaver::validate_image_dimensions(&bytes).is_err()
+                {
                     download_ok = false;
                     break;
                 }
@@ -2535,12 +2558,12 @@ impl FamilyLinkService {
                 continue;
             }
 
-            // Verify downloaded manifest genuinely declares `generated = true` and passes full
-            // Sound Pack on-disk containment & asset validation before exposing in `packs_dir`.
+            // Verify downloaded manifest genuinely declares `generated = true`, matches `clean_id`
+            // (preventing pack shadowing of stock packs), and passes asset validation.
             let manifest_generated = matches!(read_generated_pack_title(&stage_canon), Ok(Some(_)));
             let pack_valid = manifest_generated
                 && SoundPackEntry::from_pack_dir(&stage_canon)
-                    .map(|e| e.generated)
+                    .map(|e| e.generated && e.id == clean_id)
                     .unwrap_or(false);
             if !pack_valid {
                 packs_rejected.push(clean_id);
@@ -2885,6 +2908,33 @@ fn compute_pack_bundle_sha256(files: &[GeneratedSoundPackFile]) -> String {
     out
 }
 
+fn is_synced_pack_image_path(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp"
+            )
+        })
+}
+
+fn is_allowed_synced_pack_rel_path(rel_path: &str) -> bool {
+    if rel_path == "pack.toml" || rel_path == "manifest.json" {
+        return true;
+    }
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "wav" | "ogg" | "opus"
+            )
+        })
+}
+
 fn validate_catalog_sound_pack(
     entry: &GeneratedSoundPackEntry,
 ) -> Result<Vec<GeneratedSoundPackFile>, String> {
@@ -2904,6 +2954,9 @@ fn validate_catalog_sound_pack(
     let mut validated = Vec::with_capacity(entry.files.len());
     for file in &entry.files {
         let rel_path = validate_sound_pack_rel_path(&file.rel_path)?;
+        if !is_allowed_synced_pack_rel_path(&rel_path) {
+            return Err(format!("disallowed file extension in pack catalog: {rel_path}"));
+        }
         if !seen.insert(rel_path.clone()) {
             return Err(format!("duplicate file in pack catalog: {rel_path}"));
         }
@@ -3128,13 +3181,13 @@ fn validate_peer_url(
     };
     let policy = crate::security::SsrfPolicy {
         scheme,
-        allow_loopback: true,
+        allow_loopback: allow_loopback_http_for_tests,
         allow_private_lan: true,
         allow_cgnat: true,
         allow_query_or_fragment: false,
         block_local_tld: false,
-        block_internal_tld: false,
-        block_env_placeholders: false,
+        block_internal_tld: true,
+        block_env_placeholders: true,
     };
     crate::security::validate_ssrf_url(raw, policy).map_err(|e| e.to_string())
 }
@@ -3507,6 +3560,8 @@ mod tests {
             "https://[ff02::1]:8787",
             "https://peer.example.home?token=abc",
             "https://peer.example.home\n",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://peer.example.home/${SECRET}",
         ] {
             assert!(
                 validate_peer_url(bad, LinkScope::SameHome, true).is_err(),
@@ -3517,6 +3572,10 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+        assert!(
+            validate_peer_url("http://127.0.0.1:8787", LinkScope::SameHome, false).is_err(),
+            "loopback must be blocked when allow_loopback_http_for_tests is false"
+        );
 
         // FamilyHome hard-blocks sync_focus = true in update_peer.
         let inv = svc.create_invite(LinkScope::FamilyHome, Some(300), None).unwrap();
@@ -3858,7 +3917,12 @@ mod tests {
     fn write_test_sound_pack(packs_dir: &Path, id: &str, generated: bool) {
         let dir = packs_dir.join(id);
         fs::create_dir_all(dir.join("takes")).unwrap();
-        fs::write(dir.join("visual.jpg"), b"\xff\xd8\xff\xe0test-jpeg-bytes").unwrap();
+        let mut jpeg_bytes = Vec::new();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([120, 140, 160]));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 80)
+            .encode(img.as_raw(), 16, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(dir.join("visual.jpg"), jpeg_bytes).unwrap();
         fs::write(dir.join("takes/take1.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
         let manifest = format!(
             "schema_version = 2\nid = \"{id}\"\nsubject = \"{id}\"\ntitle = \"Test {id}\"\ngenerated = {generated}\n\n[[images]]\nid = \"{id}-img-1\"\npath = \"visual.jpg\"\ngenerated = {generated}\n\n[[takes]]\nid = \"{id}-take-1\"\npath = \"takes/take1.wav\"\ngenerated = {generated}\n"
@@ -3892,6 +3956,7 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum MockPackFault {
+        None,
         CorruptAudioBytes,
         InjectTraversalCatalog,
     }
@@ -4209,5 +4274,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(fam_err.contains("same_home"));
+    }
+
+    #[tokio::test]
+    async fn same_home_sound_pack_sync_rejects_unsafe_extension_and_shadowing_id() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let packs_a = dir_a.path().join("packs");
+        let packs_b = dir_b.path().join("packs");
+
+        // 1. Pack containing an unsafe `.sh` file.
+        write_test_sound_pack(&packs_a, "script-pack", true);
+        fs::write(packs_a.join("script-pack/payload.sh"), b"#!/bin/sh\necho pwn\n").unwrap();
+
+        // 2. Pack whose `pack.toml` declares `id = "duck"` inside directory `shadow-pack`.
+        write_test_sound_pack(&packs_a, "shadow-pack", true);
+        let shadow_toml = fs::read_to_string(packs_a.join("shadow-pack/pack.toml"))
+            .unwrap()
+            .replace("id = \"shadow-pack\"", "id = \"duck\"");
+        fs::write(packs_a.join("shadow-pack/pack.toml"), shadow_toml).unwrap();
+
+        let svc_a = std::sync::Arc::new(FamilyLinkService::new(
+            dir_a.path().to_path_buf(),
+            "Kitchen".into(),
+            true,
+        ));
+        let svc_b = FamilyLinkService::new(dir_b.path().to_path_buf(), "Bedroom".into(), true);
+
+        let (url, server) = spawn_mock_sound_pack_peer(
+            std::sync::Arc::clone(&svc_a),
+            packs_a.clone(),
+            MockPackFault::None,
+        )
+        .await;
+        let peer_id = link_local_test_peers(&svc_a, &svc_b, &url, LinkScope::SameHome);
+
+        let report = svc_b
+            .sync_generated_sound_packs_from_peer(&peer_id, &packs_b)
+            .await
+            .unwrap();
+        assert!(report.packs_installed.is_empty());
+        assert!(report.packs_rejected.contains(&"script-pack".to_string()));
+        assert!(report.packs_rejected.contains(&"shadow-pack".to_string()));
+        assert!(!packs_b.join("script-pack").exists());
+        assert!(!packs_b.join("shadow-pack").exists());
+        assert!(!packs_b.join("duck").exists());
+
+        server.abort();
     }
 }

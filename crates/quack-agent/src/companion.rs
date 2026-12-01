@@ -295,6 +295,7 @@ struct CompanionState {
     oauth_pending: Mutex<Vec<OAuthPendingEntry>>,
     auth_file_lock: Mutex<()>,
     photos_lock: AsyncMutex<()>,
+    backup_op_sem: Arc<Semaphore>,
 }
 
 /// Handle to a running Local Web Companion server.
@@ -443,6 +444,7 @@ pub async fn start_companion_server(
         oauth_pending: Mutex::new(Vec::new()),
         auth_file_lock: Mutex::new(()),
         photos_lock: AsyncMutex::new(()),
+        backup_op_sem: Arc::new(Semaphore::new(1)),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -736,6 +738,15 @@ impl CompanionState {
     }
 }
 
+struct ParsedHead {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    content_length: Option<usize>,
+    chunked: bool,
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
@@ -752,17 +763,15 @@ enum ReadRequestError {
     Io,
 }
 
-async fn handle_connection(
-    state: Arc<CompanionState>,
-    mut stream: TcpStream,
-    peer: SocketAddr,
+async fn write_read_request_error(
+    stream: &mut TcpStream,
+    err: ReadRequestError,
 ) -> std::io::Result<()> {
-    let parsed = match read_http_request(&mut stream).await {
-        Ok(req) => req,
-        Err(ReadRequestError::Empty) | Err(ReadRequestError::Io) => return Ok(()),
-        Err(ReadRequestError::HeadersTooLarge) => {
-            return write_simple_response(
-                &mut stream,
+    match err {
+        ReadRequestError::Empty | ReadRequestError::Io => Ok(()),
+        ReadRequestError::HeadersTooLarge => {
+            write_simple_response(
+                stream,
                 "431 Request Header Fields Too Large",
                 "application/json",
                 b"{\"error\":\"request headers too large\"}",
@@ -770,11 +779,11 @@ async fn handle_connection(
                 false,
                 None,
             )
-            .await;
+            .await
         }
-        Err(ReadRequestError::PayloadTooLarge) => {
-            return write_simple_response(
-                &mut stream,
+        ReadRequestError::PayloadTooLarge => {
+            write_simple_response(
+                stream,
                 "413 Payload Too Large",
                 "application/json",
                 b"{\"error\":\"payload too large\"}",
@@ -782,12 +791,12 @@ async fn handle_connection(
                 false,
                 None,
             )
-            .await;
+            .await
         }
-        Err(ReadRequestError::BadRequest(msg)) => {
+        ReadRequestError::BadRequest(msg) => {
             let body = json!({ "error": msg }).to_string();
-            return write_simple_response(
-                &mut stream,
+            write_simple_response(
+                stream,
                 "400 Bad Request",
                 "application/json",
                 body.as_bytes(),
@@ -795,42 +804,141 @@ async fn handle_connection(
                 false,
                 None,
             )
-            .await;
+            .await
+        }
+    }
+}
+
+async fn handle_connection(
+    state: Arc<CompanionState>,
+    stream: TcpStream,
+    peer: SocketAddr,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let head = match read_http_head(&mut reader).await {
+        Ok(h) => h,
+        Err(err) => {
+            let mut stream = reader.into_inner();
+            return write_read_request_error(&mut stream, err).await;
         }
     };
 
     // Host header check (fail closed on missing, duplicate, or untrusted host).
-    let hosts: Vec<&str> = parsed
+    let hosts: Vec<&str> = head
         .headers
         .iter()
         .filter(|(k, _)| k == "host")
         .map(|(_, v)| v.as_str())
         .collect();
     if hosts.len() != 1 {
+        let mut stream = reader.into_inner();
         return write_json_error(&mut stream, "403 Forbidden", "missing or duplicate Host header", true).await;
     }
     let host_header = hosts[0];
     if !is_allowed_host_header(host_header, &state.mdns_host) {
+        let mut stream = reader.into_inner();
         return write_json_error(&mut stream, "403 Forbidden", "untrusted Host header", true).await;
     }
 
-    let is_api = parsed.path.starts_with("/api/");
-    if is_api || parsed.path == QR_LINK_PATH {
-        let origins: Vec<&str> = parsed
+    let is_api = head.path.starts_with("/api/");
+    if is_api || head.path == QR_LINK_PATH {
+        let origins: Vec<&str> = head
             .headers
             .iter()
             .filter(|(k, _)| k == "origin")
             .map(|(_, v)| v.as_str())
             .collect();
         if origins.len() > 1 {
+            let mut stream = reader.into_inner();
             return write_json_error(&mut stream, "403 Forbidden", "duplicate Origin header", true).await;
         }
         if let Some(&origin) = origins.first()
-            && !origin_matches_request(origin, host_header, &parsed.headers, peer)
+            && !origin_matches_request(origin, host_header, &head.headers, peer)
         {
+            let mut stream = reader.into_inner();
             return write_json_error(&mut stream, "403 Forbidden", "Origin does not match Host", true).await;
         }
     }
+
+    // Pre-body authentication gate: reject unauthenticated /api/* requests BEFORE reading or
+    // allocating any request body bytes.
+    let is_public_api = matches!(
+        (head.method.as_str(), head.path.as_str()),
+        ("GET", "/api/info")
+            | ("POST", "/api/pair/claim")
+            | ("POST", "/api/pair/request")
+            | ("GET", "/api/pair/status")
+            | ("POST", "/api/link/accept")
+    );
+    let is_peer_route = matches!(
+        (head.method.as_str(), head.path.as_str()),
+        ("GET", "/api/link/feed")
+            | ("GET", "/api/link/photo")
+            | ("POST", "/api/link/note")
+            | ("POST", "/api/link/focus")
+    );
+    if is_api && !is_public_api {
+        if is_peer_route {
+            if authenticate_peer_headers(&state, &head.headers).is_none() {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "peer authentication required",
+                    true,
+                )
+                .await;
+            }
+        } else if head.method == "GET" && head.path == "/api/backup/latest" {
+            let device_ok = extract_auth_token(&head.headers)
+                .as_deref()
+                .is_some_and(|tok| state.authenticate_token(tok).is_some());
+            let pull_ok = !device_ok
+                && extract_bearer_token(&head.headers).is_some_and(|tok| {
+                    !tok.bytes().any(|b| b.is_ascii_control())
+                        && backup::verify_pull_token(&state.config.state_dir, &tok)
+                });
+            if !device_ok && !pull_ok {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "authentication required",
+                    true,
+                )
+                .await;
+            }
+        } else if extract_auth_token(&head.headers)
+            .as_deref()
+            .and_then(|tok| state.authenticate_token(tok))
+            .is_none()
+        {
+            let mut stream = reader.into_inner();
+            return write_json_error(
+                &mut stream,
+                "401 Unauthorized",
+                "authentication required",
+                true,
+            )
+            .await;
+        }
+    }
+
+    let body = match read_http_body(&mut reader, &head).await {
+        Ok(b) => b,
+        Err(err) => {
+            let mut stream = reader.into_inner();
+            return write_read_request_error(&mut stream, err).await;
+        }
+    };
+    let mut stream = reader.into_inner();
+    let parsed = ParsedRequest {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        headers: head.headers,
+        body,
+    };
 
     let resp = dispatch_request(&state, &parsed, peer).await;
     let write_timeout = if resp.body.len() > MAX_UPLOAD_BODY {
@@ -855,8 +963,7 @@ async fn handle_connection(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, ReadRequestError> {
-    let mut reader = BufReader::new(stream);
+async fn read_http_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedHead, ReadRequestError> {
     let mut total_header_bytes = 0usize;
 
     let mut req_line = String::new();
@@ -968,13 +1075,27 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
         return Err(ReadRequestError::BadRequest("both Transfer-Encoding and Content-Length"));
     }
 
-    let is_photo_upload = method == "POST" && path == "/api/photos/upload";
-    let is_backup_restore = method == "POST" && path == "/api/backup/restore";
+    Ok(ParsedHead {
+        method,
+        path,
+        query,
+        headers,
+        content_length: content_lengths.first().copied(),
+        chunked,
+    })
+}
+
+async fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedHead,
+) -> Result<Vec<u8>, ReadRequestError> {
+    let is_photo_upload = head.method == "POST" && head.path == "/api/photos/upload";
+    let is_backup_restore = head.method == "POST" && head.path == "/api/backup/restore";
     let max_body = if is_backup_restore {
         MAX_BACKUP_RESTORE_BODY
     } else if is_photo_upload {
         MAX_UPLOAD_BODY
-    } else if path == QR_LINK_PATH {
+    } else if head.path == QR_LINK_PATH {
         QR_LINK_MAX_BODY_BYTES
     } else {
         MAX_JSON_BODY
@@ -988,8 +1109,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
     };
 
     let mut body = Vec::new();
-    if chunked {
+    if head.chunked {
         tokio::time::timeout(io_timeout, async {
+            let mut buf = [0u8; 64 * 1024];
             loop {
                 let mut size_line = String::new();
                 let n = reader
@@ -1005,22 +1127,28 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
                     .next()
                     .unwrap_or("")
                     .trim();
-                let chunk_len = usize::from_str_radix(size_hex, 16)
+                let mut remaining_chunk = usize::from_str_radix(size_hex, 16)
                     .map_err(|_| ReadRequestError::BadRequest("invalid chunk hex size"))?;
-                if chunk_len == 0 {
+                if remaining_chunk == 0 {
                     let mut trailer = String::new();
                     let _ = reader.read_line_bounded(&mut trailer, 128).await;
                     break;
                 }
-                if body.len().saturating_add(chunk_len) > max_body {
+                if body.len().saturating_add(remaining_chunk) > max_body {
                     return Err(ReadRequestError::PayloadTooLarge);
                 }
-                let start = body.len();
-                body.resize(start + chunk_len, 0);
-                reader
-                    .read_exact(&mut body[start..])
-                    .await
-                    .map_err(|_| ReadRequestError::Io)?;
+                while remaining_chunk > 0 {
+                    let to_read = remaining_chunk.min(buf.len());
+                    reader
+                        .read_exact(&mut buf[..to_read])
+                        .await
+                        .map_err(|_| ReadRequestError::Io)?;
+                    if body.len().saturating_add(to_read) > max_body {
+                        return Err(ReadRequestError::PayloadTooLarge);
+                    }
+                    body.extend_from_slice(&buf[..to_read]);
+                    remaining_chunk -= to_read;
+                }
                 let mut crlf = [0u8; 2];
                 reader
                     .read_exact(&mut crlf)
@@ -1031,26 +1159,37 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
         })
         .await
         .map_err(|_| ReadRequestError::Io)??;
-    } else if let Some(&cl) = content_lengths.first()
+    } else if let Some(cl) = head.content_length
         && cl > 0
     {
         if cl > max_body {
             return Err(ReadRequestError::PayloadTooLarge);
         }
-        body.resize(cl, 0);
-        tokio::time::timeout(io_timeout, reader.read_exact(&mut body))
-            .await
-            .map_err(|_| ReadRequestError::Io)?
-            .map_err(|_| ReadRequestError::Io)?;
+        tokio::time::timeout(io_timeout, async {
+            let mut remaining = cl;
+            let mut buf = [0u8; 64 * 1024];
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                let n = reader
+                    .read(&mut buf[..to_read])
+                    .await
+                    .map_err(|_| ReadRequestError::Io)?;
+                if n == 0 {
+                    return Err(ReadRequestError::Io);
+                }
+                if body.len().saturating_add(n) > max_body {
+                    return Err(ReadRequestError::PayloadTooLarge);
+                }
+                body.extend_from_slice(&buf[..n]);
+                remaining -= n;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ReadRequestError::Io)??;
     }
 
-    Ok(ParsedRequest {
-        method,
-        path,
-        query,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 
 #[async_trait::async_trait]
@@ -2164,6 +2303,40 @@ async fn handle_photos_synced(state: &Arc<CompanionState>, req: &ParsedRequest) 
     }
 }
 
+fn is_valid_photo_filename(raw_file: &str) -> bool {
+    raw_file.len() == 68
+        && raw_file.ends_with(".jpg")
+        && raw_file[..64]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn resolve_contained_album_file(album_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let candidate = album_dir.join(file_name);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if !canon.starts_with(album_dir) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn remove_contained_photo_pair(album_dir: &Path, filename: &str) {
+    if !is_valid_photo_filename(filename) {
+        return;
+    }
+    if let Some(img_canon) = resolve_contained_album_file(album_dir, filename) {
+        let _ = std::fs::remove_file(img_canon);
+    }
+    let meta_name = format!("{filename}.json");
+    if let Some(meta_canon) = resolve_contained_album_file(album_dir, &meta_name) {
+        let _ = std::fs::remove_file(meta_canon);
+    }
+}
+
 async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     let params = parse_query(&req.query);
     let raw_slug = params.get("album").map(String::as_str).unwrap_or("");
@@ -2172,12 +2345,7 @@ async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -
         Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
     };
     let raw_file = params.get("file").map(String::as_str).unwrap_or("");
-    let valid_file = raw_file.len() == 68
-        && raw_file.ends_with(".jpg")
-        && raw_file[..64]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    if !valid_file {
+    if !is_valid_photo_filename(raw_file) {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid photo filename" }));
     }
 
@@ -2186,10 +2354,9 @@ async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -
         Ok(d) => d,
         Err(e) => return HttpResponse::json("400 Bad Request", json!({ "error": e })),
     };
-    let img_path = album_dir.join(raw_file);
-    if !img_path.starts_with(&album_dir) || !img_path.is_file() {
+    let Some(img_path) = resolve_contained_album_file(&album_dir, raw_file) else {
         return HttpResponse::json("404 Not Found", json!({ "error": "photo not found" }));
-    }
+    };
     match std::fs::read(&img_path) {
         Ok(bytes) => HttpResponse {
             status: "200 OK",
@@ -2337,8 +2504,7 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         && prev_file != filename
         && !manifest.assets.iter().any(|a| a.filename == prev_file)
     {
-        let _ = std::fs::remove_file(album_dir.join(&prev_file));
-        let _ = std::fs::remove_file(album_dir.join(format!("{prev_file}.json")));
+        remove_contained_photo_pair(&album_dir, &prev_file);
     }
 
     let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
@@ -2414,14 +2580,7 @@ async fn handle_photos_delete(state: &Arc<CompanionState>, req: &ParsedRequest) 
     }
 
     if !manifest.assets.iter().any(|a| a.filename == removed.filename) {
-        let img_path = album_dir.join(&removed.filename);
-        let meta_path = album_dir.join(format!("{}.json", removed.filename));
-        if img_path.starts_with(&album_dir) {
-            let _ = std::fs::remove_file(&img_path);
-        }
-        if meta_path.starts_with(&album_dir) {
-            let _ = std::fs::remove_file(&meta_path);
-        }
+        remove_contained_photo_pair(&album_dir, &removed.filename);
     }
 
     if state
@@ -2448,15 +2607,22 @@ async fn handle_photos_delete(state: &Arc<CompanionState>, req: &ParsedRequest) 
     )
 }
 
-fn authenticate_peer_bearer(
+fn authenticate_peer_headers(
     state: &CompanionState,
-    req: &ParsedRequest,
+    headers: &[(String, String)],
 ) -> Option<AuthenticatedPeer> {
-    let tok = extract_bearer_token(&req.headers)?;
+    let tok = extract_bearer_token(headers)?;
     if tok.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     state.runtime.ctx.family_link.authenticate_peer_token(&tok)
+}
+
+fn authenticate_peer_bearer(
+    state: &CompanionState,
+    req: &ParsedRequest,
+) -> Option<AuthenticatedPeer> {
+    authenticate_peer_headers(state, &req.headers)
 }
 
 fn effective_base_url(
@@ -3122,11 +3288,13 @@ fn redact_secret_hint(secret: &str) -> String {
 }
 
 fn load_ai_auth(path: &Path) -> Result<PersistedAiAuth, String> {
-    if !path.exists() {
+    let Some(bytes) = crate::backup::read_private_regular_file(path, 256 * 1024)
+        .map_err(|e| format!("read ai-auth.json: {e}"))?
+    else {
         return Ok(PersistedAiAuth::default());
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read ai-auth.json: {e}"))?;
-    serde_json::from_str::<PersistedAiAuth>(&raw).map_err(|e| format!("parse ai-auth.json: {e}"))
+    };
+    serde_json::from_slice::<PersistedAiAuth>(&bytes)
+        .map_err(|e| format!("parse ai-auth.json: {e}"))
 }
 
 fn save_ai_auth(path: &Path, data: &PersistedAiAuth) -> Result<(), String> {
@@ -3629,6 +3797,12 @@ fn backup_pull_url(state: &CompanionState, req: &ParsedRequest, peer: SocketAddr
 }
 
 async fn handle_backup_latest(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(_backup_permit) = state.backup_op_sem.try_acquire() else {
+        return HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "backup operation already in progress" }),
+        );
+    };
     let mut opts = BackupOptions::default();
     opts.include_packs = parse_include_packs(&req.query);
 
@@ -3767,6 +3941,12 @@ async fn handle_backup_pull_token(
 }
 
 async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(_backup_permit) = state.backup_op_sem.try_acquire() else {
+        return HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "backup operation already in progress" }),
+        );
+    };
     if req.body.is_empty() {
         return HttpResponse::json("400 Bad Request", json!({ "error": "empty backup archive" }));
     }
@@ -3823,9 +4003,14 @@ async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest)
 }
 
 fn extract_bearer_token(headers: &[(String, String)]) -> Option<String> {
-    let (_, auth) = headers.iter().find(|(k, _)| k == "authorization")?;
+    let mut auth_iter = headers.iter().filter(|(k, _)| k == "authorization");
+    let (_, auth) = auth_iter.next()?;
+    if auth_iter.next().is_some() {
+        return None;
+    }
     let trimmed = auth.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
         let tok = trimmed[7..].trim();
         if !tok.is_empty() {
             return Some(tok.to_string());
@@ -6812,5 +6997,114 @@ mod tests {
             }),
             Some(fallback_key)
         );
+    }
+
+    #[tokio::test]
+    async fn bearer_token_utf8_and_duplicate_header_rejected_without_panic() {
+        let headers_utf8 = vec![("authorization".to_string(), "aaaaaaé".to_string())];
+        assert_eq!(extract_bearer_token(&headers_utf8), None);
+
+        let headers_dup = vec![
+            ("authorization".to_string(), "Bearer tok1".to_string()),
+            ("authorization".to_string(), "Bearer tok2".to_string()),
+        ];
+        assert_eq!(extract_bearer_token(&headers_dup), None);
+
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let addr = handle.local_addr();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: aaaaaaé\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+            .await
+            .expect("HTTP response should arrive quickly")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected 401 Unauthorized, got: {resp_str}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_backup_restore_rejects_before_reading_body() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let addr = handle.local_addr();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        // Declare a 64 MiB Content-Length with ZERO body bytes sent and no auth token.
+        let raw_req = format!(
+            "POST /api/backup/restore HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 67108864\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+            .await
+            .expect("unauthenticated backup restore must fail immediately without waiting for body")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected immediate 401 Unauthorized, got: {resp_str}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn malicious_photo_manifest_filename_cannot_delete_outside_album_dir() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let tok = pair_via_qr(&handle, &client).await;
+        let auth_hdr = bearer_header(&tok);
+
+        let photos_root = dir.path().join("companion_state/companion-photos");
+        let album_dir = photos_root.join("family");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let sentinel = dir.path().join("companion_state/sentinel.txt");
+        std::fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let malicious_manifest = json!({
+            "album_id": "companion_family",
+            "slug": "family",
+            "assets": [{
+                "asset_id": "evil-asset",
+                "filename": "../../sentinel.txt",
+                "sha256": "a".repeat(64),
+                "uploaded_at": 1_700_000_000u64,
+            }]
+        });
+        std::fs::write(
+            album_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&malicious_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let del_resp = client
+            .delete(format!("{base}/api/photos/upload?album=family&asset_id=evil-asset"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status().as_u16(), 200);
+        assert!(
+            sentinel.exists(),
+            "sentinel.txt outside album_dir must NOT be deleted by malicious manifest entry"
+        );
+
+        handle.shutdown();
     }
 }
