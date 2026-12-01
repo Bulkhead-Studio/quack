@@ -262,7 +262,7 @@ mod imp {
         AdaptiveDigital, Config, EchoCanceller, GainController, GainController2,
     };
 
-    pub(crate) struct Agc {
+    pub struct Agc {
         p: Processor,
         frame: Vec<f32>,
     }
@@ -457,7 +457,7 @@ mod imp {
     use crate::Error;
 
     /// Stand-in without the webrtc features: creating it fails with `Error::Feature`.
-    pub(crate) enum Agc {}
+    pub enum Agc {}
 
     impl Agc {
         pub fn new(_rate: u32) -> Result<Self, Error> {
@@ -505,8 +505,7 @@ mod imp {
     }
 }
 
-pub use imp::Aec3;
-pub(crate) use imp::Agc;
+pub use imp::{Aec3, Agc};
 
 #[cfg(test)]
 mod tests {

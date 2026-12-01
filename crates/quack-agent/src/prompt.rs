@@ -31,7 +31,7 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 ];
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
-- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always reply strictly in the exact language the user just spoke (matching the configured household spoken languages), even when tool names, tool outputs, or JSON fields are in English.\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
 - Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
 - When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
@@ -53,6 +53,25 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 /// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
 /// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
 const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds` with `action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`).\n\
+- For sound playback, wait until the tool results are final. Say at most one brief 2–4 word lead-in (if `presentation.variant_label` is present, naturally name that specific breed, species, or subtype in the user's language, e.g. \"Here's a Labrador!\"), then let the device play the effect. NEVER imitate the sound yourself.\n\
+- On a Sounds `cache_miss`, use the existing `create_job` if present (otherwise call `sounds` with `action: \"create\"` before speaking). Look at `available_packs`: if one installed sound is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain in a few words why that installed sound is similar, and call `sounds` (`action: \"play\"`) for that similar pack (NEVER imitate sounds yourself). If nothing installed is genuinely similar, do not force a match—say you don't have it yet, sit tight while you create it, and you'll tell them when it's done.\n\
+- For \"again\" call `sounds(action=\"replay\")`; for \"a different one\" call `sounds(action=\"different\")`; to dismiss the sound screen call `sounds(action=\"close\")`.\n\
+- For interactive quizzes, kid mini-games, illustrated stories, or visual diagrams, call `canvas_show`. Once a canvas is open, steer it live in <50 ms with `canvas_interact` (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom commands listed in `# Live Device State`) and dismiss with `canvas_close` or `media_stop`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n\
+- For music requests, call `music` (`play`, `pause`, `resume`, `next`, `previous`, `stop`, `lyrics`). For YouTube call `youtube`. For cameras call `cameras`. For the photo screen saver call `photos`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if `home_control` is available), call `home_control` (`action: \"set\"` or `\"scene\"`) with the exact `entity_id` from the Home Integration list. Call `home_control(action=\"list\")` if unsure.\n\
+- For volume, brightness, Focus (`off`, `do_not_disturb`, `sleep`), or undo, call `device_control`.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
     "\
 - Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\

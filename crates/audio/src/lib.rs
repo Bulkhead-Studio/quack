@@ -35,7 +35,7 @@ pub mod virtual_room;
 pub mod wav;
 
 pub use apm::{
-    AEC_FRAME_SAMPLES, AEC_REVERB_TAIL_MS, Aec3, AecRefBus, AecStats, Decimator48To16,
+    AEC_FRAME_SAMPLES, AEC_REVERB_TAIL_MS, Aec3, AecRefBus, AecStats, Agc, Decimator48To16,
 };
 pub use mixer::TapStats;
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};

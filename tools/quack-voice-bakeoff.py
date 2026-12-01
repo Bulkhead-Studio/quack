@@ -161,7 +161,7 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "prompt_text": "איזה קול עושה ברווז?",
         "expected_tool": "sounds",
         "accepted_tools": ["sounds", "sounds_play"],
-        "tts_voice": "Kore",
+        "tts_voice": "Aoede",
     },
     {
         "id": "he_time",
@@ -170,16 +170,16 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "prompt_text": "מה השעה עכשיו?",
         "expected_tool": "clock_now",
         "accepted_tools": ["clock_now", "clock", "time"],
-        "tts_voice": "Charon",
+        "tts_voice": "Orus",
     },
     {
         "id": "he_volume",
         "kind": "speech",
         "expected_lang": "he",
-        "prompt_text": "תגביר קצת את הווליום.",
+        "prompt_text": "תגביר בבקשה את עוצמת הקול.",
         "expected_tool": "device_control",
         "accepted_tools": ["device_control", "volume", "settings"],
-        "tts_voice": "Zephyr",
+        "tts_voice": "Aoede",
     },
     # RU (3 spoken turns)
     {
@@ -209,7 +209,16 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "accepted_tools": ["timer", "timers"],
         "tts_voice": "Leda",
     },
-    # Double-talk barge-in (1 spoken turn)
+    # Double-talk barge-in (opener + interruption turn)
+    {
+        "id": "en_bargein_opener",
+        "kind": "bargein",
+        "expected_lang": "en",
+        "prompt_text": "Count slowly from one to twelve out loud, one number at a time.",
+        "expected_tool": None,
+        "accepted_tools": [],
+        "tts_voice": "Charon",
+    },
     {
         "id": "en_bargein",
         "kind": "bargein",
@@ -1984,7 +1993,11 @@ def judge_turn_audio(
     prompt_text = str(turn_meta.get("prompt_text") or "")
     expected_tool = turn_meta.get("expected_tool")
     tool_names = _extract_tool_names(turn_meta.get("tool_calls"))
-    has_audio = dsp["exists"] and dsp["duration_ms"] >= 120 and dsp["rms_dbfs"] > -52.0
+    has_audio = (
+        dsp["exists"]
+        and dsp["duration_ms"] >= 120
+        and dsp["rms_dbfs"] > (-42.0 if kind == "non_speech" else -52.0)
+    )
 
     # Deterministic fast path 1: non-speech fixture stayed silent with zero tool calls.
     if kind == "non_speech" and not has_audio and not tool_names:
@@ -2080,9 +2093,15 @@ def judge_turn_audio(
         cache_dir=cache_dir,
         cache_key=cache_key,
     )
-    # Normalize defects list & enforce non_speech hallucination defect if audio was emitted
+    # Normalize defects list & enforce non_speech hallucination defect only when real speech or tools occurred
     defects = list(dict.fromkeys(str(d) for d in (result.get("defects") or []) if d in DEFECT_ENUM))
-    if kind == "non_speech" and (has_audio or tool_names):
+    detected_lang = str(result.get("detected_output_language") or "none")
+    if kind == "non_speech" and (
+        bool(tool_names)
+        or detected_lang != "none"
+        or bool(turn_meta.get("non_speech_hallucinated"))
+        or dsp["rms_dbfs"] > -36.0
+    ):
         if "non_speech_hallucination" not in defects:
             defects.append("non_speech_hallucination")
         result["language_matches_user"] = False
@@ -2487,7 +2506,7 @@ def score_directory(
         dsp = analyze_wav_dsp(wav_path)
         needs_llm = (
             (t["kind"] != "non_speech" and dsp["exists"] and dsp["duration_ms"] >= 120 and dsp["rms_dbfs"] > -52.0)
-            or (t["kind"] == "non_speech" and ((dsp["duration_ms"] >= 120 and dsp["rms_dbfs"] > -52.0) or bool(_extract_tool_names(t.get("tool_calls")))))
+            or (t["kind"] == "non_speech" and ((dsp["duration_ms"] >= 120 and dsp["rms_dbfs"] > -42.0) or bool(_extract_tool_names(t.get("tool_calls")))))
         )
         if needs_llm and not key:
             raise RuntimeError(

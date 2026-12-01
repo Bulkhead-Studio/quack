@@ -618,9 +618,13 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 fh.write(f"GEMINI_API_KEY={api_key}\n")
 
             custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR")
+            default_sim_target = Path.home() / ".cache" / "quack-target-sim"
             if custom_target:
                 target_dir = Path(custom_target).resolve()
                 target_dir.mkdir(parents=True, exist_ok=True)
+                cleanup_cmd = ""
+            elif default_sim_target.is_dir():
+                target_dir = default_sim_target
                 cleanup_cmd = ""
             else:
                 tmp_target_dir = Path(tempfile.mkdtemp(prefix="quack-target-voice-live-"))
