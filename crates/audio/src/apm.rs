@@ -359,6 +359,13 @@ mod imp {
             true
         }
 
+        fn aec_config(stream_delay_ms: Option<u16>) -> Config {
+            Config {
+                echo_canceller: Some(EchoCanceller::Full { stream_delay_ms }),
+                ..Default::default()
+            }
+        }
+
         fn build_processor(rate: u32) -> Result<Processor, Error> {
             let p = Processor::new(rate).map_err(|e| Error::Device(format!("webrtc aec3: {e}")))?;
             if p.num_samples_per_frame() != AEC_FRAME_SAMPLES {
@@ -367,12 +374,7 @@ mod imp {
                     p.num_samples_per_frame()
                 )));
             }
-            p.set_config(Config {
-                echo_canceller: Some(EchoCanceller::Full {
-                    stream_delay_ms: None,
-                }),
-                ..Default::default()
-            });
+            p.set_config(Self::aec_config(None));
             Ok(p)
         }
 
@@ -466,11 +468,22 @@ mod imp {
                 _ => true,
             };
             if needs_update {
-                self.p.set_config(Config {
-                    echo_canceller: Some(EchoCanceller::Full { stream_delay_ms }),
-                    ..Default::default()
-                });
+                self.p.set_config(Self::aec_config(stream_delay_ms));
                 self.last_delay_ms = stream_delay_ms;
+            }
+        }
+
+        /// On a dead-cold filter before any active playback has started, suppress sub-threshold
+        /// leading breath/noise (`< -46 dBFS`) on the render reference so WebRTC AEC3 does not
+        /// start its initial-phase countdown hundreds of milliseconds before real speech begins.
+        fn gate_cold_leading_render_noise(&mut self) {
+            if self.converged || self.burst_active_frames > 0 || self.total_broadband_frames > 0 {
+                return;
+            }
+            let sum_sq: f32 = self.ref_frame.iter().map(|&x| x * x).sum();
+            let far_rms = (sum_sq / AEC_FRAME_SAMPLES as f32).sqrt();
+            if far_rms < FAR_ACTIVE_RMS_THRESH {
+                self.ref_frame.fill(0.0);
             }
         }
 
@@ -488,6 +501,7 @@ mod imp {
             for chunk in samples.chunks_exact_mut(AEC_FRAME_SAMPLES) {
                 let delay_ms = bus.pop_render_frame(&mut self.ref_frame);
                 self.maybe_update_stream_delay(Some(delay_ms));
+                self.gate_cold_leading_render_noise();
                 self.p
                     .analyze_render_frame([self.ref_frame.as_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
@@ -532,6 +546,7 @@ mod imp {
                 for (f, &s) in self.ref_frame.iter_mut().zip(far_chunk.iter()) {
                     *f = s as f32 / 32768.0;
                 }
+                self.gate_cold_leading_render_noise();
                 self.p
                     .analyze_render_frame([self.ref_frame.as_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
@@ -1416,5 +1431,64 @@ mod tests {
         }
         assert_eq!(turn2_leaks, 0, "Turn 2 leaked {turn2_leaks} frames > -35 dBFS after warm chime");
         assert_eq!(turn2_hits, 0, "Turn 2 echo triggered {turn2_hits} false local barge-ins");
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn cold_aec3_breath_gate_suppresses_turn1_without_losing_double_talk() {
+        use crate::virtual_room::{
+            VirtualAcousticRoom, VirtualRoomProfile, synth_speech_band_16k,
+        };
+        use crate::{NeuralVad, VadConfig};
+
+        // 360 ms of -48 dBFS leading TTS breath noise followed by 2.4 s of broadband speech.
+        let mut turn1 = vec![0i16; 360 * 16];
+        let mut lcg: u32 = 0xCAFE_BABE;
+        for s in &mut turn1 {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            *s = ((lcg >> 16) as i16) / 140; // ~ -48 dBFS breath
+        }
+        turn1.extend_from_slice(&synth_speech_band_16k(2400 * 16, 0xFACE_0101, 0.55));
+
+        let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+        let mut aec = Aec3::new(CAPTURE_RATE).unwrap();
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let mut leak_frames = 0usize;
+        let mut false_barge_hits = 0usize;
+
+        for (i, chunk) in turn1.chunks_exact(320).enumerate() {
+            let mut mic = room.process_frame(chunk, &[]);
+            aec.process_frame(chunk, &mut mic, Some(40)).unwrap();
+            if crate::Level::of(&mic).rms_dbfs > -35.0 {
+                leak_frames += 1;
+            }
+            agc.process(&mut mic).unwrap();
+            if i * 20 >= 350 && vad.feed(&mic).barge_in_triggered {
+                false_barge_hits += 1;
+            }
+        }
+        assert_eq!(
+            leak_frames, 0,
+            "cold Turn 1 with leading -48 dBFS breath leaked {leak_frames} frames > -35 dBFS"
+        );
+        assert_eq!(
+            false_barge_hits, 0,
+            "cold Turn 1 echo triggered {false_barge_hits} false barge-ins"
+        );
+
+        // Double-talk speech at SER = 0 dB after convergence must still pass cleanly.
+        let near_speech = synth_speech_band_16k(1200 * 16, 0xBEEF_0202, 0.45);
+        let far_speech = synth_speech_band_16k(1200 * 16, 0xCAFE_0303, 0.55);
+        let mut dt_max_db = -120.0f32;
+        for (f, n) in far_speech.chunks_exact(320).zip(near_speech.chunks_exact(320)) {
+            let mut mic = room.process_frame(f, n);
+            aec.process_frame(f, &mut mic, Some(40)).unwrap();
+            dt_max_db = dt_max_db.max(crate::Level::of(&mic).rms_dbfs);
+        }
+        assert!(
+            dt_max_db > -25.0,
+            "double-talk speech must remain strong after AEC3 (got {dt_max_db:.1} dBFS)"
+        );
     }
 }
