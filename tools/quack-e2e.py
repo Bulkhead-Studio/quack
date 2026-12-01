@@ -2742,12 +2742,13 @@ def run_workflows(
                               back["page"] == expected_page and grid["open"] == expected_open
                               and (not expected_open or grid["layout"] == 2),
                               f"page={back['page']} open={grid['open']} layout={grid['layout']}")
+                    # Home is the shell root: swiping Forward or Back from Home must NOT jump back into old apps/cameras.
                     client.call("qa.act", action="swipe", dispatch=dispatch,
                                 points=[[1248, 400], [1040, 400]], duration_ms=260, settle_ms=320)
-                    reopened = client.call("qa.snapshot")
-                    check("08-camera-forward-reopens-wall",
-                          reopened["page"] == "cameras" and reopened["camera_wall_open"],
-                          f"page={reopened['page']} open={reopened['camera_wall_open']}")
+                    stayed_home = client.call("qa.snapshot")
+                    check("08-camera-home-forward-stays-home",
+                          stayed_home["page"] == "home" and not stayed_home["camera_wall_open"],
+                          f"page={stayed_home['page']} open={stayed_home['camera_wall_open']}")
                     client.call("cameras.close")
                     check("08-gate5-camera-close", not client.call("cameras.list").get("open"),
                           "camera wall stopped")
