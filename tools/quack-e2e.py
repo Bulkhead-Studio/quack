@@ -15,7 +15,9 @@ is explicitly passed (and permitted by the device's quiet-hours interlock).
 
 import argparse
 import base64
+import concurrent.futures
 import contextlib
+import fcntl
 import http.client
 import importlib.util
 import io
@@ -975,81 +977,35 @@ def _render_hud_frame(
     return canvas
 
 
-_HAS_FFMPEG_LIBX264: bool | None = None
+_FFMPEG_LIBX264_CACHE: dict[str, bool] = {}
 
 
 def _ffmpeg_has_libx264(ffmpeg_bin: str) -> bool:
-    global _HAS_FFMPEG_LIBX264
-    if _HAS_FFMPEG_LIBX264 is None:
-        if not shutil.which(ffmpeg_bin):
-            _HAS_FFMPEG_LIBX264 = False
-        else:
-            probe = subprocess.run(
-                [ffmpeg_bin, "-hide_banner", "-encoders"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            _HAS_FFMPEG_LIBX264 = probe.returncode == 0 and "libx264" in probe.stdout
-    return _HAS_FFMPEG_LIBX264
+    cached = _FFMPEG_LIBX264_CACHE.get(ffmpeg_bin)
+    if cached is not None:
+        return cached
+    if not shutil.which(ffmpeg_bin):
+        result = False
+    else:
+        probe = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        result = probe.returncode == 0 and "libx264" in probe.stdout
+    _FFMPEG_LIBX264_CACHE[ffmpeg_bin] = result
+    return result
 
 
-def _encode_png_frames_to_mp4(frames: list[Image.Image], dest: Path, ffmpeg_bin: str, framerate: int = 12):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if _ffmpeg_has_libx264(ffmpeg_bin):
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-f", "image2pipe",
-            "-vcodec", "png",
-            "-framerate", str(framerate),
-            "-i", "-",
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            str(dest),
-        ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        try:
-            for frame in frames:
-                buf = io.BytesIO()
-                frame.save(buf, format="PNG")
-                proc.stdin.write(buf.getvalue())
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_bytes = proc.stderr.read() if proc.stderr else b""
-        rc = proc.wait(timeout=60)
-        if rc != 0:
-            err = stderr_bytes.decode("utf-8", errors="replace")
-            raise RuntimeError(f"ffmpeg failed ({rc}) encoding {dest}: {err[-500:]}")
-        return
-
-    if not shutil.which("gst-launch-1.0"):
-        raise RuntimeError(f"Neither {ffmpeg_bin} (with libx264) nor gst-launch-1.0 is available to encode {dest}")
-
-    w, h = frames[0].size
-    cmd = [
-        "gst-launch-1.0", "-q",
-        "fdsrc",
-        "!", "rawvideoparse", "format=rgb", f"width={w}", f"height={h}", f"framerate={framerate}/1",
-        "!", "videoconvert",
-        "!", "video/x-raw,format=I420",
-        "!", "x264enc", "tune=zerolatency", "speed-preset=fast",
-        "!", "h264parse",
-        "!", "mp4mux", "faststart=true",
-        "!", "filesink", f"location={dest}",
-    ]
+def _pipe_rgb24_frames(cmd: list[str], frames: list[Image.Image], width: int, height: int, tool_label: str, dest: Path):
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     assert proc.stdin is not None
     try:
         for frame in frames:
             rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
-            if rgb.size != (w, h):
-                rgb = rgb.resize((w, h), Image.Resampling.LANCZOS)
+            if rgb.size != (width, height):
+                rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
             proc.stdin.write(rgb.tobytes())
         proc.stdin.close()
     except BrokenPipeError:
@@ -1058,7 +1014,48 @@ def _encode_png_frames_to_mp4(frames: list[Image.Image], dest: Path, ffmpeg_bin:
     rc = proc.wait(timeout=60)
     if rc != 0:
         err = stderr_bytes.decode("utf-8", errors="replace")
-        raise RuntimeError(f"gst-launch-1.0 failed ({rc}) encoding {dest}: {err[-500:]}")
+        raise RuntimeError(f"{tool_label} failed ({rc}) encoding {dest}: {err[-500:]}")
+
+
+def _encode_png_frames_to_mp4(frames: list[Image.Image], dest: Path, ffmpeg_bin: str, framerate: int = 12):
+    if not frames:
+        raise ValueError(f"cannot encode empty frame list to {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    w, h = frames[0].size
+    if _ffmpeg_has_libx264(ffmpeg_bin):
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "-s", f"{w}x{h}",
+            "-framerate", str(framerate),
+            "-i", "-",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(dest),
+        ]
+        _pipe_rgb24_frames(cmd, frames, w, h, "ffmpeg", dest)
+        return
+
+    if not shutil.which("gst-launch-1.0"):
+        raise RuntimeError(f"Neither {ffmpeg_bin} (with libx264) nor gst-launch-1.0 is available to encode {dest}")
+
+    cmd = [
+        "gst-launch-1.0", "-q",
+        "fdsrc",
+        "!", "rawvideoparse", "format=rgb", f"width={w}", f"height={h}", f"framerate={framerate}/1",
+        "!", "videoconvert",
+        "!", "video/x-raw,format=I420",
+        "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast",
+        "!", "h264parse",
+        "!", "mp4mux", "faststart=true",
+        "!", "filesink", f"location={dest}",
+    ]
+    _pipe_rgb24_frames(cmd, frames, w, h, "gst-launch-1.0", dest)
 
 
 def encode_motion_proof_mp4(
@@ -1066,17 +1063,22 @@ def encode_motion_proof_mp4(
     clips: list[dict],
     audible: bool = False,
     ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    encode_individual_clips: bool = True,
 ) -> dict:
     """Encode individual clip MP4s and stitched motion-proof.mp4 with HUD overlays."""
-    clips_dir = out_dir / "clips"
-    clips_dir.mkdir(parents=True, exist_ok=True)
-    stitched_frames: list[Image.Image] = []
-    clip_records = []
+    if encode_individual_clips:
+        clips_dir = out_dir / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        clips_dir = out_dir / "clips"
 
-    for clip in clips:
+    # Pre-warm encoder probe before spawning worker threads.
+    _ffmpeg_has_libx264(ffmpeg_bin)
+
+    def _process_clip(clip: dict):
         raw_frames = clip.get("frames_png_base64") or []
         if not raw_frames:
-            continue
+            return None
         clip_id = clip["id"]
         title = clip.get("title") or clip_id
         rms_list = clip.get("frame_rms_dbfs") or []
@@ -1100,18 +1102,33 @@ def encode_motion_proof_mp4(
             if span_ms >= 100:
                 clip_fps = max(12, min(30, round(1000.0 * (total - 1) / span_ms)))
 
-        clip_path = clips_dir / f"{clip_id}.mp4"
-        _encode_png_frames_to_mp4(rendered, clip_path, ffmpeg_bin=ffmpeg_bin, framerate=clip_fps)
-        clip_records.append({
-            "id": clip_id,
-            "title": title,
-            "path": str(clip_path),
-            "frames": len(rendered),
-            "fps": clip_fps,
-        })
-        stitched_frames.extend(rendered)
-        # Hold the final frame 3 ticks so transitions read clearly in the stitched proof video.
-        stitched_frames.extend([rendered[-1]] * 3)
+        record = None
+        if encode_individual_clips:
+            clip_path = clips_dir / f"{clip_id}.mp4"
+            _encode_png_frames_to_mp4(rendered, clip_path, ffmpeg_bin=ffmpeg_bin, framerate=clip_fps)
+            record = {
+                "id": clip_id,
+                "title": title,
+                "path": str(clip_path),
+                "frames": len(rendered),
+                "fps": clip_fps,
+            }
+        return rendered, record
+
+    stitched_frames: list[Image.Image] = []
+    clip_records = []
+    if clips:
+        workers = min(4, max(1, len(clips)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            for item in executor.map(_process_clip, clips):
+                if item is None:
+                    continue
+                rendered, record = item
+                if record is not None:
+                    clip_records.append(record)
+                stitched_frames.extend(rendered)
+                # Hold the final frame 3 ticks so transitions read clearly in the stitched proof video.
+                stitched_frames.extend([rendered[-1]] * 3)
 
     motion_path = out_dir / "motion-proof.mp4"
     if stitched_frames:
@@ -1123,7 +1140,18 @@ def encode_motion_proof_mp4(
     }
 
 
-def _build_h264_hls_fixture(
+def _h264_hls_cache_key(
+    width: int,
+    height: int,
+    fps: int,
+    segment_count: int,
+    seg_prefix: str,
+    has_raw: bool,
+) -> str:
+    return f"h264-v1-{width}x{height}-{fps}fps-{segment_count}s-{seg_prefix}-raw{int(has_raw)}"
+
+
+def _build_h264_hls_fixture_direct(
     hls_dir: Path,
     *,
     width: int,
@@ -1136,6 +1164,7 @@ def _build_h264_hls_fixture(
     timeout_s: float = 30.0,
 ) -> Path:
     """Encode a finite SMPTE H.264 MPEG-TS HLS playlist with fixed 1s GOP segments."""
+    hls_dir.mkdir(parents=True, exist_ok=True)
     h264_mp4 = hls_dir / f"{seg_prefix}.mp4"
     source = [
         "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
@@ -1155,6 +1184,7 @@ def _build_h264_hls_fixture(
          "!", "h264parse", "!", "mp4mux", "!", "filesink", f"location={h264_mp4}"],
     ]
     if raw_path is not None:
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
         pipelines.append([*annex_b, "filesink", f"location={raw_path}"])
     pipelines.append([
         *annex_b, "splitmuxsink", "muxer=mpegtsmux",
@@ -1174,6 +1204,94 @@ def _build_h264_hls_fixture(
     playlist = hls_dir / playlist_name
     playlist.write_text("\n".join([*entries, "#EXT-X-ENDLIST", ""]), encoding="utf-8")
     return playlist
+
+
+def _build_h264_hls_fixture(
+    hls_dir: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    segment_count: int,
+    playlist_name: str = "h264.m3u8",
+    seg_prefix: str = "h264",
+    raw_path: Path | None = None,
+    timeout_s: float = 30.0,
+) -> Path:
+    """Return a finite SMPTE H.264 MPEG-TS HLS playlist, using a locked content-keyed cache."""
+    cache_dir = Path(
+        os.environ.get("QUACK_E2E_FIXTURE_CACHE")
+        or (Path.home() / ".cache" / "quack-e2e-fixtures")
+    ).expanduser()
+    cache_key = _h264_hls_cache_key(width, height, fps, segment_count, seg_prefix, raw_path is not None)
+    entry_dir = cache_dir / cache_key
+    lock_path = cache_dir.parent / f"{cache_dir.name}.lock"
+
+    def _is_cache_hit() -> bool:
+        cached_playlist = entry_dir / playlist_name
+        cached_mp4 = entry_dir / f"{seg_prefix}.mp4"
+        cached_ts = sorted(entry_dir.glob(f"{seg_prefix}-*.ts"))
+        cached_raw = entry_dir / "raw.h264"
+        return (
+            cached_playlist.is_file()
+            and cached_mp4.is_file()
+            and len(cached_ts) == segment_count
+            and all(seg.stat().st_size > 0 for seg in cached_ts)
+            and (raw_path is None or (cached_raw.is_file() and cached_raw.stat().st_size > 0))
+        )
+
+    def _copy_from_cache() -> Path:
+        hls_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(entry_dir / playlist_name, hls_dir / playlist_name)
+        shutil.copy2(entry_dir / f"{seg_prefix}.mp4", hls_dir / f"{seg_prefix}.mp4")
+        for seg in sorted(entry_dir.glob(f"{seg_prefix}-*.ts")):
+            shutil.copy2(seg, hls_dir / seg.name)
+        if raw_path is not None:
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(entry_dir / "raw.h264", raw_path)
+        return hls_dir / playlist_name
+
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if not _is_cache_hit():
+                    stage_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{cache_key}-", dir=cache_dir))
+                    try:
+                        stage_raw = (stage_dir / "raw.h264") if raw_path is not None else None
+                        _build_h264_hls_fixture_direct(
+                            stage_dir,
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            segment_count=segment_count,
+                            playlist_name=playlist_name,
+                            seg_prefix=seg_prefix,
+                            raw_path=stage_raw,
+                            timeout_s=timeout_s,
+                        )
+                        if entry_dir.exists():
+                            shutil.rmtree(entry_dir, ignore_errors=True)
+                        os.replace(stage_dir, entry_dir)
+                    except Exception:
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                        raise
+                return _copy_from_cache()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return _build_h264_hls_fixture_direct(
+            hls_dir,
+            width=width,
+            height=height,
+            fps=fps,
+            segment_count=segment_count,
+            playlist_name=playlist_name,
+            seg_prefix=seg_prefix,
+            raw_path=raw_path,
+            timeout_s=timeout_s,
+        )
 
 
 def _start_camera_fixture_server():
@@ -1407,6 +1525,226 @@ def check_restart_cancellation(client, dispatch, capture, portrait):
     button(restored, "Restart Quack")
 
 
+SHARD_GROUPS: tuple[str, ...] = (
+    "shell-clock",
+    "home-media",
+    "voice-photos-companion",
+    "presence-swipe",
+)
+
+SHARED_WORKFLOW_NAMES: frozenset[str] = frozenset({
+    "00-silence-guard",
+    "00-qa-pre-release-restoration",
+    "00-qa-lease-settings-restored",
+    "10-unit01-hw-telemetry",
+    "08-gate5-cameras-wall-unit01",
+})
+
+
+def parse_shard_spec(spec: str) -> tuple[int, int]:
+    """Parse `--shard K/N` where 1 <= K <= N <= len(SHARD_GROUPS)."""
+    match = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", spec)
+    if not match:
+        raise ValueError(f"invalid --shard spec {spec!r}; expected K/N (e.g. 1/4)")
+    idx, total = int(match.group(1)), int(match.group(2))
+    if total < 1 or total > len(SHARD_GROUPS) or idx < 1 or idx > total:
+        raise ValueError(
+            f"invalid --shard {idx}/{total}; expected 1 <= K <= N <= {len(SHARD_GROUPS)}"
+        )
+    return idx, total
+
+
+def groups_for_shard(shard_idx: int, shard_total: int) -> tuple[str, ...]:
+    """Deterministically map shard (K, N) onto SHARD_GROUPS."""
+    if shard_total < 1 or shard_total > len(SHARD_GROUPS) or shard_idx < 1 or shard_idx > shard_total:
+        raise ValueError(f"invalid shard {shard_idx}/{shard_total}")
+    return tuple(group for i, group in enumerate(SHARD_GROUPS) if (i % shard_total) + 1 == shard_idx)
+
+
+def expected_clips_for_groups(
+    groups: tuple[str, ...],
+    *,
+    unit01: bool,
+    home_skipped: bool,
+    profile: str = "full",
+) -> set[str]:
+    """Return required recorded clip IDs for the active workflow groups/profile."""
+    if unit01 and profile == "hw-smoke":
+        expected = {"01-control-tray-swipe", "05-portrait-flip"}
+        if not home_skipped:
+            expected.add("02-home-readonly-stability")
+        return expected
+
+    expected_home_clip = "02-home-readonly-stability" if unit01 else "02-home-switch-noblink"
+    if unit01:
+        expected = {
+            "01-control-tray-swipe",
+            "03-sounds-dice-swap",
+            "05-portrait-flip",
+            "07-play-canvas-interactive",
+        }
+        if not home_skipped:
+            expected.add(expected_home_clip)
+        return expected
+
+    group_set = set(groups)
+    expected: set[str] = set()
+    if "shell-clock" in group_set:
+        expected.add("01-control-tray-swipe")
+    if "home-media" in group_set:
+        expected.update({"03-sounds-dice-swap", "04-airplay-live-video"})
+        if not home_skipped:
+            expected.add(expected_home_clip)
+    if "voice-photos-companion" in group_set:
+        expected.update({"05-portrait-flip", "06-screensaver-transitions", "07-play-canvas-interactive"})
+    return expected
+
+
+def _link_or_copy(src: Path, dst: Path):
+    if dst.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def merge_shard_outputs(
+    shard_dirs: list[Path],
+    out_dir: Path,
+    audible: bool = False,
+    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+) -> dict:
+    """Merge completed simulator shard directories into one unified report, contact sheet, and motion proof."""
+    if not shard_dirs:
+        raise ValueError("at least one shard directory is required")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    loaded: list[tuple[int, int, Path, dict]] = []
+    for pos, sdir in enumerate(shard_dirs):
+        report_path = sdir / "report.json"
+        if not report_path.is_file():
+            raise FileNotFoundError(f"shard directory missing report.json: {sdir}")
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        shard_meta = data.get("shard") or {}
+        shard_idx = int(shard_meta.get("index", pos + 1))
+        loaded.append((shard_idx, pos, sdir, data))
+    loaded.sort(key=lambda item: (item[0], item[1]))
+
+    merged_captures: list[dict] = []
+    merged_workflows: list[dict] = []
+    shared_seen: dict[str, int] = {}
+    status_rank = {"skipped": 1, "passed": 2, "failed": 3}
+    merged_failures: list[str] = []
+    merged_feature_journeys: list[dict] = []
+    merged_clips: list[dict] = []
+    merged_timings: dict = {"max_ui_tick_ms": 0.0}
+    merged_reaction: dict = {}
+
+    for _, _, sdir, data in loaded:
+        for item in sdir.iterdir():
+            if not item.is_file() or item.name == "workflow-contact-sheet.png":
+                continue
+            if item.suffix.lower() in (".png", ".wav"):
+                _link_or_copy(item, out_dir / item.name)
+
+        for cap in data.get("captures") or []:
+            merged_captures.append(cap)
+            cap_file = cap.get("file")
+            if cap_file and (sdir / cap_file).is_file():
+                _link_or_copy(sdir / cap_file, out_dir / cap_file)
+
+        for wf in data.get("workflows") or []:
+            wf_name = str(wf.get("workflow", ""))
+            if wf_name in SHARED_WORKFLOW_NAMES:
+                if wf_name not in shared_seen:
+                    shared_seen[wf_name] = len(merged_workflows)
+                    merged_workflows.append(dict(wf))
+                else:
+                    existing = merged_workflows[shared_seen[wf_name]]
+                    new_rank = status_rank.get(wf.get("status"), 0)
+                    old_rank = status_rank.get(existing.get("status"), 0)
+                    if new_rank > old_rank:
+                        merged_workflows[shared_seen[wf_name]] = dict(wf)
+                    elif new_rank == old_rank == 3 and wf.get("detail") and wf["detail"] != existing.get("detail"):
+                        existing["detail"] = f"{existing.get('detail', '')} | {wf['detail']}"
+            else:
+                merged_workflows.append(dict(wf))
+
+        merged_failures.extend(data.get("failures") or [])
+        merged_feature_journeys.extend(data.get("feature_journeys") or [])
+
+        t = data.get("timings") or {}
+        tick = float(t.get("max_ui_tick_ms", 0.0) or 0.0)
+        if tick > merged_timings["max_ui_tick_ms"]:
+            merged_timings["max_ui_tick_ms"] = tick
+        if isinstance(t.get("reaction_ms"), dict):
+            merged_reaction.update(t["reaction_ms"])
+        for key, val in t.items():
+            if key not in ("max_ui_tick_ms", "reaction_ms"):
+                merged_timings[key] = val
+
+        clips_json = sdir / "clips-frames.json"
+        if clips_json.is_file():
+            shard_clips = json.loads(clips_json.read_text(encoding="utf-8"))
+            if isinstance(shard_clips, list):
+                merged_clips.extend(shard_clips)
+
+    if merged_reaction:
+        merged_timings["reaction_ms"] = merged_reaction
+
+    home_skipped = any(bool(data.get("home_skipped")) for _, _, _, data in loaded)
+    expected_clips = expected_clips_for_groups(
+        SHARD_GROUPS, unit01=False, home_skipped=home_skipped, profile="full"
+    )
+    present_clips = {clip.get("id") for clip in merged_clips}
+    missing_clips = sorted(expected_clips - present_clips)
+    if missing_clips:
+        merged_failures.append(f"[motion-proof] missing required recorded clips: {', '.join(missing_clips)}")
+
+    merged_audible = audible or any(bool(data.get("audible")) for _, _, _, data in loaded)
+    merged_dispatch = str(loaded[0][3].get("dispatch") or "slint")
+    sheet = build_contact_sheet(out_dir, merged_captures)
+    motion_info = {"motion_video": None, "clips": []}
+    encoder_available = bool(_ffmpeg_has_libx264(ffmpeg_bin) or shutil.which("gst-launch-1.0"))
+    if not encoder_available:
+        merged_failures.append("[motion-proof] neither ffmpeg nor gst-launch-1.0 is available")
+    elif merged_clips:
+        try:
+            motion_info = encode_motion_proof_mp4(
+                out_dir, merged_clips, audible=merged_audible, ffmpeg_bin=ffmpeg_bin
+            )
+            if not motion_info.get("motion_video") or not Path(motion_info["motion_video"]).is_file():
+                merged_failures.append("[motion-proof] encoder did not produce stitched motion-proof.mp4")
+            produced = {str(c.get("id", "")) for c in motion_info.get("clips", [])}
+            for clip_id in expected_clips:
+                if clip_id not in produced:
+                    merged_failures.append(f"[motion-proof] missing encoded clip for {clip_id}")
+        except Exception as exc:
+            merged_failures.append(f"[motion-proof] encoding failed: {type(exc).__name__}: {exc}")
+
+    report = {
+        "ok": len(merged_failures) == 0,
+        "dispatch": merged_dispatch,
+        "audible": merged_audible,
+        "unit01": False,
+        "profile": "full",
+        "shards": len(loaded),
+        "contact_sheet": str(sheet),
+        "motion_video": motion_info["motion_video"],
+        "clips": motion_info["clips"],
+        "timings": merged_timings,
+        "hw_audit": None,
+        "feature_journeys": merged_feature_journeys,
+        "workflows": merged_workflows,
+        "captures": merged_captures,
+        "failures": merged_failures,
+    }
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
 def run_workflows(
     client: McpClient,
     out_dir: Path,
@@ -1419,8 +1757,22 @@ def run_workflows(
     feature_seeds: tuple[int, ...] = DEFAULT_FEATURE_SEEDS,
     feature_negative_control: bool = False,
     expect_no_ha: bool = False,
+    profile: str = "full",
+    shard: tuple[int, int] | None = None,
 ) -> dict:
     """Run all 12 Quack app workflows and Gates 1-5 at 0 dB default silence."""
+    if profile not in ("full", "hw-smoke"):
+        raise ValueError(f"Unsupported profile {profile!r}")
+    if profile == "hw-smoke" and not unit01:
+        raise ValueError("--profile hw-smoke requires --unit01")
+    if shard is not None:
+        if unit01:
+            raise ValueError("--shard is supported only for the simulator")
+        shard_idx, shard_total = shard
+        active_groups = groups_for_shard(shard_idx, shard_total)
+    else:
+        shard_idx, shard_total = 1, 1
+        active_groups = SHARD_GROUPS
     if presence_fixture and (unit01 or audible):
         raise ValueError("Presence arrival requires the silent simulator")
     if unit01 and dispatch != "evdev":
@@ -1655,393 +2007,15 @@ def run_workflows(
     test_camera_open = False
     test_screensaver_active = False
     test_presence_active = False
-    try:
-        # Keep a private in-memory baseline so the lease's built-in restore can be checked.
-        settings_before = client.call("settings.get").get("settings")
-        pre_test = client.call("qa.snapshot")
-        if unit01:
-            active_sessions = [
-                bool(pre_test.get("music_active")),
-                bool(pre_test.get("sound_playing")),
-                bool(pre_test.get("camera_wall_open")),
-                bool(pre_test.get("mirror_frames", 0)) or pre_test.get("page") == "mirror",
-            ]
-            if any(active_sessions):
-                raise RuntimeError("Unit 01 QA requires existing Quack media, camera, and mirroring sessions to be idle")
-        lease = client.call("qa.lease", action="acquire", audible=audible, ttl_secs=360)
-        lease_acquired = bool(lease.get("active"))
-        check("00-silence-guard", lease_acquired and lease.get("silent_0db") == (not audible), f"lease={lease}")
-        if not lease_acquired or lease.get("silent_0db") != (not audible):
-            raise RuntimeError(f"QA lease did not confirm requested audio mode: {lease}")
 
-        if unit01:
-            skip("04-home-fixture-control-sequences", "Home controls use synthetic entities in the simulator")
-            skip("06-live-airplay-source-unit01", "a live AirPlay sender was not provided")
-            skip("07-touch-timer-fixtures", "timer create and cancel require isolated simulator state")
-        else:
-            skip("10-unit01-hw-telemetry", "kernel evdev, KMS, resource and journal audit require Unit 01")
-            skip("08-gate5-cameras-wall-unit01", "live RTSP and go2rtc sources require Unit 01")
-
-        # Normalize clean starting surface: landscape Minimal Clock with Focus off.
+    def _ensure_clean_group_start():
         client.call("display.orientation_set", mode="landscape")
         client.call("focus.set", mode="off")
-        client.call("settings.patch", clock_face="minimal", launcher="grid", accent="ivory")
-        client.call("app.open", app="clock")
-        client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+        client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
+        reset_clock()
 
-        with collect_workflow("clock-faces"):
-            run_clock_face_checks(client, dispatch, check, grab, record_clip, seed_timer=not unit01)
-
-        with collect_workflow("shell-gestures"):
-            run_shell_gesture_checks(client, dispatch, check, grab, record_clip)
-
-        # ---- 0. QuackStartupOverlay & Boot-Splash Handoff Alignment -------------------------
-        if not unit01:
-            with collect_workflow("startup-overlay-alignment"):
-                splash_mod = _load_boot_splash_module()
-                duck_path = Path(__file__).resolve().parent.parent / "brand/startup/rig/duck.webp"
-                duck = splash_mod.load_monolith_duck(duck_path)
-                for orientation, is_portrait, expected_size in (
-                    ("landscape", False, (1280, 800)),
-                    ("portrait", True, (800, 1280)),
-                ):
-                    client.call("display.orientation_set", mode=orientation)
-                    client.call(
-                        "qa.wait_for",
-                        page="home",
-                        portrait=is_portrait,
-                        viewport_width=expected_size[0],
-                        viewport_height=expected_size[1],
-                        settled=True,
-                        timeout_ms=4000,
-                    )
-                    startup_captures = []
-                    try:
-                        for stage, t, rms in (("handoff", 0.0, 0.0), ("chime", 0.4, 0.9), ("release", 1.00, 0.0)):
-                            client.call("qa.startup_overlay", t=t, rms=rms)
-                            time.sleep(0.15)
-                            label = f"00-startup-overlay-{orientation}-{stage}"
-                            grab(label, annotate=False, expect_non_black=0.0, expected_size=expected_size)
-                            startup_captures.append((stage, label))
-                    finally:
-                        client.call("qa.startup_overlay", t=-1.0, rms=0.0)
-                        time.sleep(0.08)
-
-                    # Round-trip build-boot-splash.py (splash-{orientation}.bin + fb0-{orientation}.bgrx.gz)
-                    upright = splash_mod.render_upright(duck, portrait=is_portrait)
-                    native = splash_mod.to_native_panel(upright, portrait=is_portrait)
-                    splash_blob = splash_mod.build_splash_payload(native)
-                    decoded_splash = splash_mod.decode_rle24_splash(splash_blob)
-                    fb0_raw = splash_mod.encode_fb0_bgrx(native)
-                    decoded_fb0 = splash_mod.decode_fb0_bgrx(
-                        fb0_raw, splash_mod.PANEL_W, splash_mod.PANEL_H
-                    )
-                    rot = splash_mod.native_rotation_for_orientation(portrait=is_portrait)
-                    inv = splash_mod._INV_TRANSPOSE[rot]
-                    ref_splash = decoded_splash if inv is None else decoded_splash.transpose(inv)
-                    ref_fb0 = decoded_fb0 if inv is None else decoded_fb0.transpose(inv)
-                    roundtrip_ok = ref_splash.tobytes() == upright.tobytes() == ref_fb0.tobytes()
-
-                    # Restrict below-mark crop above the "Quack" wordmark (cy + mark_sz * 0.52).
-                    ref_box = measure_ivory_mark_box(ref_splash)
-                    y_cut = (ref_box["y"] + ref_box["h"] + 12) if ref_box else None
-                    handoff_box = None
-                    for stage, label in startup_captures:
-                        capture = out_dir / f"{label}.png"
-                        cap_box = measure_ivory_mark_box(capture, y_max=y_cut)
-                        if stage == "handoff":
-                            handoff_box = cap_box
-                        stationary = (
-                            cap_box is not None and handoff_box is not None
-                            and all(cap_box[key] == handoff_box[key] for key in ("x", "y", "w", "h"))
-                            and abs(cap_box["cx"] - handoff_box["cx"]) < 0.25
-                            and abs(cap_box["cy"] - handoff_box["cy"]) < 0.25
-                        )
-                        dx = abs(cap_box["cx"] - ref_box["cx"]) if (cap_box and ref_box) else 999.0
-                        dy = abs(cap_box["cy"] - ref_box["cy"]) if (cap_box and ref_box) else 999.0
-                        dw = abs(cap_box["w"] - ref_box["w"]) if (cap_box and ref_box) else 999
-                        dh = abs(cap_box["h"] - ref_box["h"]) if (cap_box and ref_box) else 999
-                        wordmark = measure_ivory_mark_box(capture, y_min=y_cut) if y_cut else None
-                        check(
-                            f"00-startup-boot-alignment-{orientation}-{stage}",
-                            roundtrip_ok and stationary and cap_box is not None and ref_box is not None
-                            and dx <= 4.0 and dy <= 4.0 and dw <= 8 and dh <= 8
-                            and (wordmark is None) == (stage == "handoff"),
-                            f"roundtrip={roundtrip_ok} dx={dx:.2f}px dy={dy:.2f}px dw={dw}px dh={dh}px "
-                            f"stationary={stationary} cap={cap_box} ref={ref_box} wordmark={wordmark}",
-                        )
-                client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
-
-        # ---- 1. Clock & Control Tray (including Sleep Focus pull-down regression) -------
-        with collect_workflow("clock-and-tray"):
-            snap, _ = grab("01-idle-clock", annotate=False, expect_non_black=0.002)
-            check_ordinary_page(snap, client.call("qa.ui_tree"), "home")
-            check("01-idle-clock", True, "Clock face visible with no ambient cast or switcher")
-
-            # Analog clock face capture (landscape idle).
-            client.call("settings.patch", clock_face="analog")
-            client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=3000)
-            time.sleep(0.15)
-            analog_snap, _ = grab("01b-analog-clock", annotate=False, expect_non_black=0.004)
-            analog_tree = client.call("qa.ui_tree")["elements"]
-            has_analog = any(el.get("type") == "QuackAnalogClock" for el in analog_tree)
-            check("01-analog-clock-face", analog_snap["page"] == "home" and has_analog,
-                  f"page={analog_snap['page']} analog_present={has_analog}")
-
-            # Portrait idle Flip Clock (HH over MM) capture.
-            client.call("settings.patch", clock_face="flip")
-            client.call("display.orientation_set", mode="portrait")
-            client.call("qa.wait_for", page="home", portrait=True, viewport_width=800, viewport_height=1280,
-                        settled=True, timeout_ms=4000)
-            time.sleep(0.15)
-            p_flip_snap, _ = grab("01c-portrait-flip-clock", annotate=False, expect_non_black=0.004,
-                                  expected_size=(800, 1280))
-            p_flip_tree = client.call("qa.ui_tree")["elements"]
-            p_flip_el = next((el for el in p_flip_tree if el.get("type") == "QuackFlipClock"), None)
-            p_flip_centered = (
-                p_flip_el is not None
-                and abs((p_flip_el["bounds"][1] + p_flip_el["bounds"][3] / 2) - 640.0) <= 24.0
-                and p_flip_el["bounds"][1] + p_flip_el["bounds"][3] <= 1220.0
-            )
-            check("01-portrait-flip-clock",
-                  p_flip_snap["page"] == "home" and p_flip_snap["portrait"] is True and p_flip_centered,
-                  f"portrait={p_flip_snap['portrait']} flip_bounds={p_flip_el['bounds'] if p_flip_el else None}")
-
-            client.call("display.orientation_set", mode="landscape")
-            client.call("settings.patch", clock_face="minimal")
-            client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
-            time.sleep(0.35)
-
-            film_tray = record_clip(
-                "01-control-tray-swipe",
-                "01 · Control Tray Pull-Down (0 dB)",
-                lambda: client.call(
-                    "qa.act", action="swipe", dispatch=dispatch,
-                    points=[[640, 18], [640, 440]], duration_ms=520, settle_ms=260,
-                ),
-                fps=24,
-                max_frames=36,
-                filmstrip_name="03-control-swipe-filmstrip.png",
-            )
-            snap, _ = grab("03-control-tray-open", annotate=True, expect_non_black=0.02)
-            check(
-                "01-control-tray-swipe",
-                snap["control_open"] is True
-                and film_tray["black_frames"] == 0
-                and float(film_tray["max_ui_tick_ms"]) < 16.6,
-                f"control_open={snap['control_open']} frames={film_tray['frame_count']} max_tick={film_tray['max_ui_tick_ms']}ms",
-            )
-            tray_smooth = audit_drag_smoothness(film_tray.get("frames_png_base64") or [])
-            check("01-control-tray-smoothness", tray_smooth["ok"], f"smooth={tray_smooth}")
-
-            tree = client.call("qa.ui_tree")
-            check("01-slint-element-tree", tree["count"] >= 5, f"elements={tree['count']} warnings={tree['warnings']}")
-            check_control_grid(snap, "landscape")
-
-            before_vol = snap["volume"]
-            before_bri = snap["brightness"]
-            client.call("qa.act", action="drag", dispatch=dispatch,
-                        points=[[360, 384], [650, 384]], duration_ms=240, settle_ms=160)
-            client.call("qa.act", action="drag", dispatch=dispatch,
-                        points=[[360, 300], [680, 300]], duration_ms=240, settle_ms=160)
-            after_sliders = client.call("qa.snapshot")
-            check(
-                "01-control-sliders",
-                after_sliders["brightness"] != before_bri
-                and after_sliders["volume"] != before_vol
-                and not after_sliders["volume_shown"]
-                and (audible or after_sliders["audio_tap"]["silent_gate_active"]),
-                f"bri {before_bri}->{after_sliders['brightness']}, vol {before_vol}->{after_sliders['volume']}, hud={after_sliders['volume_shown']}",
-            )
-
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Presence", settle_ms=250)
-            presence = client.call("qa.wait_for", presence_setup_open=True, control_open=False, timeout_ms=3000)["snapshot"]
-            check("01-control-tray-presence-setup",
-                  presence["presence_setup_open"]
-                  and presence["presence_auto_wake"] == after_sliders["presence_auto_wake"],
-                  "Presence opened room-sensing preferences")
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Done", settle_ms=240)
-            client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
-
-            # Cycle Focus Off -> Sleep -> Do Not Disturb -> Off and verify Sleep top-edge pull-down!
-            seen_modes = []
-            sleep_pulldown_ok = False
-            for expected_mode in ("sleep", "do_not_disturb", "off"):
-                if not client.call("qa.snapshot")["control_open"]:
-                    client.call("qa.act", action="swipe", dispatch=dispatch,
-                                points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Focus", settle_ms=240)
-                waited = client.call("qa.wait_for", focus_mode=expected_mode, timeout_ms=3000)
-                seen_modes.append(waited["snapshot"]["focus_mode"])
-                if expected_mode == "sleep":
-                    if waited["snapshot"]["control_open"]:
-                        client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
-                    client.call("qa.wait_for", night=True, page="home", control_open=False, timeout_ms=3000)
-                    sleep, _ = grab("03-focus-sleep-clock", annotate=False, expect_non_black=0.002)
-                    check("01-sleep-clock", sleep["night"] and sleep["character_visible"] is False
-                          and sleep["family_gathering"] is False and sleep["family_sprites"] == [],
-                          "Sleep Focus should show the dim Clock")
-                    client.call("qa.act", action="swipe", dispatch=dispatch,
-                                points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
-                    sleep_pulldown_ok = client.call("qa.snapshot").get("control_open") is True
-                elif expected_mode == "do_not_disturb":
-                    if waited["snapshot"]["control_open"]:
-                        client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
-                    client.call("qa.wait_for", page="home", control_open=False, dnd=True, timeout_ms=3000)
-                    dnd, _ = grab("04-focus-dnd-clock", annotate=False, expect_non_black=0.002)
-                    check_ordinary_page(dnd, client.call("qa.ui_tree"), "home")
-                    check("01-dnd-clock", dnd["dnd"] is True, "Do Not Disturb on Clock")
-            if client.call("qa.snapshot")["control_open"]:
-                client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
-            check("01-sleep-focus-pulldown", sleep_pulldown_ok, f"control_open_in_sleep={sleep_pulldown_ok}")
-            check("01-focus-tile-cycle", seen_modes == ["sleep", "do_not_disturb", "off"], f"modes={seen_modes}")
-
-        # ---- 2. Apps Grid, Settings & Wake Word Hygiene ---------------------------------------
-        with collect_workflow("launcher-and-settings"):
-            verify_touch_entry("02-dock-apps-entry", "Clock → Apps", open_apps_from_clock, "apps", "apps")
-            grab("05-apps-grid", annotate=True, expect_non_black=0.01)
-            apps_tree = client.call("qa.ui_tree")
-            check_app_inventory(apps_tree, "landscape")
-            photos_el = next(
-                (el for el in apps_tree.get("elements", [])
-                 if el.get("label") == "Photos" and el.get("role") == "Button"),
-                None,
-            )
-            photos_bounds = photos_el.get("bounds") if photos_el else None
-            photos_in_viewport = (
-                isinstance(photos_bounds, list)
-                and len(photos_bounds) == 4
-                and photos_bounds[0] >= 0
-                and photos_bounds[1] >= 0
-                and photos_bounds[0] + photos_bounds[2] <= 1280
-                and photos_bounds[1] + photos_bounds[3] <= 800
-            )
-            apps_warnings = apps_tree.get("warnings", [])
-            check(
-                "02-apps-grid-photos-tile",
-                photos_el is not None and photos_in_viewport and len(apps_warnings) == 0,
-                f"photos={photos_bounds} warnings={apps_warnings}",
-            )
-
-            verify_touch_entry("02-settings-semantic-launcher-tap", "Apps → Settings",
-                               lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
-            time.sleep(0.32)
-            grab("06-settings", annotate=True, expect_non_black=0.015)
-            settings_elements = client.call("qa.ui_tree")["elements"]
-            settings_labels = {el.get("label") for el in settings_elements}
-            segments = [el["center"] for el in settings_elements if el.get("type") == "QuackSegmentedBar"]
-            check("02-settings-no-runtime-orientation",
-                  len(segments) == 2, f"remaining Clock Face and Focus bars={segments}")
-            hidden_character_controls = {"Characters", "Library & Group", "Makers", "Show Character"}
-            check("02-settings-no-character-controls",
-                  not (hidden_character_controls & settings_labels),
-                  f"found={hidden_character_controls & settings_labels}")
-
-            # Anti-gold regression guard on default ivory non-semantic screens (DESIGN.md).
-            anti_gold_targets = (
-                "01-idle-clock",
-                "03-control-tray-open",
-                "05-apps-grid",
-                "06-settings",
-            )
-            gold_counts = {
-                name: count_stray_legacy_gold_pixels(out_dir / f"{name}.png")
-                for name in anti_gold_targets
-                if (out_dir / f"{name}.png").is_file()
-            }
-            check(
-                "02-anti-gold-regression-guard",
-                len(gold_counts) == len(anti_gold_targets) and all(v == 0 for v in gold_counts.values()),
-                f"stray_gold_pixels={gold_counts}",
-            )
-
-            # Curated accent presets visual round-trip (ivory -> sage -> glacier -> amber -> terracotta -> ivory).
-            if not unit01:
-                try:
-                    baseline_shot = client.call("qa.screenshot", annotate=False, include_base64=True)
-                    ivory_img = _to_rgb(base64.b64decode(baseline_shot["png_base64"]))
-                    preset_results = {}
-                    for preset, rgb in ACCENT_PRESET_RGBS.items():
-                        client.call("settings.patch", accent=preset)
-                        time.sleep(0.08)
-                        waited_acc = client.call("qa.wait_for", accent=preset, settled=True, timeout_ms=3000)["snapshot"]
-                        time.sleep(0.08)
-                        shot = client.call("qa.screenshot", annotate=False, include_base64=True)
-                        png_bytes = base64.b64decode(shot["png_base64"])
-                        if preset == "glacier":
-                            grab("06b-accent-glacier", annotate=False, expect_non_black=0.015)
-                        px_hits = count_matching_rgb_pixels(png_bytes, rgb, tol=8)
-                        diff_vs_ivory = mean_abs_pixel_diff(ivory_img, png_bytes)
-                        preset_results[preset] = {
-                            "snap": waited_acc.get("accent"),
-                            "px": px_hits,
-                            "diff": round(diff_vs_ivory, 3),
-                        }
-                    all_presets_ok = all(
-                        preset_results[p]["snap"] == p
-                        and preset_results[p]["px"] > 0
-                        and (p == "ivory" or preset_results[p]["diff"] > 0.01)
-                        for p in ACCENT_PRESET_RGBS
-                    )
-                finally:
-                    client.call("settings.patch", accent="ivory")
-                    restored_acc = client.call("qa.wait_for", accent="ivory", settled=True, timeout_ms=3000)["snapshot"]
-                check(
-                    "02-accent-presets-visual",
-                    all_presets_ok and restored_acc.get("accent") == "ivory",
-                    f"presets={preset_results} restored={restored_acc.get('accent')}",
-                )
-
-            with collect_workflow("02-restart-cancel-landscape"):
-                check_restart_cancellation(client, dispatch, grab, portrait=False)
-                check("02-restart-cancel-landscape", True, "outside tap blocked and Cancel returned to Settings")
-
-            settings_tree = client.call("qa.ui_tree")
-            check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
-
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Sleep", settle_ms=220)
-            s_sleep = client.call("qa.wait_for", focus_mode="sleep", timeout_ms=2500)["snapshot"]
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Off", settle_ms=220)
-            s_off = client.call("qa.wait_for", focus_mode="off", timeout_ms=2500)["snapshot"]
-            check("02-settings-focus-segments", s_sleep["night"] is True and s_off["focus_mode"] == "off", "Focus segments OK")
-
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
-            back_snap = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
-            check("02-settings-edge-swipe-back", back_snap["page"] == "apps", f"page={back_snap['page']}")
-
-        with collect_workflow("ordinary-app-routes"):
-            apps = client.call("app.list")["apps"]
-            check("03-native-app-routes", "apps" in apps and "clock" in apps
-                  and not {"characters", "character-library", "makers"}.intersection(apps),
-                  f"available apps={apps}")
-
-        if presence_fixture:
-            with collect_workflow("household-arrival"):
-                client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
-                before = client.call("qa.snapshot").get("fixture_atlas_home")
-                if type(before) is not bool:
-                    raise RuntimeError("simulator household fixture roster is unavailable")
-                try:
-                    for app, page in (("clock", "home"), ("apps", "apps")):
-                        client.call("app.open", app=app)
-                        client.call("qa.wait_for", page=page, settled=True, timeout_ms=4000)
-                        client.call("qa.stage_fixture", id="atlas", home=False)
-                        client.call("qa.wait_for", fixture_atlas_home=False, page=page, timeout_ms=6000)
-                        client.call("qa.stage_fixture", id="atlas", home=True)
-                        arrived = client.call("qa.wait_for", fixture_atlas_home=True, timeout_ms=6000)["snapshot"]
-                        check_ordinary_page(arrived, client.call("qa.ui_tree"), page)
-                        client.call("qa.wait_for", page=page, settled=True, timeout_ms=4000)
-                        label = f"03-arrival-on-{app}"
-                        shown, _ = grab(label, annotate=False)
-                        check_ordinary_page(shown, client.call("qa.ui_tree"), page)
-                        check(label, shown["fixture_atlas_home"] is True,
-                              f"household roster updated while {app} stayed in the foreground")
-                finally:
-                    client.call("qa.stage_fixture", id="atlas", home=before)
-                    client.call("qa.wait_for", fixture_atlas_home=before, timeout_ms=6000)
-
+    def _run_home_workflow():
+        nonlocal home_skipped
         # ---- 4. Gate 3: Home App UX Invariants (2-Line, Zero-Blink, Stable Order, Sheet) ---
         home_skipped = False
         with collect_workflow("home"):
@@ -2354,32 +2328,130 @@ def run_workflows(
                 client.call("qa.act", action="swipe", dispatch=dispatch,
                             points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
 
-        # ---- 5. Gate 4: Sounds Multilingual Subtitles + Full-Bleed Dice Zero-Drop Swap -------
+    def _run_unit01_kms_and_cpu():
+        with collect_workflow("unit01-kms-rotation-latency"):
+            reset_clock()
+            client.call("qa.wait_for", kms_submitted_rotation=270, portrait=False, timeout_ms=3000)
+            for orientation, degrees, viewport in (
+                ("portrait", 0, (800, 1280)), ("landscape", 270, (1280, 800)),
+            ):
+                before = client.call("qa.snapshot")
+                if before.get("kms_submitted_rotation") == degrees:
+                    raise RuntimeError(f"screen already at the {orientation} KMS rotation")
+                started = time.monotonic()
+                client.call("display.orientation_set", mode=orientation)
+                rotated = client.call(
+                    "qa.wait_for", kms_submitted_rotation=degrees, portrait=orientation == "portrait",
+                    viewport_width=viewport[0], viewport_height=viewport[1], timeout_ms=3000,
+                )["snapshot"]
+                if rotated["kms_submitted_frames"] <= before["kms_submitted_frames"]:
+                    raise RuntimeError(f"no new KMS frame submitted for {orientation}")
+                timings[f"rotation_to_{orientation}_ms"] = (time.monotonic() - started) * 1000
+
+        with collect_workflow("unit01-frame-cpu"):
+            reset_clock()
+            client.call("display.orientation_set", mode="landscape")
+            client.call("qa.wait_for", page="home", portrait=False, orient_settle=1.0,
+                        control_open=False, settled=True, timeout_ms=3500)
+
+            cpu_samples = {}
+
+            @contextlib.contextmanager
+            def measure_workload(name):
+                client.call("qa.frame_cpu", action="start")
+                try:
+                    yield
+                finally:
+                    cpu_samples[name] = client.call("qa.frame_cpu", action="stop")
+
+            # Include every frame of the tray's visible entrance, then
+            # isolate slider frames from the preceding orientation change.
+            with measure_workload("tray_open"):
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[640, 18], [640, 310]], duration_ms=260, settle_ms=350)
+                client.call("qa.wait_for", control_open=True, control_y=0.0, settled=True, timeout_ms=3000)
+
+            observed_volumes = [client.call("qa.snapshot")["volume"]]
+            with measure_workload("slider_drags"):
+                for start_x, end_x in ((360, 680), (680, 360), (360, 680)):
+                    client.call("qa.act", action="drag", dispatch=dispatch,
+                                points=[[start_x, 300], [end_x, 300]], duration_ms=760, settle_ms=100)
+                    end = client.call("qa.snapshot")
+                    if not end["control_open"]:
+                        raise RuntimeError("Control Tray closed during volume measurement")
+                    observed_volumes.append(end["volume"])
+
+            worst, sample = max(cpu_samples.items(), key=lambda item: item[1]["max_frame_cpu_ms"])
+            timings["kms_rendered_frames"] = cpu_samples["slider_drags"]["rendered_frames"]
+            timings["kms_cpu_clock_failures"] = sum(item["clock_failures"] for item in cpu_samples.values())
+            timings["max_frame_cpu_ms"] = sample["max_frame_cpu_ms"]
+            timings["kms_frame_cpu_details"] = {"workload": worst, **sample}
+            timings["kms_frame_cpu_workloads"] = cpu_samples
+            check(
+                "10-unit01-frame-cpu-workload",
+                cpu_samples["tray_open"]["rendered_frames"] > 1 and len(set(observed_volumes)) >= 2,
+                f"tray_frames={cpu_samples['tray_open']['rendered_frames']} volume={observed_volumes}",
+            )
+
+    def _run_hw_smoke_tour():
+        nonlocal test_sound_active
+        # 1. Warm idle Clock + verify real evdev Clock -> Apps -> Settings -> edge-swipe back
+        with collect_workflow("launcher-and-settings"):
+            grab("01-idle-clock", annotate=False, expect_non_black=0.002)
+            verify_touch_entry("02-dock-apps-entry", "Clock → Apps", open_apps_from_clock, "apps", "apps")
+            tap_grid_tile("Settings", "quack-settings")
+            client.call("qa.act", action="swipe", dispatch=dispatch,
+                        points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+            back_snap = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+            check("01-shell-landscape-back-to-source",
+                  back_snap["page"] == "apps" and not back_snap["control_open"],
+                  f"page={back_snap['page']} tray={back_snap['control_open']}")
+            reset_clock()
+            client.call("qa.wait_for", page="home", portrait=False, control_open=False, settled=True, timeout_ms=4000)
+            time.sleep(0.35)
+
+        # 2. Real evdev Control Tray swipe & smoothness check (with explicit dismissal)
+        with collect_workflow("clock-and-tray"):
+            film_tray = record_clip(
+                "01-control-tray-swipe",
+                "01 · Control Tray Pull-Down (0 dB)",
+                lambda: client.call(
+                    "qa.act", action="swipe", dispatch=dispatch,
+                    points=[[640, 18], [640, 440]], duration_ms=520, settle_ms=260,
+                ),
+                fps=24,
+                max_frames=36,
+                filmstrip_name="03-control-swipe-filmstrip.png",
+            )
+            snap, _ = grab("03-control-tray-open", annotate=True, expect_non_black=0.02)
+            check(
+                "01-control-tray-swipe",
+                snap["control_open"] is True
+                and film_tray["black_frames"] == 0
+                and float(film_tray["max_ui_tick_ms"]) < 16.6,
+                f"control_open={snap['control_open']} frames={film_tray['frame_count']} max_tick={film_tray['max_ui_tick_ms']}ms",
+            )
+            tray_smooth = audit_drag_smoothness(film_tray.get("frames_png_base64") or [])
+            check("01-control-tray-smoothness", tray_smooth["ok"], f"smooth={tray_smooth}")
+            if client.call("qa.snapshot")["control_open"]:
+                client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+            client.call("qa.wait_for", page="home", control_open=False, settled=True, timeout_ms=3000)
+
+        # 3. Real Home App check (read-only HA tiles or hidden when unconfigured)
+        _run_home_workflow()
+
+        # 4. Real 0 dB Sounds AudioTap verification
         with collect_workflow("sounds"):
             client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
             client.call("qa.audio_tap", action="clear")
             launch_from_grid("Sounds", "sounds-library")
             time.sleep(0.25)
             grab("10-sounds-library", annotate=False, expect_non_black=0.01)
-
-            if unit01:
-                client.call("sounds.play", subject="duck")
-                test_sound_active = True
-            else:
-                # A real card press spans multiple periodic catalog refreshes.
-                client.call("qa.act", action="long_press", dispatch=dispatch, label="Duck",
-                            hold_ms=700, settle_ms=240)
+            client.call("sounds.play", subject="duck")
+            test_sound_active = True
             client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
             time.sleep(0.25)
-            s1_snap, _ = grab("11-sounds-duck-take1", annotate=False, expect_non_black=0.02)
-            sub = s1_snap.get("sounds_subtitle", "")
-            title_ok = "duck" in s1_snap.get("sounds_title", "").lower()
-            if not unit01:
-                sub_ok = ("ברווז" in sub) and ("Утка" in sub) and ("take" not in sub.lower())
-            else:
-                sub_ok = "take" not in sub.lower()
-            check("05-gate4-sounds-multilingual", title_ok and sub_ok, f"title={s1_snap.get('sounds_title')!r} sub={sub!r}")
-
+            grab("11-sounds-duck-take1", annotate=False, expect_non_black=0.02)
             tap_stats = client.call("qa.audio_tap", action="status")
             wav_export = client.call("qa.audio_tap", action="save_wav", path="/tmp/quack-qa-duck-tap.wav", include_base64=True)
             (out_dir / "duck-output-tap.wav").write_bytes(base64.b64decode(wav_export["wav_base64"]))
@@ -2388,502 +2460,13 @@ def run_workflows(
                 tap_stats["nonzero_frames"] > 1000 and (audible or tap_stats["silent_gate_active"]),
                 f"nonzero={tap_stats['nonzero_frames']} rms={tap_stats['rms_dbfs']:.1f}dBFS",
             )
-
-            # Reveal full-bleed controls and record Dice swap burst.
-            client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
-            sounds_tree = client.call("qa.ui_tree")
-            dice_target = next((el for el in sounds_tree.get("elements", [])
-                                if "different" in str(el.get("id", "")).lower()
-                                or "different" in str(el.get("label", "")).lower()), None)
-            dice_bounds = dice_target.get("bounds") if dice_target else None
-            if not (isinstance(dice_bounds, list) and len(dice_bounds) == 4):
-                # The element tree can hit its output limit before the overlay.
-                # QuackSoundsOverlay anchors a 248px action row 36px from the right
-                # and bottom edges, with the 68px Dice button first in the row.
-                vw, vh = sounds_tree["viewport"]
-                dice_bounds = [vw - 36 - 248, vh - 36 - 76 + 4, 68, 68]
-            take_before = client.call("qa.snapshot").get("sounds_take_id")
-
-            def _trigger_dice():
-                bx, by, bw, bh = dice_bounds
-                client.call("qa.act", action="tap", dispatch=dispatch,
-                            x=int(bx + bw / 2), y=int(by + bh / 2), settle_ms=150)
-                time.sleep(0.45)
-
-            film_dice = record_clip(
-                "03-sounds-dice-swap",
-                "03 · Sounds Dice Swap",
-                _trigger_dice,
-                fps=20,
-                max_frames=28,
-            )
-            client.call("qa.wait_for", sounds_image_ready=True, timeout_ms=4000)
-            take_after = client.call("qa.snapshot").get("sounds_take_id")
-            time.sleep(0.15)
-            grab("12-sounds-duck-take2", annotate=False, expect_non_black=0.02)
-            take_diff = mean_abs_pixel_diff(out_dir / "11-sounds-duck-take1.png", out_dir / "12-sounds-duck-take2.png")
-            check(
-                "05-gate4-sounds-dice-swap",
-                film_dice.get("sounds_fullbleed_drops", 0) == 0
-                and film_dice["black_frames"] == 0
-                and bool(take_before) and bool(take_after) and take_before != take_after
-                and take_diff > 3.0,
-                f"take={take_before!r}->{take_after!r} drops={film_dice.get('sounds_fullbleed_drops', 0)} black={film_dice['black_frames']} diff={take_diff:.2f}",
-            )
-            if not unit01:
-                client.call("qa.act", action="swipe", dispatch=dispatch,
-                            points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
-                library = client.call("qa.snapshot")
-                check("05-sound-back-to-library",
-                      library["page"] == "sounds-library" and not library["sounds_title"],
-                      f"page={library['page']} title={library['sounds_title']!r}")
-                reset_clock()
-                client.call("sounds.play", subject="duck", auto_create=False)
-                test_sound_active = True
-                client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
-                client.call("qa.act", action="swipe", dispatch=dispatch,
-                            points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
-                clock = client.call("qa.snapshot")
-                check("05-sound-back-to-clock",
-                      clock["page"] == "home" and not clock["sounds_title"],
-                      f"page={clock['page']} title={clock['sounds_title']!r}")
             client.call("media.stop")
             test_sound_active = False
 
-        # ---- 6. Gate 1: H.264 mirroring and H.264/VP9 HLS over unixfdsink ---------------
-        with collect_workflow("airplay-video"):
-            if not unit01:
-                client.call("media.stop")
-                reset_clock()
-                client.call("qa.wait_for", page="home", sounds_fullbleed=False, timeout_ms=4000)
-                _run_vp9_rank_check(check)
-                with tempfile.TemporaryDirectory(prefix="quack-hls-") as hls_tmp:
-                    hls_dir = Path(hls_tmp)
-                    raw_path = hls_dir / "mirror.h264"
-                    fps = 24
-                    segment_count = 5
-                    source = [
-                        "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
-                        "!", f"video/x-raw,format=I420,width=1280,height=720,framerate={fps}/1",
-                    ]
-                    h264_hls = _build_h264_hls_fixture(
-                        hls_dir,
-                        width=1280,
-                        height=720,
-                        fps=fps,
-                        segment_count=segment_count,
-                        playlist_name="h264.m3u8",
-                        seg_prefix="h264",
-                        raw_path=raw_path,
-                    )
-                    vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
-                    vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
-                    decoder = next(
-                        name for name in ("avdec_h264", "openh264dec")
-                        if subprocess.run(["gst-inspect-1.0", name], stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL).returncode == 0
-                    )
-                    env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": f"{SOFTWARE_GST_RANK},{decoder}:PRIMARY"}
-                    sock_path = ipc_root / "airplay" / "video.sock"
-                    sock_path.parent.mkdir(parents=True, exist_ok=True)
-
-                    def verify_mirror(variant: str, pipeline: list[str], playbin: bool = False):
-                        sock_path.unlink(missing_ok=True)
-                        output = ["videoconvert", "!", "video/x-raw,format=NV12", "!", "unixfdsink"]
-                        if playbin:
-                            sink = f"{' '.join(output)} socket-path={json.dumps(str(sock_path))} sync=true async=false"
-                            pipeline = [*pipeline, f"video-sink={sink}", "audio-sink=fakesink"]
-                        else:
-                            pipeline = [*pipeline, "!", *output, f"socket-path={sock_path}", "sync=true", "async=false"]
-                        with tempfile.TemporaryFile() as gst_log:
-                            player = subprocess.Popen(
-                                ["gst-launch-1.0", "-q", *pipeline], env=env,
-                                stdout=gst_log, stderr=gst_log,
-                            )
-                            try:
-                                deadline = time.monotonic() + 4
-                                while not sock_path.is_socket() and player.poll() is None and time.monotonic() < deadline:
-                                    time.sleep(0.05)
-                                if not sock_path.is_socket():
-                                    gst_log.seek(0)
-                                    raise RuntimeError(gst_log.read().decode(errors="replace") or f"{variant} video socket unavailable")
-
-                                def capture_video():
-                                    client.call("qa.mirror", action="connect", source="QA iPhone", socket_path=str(sock_path))
-                                    deadline = time.monotonic() + 4
-                                    snap = client.call("qa.snapshot")
-                                    while snap.get("mirror_frames", 0) < 5 and time.monotonic() < deadline:
-                                        time.sleep(0.08)
-                                        snap = client.call("qa.snapshot")
-                                    label = f"13-airplay-{variant}"
-                                    snap, stats = grab(label, annotate=False, expect_non_black=0.40)
-                                    time.sleep(0.32)
-                                    shot = client.call("qa.screenshot", annotate=False, include_base64=True)
-                                    later = base64.b64decode(shot["png_base64"])
-                                    (out_dir / f"{label}-later.png").write_bytes(later)
-                                    frame = out_dir / f"{label}.png"
-                                    stds = rgb_channel_stddevs(frame)
-                                    motion = mean_abs_pixel_diff(frame, later)
-                                    check(
-                                        f"06-gate1-{variant}",
-                                        snap.get("page") == "mirror"
-                                        and snap.get("mirror_frames", 0) >= 5
-                                        and stats["non_black_ratio"] >= 0.40
-                                        and min(stds) > 25.0 and motion > 2.0,
-                                        f"page={snap.get('page')} frames={snap.get('mirror_frames')} "
-                                        f"lit={stats['non_black_ratio']:.3f} min_std={min(stds):.1f} motion={motion:.2f}",
-                                    )
-
-                                if variant == "h264-mirror":
-                                    record_clip("04-airplay-live-video", "04 · AirPlay Live Video (NV12)",
-                                                capture_video, fps=12, max_frames=26)
-                                else:
-                                    capture_video()
-                            finally:
-                                try:
-                                    client.call("qa.mirror", action="disconnect")
-                                finally:
-                                    if player.poll() is None:
-                                        player.terminate()
-                                    try:
-                                        player.wait(timeout=3)
-                                    except subprocess.TimeoutExpired:
-                                        player.kill()
-                                        player.wait()
-
-                    verify_mirror("h264-mirror", ["filesrc", f"location={raw_path}", "!", "h264parse", "!", decoder])
-                    for codec, playlist in (("h264", h264_hls), ("vp9", vp9_hls)):
-                        verify_mirror(f"{codec}-hls", ["playbin", f"uri={playlist.as_uri()}"], playbin=True)
-
-        # ---- 7. Music & Synced Lyrics + YouTube + Timers Apps --------------------------------
-        with collect_workflow("music"):
-            reset_clock()
-            open_apps_from_clock()
-            apps_labels = {
-                el.get("label")
-                for el in client.call("qa.ui_tree")["elements"]
-                if el.get("role") == "Button"
-            }
-            check("07-airplay-hidden-from-apps", "AirPlay" not in apps_labels, f"buttons={sorted(l for l in apps_labels if l)}")
-            if not unit01:
-                run_music_player_checks(client, dispatch, grab, check)
-            elif client.call("qa.snapshot").get("music_active"):
-                reset_clock()
-                open_now_playing(client, dispatch, 1280, artwork=True)
-                grab("14-player-live", annotate=False)
-                check("07-player-live-entry", True, "active music session opened via tray artwork")
-            else:
-                skip("07-player-live-entry", "no sender supplied an active music session")
-
-        with collect_workflow("youtube"):
-            # Standalone YouTube tile was removed from Apps Launcher (hardware AirPlay video is primary);
-            # keep voice/DIAL page routing verified via app.open.
-            reset_clock()
-            open_apps_from_clock()
-            apps_labels = {
-                el.get("label")
-                for el in client.call("qa.ui_tree")["elements"]
-                if el.get("role") == "Button"
-            }
-            check("07-youtube-hidden-from-apps", "YouTube" not in apps_labels,
-                  f"buttons={sorted(l for l in apps_labels if l)}")
-            client.call("app.open", app="youtube")
-            client.call("qa.wait_for", page="youtube", timeout_ms=3000)
-            time.sleep(0.3)
-            yt_snap, _ = grab("15-youtube-app", annotate=False, expect_non_black=0.01)
-            yt_tree = client.call("qa.ui_tree")
-            check(
-                "07-youtube-app",
-                yt_snap["page"] == "youtube"
-                and "482-910" not in json.dumps(yt_snap)
-                and "482-910" not in json.dumps(yt_tree),
-                f"page={yt_snap['page']}",
-            )
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=240)
-
-        with collect_workflow("timers"):
-            reset_clock()
-            if unit01:
-                # The Apps grid has no Timers tile. Use an existing identifiable
-                # timer without changing the household's live timers.
-                labels = [timer["label"] for timer in client.call("timer.list")["timers"] if timer.get("label")]
-                if labels:
-                    verify_touch_entry("07-timers-touch-entry", "Clock → active timer card",
-                                       lambda: tap_clock_timer_card(labels[0]), "timers", "timers")
-                else:
-                    skip("07-timers-touch-entry", "no named timer fixture on Clock. app.open positions the read-only page check")
-                    client.call("app.open", app="timers")
-            else:
-                baseline = client.call("qa.snapshot")["timer_count"]
-                label = "QA timer entry"
-                seed = client.call("timer.set", label=label, duration_secs=300)["timer"]["id"]
-                try:
-                    verify_touch_entry("07-timers-touch-entry", "Clock → simulator timer card",
-                                       lambda: tap_clock_timer_card(label), "timers", "timers")
-                finally:
-                    client.call("timer.cancel", id=seed)
-                client.call("qa.wait_for", timer_count=baseline, timeout_ms=3000)
-            timers = client.call("qa.wait_for", page="timers", timeout_ms=3000)["snapshot"]
-            if not unit01:
-                client.call("qa.act", action="tap", dispatch=dispatch, label="New timer", settle_ms=300)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Start", settle_ms=350)
-                deadline = time.monotonic() + 2
-                while client.call("qa.snapshot")["timer_count"] <= timers["timer_count"] and time.monotonic() < deadline:
-                    time.sleep(0.10)
-            time.sleep(0.3)
-            tm_snap, _ = grab("16-timers-app", annotate=False, expect_non_black=0.01)
-            check("07-timers-app", tm_snap["page"] == "timers"
-                  and (unit01 or tm_snap.get("timer_count") == timers["timer_count"] + 1),
-                  f"timer_count={tm_snap.get('timer_count')}")
-            if not unit01:
-                tree = client.call("qa.ui_tree")
-                # Slint identifies the inner touch area by its defining component.
-                # Match the button inside a timer row to exclude alarm delete buttons.
-                cancel = timer_cancel_target(tree["elements"])
-                before_cancel = tm_snap["timer_count"]
-                after_cancel = before_cancel
-                if cancel and before_cancel == timers["timer_count"] + 1:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=cancel["ref"], settle_ms=300)
-                    deadline = time.monotonic() + 2
-                    after_cancel = client.call("qa.snapshot")["timer_count"]
-                    while after_cancel == before_cancel and time.monotonic() < deadline:
-                        time.sleep(0.10)
-                        after_cancel = client.call("qa.snapshot")["timer_count"]
-                check("07-timer-cancel", bool(cancel) and after_cancel == before_cancel - 1
-                      and after_cancel == timers["timer_count"],
-                      f"cancel_target={bool(cancel)} timer_count={before_cancel}->{after_cancel}")
-
-        if not unit01 and not audible:
-            with collect_workflow("simulator-feature-fixtures"):
-                client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
-                fixture = client.call("qa.snapshot")
-                if fixture["silent_lease_active"] is not True or type(fixture.get("fixture_atlas_home")) is not bool:
-                    raise RuntimeError("Home control replays require the silent simulator Home fixture")
-                for seed in feature_seeds:
-                    feature_journey(
-                        f"04-home-controls-seed-{seed}",
-                        lambda journey, s=seed: home_control_sequence(journey, s, feature_negative_control),
-                        seed=seed,
-                    )
-                    if not feature_negative_control:
-                        feature_journey(
-                            f"04-home-light-cover-seed-{seed}",
-                            lambda journey, s=seed: home_light_and_cover_sequence(journey, s),
-                            seed=seed,
-                        )
-                feature_journey("07-timer-portrait-reopen-cancel", portrait_timer_sequence)
-        elif not unit01:
-            skip("04-home-fixture-control-sequences", "feature fixtures require a silent QA lease")
-            skip("07-touch-timer-fixtures", "timer rotation requires a silent QA lease")
-
-        # ---- 8. Gate 5: Cameras App Local & Remote Stream Verification -----------------------
-        with collect_workflow("cameras"):
-            if not unit01:
-                reset_clock()
-                cam_server, cam_port = _start_camera_fixture_server()
-                try:
-                    client.call(
-                        "qa.cameras_seed",
-                        cameras=[
-                            {
-                                "id": "front_local",
-                                "name": "Front Counter",
-                                "room": "Kitchen",
-                                "snapshot_url": f"http://127.0.0.1:{cam_port}/front.png",
-                                "source_badge": "Local",
-                            },
-                            {
-                                "id": "garden_go2rtc",
-                                "name": "Garden Patio",
-                                "room": "Outdoor",
-                                "snapshot_url": f"http://127.0.0.1:{cam_port}/garden.png",
-                                "source_badge": "go2rtc",
-                            },
-                        ],
-                    )
-                    client.call("cameras.open", cameras=["front_local", "garden_go2rtc"], layout=2)
-                    client.call("qa.wait_for", page="cameras", timeout_ms=4000)
-                    time.sleep(0.8)
-                    cam_snap1, cam_stats1 = grab("17-cameras-wall", annotate=False, expect_non_black=0.10)
-                    time.sleep(1.2)
-                    cam_shot2 = client.call("qa.screenshot", annotate=False, include_base64=True)
-                    cam_bytes2 = base64.b64decode(cam_shot2["png_base64"])
-                    (out_dir / "17b-cameras-wall-t2.png").write_bytes(cam_bytes2)
-                    cam_a = _to_rgb(out_dir / "17-cameras-wall.png")
-                    cam_b = _to_rgb(cam_bytes2)
-                    half = cam_a.width // 2
-                    regions = [(0, 0, half, cam_a.height), (half, 0, cam_a.width, cam_a.height)]
-                    diffs = [mean_abs_pixel_diff(cam_a.crop(region), cam_b.crop(region)) for region in regions]
-                    info = client.call("cameras.list")
-                    snapshots = {c["id"] for c in info["cameras"] if c.get("status") == "snapshot"}
-                    check(
-                        "08-gate5-camera-snapshot-fixtures",
-                        cam_snap1["page"] == "cameras"
-                        and cam_stats1["non_black_ratio"] > 0.10
-                        and set(info["slots"]) == {"front_local", "garden_go2rtc"}
-                        and snapshots == {"front_local", "garden_go2rtc"}
-                        and min(diffs) > 0.5,
-                        f"slots={info['slots']} snapshot_sources={sorted(snapshots)} "
-                        f"frame_diffs={[round(diff, 2) for diff in diffs]}",
-                    )
-                    client.call("qa.act", action="double_tap", dispatch=dispatch, x=960, y=400, settle_ms=300)
-                    focused = client.call("cameras.list")
-                    grab("17c-camera-single", annotate=False, expect_non_black=0.10)
-                    check("08-gate5-camera-focus-gesture",
-                          focused.get("layout") == 1 and focused.get("slots") == ["garden_go2rtc"],
-                          f"layout={focused.get('layout')} slots={focused.get('slots')}")
-                    for expected_page, expected_open in (("cameras", True), ("home", False)):
-                        client.call("qa.act", action="swipe", dispatch=dispatch,
-                                    points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
-                        back = client.call("qa.snapshot")
-                        grid = client.call("cameras.list")
-                        check(f"08-camera-back-to-{expected_page}",
-                              back["page"] == expected_page and grid["open"] == expected_open
-                              and (not expected_open or grid["layout"] == 2),
-                              f"page={back['page']} open={grid['open']} layout={grid['layout']}")
-                    # Home is the shell root: swiping Forward or Back from Home must NOT jump back into old apps/cameras.
-                    client.call("qa.act", action="swipe", dispatch=dispatch,
-                                points=[[1248, 400], [1040, 400]], duration_ms=260, settle_ms=320)
-                    stayed_home = client.call("qa.snapshot")
-                    check("08-camera-home-forward-stays-home",
-                          stayed_home["page"] == "home" and not stayed_home["camera_wall_open"],
-                          f"page={stayed_home['page']} open={stayed_home['camera_wall_open']}")
-                    client.call("cameras.close")
-                    check("08-gate5-camera-close", not client.call("cameras.list").get("open"),
-                          "camera wall stopped")
-
-                    hls_url = f"http://127.0.0.1:{cam_port}/hls/cam.m3u8"
-                    client.call(
-                        "qa.cameras_seed",
-                        cameras=[
-                            {
-                                "id": "hls_go2rtc",
-                                "name": "HLS Patio",
-                                "room": "Outdoor",
-                                "hls_url": hls_url,
-                                "source_badge": "HLS",
-                            },
-                        ],
-                    )
-                    test_camera_open = True
-                    client.call("cameras.open", cameras=["hls_go2rtc"], layout=1)
-                    client.call("qa.wait_for", page="cameras", timeout_ms=4000)
-                    hls_info = client.call("cameras.list")
-                    # Verify the exact cameras.rs StreamTransport::Hls GStreamer pipeline on host
-                    # (the builder container intentionally omits gst-launch-1.0/ffmpeg), capping the
-                    # decoded sample at 3 RGBA frames so a demuxer waiting on the next segment can
-                    # never hang QA.
-                    hls_w, hls_h = 640, 360
-                    frame_bytes = hls_w * hls_h * 4
-                    hls_env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": SOFTWARE_GST_RANK}
-                    hls_cmd = [
-                        "gst-launch-1.0", "-q",
-                        "souphttpsrc", f"location={hls_url}",
-                        "!", "hlsdemux",
-                        "!", "decodebin", "force-sw-decoders=true", "name=hlsdec",
-                        "hlsdec.", "!", "queue",
-                        "!", "videorate", "drop-only=true", "max-rate=10",
-                        "!", "videoscale", "add-borders=true",
-                        "!", "videoconvert",
-                        "!", f"video/x-raw,format=RGBA,width={hls_w},height={hls_h},pixel-aspect-ratio=1/1",
-                        "!", "fdsink", "fd=1", "sync=false", "async=false",
-                    ]
-                    hls_frames: list[Image.Image] = []
-                    hls_proc = subprocess.Popen(
-                        hls_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=hls_env
-                    )
-                    try:
-                        raw = bytearray()
-                        deadline = time.monotonic() + 10.0
-                        target_bytes = frame_bytes * 3
-                        while len(raw) < target_bytes and time.monotonic() < deadline:
-                            chunk = hls_proc.stdout.read(min(65536, target_bytes - len(raw)))
-                            if not chunk:
-                                break
-                            raw.extend(chunk)
-                        for idx in range(len(raw) // frame_bytes):
-                            seg = bytes(raw[idx * frame_bytes:(idx + 1) * frame_bytes])
-                            hls_frames.append(Image.frombytes("RGBA", (hls_w, hls_h), seg).convert("RGB"))
-                    finally:
-                        hls_proc.terminate()
-                        try:
-                            hls_proc.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            hls_proc.kill()
-                    hls_non_black = 0.0
-                    hls_min_std = 0.0
-                    hls_motion = 0.0
-                    if hls_frames:
-                        hls_png = out_dir / "17d-camera-hls-live.png"
-                        hls_frames[-1].save(hls_png)
-                        captures.append({
-                            "id": "17d-camera-hls-live",
-                            "file": hls_png.name,
-                            "size": [hls_w, hls_h],
-                            "issues": [],
-                        })
-                        pixels = list(hls_frames[-1].getdata())
-                        hls_non_black = sum(1 for r, g, b in pixels if r > 12 or g > 12 or b > 12) / max(1, len(pixels))
-                        hls_min_std = min(rgb_channel_stddevs(hls_frames[-1]))
-                        if len(hls_frames) >= 2:
-                            hls_motion = mean_abs_pixel_diff(hls_frames[0], hls_frames[-1])
-                    check(
-                        "08-gate5-camera-hls-sim",
-                        hls_info.get("open")
-                        and hls_info.get("slots") == ["hls_go2rtc"]
-                        and len(hls_frames) >= 2
-                        and hls_non_black >= 0.40
-                        and hls_min_std > 25.0
-                        and hls_motion > 2.0,
-                        f"slots={hls_info.get('slots')} decoded_frames={len(hls_frames)} "
-                        f"lit={hls_non_black:.3f} min_std={hls_min_std:.1f} motion={hls_motion:.2f}",
-                    )
-                    client.call("cameras.close")
-                    test_camera_open = False
-                finally:
-                    cam_server.shutdown()
-                    cam_server.server_close()
-            else:
-                camera_id = os.environ.get("QUACK_UNIT01_CAMERA_ID", "").strip()
-                if not camera_id:
-                    skip("08-gate5-cameras-wall-unit01", "no explicitly permitted camera source was selected")
-                else:
-                    cam_info = client.call("cameras.list")
-                    selected = any(c.get("id") == camera_id for c in cam_info.get("cameras", []))
-                    if not selected:
-                        check("08-gate5-cameras-wall-unit01", False,
-                              "the explicitly selected camera source is unavailable")
-                    else:
-                        test_camera_open = True
-                        try:
-                            client.call("cameras.open", cameras=[camera_id], layout=1)
-                        except Exception as exc:
-                            raise RuntimeError("the explicitly selected camera source could not be opened") from exc
-                        client.call("qa.wait_for", page="cameras", timeout_ms=4000)
-                        deadline = time.monotonic() + 8.0
-                        status = "connecting"
-                        while time.monotonic() < deadline:
-                            info = client.call("cameras.list")
-                            status = next((c.get("status") for c in info["cameras"] if c["id"] == camera_id), None)
-                            if info.get("open") and info.get("slots") == [camera_id] and status == "live":
-                                break
-                            time.sleep(0.15)
-                        # The camera manager publishes Live only after a decoded frame arrives.
-                        # A lit camera page or fallback snapshot cannot confirm a live feed.
-                        check(
-                            "08-gate5-cameras-wall-unit01",
-                            info.get("open") and info.get("slots") == [camera_id] and status == "live",
-                            f"selected source decoder status={status}",
-                        )
-                        client.call("cameras.close")
-                        test_camera_open = False
-
-        # ---- 9. Voice Multi-Stage + Barge-In & Portrait (800x1280) Recorded Flip -------------
+        # 5 & 6. Real silent voice turn + portrait orientation flip & evdev touch
         with collect_workflow("voice-and-portrait"):
             reset_clock()
             client.call("qa.wait_for", page="home", timeout_ms=3000)
-
             voice_res = client.call(
                 "qa.voice_turn",
                 utterance="What time is it?",
@@ -2902,28 +2485,6 @@ def run_workflows(
                 f"closed={voice_res['closed']} nonzero={v_tap['nonzero_frames']} rms={v_tap['rms_dbfs']:.1f}dBFS",
             )
 
-            barge_res = client.call(
-                "qa.voice_turn",
-                utterance="Tell me a long story",
-                reply="Once upon a midnight dreary while the appliance stayed silent...",
-                speech_ms=700,
-                barge_in_stop=True,
-            )
-            barge_snap, _ = grab("18-after-voice-stop", annotate=False, expect_non_black=0.002)
-            check(
-                "09-voice-barge-in-stop",
-                barge_res["closed"] is True and not barge_snap.get("voice_error_visible", False),
-                f"closed={barge_res['closed']} error_visible={barge_snap.get('voice_error_visible')}",
-            )
-
-            conversation_checks = runpy.run_path(str(Path(__file__).with_name("quack-e2e-voice.py")))
-            conversation_checks["run_conversation_checks"](
-                client, dispatch, check, grab, record_clip,
-                negative_control=feature_negative_control, verify_history=not unit01,
-            )
-
-            run_volume_hud_checks(client, check, grab, record_clip)
-
             def _portrait_flip_and_tray():
                 client.call("display.orientation_set", mode="portrait")
                 client.call("qa.wait_for", portrait=True, timeout_ms=4000)
@@ -2941,1792 +2502,2777 @@ def run_workflows(
             p_tray, _ = grab("19-portrait-control-tray", annotate=True, expect_non_black=0.02, expected_size=(800, 1280))
             check("09-portrait-control-swipe", p_tray["portrait"] is True and p_tray["control_open"] is True,
                   f"viewport={p_tray['viewport_width']}x{p_tray['viewport_height']} control={p_tray['control_open']}")
-            check_control_grid(p_tray, "portrait")
-            client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=320)
-            client.call("qa.wait_for", page="quack-settings", portrait=True, control_open=False, timeout_ms=3000)
-            check("09-portrait-settings-touch-entry", True, "Portrait Control Tray opened Settings")
-            reset_clock()
-            open_apps_from_clock()
-            check_app_inventory(client.call("qa.ui_tree"), "portrait")
-            tap_grid_tile("Settings", "quack-settings")
-            time.sleep(0.32)
-            grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
-            with collect_workflow("02-restart-cancel-portrait"):
-                check_restart_cancellation(client, dispatch, grab, portrait=True)
-                check("02-restart-cancel-portrait", True, "outside tap blocked and Cancel returned to Settings")
-
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
-            p_back = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
-            p_home = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
-            check("09-portrait-edge-swipe-back", p_back["page"] == "apps" and p_home["page"] == "home",
-                  f"back={p_back['page']} home={p_home['page']}")
-
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
+            if client.call("qa.snapshot").get("control_open"):
+                client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+            client.call("qa.wait_for", portrait=False, control_open=False, settled=True, timeout_ms=3000)
 
-        with collect_workflow("weather-forecast-details"):
-            for portrait in (False, True):
-                client.call("display.orientation_set", mode="portrait" if portrait else "landscape")
-                client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=5000)
-                launch_from_grid("Weather", "weather")
-                check_weather_details(client, dispatch, grab, portrait)
-                check("weather-forecast-details", True,
-                      f"hourly detail, daily page and both return gestures passed in portrait={portrait}")
-
-        # ---- 10. Photo Screen Saver & Zero-Typing QR Setup -----------------------------
-        with collect_workflow("screensaver-and-setup"):
-            test_screensaver_active = True
-            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
-            client.call("display.orientation_set", mode="landscape")
-            client.call("focus.set", mode="off")
-            client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
-            reset_clock()
-
-            client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-            time.sleep(0.25)
-
-            settings_tree = client.call("qa.ui_tree")
-            ss_card = (
-                next(
-                    (el for el in settings_tree.get("elements", [])
-                     if "configure-touch" in el.get("id", "")
-                     or "screensaver-card-touch" in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in settings_tree.get("elements", [])
-                     if el.get("label") in ("Screen Saver", "Configure", "SCREEN SAVER")),
-                    None,
-                )
-            )
-            if ss_card is not None:
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_card["ref"], settle_ms=300)
+        # 7. Real WPE Canvas / quack-web IPC check (if present on unit01)
+        with collect_workflow("play-and-canvas"):
+            apps = client.call("app.list").get("apps", [])
+            if "play" not in apps:
+                skip("10d-play-library-loaded", "Play / WPE Canvas not present on Unit 01")
             else:
-                # Balanced 4x2 Landscape Settings layout: Row 4 Left card spans x=82..626, y=458..562.
-                client.call("qa.act", action="tap", dispatch=dispatch, x=354, y=510, settle_ms=300)
-
-            setup_snap = client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3000)["snapshot"]
-            grab("21-screensaver-setup", annotate=True, expect_non_black=0.02)
-            min_albums = 2 if not unit01 else 0
-            on_this_day_ok = (
-                isinstance(setup_snap.get("screensaver_on_this_day"), bool)
-                if unit01
-                else (setup_snap.get("screensaver_on_this_day") is True)
-            )
-            check(
-                "10-screensaver-setup",
-                setup_snap.get("screensaver_setup_open") is True
-                and setup_snap.get("screensaver_album_count", 0) >= min_albums
-                and on_this_day_ok,
-                f"setup_open={setup_snap.get('screensaver_setup_open')} albums={setup_snap.get('screensaver_album_count')} on_this_day={setup_snap.get('screensaver_on_this_day')}",
-            )
-
-            setup_tree = client.call("qa.ui_tree")
-            add_btn = (
-                next(
-                    (el for el in setup_tree.get("elements", [])
-                     if "add-touch" in el.get("id", "") and "empty-add-touch" not in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in setup_tree.get("elements", [])
-                     if el.get("label") in ("+ Add Album", "+ Add iCloud")),
-                    None,
-                )
-            )
-            if add_btn is None:
-                raise RuntimeError("'+ Add Album' button not found in qa.ui_tree")
-            client.call("qa.act", action="tap", dispatch=dispatch, ref=add_btn["ref"], settle_ms=300)
-
-            qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, screensaver_qr_ready=True,
-                                  timeout_ms=3000)["snapshot"]
-            grab("22-screensaver-qr-setup", annotate=True, expect_non_black=0.05)
-            check(
-                "10-screensaver-qr-open",
-                qr_snap.get("screensaver_qr_open") is True,
-                f"qr_open={qr_snap.get('screensaver_qr_open')}",
-            )
-
-            if not unit01:
-                qr_url = qr_snap.get("screensaver_qr_fixture_url")
-                qr_parts = urllib.parse.urlsplit(qr_url or "")
-                if qr_parts.port != qr_snap.get("companion_port"):
-                    raise AssertionError("Photo QR must use the reachable Companion listener")
-                with urllib.request.urlopen(qr_url, timeout=5) as browser:
+                client.call("app.open", app="play")
+                play_snap = client.call("qa.wait_for", page="play", timeout_ms=3500)["snapshot"]
+                deadline = time.monotonic() + 3.0
+                while int(play_snap.get("play_cards_count", 0)) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    play_snap = client.call("qa.snapshot")
+                if int(play_snap.get("play_cards_count", 0)) < 3:
+                    skip("10d-play-library-loaded", f"Play library unavailable on Unit 01 (cards={play_snap.get('play_cards_count')})")
+                else:
+                    grab("29-play-library", annotate=True, expect_non_black=0.01)
                     check(
-                        "10-screensaver-qr-browser",
-                        browser.status == 200 and b"Add Photo Album" in browser.read(),
-                        "Phone browser form opened on the Companion listener",
+                        "10d-play-library-loaded",
+                        play_snap.get("page") == "play" and int(play_snap.get("play_cards_count", 0)) >= 3,
+                        f"page={play_snap.get('page')} cards={play_snap.get('play_cards_count')}",
                     )
-
-            qr_tree = client.call("qa.ui_tree")
-            done_btn = (
-                next(
-                    (el for el in qr_tree.get("elements", [])
-                     if "done-touch" in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in qr_tree.get("elements", [])
-                     if el.get("label") == "Done"),
-                    None,
-                )
-            )
-            if done_btn is None:
-                raise RuntimeError("QR modal 'Done' button not found in qa.ui_tree")
-            client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
-            qr_closed = client.call("qa.wait_for", screensaver_qr_open=False, timeout_ms=3000)["snapshot"]
-            check(
-                "10-screensaver-qr-close",
-                qr_closed.get("screensaver_qr_open") is False,
-                f"qr_open={qr_closed.get('screensaver_qr_open')}",
-            )
-
-            if not unit01:
-                try:
-                    urllib.request.urlopen(qr_url, timeout=5).close()
-                except urllib.error.HTTPError as error:
-                    check("10-screensaver-qr-revoked", error.code == 403, "Dismissed QR rejected")
-                else:
-                    check("10-screensaver-qr-revoked", False, "Dismissed QR remained usable")
-
-            if not unit01 or qr_closed.get("screensaver_album_count", 0) > 0:
-                setup_tree = client.call("qa.ui_tree")
-                diptych_el = next(
-                    (el for el in setup_tree.get("elements", []) if el.get("label") == "Diptych"),
-                    None,
-                )
-                if diptych_el is not None:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=diptych_el["ref"], settle_ms=200)
-                else:
-                    client.call("settings.patch", screensaver_style="diptych")
-
-                preview_el = (
-                    next(
-                        (el for el in setup_tree.get("elements", [])
-                         if "preview-touch" in el.get("id", "")),
-                        None,
+                    client.call("canvas.show", pack_id="builtin-guess-sound")
+                    client.call("qa.wait_for", canvas_active=True, timeout_ms=4000)
+                    hint_res = client.call("canvas.interact", command="show_hint", args={})
+                    check("10d-canvas-voice-interact", bool(hint_res.get("ok", True)), f"hint={hint_res.get('ok', True)}")
+                    client.call("focus.set", mode="sleep")
+                    sleep_canvas = client.call(
+                        "qa.wait_for",
+                        focus_mode="sleep",
+                        canvas_active=False,
+                        canvas_wpe_active=False,
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    check(
+                        "10d-canvas-sleep-suppression-and-idle-teardown",
+                        sleep_canvas.get("canvas_active") is False and sleep_canvas.get("canvas_wpe_active") is False,
+                        f"active={sleep_canvas.get('canvas_active')} wpe_active={sleep_canvas.get('canvas_wpe_active')}",
                     )
-                    or next(
-                        (el for el in setup_tree.get("elements", [])
-                         if el.get("label") == "Preview"),
-                        None,
-                    )
-                )
-                if preview_el is None:
-                    raise RuntimeError("'Preview' button not found in qa.ui_tree")
-
-                seen_memory_badges = []
-
-                def _screensaver_transitions():
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=preview_el["ref"], settle_ms=100)
-                    first_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)["snapshot"]
-                    if first_snap.get("screensaver_memory_badge"):
-                        seen_memory_badges.append(first_snap["screensaver_memory_badge"])
-                    time.sleep(0.75)
-                    snap_pre_swipe = client.call("qa.snapshot")
-                    if snap_pre_swipe.get("screensaver_memory_badge"):
-                        seen_memory_badges.append(snap_pre_swipe["screensaver_memory_badge"])
-                    client.call(
-                        "qa.act",
-                        action="swipe",
-                        dispatch=dispatch,
-                        points=[[980, 400], [260, 400]],
-                        duration_ms=220,
-                        settle_ms=900,
-                    )
-                    snap_post_swipe = client.call("qa.snapshot")
-                    if snap_post_swipe.get("screensaver_memory_badge"):
-                        seen_memory_badges.append(snap_post_swipe["screensaver_memory_badge"])
-                    client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
-                    hud_tree = client.call("qa.ui_tree")
-                    clock_btn = (
-                        next(
-                            (el for el in hud_tree.get("elements", [])
-                             if "exit-touch" in el.get("id", "")),
-                            None,
-                        )
-                        or next(
-                            (el for el in hud_tree.get("elements", [])
-                             if el.get("label") == "Clock" and el.get("bounds", [0, 0, 0, 0])[1] > 600),
-                            None,
-                        )
-                    )
-                    if clock_btn is not None:
-                        client.call("qa.act", action="tap", dispatch=dispatch, ref=clock_btn["ref"], settle_ms=420)
-                    else:
-                        client.call("screensaver.stop")
-                        time.sleep(0.42)
-
-                film_ss = record_clip(
-                    "06-screensaver-transitions",
-                    "06 · Screensaver Enter, Crossfade & Exit",
-                    _screensaver_transitions,
-                    fps=12,
-                    max_frames=36,
-                )
-                exited_snap = client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]
-                check(
-                    "10-screensaver-transitions-clip",
-                    int(film_ss.get("frame_count", 0)) >= 2
-                    and film_ss.get("black_frames") == 0
-                    and float(film_ss.get("max_ui_tick_ms", 0.0)) < 16.6
-                    and exited_snap.get("screensaver_active") is False,
-                    f"frames={film_ss.get('frame_count')} tick={film_ss.get('max_ui_tick_ms')}ms exited={not exited_snap.get('screensaver_active')}",
-                )
-
-                client.call("screensaver.start", style="diptych")
-                client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)
-                time.sleep(0.75)
-                ss_land, _ = grab("23-screensaver-active-landscape", annotate=False, expect_non_black=0.20)
-                land_subtitle = str(ss_land.get("screensaver_subtitle", ""))
-                if ss_land.get("screensaver_memory_badge"):
-                    seen_memory_badges.append(ss_land["screensaver_memory_badge"])
-                if not unit01 and not any("years ago today" in b for b in seen_memory_badges):
-                    prev_gen = int(ss_land.get("screensaver_slide_gen", 0))
-                    for _ in range(8):
-                        client.call("screensaver.next")
-                        client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
-                        time.sleep(0.25)
-                        probe = client.call("qa.snapshot")
-                        if int(probe.get("screensaver_slide_gen", 0)) == prev_gen:
-                            time.sleep(0.25)
-                            probe = client.call("qa.snapshot")
-                        prev_gen = int(probe.get("screensaver_slide_gen", 0))
-                        if probe.get("screensaver_memory_badge"):
-                            seen_memory_badges.append(probe["screensaver_memory_badge"])
-                        if any("years ago today" in b for b in seen_memory_badges):
-                            break
-                has_year_in_subtitle = bool(re.search(r"\b(?:19|20)\d{2}\b", land_subtitle))
-                has_years_ago_badge = any("years ago today" in b for b in seen_memory_badges)
-                check(
-                    "10-screensaver-active-landscape",
-                    ss_land.get("screensaver_active") is True
-                    and int(ss_land.get("screensaver_slide_gen", 0)) >= 1
-                    and has_year_in_subtitle
-                    and (unit01 or has_years_ago_badge),
-                    (
-                        f"active={ss_land.get('screensaver_active')} "
-                        f"slide_gen={ss_land.get('screensaver_slide_gen')} "
-                        f"subtitle={land_subtitle!r} badges={seen_memory_badges}"
-                    ),
-                )
-
-                client.call("display.orientation_set", mode="portrait")
-                client.call("qa.wait_for", portrait=True, timeout_ms=4000)
-                time.sleep(0.45)
-                ss_port, _ = grab(
-                    "24-screensaver-portrait",
-                    annotate=False,
-                    expect_non_black=0.20,
-                    expected_size=(800, 1280),
-                )
-                check(
-                    "10-screensaver-portrait",
-                    ss_port.get("portrait") is True and ss_port.get("screensaver_active") is True,
-                    f"portrait={ss_port.get('portrait')} active={ss_port.get('screensaver_active')}",
-                )
-
-                client.call("focus.set", mode="sleep")
-                client.call("qa.wait_for", focus_mode="sleep", screensaver_active=False, timeout_ms=3000)
-                time.sleep(0.45)
-                ss_sleep = client.call("qa.snapshot")
-                check(
-                    "10-screensaver-sleep-suppressed",
-                    ss_sleep.get("screensaver_active") is False,
-                    f"active_in_sleep={ss_sleep.get('screensaver_active')}",
-                )
-
-                client.call("focus.set", mode="off")
-                client.call("display.orientation_set", mode="landscape")
-                client.call("screensaver.stop")
-                client.call("qa.wait_for", focus_mode="off", portrait=False, screensaver_active=False, timeout_ms=4000)
+                    client.call("focus.set", mode="off")
+                    client.call("qa.wait_for", focus_mode="off", timeout_ms=4000)
                 reset_clock()
 
-                # 1-Tap Manual Start from Apps Grid
-                client.call("qa.act", action="swipe", dispatch=dispatch,
-                            points=[[640, 782], [640, 360]], duration_ms=260, settle_ms=360)
-                if client.call("qa.snapshot")["page"] != "apps":
-                    client.call("app.open", app="apps")
-                    client.call("qa.wait_for", page="apps", timeout_ms=3000)
+        # 8. Real KMS rotation latency & DRM/KMS/GLES frame CPU workload
+        _run_unit01_kms_and_cpu()
+
+    try:
+        # Keep a private in-memory baseline so the lease's built-in restore can be checked.
+        settings_before = client.call("settings.get").get("settings")
+        pre_test = client.call("qa.snapshot")
+        if unit01:
+            active_sessions = [
+                bool(pre_test.get("music_active")),
+                bool(pre_test.get("sound_playing")),
+                bool(pre_test.get("camera_wall_open")),
+                bool(pre_test.get("mirror_frames", 0)) or pre_test.get("page") == "mirror",
+            ]
+            if any(active_sessions):
+                raise RuntimeError("Unit 01 QA requires existing Quack media, camera, and mirroring sessions to be idle")
+        lease = client.call("qa.lease", action="acquire", audible=audible, ttl_secs=360)
+        lease_acquired = bool(lease.get("active"))
+        check("00-silence-guard", lease_acquired and lease.get("silent_0db") == (not audible), f"lease={lease}")
+        if not lease_acquired or lease.get("silent_0db") != (not audible):
+            raise RuntimeError(f"QA lease did not confirm requested audio mode: {lease}")
+
+        if unit01:
+            skip("04-home-fixture-control-sequences", "Home controls use synthetic entities in the simulator")
+            skip("06-live-airplay-source-unit01", "a live AirPlay sender was not provided")
+            skip("07-touch-timer-fixtures", "timer create and cancel require isolated simulator state")
+        else:
+            skip("10-unit01-hw-telemetry", "kernel evdev, KMS, resource and journal audit require Unit 01")
+            skip("08-gate5-cameras-wall-unit01", "live RTSP and go2rtc sources require Unit 01")
+
+        # Normalize clean starting surface: landscape Minimal Clock with Focus off.
+        client.call("display.orientation_set", mode="landscape")
+        client.call("focus.set", mode="off")
+        client.call("settings.patch", clock_face="minimal", launcher="grid", accent="ivory")
+        client.call("app.open", app="clock")
+        client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+
+        run_full = not (unit01 and profile == "hw-smoke")
+        if not run_full:
+            _run_hw_smoke_tour()
+
+        # ---- Shard Group 1: shell-clock ----------------------------------------------------
+        if run_full and "shell-clock" in active_groups:
+            with collect_workflow("clock-faces"):
+                run_clock_face_checks(client, dispatch, check, grab, record_clip, seed_timer=not unit01)
+
+            with collect_workflow("shell-gestures"):
+                run_shell_gesture_checks(client, dispatch, check, grab, record_clip)
+
+            # ---- 0. QuackStartupOverlay & Boot-Splash Handoff Alignment -------------------------
+            if not unit01:
+                with collect_workflow("startup-overlay-alignment"):
+                    splash_mod = _load_boot_splash_module()
+                    duck_path = Path(__file__).resolve().parent.parent / "brand/startup/rig/duck.webp"
+                    duck = splash_mod.load_monolith_duck(duck_path)
+                    for orientation, is_portrait, expected_size in (
+                        ("landscape", False, (1280, 800)),
+                        ("portrait", True, (800, 1280)),
+                    ):
+                        client.call("display.orientation_set", mode=orientation)
+                        client.call(
+                            "qa.wait_for",
+                            page="home",
+                            portrait=is_portrait,
+                            viewport_width=expected_size[0],
+                            viewport_height=expected_size[1],
+                            settled=True,
+                            timeout_ms=4000,
+                        )
+                        startup_captures = []
+                        try:
+                            for stage, t, rms in (("handoff", 0.0, 0.0), ("chime", 0.4, 0.9), ("release", 1.00, 0.0)):
+                                client.call("qa.startup_overlay", t=t, rms=rms)
+                                time.sleep(0.15)
+                                label = f"00-startup-overlay-{orientation}-{stage}"
+                                grab(label, annotate=False, expect_non_black=0.0, expected_size=expected_size)
+                                startup_captures.append((stage, label))
+                        finally:
+                            client.call("qa.startup_overlay", t=-1.0, rms=0.0)
+                            time.sleep(0.08)
+
+                        # Round-trip build-boot-splash.py (splash-{orientation}.bin + fb0-{orientation}.bgrx.gz)
+                        upright = splash_mod.render_upright(duck, portrait=is_portrait)
+                        native = splash_mod.to_native_panel(upright, portrait=is_portrait)
+                        splash_blob = splash_mod.build_splash_payload(native)
+                        decoded_splash = splash_mod.decode_rle24_splash(splash_blob)
+                        fb0_raw = splash_mod.encode_fb0_bgrx(native)
+                        decoded_fb0 = splash_mod.decode_fb0_bgrx(
+                            fb0_raw, splash_mod.PANEL_W, splash_mod.PANEL_H
+                        )
+                        rot = splash_mod.native_rotation_for_orientation(portrait=is_portrait)
+                        inv = splash_mod._INV_TRANSPOSE[rot]
+                        ref_splash = decoded_splash if inv is None else decoded_splash.transpose(inv)
+                        ref_fb0 = decoded_fb0 if inv is None else decoded_fb0.transpose(inv)
+                        roundtrip_ok = ref_splash.tobytes() == upright.tobytes() == ref_fb0.tobytes()
+
+                        # Restrict below-mark crop above the "Quack" wordmark (cy + mark_sz * 0.52).
+                        ref_box = measure_ivory_mark_box(ref_splash)
+                        y_cut = (ref_box["y"] + ref_box["h"] + 12) if ref_box else None
+                        handoff_box = None
+                        for stage, label in startup_captures:
+                            capture = out_dir / f"{label}.png"
+                            cap_box = measure_ivory_mark_box(capture, y_max=y_cut)
+                            if stage == "handoff":
+                                handoff_box = cap_box
+                            stationary = (
+                                cap_box is not None and handoff_box is not None
+                                and all(cap_box[key] == handoff_box[key] for key in ("x", "y", "w", "h"))
+                                and abs(cap_box["cx"] - handoff_box["cx"]) < 0.25
+                                and abs(cap_box["cy"] - handoff_box["cy"]) < 0.25
+                            )
+                            dx = abs(cap_box["cx"] - ref_box["cx"]) if (cap_box and ref_box) else 999.0
+                            dy = abs(cap_box["cy"] - ref_box["cy"]) if (cap_box and ref_box) else 999.0
+                            dw = abs(cap_box["w"] - ref_box["w"]) if (cap_box and ref_box) else 999
+                            dh = abs(cap_box["h"] - ref_box["h"]) if (cap_box and ref_box) else 999
+                            wordmark = measure_ivory_mark_box(capture, y_min=y_cut) if y_cut else None
+                            check(
+                                f"00-startup-boot-alignment-{orientation}-{stage}",
+                                roundtrip_ok and stationary and cap_box is not None and ref_box is not None
+                                and dx <= 4.0 and dy <= 4.0 and dw <= 8 and dh <= 8
+                                and (wordmark is None) == (stage == "handoff"),
+                                f"roundtrip={roundtrip_ok} dx={dx:.2f}px dy={dy:.2f}px dw={dw}px dh={dh}px "
+                                f"stationary={stationary} cap={cap_box} ref={ref_box} wordmark={wordmark}",
+                            )
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+
+            # ---- 1. Clock & Control Tray (including Sleep Focus pull-down regression) -------
+            with collect_workflow("clock-and-tray"):
+                snap, _ = grab("01-idle-clock", annotate=False, expect_non_black=0.002)
+                check_ordinary_page(snap, client.call("qa.ui_tree"), "home")
+                check("01-idle-clock", True, "Clock face visible with no ambient cast or switcher")
+
+                # Analog clock face capture (landscape idle).
+                client.call("settings.patch", clock_face="analog")
+                client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=3000)
+                time.sleep(0.15)
+                analog_snap, _ = grab("01b-analog-clock", annotate=False, expect_non_black=0.004)
+                analog_tree = client.call("qa.ui_tree")["elements"]
+                has_analog = any(el.get("type") == "QuackAnalogClock" for el in analog_tree)
+                check("01-analog-clock-face", analog_snap["page"] == "home" and has_analog,
+                      f"page={analog_snap['page']} analog_present={has_analog}")
+
+                # Portrait idle Flip Clock (HH over MM) capture.
+                client.call("settings.patch", clock_face="flip")
+                client.call("display.orientation_set", mode="portrait")
+                client.call("qa.wait_for", page="home", portrait=True, viewport_width=800, viewport_height=1280,
+                            settled=True, timeout_ms=4000)
+                time.sleep(0.15)
+                p_flip_snap, _ = grab("01c-portrait-flip-clock", annotate=False, expect_non_black=0.004,
+                                      expected_size=(800, 1280))
+                p_flip_tree = client.call("qa.ui_tree")["elements"]
+                p_flip_el = next((el for el in p_flip_tree if el.get("type") == "QuackFlipClock"), None)
+                p_flip_centered = (
+                    p_flip_el is not None
+                    and abs((p_flip_el["bounds"][1] + p_flip_el["bounds"][3] / 2) - 640.0) <= 24.0
+                    and p_flip_el["bounds"][1] + p_flip_el["bounds"][3] <= 1220.0
+                )
+                check("01-portrait-flip-clock",
+                      p_flip_snap["page"] == "home" and p_flip_snap["portrait"] is True and p_flip_centered,
+                      f"portrait={p_flip_snap['portrait']} flip_bounds={p_flip_el['bounds'] if p_flip_el else None}")
+
+                client.call("display.orientation_set", mode="landscape")
+                client.call("settings.patch", clock_face="minimal")
+                client.call("qa.wait_for", page="home", portrait=False, settled=True, timeout_ms=4000)
+                time.sleep(0.35)
+
+                film_tray = record_clip(
+                    "01-control-tray-swipe",
+                    "01 · Control Tray Pull-Down (0 dB)",
+                    lambda: client.call(
+                        "qa.act", action="swipe", dispatch=dispatch,
+                        points=[[640, 18], [640, 440]], duration_ms=520, settle_ms=260,
+                    ),
+                    fps=24,
+                    max_frames=36,
+                    filmstrip_name="03-control-swipe-filmstrip.png",
+                )
+                snap, _ = grab("03-control-tray-open", annotate=True, expect_non_black=0.02)
+                check(
+                    "01-control-tray-swipe",
+                    snap["control_open"] is True
+                    and film_tray["black_frames"] == 0
+                    and float(film_tray["max_ui_tick_ms"]) < 16.6,
+                    f"control_open={snap['control_open']} frames={film_tray['frame_count']} max_tick={film_tray['max_ui_tick_ms']}ms",
+                )
+                tray_smooth = audit_drag_smoothness(film_tray.get("frames_png_base64") or [])
+                check("01-control-tray-smoothness", tray_smooth["ok"], f"smooth={tray_smooth}")
+
+                tree = client.call("qa.ui_tree")
+                check("01-slint-element-tree", tree["count"] >= 5, f"elements={tree['count']} warnings={tree['warnings']}")
+                check_control_grid(snap, "landscape")
+
+                before_vol = snap["volume"]
+                before_bri = snap["brightness"]
+                client.call("qa.act", action="drag", dispatch=dispatch,
+                            points=[[360, 384], [650, 384]], duration_ms=240, settle_ms=160)
+                client.call("qa.act", action="drag", dispatch=dispatch,
+                            points=[[360, 300], [680, 300]], duration_ms=240, settle_ms=160)
+                after_sliders = client.call("qa.snapshot")
+                check(
+                    "01-control-sliders",
+                    after_sliders["brightness"] != before_bri
+                    and after_sliders["volume"] != before_vol
+                    and not after_sliders["volume_shown"]
+                    and (audible or after_sliders["audio_tap"]["silent_gate_active"]),
+                    f"bri {before_bri}->{after_sliders['brightness']}, vol {before_vol}->{after_sliders['volume']}, hud={after_sliders['volume_shown']}",
+                )
+
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Presence", settle_ms=250)
+                presence = client.call("qa.wait_for", presence_setup_open=True, control_open=False, timeout_ms=3000)["snapshot"]
+                check("01-control-tray-presence-setup",
+                      presence["presence_setup_open"]
+                      and presence["presence_auto_wake"] == after_sliders["presence_auto_wake"],
+                      "Presence opened room-sensing preferences")
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Done", settle_ms=240)
+                client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
+
+                # Cycle Focus Off -> Sleep -> Do Not Disturb -> Off and verify Sleep top-edge pull-down!
+                seen_modes = []
+                sleep_pulldown_ok = False
+                for expected_mode in ("sleep", "do_not_disturb", "off"):
+                    if not client.call("qa.snapshot")["control_open"]:
+                        client.call("qa.act", action="swipe", dispatch=dispatch,
+                                    points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Focus", settle_ms=240)
+                    waited = client.call("qa.wait_for", focus_mode=expected_mode, timeout_ms=3000)
+                    seen_modes.append(waited["snapshot"]["focus_mode"])
+                    if expected_mode == "sleep":
+                        if waited["snapshot"]["control_open"]:
+                            client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                        client.call("qa.wait_for", night=True, page="home", control_open=False, timeout_ms=3000)
+                        sleep, _ = grab("03-focus-sleep-clock", annotate=False, expect_non_black=0.002)
+                        check("01-sleep-clock", sleep["night"] and sleep["character_visible"] is False
+                              and sleep["family_gathering"] is False and sleep["family_sprites"] == [],
+                              "Sleep Focus should show the dim Clock")
+                        client.call("qa.act", action="swipe", dispatch=dispatch,
+                                    points=[[640, 18], [640, 310]], duration_ms=240, settle_ms=240)
+                        sleep_pulldown_ok = client.call("qa.snapshot").get("control_open") is True
+                    elif expected_mode == "do_not_disturb":
+                        if waited["snapshot"]["control_open"]:
+                            client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                        client.call("qa.wait_for", page="home", control_open=False, dnd=True, timeout_ms=3000)
+                        dnd, _ = grab("04-focus-dnd-clock", annotate=False, expect_non_black=0.002)
+                        check_ordinary_page(dnd, client.call("qa.ui_tree"), "home")
+                        check("01-dnd-clock", dnd["dnd"] is True, "Do Not Disturb on Clock")
+                if client.call("qa.snapshot")["control_open"]:
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                check("01-sleep-focus-pulldown", sleep_pulldown_ok, f"control_open_in_sleep={sleep_pulldown_ok}")
+                check("01-focus-tile-cycle", seen_modes == ["sleep", "do_not_disturb", "off"], f"modes={seen_modes}")
+
+            # ---- 2. Apps Grid, Settings & Wake Word Hygiene ---------------------------------------
+            with collect_workflow("launcher-and-settings"):
+                verify_touch_entry("02-dock-apps-entry", "Clock → Apps", open_apps_from_clock, "apps", "apps")
+                grab("05-apps-grid", annotate=True, expect_non_black=0.01)
                 apps_tree = client.call("qa.ui_tree")
-                photos_tile = next(
+                check_app_inventory(apps_tree, "landscape")
+                photos_el = next(
                     (el for el in apps_tree.get("elements", [])
                      if el.get("label") == "Photos" and el.get("role") == "Button"),
                     None,
                 )
-                if photos_tile is None:
-                    raise RuntimeError("Apps grid has no visible Photos button")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=photos_tile["ref"], settle_ms=200)
-                photos_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)["snapshot"]
+                photos_bounds = photos_el.get("bounds") if photos_el else None
+                photos_in_viewport = (
+                    isinstance(photos_bounds, list)
+                    and len(photos_bounds) == 4
+                    and photos_bounds[0] >= 0
+                    and photos_bounds[1] >= 0
+                    and photos_bounds[0] + photos_bounds[2] <= 1280
+                    and photos_bounds[1] + photos_bounds[3] <= 800
+                )
+                apps_warnings = apps_tree.get("warnings", [])
                 check(
-                    "10-photos-app-1tap-start",
-                    photos_snap.get("screensaver_active") is True and photos_snap["page"] == "apps",
-                    f"active={photos_snap.get('screensaver_active')} page={photos_snap.get('page')}",
+                    "02-apps-grid-photos-tile",
+                    photos_el is not None and photos_in_viewport and len(apps_warnings) == 0,
+                    f"photos={photos_bounds} warnings={apps_warnings}",
                 )
 
-                # Back & Forward Scroll + Fast Scrub (320ms)
-                gen_start = int(photos_snap.get("screensaver_slide_gen", 0))
-                client.call(
-                    "qa.act",
-                    action="swipe",
-                    dispatch=dispatch,
-                    points=[[980, 400], [260, 400]],
-                    duration_ms=220,
-                    settle_ms=450,
-                )
-                deadline = time.monotonic() + 3.0
-                fwd_snap = client.call("qa.snapshot")
-                while int(fwd_snap.get("screensaver_slide_gen", 0)) <= gen_start and time.monotonic() < deadline:
-                    time.sleep(0.08)
-                    fwd_snap = client.call("qa.snapshot")
-                gen_fwd = int(fwd_snap.get("screensaver_slide_gen", 0))
+                verify_touch_entry("02-settings-semantic-launcher-tap", "Apps → Settings",
+                                   lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
+                time.sleep(0.32)
+                grab("06-settings", annotate=True, expect_non_black=0.015)
+                settings_elements = client.call("qa.ui_tree")["elements"]
+                settings_labels = {el.get("label") for el in settings_elements}
+                segments = [el["center"] for el in settings_elements if el.get("type") == "QuackSegmentedBar"]
+                check("02-settings-no-runtime-orientation",
+                      len(segments) == 2, f"remaining Clock Face and Focus bars={segments}")
+                hidden_character_controls = {"Characters", "Library & Group", "Makers", "Show Character"}
+                check("02-settings-no-character-controls",
+                      not (hidden_character_controls & settings_labels),
+                      f"found={hidden_character_controls & settings_labels}")
 
-                client.call(
-                    "qa.act",
-                    action="swipe",
-                    dispatch=dispatch,
-                    points=[[260, 400], [980, 400]],
-                    duration_ms=220,
-                    settle_ms=450,
+                # Anti-gold regression guard on default ivory non-semantic screens (DESIGN.md).
+                anti_gold_targets = (
+                    "01-idle-clock",
+                    "03-control-tray-open",
+                    "05-apps-grid",
+                    "06-settings",
                 )
-                deadline = time.monotonic() + 3.0
-                back_snap = client.call("qa.snapshot")
-                while int(back_snap.get("screensaver_slide_gen", 0)) <= gen_fwd and time.monotonic() < deadline:
-                    time.sleep(0.08)
-                    back_snap = client.call("qa.snapshot")
-                gen_back = int(back_snap.get("screensaver_slide_gen", 0))
+                gold_counts = {
+                    name: count_stray_legacy_gold_pixels(out_dir / f"{name}.png")
+                    for name in anti_gold_targets
+                    if (out_dir / f"{name}.png").is_file()
+                }
                 check(
-                    "10-screensaver-manual-scrub",
-                    back_snap.get("screensaver_transition_ms") == 320
-                    and gen_fwd > gen_start
-                    and gen_back > gen_fwd,
-                    f"transition_ms={back_snap.get('screensaver_transition_ms')} gen={gen_start}->{gen_fwd}->{gen_back}",
+                    "02-anti-gold-regression-guard",
+                    len(gold_counts) == len(anti_gold_targets) and all(v == 0 for v in gold_counts.values()),
+                    f"stray_gold_pixels={gold_counts}",
                 )
 
-                # Hide -> Undo Toast -> Undo
-                before_hidden = int(back_snap.get("screensaver_hidden_count", 0))
-                hide_res = client.call("photos", action="hide")
-                hidden_snap = client.call(
-                    "qa.wait_for",
-                    screensaver_hidden_count=before_hidden + 1,
-                    screensaver_toast="Photo hidden",
-                    timeout_ms=3000,
-                )["snapshot"]
-                toast_tree = client.call("qa.ui_tree")
-                undo_btn = (
-                    next(
-                        (el for el in toast_tree.get("elements", [])
-                         if "undo-hide-touch" in el.get("id", "")),
-                        None,
-                    )
-                    or next(
-                        (el for el in toast_tree.get("elements", [])
-                         if el.get("label") == "Undo"),
-                        None,
-                    )
-                )
-                if undo_btn is None:
-                    raise RuntimeError("Screensaver 'Undo' toast button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=undo_btn["ref"], settle_ms=300)
-                restored_snap = client.call("qa.wait_for", screensaver_hidden_count=before_hidden, timeout_ms=3000)["snapshot"]
-                check(
-                    "10-screensaver-hide-and-undo",
-                    hide_res.get("ok") is True
-                    and hidden_snap.get("screensaver_hidden_count") == before_hidden + 1
-                    and hidden_snap.get("screensaver_toast") == "Photo hidden"
-                    and hidden_snap.get("screensaver_toast_undoable") is True
-                    and restored_snap.get("screensaver_hidden_count") == before_hidden,
-                    (
-                        f"hidden={hidden_snap.get('screensaver_hidden_count')} "
-                        f"toast={hidden_snap.get('screensaver_toast')!r} "
-                        f"restored_hidden={restored_snap.get('screensaver_hidden_count')}"
-                    ),
-                )
-
-                # Consolidated photos voice tool fuzzy album match
+                # Curated accent presets visual round-trip (ivory -> sage -> glacier -> amber -> terracotta -> ivory).
                 if not unit01:
-                    fuzzy_res = client.call("photos", action="start", album="land")
-                    fuzzy_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)["snapshot"]
-                    check(
-                        "10-photos-voice-fuzzy-album",
-                        fuzzy_res.get("ok") is True and fuzzy_snap.get("screensaver_active") is True,
-                        f"ok={fuzzy_res.get('ok')} matched={fuzzy_res.get('matched_album')!r} active={fuzzy_snap.get('screensaver_active')}",
-                    )
-
-                client.call("focus.set", mode="off")
-                client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
-                def leave_photo_overlay():
-                    def exit_target():
-                        return next(
-                            (el for el in client.call("qa.ui_tree")["elements"]
-                             if "exit-touch" in el.get("id", "")),
-                            None,
+                    try:
+                        baseline_shot = client.call("qa.screenshot", annotate=False, include_base64=True)
+                        ivory_img = _to_rgb(base64.b64decode(baseline_shot["png_base64"]))
+                        preset_results = {}
+                        for preset, rgb in ACCENT_PRESET_RGBS.items():
+                            client.call("settings.patch", accent=preset)
+                            time.sleep(0.08)
+                            waited_acc = client.call("qa.wait_for", accent=preset, settled=True, timeout_ms=3000)["snapshot"]
+                            time.sleep(0.08)
+                            shot = client.call("qa.screenshot", annotate=False, include_base64=True)
+                            png_bytes = base64.b64decode(shot["png_base64"])
+                            if preset == "glacier":
+                                grab("06b-accent-glacier", annotate=False, expect_non_black=0.015)
+                            px_hits = count_matching_rgb_pixels(png_bytes, rgb, tol=8)
+                            diff_vs_ivory = mean_abs_pixel_diff(ivory_img, png_bytes)
+                            preset_results[preset] = {
+                                "snap": waited_acc.get("accent"),
+                                "px": px_hits,
+                                "diff": round(diff_vs_ivory, 3),
+                            }
+                        all_presets_ok = all(
+                            preset_results[p]["snap"] == p
+                            and preset_results[p]["px"] > 0
+                            and (p == "ivory" or preset_results[p]["diff"] > 0.01)
+                            for p in ACCENT_PRESET_RGBS
                         )
-
-                    photo_exit = exit_target()
-                    if photo_exit is None:
-                        client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
-                        photo_exit = exit_target()
-                    if photo_exit is None:
-                        raise AssertionError("Photos HUD has no exit control")
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=photo_exit["ref"], settle_ms=300)
-                    return client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]["page"]
-
-                page = leave_photo_overlay()
-                check("10-photos-return-to-apps", page == "apps", f"page={page}")
-                if not unit01:
-                    client.call("screensaver.restore_hidden")
-                    client.call("screensaver.set_albums", album_ids=[])
-                client.call("app.open", app="clock")
-                client.call("qa.wait_for", page="home", screensaver_active=False, timeout_ms=3000)
-                client.call("app.open", app="photos")
-                client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
-                page = leave_photo_overlay()
-                check("10-photos-return-to-clock", page == "home", f"page={page}")
-            else:
-                if qr_closed.get("screensaver_setup_open"):
-                    client.call("qa.act", action="tap", dispatch=dispatch, x=50, y=46, settle_ms=260)
-                    closed_setup = client.call("qa.wait_for", screensaver_setup_open=False, timeout_ms=3000)["snapshot"]
+                    finally:
+                        client.call("settings.patch", accent="ivory")
+                        restored_acc = client.call("qa.wait_for", accent="ivory", settled=True, timeout_ms=3000)["snapshot"]
                     check(
-                        "10-screensaver-setup-close",
-                        closed_setup.get("screensaver_setup_open") is False,
-                        f"setup_open={closed_setup.get('screensaver_setup_open')}",
-                    )
-                skip(
-                    "10-screensaver-slide-transitions",
-                    "Unit 01 has 0 configured screensaver albums (demo-photo slide transitions skipped)",
-                )
-                client.call("app.open", app="clock")
-                client.call("qa.wait_for", page="home", timeout_ms=3000)
-
-        # ---- 10b. Local Web Companion & Pairing --------------------------------------------
-        with collect_workflow("companion-and-pairing"):
-            def find_ui_el(id_sub: str, labels: tuple[str, ...]):
-                tree = client.call("qa.ui_tree")
-                elems = tree.get("elements", [])
-                return (
-                    next((el for el in elems if id_sub in el.get("id", "")), None)
-                    or next((el for el in elems if el.get("label") in labels), None)
-                )
-
-            def companion_http(port: int, method: str, path: str, body=None, headers=None, host_header=None):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                try:
-                    if host_header is not None:
-                        conn.putrequest(method, path, skip_host=True)
-                        conn.putheader("Host", host_header)
-                    else:
-                        conn.putrequest(method, path)
-                    raw_body = b""
-                    if body is not None:
-                        raw_body = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
-                        conn.putheader("Content-Length", str(len(raw_body)))
-                    for hk, hv in (headers or {}).items():
-                        conn.putheader(hk, hv)
-                    conn.endheaders(raw_body if body is not None else None)
-                    resp = conn.getresponse()
-                    data = resp.read()
-                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                    return resp.status, resp_headers, data
-                finally:
-                    conn.close()
-
-            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
-            client.call("display.orientation_set", mode="landscape")
-            client.call("focus.set", mode="off")
-            client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
-            reset_clock()
-
-            client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-            time.sleep(0.25)
-
-            comp_btn = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
-            if comp_btn is None:
-                raise RuntimeError("'Phone Companion' button not found in qa.ui_tree")
-            client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_btn["ref"], settle_ms=300)
-
-            comp_snap = client.call(
-                "qa.wait_for", companion_open=True, companion_qr_ready=True, timeout_ms=4000
-            )["snapshot"]
-            comp_port = int(comp_snap.get("companion_port", 0) or 0)
-            comp_addr = str(comp_snap.get("companion_address", "")).strip()
-            grab("23-companion-qr", annotate=True, expect_non_black=0.05)
-            check(
-                "10b-companion-qr-open",
-                comp_snap.get("companion_open") is True
-                and comp_snap.get("companion_qr_ready") is True
-                and comp_port > 0
-                and bool(comp_addr),
-                f"open={comp_snap.get('companion_open')} qr={comp_snap.get('companion_qr_ready')} port={comp_port} addr={comp_addr!r}",
-            )
-
-            if unit01:
-                done_btn = find_ui_el("done-touch", ("Done",))
-                if done_btn is None:
-                    raise RuntimeError("Companion 'Done' button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
-                closed_comp = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
-                check(
-                    "10b-companion-close",
-                    closed_comp.get("companion_open") is False,
-                    f"open={closed_comp.get('companion_open')}",
-                )
-                client.call("app.open", app="clock")
-                client.call("qa.wait_for", page="home", timeout_ms=3000)
-            else:
-                st_idx, _, body_idx = companion_http(comp_port, "GET", "/")
-                st_js, _, body_js = companion_http(comp_port, "GET", "/app.js")
-                check(
-                    "10b-companion-household-controls",
-                    st_idx == st_js == 200
-                    and b'id="tab-sounds"' in body_idx
-                    and b'id="sounds-query"' in body_idx
-                    and b'data-tab="sounds"' in body_idx
-                    and b'name === "sounds"' in body_js
-                    and all(marker not in body_idx for marker in
-                            (b"toggle-char-visible", b"characters-grid", b"data-orient"))
-                    and b"renderCharacters" not in body_js
-                    and b"display.orientation_set" not in body_js,
-                    "Phone Companion serves Sounds with household display controls",
-                )
-                st_man, _, _ = companion_http(comp_port, "GET", "/manifest.json")
-                st_info, _, body_info = companion_http(comp_port, "GET", "/api/info")
-                info_json = json.loads(body_info.decode("utf-8"))
-                st_unauth, _, _ = companion_http(comp_port, "GET", "/api/state")
-                st_rebind, _, _ = companion_http(
-                    comp_port, "GET", "/api/info", host_header="evil.example.com"
-                )
-                check(
-                    "10b-companion-http-gates",
-                    st_idx == 200
-                    and "Quack" in body_idx.decode("utf-8", errors="replace")
-                    and st_man == 200
-                    and st_info == 200
-                    and info_json.get("paired") is False
-                    and st_unauth == 401
-                    and st_rebind == 403,
-                    f"idx={st_idx} man={st_man} info={st_info} paired={info_json.get('paired')} unauth={st_unauth} rebind={st_rebind}",
-                )
-
-                st_req, _, body_req = companion_http(
-                    comp_port,
-                    "POST",
-                    "/api/pair/request",
-                    body={"device_name": "E2E iPhone", "client_kind": "ios"},
-                    headers={"Content-Type": "application/json"},
-                )
-                req_json = json.loads(body_req.decode("utf-8"))
-                req_id = req_json["request_id"]
-                poll_tok = req_json["poll_token"]
-                verif_code = req_json["verification_code"]
-                check(
-                    "10b-companion-pair-request",
-                    st_req == 200 and len(verif_code.replace(" ", "")) == 6,
-                    f"status={st_req} code={verif_code!r}",
-                )
-
-                pend_snap = client.call(
-                    "qa.wait_for",
-                    companion_pending_open=True,
-                    companion_pending_code=verif_code,
-                    timeout_ms=4000,
-                )["snapshot"]
-                grab("24-companion-approve", annotate=True, expect_non_black=0.05)
-                check(
-                    "10b-companion-pending-ui",
-                    pend_snap.get("companion_pending_open") is True
-                    and pend_snap.get("companion_pending_code") == verif_code
-                    and pend_snap.get("companion_pending_device") == "E2E iPhone",
-                    f"device={pend_snap.get('companion_pending_device')!r} code={pend_snap.get('companion_pending_code')!r}",
-                )
-
-                approve_btn = find_ui_el("approve-touch", ("Approve Pairing", "Approve"))
-                if approve_btn is None:
-                    raise RuntimeError("'Approve Pairing' button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=approve_btn["ref"], settle_ms=300)
-
-                st_poll, hdr_poll, body_poll = companion_http(
-                    comp_port, "GET", f"/api/pair/status?id={req_id}&poll={poll_tok}"
-                )
-                poll_json = json.loads(body_poll.decode("utf-8"))
-                set_cookie = hdr_poll.get("set-cookie", "")
-                cookie_pair = set_cookie.split(";", 1)[0].strip()
-                paired_snap = client.call("qa.wait_for", companion_paired_count=1, timeout_ms=4000)["snapshot"]
-                check(
-                    "10b-companion-paired-cookie",
-                    st_poll == 200
-                    and poll_json.get("status") == "approved"
-                    and cookie_pair.startswith("quack_companion=")
-                    and paired_snap.get("companion_paired_count") == 1,
-                    f"poll={st_poll} status={poll_json.get('status')!r} cookie={bool(cookie_pair)} count={paired_snap.get('companion_paired_count')}",
-                )
-
-                auth_headers = {"Cookie": cookie_pair}
-                st_state, _, body_state = companion_http(
-                    comp_port, "GET", "/api/state", headers=auth_headers
-                )
-                state_json = json.loads(body_state.decode("utf-8"))
-                st_tool_ok, _, _ = companion_http(
-                    comp_port,
-                    "POST",
-                    "/api/tool",
-                    body={"tool": "settings.get", "args": {}},
-                    headers={**auth_headers, "Content-Type": "application/json"},
-                )
-                st_tool_block, _, _ = companion_http(
-                    comp_port,
-                    "POST",
-                    "/api/tool",
-                    body={"tool": "agent.turn", "args": {}},
-                    headers={**auth_headers, "Content-Type": "application/json"},
-                )
-                check(
-                    "10b-companion-api-and-allowlist",
-                    st_state == 200
-                    and "settings" in state_json
-                    and "focus" in state_json
-                    and st_tool_ok == 200
-                    and st_tool_block == 403,
-                    f"state={st_state} ok_tool={st_tool_ok} blocked_tool={st_tool_block}",
-                )
-
-                png_buf = io.BytesIO()
-                Image.new("RGB", (16, 16), (48, 128, 210)).save(png_buf, format="PNG")
-                st_up, _, _ = companion_http(
-                    comp_port,
-                    "POST",
-                    "/api/photos/upload",
-                    body=png_buf.getvalue(),
-                    headers={
-                        **auth_headers,
-                        "Content-Type": "image/png",
-                        "X-Quack-Album": "e2e-trip",
-                        "X-Quack-Album-Label": "E2E Trip",
-                        "X-Quack-Asset-Id": "asset-001",
-                    },
-                )
-                st_sync, _, body_sync = companion_http(
-                    comp_port, "GET", "/api/photos/synced?album=e2e-trip", headers=auth_headers
-                )
-                sync_json = json.loads(body_sync.decode("utf-8"))
-                st_del, _, _ = companion_http(
-                    comp_port,
-                    "DELETE",
-                    "/api/photos/upload?album=e2e-trip&asset_id=asset-001",
-                    headers=auth_headers,
-                )
-                try:
-                    client.call("screensaver.remove_album", album_id="companion_e2e-trip")
-                except Exception:
-                    pass
-                check(
-                    "10b-companion-photo-sync-and-delete",
-                    st_up == 200
-                    and st_sync == 200
-                    and any(a.get("asset_id") == "asset-001" for a in sync_json.get("assets", []))
-                    and st_del == 200,
-                    f"up={st_up} sync={st_sync} del={st_del}",
-                )
-
-                demo_secret = "demo-test-value-only-123456"
-                try:
-                    st_auth_set, _, _ = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/auth/provider",
-                        body={"provider": "gemini", "api_key": demo_secret},
-                        headers={**auth_headers, "Content-Type": "application/json"},
-                    )
-                    st_auth_get, _, body_auth_get = companion_http(
-                        comp_port, "GET", "/api/auth/status", headers=auth_headers
-                    )
-                    raw_auth_get = body_auth_get.decode("utf-8")
-                    auth_json = json.loads(raw_auth_get)
-                    gem = next(
-                        (p for p in auth_json.get("providers", []) if p.get("id") == "gemini"),
-                        {},
-                    )
-                    check(
-                        "10b-companion-ai-auth-redacted",
-                        st_auth_set == 200
-                        and st_auth_get == 200
-                        and gem.get("configured") is True
-                        and demo_secret not in raw_auth_get,
-                        f"set={st_auth_set} get={st_auth_get} configured={gem.get('configured')}",
-                    )
-                finally:
-                    companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/auth/provider",
-                        body={"provider": "gemini", "disconnect": True},
-                        headers={**auth_headers, "Content-Type": "application/json"},
+                        "02-accent-presets-visual",
+                        all_presets_ok and restored_acc.get("accent") == "ivory",
+                        f"presets={preset_results} restored={restored_acc.get('accent')}",
                     )
 
-                # 10c. Linked Units, Family Events / Birthdays & Calm Notes
-                close_for_clock = find_ui_el("done-touch", ("Done",))
-                if close_for_clock is None:
-                    raise RuntimeError("Companion 'Done' button not found before 10c family checks")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=close_for_clock["ref"], settle_ms=260)
-                client.call("qa.wait_for", companion_open=False, timeout_ms=3000)
-                client.call("app.open", app="clock")
-                client.call("qa.wait_for", page="home", timeout_ms=3000)
+                with collect_workflow("02-restart-cancel-landscape"):
+                    check_restart_cancellation(client, dispatch, grab, portrait=False)
+                    check("02-restart-cancel-landscape", True, "outside tap blocked and Cancel returned to Settings")
 
-                now_utc = time.gmtime()
-                ev_id = ""
-                linked_peer_id = ""
-                peer_auth = {}
-                try:
-                    st_ev_add, _, body_ev_add = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/family/events",
-                        body={
-                            "title": "Alex's Birthday",
-                            "kind": "birthday",
-                            "month": now_utc.tm_mon,
-                            "day": now_utc.tm_mday,
-                            "year": 1990,
-                            "recurring_yearly": True,
-                            "share_with_linked": True,
-                        },
-                        headers={**auth_headers, "Content-Type": "application/json"},
-                    )
-                    ev_add_json = json.loads(body_ev_add.decode("utf-8"))
-                    ev_id = str((ev_add_json.get("event") or {}).get("id", ""))
+                settings_tree = client.call("qa.ui_tree")
+                check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
 
-                    st_ev_sync, _, body_ev_sync = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/events/sync",
-                        body={
-                            "source_label": "Phone Calendar",
-                            "events": [
-                                {
-                                    "external_id": "e2e-cal-1",
-                                    "title": "Family Dinner",
-                                    "kind": "event",
-                                    "month": now_utc.tm_mon,
-                                    "day": now_utc.tm_mday,
-                                    "year": now_utc.tm_year,
-                                    "recurring_yearly": False,
-                                    "share_with_linked": False,
-                                }
-                            ],
-                        },
-                        headers={**auth_headers, "Content-Type": "application/json"},
-                    )
-                    st_ev_list, _, body_ev_list = companion_http(
-                        comp_port, "GET", "/api/family/events", headers=auth_headers
-                    )
-                    ev_list_json = json.loads(body_ev_list.decode("utf-8"))
-                    ev_titles = {e.get("title") for e in ev_list_json.get("events", [])}
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Sleep", settle_ms=220)
+                s_sleep = client.call("qa.wait_for", focus_mode="sleep", timeout_ms=2500)["snapshot"]
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Off", settle_ms=220)
+                s_off = client.call("qa.wait_for", focus_mode="off", timeout_ms=2500)["snapshot"]
+                check("02-settings-focus-segments", s_sleep["night"] is True and s_off["focus_mode"] == "off", "Focus segments OK")
 
-                    bday_snap = client.call(
-                        "qa.wait_for",
-                        page="home",
-                        calendar_glance_shown=True,
-                        calendar_glance_kind="celebration",
-                        timeout_ms=4000,
-                    )["snapshot"]
-                    client.call(
-                        "qa.act",
-                        action="tap",
-                        dispatch=dispatch,
-                        x=bday_snap["viewport_width"] // 2,
-                        y=bday_snap["viewport_height"] // 2,
-                        settle_ms=260,
-                    )
-                    grab("26-clock-birthday-celebration", annotate=True, expect_non_black=0.05)
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
+                back_snap = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+                check("02-settings-edge-swipe-back", back_snap["page"] == "apps", f"page={back_snap['page']}")
 
-                    client.call("focus.set", mode="sleep")
-                    sleep_glance_snap = client.call(
-                        "qa.wait_for", calendar_glance_shown=False, timeout_ms=4000
-                    )["snapshot"]
-                    client.call("focus.set", mode="off")
-                    awake_glance_snap = client.call(
-                        "qa.wait_for",
-                        calendar_glance_shown=True,
-                        calendar_glance_kind="celebration",
-                        timeout_ms=4000,
-                    )["snapshot"]
-                    check(
-                        "10c-family-events-clock-and-sleep",
-                        st_ev_add == 200
-                        and bool(ev_id)
-                        and st_ev_sync == 200
-                        and st_ev_list == 200
-                        and "Alex's Birthday" in ev_titles
-                        and "Family Dinner" in ev_titles
-                        and bday_snap.get("calendar_glance_kind") == "celebration"
-                        and "Alex's Birthday" in str(bday_snap.get("calendar_glance_title", ""))
-                        and sleep_glance_snap.get("calendar_glance_shown") is False
-                        and awake_glance_snap.get("calendar_glance_shown") is True,
-                        f"add={st_ev_add} sync={st_ev_sync} title={bday_snap.get('calendar_glance_title')!r} sleep_hidden={not sleep_glance_snap.get('calendar_glance_shown')}",
-                    )
+            with collect_workflow("ordinary-app-routes"):
+                apps = client.call("app.list")["apps"]
+                check("03-native-app-routes", "apps" in apps and "clock" in apps
+                      and not {"characters", "character-library", "makers"}.intersection(apps),
+                      f"available apps={apps}")
 
-                    # Fail-closed FamilyHome invite -> accept -> single-use replay -> isolation -> note + touch dismiss
-                    st_inv, _, body_inv = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/link/invite",
-                        body={"scope": "family_home", "ttl_secs": 300},
-                        headers={**auth_headers, "Content-Type": "application/json"},
-                    )
-                    inv_code = str(json.loads(body_inv.decode("utf-8")).get("code", ""))
-                    st_acc, _, body_acc = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/link/accept",
-                        body={
-                            "code": inv_code,
-                            "peer_unit_id": "unit-parents-e2e",
-                            "peer_name": "Parents House",
-                            "scope": "family_home",
-                        },
-                        headers={"Content-Type": "application/json"},
-                    )
-                    acc_json = json.loads(body_acc.decode("utf-8"))
-                    peer_tok = str(acc_json.get("peer_token", ""))
-                    st_replay, _, _ = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/link/accept",
-                        body={
-                            "code": inv_code,
-                            "peer_unit_id": "unit-replay-e2e",
-                            "peer_name": "Replay",
-                            "scope": "family_home",
-                        },
-                        headers={"Content-Type": "application/json"},
-                    )
+            if presence_fixture:
+                with collect_workflow("household-arrival"):
+                    client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
+                    before = client.call("qa.snapshot").get("fixture_atlas_home")
+                    if type(before) is not bool:
+                        raise RuntimeError("simulator household fixture roster is unavailable")
+                    try:
+                        for app, page in (("clock", "home"), ("apps", "apps")):
+                            client.call("app.open", app=app)
+                            client.call("qa.wait_for", page=page, settled=True, timeout_ms=4000)
+                            client.call("qa.stage_fixture", id="atlas", home=False)
+                            client.call("qa.wait_for", fixture_atlas_home=False, page=page, timeout_ms=6000)
+                            client.call("qa.stage_fixture", id="atlas", home=True)
+                            arrived = client.call("qa.wait_for", fixture_atlas_home=True, timeout_ms=6000)["snapshot"]
+                            check_ordinary_page(arrived, client.call("qa.ui_tree"), page)
+                            client.call("qa.wait_for", page=page, settled=True, timeout_ms=4000)
+                            label = f"03-arrival-on-{app}"
+                            shown, _ = grab(label, annotate=False)
+                            check_ordinary_page(shown, client.call("qa.ui_tree"), page)
+                            check(label, shown["fixture_atlas_home"] is True,
+                                  f"household roster updated while {app} stayed in the foreground")
+                    finally:
+                        client.call("qa.stage_fixture", id="atlas", home=before)
+                        client.call("qa.wait_for", fixture_atlas_home=before, timeout_ms=6000)
 
-                    peer_auth = {"Authorization": "Bearer " + peer_tok}
-                    st_iso_state, _, _ = companion_http(comp_port, "GET", "/api/state", headers=peer_auth)
-                    st_iso_tool, _, _ = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/tool",
-                        body={"tool": "settings.get", "args": {}},
-                        headers={**peer_auth, "Content-Type": "application/json"},
-                    )
-                    st_iso_focus, _, _ = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/link/focus",
-                        body={"mode": "sleep"},
-                        headers={**peer_auth, "Content-Type": "application/json"},
-                    )
-                    st_feed, _, body_feed = companion_http(comp_port, "GET", "/api/link/feed", headers=peer_auth)
-                    feed_json = json.loads(body_feed.decode("utf-8"))
-                    feed_titles = {e.get("title") for e in feed_json.get("events", [])}
+        # ---- Shard Group 2: home-media -----------------------------------------------------
+        if run_full and "home-media" in active_groups:
+            if shard_total > 1:
+                _ensure_clean_group_start()
+            _run_home_workflow()
 
-                    st_peers, _, body_peers = companion_http(comp_port, "GET", "/api/link/peers", headers=auth_headers)
-                    peers_list = json.loads(body_peers.decode("utf-8")).get("peers", [])
-                    if peers_list:
-                        linked_peer_id = str(peers_list[0].get("id", ""))
-
-                    check(
-                        "10c-linked-units-handshake-and-isolation",
-                        st_inv == 200
-                        and st_acc == 200
-                        and bool(peer_tok)
-                        and st_replay == 401
-                        and st_iso_state == 401
-                        and st_iso_tool == 401
-                        and st_iso_focus == 403
-                        and st_feed == 200
-                        and "Alex's Birthday" in feed_titles
-                        and "Family Dinner" not in feed_titles
-                        and st_peers == 200
-                        and bool(linked_peer_id),
-                        f"inv={st_inv} acc={st_acc} replay={st_replay} iso=({st_iso_state},{st_iso_tool},{st_iso_focus}) feed={st_feed}",
-                    )
-
-                    # Send calm Family Note from linked home -> Clock note glance -> real tap-to-dismiss
-                    st_note, _, _ = companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/link/note",
-                        body={"text": "Happy Birthday from Parents!"},
-                        headers={**peer_auth, "Content-Type": "application/json"},
-                    )
-                    note_snap = client.call(
-                        "qa.wait_for",
-                        page="home",
-                        calendar_glance_shown=True,
-                        calendar_glance_kind="note",
-                        companion_linked_count=1,
-                        timeout_ms=4000,
-                    )["snapshot"]
-                    # Idle Clock stays clean until touch reveals notifications and dock.
-                    client.call(
-                        "qa.act",
-                        action="tap",
-                        dispatch=dispatch,
-                        x=note_snap["viewport_width"] // 2,
-                        y=note_snap["viewport_height"] // 2,
-                        settle_ms=260,
-                    )
-                    grab("27-clock-family-note", annotate=True, expect_non_black=0.05)
-
-                    dismiss_el = find_ui_el("note-dismiss-touch", ("Dismiss note",))
-                    if dismiss_el is None:
-                        raise RuntimeError("'note-dismiss-touch' not found in qa.ui_tree")
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=dismiss_el["ref"], settle_ms=300)
-                    after_dismiss = client.call(
-                        "qa.wait_for",
-                        page="home",
-                        calendar_glance_shown=True,
-                        calendar_glance_kind="celebration",
-                        timeout_ms=4000,
-                    )["snapshot"]
-                    check(
-                        "10c-family-note-and-touch-dismiss",
-                        st_note == 200
-                        and note_snap.get("calendar_glance_kind") == "note"
-                        and "Happy Birthday" in str(note_snap.get("calendar_glance_title", ""))
-                        and after_dismiss.get("calendar_glance_kind") == "celebration",
-                        f"note={st_note} shown={note_snap.get('calendar_glance_title')!r} after={after_dismiss.get('calendar_glance_kind')!r}",
-                    )
-
-                    # Re-open Companion overlay and verify linked pill ("1 phone · 1 linked")
-                    client.call("app.open", app="settings")
-                    client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-                    time.sleep(0.2)
-                    reopen_comp = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
-                    if reopen_comp is None:
-                        raise RuntimeError("Settings 'Phone Companion' button not found for linked pill check")
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=reopen_comp["ref"], settle_ms=300)
-                    linked_pill_snap = client.call(
-                        "qa.wait_for",
-                        companion_open=True,
-                        companion_paired_count=1,
-                        companion_linked_count=1,
-                        timeout_ms=4000,
-                    )["snapshot"]
-                    grab("28-companion-linked-pill", annotate=True, expect_non_black=0.05)
-
-                    # Unlink peer and verify instant token revocation
-                    st_unlink, _, _ = companion_http(
-                        comp_port,
-                        "DELETE",
-                        f"/api/link/peer?id={linked_peer_id}",
-                        headers=auth_headers,
-                    )
-                    linked_peer_id = ""
-                    st_revoked_feed, _, _ = companion_http(comp_port, "GET", "/api/link/feed", headers=peer_auth)
-                    unlinked_snap = client.call(
-                        "qa.wait_for", companion_linked_count=0, timeout_ms=4000
-                    )["snapshot"]
-                    check(
-                        "10c-linked-pill-and-unlink-revoke",
-                        linked_pill_snap.get("companion_linked_count") == 1
-                        and st_unlink == 200
-                        and st_revoked_feed == 401
-                        and unlinked_snap.get("companion_linked_count") == 0,
-                        f"linked={linked_pill_snap.get('companion_linked_count')} unlink={st_unlink} revoked_feed={st_revoked_feed}",
-                    )
-                finally:
-                    if linked_peer_id:
-                        companion_http(
-                            comp_port, "DELETE", f"/api/link/peer?id={linked_peer_id}", headers=auth_headers
-                        )
-                    if ev_id:
-                        companion_http(
-                            comp_port, "DELETE", f"/api/family/events?id={ev_id}", headers=auth_headers
-                        )
-                    companion_http(
-                        comp_port,
-                        "POST",
-                        "/api/events/sync",
-                        body={"source_label": "Phone Calendar", "events": []},
-                        headers={**auth_headers, "Content-Type": "application/json"},
-                    )
-
-                unpair_btn = find_ui_el("unpair-touch", ("Unpair All",))
-                if unpair_btn is None:
-                    raise RuntimeError("'Unpair All' button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=unpair_btn["ref"], settle_ms=300)
-                unpaired_snap = client.call("qa.wait_for", companion_paired_count=0, timeout_ms=4000)["snapshot"]
-                st_revoked, _, _ = companion_http(
-                    comp_port, "GET", "/api/state", headers=auth_headers
-                )
-                check(
-                    "10b-companion-unpair-all",
-                    unpaired_snap.get("companion_paired_count") == 0 and st_revoked == 401,
-                    f"count={unpaired_snap.get('companion_paired_count')} revoked_state={st_revoked}",
-                )
-
-                done_btn = find_ui_el("done-touch", ("Done",))
-                if done_btn is None:
-                    raise RuntimeError("Companion 'Done' button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
-                closed_comp = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
-                check(
-                    "10b-companion-close-landscape",
-                    closed_comp.get("companion_open") is False,
-                    f"open={closed_comp.get('companion_open')}",
-                )
-
-                # Portrait Phone Companion layout verification.
-                client.call("display.orientation_set", mode="portrait")
-                client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, timeout_ms=4000)
-                client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            # ---- 5. Gate 4: Sounds Multilingual Subtitles + Full-Bleed Dice Zero-Drop Swap -------
+            with collect_workflow("sounds"):
+                client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+                client.call("qa.audio_tap", action="clear")
+                launch_from_grid("Sounds", "sounds-library")
                 time.sleep(0.25)
+                grab("10-sounds-library", annotate=False, expect_non_black=0.01)
 
-                p_comp_btn = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
-                if p_comp_btn is None:
-                    raise RuntimeError("Portrait 'Phone Companion' button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=p_comp_btn["ref"], settle_ms=300)
-                p_comp_snap = client.call(
-                    "qa.wait_for", companion_open=True, companion_qr_ready=True, timeout_ms=4000
-                )["snapshot"]
-                grab("25-portrait-companion", annotate=True, expected_size=(800, 1280), expect_non_black=0.05)
+                if unit01:
+                    client.call("sounds.play", subject="duck")
+                    test_sound_active = True
+                else:
+                    # A real card press spans multiple periodic catalog refreshes.
+                    client.call("qa.act", action="long_press", dispatch=dispatch, label="Duck",
+                                hold_ms=700, settle_ms=240)
+                client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
+                time.sleep(0.25)
+                s1_snap, _ = grab("11-sounds-duck-take1", annotate=False, expect_non_black=0.02)
+                sub = s1_snap.get("sounds_subtitle", "")
+                title_ok = "duck" in s1_snap.get("sounds_title", "").lower()
+                if not unit01:
+                    sub_ok = ("ברווז" in sub) and ("Утка" in sub) and ("take" not in sub.lower())
+                else:
+                    sub_ok = "take" not in sub.lower()
+                check("05-gate4-sounds-multilingual", title_ok and sub_ok, f"title={s1_snap.get('sounds_title')!r} sub={sub!r}")
+
+                tap_stats = client.call("qa.audio_tap", action="status")
+                wav_export = client.call("qa.audio_tap", action="save_wav", path="/tmp/quack-qa-duck-tap.wav", include_base64=True)
+                (out_dir / "duck-output-tap.wav").write_bytes(base64.b64decode(wav_export["wav_base64"]))
                 check(
-                    "10b-portrait-companion-open",
-                    p_comp_snap.get("companion_open") is True and p_comp_snap.get("companion_qr_ready") is True,
-                    f"open={p_comp_snap.get('companion_open')} qr={p_comp_snap.get('companion_qr_ready')}",
+                    "05-gate4-sounds-silent-audiotap",
+                    tap_stats["nonzero_frames"] > 1000 and (audible or tap_stats["silent_gate_active"]),
+                    f"nonzero={tap_stats['nonzero_frames']} rms={tap_stats['rms_dbfs']:.1f}dBFS",
                 )
 
-                p_done_btn = find_ui_el("done-touch", ("Done",))
-                if p_done_btn is None:
-                    raise RuntimeError("Portrait Companion 'Done' button not found in qa.ui_tree")
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=p_done_btn["ref"], settle_ms=260)
-                p_closed = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
-                check(
-                    "10b-portrait-companion-close",
-                    p_closed.get("companion_open") is False,
-                    f"open={p_closed.get('companion_open')}",
+                # Reveal full-bleed controls and record Dice swap burst.
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                sounds_tree = client.call("qa.ui_tree")
+                dice_target = next((el for el in sounds_tree.get("elements", [])
+                                    if "different" in str(el.get("id", "")).lower()
+                                    or "different" in str(el.get("label", "")).lower()), None)
+                dice_bounds = dice_target.get("bounds") if dice_target else None
+                if not (isinstance(dice_bounds, list) and len(dice_bounds) == 4):
+                    # The element tree can hit its output limit before the overlay.
+                    # QuackSoundsOverlay anchors a 248px action row 36px from the right
+                    # and bottom edges, with the 68px Dice button first in the row.
+                    vw, vh = sounds_tree["viewport"]
+                    dice_bounds = [vw - 36 - 248, vh - 36 - 76 + 4, 68, 68]
+                take_before = client.call("qa.snapshot").get("sounds_take_id")
+
+                def _trigger_dice():
+                    bx, by, bw, bh = dice_bounds
+                    client.call("qa.act", action="tap", dispatch=dispatch,
+                                x=int(bx + bw / 2), y=int(by + bh / 2), settle_ms=150)
+                    time.sleep(0.45)
+
+                film_dice = record_clip(
+                    "03-sounds-dice-swap",
+                    "03 · Sounds Dice Swap",
+                    _trigger_dice,
+                    fps=20,
+                    max_frames=28,
                 )
+                client.call("qa.wait_for", sounds_image_ready=True, timeout_ms=4000)
+                take_after = client.call("qa.snapshot").get("sounds_take_id")
+                time.sleep(0.15)
+                grab("12-sounds-duck-take2", annotate=False, expect_non_black=0.02)
+                take_diff = mean_abs_pixel_diff(out_dir / "11-sounds-duck-take1.png", out_dir / "12-sounds-duck-take2.png")
+                check(
+                    "05-gate4-sounds-dice-swap",
+                    film_dice.get("sounds_fullbleed_drops", 0) == 0
+                    and film_dice["black_frames"] == 0
+                    and bool(take_before) and bool(take_after) and take_before != take_after
+                    and take_diff > 3.0,
+                    f"take={take_before!r}->{take_after!r} drops={film_dice.get('sounds_fullbleed_drops', 0)} black={film_dice['black_frames']} diff={take_diff:.2f}",
+                )
+                if not unit01:
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+                    library = client.call("qa.snapshot")
+                    check("05-sound-back-to-library",
+                          library["page"] == "sounds-library" and not library["sounds_title"],
+                          f"page={library['page']} title={library['sounds_title']!r}")
+                    reset_clock()
+                    client.call("sounds.play", subject="duck", auto_create=False)
+                    test_sound_active = True
+                    client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+                    clock = client.call("qa.snapshot")
+                    check("05-sound-back-to-clock",
+                          clock["page"] == "home" and not clock["sounds_title"],
+                          f"page={clock['page']} title={clock['sounds_title']!r}")
+                client.call("media.stop")
+                test_sound_active = False
+
+            # ---- 6. Gate 1: H.264 mirroring and H.264/VP9 HLS over unixfdsink ---------------
+            with collect_workflow("airplay-video"):
+                if not unit01:
+                    client.call("media.stop")
+                    reset_clock()
+                    client.call("qa.wait_for", page="home", sounds_fullbleed=False, timeout_ms=4000)
+                    _run_vp9_rank_check(check)
+                    with tempfile.TemporaryDirectory(prefix="quack-hls-") as hls_tmp:
+                        hls_dir = Path(hls_tmp)
+                        raw_path = hls_dir / "mirror.h264"
+                        fps = 24
+                        segment_count = 5
+                        source = [
+                            "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
+                            "!", f"video/x-raw,format=I420,width=1280,height=720,framerate={fps}/1",
+                        ]
+                        h264_hls = _build_h264_hls_fixture(
+                            hls_dir,
+                            width=1280,
+                            height=720,
+                            fps=fps,
+                            segment_count=segment_count,
+                            playlist_name="h264.m3u8",
+                            seg_prefix="h264",
+                            raw_path=raw_path,
+                        )
+                        vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
+                        vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
+                        decoder = next(
+                            name for name in ("avdec_h264", "openh264dec")
+                            if subprocess.run(["gst-inspect-1.0", name], stdout=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL).returncode == 0
+                        )
+                        env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": f"{SOFTWARE_GST_RANK},{decoder}:PRIMARY"}
+                        sock_path = ipc_root / "airplay" / "video.sock"
+                        sock_path.parent.mkdir(parents=True, exist_ok=True)
+
+                        def verify_mirror(variant: str, pipeline: list[str], playbin: bool = False):
+                            sock_path.unlink(missing_ok=True)
+                            output = ["videoconvert", "!", "video/x-raw,format=NV12", "!", "unixfdsink"]
+                            if playbin:
+                                sink = f"{' '.join(output)} socket-path={json.dumps(str(sock_path))} sync=true async=false"
+                                pipeline = [*pipeline, f"video-sink={sink}", "audio-sink=fakesink"]
+                            else:
+                                pipeline = [*pipeline, "!", *output, f"socket-path={sock_path}", "sync=true", "async=false"]
+                            with tempfile.TemporaryFile() as gst_log:
+                                player = subprocess.Popen(
+                                    ["gst-launch-1.0", "-q", *pipeline], env=env,
+                                    stdout=gst_log, stderr=gst_log,
+                                )
+                                try:
+                                    deadline = time.monotonic() + 4
+                                    while not sock_path.is_socket() and player.poll() is None and time.monotonic() < deadline:
+                                        time.sleep(0.05)
+                                    if not sock_path.is_socket():
+                                        gst_log.seek(0)
+                                        raise RuntimeError(gst_log.read().decode(errors="replace") or f"{variant} video socket unavailable")
+
+                                    def capture_video():
+                                        client.call("qa.mirror", action="connect", source="QA iPhone", socket_path=str(sock_path))
+                                        deadline = time.monotonic() + 4
+                                        snap = client.call("qa.snapshot")
+                                        while snap.get("mirror_frames", 0) < 5 and time.monotonic() < deadline:
+                                            time.sleep(0.08)
+                                            snap = client.call("qa.snapshot")
+                                        label = f"13-airplay-{variant}"
+                                        snap, stats = grab(label, annotate=False, expect_non_black=0.40)
+                                        time.sleep(0.32)
+                                        shot = client.call("qa.screenshot", annotate=False, include_base64=True)
+                                        later = base64.b64decode(shot["png_base64"])
+                                        (out_dir / f"{label}-later.png").write_bytes(later)
+                                        frame = out_dir / f"{label}.png"
+                                        stds = rgb_channel_stddevs(frame)
+                                        motion = mean_abs_pixel_diff(frame, later)
+                                        check(
+                                            f"06-gate1-{variant}",
+                                            snap.get("page") == "mirror"
+                                            and snap.get("mirror_frames", 0) >= 5
+                                            and stats["non_black_ratio"] >= 0.40
+                                            and min(stds) > 25.0 and motion > 2.0,
+                                            f"page={snap.get('page')} frames={snap.get('mirror_frames')} "
+                                            f"lit={stats['non_black_ratio']:.3f} min_std={min(stds):.1f} motion={motion:.2f}",
+                                        )
+
+                                    if variant == "h264-mirror":
+                                        record_clip("04-airplay-live-video", "04 · AirPlay Live Video (NV12)",
+                                                    capture_video, fps=12, max_frames=26)
+                                    else:
+                                        capture_video()
+                                finally:
+                                    try:
+                                        client.call("qa.mirror", action="disconnect")
+                                    finally:
+                                        if player.poll() is None:
+                                            player.terminate()
+                                        try:
+                                            player.wait(timeout=3)
+                                        except subprocess.TimeoutExpired:
+                                            player.kill()
+                                            player.wait()
+
+                        verify_mirror("h264-mirror", ["filesrc", f"location={raw_path}", "!", "h264parse", "!", decoder])
+                        for codec, playlist in (("h264", h264_hls), ("vp9", vp9_hls)):
+                            verify_mirror(f"{codec}-hls", ["playbin", f"uri={playlist.as_uri()}"], playbin=True)
+
+            # ---- 7. Music & Synced Lyrics + YouTube + Timers Apps --------------------------------
+            with collect_workflow("music"):
+                reset_clock()
+                open_apps_from_clock()
+                apps_labels = {
+                    el.get("label")
+                    for el in client.call("qa.ui_tree")["elements"]
+                    if el.get("role") == "Button"
+                }
+                check("07-airplay-hidden-from-apps", "AirPlay" not in apps_labels, f"buttons={sorted(l for l in apps_labels if l)}")
+                if not unit01:
+                    run_music_player_checks(client, dispatch, grab, check)
+                elif client.call("qa.snapshot").get("music_active"):
+                    reset_clock()
+                    open_now_playing(client, dispatch, 1280, artwork=True)
+                    grab("14-player-live", annotate=False)
+                    check("07-player-live-entry", True, "active music session opened via tray artwork")
+                else:
+                    skip("07-player-live-entry", "no sender supplied an active music session")
+
+            with collect_workflow("youtube"):
+                # Standalone YouTube tile was removed from Apps Launcher (hardware AirPlay video is primary);
+                # keep voice/DIAL page routing verified via app.open.
+                reset_clock()
+                open_apps_from_clock()
+                apps_labels = {
+                    el.get("label")
+                    for el in client.call("qa.ui_tree")["elements"]
+                    if el.get("role") == "Button"
+                }
+                check("07-youtube-hidden-from-apps", "YouTube" not in apps_labels,
+                      f"buttons={sorted(l for l in apps_labels if l)}")
+                client.call("app.open", app="youtube")
+                client.call("qa.wait_for", page="youtube", timeout_ms=3000)
+                time.sleep(0.3)
+                yt_snap, _ = grab("15-youtube-app", annotate=False, expect_non_black=0.01)
+                yt_tree = client.call("qa.ui_tree")
+                check(
+                    "07-youtube-app",
+                    yt_snap["page"] == "youtube"
+                    and "482-910" not in json.dumps(yt_snap)
+                    and "482-910" not in json.dumps(yt_tree),
+                    f"page={yt_snap['page']}",
+                )
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=240)
+
+            with collect_workflow("timers"):
+                reset_clock()
+                if unit01:
+                    # The Apps grid has no Timers tile. Use an existing identifiable
+                    # timer without changing the household's live timers.
+                    labels = [timer["label"] for timer in client.call("timer.list")["timers"] if timer.get("label")]
+                    if labels:
+                        verify_touch_entry("07-timers-touch-entry", "Clock → active timer card",
+                                           lambda: tap_clock_timer_card(labels[0]), "timers", "timers")
+                    else:
+                        skip("07-timers-touch-entry", "no named timer fixture on Clock. app.open positions the read-only page check")
+                        client.call("app.open", app="timers")
+                else:
+                    baseline = client.call("qa.snapshot")["timer_count"]
+                    label = "QA timer entry"
+                    seed = client.call("timer.set", label=label, duration_secs=300)["timer"]["id"]
+                    try:
+                        verify_touch_entry("07-timers-touch-entry", "Clock → simulator timer card",
+                                           lambda: tap_clock_timer_card(label), "timers", "timers")
+                    finally:
+                        client.call("timer.cancel", id=seed)
+                    client.call("qa.wait_for", timer_count=baseline, timeout_ms=3000)
+                timers = client.call("qa.wait_for", page="timers", timeout_ms=3000)["snapshot"]
+                if not unit01:
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="New timer", settle_ms=300)
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Start", settle_ms=350)
+                    deadline = time.monotonic() + 2
+                    while client.call("qa.snapshot")["timer_count"] <= timers["timer_count"] and time.monotonic() < deadline:
+                        time.sleep(0.10)
+                time.sleep(0.3)
+                tm_snap, _ = grab("16-timers-app", annotate=False, expect_non_black=0.01)
+                check("07-timers-app", tm_snap["page"] == "timers"
+                      and (unit01 or tm_snap.get("timer_count") == timers["timer_count"] + 1),
+                      f"timer_count={tm_snap.get('timer_count')}")
+                if not unit01:
+                    tree = client.call("qa.ui_tree")
+                    # Slint identifies the inner touch area by its defining component.
+                    # Match the button inside a timer row to exclude alarm delete buttons.
+                    cancel = timer_cancel_target(tree["elements"])
+                    before_cancel = tm_snap["timer_count"]
+                    after_cancel = before_cancel
+                    if cancel and before_cancel == timers["timer_count"] + 1:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=cancel["ref"], settle_ms=300)
+                        deadline = time.monotonic() + 2
+                        after_cancel = client.call("qa.snapshot")["timer_count"]
+                        while after_cancel == before_cancel and time.monotonic() < deadline:
+                            time.sleep(0.10)
+                            after_cancel = client.call("qa.snapshot")["timer_count"]
+                    check("07-timer-cancel", bool(cancel) and after_cancel == before_cancel - 1
+                          and after_cancel == timers["timer_count"],
+                          f"cancel_target={bool(cancel)} timer_count={before_cancel}->{after_cancel}")
+
+            if not unit01 and not audible:
+                with collect_workflow("simulator-feature-fixtures"):
+                    client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
+                    fixture = client.call("qa.snapshot")
+                    if fixture["silent_lease_active"] is not True or type(fixture.get("fixture_atlas_home")) is not bool:
+                        raise RuntimeError("Home control replays require the silent simulator Home fixture")
+                    for seed in feature_seeds:
+                        feature_journey(
+                            f"04-home-controls-seed-{seed}",
+                            lambda journey, s=seed: home_control_sequence(journey, s, feature_negative_control),
+                            seed=seed,
+                        )
+                        if not feature_negative_control:
+                            feature_journey(
+                                f"04-home-light-cover-seed-{seed}",
+                                lambda journey, s=seed: home_light_and_cover_sequence(journey, s),
+                                seed=seed,
+                            )
+                    feature_journey("07-timer-portrait-reopen-cancel", portrait_timer_sequence)
+            elif not unit01:
+                skip("04-home-fixture-control-sequences", "feature fixtures require a silent QA lease")
+                skip("07-touch-timer-fixtures", "timer rotation requires a silent QA lease")
+
+            # ---- 8. Gate 5: Cameras App Local & Remote Stream Verification -----------------------
+            with collect_workflow("cameras"):
+                if not unit01:
+                    reset_clock()
+                    cam_server, cam_port = _start_camera_fixture_server()
+                    try:
+                        client.call(
+                            "qa.cameras_seed",
+                            cameras=[
+                                {
+                                    "id": "front_local",
+                                    "name": "Front Counter",
+                                    "room": "Kitchen",
+                                    "snapshot_url": f"http://127.0.0.1:{cam_port}/front.png",
+                                    "source_badge": "Local",
+                                },
+                                {
+                                    "id": "garden_go2rtc",
+                                    "name": "Garden Patio",
+                                    "room": "Outdoor",
+                                    "snapshot_url": f"http://127.0.0.1:{cam_port}/garden.png",
+                                    "source_badge": "go2rtc",
+                                },
+                            ],
+                        )
+                        client.call("cameras.open", cameras=["front_local", "garden_go2rtc"], layout=2)
+                        client.call("qa.wait_for", page="cameras", timeout_ms=4000)
+                        time.sleep(0.8)
+                        cam_snap1, cam_stats1 = grab("17-cameras-wall", annotate=False, expect_non_black=0.10)
+                        time.sleep(1.2)
+                        cam_shot2 = client.call("qa.screenshot", annotate=False, include_base64=True)
+                        cam_bytes2 = base64.b64decode(cam_shot2["png_base64"])
+                        (out_dir / "17b-cameras-wall-t2.png").write_bytes(cam_bytes2)
+                        cam_a = _to_rgb(out_dir / "17-cameras-wall.png")
+                        cam_b = _to_rgb(cam_bytes2)
+                        half = cam_a.width // 2
+                        regions = [(0, 0, half, cam_a.height), (half, 0, cam_a.width, cam_a.height)]
+                        diffs = [mean_abs_pixel_diff(cam_a.crop(region), cam_b.crop(region)) for region in regions]
+                        info = client.call("cameras.list")
+                        snapshots = {c["id"] for c in info["cameras"] if c.get("status") == "snapshot"}
+                        check(
+                            "08-gate5-camera-snapshot-fixtures",
+                            cam_snap1["page"] == "cameras"
+                            and cam_stats1["non_black_ratio"] > 0.10
+                            and set(info["slots"]) == {"front_local", "garden_go2rtc"}
+                            and snapshots == {"front_local", "garden_go2rtc"}
+                            and min(diffs) > 0.5,
+                            f"slots={info['slots']} snapshot_sources={sorted(snapshots)} "
+                            f"frame_diffs={[round(diff, 2) for diff in diffs]}",
+                        )
+                        client.call("qa.act", action="double_tap", dispatch=dispatch, x=960, y=400, settle_ms=300)
+                        focused = client.call("cameras.list")
+                        grab("17c-camera-single", annotate=False, expect_non_black=0.10)
+                        check("08-gate5-camera-focus-gesture",
+                              focused.get("layout") == 1 and focused.get("slots") == ["garden_go2rtc"],
+                              f"layout={focused.get('layout')} slots={focused.get('slots')}")
+                        for expected_page, expected_open in (("cameras", True), ("home", False)):
+                            client.call("qa.act", action="swipe", dispatch=dispatch,
+                                        points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)
+                            back = client.call("qa.snapshot")
+                            grid = client.call("cameras.list")
+                            check(f"08-camera-back-to-{expected_page}",
+                                  back["page"] == expected_page and grid["open"] == expected_open
+                                  and (not expected_open or grid["layout"] == 2),
+                                  f"page={back['page']} open={grid['open']} layout={grid['layout']}")
+                        # Home is the shell root: swiping Forward or Back from Home must NOT jump back into old apps/cameras.
+                        client.call("qa.act", action="swipe", dispatch=dispatch,
+                                    points=[[1248, 400], [1040, 400]], duration_ms=260, settle_ms=320)
+                        stayed_home = client.call("qa.snapshot")
+                        check("08-camera-home-forward-stays-home",
+                              stayed_home["page"] == "home" and not stayed_home["camera_wall_open"],
+                              f"page={stayed_home['page']} open={stayed_home['camera_wall_open']}")
+                        client.call("cameras.close")
+                        check("08-gate5-camera-close", not client.call("cameras.list").get("open"),
+                              "camera wall stopped")
+
+                        hls_url = f"http://127.0.0.1:{cam_port}/hls/cam.m3u8"
+                        client.call(
+                            "qa.cameras_seed",
+                            cameras=[
+                                {
+                                    "id": "hls_go2rtc",
+                                    "name": "HLS Patio",
+                                    "room": "Outdoor",
+                                    "hls_url": hls_url,
+                                    "source_badge": "HLS",
+                                },
+                            ],
+                        )
+                        test_camera_open = True
+                        client.call("cameras.open", cameras=["hls_go2rtc"], layout=1)
+                        client.call("qa.wait_for", page="cameras", timeout_ms=4000)
+                        hls_info = client.call("cameras.list")
+                        # Verify the exact cameras.rs StreamTransport::Hls GStreamer pipeline on host
+                        # (the builder container intentionally omits gst-launch-1.0/ffmpeg), capping the
+                        # decoded sample at 3 RGBA frames so a demuxer waiting on the next segment can
+                        # never hang QA.
+                        hls_w, hls_h = 640, 360
+                        frame_bytes = hls_w * hls_h * 4
+                        hls_env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": SOFTWARE_GST_RANK}
+                        hls_cmd = [
+                            "gst-launch-1.0", "-q",
+                            "souphttpsrc", f"location={hls_url}",
+                            "!", "hlsdemux",
+                            "!", "decodebin", "force-sw-decoders=true", "name=hlsdec",
+                            "hlsdec.", "!", "queue",
+                            "!", "videorate", "drop-only=true", "max-rate=10",
+                            "!", "videoscale", "add-borders=true",
+                            "!", "videoconvert",
+                            "!", f"video/x-raw,format=RGBA,width={hls_w},height={hls_h},pixel-aspect-ratio=1/1",
+                            "!", "fdsink", "fd=1", "sync=false", "async=false",
+                        ]
+                        hls_frames: list[Image.Image] = []
+                        hls_proc = subprocess.Popen(
+                            hls_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=hls_env
+                        )
+                        try:
+                            raw = bytearray()
+                            deadline = time.monotonic() + 10.0
+                            target_bytes = frame_bytes * 3
+                            while len(raw) < target_bytes and time.monotonic() < deadline:
+                                chunk = hls_proc.stdout.read(min(65536, target_bytes - len(raw)))
+                                if not chunk:
+                                    break
+                                raw.extend(chunk)
+                            for idx in range(len(raw) // frame_bytes):
+                                seg = bytes(raw[idx * frame_bytes:(idx + 1) * frame_bytes])
+                                hls_frames.append(Image.frombytes("RGBA", (hls_w, hls_h), seg).convert("RGB"))
+                        finally:
+                            hls_proc.terminate()
+                            try:
+                                hls_proc.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                hls_proc.kill()
+                        hls_non_black = 0.0
+                        hls_min_std = 0.0
+                        hls_motion = 0.0
+                        if hls_frames:
+                            hls_png = out_dir / "17d-camera-hls-live.png"
+                            hls_frames[-1].save(hls_png)
+                            captures.append({
+                                "id": "17d-camera-hls-live",
+                                "file": hls_png.name,
+                                "size": [hls_w, hls_h],
+                                "issues": [],
+                            })
+                            pixels = list(hls_frames[-1].getdata())
+                            hls_non_black = sum(1 for r, g, b in pixels if r > 12 or g > 12 or b > 12) / max(1, len(pixels))
+                            hls_min_std = min(rgb_channel_stddevs(hls_frames[-1]))
+                            if len(hls_frames) >= 2:
+                                hls_motion = mean_abs_pixel_diff(hls_frames[0], hls_frames[-1])
+                        check(
+                            "08-gate5-camera-hls-sim",
+                            hls_info.get("open")
+                            and hls_info.get("slots") == ["hls_go2rtc"]
+                            and len(hls_frames) >= 2
+                            and hls_non_black >= 0.40
+                            and hls_min_std > 25.0
+                            and hls_motion > 2.0,
+                            f"slots={hls_info.get('slots')} decoded_frames={len(hls_frames)} "
+                            f"lit={hls_non_black:.3f} min_std={hls_min_std:.1f} motion={hls_motion:.2f}",
+                        )
+                        client.call("cameras.close")
+                        test_camera_open = False
+                    finally:
+                        cam_server.shutdown()
+                        cam_server.server_close()
+                else:
+                    camera_id = os.environ.get("QUACK_UNIT01_CAMERA_ID", "").strip()
+                    if not camera_id:
+                        skip("08-gate5-cameras-wall-unit01", "no explicitly permitted camera source was selected")
+                    else:
+                        cam_info = client.call("cameras.list")
+                        selected = any(c.get("id") == camera_id for c in cam_info.get("cameras", []))
+                        if not selected:
+                            check("08-gate5-cameras-wall-unit01", False,
+                                  "the explicitly selected camera source is unavailable")
+                        else:
+                            test_camera_open = True
+                            try:
+                                client.call("cameras.open", cameras=[camera_id], layout=1)
+                            except Exception as exc:
+                                raise RuntimeError("the explicitly selected camera source could not be opened") from exc
+                            client.call("qa.wait_for", page="cameras", timeout_ms=4000)
+                            deadline = time.monotonic() + 8.0
+                            status = "connecting"
+                            while time.monotonic() < deadline:
+                                info = client.call("cameras.list")
+                                status = next((c.get("status") for c in info["cameras"] if c["id"] == camera_id), None)
+                                if info.get("open") and info.get("slots") == [camera_id] and status == "live":
+                                    break
+                                time.sleep(0.15)
+                            # The camera manager publishes Live only after a decoded frame arrives.
+                            # A lit camera page or fallback snapshot cannot confirm a live feed.
+                            check(
+                                "08-gate5-cameras-wall-unit01",
+                                info.get("open") and info.get("slots") == [camera_id] and status == "live",
+                                f"selected source decoder status={status}",
+                            )
+                            client.call("cameras.close")
+                            test_camera_open = False
+
+        # ---- Shard Group 3: voice-photos-companion -----------------------------------------
+        if run_full and "voice-photos-companion" in active_groups:
+            if shard_total > 1:
+                _ensure_clean_group_start()
+
+            # ---- 9. Voice Multi-Stage + Barge-In & Portrait (800x1280) Recorded Flip -------------
+            with collect_workflow("voice-and-portrait"):
+                reset_clock()
+                client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+                voice_res = client.call(
+                    "qa.voice_turn",
+                    utterance="What time is it?",
+                    reply="It is quarter to nine, and the house is quiet.",
+                    speech_ms=520,
+                    end_conversation=True,
+                )
+                v_tap = voice_res["audio_tap"]
+                after_voice = client.call("qa.wait_for", state="home", timeout_ms=4000)["snapshot"]
+                check(
+                    "09-voice-turn-silent-speech",
+                    voice_res["closed"] is True
+                    and v_tap["nonzero_frames"] > 2000
+                    and "{" not in after_voice.get("voice_answer", "")
+                    and not after_voice.get("voice_error_visible", False),
+                    f"closed={voice_res['closed']} nonzero={v_tap['nonzero_frames']} rms={v_tap['rms_dbfs']:.1f}dBFS",
+                )
+
+                barge_res = client.call(
+                    "qa.voice_turn",
+                    utterance="Tell me a long story",
+                    reply="Once upon a midnight dreary while the appliance stayed silent...",
+                    speech_ms=700,
+                    barge_in_stop=True,
+                )
+                barge_snap, _ = grab("18-after-voice-stop", annotate=False, expect_non_black=0.002)
+                check(
+                    "09-voice-barge-in-stop",
+                    barge_res["closed"] is True and not barge_snap.get("voice_error_visible", False),
+                    f"closed={barge_res['closed']} error_visible={barge_snap.get('voice_error_visible')}",
+                )
+
+                conversation_checks = runpy.run_path(str(Path(__file__).with_name("quack-e2e-voice.py")))
+                conversation_checks["run_conversation_checks"](
+                    client, dispatch, check, grab, record_clip,
+                    negative_control=feature_negative_control, verify_history=not unit01,
+                )
+
+                run_volume_hud_checks(client, check, grab, record_clip)
+
+                def _portrait_flip_and_tray():
+                    client.call("display.orientation_set", mode="portrait")
+                    client.call("qa.wait_for", portrait=True, timeout_ms=4000)
+                    time.sleep(0.2)
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[400, 18], [400, 310]], duration_ms=260, settle_ms=260)
+
+                record_clip(
+                    "05-portrait-flip",
+                    "05 · Portrait 800x1280 Stance Flip",
+                    _portrait_flip_and_tray,
+                    fps=14,
+                    max_frames=24,
+                )
+                p_tray, _ = grab("19-portrait-control-tray", annotate=True, expect_non_black=0.02, expected_size=(800, 1280))
+                check("09-portrait-control-swipe", p_tray["portrait"] is True and p_tray["control_open"] is True,
+                      f"viewport={p_tray['viewport_width']}x{p_tray['viewport_height']} control={p_tray['control_open']}")
+                check_control_grid(p_tray, "portrait")
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=320)
+                client.call("qa.wait_for", page="quack-settings", portrait=True, control_open=False, timeout_ms=3000)
+                check("09-portrait-settings-touch-entry", True, "Portrait Control Tray opened Settings")
+                reset_clock()
+                open_apps_from_clock()
+                check_app_inventory(client.call("qa.ui_tree"), "portrait")
+                tap_grid_tile("Settings", "quack-settings")
+                time.sleep(0.32)
+                grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
+                with collect_workflow("02-restart-cancel-portrait"):
+                    check_restart_cancellation(client, dispatch, grab, portrait=True)
+                    check("02-restart-cancel-portrait", True, "outside tap blocked and Cancel returned to Settings")
+
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
+                p_back = client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[24, 640], [210, 640]], duration_ms=220, settle_ms=260)
+                p_home = client.call("qa.wait_for", page="home", timeout_ms=3000)["snapshot"]
+                check("09-portrait-edge-swipe-back", p_back["page"] == "apps" and p_home["page"] == "home",
+                      f"back={p_back['page']} home={p_home['page']}")
 
                 client.call("display.orientation_set", mode="landscape")
                 client.call("qa.wait_for", portrait=False, timeout_ms=4000)
-                client.call("app.open", app="clock")
-                client.call("qa.wait_for", page="home", timeout_ms=3000)
 
-        with collect_workflow("play-and-canvas"):
-            client.call("app.open", app="play")
-            play_snap = client.call("qa.wait_for", page="play", timeout_ms=3500)["snapshot"]
-            deadline = time.monotonic() + 3.0
-            while int(play_snap.get("play_cards_count", 0)) < 3 and time.monotonic() < deadline:
-                time.sleep(0.1)
-                play_snap = client.call("qa.snapshot")
-            grab("29-play-library", annotate=True, expect_non_black=0.01)
-            check(
-                "10d-play-library-loaded",
-                play_snap.get("page") == "play" and int(play_snap.get("play_cards_count", 0)) >= 3,
-                f"page={play_snap.get('page')} cards={play_snap.get('play_cards_count')}",
-            )
+            with collect_workflow("weather-forecast-details"):
+                for portrait in (False, True):
+                    client.call("display.orientation_set", mode="portrait" if portrait else "landscape")
+                    client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=5000)
+                    launch_from_grid("Weather", "weather")
+                    check_weather_details(client, dispatch, grab, portrait)
+                    check("weather-forecast-details", True,
+                          f"hourly detail, daily page and both return gestures passed in portrait={portrait}")
 
-            client.call("qa.audio_tap", action="clear")
-
-            def _play_canvas_journey():
-                play_tree = client.call("qa.ui_tree")
-                quiz_card = next(
-                    (el for el in play_tree.get("elements", [])
-                     if "Guess" in str(el.get("label", "")) or str(el.get("id", "")).endswith("card-touch")),
-                    None,
-                )
-                if quiz_card is not None:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=quiz_card["ref"], settle_ms=320)
-                else:
-                    client.call("canvas.show", pack_id="builtin-guess-sound")
-                quiz_snap = client.call(
-                    "qa.wait_for",
-                    canvas_active=True,
-                    canvas_template_kind="choice_quiz",
-                    timeout_ms=4000,
-                )["snapshot"]
-                grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.05)
-
-                round_before = int(quiz_snap.get("canvas_round_id", 0))
-                quiz_tree = client.call("qa.ui_tree")
-                opt_btns = [
-                    el for el in quiz_tree.get("elements", [])
-                    if str(el.get("id", "")).endswith("opt-touch")
-                ]
-                if not opt_btns:
-                    raise RuntimeError("Choice Quiz has no visible opt-touch answer buttons")
-                after_tap = quiz_snap
-                for btn in opt_btns:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=btn["ref"], settle_ms=220)
-                    after_tap = client.call("qa.snapshot")
-                    if int(after_tap.get("canvas_round_id", 0)) > round_before:
-                        break
-                tap_stats = client.call("qa.audio_tap", action="status")
-                check(
-                    "10d-canvas-quiz-touch-and-sfx",
-                    after_tap.get("canvas_active") is True
-                    and int(after_tap.get("canvas_round_id", 0)) > round_before
-                    and int(after_tap.get("canvas_score", 0)) >= 1
-                    and int(tap_stats.get("nonzero_frames", 0)) > 0,
-                    f"round={round_before}->{after_tap.get('canvas_round_id')} score={after_tap.get('canvas_score')} sfx_frames={tap_stats.get('nonzero_frames')}",
-                )
-
-                # Voice/tool steering via canvas.interact.
-                hint_res = client.call("canvas.interact", command="show_hint", args={})
-                time.sleep(0.2)
-                after_hint = client.call("qa.snapshot")
-                check(
-                    "10d-canvas-voice-interact",
-                    bool(hint_res.get("ok", True))
-                    and int(after_hint.get("canvas_round_id", 0)) >= int(after_tap.get("canvas_round_id", 0)),
-                    f"round={after_hint.get('canvas_round_id')} score={after_hint.get('canvas_score')}",
-                )
-
-                # Open Tier-0 Sound Memory Grid, flip two cards, and verify Portrait layout.
-                client.call("canvas.show", pack_id="builtin-sound-memory")
-                client.call(
-                    "qa.wait_for",
-                    canvas_active=True,
-                    canvas_template_kind="memory_grid",
-                    timeout_ms=4000,
-                )
-                mem_tree = client.call("qa.ui_tree")
-                mem_cards = [
-                    el for el in mem_tree.get("elements", [])
-                    if str(el.get("id", "")).endswith("mem-touch")
-                ]
-                for card_el in mem_cards[:2]:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=card_el["ref"], settle_ms=180)
-                grab("31-canvas-memory-grid", annotate=True, expect_non_black=0.05)
-
-                client.call("display.orientation_set", mode="portrait")
-                port_canvas = client.call(
-                    "qa.wait_for",
-                    portrait=True,
-                    viewport_width=800,
-                    viewport_height=1280,
-                    canvas_active=True,
-                    settled=True,
-                    timeout_ms=5000,
-                )["snapshot"]
-                time.sleep(0.35)
-                grab("32-portrait-canvas-memory", annotate=True, expected_size=(800, 1280), expect_non_black=0.05)
-                check(
-                    "10d-canvas-portrait-layout",
-                    port_canvas.get("portrait") is True and port_canvas.get("canvas_active") is True,
-                    f"portrait={port_canvas.get('portrait')} kind={port_canvas.get('canvas_template_kind')}",
-                )
-
-            record_clip(
-                "07-play-canvas-interactive",
-                "Play Library -> Choice Quiz -> Memory Grid -> Portrait",
-                _play_canvas_journey,
-                fps=12,
-                max_frames=36,
-                filmstrip_name="play-canvas-filmstrip.png",
-            )
-
-            # FocusMode::Sleep immediately suppresses Canvas & guarantees wpe_active == False.
-            client.call("focus.set", mode="sleep")
-            sleep_canvas = client.call(
-                "qa.wait_for",
-                focus_mode="sleep",
-                canvas_active=False,
-                canvas_wpe_active=False,
-                timeout_ms=4000,
-            )["snapshot"]
-            sleep_blocked = False
-            try:
-                res = client.call("canvas.show", pack_id="builtin-guess-sound")
-                sleep_blocked = res.get("ok") is False or bool(res.get("error"))
-            except Exception:
-                sleep_blocked = True
-            still_closed = client.call("qa.snapshot")
-            check(
-                "10d-canvas-sleep-suppression-and-idle-teardown",
-                sleep_canvas.get("canvas_active") is False
-                and sleep_canvas.get("canvas_wpe_active") is False
-                and sleep_blocked
-                and still_closed.get("canvas_active") is False,
-                f"active={still_closed.get('canvas_active')} wpe_active={still_closed.get('canvas_wpe_active')} blocked={sleep_blocked}",
-            )
-
-            client.call("focus.set", mode="off")
-            client.call("display.orientation_set", mode="landscape")
-            client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
-            reset_clock()
-
-        # ---- 11. Auto Presence Sensing & Setup Overlay ------------------------------
-        with collect_workflow("auto-presence"):
-            test_presence_active = True
-            client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
-            # Exercise Near on the Clock independently of time-of-day Weather.
-            client.call("settings.patch", morning_weather_enabled=False)
-            client.call("display.orientation_set", mode="landscape")
-            client.call("focus.set", mode="off")
-            client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
-            reset_clock()
-
-            client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-            time.sleep(0.2)
-
-            settings_tree = client.call("qa.ui_tree")
-            auto_wake_btn = (
-                next(
-                    (el for el in settings_tree.get("elements", [])
-                     if "presence-setup-touch" in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in settings_tree.get("elements", [])
-                     if el.get("label") == "Auto Wake"),
-                    None,
-                )
-            )
-            if auto_wake_btn is None:
-                raise RuntimeError("'Auto Wake' button not found in Settings qa.ui_tree")
-            client.call("qa.act", action="tap", dispatch=dispatch, ref=auto_wake_btn["ref"], settle_ms=260)
-            setup_snap = client.call("qa.wait_for", presence_setup_open=True, timeout_ms=3000)["snapshot"]
-            grab("23-presence-setup", annotate=True, expect_non_black=0.05)
-
-            setup_tree = client.call("qa.ui_tree")
-            dark_sleep_row = (
-                next(
-                    (el for el in setup_tree.get("elements", [])
-                     if "dark-sleep-row-touch" in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in setup_tree.get("elements", [])
-                     if el.get("label") == "Sleep When Dark or Empty"),
-                    None,
-                )
-            )
-            if dark_sleep_row is None:
-                raise RuntimeError("'Sleep When Dark or Empty' row not found in qa.ui_tree")
-            if setup_snap.get("presence_dark_sleep") is not True:
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=dark_sleep_row["ref"], settle_ms=220)
-
-            ultra_row = (
-                next(
-                    (el for el in setup_tree.get("elements", [])
-                     if "ultrasonic-row-touch" in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in setup_tree.get("elements", [])
-                     if el.get("label") == "Ultrasonic Approach"),
-                    None,
-                )
-            )
-            if ultra_row is None:
-                raise RuntimeError("'Ultrasonic Approach' row not found in qa.ui_tree")
-            if setup_snap.get("presence_ultrasonic") is not True:
-                client.call("qa.act", action="tap", dispatch=dispatch, ref=ultra_row["ref"], settle_ms=220)
-
-            toggled_snap = client.call(
-                "qa.wait_for",
-                presence_dark_sleep=True,
-                presence_ultrasonic=True,
-                timeout_ms=3000,
-            )["snapshot"]
-            check(
-                "11-presence-setup-toggles",
-                toggled_snap.get("presence_setup_open") is True
-                and toggled_snap.get("presence_dark_sleep") is True
-                and toggled_snap.get("presence_ultrasonic") is True
-                and toggled_snap.get("presence_ultrasonic_active") is False,
-                f"dark_sleep={toggled_snap.get('presence_dark_sleep')} ultrasonic={toggled_snap.get('presence_ultrasonic')} ultra_active={toggled_snap.get('presence_ultrasonic_active')}",
-            )
-
-            close_tree = client.call("qa.ui_tree")
-            done_btn = (
-                next(
-                    (el for el in close_tree.get("elements", [])
-                     if "presence-done-touch" in el.get("id", "")),
-                    None,
-                )
-                or next(
-                    (el for el in close_tree.get("elements", [])
-                     if el.get("label") == "Done"),
-                    None,
-                )
-            )
-            if done_btn is None:
-                raise RuntimeError("Presence Setup 'Done' button not found in qa.ui_tree")
-            client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=240)
-            client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
-
-            # 2. Approach reveals the dock without placing a proximity label on Clock.
-            reset_clock()
-            client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
-            near_snap = client.call(
-                "qa.wait_for",
-                page="home",
-                presence_near=True,
-                presence_zone="near",
-                timeout_ms=3000,
-            )["snapshot"]
-            grab("24-presence-near-clock", annotate=True, expect_non_black=0.02)
-            near_labels = {e.get("label") for e in client.call("qa.ui_tree")["elements"]}
-            check(
-                "11-presence-near-reveals-dock",
-                near_snap.get("presence_near") is True and {"Talk", "Apps", "Home"} <= near_labels
-                and "Near" not in near_labels,
-                f"near={near_snap.get('presence_near')} zone={near_snap.get('presence_zone')}",
-            )
-
-            # 3. Away + low lux -> soft sleep (screen_off == True).
-            client.call("qa.presence", action="inject", zone="away", lux=0.2)
-            away_snap = client.call(
-                "qa.wait_for",
-                presence_zone="away",
-                screen_off=True,
-                timeout_ms=3000,
-            )["snapshot"]
-            check(
-                "11-presence-away-dark-sleep",
-                away_snap.get("presence_zone") == "away"
-                and away_snap.get("screen_off") is True
-                and away_snap.get("presence_dark_room") is True,
-                f"zone={away_snap.get('presence_zone')} screen_off={away_snap.get('screen_off')} dark_room={away_snap.get('presence_dark_room')}",
-            )
-
-            # 4. Sleep focus lockout: Near must NOT wake screen or show approach pill.
-            client.call("focus.set", mode="sleep")
-            client.call("qa.wait_for", focus_mode="sleep", timeout_ms=3000)
-            sleep_near_res = client.call("qa.presence", action="inject", zone="near", distance_m=0.6)
-            sleep_near = sleep_near_res["snapshot"]
-            check(
-                "11-presence-sleep-focus-lockout",
-                sleep_near.get("presence_near") is False and sleep_near.get("screen_off") is True,
-                f"near={sleep_near.get('presence_near')} screen_off={sleep_near.get('screen_off')}",
-            )
-
-            # 5. Still in Sleep focus: Wave triggers dim peek (screen_off == False).
-            client.call("qa.presence", action="inject", zone="wave")
-            wave_peek = client.call(
-                "qa.wait_for",
-                presence_dim_peek=True,
-                screen_off=False,
-                timeout_ms=3000,
-            )["snapshot"]
-            check(
-                "11-presence-sleep-wave-dim-peek",
-                wave_peek.get("presence_dim_peek") is True and wave_peek.get("screen_off") is False,
-                f"dim_peek={wave_peek.get('presence_dim_peek')} screen_off={wave_peek.get('screen_off')}",
-            )
-
-            # 6. Reset override and Focus.
-            client.call("qa.presence", action="reset")
-            client.call("focus.set", mode="off")
-            client.call("qa.wait_for", focus_mode="off", screen_off=False, timeout_ms=3000)
-
-        # ---- 12. All-Screens Left-to-Right Edge-Swipe-Back Matrix & Reaction Latency ---------
-        if not unit01:
-            with collect_workflow("edge-swipe-and-latency"):
+            # ---- 10. Photo Screen Saver & Zero-Typing QR Setup -----------------------------
+            with collect_workflow("screensaver-and-setup"):
+                test_screensaver_active = True
                 client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
                 client.call("display.orientation_set", mode="landscape")
                 client.call("focus.set", mode="off")
                 client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
                 reset_clock()
 
-                reaction_ms: dict[str, float] = {}
-                swipe_results: dict[str, bool] = {}
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                time.sleep(0.25)
 
-                def swipe_back(label: str, *, y: int = 400, expect: dict):
-                    t0 = time.monotonic()
+                settings_tree = client.call("qa.ui_tree")
+                ss_card = (
+                    next(
+                        (el for el in settings_tree.get("elements", [])
+                         if "configure-touch" in el.get("id", "")
+                         or "screensaver-card-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in settings_tree.get("elements", [])
+                         if el.get("label") in ("Screen Saver", "Configure", "SCREEN SAVER")),
+                        None,
+                    )
+                )
+                if ss_card is not None:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_card["ref"], settle_ms=300)
+                else:
+                    # Balanced 4x2 Landscape Settings layout: Row 4 Left card spans x=82..626, y=458..562.
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=354, y=510, settle_ms=300)
+
+                setup_snap = client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3000)["snapshot"]
+                grab("21-screensaver-setup", annotate=True, expect_non_black=0.02)
+                min_albums = 2 if not unit01 else 0
+                on_this_day_ok = (
+                    isinstance(setup_snap.get("screensaver_on_this_day"), bool)
+                    if unit01
+                    else (setup_snap.get("screensaver_on_this_day") is True)
+                )
+                check(
+                    "10-screensaver-setup",
+                    setup_snap.get("screensaver_setup_open") is True
+                    and setup_snap.get("screensaver_album_count", 0) >= min_albums
+                    and on_this_day_ok,
+                    f"setup_open={setup_snap.get('screensaver_setup_open')} albums={setup_snap.get('screensaver_album_count')} on_this_day={setup_snap.get('screensaver_on_this_day')}",
+                )
+
+                setup_tree = client.call("qa.ui_tree")
+                add_btn = (
+                    next(
+                        (el for el in setup_tree.get("elements", [])
+                         if "add-touch" in el.get("id", "") and "empty-add-touch" not in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in setup_tree.get("elements", [])
+                         if el.get("label") in ("+ Add Album", "+ Add iCloud")),
+                        None,
+                    )
+                )
+                if add_btn is None:
+                    raise RuntimeError("'+ Add Album' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=add_btn["ref"], settle_ms=300)
+
+                qr_snap = client.call("qa.wait_for", screensaver_qr_open=True, screensaver_qr_ready=True,
+                                      timeout_ms=3000)["snapshot"]
+                grab("22-screensaver-qr-setup", annotate=True, expect_non_black=0.05)
+                check(
+                    "10-screensaver-qr-open",
+                    qr_snap.get("screensaver_qr_open") is True,
+                    f"qr_open={qr_snap.get('screensaver_qr_open')}",
+                )
+
+                if not unit01:
+                    qr_url = qr_snap.get("screensaver_qr_fixture_url")
+                    qr_parts = urllib.parse.urlsplit(qr_url or "")
+                    if qr_parts.port != qr_snap.get("companion_port"):
+                        raise AssertionError("Photo QR must use the reachable Companion listener")
+                    with urllib.request.urlopen(qr_url, timeout=5) as browser:
+                        check(
+                            "10-screensaver-qr-browser",
+                            browser.status == 200 and b"Add Photo Album" in browser.read(),
+                            "Phone browser form opened on the Companion listener",
+                        )
+
+                qr_tree = client.call("qa.ui_tree")
+                done_btn = (
+                    next(
+                        (el for el in qr_tree.get("elements", [])
+                         if "done-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in qr_tree.get("elements", [])
+                         if el.get("label") == "Done"),
+                        None,
+                    )
+                )
+                if done_btn is None:
+                    raise RuntimeError("QR modal 'Done' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
+                qr_closed = client.call("qa.wait_for", screensaver_qr_open=False, timeout_ms=3000)["snapshot"]
+                check(
+                    "10-screensaver-qr-close",
+                    qr_closed.get("screensaver_qr_open") is False,
+                    f"qr_open={qr_closed.get('screensaver_qr_open')}",
+                )
+
+                if not unit01:
+                    try:
+                        urllib.request.urlopen(qr_url, timeout=5).close()
+                    except urllib.error.HTTPError as error:
+                        check("10-screensaver-qr-revoked", error.code == 403, "Dismissed QR rejected")
+                    else:
+                        check("10-screensaver-qr-revoked", False, "Dismissed QR remained usable")
+
+                if not unit01 or qr_closed.get("screensaver_album_count", 0) > 0:
+                    setup_tree = client.call("qa.ui_tree")
+                    diptych_el = next(
+                        (el for el in setup_tree.get("elements", []) if el.get("label") == "Diptych"),
+                        None,
+                    )
+                    if diptych_el is not None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=diptych_el["ref"], settle_ms=200)
+                    else:
+                        client.call("settings.patch", screensaver_style="diptych")
+
+                    preview_el = (
+                        next(
+                            (el for el in setup_tree.get("elements", [])
+                             if "preview-touch" in el.get("id", "")),
+                            None,
+                        )
+                        or next(
+                            (el for el in setup_tree.get("elements", [])
+                             if el.get("label") == "Preview"),
+                            None,
+                        )
+                    )
+                    if preview_el is None:
+                        raise RuntimeError("'Preview' button not found in qa.ui_tree")
+
+                    seen_memory_badges = []
+
+                    def _screensaver_transitions():
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=preview_el["ref"], settle_ms=100)
+                        first_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)["snapshot"]
+                        if first_snap.get("screensaver_memory_badge"):
+                            seen_memory_badges.append(first_snap["screensaver_memory_badge"])
+                        time.sleep(0.75)
+                        snap_pre_swipe = client.call("qa.snapshot")
+                        if snap_pre_swipe.get("screensaver_memory_badge"):
+                            seen_memory_badges.append(snap_pre_swipe["screensaver_memory_badge"])
+                        client.call(
+                            "qa.act",
+                            action="swipe",
+                            dispatch=dispatch,
+                            points=[[980, 400], [260, 400]],
+                            duration_ms=220,
+                            settle_ms=900,
+                        )
+                        snap_post_swipe = client.call("qa.snapshot")
+                        if snap_post_swipe.get("screensaver_memory_badge"):
+                            seen_memory_badges.append(snap_post_swipe["screensaver_memory_badge"])
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                        hud_tree = client.call("qa.ui_tree")
+                        clock_btn = (
+                            next(
+                                (el for el in hud_tree.get("elements", [])
+                                 if "exit-touch" in el.get("id", "")),
+                                None,
+                            )
+                            or next(
+                                (el for el in hud_tree.get("elements", [])
+                                 if el.get("label") == "Clock" and el.get("bounds", [0, 0, 0, 0])[1] > 600),
+                                None,
+                            )
+                        )
+                        if clock_btn is not None:
+                            client.call("qa.act", action="tap", dispatch=dispatch, ref=clock_btn["ref"], settle_ms=420)
+                        else:
+                            client.call("screensaver.stop")
+                            time.sleep(0.42)
+
+                    film_ss = record_clip(
+                        "06-screensaver-transitions",
+                        "06 · Screensaver Enter, Crossfade & Exit",
+                        _screensaver_transitions,
+                        fps=12,
+                        max_frames=36,
+                    )
+                    exited_snap = client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10-screensaver-transitions-clip",
+                        int(film_ss.get("frame_count", 0)) >= 2
+                        and film_ss.get("black_frames") == 0
+                        and float(film_ss.get("max_ui_tick_ms", 0.0)) < 16.6
+                        and exited_snap.get("screensaver_active") is False,
+                        f"frames={film_ss.get('frame_count')} tick={film_ss.get('max_ui_tick_ms')}ms exited={not exited_snap.get('screensaver_active')}",
+                    )
+
+                    client.call("screensaver.start", style="diptych")
+                    client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)
+                    time.sleep(0.75)
+                    ss_land, _ = grab("23-screensaver-active-landscape", annotate=False, expect_non_black=0.20)
+                    land_subtitle = str(ss_land.get("screensaver_subtitle", ""))
+                    if ss_land.get("screensaver_memory_badge"):
+                        seen_memory_badges.append(ss_land["screensaver_memory_badge"])
+                    if not unit01 and not any("years ago today" in b for b in seen_memory_badges):
+                        prev_gen = int(ss_land.get("screensaver_slide_gen", 0))
+                        for _ in range(8):
+                            client.call("screensaver.next")
+                            client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
+                            time.sleep(0.25)
+                            probe = client.call("qa.snapshot")
+                            if int(probe.get("screensaver_slide_gen", 0)) == prev_gen:
+                                time.sleep(0.25)
+                                probe = client.call("qa.snapshot")
+                            prev_gen = int(probe.get("screensaver_slide_gen", 0))
+                            if probe.get("screensaver_memory_badge"):
+                                seen_memory_badges.append(probe["screensaver_memory_badge"])
+                            if any("years ago today" in b for b in seen_memory_badges):
+                                break
+                    has_year_in_subtitle = bool(re.search(r"\b(?:19|20)\d{2}\b", land_subtitle))
+                    has_years_ago_badge = any("years ago today" in b for b in seen_memory_badges)
+                    check(
+                        "10-screensaver-active-landscape",
+                        ss_land.get("screensaver_active") is True
+                        and int(ss_land.get("screensaver_slide_gen", 0)) >= 1
+                        and has_year_in_subtitle
+                        and (unit01 or has_years_ago_badge),
+                        (
+                            f"active={ss_land.get('screensaver_active')} "
+                            f"slide_gen={ss_land.get('screensaver_slide_gen')} "
+                            f"subtitle={land_subtitle!r} badges={seen_memory_badges}"
+                        ),
+                    )
+
+                    client.call("display.orientation_set", mode="portrait")
+                    client.call("qa.wait_for", portrait=True, timeout_ms=4000)
+                    time.sleep(0.45)
+                    ss_port, _ = grab(
+                        "24-screensaver-portrait",
+                        annotate=False,
+                        expect_non_black=0.20,
+                        expected_size=(800, 1280),
+                    )
+                    check(
+                        "10-screensaver-portrait",
+                        ss_port.get("portrait") is True and ss_port.get("screensaver_active") is True,
+                        f"portrait={ss_port.get('portrait')} active={ss_port.get('screensaver_active')}",
+                    )
+
+                    client.call("focus.set", mode="sleep")
+                    client.call("qa.wait_for", focus_mode="sleep", screensaver_active=False, timeout_ms=3000)
+                    time.sleep(0.45)
+                    ss_sleep = client.call("qa.snapshot")
+                    check(
+                        "10-screensaver-sleep-suppressed",
+                        ss_sleep.get("screensaver_active") is False,
+                        f"active_in_sleep={ss_sleep.get('screensaver_active')}",
+                    )
+
+                    client.call("focus.set", mode="off")
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("screensaver.stop")
+                    client.call("qa.wait_for", focus_mode="off", portrait=False, screensaver_active=False, timeout_ms=4000)
+                    reset_clock()
+
+                    # 1-Tap Manual Start from Apps Grid
+                    client.call("qa.act", action="swipe", dispatch=dispatch,
+                                points=[[640, 782], [640, 360]], duration_ms=260, settle_ms=360)
+                    if client.call("qa.snapshot")["page"] != "apps":
+                        client.call("app.open", app="apps")
+                        client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                    apps_tree = client.call("qa.ui_tree")
+                    photos_tile = next(
+                        (el for el in apps_tree.get("elements", [])
+                         if el.get("label") == "Photos" and el.get("role") == "Button"),
+                        None,
+                    )
+                    if photos_tile is None:
+                        raise RuntimeError("Apps grid has no visible Photos button")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=photos_tile["ref"], settle_ms=200)
+                    photos_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=4000)["snapshot"]
+                    check(
+                        "10-photos-app-1tap-start",
+                        photos_snap.get("screensaver_active") is True and photos_snap["page"] == "apps",
+                        f"active={photos_snap.get('screensaver_active')} page={photos_snap.get('page')}",
+                    )
+
+                    # Back & Forward Scroll + Fast Scrub (320ms)
+                    gen_start = int(photos_snap.get("screensaver_slide_gen", 0))
                     client.call(
                         "qa.act",
                         action="swipe",
                         dispatch=dispatch,
-                        points=[[30, y], [230, y]],
-                        duration_ms=200,
-                        settle_ms=0,
+                        points=[[980, 400], [260, 400]],
+                        duration_ms=220,
+                        settle_ms=450,
                     )
-                    snap = client.call("qa.wait_for", timeout_ms=3500, **expect)["snapshot"]
-                    elapsed = round((time.monotonic() - t0) * 1000.0, 1)
-                    reaction_ms[f"swipe_back_{label}"] = elapsed
-                    ok = all(snap.get(k) == v for k, v in expect.items())
-                    swipe_results[label] = ok
-                    return snap
+                    deadline = time.monotonic() + 3.0
+                    fwd_snap = client.call("qa.snapshot")
+                    while int(fwd_snap.get("screensaver_slide_gen", 0)) <= gen_start and time.monotonic() < deadline:
+                        time.sleep(0.08)
+                        fwd_snap = client.call("qa.snapshot")
+                    gen_fwd = int(fwd_snap.get("screensaver_slide_gen", 0))
 
-                # 1. Clock -> Apps tap latency + top-left corner swipe-back (y=48, past 25px bezel deadzone).
-                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
-                t0 = time.monotonic()
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=0)
-                client.call("qa.wait_for", page="apps", timeout_ms=3500)
-                reaction_ms["tap_clock_to_apps"] = round((time.monotonic() - t0) * 1000.0, 1)
-                swipe_back("apps_corner", y=48, expect={"page": "home"})
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[260, 400], [980, 400]],
+                        duration_ms=220,
+                        settle_ms=450,
+                    )
+                    deadline = time.monotonic() + 3.0
+                    back_snap = client.call("qa.snapshot")
+                    while int(back_snap.get("screensaver_slide_gen", 0)) <= gen_fwd and time.monotonic() < deadline:
+                        time.sleep(0.08)
+                        back_snap = client.call("qa.snapshot")
+                    gen_back = int(back_snap.get("screensaver_slide_gen", 0))
+                    check(
+                        "10-screensaver-manual-scrub",
+                        back_snap.get("screensaver_transition_ms") == 320
+                        and gen_fwd > gen_start
+                        and gen_back > gen_fwd,
+                        f"transition_ms={back_snap.get('screensaver_transition_ms')} gen={gen_start}->{gen_fwd}->{gen_back}",
+                    )
 
-                # 2. Apps -> Settings tap latency + mid-edge swipe-back.
-                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
-                client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=260)
-                client.call("qa.wait_for", page="apps", timeout_ms=3000)
-                t0 = time.monotonic()
-                tap_grid_tile("Settings", "quack-settings")
-                reaction_ms["tap_apps_to_settings"] = round((time.monotonic() - t0) * 1000.0, 1)
-                swipe_back("settings_mid", y=400, expect={"page": "apps"})
+                    # Hide -> Undo Toast -> Undo
+                    before_hidden = int(back_snap.get("screensaver_hidden_count", 0))
+                    hide_res = client.call("photos", action="hide")
+                    hidden_snap = client.call(
+                        "qa.wait_for",
+                        screensaver_hidden_count=before_hidden + 1,
+                        screensaver_toast="Photo hidden",
+                        timeout_ms=3000,
+                    )["snapshot"]
+                    toast_tree = client.call("qa.ui_tree")
+                    undo_btn = (
+                        next(
+                            (el for el in toast_tree.get("elements", [])
+                             if "undo-hide-touch" in el.get("id", "")),
+                            None,
+                        )
+                        or next(
+                            (el for el in toast_tree.get("elements", [])
+                             if el.get("label") == "Undo"),
+                            None,
+                        )
+                    )
+                    if undo_btn is None:
+                        raise RuntimeError("Screensaver 'Undo' toast button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=undo_btn["ref"], settle_ms=300)
+                    restored_snap = client.call("qa.wait_for", screensaver_hidden_count=before_hidden, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10-screensaver-hide-and-undo",
+                        hide_res.get("ok") is True
+                        and hidden_snap.get("screensaver_hidden_count") == before_hidden + 1
+                        and hidden_snap.get("screensaver_toast") == "Photo hidden"
+                        and hidden_snap.get("screensaver_toast_undoable") is True
+                        and restored_snap.get("screensaver_hidden_count") == before_hidden,
+                        (
+                            f"hidden={hidden_snap.get('screensaver_hidden_count')} "
+                            f"toast={hidden_snap.get('screensaver_toast')!r} "
+                            f"restored_hidden={restored_snap.get('screensaver_hidden_count')}"
+                        ),
+                    )
 
-                # App pages: Home (top-left corner), Sounds, AirPlay, YouTube, Timers.
-                for app_name, page_name, y_pos in (
-                    ("home", "home-app", 48),
-                    ("sounds", "sounds-library", 400),
-                    ("airplay", "airplay", 400),
-                    ("youtube", "youtube", 400),
-                    ("timers", "timers", 400),
-                ):
-                    reset_clock()
-                    client.call("app.open", app=app_name)
-                    client.call("qa.wait_for", page=page_name, timeout_ms=3000)
-                    time.sleep(0.15)
-                    swipe_back(app_name, y=y_pos, expect={"page": "home"})
+                    # Consolidated photos voice tool fuzzy album match
+                    if not unit01:
+                        fuzzy_res = client.call("photos", action="start", album="land")
+                        fuzzy_snap = client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)["snapshot"]
+                        check(
+                            "10-photos-voice-fuzzy-album",
+                            fuzzy_res.get("ok") is True and fuzzy_snap.get("screensaver_active") is True,
+                            f"ok={fuzzy_res.get('ok')} matched={fuzzy_res.get('matched_album')!r} active={fuzzy_snap.get('screensaver_active')}",
+                        )
 
-                # 9. Play library steps back 1 level to Apps.
-                client.call("app.open", app="apps")
-                client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                    client.call("focus.set", mode="off")
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
+                    def leave_photo_overlay():
+                        def exit_target():
+                            return next(
+                                (el for el in client.call("qa.ui_tree")["elements"]
+                                 if "exit-touch" in el.get("id", "")),
+                                None,
+                            )
+
+                        photo_exit = exit_target()
+                        if photo_exit is None:
+                            client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                            photo_exit = exit_target()
+                        if photo_exit is None:
+                            raise AssertionError("Photos HUD has no exit control")
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=photo_exit["ref"], settle_ms=300)
+                        return client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)["snapshot"]["page"]
+
+                    page = leave_photo_overlay()
+                    check("10-photos-return-to-apps", page == "apps", f"page={page}")
+                    if not unit01:
+                        client.call("screensaver.restore_hidden")
+                        client.call("screensaver.set_albums", album_ids=[])
+                    client.call("app.open", app="clock")
+                    client.call("qa.wait_for", page="home", screensaver_active=False, timeout_ms=3000)
+                    client.call("app.open", app="photos")
+                    client.call("qa.wait_for", screensaver_active=True, timeout_ms=3000)
+                    page = leave_photo_overlay()
+                    check("10-photos-return-to-clock", page == "home", f"page={page}")
+                else:
+                    if qr_closed.get("screensaver_setup_open"):
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=50, y=46, settle_ms=260)
+                        closed_setup = client.call("qa.wait_for", screensaver_setup_open=False, timeout_ms=3000)["snapshot"]
+                        check(
+                            "10-screensaver-setup-close",
+                            closed_setup.get("screensaver_setup_open") is False,
+                            f"setup_open={closed_setup.get('screensaver_setup_open')}",
+                        )
+                    skip(
+                        "10-screensaver-slide-transitions",
+                        "Unit 01 has 0 configured screensaver albums (demo-photo slide transitions skipped)",
+                    )
+                    client.call("app.open", app="clock")
+                    client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+            # ---- 10b. Local Web Companion & Pairing --------------------------------------------
+            with collect_workflow("companion-and-pairing"):
+                def find_ui_el(id_sub: str, labels: tuple[str, ...]):
+                    tree = client.call("qa.ui_tree")
+                    elems = tree.get("elements", [])
+                    return (
+                        next((el for el in elems if id_sub in el.get("id", "")), None)
+                        or next((el for el in elems if el.get("label") in labels), None)
+                    )
+
+                def companion_http(port: int, method: str, path: str, body=None, headers=None, host_header=None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        if host_header is not None:
+                            conn.putrequest(method, path, skip_host=True)
+                            conn.putheader("Host", host_header)
+                        else:
+                            conn.putrequest(method, path)
+                        raw_body = b""
+                        if body is not None:
+                            raw_body = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
+                            conn.putheader("Content-Length", str(len(raw_body)))
+                        for hk, hv in (headers or {}).items():
+                            conn.putheader(hk, hv)
+                        conn.endheaders(raw_body if body is not None else None)
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                        return resp.status, resp_headers, data
+                    finally:
+                        conn.close()
+
+                client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+                client.call("display.orientation_set", mode="landscape")
+                client.call("focus.set", mode="off")
+                client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
+                reset_clock()
+
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                time.sleep(0.25)
+
+                comp_btn = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
+                if comp_btn is None:
+                    raise RuntimeError("'Phone Companion' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_btn["ref"], settle_ms=300)
+
+                comp_snap = client.call(
+                    "qa.wait_for", companion_open=True, companion_qr_ready=True, timeout_ms=4000
+                )["snapshot"]
+                comp_port = int(comp_snap.get("companion_port", 0) or 0)
+                comp_addr = str(comp_snap.get("companion_address", "")).strip()
+                grab("23-companion-qr", annotate=True, expect_non_black=0.05)
+                check(
+                    "10b-companion-qr-open",
+                    comp_snap.get("companion_open") is True
+                    and comp_snap.get("companion_qr_ready") is True
+                    and comp_port > 0
+                    and bool(comp_addr),
+                    f"open={comp_snap.get('companion_open')} qr={comp_snap.get('companion_qr_ready')} port={comp_port} addr={comp_addr!r}",
+                )
+
+                if unit01:
+                    done_btn = find_ui_el("done-touch", ("Done",))
+                    if done_btn is None:
+                        raise RuntimeError("Companion 'Done' button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
+                    closed_comp = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10b-companion-close",
+                        closed_comp.get("companion_open") is False,
+                        f"open={closed_comp.get('companion_open')}",
+                    )
+                    client.call("app.open", app="clock")
+                    client.call("qa.wait_for", page="home", timeout_ms=3000)
+                else:
+                    st_idx, _, body_idx = companion_http(comp_port, "GET", "/")
+                    st_js, _, body_js = companion_http(comp_port, "GET", "/app.js")
+                    check(
+                        "10b-companion-household-controls",
+                        st_idx == st_js == 200
+                        and b'id="tab-sounds"' in body_idx
+                        and b'id="sounds-query"' in body_idx
+                        and b'data-tab="sounds"' in body_idx
+                        and b'name === "sounds"' in body_js
+                        and all(marker not in body_idx for marker in
+                                (b"toggle-char-visible", b"characters-grid", b"data-orient"))
+                        and b"renderCharacters" not in body_js
+                        and b"display.orientation_set" not in body_js,
+                        "Phone Companion serves Sounds with household display controls",
+                    )
+                    st_man, _, _ = companion_http(comp_port, "GET", "/manifest.json")
+                    st_info, _, body_info = companion_http(comp_port, "GET", "/api/info")
+                    info_json = json.loads(body_info.decode("utf-8"))
+                    st_unauth, _, _ = companion_http(comp_port, "GET", "/api/state")
+                    st_rebind, _, _ = companion_http(
+                        comp_port, "GET", "/api/info", host_header="evil.example.com"
+                    )
+                    check(
+                        "10b-companion-http-gates",
+                        st_idx == 200
+                        and "Quack" in body_idx.decode("utf-8", errors="replace")
+                        and st_man == 200
+                        and st_info == 200
+                        and info_json.get("paired") is False
+                        and st_unauth == 401
+                        and st_rebind == 403,
+                        f"idx={st_idx} man={st_man} info={st_info} paired={info_json.get('paired')} unauth={st_unauth} rebind={st_rebind}",
+                    )
+
+                    st_req, _, body_req = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/pair/request",
+                        body={"device_name": "E2E iPhone", "client_kind": "ios"},
+                        headers={"Content-Type": "application/json"},
+                    )
+                    req_json = json.loads(body_req.decode("utf-8"))
+                    req_id = req_json["request_id"]
+                    poll_tok = req_json["poll_token"]
+                    verif_code = req_json["verification_code"]
+                    check(
+                        "10b-companion-pair-request",
+                        st_req == 200 and len(verif_code.replace(" ", "")) == 6,
+                        f"status={st_req} code={verif_code!r}",
+                    )
+
+                    pend_snap = client.call(
+                        "qa.wait_for",
+                        companion_pending_open=True,
+                        companion_pending_code=verif_code,
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    grab("24-companion-approve", annotate=True, expect_non_black=0.05)
+                    check(
+                        "10b-companion-pending-ui",
+                        pend_snap.get("companion_pending_open") is True
+                        and pend_snap.get("companion_pending_code") == verif_code
+                        and pend_snap.get("companion_pending_device") == "E2E iPhone",
+                        f"device={pend_snap.get('companion_pending_device')!r} code={pend_snap.get('companion_pending_code')!r}",
+                    )
+
+                    approve_btn = find_ui_el("approve-touch", ("Approve Pairing", "Approve"))
+                    if approve_btn is None:
+                        raise RuntimeError("'Approve Pairing' button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=approve_btn["ref"], settle_ms=300)
+
+                    st_poll, hdr_poll, body_poll = companion_http(
+                        comp_port, "GET", f"/api/pair/status?id={req_id}&poll={poll_tok}"
+                    )
+                    poll_json = json.loads(body_poll.decode("utf-8"))
+                    set_cookie = hdr_poll.get("set-cookie", "")
+                    cookie_pair = set_cookie.split(";", 1)[0].strip()
+                    paired_snap = client.call("qa.wait_for", companion_paired_count=1, timeout_ms=4000)["snapshot"]
+                    check(
+                        "10b-companion-paired-cookie",
+                        st_poll == 200
+                        and poll_json.get("status") == "approved"
+                        and cookie_pair.startswith("quack_companion=")
+                        and paired_snap.get("companion_paired_count") == 1,
+                        f"poll={st_poll} status={poll_json.get('status')!r} cookie={bool(cookie_pair)} count={paired_snap.get('companion_paired_count')}",
+                    )
+
+                    auth_headers = {"Cookie": cookie_pair}
+                    st_state, _, body_state = companion_http(
+                        comp_port, "GET", "/api/state", headers=auth_headers
+                    )
+                    state_json = json.loads(body_state.decode("utf-8"))
+                    st_tool_ok, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/tool",
+                        body={"tool": "settings.get", "args": {}},
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+                    st_tool_block, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/tool",
+                        body={"tool": "agent.turn", "args": {}},
+                        headers={**auth_headers, "Content-Type": "application/json"},
+                    )
+                    check(
+                        "10b-companion-api-and-allowlist",
+                        st_state == 200
+                        and "settings" in state_json
+                        and "focus" in state_json
+                        and st_tool_ok == 200
+                        and st_tool_block == 403,
+                        f"state={st_state} ok_tool={st_tool_ok} blocked_tool={st_tool_block}",
+                    )
+
+                    png_buf = io.BytesIO()
+                    Image.new("RGB", (16, 16), (48, 128, 210)).save(png_buf, format="PNG")
+                    st_up, _, _ = companion_http(
+                        comp_port,
+                        "POST",
+                        "/api/photos/upload",
+                        body=png_buf.getvalue(),
+                        headers={
+                            **auth_headers,
+                            "Content-Type": "image/png",
+                            "X-Quack-Album": "e2e-trip",
+                            "X-Quack-Album-Label": "E2E Trip",
+                            "X-Quack-Asset-Id": "asset-001",
+                        },
+                    )
+                    st_sync, _, body_sync = companion_http(
+                        comp_port, "GET", "/api/photos/synced?album=e2e-trip", headers=auth_headers
+                    )
+                    sync_json = json.loads(body_sync.decode("utf-8"))
+                    st_del, _, _ = companion_http(
+                        comp_port,
+                        "DELETE",
+                        "/api/photos/upload?album=e2e-trip&asset_id=asset-001",
+                        headers=auth_headers,
+                    )
+                    try:
+                        client.call("screensaver.remove_album", album_id="companion_e2e-trip")
+                    except Exception:
+                        pass
+                    check(
+                        "10b-companion-photo-sync-and-delete",
+                        st_up == 200
+                        and st_sync == 200
+                        and any(a.get("asset_id") == "asset-001" for a in sync_json.get("assets", []))
+                        and st_del == 200,
+                        f"up={st_up} sync={st_sync} del={st_del}",
+                    )
+
+                    demo_secret = "demo-test-value-only-123456"
+                    try:
+                        st_auth_set, _, _ = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/auth/provider",
+                            body={"provider": "gemini", "api_key": demo_secret},
+                            headers={**auth_headers, "Content-Type": "application/json"},
+                        )
+                        st_auth_get, _, body_auth_get = companion_http(
+                            comp_port, "GET", "/api/auth/status", headers=auth_headers
+                        )
+                        raw_auth_get = body_auth_get.decode("utf-8")
+                        auth_json = json.loads(raw_auth_get)
+                        gem = next(
+                            (p for p in auth_json.get("providers", []) if p.get("id") == "gemini"),
+                            {},
+                        )
+                        check(
+                            "10b-companion-ai-auth-redacted",
+                            st_auth_set == 200
+                            and st_auth_get == 200
+                            and gem.get("configured") is True
+                            and demo_secret not in raw_auth_get,
+                            f"set={st_auth_set} get={st_auth_get} configured={gem.get('configured')}",
+                        )
+                    finally:
+                        companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/auth/provider",
+                            body={"provider": "gemini", "disconnect": True},
+                            headers={**auth_headers, "Content-Type": "application/json"},
+                        )
+
+                    # 10c. Linked Units, Family Events / Birthdays & Calm Notes
+                    close_for_clock = find_ui_el("done-touch", ("Done",))
+                    if close_for_clock is None:
+                        raise RuntimeError("Companion 'Done' button not found before 10c family checks")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=close_for_clock["ref"], settle_ms=260)
+                    client.call("qa.wait_for", companion_open=False, timeout_ms=3000)
+                    client.call("app.open", app="clock")
+                    client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+                    now_utc = time.gmtime()
+                    ev_id = ""
+                    linked_peer_id = ""
+                    peer_auth = {}
+                    try:
+                        st_ev_add, _, body_ev_add = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/family/events",
+                            body={
+                                "title": "Alex's Birthday",
+                                "kind": "birthday",
+                                "month": now_utc.tm_mon,
+                                "day": now_utc.tm_mday,
+                                "year": 1990,
+                                "recurring_yearly": True,
+                                "share_with_linked": True,
+                            },
+                            headers={**auth_headers, "Content-Type": "application/json"},
+                        )
+                        ev_add_json = json.loads(body_ev_add.decode("utf-8"))
+                        ev_id = str((ev_add_json.get("event") or {}).get("id", ""))
+
+                        st_ev_sync, _, body_ev_sync = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/events/sync",
+                            body={
+                                "source_label": "Phone Calendar",
+                                "events": [
+                                    {
+                                        "external_id": "e2e-cal-1",
+                                        "title": "Family Dinner",
+                                        "kind": "event",
+                                        "month": now_utc.tm_mon,
+                                        "day": now_utc.tm_mday,
+                                        "year": now_utc.tm_year,
+                                        "recurring_yearly": False,
+                                        "share_with_linked": False,
+                                    }
+                                ],
+                            },
+                            headers={**auth_headers, "Content-Type": "application/json"},
+                        )
+                        st_ev_list, _, body_ev_list = companion_http(
+                            comp_port, "GET", "/api/family/events", headers=auth_headers
+                        )
+                        ev_list_json = json.loads(body_ev_list.decode("utf-8"))
+                        ev_titles = {e.get("title") for e in ev_list_json.get("events", [])}
+
+                        bday_snap = client.call(
+                            "qa.wait_for",
+                            page="home",
+                            calendar_glance_shown=True,
+                            calendar_glance_kind="celebration",
+                            timeout_ms=4000,
+                        )["snapshot"]
+                        client.call(
+                            "qa.act",
+                            action="tap",
+                            dispatch=dispatch,
+                            x=bday_snap["viewport_width"] // 2,
+                            y=bday_snap["viewport_height"] // 2,
+                            settle_ms=260,
+                        )
+                        grab("26-clock-birthday-celebration", annotate=True, expect_non_black=0.05)
+
+                        client.call("focus.set", mode="sleep")
+                        sleep_glance_snap = client.call(
+                            "qa.wait_for", calendar_glance_shown=False, timeout_ms=4000
+                        )["snapshot"]
+                        client.call("focus.set", mode="off")
+                        awake_glance_snap = client.call(
+                            "qa.wait_for",
+                            calendar_glance_shown=True,
+                            calendar_glance_kind="celebration",
+                            timeout_ms=4000,
+                        )["snapshot"]
+                        check(
+                            "10c-family-events-clock-and-sleep",
+                            st_ev_add == 200
+                            and bool(ev_id)
+                            and st_ev_sync == 200
+                            and st_ev_list == 200
+                            and "Alex's Birthday" in ev_titles
+                            and "Family Dinner" in ev_titles
+                            and bday_snap.get("calendar_glance_kind") == "celebration"
+                            and "Alex's Birthday" in str(bday_snap.get("calendar_glance_title", ""))
+                            and sleep_glance_snap.get("calendar_glance_shown") is False
+                            and awake_glance_snap.get("calendar_glance_shown") is True,
+                            f"add={st_ev_add} sync={st_ev_sync} title={bday_snap.get('calendar_glance_title')!r} sleep_hidden={not sleep_glance_snap.get('calendar_glance_shown')}",
+                        )
+
+                        # Fail-closed FamilyHome invite -> accept -> single-use replay -> isolation -> note + touch dismiss
+                        st_inv, _, body_inv = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/link/invite",
+                            body={"scope": "family_home", "ttl_secs": 300},
+                            headers={**auth_headers, "Content-Type": "application/json"},
+                        )
+                        inv_code = str(json.loads(body_inv.decode("utf-8")).get("code", ""))
+                        st_acc, _, body_acc = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/link/accept",
+                            body={
+                                "code": inv_code,
+                                "peer_unit_id": "unit-parents-e2e",
+                                "peer_name": "Parents House",
+                                "scope": "family_home",
+                            },
+                            headers={"Content-Type": "application/json"},
+                        )
+                        acc_json = json.loads(body_acc.decode("utf-8"))
+                        peer_tok = str(acc_json.get("peer_token", ""))
+                        st_replay, _, _ = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/link/accept",
+                            body={
+                                "code": inv_code,
+                                "peer_unit_id": "unit-replay-e2e",
+                                "peer_name": "Replay",
+                                "scope": "family_home",
+                            },
+                            headers={"Content-Type": "application/json"},
+                        )
+
+                        peer_auth = {"Authorization": "Bearer " + peer_tok}
+                        st_iso_state, _, _ = companion_http(comp_port, "GET", "/api/state", headers=peer_auth)
+                        st_iso_tool, _, _ = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/tool",
+                            body={"tool": "settings.get", "args": {}},
+                            headers={**peer_auth, "Content-Type": "application/json"},
+                        )
+                        st_iso_focus, _, _ = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/link/focus",
+                            body={"mode": "sleep"},
+                            headers={**peer_auth, "Content-Type": "application/json"},
+                        )
+                        st_feed, _, body_feed = companion_http(comp_port, "GET", "/api/link/feed", headers=peer_auth)
+                        feed_json = json.loads(body_feed.decode("utf-8"))
+                        feed_titles = {e.get("title") for e in feed_json.get("events", [])}
+
+                        st_peers, _, body_peers = companion_http(comp_port, "GET", "/api/link/peers", headers=auth_headers)
+                        peers_list = json.loads(body_peers.decode("utf-8")).get("peers", [])
+                        if peers_list:
+                            linked_peer_id = str(peers_list[0].get("id", ""))
+
+                        check(
+                            "10c-linked-units-handshake-and-isolation",
+                            st_inv == 200
+                            and st_acc == 200
+                            and bool(peer_tok)
+                            and st_replay == 401
+                            and st_iso_state == 401
+                            and st_iso_tool == 401
+                            and st_iso_focus == 403
+                            and st_feed == 200
+                            and "Alex's Birthday" in feed_titles
+                            and "Family Dinner" not in feed_titles
+                            and st_peers == 200
+                            and bool(linked_peer_id),
+                            f"inv={st_inv} acc={st_acc} replay={st_replay} iso=({st_iso_state},{st_iso_tool},{st_iso_focus}) feed={st_feed}",
+                        )
+
+                        # Send calm Family Note from linked home -> Clock note glance -> real tap-to-dismiss
+                        st_note, _, _ = companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/link/note",
+                            body={"text": "Happy Birthday from Parents!"},
+                            headers={**peer_auth, "Content-Type": "application/json"},
+                        )
+                        note_snap = client.call(
+                            "qa.wait_for",
+                            page="home",
+                            calendar_glance_shown=True,
+                            calendar_glance_kind="note",
+                            companion_linked_count=1,
+                            timeout_ms=4000,
+                        )["snapshot"]
+                        # Idle Clock stays clean until touch reveals notifications and dock.
+                        client.call(
+                            "qa.act",
+                            action="tap",
+                            dispatch=dispatch,
+                            x=note_snap["viewport_width"] // 2,
+                            y=note_snap["viewport_height"] // 2,
+                            settle_ms=260,
+                        )
+                        grab("27-clock-family-note", annotate=True, expect_non_black=0.05)
+
+                        dismiss_el = find_ui_el("note-dismiss-touch", ("Dismiss note",))
+                        if dismiss_el is None:
+                            raise RuntimeError("'note-dismiss-touch' not found in qa.ui_tree")
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=dismiss_el["ref"], settle_ms=300)
+                        after_dismiss = client.call(
+                            "qa.wait_for",
+                            page="home",
+                            calendar_glance_shown=True,
+                            calendar_glance_kind="celebration",
+                            timeout_ms=4000,
+                        )["snapshot"]
+                        check(
+                            "10c-family-note-and-touch-dismiss",
+                            st_note == 200
+                            and note_snap.get("calendar_glance_kind") == "note"
+                            and "Happy Birthday" in str(note_snap.get("calendar_glance_title", ""))
+                            and after_dismiss.get("calendar_glance_kind") == "celebration",
+                            f"note={st_note} shown={note_snap.get('calendar_glance_title')!r} after={after_dismiss.get('calendar_glance_kind')!r}",
+                        )
+
+                        # Re-open Companion overlay and verify linked pill ("1 phone · 1 linked")
+                        client.call("app.open", app="settings")
+                        client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                        time.sleep(0.2)
+                        reopen_comp = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
+                        if reopen_comp is None:
+                            raise RuntimeError("Settings 'Phone Companion' button not found for linked pill check")
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=reopen_comp["ref"], settle_ms=300)
+                        linked_pill_snap = client.call(
+                            "qa.wait_for",
+                            companion_open=True,
+                            companion_paired_count=1,
+                            companion_linked_count=1,
+                            timeout_ms=4000,
+                        )["snapshot"]
+                        grab("28-companion-linked-pill", annotate=True, expect_non_black=0.05)
+
+                        # Unlink peer and verify instant token revocation
+                        st_unlink, _, _ = companion_http(
+                            comp_port,
+                            "DELETE",
+                            f"/api/link/peer?id={linked_peer_id}",
+                            headers=auth_headers,
+                        )
+                        linked_peer_id = ""
+                        st_revoked_feed, _, _ = companion_http(comp_port, "GET", "/api/link/feed", headers=peer_auth)
+                        unlinked_snap = client.call(
+                            "qa.wait_for", companion_linked_count=0, timeout_ms=4000
+                        )["snapshot"]
+                        check(
+                            "10c-linked-pill-and-unlink-revoke",
+                            linked_pill_snap.get("companion_linked_count") == 1
+                            and st_unlink == 200
+                            and st_revoked_feed == 401
+                            and unlinked_snap.get("companion_linked_count") == 0,
+                            f"linked={linked_pill_snap.get('companion_linked_count')} unlink={st_unlink} revoked_feed={st_revoked_feed}",
+                        )
+                    finally:
+                        if linked_peer_id:
+                            companion_http(
+                                comp_port, "DELETE", f"/api/link/peer?id={linked_peer_id}", headers=auth_headers
+                            )
+                        if ev_id:
+                            companion_http(
+                                comp_port, "DELETE", f"/api/family/events?id={ev_id}", headers=auth_headers
+                            )
+                        companion_http(
+                            comp_port,
+                            "POST",
+                            "/api/events/sync",
+                            body={"source_label": "Phone Calendar", "events": []},
+                            headers={**auth_headers, "Content-Type": "application/json"},
+                        )
+
+                    unpair_btn = find_ui_el("unpair-touch", ("Unpair All",))
+                    if unpair_btn is None:
+                        raise RuntimeError("'Unpair All' button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=unpair_btn["ref"], settle_ms=300)
+                    unpaired_snap = client.call("qa.wait_for", companion_paired_count=0, timeout_ms=4000)["snapshot"]
+                    st_revoked, _, _ = companion_http(
+                        comp_port, "GET", "/api/state", headers=auth_headers
+                    )
+                    check(
+                        "10b-companion-unpair-all",
+                        unpaired_snap.get("companion_paired_count") == 0 and st_revoked == 401,
+                        f"count={unpaired_snap.get('companion_paired_count')} revoked_state={st_revoked}",
+                    )
+
+                    done_btn = find_ui_el("done-touch", ("Done",))
+                    if done_btn is None:
+                        raise RuntimeError("Companion 'Done' button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=260)
+                    closed_comp = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10b-companion-close-landscape",
+                        closed_comp.get("companion_open") is False,
+                        f"open={closed_comp.get('companion_open')}",
+                    )
+
+                    # Portrait Phone Companion layout verification.
+                    client.call("display.orientation_set", mode="portrait")
+                    client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, timeout_ms=4000)
+                    client.call("app.open", app="settings")
+                    client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                    time.sleep(0.25)
+
+                    p_comp_btn = find_ui_el("companion-touch", ("Phone Companion", "Phone"))
+                    if p_comp_btn is None:
+                        raise RuntimeError("Portrait 'Phone Companion' button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=p_comp_btn["ref"], settle_ms=300)
+                    p_comp_snap = client.call(
+                        "qa.wait_for", companion_open=True, companion_qr_ready=True, timeout_ms=4000
+                    )["snapshot"]
+                    grab("25-portrait-companion", annotate=True, expected_size=(800, 1280), expect_non_black=0.05)
+                    check(
+                        "10b-portrait-companion-open",
+                        p_comp_snap.get("companion_open") is True and p_comp_snap.get("companion_qr_ready") is True,
+                        f"open={p_comp_snap.get('companion_open')} qr={p_comp_snap.get('companion_qr_ready')}",
+                    )
+
+                    p_done_btn = find_ui_el("done-touch", ("Done",))
+                    if p_done_btn is None:
+                        raise RuntimeError("Portrait Companion 'Done' button not found in qa.ui_tree")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=p_done_btn["ref"], settle_ms=260)
+                    p_closed = client.call("qa.wait_for", companion_open=False, timeout_ms=3000)["snapshot"]
+                    check(
+                        "10b-portrait-companion-close",
+                        p_closed.get("companion_open") is False,
+                        f"open={p_closed.get('companion_open')}",
+                    )
+
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("qa.wait_for", portrait=False, timeout_ms=4000)
+                    client.call("app.open", app="clock")
+                    client.call("qa.wait_for", page="home", timeout_ms=3000)
+
+            with collect_workflow("play-and-canvas"):
                 client.call("app.open", app="play")
-                client.call("qa.wait_for", page="play", timeout_ms=3000)
-                time.sleep(0.15)
-                swipe_back("play_to_apps", y=400, expect={"page": "apps"})
+                play_snap = client.call("qa.wait_for", page="play", timeout_ms=3500)["snapshot"]
+                deadline = time.monotonic() + 3.0
+                while int(play_snap.get("play_cards_count", 0)) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    play_snap = client.call("qa.snapshot")
+                grab("29-play-library", annotate=True, expect_non_black=0.01)
+                check(
+                    "10d-play-library-loaded",
+                    play_snap.get("page") == "play" and int(play_snap.get("play_cards_count", 0)) >= 3,
+                    f"page={play_snap.get('page')} cards={play_snap.get('play_cards_count')}",
+                )
 
-                # 10. Interactive Canvas closes cleanly on left-edge swipe-back.
-                client.call("canvas.show", pack_id="builtin-guess-sound")
-                client.call("qa.wait_for", canvas_active=True, timeout_ms=4000)
-                time.sleep(0.15)
-                swipe_back("canvas_overlay", y=400, expect={"canvas_active": False})
+                client.call("qa.audio_tap", action="clear")
 
-                # 11 & 12. Settings overlays (Phone Companion & Screen Saver Setup) step back 1 level to Settings.
+                def _play_canvas_journey():
+                    play_tree = client.call("qa.ui_tree")
+                    quiz_card = next(
+                        (el for el in play_tree.get("elements", [])
+                         if "Guess" in str(el.get("label", "")) or str(el.get("id", "")).endswith("card-touch")),
+                        None,
+                    )
+                    if quiz_card is not None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=quiz_card["ref"], settle_ms=320)
+                    else:
+                        client.call("canvas.show", pack_id="builtin-guess-sound")
+                    quiz_snap = client.call(
+                        "qa.wait_for",
+                        canvas_active=True,
+                        canvas_template_kind="choice_quiz",
+                        timeout_ms=4000,
+                    )["snapshot"]
+                    grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.05)
+
+                    round_before = int(quiz_snap.get("canvas_round_id", 0))
+                    quiz_tree = client.call("qa.ui_tree")
+                    opt_btns = [
+                        el for el in quiz_tree.get("elements", [])
+                        if str(el.get("id", "")).endswith("opt-touch")
+                    ]
+                    if not opt_btns:
+                        raise RuntimeError("Choice Quiz has no visible opt-touch answer buttons")
+                    after_tap = quiz_snap
+                    for btn in opt_btns:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=btn["ref"], settle_ms=220)
+                        after_tap = client.call("qa.snapshot")
+                        if int(after_tap.get("canvas_round_id", 0)) > round_before:
+                            break
+                    tap_stats = client.call("qa.audio_tap", action="status")
+                    check(
+                        "10d-canvas-quiz-touch-and-sfx",
+                        after_tap.get("canvas_active") is True
+                        and int(after_tap.get("canvas_round_id", 0)) > round_before
+                        and int(after_tap.get("canvas_score", 0)) >= 1
+                        and int(tap_stats.get("nonzero_frames", 0)) > 0,
+                        f"round={round_before}->{after_tap.get('canvas_round_id')} score={after_tap.get('canvas_score')} sfx_frames={tap_stats.get('nonzero_frames')}",
+                    )
+
+                    # Voice/tool steering via canvas.interact.
+                    hint_res = client.call("canvas.interact", command="show_hint", args={})
+                    time.sleep(0.2)
+                    after_hint = client.call("qa.snapshot")
+                    check(
+                        "10d-canvas-voice-interact",
+                        bool(hint_res.get("ok", True))
+                        and int(after_hint.get("canvas_round_id", 0)) >= int(after_tap.get("canvas_round_id", 0)),
+                        f"round={after_hint.get('canvas_round_id')} score={after_hint.get('canvas_score')}",
+                    )
+
+                    # Open Tier-0 Sound Memory Grid, flip two cards, and verify Portrait layout.
+                    client.call("canvas.show", pack_id="builtin-sound-memory")
+                    client.call(
+                        "qa.wait_for",
+                        canvas_active=True,
+                        canvas_template_kind="memory_grid",
+                        timeout_ms=4000,
+                    )
+                    mem_tree = client.call("qa.ui_tree")
+                    mem_cards = [
+                        el for el in mem_tree.get("elements", [])
+                        if str(el.get("id", "")).endswith("mem-touch")
+                    ]
+                    for card_el in mem_cards[:2]:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=card_el["ref"], settle_ms=180)
+                    grab("31-canvas-memory-grid", annotate=True, expect_non_black=0.05)
+
+                    client.call("display.orientation_set", mode="portrait")
+                    port_canvas = client.call(
+                        "qa.wait_for",
+                        portrait=True,
+                        viewport_width=800,
+                        viewport_height=1280,
+                        canvas_active=True,
+                        settled=True,
+                        timeout_ms=5000,
+                    )["snapshot"]
+                    time.sleep(0.35)
+                    grab("32-portrait-canvas-memory", annotate=True, expected_size=(800, 1280), expect_non_black=0.05)
+                    check(
+                        "10d-canvas-portrait-layout",
+                        port_canvas.get("portrait") is True and port_canvas.get("canvas_active") is True,
+                        f"portrait={port_canvas.get('portrait')} kind={port_canvas.get('canvas_template_kind')}",
+                    )
+
+                record_clip(
+                    "07-play-canvas-interactive",
+                    "Play Library -> Choice Quiz -> Memory Grid -> Portrait",
+                    _play_canvas_journey,
+                    fps=12,
+                    max_frames=36,
+                    filmstrip_name="play-canvas-filmstrip.png",
+                )
+
+                # FocusMode::Sleep immediately suppresses Canvas & guarantees wpe_active == False.
+                client.call("focus.set", mode="sleep")
+                sleep_canvas = client.call(
+                    "qa.wait_for",
+                    focus_mode="sleep",
+                    canvas_active=False,
+                    canvas_wpe_active=False,
+                    timeout_ms=4000,
+                )["snapshot"]
+                sleep_blocked = False
+                try:
+                    res = client.call("canvas.show", pack_id="builtin-guess-sound")
+                    sleep_blocked = res.get("ok") is False or bool(res.get("error"))
+                except Exception:
+                    sleep_blocked = True
+                still_closed = client.call("qa.snapshot")
+                check(
+                    "10d-canvas-sleep-suppression-and-idle-teardown",
+                    sleep_canvas.get("canvas_active") is False
+                    and sleep_canvas.get("canvas_wpe_active") is False
+                    and sleep_blocked
+                    and still_closed.get("canvas_active") is False,
+                    f"active={still_closed.get('canvas_active')} wpe_active={still_closed.get('canvas_wpe_active')} blocked={sleep_blocked}",
+                )
+
+                client.call("focus.set", mode="off")
+                client.call("display.orientation_set", mode="landscape")
+                client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
+                reset_clock()
+
+        # ---- Shard Group 4: presence-swipe -------------------------------------------------
+        if run_full and "presence-swipe" in active_groups:
+            if shard_total > 1:
+                _ensure_clean_group_start()
+
+            # ---- 11. Auto Presence Sensing & Setup Overlay ------------------------------
+            with collect_workflow("auto-presence"):
+                test_presence_active = True
+                client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+                # Exercise Near on the Clock independently of time-of-day Weather.
+                client.call("settings.patch", morning_weather_enabled=False)
+                client.call("display.orientation_set", mode="landscape")
+                client.call("focus.set", mode="off")
+                client.call("qa.wait_for", focus_mode="off", portrait=False, timeout_ms=4000)
+                reset_clock()
+
                 client.call("app.open", app="settings")
                 client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
                 time.sleep(0.2)
-                st_tree = client.call("qa.ui_tree")
-                comp_el = next((el for el in st_tree.get("elements", []) if "companion-touch" in el.get("id", "")), None)
-                if comp_el is not None:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_el["ref"], settle_ms=240)
-                    client.call("qa.wait_for", companion_open=True, timeout_ms=3500)
-                    swipe_back("companion_overlay", y=400, expect={"companion_open": False, "page": "quack-settings"})
-                else:
-                    swipe_results["companion_overlay"] = False
 
-                ss_el = next((el for el in st_tree.get("elements", []) if "screensaver-card-touch" in el.get("id", "") or "configure-touch" in el.get("id", "")), None)
-                if ss_el is not None:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_el["ref"], settle_ms=240)
-                    client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3500)
-                    swipe_back("screensaver_setup_overlay", y=400, expect={"screensaver_setup_open": False, "page": "quack-settings"})
-                else:
-                    swipe_results["screensaver_setup_overlay"] = False
-
-                # 13. Portrait top-left corner swipe-back from Apps -> Clock.
-                reset_clock()
-                client.call("display.orientation_set", mode="portrait")
-                client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, settled=True, timeout_ms=4000)
-                client.call("app.open", app="apps")
-                client.call("qa.wait_for", page="apps", portrait=True, timeout_ms=3000)
-                time.sleep(0.15)
-                swipe_back("portrait_apps_corner", y=48, expect={"page": "home", "portrait": True})
-
-                client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
-                reset_clock()
-
-                timings["reaction_ms"] = reaction_ms
-                failed_swipes = [k for k, ok in swipe_results.items() if not ok]
-                check(
-                    "12-edge-swipe-back-matrix",
-                    len(swipe_results) == 12 and not failed_swipes,
-                    f"passed={len(swipe_results) - len(failed_swipes)}/{len(swipe_results)} failed={failed_swipes}",
-                )
-                reaction_budget_ms = 1500.0
-                slow_actions = {k: v for k, v in reaction_ms.items() if v >= reaction_budget_ms}
-                max_react = max(reaction_ms.values()) if reaction_ms else 0.0
-                check(
-                    "12-reaction-latency-budget",
-                    bool(reaction_ms) and not slow_actions,
-                    f"max={max_react:.1f}ms budget={reaction_budget_ms:.0f}ms slow={slow_actions} samples={reaction_ms}",
-                )
-
-                # Anti-flash transition proof: record 20 fps single-hop transitions across
-                # Clock->Apps, Apps->Settings, and Settings->Clock and verify zero black-frame dips,
-                # zero bright spikes above either endpoint, and zero 1-frame flicker reversals.
-                reset_clock()
-                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
-                hop_audits = {}
-                hop_ok = True
-                edge_smooth = None
-                for hop_id, hop_title, hop_fps, hop_max_frames, hop_setup, hop_fn in (
-                    (
-                        "08a-transition-clock-to-apps",
-                        "08a · Transition Clock -> Apps (Zero-Flash)",
-                        20,
-                        24,
+                settings_tree = client.call("qa.ui_tree")
+                auto_wake_btn = (
+                    next(
+                        (el for el in settings_tree.get("elements", [])
+                         if "presence-setup-touch" in el.get("id", "")),
                         None,
-                        lambda: (
-                            client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=220),
-                            client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000),
-                        ),
-                    ),
-                    (
-                        "08b-transition-apps-to-settings",
-                        "08b · Transition Apps -> Settings (Zero-Flash)",
-                        20,
-                        24,
+                    )
+                    or next(
+                        (el for el in settings_tree.get("elements", [])
+                         if el.get("label") == "Auto Wake"),
                         None,
-                        lambda: (
-                            tap_grid_tile("Settings", "quack-settings"),
-                            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
+                    )
+                )
+                if auto_wake_btn is None:
+                    raise RuntimeError("'Auto Wake' button not found in Settings qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=auto_wake_btn["ref"], settle_ms=260)
+                setup_snap = client.call("qa.wait_for", presence_setup_open=True, timeout_ms=3000)["snapshot"]
+                grab("23-presence-setup", annotate=True, expect_non_black=0.05)
+
+                setup_tree = client.call("qa.ui_tree")
+                dark_sleep_row = (
+                    next(
+                        (el for el in setup_tree.get("elements", [])
+                         if "dark-sleep-row-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in setup_tree.get("elements", [])
+                         if el.get("label") == "Sleep When Dark or Empty"),
+                        None,
+                    )
+                )
+                if dark_sleep_row is None:
+                    raise RuntimeError("'Sleep When Dark or Empty' row not found in qa.ui_tree")
+                if setup_snap.get("presence_dark_sleep") is not True:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=dark_sleep_row["ref"], settle_ms=220)
+
+                ultra_row = (
+                    next(
+                        (el for el in setup_tree.get("elements", [])
+                         if "ultrasonic-row-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in setup_tree.get("elements", [])
+                         if el.get("label") == "Ultrasonic Approach"),
+                        None,
+                    )
+                )
+                if ultra_row is None:
+                    raise RuntimeError("'Ultrasonic Approach' row not found in qa.ui_tree")
+                if setup_snap.get("presence_ultrasonic") is not True:
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ultra_row["ref"], settle_ms=220)
+
+                toggled_snap = client.call(
+                    "qa.wait_for",
+                    presence_dark_sleep=True,
+                    presence_ultrasonic=True,
+                    timeout_ms=3000,
+                )["snapshot"]
+                check(
+                    "11-presence-setup-toggles",
+                    toggled_snap.get("presence_setup_open") is True
+                    and toggled_snap.get("presence_dark_sleep") is True
+                    and toggled_snap.get("presence_ultrasonic") is True
+                    and toggled_snap.get("presence_ultrasonic_active") is False,
+                    f"dark_sleep={toggled_snap.get('presence_dark_sleep')} ultrasonic={toggled_snap.get('presence_ultrasonic')} ultra_active={toggled_snap.get('presence_ultrasonic_active')}",
+                )
+
+                close_tree = client.call("qa.ui_tree")
+                done_btn = (
+                    next(
+                        (el for el in close_tree.get("elements", [])
+                         if "presence-done-touch" in el.get("id", "")),
+                        None,
+                    )
+                    or next(
+                        (el for el in close_tree.get("elements", [])
+                         if el.get("label") == "Done"),
+                        None,
+                    )
+                )
+                if done_btn is None:
+                    raise RuntimeError("Presence Setup 'Done' button not found in qa.ui_tree")
+                client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=240)
+                client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
+
+                # 2. Approach reveals the dock without placing a proximity label on Clock.
+                reset_clock()
+                client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
+                near_snap = client.call(
+                    "qa.wait_for",
+                    page="home",
+                    presence_near=True,
+                    presence_zone="near",
+                    timeout_ms=3000,
+                )["snapshot"]
+                grab("24-presence-near-clock", annotate=True, expect_non_black=0.02)
+                near_labels = {e.get("label") for e in client.call("qa.ui_tree")["elements"]}
+                check(
+                    "11-presence-near-reveals-dock",
+                    near_snap.get("presence_near") is True and {"Talk", "Apps", "Home"} <= near_labels
+                    and "Near" not in near_labels,
+                    f"near={near_snap.get('presence_near')} zone={near_snap.get('presence_zone')}",
+                )
+
+                # 3. Away + low lux -> soft sleep (screen_off == True).
+                client.call("qa.presence", action="inject", zone="away", lux=0.2)
+                away_snap = client.call(
+                    "qa.wait_for",
+                    presence_zone="away",
+                    screen_off=True,
+                    timeout_ms=3000,
+                )["snapshot"]
+                check(
+                    "11-presence-away-dark-sleep",
+                    away_snap.get("presence_zone") == "away"
+                    and away_snap.get("screen_off") is True
+                    and away_snap.get("presence_dark_room") is True,
+                    f"zone={away_snap.get('presence_zone')} screen_off={away_snap.get('screen_off')} dark_room={away_snap.get('presence_dark_room')}",
+                )
+
+                # 4. Sleep focus lockout: Near must NOT wake screen or show approach pill.
+                client.call("focus.set", mode="sleep")
+                client.call("qa.wait_for", focus_mode="sleep", timeout_ms=3000)
+                sleep_near_res = client.call("qa.presence", action="inject", zone="near", distance_m=0.6)
+                sleep_near = sleep_near_res["snapshot"]
+                check(
+                    "11-presence-sleep-focus-lockout",
+                    sleep_near.get("presence_near") is False and sleep_near.get("screen_off") is True,
+                    f"near={sleep_near.get('presence_near')} screen_off={sleep_near.get('screen_off')}",
+                )
+
+                # 5. Still in Sleep focus: Wave triggers dim peek (screen_off == False).
+                client.call("qa.presence", action="inject", zone="wave")
+                wave_peek = client.call(
+                    "qa.wait_for",
+                    presence_dim_peek=True,
+                    screen_off=False,
+                    timeout_ms=3000,
+                )["snapshot"]
+                check(
+                    "11-presence-sleep-wave-dim-peek",
+                    wave_peek.get("presence_dim_peek") is True and wave_peek.get("screen_off") is False,
+                    f"dim_peek={wave_peek.get('presence_dim_peek')} screen_off={wave_peek.get('screen_off')}",
+                )
+
+                # 6. Reset override and Focus.
+                client.call("qa.presence", action="reset")
+                client.call("focus.set", mode="off")
+                client.call("qa.wait_for", focus_mode="off", screen_off=False, timeout_ms=3000)
+
+            # ---- 12. All-Screens Left-to-Right Edge-Swipe-Back Matrix & Reaction Latency ---------
+            if not unit01:
+                with collect_workflow("edge-swipe-and-latency"):
+                    client.call("qa.lease", action="renew", audible=audible, ttl_secs=360)
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("focus.set", mode="off")
+                    client.call("qa.wait_for", portrait=False, focus_mode="off", timeout_ms=4000)
+                    reset_clock()
+
+                    reaction_ms: dict[str, float] = {}
+                    swipe_results: dict[str, bool] = {}
+
+                    def swipe_back(label: str, *, y: int = 400, expect: dict):
+                        t0 = time.monotonic()
+                        client.call(
+                            "qa.act",
+                            action="swipe",
+                            dispatch=dispatch,
+                            points=[[30, y], [230, y]],
+                            duration_ms=200,
+                            settle_ms=0,
+                        )
+                        snap = client.call("qa.wait_for", timeout_ms=3500, **expect)["snapshot"]
+                        elapsed = round((time.monotonic() - t0) * 1000.0, 1)
+                        reaction_ms[f"swipe_back_{label}"] = elapsed
+                        ok = all(snap.get(k) == v for k, v in expect.items())
+                        swipe_results[label] = ok
+                        return snap
+
+                    # 1. Clock -> Apps tap latency + top-left corner swipe-back (y=48, past 25px bezel deadzone).
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
+                    t0 = time.monotonic()
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=0)
+                    client.call("qa.wait_for", page="apps", timeout_ms=3500)
+                    reaction_ms["tap_clock_to_apps"] = round((time.monotonic() - t0) * 1000.0, 1)
+                    swipe_back("apps_corner", y=48, expect={"page": "home"})
+
+                    # 2. Apps -> Settings tap latency + mid-edge swipe-back.
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=260)
+                    client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                    t0 = time.monotonic()
+                    tap_grid_tile("Settings", "quack-settings")
+                    reaction_ms["tap_apps_to_settings"] = round((time.monotonic() - t0) * 1000.0, 1)
+                    swipe_back("settings_mid", y=400, expect={"page": "apps"})
+
+                    # App pages: Home (top-left corner), Sounds, AirPlay, YouTube, Timers.
+                    for app_name, page_name, y_pos in (
+                        ("home", "home-app", 48),
+                        ("sounds", "sounds-library", 400),
+                        ("airplay", "airplay", 400),
+                        ("youtube", "youtube", 400),
+                        ("timers", "timers", 400),
+                    ):
+                        reset_clock()
+                        client.call("app.open", app=app_name)
+                        client.call("qa.wait_for", page=page_name, timeout_ms=3000)
+                        time.sleep(0.15)
+                        swipe_back(app_name, y=y_pos, expect={"page": "home"})
+
+                    # 9. Play library steps back 1 level to Apps.
+                    client.call("app.open", app="apps")
+                    client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                    client.call("app.open", app="play")
+                    client.call("qa.wait_for", page="play", timeout_ms=3000)
+                    time.sleep(0.15)
+                    swipe_back("play_to_apps", y=400, expect={"page": "apps"})
+
+                    # 10. Interactive Canvas closes cleanly on left-edge swipe-back.
+                    client.call("canvas.show", pack_id="builtin-guess-sound")
+                    client.call("qa.wait_for", canvas_active=True, timeout_ms=4000)
+                    time.sleep(0.15)
+                    swipe_back("canvas_overlay", y=400, expect={"canvas_active": False})
+
+                    # 11 & 12. Settings overlays (Phone Companion & Screen Saver Setup) step back 1 level to Settings.
+                    client.call("app.open", app="settings")
+                    client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                    time.sleep(0.2)
+                    st_tree = client.call("qa.ui_tree")
+                    comp_el = next((el for el in st_tree.get("elements", []) if "companion-touch" in el.get("id", "")), None)
+                    if comp_el is not None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_el["ref"], settle_ms=240)
+                        client.call("qa.wait_for", companion_open=True, timeout_ms=3500)
+                        swipe_back("companion_overlay", y=400, expect={"companion_open": False, "page": "quack-settings"})
+                    else:
+                        swipe_results["companion_overlay"] = False
+
+                    ss_el = next((el for el in st_tree.get("elements", []) if "screensaver-card-touch" in el.get("id", "") or "configure-touch" in el.get("id", "")), None)
+                    if ss_el is not None:
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_el["ref"], settle_ms=240)
+                        client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3500)
+                        swipe_back("screensaver_setup_overlay", y=400, expect={"screensaver_setup_open": False, "page": "quack-settings"})
+                    else:
+                        swipe_results["screensaver_setup_overlay"] = False
+
+                    # 13. Portrait top-left corner swipe-back from Apps -> Clock.
+                    reset_clock()
+                    client.call("display.orientation_set", mode="portrait")
+                    client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, settled=True, timeout_ms=4000)
+                    client.call("app.open", app="apps")
+                    client.call("qa.wait_for", page="apps", portrait=True, timeout_ms=3000)
+                    time.sleep(0.15)
+                    swipe_back("portrait_apps_corner", y=48, expect={"page": "home", "portrait": True})
+
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
+                    reset_clock()
+
+                    timings["reaction_ms"] = reaction_ms
+                    failed_swipes = [k for k, ok in swipe_results.items() if not ok]
+                    check(
+                        "12-edge-swipe-back-matrix",
+                        len(swipe_results) == 12 and not failed_swipes,
+                        f"passed={len(swipe_results) - len(failed_swipes)}/{len(swipe_results)} failed={failed_swipes}",
+                    )
+                    reaction_budget_ms = 1500.0
+                    slow_actions = {k: v for k, v in reaction_ms.items() if v >= reaction_budget_ms}
+                    max_react = max(reaction_ms.values()) if reaction_ms else 0.0
+                    check(
+                        "12-reaction-latency-budget",
+                        bool(reaction_ms) and not slow_actions,
+                        f"max={max_react:.1f}ms budget={reaction_budget_ms:.0f}ms slow={slow_actions} samples={reaction_ms}",
+                    )
+
+                    # Anti-flash transition proof: record 20 fps single-hop transitions across
+                    # Clock->Apps, Apps->Settings, and Settings->Clock and verify zero black-frame dips,
+                    # zero bright spikes above either endpoint, and zero 1-frame flicker reversals.
+                    reset_clock()
+                    client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
+                    hop_audits = {}
+                    hop_ok = True
+                    edge_smooth = None
+                    for hop_id, hop_title, hop_fps, hop_max_frames, hop_setup, hop_fn in (
+                        (
+                            "08a-transition-clock-to-apps",
+                            "08a · Transition Clock -> Apps (Zero-Flash)",
+                            20,
+                            24,
+                            None,
+                            lambda: (
+                                client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=220),
+                                client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000),
+                            ),
                         ),
-                    ),
-                    (
-                        "08c-transition-settings-to-clock",
-                        "08c · Transition Settings -> Clock (Zero-Flash)",
-                        24,
-                        36,
-                        lambda: (
-                            reset_clock(),
-                            client.call("app.open", app="settings"),
-                            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
-                            time.sleep(0.15),
+                        (
+                            "08b-transition-apps-to-settings",
+                            "08b · Transition Apps -> Settings (Zero-Flash)",
+                            20,
+                            24,
+                            None,
+                            lambda: (
+                                tap_grid_tile("Settings", "quack-settings"),
+                                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
+                            ),
                         ),
-                        lambda: (
-                            client.call(
+                        (
+                            "08c-transition-settings-to-clock",
+                            "08c · Transition Settings -> Clock (Zero-Flash)",
+                            24,
+                            36,
+                            lambda: (
+                                reset_clock(),
+                                client.call("app.open", app="settings"),
+                                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000),
+                                time.sleep(0.15),
+                            ),
+                            lambda: (
+                                client.call(
+                                    "qa.act",
+                                    action="swipe",
+                                    dispatch=dispatch,
+                                    points=[[30, 400], [230, 400]],
+                                    duration_ms=240,
+                                    settle_ms=260,
+                                ),
+                                client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000),
+                            ),
+                        ),
+                    ):
+                        if hop_setup is not None:
+                            hop_setup()
+                        film_hop = record_clip(hop_id, hop_title, hop_fn, fps=hop_fps, max_frames=hop_max_frames)
+                        audit = audit_transition_frames(film_hop.get("frames_png_base64") or [])
+                        hop_audits[hop_id] = {
+                            "black_frames": film_hop.get("black_frames"),
+                            "tick_ms": film_hop.get("max_ui_tick_ms"),
+                            **audit,
+                        }
+                        if hop_id == "08c-transition-settings-to-clock":
+                            edge_smooth = audit_drag_smoothness(film_hop.get("frames_png_base64") or [])
+                        if (
+                            film_hop.get("black_frames", 1) != 0
+                            or float(film_hop.get("max_ui_tick_ms", 99.0)) >= 16.6
+                            or not audit["ok"]
+                        ):
+                            hop_ok = False
+                    check("12-transition-no-flash", hop_ok, f"hops={hop_audits}")
+                    check(
+                        "12-edge-swipe-back-smoothness",
+                        bool(edge_smooth and edge_smooth["ok"]),
+                        f"smooth={edge_smooth}",
+                    )
+
+                    # Clock Face Editor long-press ergonomics check (hold Clock -> swipe carousel -> Done button visible -> tap Done).
+                    reset_clock()
+                    client.call("qa.act", action="long_press", dispatch=dispatch, x=640, y=380, hold_ms=650, settle_ms=320)
+                    ed_tree = client.call("qa.ui_tree")
+                    ed_done = next(
+                        (el for el in ed_tree.get("elements", [])
+                         if el.get("role") == "Button" and el.get("label") == "Done"),
+                        None,
+                    )
+                    ed_closed = False
+                    if ed_done is not None:
+                        film_ed = record_clip(
+                            "08f-clock-editor-swipe",
+                            "08f · Clock Editor Swipe",
+                            lambda: client.call(
                                 "qa.act",
                                 action="swipe",
                                 dispatch=dispatch,
-                                points=[[30, 400], [230, 400]],
+                                points=[[900, 380], [420, 380]],
                                 duration_ms=240,
                                 settle_ms=260,
                             ),
-                            client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000),
-                        ),
-                    ),
-                ):
-                    if hop_setup is not None:
-                        hop_setup()
-                    film_hop = record_clip(hop_id, hop_title, hop_fn, fps=hop_fps, max_frames=hop_max_frames)
-                    audit = audit_transition_frames(film_hop.get("frames_png_base64") or [])
-                    hop_audits[hop_id] = {
-                        "black_frames": film_hop.get("black_frames"),
-                        "tick_ms": film_hop.get("max_ui_tick_ms"),
-                        **audit,
-                    }
-                    if hop_id == "08c-transition-settings-to-clock":
-                        edge_smooth = audit_drag_smoothness(film_hop.get("frames_png_base64") or [])
-                    if (
-                        film_hop.get("black_frames", 1) != 0
-                        or float(film_hop.get("max_ui_tick_ms", 99.0)) >= 16.6
-                        or not audit["ok"]
-                    ):
-                        hop_ok = False
-                check("12-transition-no-flash", hop_ok, f"hops={hop_audits}")
-                check(
-                    "12-edge-swipe-back-smoothness",
-                    bool(edge_smooth and edge_smooth["ok"]),
-                    f"smooth={edge_smooth}",
-                )
+                            fps=24,
+                            max_frames=36,
+                        )
+                        ed_smooth = audit_drag_smoothness(film_ed.get("frames_png_base64") or [])
+                        check("12-clock-editor-swipe-smoothness", ed_smooth["ok"], f"smooth={ed_smooth}")
+                        client.call(
+                            "qa.act",
+                            action="swipe",
+                            dispatch=dispatch,
+                            points=[[420, 380], [900, 380]],
+                            duration_ms=200,
+                            settle_ms=220,
+                        )
+                        ed_back_tree = client.call("qa.ui_tree")
+                        ed_done_now = next(
+                            (el for el in ed_back_tree.get("elements", [])
+                             if el.get("role") == "Button" and el.get("label") == "Done"),
+                            ed_done,
+                        )
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=ed_done_now["ref"], settle_ms=240)
+                        ed_after_tree = client.call("qa.ui_tree")
+                        ed_closed = not any(
+                            el.get("role") == "Button" and el.get("label") == "Done"
+                            for el in ed_after_tree.get("elements", [])
+                        )
+                    else:
+                        check("12-clock-editor-swipe-smoothness", False, "clock editor did not open")
+                    check(
+                        "12-clock-editor-long-press",
+                        ed_done is not None and ed_closed,
+                        f"opened={ed_done is not None} closed={ed_closed}",
+                    )
 
-                # Clock Face Editor long-press ergonomics check (hold Clock -> swipe carousel -> Done button visible -> tap Done).
-                reset_clock()
-                client.call("qa.act", action="long_press", dispatch=dispatch, x=640, y=380, hold_ms=650, settle_ms=320)
-                ed_tree = client.call("qa.ui_tree")
-                ed_done = next(
-                    (el for el in ed_tree.get("elements", [])
-                     if el.get("role") == "Button" and el.get("label") == "Done"),
-                    None,
-                )
-                ed_closed = False
-                if ed_done is not None:
-                    film_ed = record_clip(
-                        "08f-clock-editor-swipe",
-                        "08f · Clock Editor Swipe",
+                    # Edge-swipe cancel proof: drag past 84px then slide back left before releasing -> stays on Settings.
+                    client.call("app.open", app="settings")
+                    client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[30, 400], [160, 400], [52, 400]],
+                        duration_ms=260,
+                        settle_ms=240,
+                    )
+                    cancel_snap = client.call("qa.snapshot")
+                    check(
+                        "12-edge-swipe-cancel",
+                        cancel_snap.get("page") == "quack-settings",
+                        f"stayed_on={cancel_snap.get('page')}",
+                    )
+                    reset_clock()
+
+                    # Control Tray top-z bottom grabber pill swipe-up-to-close proof.
+                    client.call(
+                        "qa.act",
+                        action="swipe",
+                        dispatch=dispatch,
+                        points=[[640, 18], [640, 310]],
+                        duration_ms=220,
+                        settle_ms=240,
+                    )
+                    tray_open_snap = client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)["snapshot"]
+                    grabber_y = max(320, int(round(float(tray_open_snap.get("control_height") or 620))) - 28)
+                    film_close = record_clip(
+                        "08e-control-tray-grabber-close",
+                        "08e · Control Tray Grabber Close",
                         lambda: client.call(
                             "qa.act",
                             action="swipe",
                             dispatch=dispatch,
-                            points=[[900, 380], [420, 380]],
+                            points=[[640, grabber_y], [640, max(120, grabber_y - 260)]],
                             duration_ms=240,
                             settle_ms=260,
                         ),
                         fps=24,
                         max_frames=36,
                     )
-                    ed_smooth = audit_drag_smoothness(film_ed.get("frames_png_base64") or [])
-                    check("12-clock-editor-swipe-smoothness", ed_smooth["ok"], f"smooth={ed_smooth}")
-                    client.call(
-                        "qa.act",
-                        action="swipe",
-                        dispatch=dispatch,
-                        points=[[420, 380], [900, 380]],
-                        duration_ms=200,
-                        settle_ms=220,
+                    tray_closed_snap = client.call("qa.wait_for", control_open=False, settled=True, timeout_ms=3000)["snapshot"]
+                    close_smooth = audit_drag_smoothness(film_close.get("frames_png_base64") or [])
+                    check(
+                        "12-control-tray-grabber-swipe-close",
+                        tray_open_snap.get("control_open") is True
+                        and tray_closed_snap.get("control_open") is False
+                        and close_smooth["ok"],
+                        f"opened={tray_open_snap.get('control_open')} closed={not tray_closed_snap.get('control_open')} smooth={close_smooth}",
                     )
-                    ed_back_tree = client.call("qa.ui_tree")
-                    ed_done_now = next(
-                        (el for el in ed_back_tree.get("elements", [])
-                         if el.get("role") == "Button" and el.get("label") == "Done"),
-                        ed_done,
-                    )
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ed_done_now["ref"], settle_ms=240)
-                    ed_after_tree = client.call("qa.ui_tree")
-                    ed_closed = not any(
-                        el.get("role") == "Button" and el.get("label") == "Done"
-                        for el in ed_after_tree.get("elements", [])
-                    )
-                else:
-                    check("12-clock-editor-swipe-smoothness", False, "clock editor did not open")
-                check(
-                    "12-clock-editor-long-press",
-                    ed_done is not None and ed_closed,
-                    f"opened={ed_done is not None} closed={ed_closed}",
-                )
 
-                # Edge-swipe cancel proof: drag past 84px then slide back left before releasing -> stays on Settings.
-                client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
-                client.call(
-                    "qa.act",
-                    action="swipe",
-                    dispatch=dispatch,
-                    points=[[30, 400], [160, 400], [52, 400]],
-                    duration_ms=260,
-                    settle_ms=240,
-                )
-                cancel_snap = client.call("qa.snapshot")
-                check(
-                    "12-edge-swipe-cancel",
-                    cancel_snap.get("page") == "quack-settings",
-                    f"stayed_on={cancel_snap.get('page')}",
-                )
-                reset_clock()
-
-                # Control Tray top-z bottom grabber pill swipe-up-to-close proof.
-                client.call(
-                    "qa.act",
-                    action="swipe",
-                    dispatch=dispatch,
-                    points=[[640, 18], [640, 310]],
-                    duration_ms=220,
-                    settle_ms=240,
-                )
-                tray_open_snap = client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)["snapshot"]
-                grabber_y = max(320, int(round(float(tray_open_snap.get("control_height") or 620))) - 28)
-                film_close = record_clip(
-                    "08e-control-tray-grabber-close",
-                    "08e · Control Tray Grabber Close",
-                    lambda: client.call(
-                        "qa.act",
-                        action="swipe",
-                        dispatch=dispatch,
-                        points=[[640, grabber_y], [640, max(120, grabber_y - 260)]],
-                        duration_ms=240,
-                        settle_ms=260,
-                    ),
-                    fps=24,
-                    max_frames=36,
-                )
-                tray_closed_snap = client.call("qa.wait_for", control_open=False, settled=True, timeout_ms=3000)["snapshot"]
-                close_smooth = audit_drag_smoothness(film_close.get("frames_png_base64") or [])
-                check(
-                    "12-control-tray-grabber-swipe-close",
-                    tray_open_snap.get("control_open") is True
-                    and tray_closed_snap.get("control_open") is False
-                    and close_smooth["ok"],
-                    f"opened={tray_open_snap.get('control_open')} closed={not tray_closed_snap.get('control_open')} smooth={close_smooth}",
-                )
-
-                # Voice Mode opaque zero-flash proof (20 fps clip across simulated turn).
-                film_voice = record_clip(
-                    "08d-voice-mode-no-flash",
-                    "08d · Voice Mode Zero-Flash Proof",
-                    lambda: (
-                        client.call(
-                            "qa.voice_turn",
-                            utterance="Good morning Quack",
-                            reply="Good morning! Everything is calm and ready.",
-                            speech_ms=320,
-                            end_conversation=True,
+                    # Voice Mode opaque zero-flash proof (20 fps clip across simulated turn).
+                    film_voice = record_clip(
+                        "08d-voice-mode-no-flash",
+                        "08d · Voice Mode Zero-Flash Proof",
+                        lambda: (
+                            client.call(
+                                "qa.voice_turn",
+                                utterance="Good morning Quack",
+                                reply="Good morning! Everything is calm and ready.",
+                                speech_ms=320,
+                                end_conversation=True,
+                            ),
+                            client.call("qa.wait_for", state="home", settled=True, timeout_ms=4000),
                         ),
-                        client.call("qa.wait_for", state="home", settled=True, timeout_ms=4000),
-                    ),
-                    fps=20,
-                    max_frames=28,
-                )
-                v_audit = audit_transition_frames(film_voice.get("frames_png_base64") or [])
-                check(
-                    "12-voice-mode-no-flash",
-                    film_voice.get("black_frames", 1) == 0
-                    and float(film_voice.get("max_ui_tick_ms", 99.0)) < 16.6
-                    and v_audit["black_dips"] == 0
-                    and v_audit["flicker_reversals"] == 0,
-                    f"black_frames={film_voice.get('black_frames')} tick={film_voice.get('max_ui_tick_ms')}ms audit={v_audit}",
-                )
+                        fps=20,
+                        max_frames=28,
+                    )
+                    v_audit = audit_transition_frames(film_voice.get("frames_png_base64") or [])
+                    check(
+                        "12-voice-mode-no-flash",
+                        film_voice.get("black_frames", 1) == 0
+                        and float(film_voice.get("max_ui_tick_ms", 99.0)) < 16.6
+                        and v_audit["black_dips"] == 0
+                        and v_audit["flicker_reversals"] == 0,
+                        f"black_frames={film_voice.get('black_frames')} tick={film_voice.get('max_ui_tick_ms')}ms audit={v_audit}",
+                    )
 
-        if unit01:
-            with collect_workflow("unit01-kms-rotation-latency"):
-                reset_clock()
-                client.call("qa.wait_for", kms_submitted_rotation=270, portrait=False, timeout_ms=3000)
-                for orientation, degrees, viewport in (
-                    ("portrait", 0, (800, 1280)), ("landscape", 270, (1280, 800)),
-                ):
-                    before = client.call("qa.snapshot")
-                    if before.get("kms_submitted_rotation") == degrees:
-                        raise RuntimeError(f"screen already at the {orientation} KMS rotation")
-                    started = time.monotonic()
-                    client.call("display.orientation_set", mode=orientation)
-                    rotated = client.call(
-                        "qa.wait_for", kms_submitted_rotation=degrees, portrait=orientation == "portrait",
-                        viewport_width=viewport[0], viewport_height=viewport[1], timeout_ms=3000,
-                    )["snapshot"]
-                    if rotated["kms_submitted_frames"] <= before["kms_submitted_frames"]:
-                        raise RuntimeError(f"no new KMS frame submitted for {orientation}")
-                    timings[f"rotation_to_{orientation}_ms"] = (time.monotonic() - started) * 1000
-
-            with collect_workflow("unit01-frame-cpu"):
-                reset_clock()
-                client.call("display.orientation_set", mode="landscape")
-                client.call("qa.wait_for", page="home", portrait=False, orient_settle=1.0,
-                            control_open=False, settled=True, timeout_ms=3500)
-
-                cpu_samples = {}
-
-                @contextlib.contextmanager
-                def measure_workload(name):
-                    client.call("qa.frame_cpu", action="start")
-                    try:
-                        yield
-                    finally:
-                        cpu_samples[name] = client.call("qa.frame_cpu", action="stop")
-
-                # Include every frame of the tray's visible entrance, then
-                # isolate slider frames from the preceding orientation change.
-                with measure_workload("tray_open"):
-                    client.call("qa.act", action="swipe", dispatch=dispatch,
-                                points=[[640, 18], [640, 310]], duration_ms=260, settle_ms=350)
-                    client.call("qa.wait_for", control_open=True, control_y=0.0, settled=True, timeout_ms=3000)
-
-                observed_volumes = [client.call("qa.snapshot")["volume"]]
-                with measure_workload("slider_drags"):
-                    for start_x, end_x in ((360, 680), (680, 360), (360, 680)):
-                        client.call("qa.act", action="drag", dispatch=dispatch,
-                                    points=[[start_x, 300], [end_x, 300]], duration_ms=760, settle_ms=100)
-                        end = client.call("qa.snapshot")
-                        if not end["control_open"]:
-                            raise RuntimeError("Control Tray closed during volume measurement")
-                        observed_volumes.append(end["volume"])
-
-                worst, sample = max(cpu_samples.items(), key=lambda item: item[1]["max_frame_cpu_ms"])
-                timings["kms_rendered_frames"] = cpu_samples["slider_drags"]["rendered_frames"]
-                timings["kms_cpu_clock_failures"] = sum(item["clock_failures"] for item in cpu_samples.values())
-                timings["max_frame_cpu_ms"] = sample["max_frame_cpu_ms"]
-                timings["kms_frame_cpu_details"] = {"workload": worst, **sample}
-                timings["kms_frame_cpu_workloads"] = cpu_samples
-                check(
-                    "10-unit01-frame-cpu-workload",
-                    cpu_samples["tray_open"]["rendered_frames"] > 1 and len(set(observed_volumes)) >= 2,
-                    f"tray_frames={cpu_samples['tray_open']['rendered_frames']} volume={observed_volumes}",
-                )
+        if run_full and unit01:
+            _run_unit01_kms_and_cpu()
 
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
@@ -4833,43 +5379,43 @@ def run_workflows(
         (out_dir / "hw-telemetry.json").write_text(json.dumps(hw_audit, indent=2), encoding="utf-8")
         check("10-unit01-hw-telemetry", len(hw_issues) == 0, "; ".join(hw_issues) if hw_issues else "clean HW & logs")
 
-    sheet = build_contact_sheet(out_dir, captures)
-    motion_info = {"motion_video": None, "clips": []}
-    expected_home_clip = "02-home-readonly-stability" if unit01 else "02-home-switch-noblink"
-    expected_clips = {
-        "01-control-tray-swipe", "03-sounds-dice-swap",
-        "05-portrait-flip", "07-play-canvas-interactive",
-    }
-    if not home_skipped:
-        expected_clips.add(expected_home_clip)
-    if not unit01:
-        expected_clips.add("04-airplay-live-video")
-        expected_clips.add("06-screensaver-transitions")
+    expected_clips = expected_clips_for_groups(
+        active_groups, unit01=unit01, home_skipped=home_skipped, profile=profile
+    )
     present_clips = {clip.get("id") for clip in recorded_clips}
     missing_clips = sorted(expected_clips - present_clips)
     if missing_clips:
         failures.append(f"[motion-proof] missing required recorded clips: {', '.join(missing_clips)}")
-    encoder_available = bool(shutil.which("/usr/bin/ffmpeg") or shutil.which("gst-launch-1.0"))
-    if not encoder_available:
-        failures.append("[motion-proof] neither ffmpeg nor gst-launch-1.0 is available")
-    elif recorded_clips:
-        try:
-            motion_info = encode_motion_proof_mp4(out_dir, recorded_clips, audible=audible)
-            if not motion_info.get("motion_video") or not Path(motion_info["motion_video"]).is_file():
-                failures.append("[motion-proof] encoder did not produce stitched motion-proof.mp4")
-            produced = {str(c.get("id", "")) for c in motion_info.get("clips", [])}
-            for clip_id in expected_clips:
-                if clip_id not in produced:
-                    failures.append(f"[motion-proof] missing encoded clip for {clip_id}")
-        except Exception as exc:
-            failures.append(f"[motion-proof] encoding failed: {type(exc).__name__}: {exc}")
+
+    sheet = None
+    motion_info = {"motion_video": None, "clips": []}
+    if shard_total > 1:
+        (out_dir / "clips-frames.json").write_text(json.dumps(recorded_clips), encoding="utf-8")
+    else:
+        sheet = build_contact_sheet(out_dir, captures)
+        encoder_available = bool(_ffmpeg_has_libx264("/usr/bin/ffmpeg") or shutil.which("gst-launch-1.0"))
+        if not encoder_available:
+            failures.append("[motion-proof] neither ffmpeg nor gst-launch-1.0 is available")
+        elif recorded_clips:
+            try:
+                motion_info = encode_motion_proof_mp4(out_dir, recorded_clips, audible=audible)
+                if not motion_info.get("motion_video") or not Path(motion_info["motion_video"]).is_file():
+                    failures.append("[motion-proof] encoder did not produce stitched motion-proof.mp4")
+                produced = {str(c.get("id", "")) for c in motion_info.get("clips", [])}
+                for clip_id in expected_clips:
+                    if clip_id not in produced:
+                        failures.append(f"[motion-proof] missing encoded clip for {clip_id}")
+            except Exception as exc:
+                failures.append(f"[motion-proof] encoding failed: {type(exc).__name__}: {exc}")
 
     report = {
         "ok": len(failures) == 0,
         "dispatch": dispatch,
         "audible": audible,
         "unit01": unit01,
-        "contact_sheet": str(sheet),
+        "profile": profile,
+        "home_skipped": home_skipped,
+        "contact_sheet": str(sheet) if sheet is not None else None,
         "motion_video": motion_info["motion_video"],
         "clips": motion_info["clips"],
         "timings": timings,
@@ -4879,6 +5425,12 @@ def run_workflows(
         "captures": captures,
         "failures": failures,
     }
+    if shard is not None:
+        report["shard"] = {
+            "index": shard_idx,
+            "total": shard_total,
+            "groups": list(active_groups),
+        }
     (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
@@ -5086,13 +5638,255 @@ def run_self_test() -> int:
                 "self-test OK: gst-discoverer codec=h264 chroma=4:2:0 size=960x600 "
                 "fps=12/1 duration>=1.0s (>=12 frames)"
             )
+
+        # 1. SHARD_GROUPS partition completeness & shard spec parsing
+        assert len(SHARD_GROUPS) == 4 and len(set(SHARD_GROUPS)) == 4
+        full_sim_clips = {
+            "01-control-tray-swipe", "02-home-switch-noblink", "03-sounds-dice-swap",
+            "04-airplay-live-video", "05-portrait-flip", "06-screensaver-transitions",
+            "07-play-canvas-interactive",
+        }
+        for total in (1, 2, 3, 4):
+            seen_groups: list[str] = []
+            seen_clips: set[str] = set()
+            for idx in range(1, total + 1):
+                grp = groups_for_shard(idx, total)
+                assert grp, f"shard {idx}/{total} must own at least one group"
+                seen_groups.extend(grp)
+                seen_clips |= expected_clips_for_groups(grp, unit01=False, home_skipped=False)
+            assert len(seen_groups) == len(SHARD_GROUPS)
+            assert set(seen_groups) == set(SHARD_GROUPS)
+            assert seen_clips == full_sim_clips
+        assert parse_shard_spec("1/4") == (1, 4) and parse_shard_spec(" 2 / 2 ") == (2, 2)
+        for bad_spec in ("0/4", "5/4", "2/5", "1/0", "abc", "1/2/3"):
+            try:
+                parse_shard_spec(bad_spec)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted invalid shard spec: {bad_spec!r}")
+
+        # 2. Cached HLS fixture key, cache-hit copy (including raw_path), and fallback
+        assert _h264_hls_cache_key(640, 360, 15, 5, "seg", False) == "h264-v1-640x360-15fps-5s-seg-raw0"
+        assert _h264_hls_cache_key(1280, 720, 24, 5, "h264", True) == "h264-v1-1280x720-24fps-5s-h264-raw1"
+        prev_cache_env = os.environ.get("QUACK_E2E_FIXTURE_CACHE")
+        try:
+            fake_cache = tmp_dir / "hls-cache"
+            cache_key = _h264_hls_cache_key(640, 360, 15, 5, "seg", True)
+            entry_dir = fake_cache / cache_key
+            entry_dir.mkdir(parents=True)
+            (entry_dir / "cam.m3u8").write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+            (entry_dir / "seg.mp4").write_bytes(b"mp4-sentinel")
+            (entry_dir / "raw.h264").write_bytes(b"raw-h264-sentinel")
+            for seg_i in range(5):
+                (entry_dir / f"seg-{seg_i:05d}.ts").write_bytes(f"ts-{seg_i}".encode())
+            os.environ["QUACK_E2E_FIXTURE_CACHE"] = str(fake_cache)
+            hls_dest = tmp_dir / "hls-out"
+            raw_dest = tmp_dir / "mirror.h264"
+            playlist_out = _build_h264_hls_fixture(
+                hls_dest, width=640, height=360, fps=15, segment_count=5,
+                playlist_name="cam.m3u8", seg_prefix="seg", raw_path=raw_dest,
+            )
+            assert playlist_out == hls_dest / "cam.m3u8"
+            assert playlist_out.read_text(encoding="utf-8") == "#EXTM3U\n#EXT-X-ENDLIST\n"
+            assert (hls_dest / "seg.mp4").read_bytes() == b"mp4-sentinel"
+            assert (hls_dest / "seg-00004.ts").read_bytes() == b"ts-4"
+            assert raw_dest.read_bytes() == b"raw-h264-sentinel"
+            assert (fake_cache.parent / f"{fake_cache.name}.lock").is_file()
+
+            # Unwritable cache path must fall back gracefully to direct build.
+            if shutil.which("gst-launch-1.0"):
+                unwritable_file = tmp_dir / "not-a-dir"
+                unwritable_file.write_text("blocker", encoding="utf-8")
+                os.environ["QUACK_E2E_FIXTURE_CACHE"] = str(unwritable_file / "cache")
+                fb_dir = tmp_dir / "hls-fallback"
+                fb_pl = _build_h264_hls_fixture(
+                    fb_dir, width=160, height=120, fps=10, segment_count=1,
+                    playlist_name="fb.m3u8", seg_prefix="fb",
+                )
+                assert fb_pl.is_file() and (fb_dir / "fb-00000.ts").is_file()
+        finally:
+            if prev_cache_env is None:
+                os.environ.pop("QUACK_E2E_FIXTURE_CACHE", None)
+            else:
+                os.environ["QUACK_E2E_FIXTURE_CACHE"] = prev_cache_env
+
+        # 3. Raw-RGB24 ffmpeg MP4 encoding, parallel clip order, & encode_individual_clips=False
+        fake_ffmpeg_dir = tmp_dir / "fake-ffmpeg"
+        fake_ffmpeg_dir.mkdir()
+        fake_ffmpeg = fake_ffmpeg_dir / "ffmpeg"
+        ffmpeg_log = tmp_dir / "fake-ffmpeg.json"
+        fake_ffmpeg.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "if '-encoders' in sys.argv:\n"
+            "    print(' V....D libx264 libx264 H.264')\n"
+            "    sys.exit(0)\n"
+            "raw = sys.stdin.buffer.read()\n"
+            f"pathlib.Path({str(ffmpeg_log)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'bytes': len(raw)}}))\n"
+            "out = pathlib.Path(sys.argv[-1])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "out.write_bytes(b'ftypmp4-mock')\n",
+            encoding="utf-8",
+        )
+        fake_ffmpeg.chmod(0o755)
+        raw_test_frames = [
+            Image.new("RGB", (64, 48), (10, 20, 30)),
+            Image.new("RGBA", (32, 24), (40, 50, 60, 255)),
+            Image.new("RGB", (64, 48), (70, 80, 90)),
+        ]
+        raw_mp4 = tmp_dir / "raw-rgb24.mp4"
+        _encode_png_frames_to_mp4(raw_test_frames, raw_mp4, str(fake_ffmpeg), framerate=15)
+        logged = json.loads(ffmpeg_log.read_text(encoding="utf-8"))
+        assert logged["bytes"] == 3 * 64 * 48 * 3, f"unexpected RGB24 byte count: {logged}"
+        expected_flags = [
+            "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x48",
+            "-framerate", "15", "-i", "-", "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(raw_mp4),
+        ]
+        assert logged["argv"] == expected_flags, f"unexpected ffmpeg argv: {logged['argv']}"
+
+        no_indiv_dir = tmp_dir / "no-indiv"
+        no_indiv = encode_motion_proof_mp4(
+            no_indiv_dir,
+            [
+                {"id": "c1", "title": "C1", "frames_png_base64": frames_b64[:4],
+                 "frame_rms_dbfs": [-90.0] * 4, "frame_pages": ["home"] * 4, "frame_elapsed_ms": [i * 80 for i in range(4)]},
+                {"id": "c2", "title": "C2", "frames_png_base64": frames_b64[:4],
+                 "frame_rms_dbfs": [-90.0] * 4, "frame_pages": ["apps"] * 4, "frame_elapsed_ms": [i * 80 for i in range(4)]},
+            ],
+            ffmpeg_bin=str(fake_ffmpeg),
+            encode_individual_clips=False,
+        )
+        assert no_indiv["clips"] == [] and Path(no_indiv["motion_video"]).is_file()
+        assert not (no_indiv_dir / "clips").exists()
+
+        # 4. --merge-shards merge logic, shared workflow deduplication, & missing-clip detection
+        s1_dir = tmp_dir / "shard1"
+        s2_dir = tmp_dir / "shard2"
+        s1_dir.mkdir()
+        s2_dir.mkdir()
+        cap_img.save(s1_dir / "cap-s1.png")
+        cap_img.save(s2_dir / "cap-s2.png")
+        clip_tpl = lambda cid: {
+            "id": cid, "title": cid, "fps": 12,
+            "frames_png_base64": frames_b64[:3],
+            "frame_rms_dbfs": [-90.0] * 3,
+            "frame_pages": ["home"] * 3,
+            "frame_elapsed_ms": [0, 80, 160],
+        }
+        (s2_dir / "report.json").write_text(json.dumps({
+            "ok": True, "dispatch": "slint", "audible": False, "unit01": False,
+            "shard": {"index": 2, "total": 2, "groups": ["home-media", "presence-swipe"]},
+            "timings": {"max_ui_tick_ms": 7.5, "reaction_ms": {"b": 95.0}},
+            "feature_journeys": [{"workflow": "j2"}],
+            "workflows": [
+                {"workflow": "00-silence-guard", "status": "passed", "ok": True, "detail": "ok2"},
+                {"workflow": "04-gate3-home-open", "status": "passed", "ok": True, "detail": "ok"},
+            ],
+            "captures": [{"id": "cap-s2", "file": "cap-s2.png", "size": [640, 400], "issues": []}],
+            "failures": [],
+        }), encoding="utf-8")
+        (s1_dir / "report.json").write_text(json.dumps({
+            "ok": True, "dispatch": "slint", "audible": False, "unit01": False,
+            "shard": {"index": 1, "total": 2, "groups": ["shell-clock", "voice-photos-companion"]},
+            "timings": {"max_ui_tick_ms": 4.2, "reaction_ms": {"a": 120.0}},
+            "feature_journeys": [{"workflow": "j1"}],
+            "workflows": [
+                {"workflow": "00-silence-guard", "status": "passed", "ok": True, "detail": "ok1"},
+                {"workflow": "01-idle-clock", "status": "passed", "ok": True, "detail": "ok"},
+            ],
+            "captures": [{"id": "cap-s1", "file": "cap-s1.png", "size": [640, 400], "issues": []}],
+            "failures": [],
+        }), encoding="utf-8")
+        (s1_dir / "clips-frames.json").write_text(json.dumps([clip_tpl("01-control-tray-swipe")]), encoding="utf-8")
+        (s2_dir / "clips-frames.json").write_text(json.dumps([clip_tpl("03-sounds-dice-swap")]), encoding="utf-8")
+
+        merged_missing = merge_shard_outputs([s2_dir, s1_dir], tmp_dir / "merged-missing", ffmpeg_bin=str(fake_ffmpeg))
+        assert not merged_missing["ok"]
+        assert any("missing required recorded clips" in f for f in merged_missing["failures"])
+
+        (s1_dir / "clips-frames.json").write_text(json.dumps([
+            clip_tpl("01-control-tray-swipe"),
+            clip_tpl("05-portrait-flip"),
+            clip_tpl("06-screensaver-transitions"),
+            clip_tpl("07-play-canvas-interactive"),
+        ]), encoding="utf-8")
+        (s2_dir / "clips-frames.json").write_text(json.dumps([
+            clip_tpl("02-home-switch-noblink"),
+            clip_tpl("03-sounds-dice-swap"),
+            clip_tpl("04-airplay-live-video"),
+        ]), encoding="utf-8")
+        merged_ok = merge_shard_outputs([s2_dir, s1_dir], tmp_dir / "merged-ok", ffmpeg_bin=str(fake_ffmpeg))
+        assert merged_ok["ok"], merged_ok["failures"]
+        assert merged_ok["shards"] == 2
+        assert Path(merged_ok["contact_sheet"]).is_file()
+        assert Path(merged_ok["motion_video"]).is_file()
+        assert len(merged_ok["clips"]) == 7
+        assert sum(1 for w in merged_ok["workflows"] if w["workflow"] == "00-silence-guard") == 1
+        assert merged_ok["timings"]["max_ui_tick_ms"] == 7.5
+        assert merged_ok["timings"]["reaction_ms"] == {"a": 120.0, "b": 95.0}
+        assert [c["id"] for c in merged_ok["captures"]] == ["cap-s1", "cap-s2"]
+
+        # Shared failure in one shard must fail the deduplicated workflow in merged report.
+        s2_fail = json.loads((s2_dir / "report.json").read_text(encoding="utf-8"))
+        s2_fail["ok"] = False
+        s2_fail["workflows"][0] = {"workflow": "00-silence-guard", "status": "failed", "ok": False, "detail": "bad lease"}
+        s2_fail["failures"] = ["[00-silence-guard] bad lease"]
+        (s2_dir / "report.json").write_text(json.dumps(s2_fail), encoding="utf-8")
+        merged_fail = merge_shard_outputs([s1_dir, s2_dir], tmp_dir / "merged-fail", ffmpeg_bin=str(fake_ffmpeg))
+        assert not merged_fail["ok"]
+        guard_wfs = [w for w in merged_fail["workflows"] if w["workflow"] == "00-silence-guard"]
+        assert len(guard_wfs) == 1 and guard_wfs[0]["status"] == "failed"
+
+        # 5. --profile hw-smoke & CLI flag validation
+        assert expected_clips_for_groups((), unit01=True, home_skipped=False, profile="hw-smoke") == {
+            "01-control-tray-swipe", "02-home-readonly-stability", "05-portrait-flip"
+        }
+        assert expected_clips_for_groups((), unit01=True, home_skipped=True, profile="hw-smoke") == {
+            "01-control-tray-swipe", "05-portrait-flip"
+        }
+        for bad_argv in (
+            ["--profile", "hw-smoke"],
+            ["--unit01", "--shard", "1/2"],
+            ["--merge-shards", str(s1_dir)],
+            ["--shard", "5/4"],
+        ):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    parse_and_validate_args(bad_argv)
+            except SystemExit as exc:
+                assert exc.code != 0
+            else:
+                raise AssertionError(f"CLI accepted invalid args: {bad_argv}")
+
+    print("self-test OK: sharding, merge, fixture cache, raw-RGB24 ffmpeg, and hw-smoke validation passed")
     return 0
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp", default="http://127.0.0.1:18765/mcp", help="Target MCP URL (Simulator)")
     parser.add_argument("--unit01", action="store_true", help="Tunnel to Live Unit 01 over SSH and use kernel evdev touch")
+    parser.add_argument(
+        "--profile",
+        choices=["full", "hw-smoke"],
+        default="full",
+        help="Workflow profile (hw-smoke runs hardware-unique gates on --unit01)",
+    )
+    parser.add_argument(
+        "--shard",
+        default=None,
+        help="Run simulator workflow shard K/N (1 <= K <= N <= 4)",
+    )
+    parser.add_argument(
+        "--merge-shards",
+        nargs="+",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Merge completed shard output directories into --out",
+    )
     parser.add_argument(
         "--expect-no-ha",
         action="store_true",
@@ -5118,11 +5912,37 @@ def main() -> int:
         help="Explicitly request audible speaker output (still blocked by night-hours interlock unless forced on host)",
     )
     parser.add_argument("--self-test", action="store_true", help="Run offline validator/MP4 self-tests and exit")
-    args = parser.parse_args()
+    return parser
 
+
+def parse_and_validate_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, tuple[int, int] | None]:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     if args.self_test:
-        return run_self_test()
+        return args, None
 
+    shard: tuple[int, int] | None = None
+    if args.shard is not None:
+        try:
+            shard = parse_shard_spec(args.shard)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    if args.merge_shards is not None:
+        if args.out is None:
+            parser.error("--merge-shards requires --out")
+        if args.unit01:
+            parser.error("--merge-shards cannot be combined with --unit01")
+        if shard is not None:
+            parser.error("--merge-shards cannot be combined with --shard")
+        if args.profile != "full":
+            parser.error("--merge-shards cannot be combined with --profile")
+        return args, None
+
+    if args.profile == "hw-smoke" and not args.unit01:
+        parser.error("--profile hw-smoke requires --unit01")
+    if shard is not None and args.unit01:
+        parser.error("--shard requires the simulator (cannot be combined with --unit01)")
     if args.presence_fixture and (args.unit01 or args.allow_speaker_audio):
         parser.error("--presence-fixture requires the silent simulator")
     if args.expect_no_ha and not args.unit01:
@@ -5131,7 +5951,23 @@ def main() -> int:
         parser.error("feature replay requires the silent simulator")
     if args.feature_negative_control and len(args.feature_seed or []) != 1:
         parser.error("--feature-negative-control requires exactly one --feature-seed")
-    if args.unit01:
+    return args, shard
+
+
+def main() -> int:
+    args, shard = parse_and_validate_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.merge_shards is not None:
+        report = merge_shard_outputs(
+            args.merge_shards,
+            args.out,
+            audible=args.allow_speaker_audio,
+        )
+    elif args.unit01:
+        parser = build_arg_parser()
         if args.dispatch not in (None, "evdev"):
             parser.error("--unit01 requires --dispatch evdev")
         default_unit = Path(
@@ -5150,6 +5986,7 @@ def main() -> int:
                 ipc_dir=args.ipc_dir,
                 ssh_ctx=(ssh_base, host),
                 expect_no_ha=args.expect_no_ha,
+                profile=args.profile,
             )
     else:
         out_dir = args.out or Path("/tmp/quack-sim-e2e")
@@ -5164,11 +6001,17 @@ def main() -> int:
             presence_fixture=args.presence_fixture,
             feature_seeds=tuple(args.feature_seed or DEFAULT_FEATURE_SEEDS),
             feature_negative_control=args.feature_negative_control,
+            profile=args.profile,
+            shard=shard,
         )
 
-    print(f"Contact sheet: {report['contact_sheet']}")
+    if report.get("contact_sheet"):
+        print(f"Contact sheet: {report['contact_sheet']}")
     if report.get("motion_video"):
         print(f"Motion proof:  {report['motion_video']}")
+    if report.get("shard"):
+        shard_info = report["shard"]
+        print(f"Shard:         {shard_info['index']}/{shard_info['total']} ({', '.join(shard_info['groups'])})")
     for wf in report["workflows"]:
         mark = {"passed": "PASS", "failed": "FAIL", "skipped": "SKIP"}[wf["status"]]
         print(f"  [{mark}] {wf['workflow']}: {wf['detail']}")

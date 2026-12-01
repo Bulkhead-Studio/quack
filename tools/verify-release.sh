@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,20 +24,58 @@ if [[ ${1:-} == --full ]]; then
 fi
 git_dir=$(git rev-parse --absolute-git-dir)
 git_common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+builder_image=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
 cargo_cache=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 target_cache=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
-mkdir -p "$cargo_cache" "$target_cache"
+sccache_cache=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
+webrtc_cache=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
+build_jobs=${CARGO_BUILD_JOBS:-8}
+mkdir -p "$cargo_cache" "$target_cache" "$sccache_cache" "$webrtc_cache"
+
+tflm_mount=()
+if [[ ! -f "$PWD/crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
+    primary_tp=$(dirname "$git_common_dir")/crates/wakeword/third_party
+    if [[ -f "$primary_tp/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
+        mkdir -p "$PWD/crates/wakeword/third_party"
+        tflm_mount=(-v "$primary_tp:/work/crates/wakeword/third_party:ro")
+    fi
+fi
+
+webrtc_mount=()
+if [[ -d "$webrtc_cache/prefix/lib" ]]; then
+    webrtc_mount=(-v "$webrtc_cache:/webrtc-cache:ro")
+fi
+
 status=0
 docker run --rm -i --platform linux/arm64 \
     -v "$PWD:/work:ro" -v "$cargo_cache:/cargo" \
     -v "$git_dir:/quack-git:ro" -v "$git_common_dir:/quack-git-common:ro" \
-    -v "$target_cache:/target" "${qa_mount[@]}" -w /work \
+    -v "$target_cache:/target" -v "$sccache_cache:/sccache" \
+    "${webrtc_mount[@]}" "${tflm_mount[@]}" "${qa_mount[@]}" -w /work \
     -e "QUACK_FULL=$full" -e "QUACK_ARTIFACT_OWNER=$(id -u):$(id -g)" \
-    -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e SCCACHE_DIR=/sccache \
+    -e "CARGO_BUILD_JOBS=$build_jobs" -e "QUACK_NO_SCCACHE=${QUACK_NO_SCCACHE:-0}" \
     -e GIT_DIR=/quack-git -e GIT_COMMON_DIR=/quack-git-common -e GIT_WORK_TREE=/work \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
-    quack-gate2-builder:trixie bash -se <<'BUILDER' || status=$?
+    "$builder_image" bash -se <<'BUILDER' || status=$?
 set -euo pipefail
+
+if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
+    export RUSTC_WRAPPER=sccache
+fi
+if command -v mold >/dev/null; then
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
+elif command -v ld.lld >/dev/null; then
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+fi
+EXTRA_WEBRTC=
+if [[ -f "/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1" ]]; then
+    export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
+    export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export CXXFLAGS="-I/webrtc-cache/prefix/include"
+    export BINDGEN_EXTRA_CLANG_ARGS="-I/webrtc-cache/prefix/include"
+    EXTRA_WEBRTC=",quack/webrtc-system"
+fi
 
 failed=0
 check() {
@@ -75,13 +114,22 @@ check ./tools/check-spdx.sh
 check check_private
 
 export QUACK_UI_QA_DIR=/target/quack-ui-qa
-# Default workspace members exclude legacy M0 spike crates and libvosk coupling.
-# quack-agent tests use isolated tempdirs and :0 ports so they run safely in parallel.
-check cargo test --locked --no-fail-fast -p quack-agent -- --test-threads=8
-check cargo test --locked --no-fail-fast --workspace --exclude quack-agent --no-default-features --features quack/fbdev -- --test-threads=1
+# Unified feature set (`fbdev,gpu,qa[,webrtc-system]`) avoids rebuilding quack/audio across stages.
+UNIFIED_FEATURES="quack/fbdev,quack/gpu,quack/qa${EXTRA_WEBRTC}"
+if command -v cargo-nextest >/dev/null; then
+    check cargo nextest run --locked --no-fail-fast --build-jobs "${CARGO_BUILD_JOBS:-8}" -j "${CARGO_BUILD_JOBS:-8}" -p quack-agent
+    check cargo nextest run --locked --no-fail-fast --build-jobs "${CARGO_BUILD_JOBS:-8}" -j 4 \
+        --workspace --exclude quack-agent --no-default-features --features "$UNIFIED_FEATURES" \
+        -E 'not binary(quack_visual_matrix) & not binary(quack_touch_navigation) & not binary(quack_voice_multiturn_e2e) & not binary(quack_voice_closed_loop_eval) & not binary(mesa_gles3_parity) & not binary(app_visibility) & not binary(sound_pcm_qa)'
+else
+    check cargo test --locked --no-fail-fast -j "${CARGO_BUILD_JOBS:-8}" -p quack-agent -- --test-threads=8
+    check cargo test --locked --no-fail-fast -j "${CARGO_BUILD_JOBS:-8}" \
+        --workspace --exclude quack-agent --no-default-features --features "$UNIFIED_FEATURES" -- --test-threads=1
+fi
 if "$QUACK_FULL"; then
-    check cargo test --locked --no-default-features --features quack/fbdev,quack/qa \
-        --no-fail-fast -p audio -p quack --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \
+    check cargo test --locked --no-default-features --features "$UNIFIED_FEATURES" \
+        --no-fail-fast -j "${CARGO_BUILD_JOBS:-8}" -p audio -p quack \
+        --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \
         --test quack_touch_navigation --test quack_voice_multiturn_e2e -- --nocapture --test-threads=1
     chown -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/{manifest.json,[0-9][0-9]-*.png} 2>/dev/null || true
     chown -R -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/portrait 2>/dev/null || true

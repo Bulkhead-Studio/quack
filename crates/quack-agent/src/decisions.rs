@@ -492,6 +492,7 @@ mod tests {
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
             });
+            ensure_rustls_crypto_provider();
             let provider = HttpDecisionProvider {
                 client: reqwest::Client::builder()
                     .timeout(Duration::from_secs(2))

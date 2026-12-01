@@ -312,6 +312,7 @@ impl BoundedHttpProvider {
             }
             attempt.follow()
         });
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(policy)

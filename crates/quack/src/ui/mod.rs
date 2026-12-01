@@ -31,10 +31,7 @@ pub mod webview;
 
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, VecModel};
 
-pub mod sw {
-    #![allow(clippy::all)]
-    include!(concat!(env!("OUT_DIR"), "/companion.rs"));
-}
+pub use quack_ui as sw;
 
 /// The GPU path uses the same generated code (femtovg reads the embedded fonts and icons).
 #[cfg(feature = "gpu")]

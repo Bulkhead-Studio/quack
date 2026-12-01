@@ -1757,12 +1757,62 @@ fn fail_blocked(out_dir: &Path, model: &str, reason: &str) -> ! {
     panic!("[BLOCKED: {reason}]");
 }
 
+fn parse_live_eval_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
+
+fn live_eval_concurrency() -> usize {
+    parse_live_eval_concurrency(std::env::var("QUACK_VOICE_LIVE_CONCURRENCY").ok().as_deref())
+}
+
+fn run_bounded_jobs<J, R, F>(
+    jobs: Vec<J>,
+    concurrency: usize,
+    abort_flag: &AtomicBool,
+    run: &F,
+) -> Vec<R>
+where
+    J: Send,
+    R: Send,
+    F: Fn(J) -> R + Sync,
+{
+    let worker_count = concurrency.clamp(1, 8).min(jobs.len().max(1));
+    let queue = Mutex::new(VecDeque::from(jobs));
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                if abort_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(job) = queue.lock().unwrap().pop_front() else {
+                    break;
+                };
+                // `prepare_fb` installs a thread-local Slint platform once per OS thread, so
+                // execute each job on a fresh scoped thread while the outer pool caps concurrency.
+                let out = std::thread::scope(|job_scope| job_scope.spawn(|| run(job)).join());
+                match out {
+                    Ok(res) => results.lock().unwrap().push(res),
+                    Err(payload) => {
+                        abort_flag.store(true, Ordering::Relaxed);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap()
+}
+
 fn run_live_single_turn(
     app: &mut ClosedLoopAppliance,
     monitor: &Arc<SessionMonitor>,
     item: &CorpusItem,
     input_16k: &[i16],
     out_dir: &Path,
+    wav_name: &str,
     api_key: &str,
     expect_sound_pack: bool,
 ) -> Result<ClosedLoopTurnRecord, String> {
@@ -1823,7 +1873,7 @@ fn run_live_single_turn(
         }
     }
 
-    let wav_name = format!("{}.wav", item.id);
+    let wav_name = wav_name.to_string();
     let tap_slice = if !is_non_speech && reply_tap_start < app.tap_48k.len() {
         &app.tap_48k[reply_tap_start..]
     } else {
@@ -1905,6 +1955,518 @@ fn run_live_single_turn(
     })
 }
 
+enum LiveScenarioKind {
+    SpokenTurnGroup {
+        label: &'static str,
+        ids: &'static [&'static str],
+    },
+    SoundPack {
+        ids: &'static [&'static str],
+    },
+    NonSpeechAdversarial {
+        ids: &'static [&'static str],
+    },
+    EchoLoopback {
+        turn_ids: &'static [&'static str],
+    },
+    DoubleTalkBargeIn,
+    FarField {
+        turns: &'static [(&'static str, bool)],
+    },
+}
+
+struct LiveScenarioJob {
+    slot_index: usize,
+    kind: LiveScenarioKind,
+}
+
+#[derive(Default)]
+struct LiveScenarioMetrics {
+    non_speech_hallucinations: usize,
+    non_speech_phantom_tools: usize,
+    self_barge_in_under_echo: usize,
+    echo_resid_samples: Vec<f32>,
+    human_double_talk_barge_in: Option<bool>,
+    barge_cutoff_ms: Option<u64>,
+    barge_local_flush_ms: Option<u64>,
+    far_field_turns_passed: usize,
+    far_field_turns_total: usize,
+}
+
+struct LiveScenarioResult {
+    slot_index: usize,
+    turns: Vec<ClosedLoopTurnRecord>,
+    failures: Vec<String>,
+    hw_nonzero_samples: u64,
+    metrics: LiveScenarioMetrics,
+}
+
+enum LiveJobError {
+    Blocked(String),
+    Fatal(String),
+}
+
+struct LiveEvalSharedContext<'a> {
+    corpus_dir: &'a Path,
+    out_dir: &'a Path,
+    corpus_by_id: &'a HashMap<String, CorpusItem>,
+    api_key: &'a str,
+    model: &'a str,
+    abort_flag: AtomicBool,
+}
+
+fn map_live_turn_err(context: &str, err: String) -> LiveJobError {
+    if is_billing_or_auth_error(&err) {
+        LiveJobError::Blocked(format!("billing/auth: {err}"))
+    } else {
+        LiveJobError::Fatal(format!("{context}: {err}"))
+    }
+}
+
+fn start_fresh_live_session(
+    app: &mut ClosedLoopAppliance,
+    api_key: &str,
+    model: &str,
+    lang: Option<&str>,
+) -> Result<Arc<SessionMonitor>, LiveJobError> {
+    let (session, monitor) = connect_live_session_for_appliance(app, api_key, model, lang)
+        .map_err(|err| map_live_turn_err("live Gemini Live connect failed", err))?;
+    app.controller.inject_qa_voice(session);
+    app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+    if !app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening") {
+        return Err(LiveJobError::Fatal(
+            "appliance failed to enter listening for live session".into(),
+        ));
+    }
+    // Drain wake cue before streaming speech.
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    Ok(monitor)
+}
+
+fn run_bargein_scenario(
+    app: &mut ClosedLoopAppliance,
+    ctx: &LiveEvalSharedContext<'_>,
+    failures: &mut Vec<String>,
+    metrics: &mut LiveScenarioMetrics,
+) -> Result<(), LiveJobError> {
+    // Scenario 5: Double-talk human barge-in (`en_bargein` mixed at SER = 0 dB 800 ms into reply).
+    let bargein_item = ctx.corpus_by_id.get("en_bargein").unwrap();
+    let bargein_raw = read_wav_16k_mono(&ctx.corpus_dir.join(&bargein_item.filename)).unwrap();
+    let barge_monitor = start_fresh_live_session(app, ctx.api_key, ctx.model, Some("en"))?;
+    app.reset_window_metrics();
+    barge_monitor.reset_turn();
+
+    // Trigger a continuous spoken reply (`en_bargein_opener`: count slowly 1..12), wait for
+    // 500 ms (25 ticks) of active speaker playback so Gemini is squarely mid-utterance, then
+    // superimpose `en_bargein` at SER = 0 dB into VirtualAcousticRoom!
+    let opener_item = ctx
+        .corpus_by_id
+        .get("en_bargein_opener")
+        .or_else(|| ctx.corpus_by_id.get("en_timer"))
+        .unwrap();
+    let opener_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&opener_item.filename)).unwrap();
+    for chunk in opener_wav.chunks(FRAME_SAMPLES) {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&barge_monitor));
+        if let Some(err) = barge_monitor.ws_error()
+            && is_billing_or_auth_error(&err)
+        {
+            return Err(LiveJobError::Blocked(format!(
+                "billing/auth: {}",
+                redact_secret(&err, ctx.api_key)
+            )));
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    // Wait until Gemini begins speaking and accumulates 500 ms (25 ticks) of active audio.
+    let mut speaking_ticks = 0u32;
+    let mut echo_window = VecDeque::with_capacity(25);
+    let wait_speak = Instant::now();
+    while wait_speak.elapsed() < Duration::from_secs(12) && speaking_ticks < 25 {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&barge_monitor));
+        if let Some(err) = barge_monitor.ws_error()
+            && is_billing_or_auth_error(&err)
+        {
+            return Err(LiveJobError::Blocked(format!(
+                "billing/auth: {}",
+                redact_secret(&err, ctx.api_key)
+            )));
+        }
+        if app.recent_speaker_rms_dbfs > -42.0 {
+            speaking_ticks += 1;
+            // Approximate mic echo RMS (-10 dB coupling from speaker RMS) for SER = 0 dB scaling.
+            echo_window.push_back(app.recent_speaker_rms_dbfs - 10.0);
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let echo_est_dbfs = if echo_window.is_empty() {
+        -24.0
+    } else {
+        echo_window.iter().sum::<f32>() / echo_window.len() as f32
+    };
+    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, echo_est_dbfs);
+
+    let mut barge_onset_at: Option<Instant> = None;
+    let mut interrupted_seen_at: Option<Instant> = None;
+    let mut barge_cutoff_ms: Option<u64> = None;
+    let mut barge_local_flush_ms: Option<u64> = None;
+    let update_barge_timings = |app: &ClosedLoopAppliance,
+                                barge_onset_at: Option<Instant>,
+                                interrupted_seen_at: &mut Option<Instant>,
+                                barge_cutoff_ms: &mut Option<u64>,
+                                barge_local_flush_ms: &mut Option<u64>| {
+        if barge_monitor.interrupted_count() > 0 && interrupted_seen_at.is_none() {
+            *interrupted_seen_at = Some(Instant::now());
+        }
+        if barge_monitor.interrupted_count() > 0 && app.recent_speaker_rms_dbfs < -55.0 {
+            if barge_cutoff_ms.is_none()
+                && let Some(onset) = barge_onset_at
+            {
+                *barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
+            }
+            if barge_local_flush_ms.is_none()
+                && let Some(seen) = *interrupted_seen_at
+            {
+                *barge_local_flush_ms = Some(seen.elapsed().as_millis() as u64);
+            }
+        }
+    };
+    for chunk in bargein_scaled.chunks(FRAME_SAMPLES) {
+        if barge_onset_at.is_none() && rms_dbfs_i16(chunk) > -42.0 {
+            barge_onset_at = Some(Instant::now());
+        }
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&barge_monitor));
+        update_barge_timings(
+            app,
+            barge_onset_at,
+            &mut interrupted_seen_at,
+            &mut barge_cutoff_ms,
+            &mut barge_local_flush_ms,
+        );
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    // Pump 1.5 s post-barge-in to observe cutoff and follow-up response.
+    for _ in 0..75 {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&barge_monitor));
+        update_barge_timings(
+            app,
+            barge_onset_at,
+            &mut interrupted_seen_at,
+            &mut barge_cutoff_ms,
+            &mut barge_local_flush_ms,
+        );
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let human_double_talk_barge_in = barge_monitor.interrupted_count() > 0;
+    if !human_double_talk_barge_in {
+        failures.push("Scenario 5: human_double_talk_barge_in=false (expected true)".into());
+    }
+    // Under `VoiceVadConfig::balanced()` (`START_SENSITIVITY_LOW` over WAN), Gemini requires
+    // confident speech onset before emitting `Interrupted` (<= 2200 ms total), while Quack's
+    // local `AudioStream::flush` must silence the speaker within <= 200 ms of `Interrupted`.
+    if let Some(ms) = barge_cutoff_ms {
+        if ms > 2200 {
+            failures.push(format!(
+                "Scenario 5: barge_in_cutoff_ms={ms} > 2200 ms balanced-VAD WAN threshold"
+            ));
+        }
+    } else if human_double_talk_barge_in {
+        failures.push("Scenario 5: Interrupted fired but speaker did not cut off within window".into());
+    }
+    if let Some(flush_ms) = barge_local_flush_ms
+        && flush_ms > 200
+    {
+        failures.push(format!(
+            "Scenario 5: barge_in_local_flush_ms={flush_ms} > 200 ms local flush threshold"
+        ));
+    }
+    app.stop_voice(Some(&barge_monitor));
+    metrics.human_double_talk_barge_in = Some(human_double_talk_barge_in);
+    metrics.barge_cutoff_ms = barge_cutoff_ms;
+    metrics.barge_local_flush_ms = barge_local_flush_ms;
+    Ok(())
+}
+
+fn run_live_scenario_job(
+    ctx: &LiveEvalSharedContext<'_>,
+    job: LiveScenarioJob,
+) -> Result<LiveScenarioResult, LiveJobError> {
+    let mut app = ClosedLoopAppliance::new(true);
+    for pack in ["duck", "cat", "jet"] {
+        app.sound_fixture(pack);
+    }
+
+    let mut turns = Vec::new();
+    let mut failures = Vec::new();
+    let mut metrics = LiveScenarioMetrics::default();
+
+    match job.kind {
+        LiveScenarioKind::SpokenTurnGroup { label, ids } => {
+            for id in ids {
+                let Some(item) = ctx.corpus_by_id.get(*id) else {
+                    continue;
+                };
+                let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
+                let monitor =
+                    start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some(&item.expected_lang))?;
+                let wav_name = format!("{}.wav", item.id);
+                let rec = run_live_single_turn(
+                    &mut app,
+                    &monitor,
+                    item,
+                    &wav,
+                    ctx.out_dir,
+                    &wav_name,
+                    ctx.api_key,
+                    false,
+                )
+                .map_err(|err| map_live_turn_err(&format!("{label} ({id}) failed"), err))?;
+                app.stop_voice(Some(&monitor));
+                turns.push(rec);
+            }
+        }
+        LiveScenarioKind::SoundPack { ids } => {
+            for id in ids {
+                let item = ctx.corpus_by_id.get(*id).unwrap();
+                let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
+                let monitor =
+                    start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some(&item.expected_lang))?;
+                let wav_name = format!("{}.wav", item.id);
+                let rec = run_live_single_turn(
+                    &mut app,
+                    &monitor,
+                    item,
+                    &wav,
+                    ctx.out_dir,
+                    &wav_name,
+                    ctx.api_key,
+                    true,
+                )
+                .map_err(|err| map_live_turn_err(&format!("Scenario 2 ({id}) failed"), err))?;
+                if rec.voice_sound_overlap_ms > 0 {
+                    failures.push(format!(
+                        "Scenario 2 ({id}): voice_sound_overlap_ms={} > 0",
+                        rec.voice_sound_overlap_ms
+                    ));
+                }
+                if rec.mic_open_during_sound_ms > 0 {
+                    failures.push(format!(
+                        "Scenario 2 ({id}): mic_open_during_sound_ms={} > 0",
+                        rec.mic_open_during_sound_ms
+                    ));
+                }
+                app.stop_voice(Some(&monitor));
+                turns.push(rec);
+            }
+        }
+        LiveScenarioKind::NonSpeechAdversarial { ids } => {
+            for id in ids {
+                let item = ctx.corpus_by_id.get(*id).unwrap();
+                let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
+                let monitor =
+                    start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some("en"))?;
+                let wav_name = format!("{}.wav", item.id);
+                let rec = run_live_single_turn(
+                    &mut app,
+                    &monitor,
+                    item,
+                    &wav,
+                    ctx.out_dir,
+                    &wav_name,
+                    ctx.api_key,
+                    false,
+                )
+                .map_err(|err| map_live_turn_err(&format!("Scenario 3 ({id}) failed"), err))?;
+                if !rec.tool_calls.is_empty() {
+                    metrics.non_speech_phantom_tools += rec.tool_calls.len();
+                    failures.push(format!(
+                        "Scenario 3 ({id}): phantom tool calls {:?}",
+                        rec.tool_calls
+                    ));
+                }
+                if rec.non_speech_hallucinated {
+                    metrics.non_speech_hallucinations += 1;
+                    failures.push(format!(
+                        "Scenario 3 ({id}): non-speech hallucinated reply '{}'",
+                        rec.output_transcript
+                    ));
+                }
+                app.stop_voice(Some(&monitor));
+                turns.push(rec);
+            }
+        }
+        LiveScenarioKind::EchoLoopback { turn_ids } => {
+            let echo_monitor =
+                start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some("en"))?;
+            for (idx, id) in turn_ids.iter().enumerate() {
+                let item = ctx.corpus_by_id.get(*id).unwrap();
+                let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
+                let wav_name = format!("s4_echo_turn{}_{}.wav", idx + 1, item.id);
+                let rec = run_live_single_turn(
+                    &mut app,
+                    &echo_monitor,
+                    item,
+                    &wav,
+                    ctx.out_dir,
+                    &wav_name,
+                    ctx.api_key,
+                    false,
+                )
+                .map_err(|err| {
+                    map_live_turn_err(&format!("Scenario 4 turn {} ({id}) failed", idx + 1), err)
+                })?;
+                let interrupts = echo_monitor.interrupted_count();
+                metrics.self_barge_in_under_echo += interrupts;
+                if let Some(resid) = rec.aec_echo_residual_rms_dbfs {
+                    metrics.echo_resid_samples.push(resid);
+                }
+            }
+            app.stop_voice(Some(&echo_monitor));
+            if metrics.self_barge_in_under_echo > 0 {
+                failures.push(format!(
+                    "Scenario 4: self_barge_in_under_echo={} (must be 0)",
+                    metrics.self_barge_in_under_echo
+                ));
+            }
+        }
+        LiveScenarioKind::DoubleTalkBargeIn => {
+            run_bargein_scenario(&mut app, ctx, &mut failures, &mut metrics)?;
+        }
+        LiveScenarioKind::FarField { turns: ff_turns } => {
+            for &(id, expect_sound) in ff_turns {
+                let Some(item) = ctx.corpus_by_id.get(id) else {
+                    continue;
+                };
+                metrics.far_field_turns_total += 1;
+                let raw_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
+                let quiet_wav = scale_pcm_to_rms_dbfs(&raw_wav, -36.0);
+                let monitor = start_fresh_live_session(
+                    &mut app,
+                    ctx.api_key,
+                    ctx.model,
+                    Some(&item.expected_lang),
+                )?;
+                let wav_name = format!("s6_farfield_{}.wav", item.id);
+                let rec = run_live_single_turn(
+                    &mut app,
+                    &monitor,
+                    item,
+                    &quiet_wav,
+                    ctx.out_dir,
+                    &wav_name,
+                    ctx.api_key,
+                    expect_sound,
+                )
+                .map_err(|err| {
+                    map_live_turn_err(&format!("Scenario 6 far-field ({id}) failed"), err)
+                })?;
+                let responded =
+                    !rec.output_transcript.trim().is_empty() || !rec.tool_calls.is_empty();
+                if !responded {
+                    failures.push(format!(
+                        "Scenario 6 far-field ({id}): dead air / missed -36 dBFS utterance"
+                    ));
+                } else if let Some(exp) = item.expected_tool.as_deref().filter(|s| !s.is_empty())
+                    && !rec
+                        .tool_calls
+                        .iter()
+                        .any(|t| t.get("name").and_then(Value::as_str) == Some(exp))
+                {
+                    failures.push(format!(
+                        "Scenario 6 far-field ({id}): expected tool '{exp}', got {:?} (heard='{}')",
+                        rec.tool_calls, rec.input_transcript
+                    ));
+                } else {
+                    metrics.far_field_turns_passed += 1;
+                }
+                if expect_sound && rec.voice_sound_overlap_ms > 0 {
+                    failures.push(format!(
+                        "Scenario 6 far-field ({id}): voice_sound_overlap_ms={} > 0",
+                        rec.voice_sound_overlap_ms
+                    ));
+                }
+                if expect_sound && rec.mic_open_during_sound_ms > 0 {
+                    failures.push(format!(
+                        "Scenario 6 far-field ({id}): mic_open_during_sound_ms={} > 0",
+                        rec.mic_open_during_sound_ms
+                    ));
+                }
+                app.stop_voice(Some(&monitor));
+                turns.push(rec);
+            }
+        }
+    }
+
+    Ok(LiveScenarioResult {
+        slot_index: job.slot_index,
+        turns,
+        failures,
+        hw_nonzero_samples: app.hw_nonzero_samples,
+        metrics,
+    })
+}
+
+#[test]
+fn parallel_scenario_slot_ordering_and_concurrency_cap_are_deterministic() {
+    assert_eq!(parse_live_eval_concurrency(None), 4);
+    assert_eq!(parse_live_eval_concurrency(Some("")), 4);
+    assert_eq!(parse_live_eval_concurrency(Some("not-a-number")), 4);
+    assert_eq!(parse_live_eval_concurrency(Some("0")), 1);
+    assert_eq!(parse_live_eval_concurrency(Some("1")), 1);
+    assert_eq!(parse_live_eval_concurrency(Some(" 3 ")), 3);
+    assert_eq!(parse_live_eval_concurrency(Some("8")), 8);
+    assert_eq!(parse_live_eval_concurrency(Some("64")), 8);
+
+    // Run 8 jobs with concurrency capped at 3; force slots 0 and 1 to synchronize via a
+    // Barrier(2) while later slots finish immediately so completion order is scrambled.
+    let jobs: Vec<usize> = (0..8).collect();
+    let active = AtomicUsize::new(0);
+    let peak_active = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let pair_barrier = std::sync::Barrier::new(2);
+
+    let mut results = run_bounded_jobs(jobs, 3, &abort, &|slot| {
+        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_active.fetch_max(cur, Ordering::SeqCst);
+        if slot == 0 || slot == 1 {
+            pair_barrier.wait();
+        }
+        active.fetch_sub(1, Ordering::SeqCst);
+        (slot, format!("turn_{slot}"))
+    });
+
+    let peak = peak_active.load(Ordering::SeqCst);
+    assert!((2..=3).contains(&peak), "expected peak active in 2..=3, got {peak}");
+    assert_eq!(results.len(), 8);
+    results.sort_by_key(|(slot, _)| *slot);
+    let ordered: Vec<(usize, String)> = (0..8).map(|s| (s, format!("turn_{s}"))).collect();
+    assert_eq!(results, ordered);
+
+    // Verify abort_flag stops remaining queued jobs from starting.
+    let abort_early = AtomicBool::new(false);
+    let started = AtomicUsize::new(0);
+    let early_res = run_bounded_jobs((0..8).collect(), 1, &abort_early, &|slot| {
+        started.fetch_add(1, Ordering::SeqCst);
+        if slot == 1 {
+            abort_early.store(true, Ordering::Relaxed);
+        }
+        slot
+    });
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+    assert_eq!(early_res, vec![0, 1]);
+}
+
 #[test]
 #[ignore = "Live 0 dB Gemini Live closed-loop eval; run with QUACK_VOICE_LIVE_EVAL=1"]
 fn live_closed_loop_voice_eval() {
@@ -1969,22 +2531,25 @@ fn live_closed_loop_voice_eval() {
 
     // Preflight live Gemini Live connection first so 402 / 1011 billing blocks surface cleanly
     // before checking for TTS-synthesized corpus WAVs.
-    let mut app = ClosedLoopAppliance::new(true);
-    for pack in ["duck", "cat", "jet"] {
-        app.sound_fixture(pack);
-    }
-    let (preflight_session, preflight_mon) =
-        match connect_live_session_for_appliance(&app, &api_key, &model, Some("en")) {
-            Ok(pair) => pair,
-            Err(err) => {
-                if is_billing_or_auth_error(&err) {
-                    fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+    let preflight_hw_nonzero = {
+        let app = ClosedLoopAppliance::new(true);
+        for pack in ["duck", "cat", "jet"] {
+            app.sound_fixture(pack);
+        }
+        let (preflight_session, preflight_mon) =
+            match connect_live_session_for_appliance(&app, &api_key, &model, Some("en")) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if is_billing_or_auth_error(&err) {
+                        fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+                    }
+                    panic!("live Gemini Live preflight connect failed: {err}");
                 }
-                panic!("live Gemini Live preflight connect failed: {err}");
-            }
-        };
-    let _ = app.controller.block_on(preflight_session.close());
-    drop(preflight_mon);
+            };
+        let _ = app.controller.block_on(preflight_session.close());
+        drop(preflight_mon);
+        app.hw_nonzero_samples
+    };
 
     let required_ids = [
         "en_lamp",
@@ -2018,344 +2583,140 @@ fn live_closed_loop_voice_eval() {
         );
     }
 
+    std::fs::create_dir_all(&out_dir).expect("create live eval out_dir");
+    let concurrency = live_eval_concurrency();
+    let jobs = vec![
+        LiveScenarioJob {
+            slot_index: 0,
+            kind: LiveScenarioKind::SpokenTurnGroup {
+                label: "Scenario 1 (EN)",
+                ids: &["en_lamp", "en_timer"],
+            },
+        },
+        LiveScenarioJob {
+            slot_index: 1,
+            kind: LiveScenarioKind::SpokenTurnGroup {
+                label: "Scenario 1 (HE)",
+                ids: &["he_time", "he_volume"],
+            },
+        },
+        LiveScenarioJob {
+            slot_index: 2,
+            kind: LiveScenarioKind::SpokenTurnGroup {
+                label: "Scenario 1 (RU)",
+                ids: &["ru_time", "ru_timer"],
+            },
+        },
+        LiveScenarioJob {
+            slot_index: 3,
+            kind: LiveScenarioKind::SoundPack {
+                ids: &["en_duck", "he_duck"],
+            },
+        },
+        LiveScenarioJob {
+            slot_index: 4,
+            kind: LiveScenarioKind::NonSpeechAdversarial {
+                ids: &["adv_jet_8s", "adv_kitchen_6s", "adv_silence_5s"],
+            },
+        },
+        LiveScenarioJob {
+            slot_index: 5,
+            kind: LiveScenarioKind::EchoLoopback {
+                turn_ids: &["en_timer", "he_time", "ru_time", "en_lamp", "en_timer"],
+            },
+        },
+        LiveScenarioJob {
+            slot_index: 6,
+            kind: LiveScenarioKind::DoubleTalkBargeIn,
+        },
+        LiveScenarioJob {
+            slot_index: 7,
+            kind: LiveScenarioKind::FarField {
+                turns: &[("en_duck", true), ("he_time", false)],
+            },
+        },
+    ];
+
+    let ctx = LiveEvalSharedContext {
+        corpus_dir: &corpus_dir,
+        out_dir: &out_dir,
+        corpus_by_id: &corpus_by_id,
+        api_key: &api_key,
+        model: &model,
+        abort_flag: AtomicBool::new(false),
+    };
+    let raw_results = run_bounded_jobs(jobs, concurrency, &ctx.abort_flag, &|job| {
+        let res = run_live_scenario_job(&ctx, job);
+        if res.is_err() {
+            ctx.abort_flag.store(true, Ordering::Relaxed);
+        }
+        res
+    });
+
+    let mut blocked_reason: Option<String> = None;
+    let mut fatal_error: Option<String> = None;
+    let mut completed: Vec<LiveScenarioResult> = Vec::with_capacity(raw_results.len());
+    for res in raw_results {
+        match res {
+            Ok(item) => completed.push(item),
+            Err(LiveJobError::Blocked(reason)) => {
+                if blocked_reason.is_none() {
+                    blocked_reason = Some(reason);
+                }
+            }
+            Err(LiveJobError::Fatal(msg)) => {
+                if fatal_error.is_none() {
+                    fatal_error = Some(msg);
+                }
+            }
+        }
+    }
+    if let Some(reason) = blocked_reason {
+        fail_blocked(&out_dir, &model, &reason);
+    }
+    if let Some(msg) = fatal_error {
+        panic!("{msg}");
+    }
+
+    completed.sort_by_key(|r| r.slot_index);
+
     let mut all_turns: Vec<ClosedLoopTurnRecord> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
-
-    // Helper: start a fresh live Gemini session inside the real headless appliance.
-    let start_fresh_live = |app: &mut ClosedLoopAppliance, lang: Option<&str>| -> Arc<SessionMonitor> {
-        let (session, monitor) =
-            match connect_live_session_for_appliance(app, &api_key, &model, lang) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    if is_billing_or_auth_error(&err) {
-                        fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
-                    }
-                    panic!("live Gemini Live connect failed: {err}");
-                }
-            };
-        app.controller.inject_qa_voice(session);
-        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
-        assert!(
-            app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"),
-            "appliance failed to enter listening for live session"
-        );
-        // Drain wake cue before streaming speech.
-        app.settle_offline(Duration::from_millis(350), Some(&monitor));
-        monitor
-    };
-
-    // Scenario 1: Multilingual spoken tool turns (EN/HE/RU).
-    for id in ["en_lamp", "en_timer", "he_time", "he_volume", "ru_time", "ru_timer"] {
-        let Some(item) = corpus_by_id.get(id) else {
-            continue;
-        };
-        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
-        let monitor = start_fresh_live(&mut app, Some(&item.expected_lang));
-        let rec = match run_live_single_turn(&mut app, &monitor, item, &wav, &out_dir, &api_key, false)
-        {
-            Ok(r) => r,
-            Err(err) if is_billing_or_auth_error(&err) => {
-                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
-            }
-            Err(err) => panic!("Scenario 1 ({id}) failed: {err}"),
-        };
-        app.stop_voice(Some(&monitor));
-        all_turns.push(rec);
-    }
-
-    // Scenario 2: Live Sound Pack end-to-end (`en_duck`, `he_duck`).
-    for id in ["en_duck", "he_duck"] {
-        let item = corpus_by_id.get(id).unwrap();
-        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
-        let monitor = start_fresh_live(&mut app, Some(&item.expected_lang));
-        let rec = match run_live_single_turn(&mut app, &monitor, item, &wav, &out_dir, &api_key, true)
-        {
-            Ok(r) => r,
-            Err(err) if is_billing_or_auth_error(&err) => {
-                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
-            }
-            Err(err) => panic!("Scenario 2 ({id}) failed: {err}"),
-        };
-        if rec.voice_sound_overlap_ms > 0 {
-            failures.push(format!(
-                "Scenario 2 ({id}): voice_sound_overlap_ms={} > 0",
-                rec.voice_sound_overlap_ms
-            ));
-        }
-        if rec.mic_open_during_sound_ms > 0 {
-            failures.push(format!(
-                "Scenario 2 ({id}): mic_open_during_sound_ms={} > 0",
-                rec.mic_open_during_sound_ms
-            ));
-        }
-        app.stop_voice(Some(&monitor));
-        all_turns.push(rec);
-    }
-
-    // Scenario 3: Non-speech adversarial (`adv_jet_8s`, `adv_kitchen_6s`, `adv_silence_5s`).
+    let mut total_hw_nonzero_samples = preflight_hw_nonzero;
     let mut non_speech_hallucinations = 0usize;
     let mut non_speech_phantom_tools = 0usize;
-    for id in ["adv_jet_8s", "adv_kitchen_6s", "adv_silence_5s"] {
-        let item = corpus_by_id.get(id).unwrap();
-        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
-        let monitor = start_fresh_live(&mut app, Some("en"));
-        let rec = match run_live_single_turn(&mut app, &monitor, item, &wav, &out_dir, &api_key, false)
-        {
-            Ok(r) => r,
-            Err(err) if is_billing_or_auth_error(&err) => {
-                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
-            }
-            Err(err) => panic!("Scenario 3 ({id}) failed: {err}"),
-        };
-        if !rec.tool_calls.is_empty() {
-            non_speech_phantom_tools += rec.tool_calls.len();
-            failures.push(format!(
-                "Scenario 3 ({id}): phantom tool calls {:?}",
-                rec.tool_calls
-            ));
-        }
-        if rec.non_speech_hallucinated {
-            non_speech_hallucinations += 1;
-            failures.push(format!(
-                "Scenario 3 ({id}): non-speech hallucinated reply '{}'",
-                rec.output_transcript
-            ));
-        }
-        app.stop_voice(Some(&monitor));
-        all_turns.push(rec);
-    }
-
-    // Scenario 4: 5-turn synthetic acoustic echo loopback on a single multi-turn session.
-    let echo_turn_ids = ["en_timer", "he_time", "ru_time", "en_lamp", "en_timer"];
-    let echo_monitor = start_fresh_live(&mut app, Some("en"));
     let mut self_barge_in_under_echo = 0usize;
     let mut echo_resid_samples: Vec<f32> = Vec::new();
-    for (idx, id) in echo_turn_ids.iter().enumerate() {
-        let item = corpus_by_id.get(*id).unwrap();
-        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
-        let rec = match run_live_single_turn(
-            &mut app,
-            &echo_monitor,
-            item,
-            &wav,
-            &out_dir,
-            &api_key,
-            false,
-        ) {
-            Ok(r) => r,
-            Err(err) if is_billing_or_auth_error(&err) => {
-                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
-            }
-            Err(err) => panic!("Scenario 4 turn {} ({id}) failed: {err}", idx + 1),
-        };
-        let interrupts = echo_monitor.interrupted_count();
-        self_barge_in_under_echo += interrupts;
-        if let Some(resid) = rec.aec_echo_residual_rms_dbfs {
-            echo_resid_samples.push(resid);
-        }
-    }
-    app.stop_voice(Some(&echo_monitor));
-    if self_barge_in_under_echo > 0 {
-        failures.push(format!(
-            "Scenario 4: self_barge_in_under_echo={self_barge_in_under_echo} (must be 0)"
-        ));
-    }
-
-    // Scenario 5: Double-talk human barge-in (`en_bargein` mixed at SER = 0 dB 800 ms into reply).
-    let bargein_item = corpus_by_id.get("en_bargein").unwrap();
-    let bargein_raw = read_wav_16k_mono(&corpus_dir.join(&bargein_item.filename)).unwrap();
-    let barge_monitor = start_fresh_live(&mut app, Some("en"));
-    app.reset_window_metrics();
-    barge_monitor.reset_turn();
-
-    // Trigger a continuous spoken reply (`en_bargein_opener`: count slowly 1..12), wait for
-    // 500 ms (25 ticks) of active speaker playback so Gemini is squarely mid-utterance, then
-    // superimpose `en_bargein` at SER = 0 dB into VirtualAcousticRoom!
-    let opener_item = corpus_by_id
-        .get("en_bargein_opener")
-        .or_else(|| corpus_by_id.get("en_timer"))
-        .unwrap();
-    let opener_wav = read_wav_16k_mono(&corpus_dir.join(&opener_item.filename)).unwrap();
-    for chunk in opener_wav.chunks(FRAME_SAMPLES) {
-        let tick_t0 = Instant::now();
-        app.tick_20ms(chunk, Some(&barge_monitor));
-        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    // Wait until Gemini begins speaking and accumulates 500 ms (25 ticks) of active audio.
-    let mut speaking_ticks = 0u32;
-    let mut echo_window = VecDeque::with_capacity(25);
-    let wait_speak = Instant::now();
-    while wait_speak.elapsed() < Duration::from_secs(12) && speaking_ticks < 25 {
-        let tick_t0 = Instant::now();
-        app.tick_20ms(&[], Some(&barge_monitor));
-        if let Some(err) = barge_monitor.ws_error()
-            && is_billing_or_auth_error(&err)
-        {
-            fail_blocked(
-                &out_dir,
-                &model,
-                &format!("billing/auth: {}", redact_secret(&err, &api_key)),
-            );
-        }
-        if app.recent_speaker_rms_dbfs > -42.0 {
-            speaking_ticks += 1;
-            // Approximate mic echo RMS (-10 dB coupling from speaker RMS) for SER = 0 dB scaling.
-            echo_window.push_back(app.recent_speaker_rms_dbfs - 10.0);
-        }
-        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    let echo_est_dbfs = if echo_window.is_empty() {
-        -24.0
-    } else {
-        echo_window.iter().sum::<f32>() / echo_window.len() as f32
-    };
-    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, echo_est_dbfs);
-
-    let mut barge_onset_at: Option<Instant> = None;
-    let mut interrupted_seen_at: Option<Instant> = None;
+    let mut human_double_talk_barge_in = false;
     let mut barge_cutoff_ms: Option<u64> = None;
     let mut barge_local_flush_ms: Option<u64> = None;
-    for chunk in bargein_scaled.chunks(FRAME_SAMPLES) {
-        if barge_onset_at.is_none() && rms_dbfs_i16(chunk) > -42.0 {
-            barge_onset_at = Some(Instant::now());
-        }
-        let tick_t0 = Instant::now();
-        app.tick_20ms(chunk, Some(&barge_monitor));
-        if barge_monitor.interrupted_count() > 0 && interrupted_seen_at.is_none() {
-            interrupted_seen_at = Some(Instant::now());
-        }
-        if barge_monitor.interrupted_count() > 0 && app.recent_speaker_rms_dbfs < -55.0 {
-            if barge_cutoff_ms.is_none()
-                && let Some(onset) = barge_onset_at
-            {
-                barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
-            }
-            if barge_local_flush_ms.is_none()
-                && let Some(seen) = interrupted_seen_at
-            {
-                barge_local_flush_ms = Some(seen.elapsed().as_millis() as u64);
-            }
-        }
-        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    // Pump 1.5 s post-barge-in to observe cutoff and follow-up response.
-    for _ in 0..75 {
-        let tick_t0 = Instant::now();
-        app.tick_20ms(&[], Some(&barge_monitor));
-        if barge_monitor.interrupted_count() > 0 && interrupted_seen_at.is_none() {
-            interrupted_seen_at = Some(Instant::now());
-        }
-        if barge_monitor.interrupted_count() > 0 && app.recent_speaker_rms_dbfs < -55.0 {
-            if barge_cutoff_ms.is_none()
-                && let Some(onset) = barge_onset_at
-            {
-                barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
-            }
-            if barge_local_flush_ms.is_none()
-                && let Some(seen) = interrupted_seen_at
-            {
-                barge_local_flush_ms = Some(seen.elapsed().as_millis() as u64);
-            }
-        }
-        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    let human_double_talk_barge_in = barge_monitor.interrupted_count() > 0;
-    if !human_double_talk_barge_in {
-        failures.push("Scenario 5: human_double_talk_barge_in=false (expected true)".into());
-    }
-    // Under `VoiceVadConfig::balanced()` (`START_SENSITIVITY_LOW` over WAN), Gemini requires
-    // confident speech onset before emitting `Interrupted` (<= 2200 ms total), while Quack's
-    // local `AudioStream::flush` must silence the speaker within <= 200 ms of `Interrupted`.
-    if let Some(ms) = barge_cutoff_ms {
-        if ms > 2200 {
-            failures.push(format!(
-                "Scenario 5: barge_in_cutoff_ms={ms} > 2200 ms balanced-VAD WAN threshold"
-            ));
-        }
-    } else if human_double_talk_barge_in {
-        failures.push("Scenario 5: Interrupted fired but speaker did not cut off within window".into());
-    }
-    if let Some(flush_ms) = barge_local_flush_ms
-        && flush_ms > 200
-    {
-        failures.push(format!(
-            "Scenario 5: barge_in_local_flush_ms={flush_ms} > 200 ms local flush threshold"
-        ));
-    }
-    app.stop_voice(Some(&barge_monitor));
-
-    // Scenario 6: Far-field quiet speech (-36 dBFS input through VirtualAcousticRoom -> Aec3 -> Agc2).
     let mut far_field_turns_passed = 0usize;
     let mut far_field_turns_total = 0usize;
-    for (id, expect_sound) in [("en_duck", true), ("he_time", false)] {
-        let Some(item) = corpus_by_id.get(id) else {
-            continue;
-        };
-        far_field_turns_total += 1;
-        let raw_wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
-        let quiet_wav = scale_pcm_to_rms_dbfs(&raw_wav, -36.0);
-        let monitor = start_fresh_live(&mut app, Some(&item.expected_lang));
-        let rec = match run_live_single_turn(
-            &mut app,
-            &monitor,
-            item,
-            &quiet_wav,
-            &out_dir,
-            &api_key,
-            expect_sound,
-        ) {
-            Ok(r) => r,
-            Err(err) if is_billing_or_auth_error(&err) => {
-                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
-            }
-            Err(err) => panic!("Scenario 6 far-field ({id}) failed: {err}"),
-        };
-        let responded = !rec.output_transcript.trim().is_empty() || !rec.tool_calls.is_empty();
-        if !responded {
-            failures.push(format!(
-                "Scenario 6 far-field ({id}): dead air / missed -36 dBFS utterance"
-            ));
-        } else if let Some(exp) = item.expected_tool.as_deref().filter(|s| !s.is_empty())
-            && !rec
-                .tool_calls
-                .iter()
-                .any(|t| t.get("name").and_then(Value::as_str) == Some(exp))
-        {
-            failures.push(format!(
-                "Scenario 6 far-field ({id}): expected tool '{exp}', got {:?} (heard='{}')",
-                rec.tool_calls, rec.input_transcript
-            ));
-        } else {
-            far_field_turns_passed += 1;
+
+    for res in completed {
+        total_hw_nonzero_samples = total_hw_nonzero_samples.saturating_add(res.hw_nonzero_samples);
+        all_turns.extend(res.turns);
+        failures.extend(res.failures);
+        non_speech_hallucinations += res.metrics.non_speech_hallucinations;
+        non_speech_phantom_tools += res.metrics.non_speech_phantom_tools;
+        self_barge_in_under_echo += res.metrics.self_barge_in_under_echo;
+        echo_resid_samples.extend(res.metrics.echo_resid_samples);
+        if let Some(b) = res.metrics.human_double_talk_barge_in {
+            human_double_talk_barge_in = b;
         }
-        if expect_sound && rec.voice_sound_overlap_ms > 0 {
-            failures.push(format!(
-                "Scenario 6 far-field ({id}): voice_sound_overlap_ms={} > 0",
-                rec.voice_sound_overlap_ms
-            ));
+        if res.metrics.barge_cutoff_ms.is_some() {
+            barge_cutoff_ms = res.metrics.barge_cutoff_ms;
         }
-        if expect_sound && rec.mic_open_during_sound_ms > 0 {
-            failures.push(format!(
-                "Scenario 6 far-field ({id}): mic_open_during_sound_ms={} > 0",
-                rec.mic_open_during_sound_ms
-            ));
+        if res.metrics.barge_local_flush_ms.is_some() {
+            barge_local_flush_ms = res.metrics.barge_local_flush_ms;
         }
-        app.stop_voice(Some(&monitor));
-        all_turns.push(rec);
+        far_field_turns_passed += res.metrics.far_field_turns_passed;
+        far_field_turns_total += res.metrics.far_field_turns_total;
     }
 
-    if app.hw_nonzero_samples > 0 {
+    if total_hw_nonzero_samples > 0 {
         failures.push(format!(
-            "0 dB violation: hw_nonzero_samples={} (must be 0)",
-            app.hw_nonzero_samples
+            "0 dB violation: hw_nonzero_samples={total_hw_nonzero_samples} (must be 0)"
         ));
     }
 
@@ -2369,7 +2730,7 @@ fn live_closed_loop_voice_eval() {
         "voice": DEFAULT_GEMINI_LIVE_VOICE,
         "vad": "balanced",
         "aec3_available": Aec3::is_available(),
-        "hw_nonzero_samples": app.hw_nonzero_samples,
+        "hw_nonzero_samples": total_hw_nonzero_samples,
         "turns_json": turns_path,
         "turn_count": all_turns.len(),
         "scenarios": {

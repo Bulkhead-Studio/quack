@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+
+[package]
+name = "quack-ui"
+description = "Compiled Slint UI component tree for Project Quack (isolated crate so Rust-only edits never recompile generated Slint code)"
+version = "0.3.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+qa = []
+
+[dependencies]
+slint = { version = "1.18.1", default-features = false, features = ["compat-1-18", "std", "renderer-software"] }
+
+[build-dependencies]
+slint-build = "1.18"

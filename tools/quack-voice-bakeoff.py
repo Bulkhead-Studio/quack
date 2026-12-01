@@ -30,6 +30,7 @@ import argparse
 from array import array
 import asyncio
 import base64
+import concurrent.futures
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -46,6 +47,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -1940,7 +1942,9 @@ def _gemini_generate_json(
             parsed = json.loads(text)
             if cache_path is not None:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cache_path.with_suffix(".json.tmp")
+                tmp = cache_path.with_name(
+                    f"{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
                 tmp.write_text(
                     json.dumps(parsed, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
@@ -2500,8 +2504,7 @@ def score_directory(
     turns = _load_turns_metadata(target_dir)
     key = api_key if api_key is not None else load_gemini_api_key()
 
-    scored_turns: list[dict[str, Any]] = []
-    for t in turns:
+    def _score_one(t: dict[str, Any]) -> dict[str, Any]:
         wav_path = Path(t["_resolved_wav"])
         dsp = analyze_wav_dsp(wav_path)
         needs_llm = (
@@ -2524,7 +2527,21 @@ def score_directory(
         clean_turn = {k: v for k, v in t.items() if not k.startswith("_")}
         clean_turn["dsp"] = dsp
         clean_turn["judge"] = judge
-        scored_turns.append(clean_turn)
+        return clean_turn
+
+    raw_conc = os.environ.get("QUACK_C1_JUDGE_CONCURRENCY", "6").strip()
+    try:
+        max_workers = max(1, min(8, int(raw_conc)))
+    except ValueError:
+        max_workers = 6
+
+    if len(turns) <= 1 or max_workers == 1:
+        scored_turns = [_score_one(t) for t in turns]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(max_workers, len(turns))
+        ) as executor:
+            scored_turns = list(executor.map(_score_one, turns))
 
     report_path = target_dir / "c1-scores.json"
     repro = f"python3 tools/quack-voice-bakeoff.py --score-dir {shlex.quote(str(target_dir))} --json"

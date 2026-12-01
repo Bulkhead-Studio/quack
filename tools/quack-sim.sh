@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+BUILDER_IMAGE=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
 CONTAINER=${QUACK_SIM_CONTAINER:-quack-sim}
 PORT=${QUACK_SIM_PORT:-18765}
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
-TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target-sim"}}
+# Build Once: share the unified ARM64 target cache (overridable via QUACK_SIM_TARGET_CACHE).
+TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}}
+SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
+WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
+SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}
+BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
 
 usage() {
     cat <<'EOF'
 Usage:
-  ./tools/quack-sim.sh build
-  ./tools/quack-sim.sh start [--port PORT] [--ipc-dir DIR] [--skip-build]
+  ./tools/quack-sim.sh build [--profile release-canary|release]
+  ./tools/quack-sim.sh start [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH] [--profile PROFILE]
   ./tools/quack-sim.sh stop
   ./tools/quack-sim.sh status
-  ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--keep-alive]
+  ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH]
+                          [--profile release-canary|release] [--shards N] [--keep-alive]
                           [--feature-seed N ...] [--feature-negative-control]
 EOF
 }
@@ -30,13 +39,26 @@ shift || true
 out_dir=/tmp/quack-sim-e2e
 keep_alive=false
 skip_build=false
+explicit_binary=
+explicit_port=false
+shards=${QUACK_SIM_SHARDS:-}
 qa_args=()
 while (( $# > 0 )); do
     case "$1" in
-        --port) PORT=$2; shift 2 ;;
+        --port) PORT=$2; explicit_port=true; shift 2 ;;
         --out) out_dir=$2; shift 2 ;;
         --ipc-dir) IPC_DIR=$2; shift 2 ;;
         --skip-build) skip_build=true; shift ;;
+        --binary) explicit_binary=$2; skip_build=true; shift 2 ;;
+        --profile)
+            case "$2" in
+                canary|release-canary) SIM_PROFILE=release-canary ;;
+                release) SIM_PROFILE=release ;;
+                *) printf 'Unknown --profile %s (expected release-canary or release)\n' "$2" >&2; exit 2 ;;
+            esac
+            shift 2
+            ;;
+        --shards) shards=$2; shift 2 ;;
         --keep-alive) keep_alive=true; shift ;;
         --feature-seed) qa_args+=("$1" "$2"); shift 2 ;;
         --feature-negative-control) qa_args+=("$1"); shift ;;
@@ -45,47 +67,128 @@ while (( $# > 0 )); do
     esac
 done
 
+# Default to 4 parallel shards on full `e2e` unless single-container flags were passed.
+if [[ -z "$shards" ]]; then
+    if [[ "$cmd" == "e2e" ]] && ! "$keep_alive" && ! "$explicit_port" && (( ${#qa_args[@]} == 0 )); then
+        shards=4
+    else
+        shards=1
+    fi
+fi
+if ! [[ "$shards" =~ ^[1-4]$ ]]; then
+    printf '--shards must be an integer between 1 and 4 (got %q)\n' "$shards" >&2
+    exit 2
+fi
+
+resolve_tflm_mount() {
+    TFLM_MOUNT=()
+    if [[ ! -f "$PWD/crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
+        local git_common primary_tp
+        git_common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+        if [[ -n "$git_common" ]]; then
+            primary_tp=$(dirname "$git_common")/crates/wakeword/third_party
+            if [[ -f "$primary_tp/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
+                mkdir -p "$PWD/crates/wakeword/third_party"
+                TFLM_MOUNT=(-v "$primary_tp:/work/crates/wakeword/third_party:ro")
+            fi
+        fi
+    fi
+}
+
+resolved_host_binary() {
+    if [[ -n "$explicit_binary" ]]; then
+        realpath -e -- "$explicit_binary"
+    else
+        printf '%s/%s/quack' "$TARGET_CACHE" "$SIM_PROFILE"
+    fi
+}
+
 build_sim() {
-    mkdir -p "$CARGO_CACHE" "$TARGET_CACHE"
+    mkdir -p "$CARGO_CACHE" "$TARGET_CACHE" "$SCCACHE_CACHE" "$WEBRTC_CACHE"
+    resolve_tflm_mount
+    local board_rustflags=${QUACK_BOARD_RUSTFLAGS:-}
+    if [[ -z "$board_rustflags" && -f os/boards/thinksmart-view/board.env ]]; then
+        board_rustflags=$(
+            set -a
+            # shellcheck disable=SC1091
+            source os/boards/thinksmart-view/board.env
+            printf '%s' "${CARGO_TARGET_RUSTFLAGS:-}"
+        )
+    fi
     docker run --rm -i --platform linux/arm64 \
-        -v "$PWD:/work:ro" -v "$CARGO_CACHE:/cargo" -v "$TARGET_CACHE:/target" -w /work \
+        -v "$PWD:/work:ro" \
+        -v "$CARGO_CACHE:/cargo" \
+        -v "$TARGET_CACHE:/target" \
+        -v "$SCCACHE_CACHE:/sccache" \
+        -v "$WEBRTC_CACHE:/webrtc-cache" \
+        "${TFLM_MOUNT[@]}" \
+        -w /work \
         -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
-        -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-12}" \
-        -e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-        quack-gate2-builder:trixie bash -se <<'BUILDER'
+        -e SCCACHE_DIR=/sccache \
+        -e "CARGO_BUILD_JOBS=$BUILD_JOBS" \
+        -e "QUACK_NO_SCCACHE=$NO_SCCACHE" \
+        -e "QUACK_SIM_PROFILE=$SIM_PROFILE" \
+        -e "QUACK_BOARD_RUSTFLAGS=$board_rustflags" \
+        -e "OWNER=$(id -u):$(id -g)" \
+        "$BUILDER_IMAGE" bash -se <<'BUILDER'
 set -euo pipefail
-if command -v ld.lld >/dev/null; then
+wap_lib="/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1"
+if [[ ! -f "$wap_lib" ]]; then
+    WEBRTC_WORK_DIR=/webrtc-cache/work WEBRTC_PREFIX=/webrtc-cache/prefix \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
+        bash /work/crates/audio/tools/build-webrtc-aarch64.sh
+    chown -R "$OWNER" /webrtc-cache || true
+fi
+export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
+export CXXFLAGS="-I/webrtc-cache/prefix/include"
+export BINDGEN_EXTRA_CLANG_ARGS="-I/webrtc-cache/prefix/include"
+if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
+    export RUSTC_WRAPPER=sccache
+fi
+if [[ -n "${QUACK_BOARD_RUSTFLAGS:-}" ]]; then
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${QUACK_BOARD_RUSTFLAGS}"
+fi
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,\$ORIGIN"
+if command -v mold >/dev/null; then
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
+elif command -v ld.lld >/dev/null; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
 fi
-cargo build --locked --release -j "${CARGO_BUILD_JOBS:-12}" -p quack -p quack-agent \
+# Build Once: exact ARM64 device feature set (fbdev,gpu,webrtc-system,qa); headless mode is
+# selected at runtime via sim.toml so the tested bytes match what flashes to ThinkSmart units.
+cargo build --locked --profile "${QUACK_SIM_PROFILE:-release-canary}" \
+    -j "${CARGO_BUILD_JOBS:-8}" -p quack -p quack-agent \
     --bin quack --bin quackctl --no-default-features \
-    --features quack/fbdev,quack/qa
+    --features quack/fbdev,quack/gpu,quack/webrtc-system,quack/qa
 BUILDER
 }
 
-stop_sim() {
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+stop_container() {
+    docker rm -f "$1" >/dev/null 2>&1 || true
 }
 
-start_sim() {
-    if ! "$skip_build"; then
-        build_sim
-    fi
-    if [[ ! -x "$TARGET_CACHE/release/quack" ]]; then
-        printf 'Missing simulator binary at %s/release/quack\n' "$TARGET_CACHE" >&2
+stop_sim() {
+    stop_container "$CONTAINER"
+    for s in 1 2 3 4; do
+        stop_container "${CONTAINER}-s${s}"
+    done
+}
+
+start_one_container() {
+    local cname=$1
+    local cport=$2
+    local cipc=$3
+    local host_bin=$4
+
+    stop_container "$cname"
+
+    if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(s.connect_ex(("127.0.0.1", int(sys.argv[1]))))' "$cport"; then
+        printf 'MCP port %s is already in use\n' "$cport" >&2
         exit 1
     fi
-    stop_sim
 
-    # Do not let a different process on the host satisfy our readiness probe.
-    # Host networking is required by the media fixture, so the port is shared.
-    if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(s.connect_ex(("127.0.0.1", int(sys.argv[1]))))' "$PORT"; then
-        printf 'MCP port %s is already in use\n' "$PORT" >&2
-        exit 1
-    fi
-
-    install -d -m 0700 "$IPC_DIR" "$IPC_DIR/airplay"
-    rm -f "$IPC_DIR/airplay/video.sock"
+    install -d -m 0700 "$cipc" "$cipc/airplay"
+    rm -f "$cipc/airplay/video.sock"
 
     local character_mount=()
     if [[ -n "$SIM_CHARACTERS" ]]; then
@@ -96,6 +199,13 @@ start_sim() {
         character_mount=(-v "$(realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
     fi
 
+    local webrtc_mount=()
+    local webrtc_env=()
+    if [[ -d "$WEBRTC_CACHE/prefix/lib" ]]; then
+        webrtc_mount=(-v "$WEBRTC_CACHE:/webrtc-cache:ro")
+        webrtc_env=(-e "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib")
+    fi
+
     # Headless simulator inside Docker: NO /dev/snd and NO X11/Wayland sockets mounted -> physically 0 dB.
     local sim_script
     sim_script=$(cat <<'SIM'
@@ -104,8 +214,6 @@ mkdir -p /tmp/sim-state/packs /tmp/sim-state/screenshots /tmp/sim-chars /tmp/sim
 echo 650 > /tmp/sim-backlight/brightness
 echo 4095 > /tmp/sim-backlight/max_brightness
 cp -r /work/characters/alfred /tmp/sim-chars/alfred
-# Synthetic cast covers calibrated heights, the four pinned members plus two arrivals,
-# and portrait library overflow. Share the read-only reference art among the cloned kits.
 for extra in atlas nova pip bark ember wren; do
     mkdir "/tmp/sim-chars/$extra"
     for asset in /work/characters/alfred/*; do
@@ -130,10 +238,9 @@ for pack in /sim-character-fixtures/*; do
         cp -r "$pack" /tmp/sim-chars/
     fi
 done
-# Prepare writable copies only. Synthetic aliases deliberately exercise PNG fallback.
 for pack in /tmp/sim-chars/*; do
     if [[ ! -L "$pack/poses" ]]; then
-        /target/release/quack prepare-stage "$pack"
+        /sim-bin/quack prepare-stage "$pack"
     fi
 done
 
@@ -208,26 +315,35 @@ pip = 105
 bark = 45
 TOML
 
-exec /target/release/quack --config /tmp/sim.toml
+exec /sim-bin/quack --config /tmp/sim.toml
 SIM
 )
-    docker run -d --name "$CONTAINER" --platform linux/arm64 \
+    docker run -d --name "$cname" --platform linux/arm64 \
         --network host \
         --env-file <(sed -En 's/^Environment=((MALLOC_ARENA_MAX|MALLOC_MMAP_THRESHOLD_)=[0-9]+)$/\1/p' packaging/quack.service) \
-        -v "$PWD:/work:ro" -v "$TARGET_CACHE:/target:ro" -v "$IPC_DIR:$IPC_DIR" \
+        -v "$PWD:/work:ro" \
+        -v "$host_bin:/sim-bin/quack:ro" \
+        -v "$cipc:$cipc" \
+        "${webrtc_mount[@]}" \
         "${character_mount[@]}" -w /work \
+        "${webrtc_env[@]}" \
         -e QUACK_QA_FIXTURES=1 \
         -e QUACK_REPO_ROOT=/work \
-        -e QUACK_SIM_PORT="$PORT" \
-        -e QUACK_SIM_IPC_DIR="$IPC_DIR" \
-        quack-gate2-builder:trixie bash -c "$sim_script" >/dev/null
+        -e QUACK_SIM_PORT="$cport" \
+        -e QUACK_SIM_IPC_DIR="$cipc" \
+        "$BUILDER_IMAGE" bash -c "$sim_script" >/dev/null
+}
 
+wait_one_container() {
+    local cname=$1
+    local cport=$2
+    local cipc=$3
     local ready=false
-    for ((i = 0; i < 40; i++)); do
+    for ((i = 0; i < 60; i++)); do
         local snapshot
         snapshot=$(curl -fsS --max-time 2 -H 'Content-Type: application/json' \
             --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa.snapshot","arguments":{}}}' \
-            "http://127.0.0.1:${PORT}/mcp" 2>/dev/null) || snapshot=
+            "http://127.0.0.1:${cport}/mcp" 2>/dev/null) || snapshot=
         if [[ -n "$snapshot" ]] && python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; assert not r["isError"] and isinstance(r["structuredContent"]["page"], str)' <<<"$snapshot" 2>/dev/null; then
             ready=true
             break
@@ -235,12 +351,105 @@ SIM
         sleep 0.2
     done
     if ! "$ready"; then
-        docker logs "$CONTAINER" >&2 || true
-        stop_sim
-        printf 'Headless simulator failed to start MCP on 127.0.0.1:%s\n' "$PORT" >&2
+        docker logs "$cname" >&2 || true
+        stop_container "$cname"
+        printf 'Headless simulator %s failed to start MCP on 127.0.0.1:%s\n' "$cname" "$cport" >&2
         exit 1
     fi
-    printf 'Headless simulator running (0 dB silent) at http://127.0.0.1:%s/mcp (IPC: %s)\n' "$PORT" "$IPC_DIR"
+    printf 'Headless simulator %s running (0 dB silent) at http://127.0.0.1:%s/mcp (IPC: %s)\n' "$cname" "$cport" "$cipc"
+}
+
+start_sim() {
+    if ! "$skip_build"; then
+        build_sim
+    fi
+    local host_bin
+    host_bin=$(resolved_host_binary)
+    if [[ ! -x "$host_bin" ]]; then
+        printf 'Missing simulator binary at %s\n' "$host_bin" >&2
+        exit 1
+    fi
+    start_one_container "$CONTAINER" "$PORT" "$IPC_DIR" "$host_bin"
+    wait_one_container "$CONTAINER" "$PORT" "$IPC_DIR"
+}
+
+write_attestation() {
+    local host_bin=$1
+    python3 - "$PWD" "$out_dir" "$host_bin" "$shards" "$SIM_PROFILE" <<'ATTEST'
+import datetime, fnmatch, hashlib, json, subprocess, sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+host_bin = Path(sys.argv[3])
+shards = int(sys.argv[4])
+profile = sys.argv[5]
+
+report_path = out_dir / "report.json"
+if not report_path.is_file():
+    sys.exit(0)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+dirty = bool(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip())
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def compute_assets_sha256(root: Path) -> str:
+    entries: list[tuple[str, Path]] = []
+    for p in sorted((root / "locales").glob("*.toml")):
+        if p.is_file():
+            entries.append((p.relative_to(root).as_posix(), p))
+    stop_src = root / "wakewords" / "en"
+    if not stop_src.exists():
+        stop_src = root / "characters" / "alfred" / "stopword"
+    for name in ("stop.json", "stop.tflite", "LICENSE-stop"):
+        p = stop_src / name
+        if p.is_file():
+            entries.append((f"stopwords/{name}", p))
+    skip_dirs = {"art", "__pycache__"}
+    skip_names = {"dnd.png", "music.png", ".DS_Store"}
+    for kit in ("alfred", "bramble", "truffle", "tumble"):
+        kdir = root / "characters" / kit
+        if not kdir.is_dir():
+            continue
+        for p in sorted(kdir.rglob("*")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(kdir)
+            if any(part in skip_dirs for part in rel.parts):
+                continue
+            if p.name in skip_names or p.name.endswith(".bak") or fnmatch.fnmatch(p.name, "persona.*.md"):
+                continue
+            entries.append((f"characters/{kit}/{rel.as_posix()}", p))
+    entries.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    for rel_posix, fpath in entries:
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\0")
+        h.update(sha256_file(fpath).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+attest = {
+    "git_head": head,
+    "git_dirty": dirty,
+    "quack_bin_sha256": sha256_file(host_bin),
+    "assets_sha256": compute_assets_sha256(repo),
+    "profile": profile,
+    "shards": shards,
+    "report_sha256": sha256_file(report_path),
+    "ok": bool(report.get("ok") is True and not report.get("failures")),
+    "unit01": bool(report.get("unit01")),
+    "audible": bool(report.get("audible")),
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
+(out_dir / "sim-attestation.json").write_text(json.dumps(attest, indent=2) + "\n", encoding="utf-8")
+ATTEST
 }
 
 case "$cmd" in
@@ -255,47 +464,114 @@ case "$cmd" in
         printf 'Stopped %s\n' "$CONTAINER"
         ;;
     status)
-        docker ps --filter "name=^/${CONTAINER}$"
+        docker ps --filter "name=^/${CONTAINER}"
         ;;
     e2e)
-        start_sim
-        if ! "$keep_alive"; then
-            cleanup_sim() {
-                local rc=$?
-                if (( rc != 0 )); then
-                    printf 'Simulator diagnostics (exit %s):\n' "$rc" >&2
-                    docker logs "$CONTAINER" >&2 || true
-                fi
-                stop_sim
-                return "$rc"
-            }
-            trap cleanup_sim EXIT
+        if ! "$skip_build"; then
+            build_sim
+        fi
+        host_bin=$(resolved_host_binary)
+        if [[ ! -x "$host_bin" ]]; then
+            printf 'Missing simulator binary at %s\n' "$host_bin" >&2
+            exit 1
         fi
         rm -f "$out_dir/sim-attestation.json"
-        ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR" \
-            --presence-fixture "${qa_args[@]}"
-        python3 - "$PWD" "$out_dir" <<'ATTEST'
-import datetime, hashlib, json, subprocess, sys
-from pathlib import Path
 
-repo, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
-report_path = out_dir / "report.json"
-if not report_path.is_file():
-    sys.exit(0)
-report = json.loads(report_path.read_text(encoding="utf-8"))
-head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-dirty = bool(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip())
-attest = {
-    "git_head": head,
-    "git_dirty": dirty,
-    "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
-    "ok": bool(report.get("ok") is True and not report.get("failures")),
-    "unit01": bool(report.get("unit01")),
-    "audible": bool(report.get("audible")),
-    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-}
-(out_dir / "sim-attestation.json").write_text(json.dumps(attest, indent=2) + "\n", encoding="utf-8")
-ATTEST
+        if (( shards == 1 )); then
+            start_one_container "$CONTAINER" "$PORT" "$IPC_DIR" "$host_bin"
+            wait_one_container "$CONTAINER" "$PORT" "$IPC_DIR"
+            if ! "$keep_alive"; then
+                cleanup_sim() {
+                    local rc=$?
+                    if (( rc != 0 )); then
+                        printf 'Simulator diagnostics (exit %s):\n' "$rc" >&2
+                        docker logs "$CONTAINER" >&2 || true
+                    fi
+                    stop_container "$CONTAINER"
+                    return "$rc"
+                }
+                trap cleanup_sim EXIT
+            fi
+            ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR" \
+                --presence-fixture "${qa_args[@]}"
+        else
+            mkdir -p "$out_dir/shards"
+            shard_containers=()
+            cleanup_shards() {
+                local rc=$?
+                for cname in "${shard_containers[@]}"; do
+                    if (( rc != 0 )); then
+                        printf 'Shard container %s diagnostics (exit %s):\n' "$cname" "$rc" >&2
+                        docker logs "$cname" 2>&1 | tail -n 40 >&2 || true
+                    fi
+                    stop_container "$cname"
+                done
+                return "$rc"
+            }
+            trap cleanup_shards EXIT
+
+            # Start all N shard containers concurrently.
+            for ((s = 1; s <= shards; s++)); do
+                cname="${CONTAINER}-s${s}"
+                cport=$((PORT + s - 1))
+                cipc="${IPC_DIR}-s${s}"
+                shard_containers+=("$cname")
+                start_one_container "$cname" "$cport" "$cipc" "$host_bin"
+            done
+            for ((s = 1; s <= shards; s++)); do
+                wait_one_container "${CONTAINER}-s${s}" $((PORT + s - 1)) "${IPC_DIR}-s${s}"
+            done
+
+            # Run all N E2E shards in parallel.
+            shard_pids=()
+            shard_dirs=()
+            for ((s = 1; s <= shards; s++)); do
+                sdir="$out_dir/shards/s${s}"
+                rm -rf "$sdir"
+                mkdir -p "$sdir"
+                shard_dirs+=("$sdir")
+                cport=$((PORT + s - 1))
+                cipc="${IPC_DIR}-s${s}"
+                ./tools/quack-e2e.py \
+                    --mcp "http://127.0.0.1:${cport}/mcp" \
+                    --out "$sdir" \
+                    --ipc-dir "$cipc" \
+                    --presence-fixture \
+                    --shard "${s}/${shards}" \
+                    "${qa_args[@]}" >"$sdir/shard.log" 2>&1 &
+                shard_pids+=($!)
+            done
+
+            shard_rc=0
+            for idx in "${!shard_pids[@]}"; do
+                s=$((idx + 1))
+                if ! wait "${shard_pids[$idx]}"; then
+                    printf 'Simulator shard %d/%d FAILED:\n' "$s" "$shards" >&2
+                    tail -n 60 "${shard_dirs[$idx]}/shard.log" >&2 || true
+                    shard_rc=1
+                fi
+            done
+            # Stop containers before merge to reclaim RAM immediately.
+            for cname in "${shard_containers[@]}"; do
+                stop_container "$cname"
+            done
+            shard_containers=()
+
+            all_reports_present=true
+            for sdir in "${shard_dirs[@]}"; do
+                if [[ ! -f "$sdir/report.json" ]]; then
+                    all_reports_present=false
+                fi
+            done
+            if "$all_reports_present"; then
+                ./tools/quack-e2e.py --merge-shards "${shard_dirs[@]}" --out "$out_dir" || shard_rc=1
+            fi
+            if (( shard_rc != 0 )); then
+                exit "$shard_rc"
+            fi
+        fi
+
+        write_attestation "$host_bin"
         ;;
     *)
         usage >&2

@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 roots = (
-    "crates/quack", "crates/quack-agent", "crates/quack-init",
+    "crates/quack", "crates/quack-ui", "crates/quack-agent", "crates/quack-init",
     "crates/quack-boot-splash", "crates/quack-fw-loader", "crates/audio",
     "crates/wakeword", "crates/character", "crates/locale", "crates/spike-ui",
     "crates/webview-proto", "web/protocol-test.c", "web/quack-web",

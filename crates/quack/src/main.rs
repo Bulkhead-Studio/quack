@@ -94,6 +94,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::CheckConfig => subcommands::check_config(&cfg, &source),
+        Command::PreflightJson => subcommands::preflight_json(&cfg, &source),
         Command::WebLogin => quack::ui::webview::login_line(&cfg).map(|l| println!("{l}")),
         Command::WebUrl => quack::ui::webview::configured_page(&cfg)
             .map(|l| println!("{l}")),

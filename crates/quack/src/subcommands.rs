@@ -143,6 +143,36 @@ pub fn check_config(cfg: &Config, source: &Source) -> Result<(), String> {
     Ok(())
 }
 
+/// Computes secret-free deployment preflight metadata (config + locale + wake validation,
+/// web-helper availability, and effective DIAL port) in a single pass.
+pub fn preflight_summary(cfg: &Config) -> Result<serde_json::Value, String> {
+    let _ = locale::load_or_english(Path::new(&cfg.paths.locales_dir), &cfg.character.language)
+        .map_err(|e| format!("locale: {}", e.join("; ")))?;
+    let _ = crate::build_quack_wake_manager(cfg)?;
+    let web_configured = crate::ui::webview::configured_page(cfg).is_ok();
+    let dial_port = if matches!(
+        cfg.quack.youtube_viewer.trim().to_ascii_lowercase().as_str(),
+        "cattube" | "mpv_ytdlp"
+    ) {
+        0
+    } else {
+        cfg.quack.dial_port
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "web_configured": web_configured,
+        "dial_port": dial_port,
+    }))
+}
+
+/// Validates config, locale, and wake models in one boot and prints a single secret-free JSON line
+/// for the transactional deployment preflight (`web_configured` + effective `dial_port`).
+pub fn preflight_json(cfg: &Config, _source: &Source) -> Result<(), String> {
+    let summary = preflight_summary(cfg)?;
+    println!("{summary}");
+    Ok(())
+}
+
 /// Probes VCNL4200 Active Force IR proximity and/or 48 kHz ultrasonic sonar loop SNR,
 /// printing pretty JSON to stdout and guaranteeing `PS_SD = 1` (IR LED off) after probing.
 pub fn presence_probe(
@@ -268,4 +298,38 @@ pub fn ha_setup(cfg: &Config, action: &str) -> Result<(), String> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_summary_computes_dial_port_and_web_without_secrets() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.join("../..");
+        let state_dir = std::env::temp_dir().join(format!(
+            "quack-preflight-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&state_dir).expect("create temp state dir");
+        let mut cfg = Config::default();
+        cfg.paths.locales_dir = root.join("locales").to_string_lossy().into_owned();
+        cfg.paths.state_dir = state_dir.to_string_lossy().into_owned();
+        cfg.wake_word.model = "off".into();
+        cfg.wake_word.stop_model = "off".into();
+        cfg.web.enabled = false;
+        cfg.quack.dial_port = 8008;
+        cfg.quack.youtube_viewer = "wpe".into();
+
+        let out = preflight_summary(&cfg).expect("valid minimal config");
+        assert_eq!(out["ok"], serde_json::json!(true));
+        assert_eq!(out["web_configured"], serde_json::json!(false));
+        assert_eq!(out["dial_port"], serde_json::json!(8008));
+
+        cfg.quack.youtube_viewer = "cattube".into();
+        let out_cat = preflight_summary(&cfg).expect("cattube viewer");
+        assert_eq!(out_cat["dial_port"], serde_json::json!(0));
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }

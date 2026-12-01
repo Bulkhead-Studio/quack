@@ -579,7 +579,7 @@ def generate_crates_svg(
 
     order_hint = {
         0: ["quack", "quack-agent", "quack-init", "quack-fw-loader", "quack-boot-splash"],
-        1: ["audio", "wakeword", "locale", "character"],
+        1: ["quack-ui", "audio", "wakeword", "locale", "character"],
     }
     for col_idx, items in cols.items():
         hints = {name: i for i, name in enumerate(order_hint.get(col_idx, []))}

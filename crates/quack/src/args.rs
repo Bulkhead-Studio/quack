@@ -15,6 +15,7 @@ pub const USAGE: &str =
        quack wake-test FILE.wav... [--config FILE]
        quack prepare-stage CHARACTER_DIR...
        quack check-config [--config FILE] [--simulator]
+       quack preflight-json [--config FILE] [--simulator]
        quack web-login [--config FILE]
        quack web-url [--config FILE]
        quack ha-setup check|repair|unlink [--config FILE]
@@ -46,6 +47,7 @@ pub enum Command {
     WakeTest { files: Vec<PathBuf> },
     PrepareStage { packs: Vec<PathBuf> },
     CheckConfig,
+    PreflightJson,
     WebLogin,
     WebUrl,
     HaSetup { action: String },
@@ -176,6 +178,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "prepare-stage" => Command::PrepareStage { packs: files },
             "check-config" => Command::CheckConfig,
+            "preflight-json" => Command::PreflightJson,
             "web-login" => Command::WebLogin,
             "web-url" => Command::WebUrl,
             "ha-setup" => {
@@ -232,6 +235,10 @@ mod tests {
         assert!(p("wake-test").is_err());
         assert!(p("frobnicate").is_err());
         assert_eq!(p("check-config").unwrap().command, Command::CheckConfig);
+        assert_eq!(
+            p("preflight-json --config /etc/quack/quack.toml").unwrap().command,
+            Command::PreflightJson
+        );
         assert_eq!(p("web-url").unwrap().command, Command::WebUrl);
         assert_eq!(
             p("ha-setup repair").unwrap().command,

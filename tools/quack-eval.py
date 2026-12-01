@@ -350,7 +350,9 @@ def _locate_quackctl() -> Path | None:
         os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target")
     )
     candidates = [
+        target_cache / "release-canary" / "quackctl",
         target_cache / "release" / "quackctl",
+        REPO_ROOT / "target" / "release-canary" / "quackctl",
         REPO_ROOT / "target" / "release" / "quackctl",
     ]
     for candidate in candidates:
@@ -587,7 +589,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         "quack_voice_closed_loop_eval",
         "--no-default-features",
         "--features",
-        "fbdev,qa,webrtc-system",
+        "fbdev,gpu,qa,webrtc-system",
         "--",
         "--ignored",
         "--nocapture",
@@ -595,6 +597,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
     layer_b_res: subprocess.CompletedProcess[str] | None = None
     tmp_env_path: Path | None = None
     tmp_target_dir: Path | None = None
+    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or "quack-gate2-builder:trixie"
     try:
         if shutil.which("cargo"):
             env = os.environ.copy()
@@ -610,29 +613,32 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 text=True,
                 check=False,
             )
-        elif _docker_image_present("quack-gate2-builder:trixie"):
+        elif _docker_image_present(builder_image):
             fd, env_file = tempfile.mkstemp(prefix="quack-voice-live-", suffix=".env")
             tmp_env_path = Path(env_file)
             os.chmod(tmp_env_path, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(f"GEMINI_API_KEY={api_key}\n")
 
-            custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR")
-            default_sim_target = Path.home() / ".cache" / "quack-target-sim"
+            custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR") or os.environ.get("QUACK_TARGET_CACHE")
+            default_target = Path.home() / ".cache" / "quack-target"
             if custom_target:
                 target_dir = Path(custom_target).resolve()
                 target_dir.mkdir(parents=True, exist_ok=True)
                 cleanup_cmd = ""
-            elif default_sim_target.is_dir():
-                target_dir = default_sim_target
+            elif default_target.is_dir():
+                target_dir = default_target
                 cleanup_cmd = ""
             else:
                 tmp_target_dir = Path(tempfile.mkdtemp(prefix="quack-target-voice-live-"))
                 target_dir = tmp_target_dir
                 cleanup_cmd = "; rc=$?; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; exit $rc"
 
-            cargo_cache = Path.home() / ".cache" / "quack-cargo"
-            webrtc_cache = Path.home() / ".cache" / "quack-webrtc-aarch64"
+            cargo_cache = Path(os.environ.get("QUACK_CARGO_CACHE") or (Path.home() / ".cache" / "quack-cargo"))
+            sccache_cache = Path(os.environ.get("QUACK_SCCACHE_CACHE") or (Path.home() / ".cache" / "quack-sccache"))
+            sccache_cache.mkdir(parents=True, exist_ok=True)
+            webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
+            build_jobs = os.environ.get("CARGO_BUILD_JOBS") or "8"
             docker_cmd = [
                 "docker",
                 "run",
@@ -648,6 +654,8 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 "-v",
                 f"{target_dir}:/target",
                 "-v",
+                f"{sccache_cache}:/sccache",
+                "-v",
                 f"{out_dir}:/live-out",
                 "-w",
                 "/work",
@@ -656,7 +664,11 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 "-e",
                 "CARGO_TARGET_DIR=/target",
                 "-e",
-                "CARGO_BUILD_JOBS=4",
+                "SCCACHE_DIR=/sccache",
+                "-e",
+                f"CARGO_BUILD_JOBS={build_jobs}",
+                "-e",
+                f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
                 "-e",
                 "QUACK_VOICE_LIVE_EVAL=1",
                 "-e",
@@ -664,6 +676,10 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 "-e",
                 "QUACK_VOICE_CORPUS_DIR=/corpus",
             ]
+            if os.environ.get("QUACK_VOICE_LIVE_CONCURRENCY"):
+                docker_cmd.extend(
+                    ["-e", f"QUACK_VOICE_LIVE_CONCURRENCY={os.environ['QUACK_VOICE_LIVE_CONCURRENCY']}"]
+                )
             if webrtc_cache.is_dir():
                 docker_cmd.extend(
                     [
@@ -673,6 +689,10 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                         "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
                         "-e",
                         "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
+                        "-e",
+                        "CXXFLAGS=-I/webrtc-cache/prefix/include",
+                        "-e",
+                        "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
                     ]
                 )
             shared_wake_tp = _locate_wakeword_third_party()
@@ -688,12 +708,17 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 docker_cmd.extend(
                     ["-e", f"QUACK_VOICE_LIVE_MODEL={os.environ['QUACK_VOICE_LIVE_MODEL']}"]
                 )
+            inner_env = (
+                'if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi; '
+                'if command -v mold >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"; '
+                'elif command -v ld.lld >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"; fi; '
+            )
             docker_cmd.extend(
                 [
-                    "quack-gate2-builder:trixie",
+                    builder_image,
                     "bash",
                     "-c",
-                    f"{' '.join(shlex.quote(a) for a in cargo_test_args)}{cleanup_cmd}",
+                    f"{inner_env}{' '.join(shlex.quote(a) for a in cargo_test_args)}{cleanup_cmd}",
                 ]
             )
             layer_b_res = subprocess.run(

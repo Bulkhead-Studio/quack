@@ -215,7 +215,7 @@ fn caps_range(caps: &str) -> Option<YuvRange> {
     }
 }
 
-#[cfg(all(feature = "qa", not(feature = "gpu")))]
+#[cfg(feature = "qa")]
 fn packed_nv12_caps(caps: &str) -> Option<(u32, u32)> {
     let mut fields = caps.trim_end_matches('\0').split(',').map(str::trim);
     if fields.next()? != "video/x-raw" {
@@ -237,7 +237,7 @@ fn packed_nv12_caps(caps: &str) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
-#[cfg(all(feature = "qa", not(feature = "gpu")))]
+#[cfg(feature = "qa")]
 fn packed_nv12_layout(payload: &[u8], (width, height): (u32, u32)) -> Option<Layout> {
     // GStreamer may omit GstVideoMeta for default-layout shared memory. Accept a
     // single segment of exactly the negotiated NV12 size. DMA-BUF always needs meta.
@@ -280,13 +280,15 @@ pub struct Mirror {
     last_try: Option<Instant>,
     #[cfg(feature = "gpu")]
     gpu: Option<gpu::Converter>,
+    #[cfg(feature = "gpu")]
+    gpu_unavailable: bool,
     frames: u64,
     started: Option<Instant>,
     /// The sender's picture's aspect ratio (None: the frame as it is).
     aspect: Option<f32>,
     range_override: Option<YuvRange>,
     caps_range: Option<YuvRange>,
-    #[cfg(all(feature = "qa", not(feature = "gpu")))]
+    #[cfg(feature = "qa")]
     packed_nv12: Option<(u32, u32)>,
 }
 
@@ -316,12 +318,14 @@ impl Mirror {
             last_try: None,
             #[cfg(feature = "gpu")]
             gpu: None,
+            #[cfg(feature = "gpu")]
+            gpu_unavailable: false,
             frames: 0,
             started: None,
             aspect: None,
             range_override: None,
             caps_range: None,
-            #[cfg(all(feature = "qa", not(feature = "gpu")))]
+            #[cfg(feature = "qa")]
             packed_nv12: None,
         }
     }
@@ -400,7 +404,7 @@ impl Mirror {
                     CMD_CAPS => {
                         let caps = String::from_utf8_lossy(&m.payload);
                         self.caps_range = caps_range(&caps);
-                        #[cfg(all(feature = "qa", not(feature = "gpu")))]
+                        #[cfg(feature = "qa")]
                         {
                             self.packed_nv12 = packed_nv12_caps(&caps);
                         }
@@ -425,7 +429,7 @@ impl Mirror {
 
     fn frame_layout(&self, payload: &[u8]) -> Option<Layout> {
         let layout = parse_new_buffer(payload);
-        #[cfg(all(feature = "qa", not(feature = "gpu")))]
+        #[cfg(feature = "qa")]
         let layout = layout.or_else(|| packed_nv12_layout(payload, self.packed_nv12?));
         layout
     }
@@ -455,38 +459,41 @@ impl Mirror {
             });
         #[cfg(feature = "gpu")]
         {
-            if self.gpu.is_none() {
-                match gpu::Converter::new() {
-                    Ok(c) => self.gpu = Some(c),
-                    Err(e) => {
-                        log::warn!("mirroring: {e}");
-                        return None;
+            if !self.gpu_unavailable {
+                if self.gpu.is_none() {
+                    match gpu::Converter::new() {
+                        Ok(c) => self.gpu = Some(c),
+                        Err(e) => {
+                            log::info!(
+                                "mirroring: GPU converter unavailable ({e}); falling back to CPU NV12"
+                            );
+                            self.gpu_unavailable = true;
+                        }
                     }
                 }
-            }
-            match self.gpu.as_mut()?.convert(l, fds, vw, vh, range) {
-                Ok(img) => {
-                    self.frames += 1;
-                    if self.frames == 1 {
-                        log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
-                    }
-                    Some(img)
-                }
-                Err(e) => {
-                    log::warn!("mirroring: {e}");
-                    None
+                if let Some(converter) = self.gpu.as_mut() {
+                    return match converter.convert(l, fds, vw, vh, range) {
+                        Ok(img) => {
+                            self.frames += 1;
+                            if self.frames == 1 {
+                                log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
+                            }
+                            Some(img)
+                        }
+                        Err(e) => {
+                            log::warn!("mirroring: {e}");
+                            None
+                        }
+                    };
                 }
             }
         }
-        #[cfg(not(feature = "gpu"))]
-        {
-            let img = cpu::convert(l, fds, vw, vh, range)?;
-            self.frames += 1;
-            if self.frames == 1 {
-                log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
-            }
-            Some(img)
+        let img = cpu::convert(l, fds, vw, vh, range)?;
+        self.frames += 1;
+        if self.frames == 1 {
+            log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
         }
+        Some(img)
     }
 
     fn release(&mut self, id: u64) {
@@ -501,7 +508,7 @@ impl Mirror {
     /// Mirroring is over (or the socket broke).
     pub fn disconnect(&mut self, why: &str) {
         self.caps_range = None;
-        #[cfg(all(feature = "qa", not(feature = "gpu")))]
+        #[cfg(feature = "qa")]
         {
             self.packed_nv12 = None;
         }
@@ -1010,10 +1017,8 @@ void main() {
     }
 }
 
-#[cfg(not(feature = "gpu"))]
 pub use cpu::nv12_to_rgba_buffer;
 
-#[cfg(not(feature = "gpu"))]
 mod cpu {
     use super::{Layout, YuvRange, locate_plane};
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -1179,7 +1184,7 @@ mod cpu {
 mod tests {
     use super::*;
 
-    #[cfg(all(feature = "qa", not(feature = "gpu")))]
+    #[cfg(feature = "qa")]
     #[test]
     fn accepts_only_default_layout_shared_memory_without_video_meta() {
         let caps = "video/x-raw, format=(string)NV12, width=(int)641, height=(int)359";
@@ -1290,7 +1295,6 @@ mod tests {
         assert_eq!(u64::from_le_bytes(m[8..].try_into().unwrap()), 7);
     }
 
-    #[cfg(not(feature = "gpu"))]
     #[test]
     fn cpu_nv12_bt709_narrow_full_and_bounds() {
         use std::io::Write;
