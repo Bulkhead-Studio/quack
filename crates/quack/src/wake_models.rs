@@ -26,9 +26,9 @@ use crate::config::QuackWakeCfg;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WakeWordModelInfo {
-    /// Stable lowercase identifier (filename stem, e.g. `"okay_nabu"`, `"quack_he"`).
+    /// Stable lowercase identifier (filename stem, e.g. `"hey_quack"`, `"quack_he"`).
     pub id: String,
-    /// Human-readable display phrase (e.g. `"Okay Nabu"`, `"היי קוואק"`, `"Привет Квак"`).
+    /// Human-readable display phrase (e.g. `"Hey Quack"`, `"היי קוואק"`, `"Привет Квак"`).
     pub phrase: String,
     /// Primary model/manifest path (`.json` for microWakeWord v2, `.rpw` for Rustpotter).
     pub manifest_path: PathBuf,
@@ -169,6 +169,15 @@ pub fn format_wake_phrase(raw: &str) -> String {
         .join(" ")
 }
 
+/// Legacy unrelated third-party wake-word IDs (test fixtures or inherited upstream HA models)
+/// that must never auto-discover, default, display, or wake Project Quack.
+pub fn is_legacy_unrelated_builtin_wake_id(id: &str) -> bool {
+    matches!(
+        id.trim().to_ascii_lowercase().as_str(),
+        "okay_nabu" | "ok_nabu" | "hey_jarvis" | "hey_mycroft" | "alexa"
+    )
+}
+
 fn scan_dir(
     dir: &Path,
     read_only: bool,
@@ -189,6 +198,7 @@ fn scan_dir(
         }
         if path.extension().and_then(|e| e.to_str()) == Some("json")
             && let Some(meta) = inspect_mww_manifest(path, read_only)
+            && !is_legacy_unrelated_builtin_wake_id(&meta.id)
             && seen.insert(meta.id.clone())
         {
             out.push(WakeWordModelInfo::from_meta(meta));
@@ -201,6 +211,7 @@ fn scan_dir(
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.ends_with(".quack-wake.json")
             && let Some(meta) = inspect_rustpotter_entry(path, !read_only, read_only)
+            && !(read_only && is_legacy_unrelated_builtin_wake_id(&meta.id))
             && seen.insert(meta.id.clone())
         {
             out.push(WakeWordModelInfo::from_meta(meta));
@@ -215,6 +226,7 @@ fn scan_dir(
         if path.extension().and_then(|e| e.to_str()) == Some("rpw")
             && !is_secondary_cluster
             && let Some(meta) = inspect_rustpotter_entry(path, !read_only, read_only)
+            && !(read_only && is_legacy_unrelated_builtin_wake_id(&meta.id))
             && seen.insert(meta.id.clone())
         {
             out.push(WakeWordModelInfo::from_meta(meta));
@@ -270,21 +282,14 @@ pub fn discover_wake_models_with_config(
         let p = Path::new(configured_model.trim());
         if let Some(meta) = inspect_mww_manifest(p, true)
             .or_else(|| inspect_rustpotter_entry(p, false, true))
+            && !is_legacy_unrelated_builtin_wake_id(&meta.id)
             && seen.insert(meta.id.clone())
         {
             out.push(WakeWordModelInfo::from_meta(meta));
         }
     }
 
-    // Source-tree runs resolve the same standalone model as release bundles.
-    scan_dir(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../wakeword/fixtures/okay_nabu"),
-        true,
-        &mut seen,
-        &mut out,
-    );
-
-    // 5. Declarative `[[quack.wake.models]]` additions & overrides.
+    // 4. Declarative `[[quack.wake.models]]` additions & overrides.
     let mut by_id: HashMap<String, usize> = out
         .iter()
         .enumerate()
@@ -443,11 +448,11 @@ pub fn resolve_active_wake_models(
     out
 }
 
-/// Compact summary label for the Settings card (`"Okay Nabu · היי קוואק"` or `"... +1"`).
+/// Compact summary label for the Settings card (`"Hey Quack · היי קוואק"` or `"... +1"`).
 pub fn format_active_wake_summary(active: &[WakeWordModelInfo]) -> String {
     use crate::ui::bidi::wrap_rtl_isolate;
     match active.len() {
-        0 => "Okay Quack".into(),
+        0 => "No wake word".into(),
         1 => wrap_rtl_isolate(&active[0].phrase),
         2 => format!(
             "{} · {}",
@@ -631,7 +636,12 @@ mod tests {
         };
 
         write_pair(&char_dir.join("wakeword"), "okay_alfred", "okay alfred");
+        write_pair(&state_dir.join("wakewords"), "hey_quack", "Hey Quack");
+        // Legacy unrelated third-party models must never discover, default, or wake Quack.
         write_pair(&state_dir.join("wakewords"), "okay_nabu", "Okay Nabu");
+        write_pair(&state_dir.join("wakewords"), "hey_jarvis", "Hey Jarvis");
+        write_pair(&state_dir.join("wakewords"), "hey_mycroft", "Hey Mycroft");
+        write_pair(&state_dir.join("wakewords"), "alexa", "Alexa");
 
         // Save an enrolled Rustpotter .rpw + .quack-wake.json in state_dir/wakewords/
         let pcm: Vec<i16> = (0..12_800)
@@ -654,6 +664,7 @@ mod tests {
         let models = discover_wake_models(&state_dir, &char_dir, "");
         assert_eq!(models.len(), 2);
         assert!(models.iter().all(|model| model.id != "okay_alfred"));
+        assert!(models.iter().all(|model| !is_legacy_unrelated_builtin_wake_id(&model.id)));
         let explicit_path = char_dir.join("wakeword/okay_alfred.json");
         let explicit = discover_wake_models(&state_dir, &char_dir, explicit_path.to_str().unwrap());
         assert!(explicit.iter().any(|model| model.manifest_path == explicit_path));
@@ -666,22 +677,29 @@ mod tests {
 
         let active = resolve_active_wake_models(
             &explicit,
-            &["okay_nabu".into(), "quack_he".into(), "okay_alfred".into()],
+            &[
+                "okay_nabu".into(),
+                "hey_quack".into(),
+                "quack_he".into(),
+                "okay_alfred".into(),
+            ],
             None,
             &[],
             "",
             4,
         );
         assert_eq!(active.len(), 3);
+        assert!(active.iter().all(|m| m.id != "okay_nabu"));
         assert_eq!(
             format_active_wake_summary(&active),
-            format!("Okay Nabu · {} +1", crate::ui::bidi::wrap_rtl_isolate("היי קוואק"))
+            format!("Hey Quack · {} +1", crate::ui::bidi::wrap_rtl_isolate("היי קוואק"))
         );
+        assert_eq!(format_active_wake_summary(&[]), "No wake word");
 
-        let resolved = resolve_wake_model(&models, Some("okay_nabu"), "").unwrap();
-        assert_eq!(resolved.id, "okay_nabu");
+        let resolved = resolve_wake_model(&models, Some("hey_quack"), "").unwrap();
+        assert_eq!(resolved.id, "hey_quack");
 
-        let cycled = next_wake_model(&models, "okay_nabu").unwrap();
+        let cycled = next_wake_model(&models, "hey_quack").unwrap();
         assert_eq!(cycled.id, "quack_he");
 
         let _ = std::fs::remove_dir_all(&base);

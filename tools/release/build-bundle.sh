@@ -105,10 +105,6 @@ echo "== data, packaging, docs"
 cp -R characters "$STAGE/opt/characters"
 cp -R locales "$STAGE/opt/locales"
 mkdir -p "$STAGE/opt/wakewords"
-for file in okay_nabu.json okay_nabu.tflite; do
-    install -m 0644 "crates/wakeword/fixtures/okay_nabu/$file" "$STAGE/opt/wakewords/$file"
-done
-install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords/LICENSE-okay-nabu"
 mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
@@ -165,7 +161,6 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
     echo "opt/characters/alfred/stopword/README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
-    echo "- opt/wakewords/okay_nabu.tflite: ESPHome micro-wake-word-models, Apache-2.0 (opt/wakewords/LICENSE-okay-nabu)."
     echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch and source/uxplay-1.73.7-transport.patch, built by source/build-uxplay.sh."

@@ -1148,7 +1148,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         brightness: 80,
         focus_mode: quack_agent::FocusMode::Sleep,
         focus_subtitle: "Synced with Home".into(),
-        wake_word_label: format!("Okay Nabu · {}", wrap_rtl_isolate("היי קוואק")),
+        wake_word_label: format!("Hey Quack · {}", wrap_rtl_isolate("היי קוואק")),
         wake_word_subtitle: "2 of 4 active".into(),
         wake_word_switchable: true,
         orientation_mode: quack_agent::OrientationMode::Auto,
@@ -1315,22 +1315,22 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
                 read_only: false,
             },
             WakeWordItemView {
-                id: "okay_nabu".into(),
-                phrase: "Okay Nabu".into(),
-                subtitle: "English · Built-in".into(),
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                subtitle: "English · Recorded · 2 voices".into(),
                 active: true,
-                user_recorded: false,
-                can_add_voice: false,
-                read_only: true,
+                user_recorded: true,
+                can_add_voice: true,
+                read_only: false,
             },
             WakeWordItemView {
-                id: "hey_jarvis".into(),
-                phrase: "Hey Jarvis".into(),
-                subtitle: "English · Built-in".into(),
+                id: "okay_quack".into(),
+                phrase: "Okay Quack".into(),
+                subtitle: "English · Recorded · 1 voice".into(),
                 active: false,
-                user_recorded: false,
-                can_add_voice: false,
-                read_only: true,
+                user_recorded: true,
+                can_add_voice: true,
+                read_only: false,
             },
         ],
         active_count: 3,
@@ -1348,6 +1348,25 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     } else {
         assert!(count_bright_pixels(&page, 48, 100, 1232, 660, 80) > 4_000);
         assert_eq!(count_bright_pixels(&page, 300, 772, 980, 798, 40), 0);
+    }
+
+    // 29a. Empty Wake Words page (no legacy third-party built-in wake words)
+    w.set_wake_words_page(&WakeWordsPageView {
+        items: vec![],
+        active_count: 0,
+        max_active: 4,
+        sensitivity: "normal".into(),
+        toast: String::new(),
+    });
+    w.set_wake_enroll(&WakeEnrollView::default());
+    w.set_page("wake-words");
+    let empty_page = save("29b-wake-words-empty.png", "33b-portrait-wake-words-empty.png");
+    let empty_bg = pixel_at(&empty_page, 16, 200);
+    assert_eq!((empty_bg.r, empty_bg.g, empty_bg.b), (0, 0, 0), "Empty Wake Words page background");
+    if portrait {
+        assert!(count_bright_pixels(&empty_page, 32, 116, 768, 280, 60) > 1_200);
+    } else {
+        assert!(count_bright_pixels(&empty_page, 48, 116, 1232, 280, 60) > 1_200);
     }
 
     // 30. 30-wake-enroll-step1.png (Localized 3-language Quack preset picker + Custom)

@@ -7950,8 +7950,8 @@ mod tests {
         rt.ctx.attach_wake_backend(Arc::new(MockWakeBackend {
             models: Mutex::new(vec![
                 WakeModelSummary {
-                    id: "okay_nabu".into(),
-                    phrase: "Okay Nabu".into(),
+                    id: "hey_quack".into(),
+                    phrase: "Hey Quack".into(),
                     engine: "micro_wake_word".into(),
                     language_hint: Some("en".into()),
                     active: true,
@@ -7978,11 +7978,11 @@ mod tests {
             .invoke(
                 CallerPrincipal::TouchUi,
                 "wake.set_active",
-                json!({ "ids": ["okay_nabu", "quack_he"] }),
+                json!({ "ids": ["hey_quack", "quack_he"] }),
             )
             .await;
         assert!(set_ok.ok, "{:?}", set_ok.output);
-        assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["okay_nabu", "quack_he"]);
+        assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["hey_quack", "quack_he"]);
 
         // 2. Reject >4 active wake words cleanly.
         let too_many = rt

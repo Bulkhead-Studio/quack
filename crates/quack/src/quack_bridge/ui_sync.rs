@@ -73,7 +73,11 @@ impl QuackApplianceController {
             .clamp(1, wakeword::MAX_ACTIVE_WAKE_WORDS);
         let wake_word_label = crate::wake_models::format_active_wake_summary(&active_wakes);
         let wake_word_switchable = true;
-        let wake_word_subtitle = format!("{} of {max_wake} active", active_wakes.len());
+        let wake_word_subtitle = if active_wakes.is_empty() {
+            "Tap to record".to_string()
+        } else {
+            format!("{} of {max_wake} active", active_wakes.len())
+        };
 
         let active_ids: std::collections::HashSet<&str> =
             active_wakes.iter().map(|m| m.id.as_str()).collect();

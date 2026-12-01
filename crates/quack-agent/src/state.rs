@@ -3413,11 +3413,11 @@ mod tests {
         // Wake word setting persists and clears cleanly.
         store
             .patch(SettingsPatch {
-                wake_word: Some("okay_nabu".into()),
+                wake_word: Some("hey_quack".into()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(store.get().wake_word.as_deref(), Some("okay_nabu"));
+        assert_eq!(store.get().wake_word.as_deref(), Some("hey_quack"));
         store
             .patch(SettingsPatch {
                 wake_word: Some(String::new()),

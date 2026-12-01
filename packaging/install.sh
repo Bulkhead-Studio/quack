@@ -459,10 +459,20 @@ for kit in "$HERE"/opt/characters/*; do
 done
 tree "$HERE/opt/locales" "$PREFIX/locales"
 tree "$HERE/opt/speaker" "$PREFIX/speaker"
+run install -d -m 0755 "$PREFIX/wakewords"
+# Purge unrelated legacy third-party wake-word models (test fixtures / upstream HA models)
+# so upgraded units never wake on or display unrelated wake phrases.
+for legacy in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu \
+              ok_nabu.json ok_nabu.tflite \
+              hey_jarvis.json hey_jarvis.tflite \
+              hey_mycroft.json hey_mycroft.tflite \
+              alexa.json alexa.tflite; do
+    [ -e "$PREFIX/wakewords/$legacy" ] && run rm -f "$PREFIX/wakewords/$legacy"
+done
 if [ -d "$HERE/opt/wakewords" ]; then
-    run install -d -m 0755 "$PREFIX/wakewords"
-    for file in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu; do
-        put "$HERE/opt/wakewords/$file" "$PREFIX/wakewords/$file" 0644
+    for f in "$HERE"/opt/wakewords/*; do
+        [ -f "$f" ] || continue
+        put "$f" "$PREFIX/wakewords/${f##*/}" 0644
     done
 fi
 if [ -d "$HERE/opt/stopwords" ]; then

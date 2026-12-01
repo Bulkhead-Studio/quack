@@ -20,8 +20,8 @@ export component QuackSettingsPage inherits Rectangle {
     in property <string> focus-mode: "off";
     in property <string> focus-subtitle: "";
     callback focus-changed(string);
-    in property <string> wake-word-label: "Okay Quack";
-    in property <string> wake-word-subtitle: "1 of 4 active";
+    in property <string> wake-word-label: "No wake word";
+    in property <string> wake-word-subtitle: "Tap to record";
     in property <bool> wake-word-switchable: true;
     callback wake-word-cycled();
     callback open-wake-words();
