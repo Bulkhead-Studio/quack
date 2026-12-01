@@ -687,3 +687,211 @@ fn shell_history_treats_home_as_root_and_preserves_app_back_forward() {
     assert_eq!(history.visit("home".into(), -1, true), "");
     assert_eq!(history.visit("home".into(), 1, true), "");
 }
+
+#[test]
+fn live_dialogue_sanitizes_heard_transcripts_against_spoken_languages() {
+    let mut dialogue = LiveDialogue::default();
+    dialogue.set_spoken_languages(vec!["en".into(), "he".into()]);
+    dialogue.update(1, DialogueUpdate::Start);
+
+    dialogue.update(1, DialogueUpdate::Heard("   Turn on the lamp   ".into()));
+    assert_eq!(dialogue.caption(), ("Turn on the lamp", ""));
+    assert_eq!(dialogue.rows(), [("user".into(), "Turn on the lamp".into())]);
+
+    // Whitespace/empty ASR partials are suppressed and clear stale user text.
+    dialogue.update(1, DialogueUpdate::Heard("   ".into()));
+    assert_eq!(dialogue.caption(), ("", ""));
+    assert!(dialogue.rows().is_empty());
+
+    // Any transcript rejected by quack_agent::sanitize_input_transcript must stay out of rows.
+    for candidate in ["   ", "こんにちは", "Buenos días"] {
+        let expected = quack_agent::sanitize_input_transcript(candidate, &["en".into(), "he".into()])
+            .unwrap_or_default();
+        dialogue.update(1, DialogueUpdate::Heard(candidate.into()));
+        assert_eq!(dialogue.caption().0, expected);
+    }
+
+    assert_eq!(
+        dialogue.update(
+            1,
+            DialogueUpdate::Complete {
+                heard: "   ".into(),
+                answer: String::new(),
+                playback_pending: false,
+                save_shared_history: true,
+            }
+        ),
+        None
+    );
+    assert!(dialogue.rows().is_empty());
+
+    assert_eq!(
+        dialogue.update(
+            1,
+            DialogueUpdate::Complete {
+                heard: "   ".into(),
+                answer: "Done.".into(),
+                playback_pending: false,
+                save_shared_history: true,
+            }
+        ),
+        Some((String::new(), "Done.".into()))
+    );
+    assert_eq!(dialogue.rows(), [("character".into(), "Done.".into())]);
+}
+
+#[test]
+fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_history() {
+    use slint::Model as _;
+
+    let dir = std::env::temp_dir().join(format!("quack-dialogue-asr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"current":{"locale":{"ui_language":"en","spoken_languages":["en","he"]}}}"#,
+    )
+    .unwrap();
+    crate::settings::Settings::in_dir(&dir)
+        .save_keep_conversations(true)
+        .unwrap();
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character =
+        std::rc::Rc::new(character::load(&character::repo_characters().join("alfred")).unwrap());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    assert_eq!(ui.configured_spoken_languages(), vec!["en", "he"]);
+
+    ui.apply(UiCommand::Dialogue {
+        session_id: 7,
+        update: DialogueUpdate::Start,
+    });
+    ui.apply(UiCommand::Dialogue {
+        session_id: 7,
+        update: DialogueUpdate::Heard("Valid household question".into()),
+    });
+    let thread_texts: Vec<String> = ui
+        .screen
+        .get_dialogue_thread()
+        .iter()
+        .map(|row| row.text.to_string())
+        .collect();
+    assert_eq!(thread_texts, vec!["Valid household question"]);
+
+    // Suppressed transcript clears live thread user row and never persists to history.
+    ui.apply(UiCommand::Dialogue {
+        session_id: 7,
+        update: DialogueUpdate::Heard("   ".into()),
+    });
+    assert_eq!(ui.screen.get_dialogue_thread().row_count(), 0);
+
+    ui.apply(UiCommand::Dialogue {
+        session_id: 7,
+        update: DialogueUpdate::Complete {
+            heard: "   ".into(),
+            answer: "Calm reply".into(),
+            playback_pending: false,
+            save_shared_history: true,
+        },
+    });
+    let exchanges = ui.history.borrow();
+    assert_eq!(exchanges.exchanges().len(), 1);
+    assert_eq!(exchanges.exchanges()[0].said, "");
+    assert_eq!(exchanges.exchanges()[0].answer, "Calm reply");
+    drop(exchanges);
+
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "qa")]
+#[test]
+fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
+    use slint::LogicalSize;
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let w = prepared.screen;
+    w.set_still(true);
+    w.set_page("quack-settings".into());
+
+    let find_el = |tree: &serde_json::Value, label: &str, role: &str| {
+        tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["label"] == label && el["role"] == role)
+            .cloned()
+    };
+
+    for (width, height) in [(1280.0_f32, 800.0_f32), (800.0_f32, 1280.0_f32)] {
+        Screen::window(&w).set_size(LogicalSize::new(width, height));
+        w.set_state("listening".into());
+        w.set_heard("Raw ASR babble".into());
+        w.set_answer("".into());
+        w.set_voice_tool_text("".into());
+        w.set_false_wake_shown(false);
+
+        let (tree, _) = w.qa_ui_tree();
+        assert!(
+            find_el(&tree, "Raw ASR babble", "Text").is_none(),
+            "compact top bar must never display raw heard text while answer is empty ({width}x{height})"
+        );
+        let read_btn = find_el(&tree, "Read thread", "Button").expect("Read thread button visible");
+        let stop_btn = find_el(&tree, "Stop", "Button").expect("Stop button visible");
+        let settings_hdr = find_el(&tree, "Settings", "Text").expect("Settings header visible");
+        let read_bottom = read_btn["bounds"][1].as_f64().unwrap() + read_btn["bounds"][3].as_f64().unwrap();
+        let stop_bottom = stop_btn["bounds"][1].as_f64().unwrap() + stop_btn["bounds"][3].as_f64().unwrap();
+        let hdr_y = settings_hdr["bounds"][1].as_f64().unwrap();
+        assert!(read_bottom <= 76.0 && stop_bottom <= 76.0, "bar controls must stay inside 76px top bar");
+        assert!(
+            hdr_y >= 72.0 && hdr_y >= read_bottom.max(stop_bottom),
+            "Settings header (y={hdr_y}) must sit cleanly below docked top bar ({read_bottom}, {stop_bottom})"
+        );
+
+        w.set_state("speaking".into());
+        w.set_answer("Quack calm answer".into());
+        let (tree_speaking, _) = w.qa_ui_tree();
+        assert!(find_el(&tree_speaking, "Quack calm answer", "Text").is_some());
+        assert!(find_el(&tree_speaking, "Raw ASR babble", "Text").is_none());
+
+        // Expanded second sub-row (tool pill) pushes Settings further to >= 118px.
+        w.set_voice_tool_text("Kitchen light · On".into());
+        let (tree_tool, _) = w.qa_ui_tree();
+        let settings_pushed = find_el(&tree_tool, "Settings", "Text").expect("Settings header visible");
+        assert!(
+            settings_pushed["bounds"][1].as_f64().unwrap() >= 118.0,
+            "expanded 118px bar must push Settings header below 118px"
+        );
+    }
+}

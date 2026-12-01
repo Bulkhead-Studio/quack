@@ -44,6 +44,57 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             bright = value.point(lambda n: 255 if n >= 68 else 0)
             return ImageChops.multiply(strong, bright).histogram()[255]
 
+    def assert_topbar_bounds(label_to_check=None, role="Text"):
+        read_btn = require_label("Read thread", "Button")
+        stop_btn = require_label("Stop", "Button")
+        read_bottom = read_btn["bounds"][1] + read_btn["bounds"][3]
+        stop_bottom = stop_btn["bounds"][1] + stop_btn["bounds"][3]
+        if read_bottom > 124.0 or stop_bottom > 124.0:
+            raise AssertionError(
+                f"docked voice bar controls overflow 124px top band: "
+                f"read_bottom={read_bottom:.1f}, stop_bottom={stop_bottom:.1f}"
+            )
+        bar_bottom = max(read_bottom, stop_bottom)
+        if label_to_check is not None:
+            under = require_label(label_to_check, role)
+            under_y = under["bounds"][1]
+            if under_y < 72.0 or under_y < bar_bottom:
+                raise AssertionError(
+                    f"underlying {label_to_check!r} (y={under_y:.1f}) overlaps docked top bar "
+                    f"(bar_bottom={bar_bottom:.1f})"
+                )
+        return read_bottom, stop_bottom
+
+    def nest_hub_topbar_sounds(portrait, orientation, size):
+        snap = client.call("qa.snapshot")
+        fullbleed = False
+        if snap.get("sounds_packs_count", 0) > 0:
+            client.call("sounds.play", subject="duck", auto_create=False)
+            client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
+            fullbleed = True
+        else:
+            client.call("app.open", app="sounds")
+            client.call("qa.wait_for", page="sounds-library", portrait=portrait, settled=True, timeout_ms=4000)
+        try:
+            client.call("qa.voice", step="start")
+            client.call("qa.wait_for", state="listening", settled=True, timeout_ms=3000)
+            read_bottom, stop_bottom = assert_topbar_bounds(
+                None if fullbleed else "Sounds", "Text"
+            )
+            grab(f"09-voice-topbar-sounds-{orientation}", annotate=False, expected_size=size)
+            check(
+                f"09-voice-topbar-sounds-{orientation}",
+                True,
+                f"docked top bar controls fit cleanly (read_bottom={read_bottom:.1f}, "
+                f"stop_bottom={stop_bottom:.1f}, fullbleed={fullbleed})",
+            )
+        finally:
+            if client.call("qa.snapshot")["state"] != "home":
+                client.call("qa.voice", step="finish")
+            if fullbleed:
+                client.call("media.stop")
+            client.call("app.open", app="clock")
+
     def avatar_free_voice(portrait, orientation, size):
         client.call("app.open", app="clock")
         before = client.call("settings.get")["settings"] if legacy_stage_fixture else {}
@@ -200,8 +251,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
 
             client.call("qa.voice", step="start")
             try:
-                client.call("qa.wait_for", page="quack-settings", state="listening", timeout_ms=3000)
-                require_label("Read thread", "Button")
+                client.call("qa.wait_for", page="quack-settings", state="listening", settled=True, timeout_ms=3000)
+                assert_topbar_bounds("Settings", "Text")
                 tap("Read thread")
                 tap("Stop")
                 app_visible(portrait)
@@ -213,8 +264,9 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     client.call("qa.voice", step="finish")
 
             check(f"09-voice-conversation-{orientation}", True,
-                  "underlying Settings stays visible, current thread expands, reading survives completion, "
-                  "and Stop and Close restore Settings")
+                  "underlying Settings stays visible with zero top-bar occlusion, current thread expands, "
+                  "reading survives completion, and Stop and Close restore Settings")
+            nest_hub_topbar_sounds(portrait, orientation, size)
             avatar_free_voice(portrait, orientation, size)
             if verify_history:
                 conversation_history(portrait, orientation, size)

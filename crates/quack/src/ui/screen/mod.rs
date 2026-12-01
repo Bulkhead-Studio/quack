@@ -226,9 +226,27 @@ struct LiveDialogue {
     answer: String,
     finalized: VecDeque<(String, String)>,
     playing_finalized: bool,
+    spoken_languages: Vec<String>,
 }
 
 impl LiveDialogue {
+    fn set_spoken_languages(&mut self, spoken_languages: Vec<String>) {
+        self.spoken_languages = spoken_languages;
+    }
+
+    fn effective_spoken_languages(&self) -> Vec<String> {
+        if self.spoken_languages.is_empty() {
+            vec!["en".into(), "he".into(), "ru".into()]
+        } else {
+            self.spoken_languages.clone()
+        }
+    }
+
+    fn sanitize_heard(&self, raw: &str) -> String {
+        let langs = self.effective_spoken_languages();
+        quack_agent::sanitize_input_transcript(raw, &langs).unwrap_or_default()
+    }
+
     fn clear_caption(&mut self) {
         self.heard.clear();
         self.answer.clear();
@@ -237,8 +255,10 @@ impl LiveDialogue {
 
     fn update(&mut self, session_id: u64, update: DialogueUpdate) -> Option<(String, String)> {
         if update == DialogueUpdate::Start {
+            let spoken_languages = std::mem::take(&mut self.spoken_languages);
             *self = Self {
                 session_id: Some(session_id),
+                spoken_languages,
                 ..Self::default()
             };
             return None;
@@ -249,7 +269,7 @@ impl LiveDialogue {
         match update {
             DialogueUpdate::Heard(text) => {
                 self.playing_finalized = false;
-                self.heard = text;
+                self.heard = self.sanitize_heard(&text);
             }
             DialogueUpdate::Answer(text) => {
                 self.playing_finalized = false;
@@ -257,8 +277,15 @@ impl LiveDialogue {
             }
             DialogueUpdate::PlaybackSettled => self.playing_finalized = false,
             DialogueUpdate::Clear => self.clear_caption(),
-            DialogueUpdate::ForgetThread => *self = Self::default(),
+            DialogueUpdate::ForgetThread => {
+                let spoken_languages = std::mem::take(&mut self.spoken_languages);
+                *self = Self {
+                    spoken_languages,
+                    ..Self::default()
+                };
+            }
             DialogueUpdate::Complete { heard, answer, playback_pending, .. } => {
+                let heard = self.sanitize_heard(&heard);
                 self.clear_caption();
                 if !heard.trim().is_empty() || !answer.trim().is_empty() {
                     if self.finalized.len() == LIVE_DIALOGUE_EXCHANGES {
@@ -1331,6 +1358,32 @@ impl<S: Screen> Ui<S> {
         self.screen.set_mirror_frame(img);
     }
 
+    fn configured_spoken_languages(&self) -> Vec<String> {
+        if let Some(dir) = self.opts.state_dir.as_deref()
+            && let Ok(raw) = std::fs::read_to_string(dir.join("settings.json"))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = val
+                .pointer("/current/locale/spoken_languages")
+                .and_then(|v| v.as_array())
+        {
+            let langs: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !langs.is_empty() {
+                return langs;
+            }
+        }
+        let code = self.locale.borrow().code.trim().to_string();
+        let mut langs = vec!["en".to_string(), "he".to_string(), "ru".to_string()];
+        if !code.is_empty() && !langs.iter().any(|l| l.eq_ignore_ascii_case(&code)) {
+            langs.push(code);
+        }
+        langs
+    }
+
     fn project_dialogue(&self) {
         let desk = self.desk.borrow();
         let (heard, answer) = desk.dialogue.caption();
@@ -1365,9 +1418,13 @@ impl<S: Screen> Ui<S> {
                 let save_shared_history = matches!(&update, DialogueUpdate::Complete {
                     save_shared_history: true, ..
                 });
+                let spoken_languages = started.then(|| self.configured_spoken_languages());
                 let mut desk = self.desk.borrow_mut();
                 if !started && desk.dialogue.session_id != Some(session_id) {
                     return;
+                }
+                if let Some(langs) = spoken_languages {
+                    desk.dialogue.set_spoken_languages(langs);
                 }
                 let finalized = desk.dialogue.update(session_id, update);
                 drop(desk);
