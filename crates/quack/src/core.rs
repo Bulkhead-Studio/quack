@@ -770,11 +770,15 @@ impl Core {
                 if self.quack_voice.is_some() {
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
-                        if self.cfg.aec_enabled {
+                        if self.cfg.aec_enabled && !self.duplex.is_mic_paused() {
                             // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
                             // streaming open so the user can talk over Quack naturally for
                             // instant local neural-VAD + server-side barge-in.
                             self.d.mic.set(MicMode::Stream);
+                        } else if self.duplex.is_mic_paused() {
+                            // Explicit pre-Sound-Pack pause (`QuackVoicePauseMic`) stays closed
+                            // through the brief lead-in until the Sound Pack starts or finishes.
+                            self.d.mic.set(MicMode::Off);
                         } else {
                             self.mic_idle();
                             self.d.mic.request_reset();

@@ -946,13 +946,16 @@ impl QuackApplianceController {
                                 draining_sound = Some(id);
                             } else {
                                 pending_sound = Some(id);
-                                // If Gemini already streamed a pre-tool spoken lead-in ("Here's a dog!")
-                                // for this sole sound turn, suppress any duplicate post-tool lead-in after
-                                // toolResponse and pause mic uplink immediately so speaker echo never
-                                // re-triggers VAD before the Sound Pack plays. Never arm while other
-                                // tools are still in flight (compound requests like "play lion and turn off light").
-                                if timer.trace.audio_chunks_pre_tool > 0 && in_flight_tools.is_empty() {
-                                    suppress_post_tool_sound_audio = true;
+                                // Pause mic uplink immediately once a sole Sound Pack is queued so
+                                // high-gain far-field AGC2 echo during the brief lead-in ("Here's a
+                                // duck!") never leaks into Gemini Live and cancels the pending sound.
+                                // If Gemini already spoke a pre-tool lead-in, also suppress any
+                                // duplicate post-tool lead-in. Never arm while other tools are still
+                                // in flight (compound requests like "play lion and turn off light").
+                                if in_flight_tools.is_empty() {
+                                    if timer.trace.audio_chunks_pre_tool > 0 {
+                                        suppress_post_tool_sound_audio = true;
+                                    }
                                     let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
                                 }
                             }

@@ -106,6 +106,9 @@ pub struct DuplexTurnController {
     /// True while Gemini mic uplink is paused (either pre-media `QuackVoicePauseMic`,
     /// active `MediaPlaying`, or `Speaking` without WebRTC AEC3).
     mic_uplink_paused: bool,
+    /// True after an explicit `on_pause_mic()` (e.g., pending Sound Pack lead-in) so
+    /// `on_speaking(_, true)` preserves the pause until playback/follow-up completes.
+    explicit_mic_pause: bool,
     /// Optional acoustic tail unmute timestamp after a Sound Pack finishes so decaying hardware
     /// FIFO / room reverb never reaches Gemini Live as phantom follow-up syllables.
     uplink_unmute_at: Option<Instant>,
@@ -124,6 +127,7 @@ impl DuplexTurnController {
             epoch: 0,
             policy,
             mic_uplink_paused: false,
+            explicit_mic_pause: false,
             uplink_unmute_at: None,
         }
     }
@@ -248,6 +252,7 @@ impl DuplexTurnController {
     pub fn start_listening(&mut self, now: Instant) -> u64 {
         let epoch = self.next_epoch();
         self.mic_uplink_paused = false;
+        self.explicit_mic_pause = false;
         self.uplink_unmute_at = None;
         self.state = DuplexState::Listening {
             epoch,
@@ -269,6 +274,7 @@ impl DuplexTurnController {
             self.policy.conversation_base
         };
         self.mic_uplink_paused = false;
+        self.explicit_mic_pause = false;
         self.uplink_unmute_at = media_origin.then(|| now + self.policy.media_tail_mute);
         self.state = DuplexState::Listening {
             epoch,
@@ -287,6 +293,7 @@ impl DuplexTurnController {
         }
         let epoch = self.next_epoch();
         self.mic_uplink_paused = false;
+        self.explicit_mic_pause = false;
         self.uplink_unmute_at = None;
         self.state = DuplexState::Thinking { epoch };
         Some(epoch)
@@ -302,7 +309,9 @@ impl DuplexTurnController {
             return false;
         }
         let epoch = self.next_epoch();
-        self.mic_uplink_paused = !aec_enabled;
+        // Preserve an explicit pre-Sound-Pack `on_pause_mic()` across the brief spoken lead-in
+        // so high-gain far-field echo cannot interrupt the lead-in and cancel the pending sound.
+        self.mic_uplink_paused = self.explicit_mic_pause || !aec_enabled;
         self.uplink_unmute_at = None;
         self.state = DuplexState::Speaking {
             epoch,
@@ -314,6 +323,7 @@ impl DuplexTurnController {
     /// Pauses Gemini mic uplink (e.g., before a Sound Pack starts playing).
     pub fn on_pause_mic(&mut self) {
         self.mic_uplink_paused = true;
+        self.explicit_mic_pause = true;
         if matches!(self.state, DuplexState::Listening { .. }) {
             let epoch = self.next_epoch();
             self.state = DuplexState::Thinking { epoch };
@@ -325,6 +335,7 @@ impl DuplexTurnController {
     pub fn on_media_started(&mut self, source_id: SourceId, now: Instant) -> u64 {
         let epoch = self.next_epoch();
         self.mic_uplink_paused = true;
+        self.explicit_mic_pause = false;
         self.state = DuplexState::MediaPlaying {
             epoch,
             source_id,
@@ -488,6 +499,7 @@ impl DuplexTurnController {
     pub fn reset_idle(&mut self) {
         self.next_epoch();
         self.mic_uplink_paused = false;
+        self.explicit_mic_pause = false;
         self.uplink_unmute_at = None;
         self.state = DuplexState::Idle;
     }
@@ -734,5 +746,23 @@ mod tests {
         ctrl.on_media_started(sid2, t2);
         assert_eq!(ctrl.on_media_barge_in(t2 + Duration::from_secs(1)), Some(sid2));
         assert!(ctrl.can_stream_mic_at(t2 + Duration::from_secs(1), true));
+    }
+
+    #[test]
+    fn pause_mic_persists_across_sound_leadin_speaking_until_resume_followup() {
+        let mut ctrl = DuplexTurnController::default();
+        let t0 = Instant::now();
+        ctrl.start_listening(t0);
+        ctrl.on_pause_mic();
+        assert!(ctrl.is_mic_paused());
+        assert!(ctrl.on_speaking(t0 + Duration::from_millis(20), true));
+        assert!(
+            ctrl.is_mic_paused(),
+            "explicit pre-Sound-Pack pause must stay paused during brief lead-in Speaking"
+        );
+        assert!(!ctrl.can_stream_mic_at(t0 + Duration::from_millis(40), true));
+        ctrl.resume_followup(t0 + Duration::from_secs(1), false);
+        assert!(!ctrl.is_mic_paused());
+        assert!(ctrl.can_stream_mic_at(t0 + Duration::from_secs(1), true));
     }
 }
