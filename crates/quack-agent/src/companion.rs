@@ -38,7 +38,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 
 use crate::backup::{
-    self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES, RestoreSummary,
+    self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES,
+    RecoveryKeyReveal, RestoreSummary, RotateRecoveryKeyError,
 };
 use crate::family_link::{
     AcceptInviteRequest, AuthenticatedPeer, CompanionEventInput, FamilyEventInput, LinkScope,
@@ -70,6 +71,7 @@ const TAP_PAIR_TTL_SECS: u64 = 120;
 const OAUTH_STATE_TTL_SECS: u64 = 300;
 const SESSION_MAX_AGE_SECS: u64 = 2_592_000; // 30 days
 const MAX_PAIR_FAILURES_PER_WINDOW: usize = 5;
+const MAX_TAP_REQUESTS_PER_WINDOW: usize = 3;
 const PAIR_RATE_WINDOW_SECS: u64 = 60;
 const MAX_API_KEY_BYTES: usize = 4096;
 const MAX_OAUTH_PENDING: usize = 16;
@@ -141,6 +143,34 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "events.recent",
 ];
 
+const OWNER_ONLY_COMPANION_TOOLS: &[&str] = &[
+    "link.create_invite",
+    "link.join",
+    "link.update",
+    "link.unlink",
+    "link.set_shared_albums",
+];
+
+fn is_owner_only_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/backup/status")
+            | ("POST", "/api/backup/recovery-key")
+            | ("POST", "/api/backup/pull-token")
+            | ("POST", "/api/backup/restore")
+            | ("GET", "/api/auth/status")
+            | ("POST", "/api/auth/provider")
+            | ("POST", "/api/auth/oauth/start")
+            | ("POST", "/api/auth/oauth/exchange")
+            | ("POST", "/api/link/invite")
+            | ("POST", "/api/link/join")
+            | ("POST", "/api/link/update")
+            | ("DELETE", "/api/link/peer")
+            | ("POST", "/api/link/shared-albums")
+            | ("POST", "/api/pair/devices/role")
+    )
+}
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for the embedded Local Web Companion HTTP server.
@@ -162,12 +192,29 @@ pub struct PendingPairRequest {
     pub expires_at: u64,
 }
 
+/// Authorization tier for a paired Local Web Companion device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRole {
+    /// Household administrator: first paired device (or explicitly promoted by an existing Owner).
+    /// Required for backups/recovery keys, AI provider keys/OAuth, Family Link admin mutations,
+    /// device role changes, and revoking other devices.
+    #[default]
+    Owner,
+    /// Household member: subsequent devices paired while at least one Owner exists.
+    /// Retains full day-to-day control (clock, focus, timers, photos, family events/notes,
+    /// personal voice memory, self-unpair) without access to backups, secrets, or other devices.
+    Member,
+}
+
 /// Redacted summary of a paired companion device/session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDeviceSummary {
     pub id: String,
     pub device_name: String,
     pub client_kind: String, // "web" | "ios"
+    #[serde(default)]
+    pub role: DeviceRole,
     pub paired_at: u64,
     pub last_seen_at: u64,
 }
@@ -187,6 +234,9 @@ pub struct CompanionUiSnapshot {
 
 #[derive(Debug, Clone)]
 struct AuthenticatedDevice {
+    id: String,
+    device_name: String,
+    role: DeviceRole,
     voice_owner: String,
 }
 
@@ -200,6 +250,8 @@ struct StoredSessionRecord {
     token_sha256: String,
     device_name: String,
     client_kind: String,
+    #[serde(default)]
+    role: DeviceRole,
     paired_at: u64,
     last_seen_at: u64,
 }
@@ -223,6 +275,7 @@ struct PendingTapInternal {
     client_kind: String,
     verification_code: String,
     poll_token: String,
+    requester_ip: IpAddr,
     expires_at: u64,
     approved: bool,
     denied: bool,
@@ -292,6 +345,7 @@ struct CompanionState {
     qr_pairing: Mutex<Option<QrPairingState>>,
     pending_tap: Mutex<Option<PendingTapInternal>>,
     pair_failures: Mutex<HashMap<IpAddr, Vec<u64>>>,
+    tap_requests: Mutex<HashMap<IpAddr, Vec<u64>>>,
     oauth_pending: Mutex<Vec<OAuthPendingEntry>>,
     auth_file_lock: Mutex<()>,
     photos_lock: AsyncMutex<()>,
@@ -341,14 +395,31 @@ impl CompanionServerHandle {
         let owners = self.state.revoke_all_devices()?;
         let count = owners.len();
         self.state.forget_revoked_owners(&owners)?;
+        if let Err(err) =
+            backup::lock_recovery_key_and_revoke_pull_token(&self.state.config.state_dir)
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to lock recovery key and revoke pull token after unpair-all"
+            );
+        }
         self.state.mark_ui_dirty();
         Ok(count)
     }
 
     pub fn revoke_device(&self, device_id: &str) -> Result<bool, String> {
-        let revoked = self.state.revoke_device(device_id)?;
+        let (revoked, remaining) = self.state.revoke_device(device_id)?;
         if let Some(owner) = revoked {
             self.state.forget_revoked_owners(&[owner])?;
+            if remaining == 0
+                && let Err(err) =
+                    backup::lock_recovery_key_and_revoke_pull_token(&self.state.config.state_dir)
+            {
+                tracing::warn!(
+                    error = %err,
+                    "failed to lock recovery key after revoking last companion device"
+                );
+            }
             self.state.mark_ui_dirty();
             Ok(true)
         } else {
@@ -441,6 +512,7 @@ pub async fn start_companion_server(
         qr_pairing: Mutex::new(None),
         pending_tap: Mutex::new(None),
         pair_failures: Mutex::new(HashMap::new()),
+        tap_requests: Mutex::new(HashMap::new()),
         oauth_pending: Mutex::new(Vec::new()),
         auth_file_lock: Mutex::new(()),
         photos_lock: AsyncMutex::new(()),
@@ -585,19 +657,25 @@ impl CompanionState {
 
     fn deny_pending(&self, request_id: &str) -> Result<bool, String> {
         let now = now_epoch_u64();
-        let mut guard = self.pending_tap.lock().unwrap();
-        let Some(entry) = guard.as_mut() else {
-            return Ok(false);
+        let denied_ip = {
+            let mut guard = self.pending_tap.lock().unwrap();
+            let Some(entry) = guard.as_mut() else {
+                return Ok(false);
+            };
+            if now >= entry.expires_at {
+                *guard = None;
+                return Ok(false);
+            }
+            if entry.request_id != request_id {
+                return Ok(false);
+            }
+            entry.denied = true;
+            entry.approved = false;
+            Some(entry.requester_ip)
         };
-        if now >= entry.expires_at {
-            *guard = None;
-            return Ok(false);
+        if let Some(ip) = denied_ip {
+            self.record_pair_failure(ip);
         }
-        if entry.request_id != request_id {
-            return Ok(false);
-        }
-        entry.denied = true;
-        entry.approved = false;
         Ok(true)
     }
 
@@ -610,6 +688,7 @@ impl CompanionState {
                 id: s.id.clone(),
                 device_name: s.device_name.clone(),
                 client_kind: s.client_kind.clone(),
+                role: s.role,
                 paired_at: s.paired_at,
                 last_seen_at: s.last_seen_at,
             })
@@ -627,7 +706,7 @@ impl CompanionState {
         Ok(owners)
     }
 
-    fn revoke_device(&self, device_id: &str) -> Result<Option<String>, String> {
+    fn revoke_device(&self, device_id: &str) -> Result<(Option<String>, usize), String> {
         let mut guard = self.sessions.lock().unwrap();
         let mut revoked_owner = None;
         guard.retain(|s| {
@@ -638,10 +717,64 @@ impl CompanionState {
                 true
             }
         });
+        let remaining = guard.len();
         if revoked_owner.is_some() {
             save_sessions(&self.sessions_path, &guard)?;
         }
-        Ok(revoked_owner)
+        Ok((revoked_owner, remaining))
+    }
+
+    fn revoke_device_checked(
+        &self,
+        device_id: &str,
+    ) -> Result<Result<(Option<String>, usize), &'static str>, String> {
+        let mut guard = self.sessions.lock().unwrap();
+        let Some(pos) = guard.iter().position(|s| s.id == device_id) else {
+            return Ok(Ok((None, guard.len())));
+        };
+        if guard[pos].role == DeviceRole::Owner && guard.len() > 1 {
+            let owner_count = guard.iter().filter(|s| s.role == DeviceRole::Owner).count();
+            if owner_count <= 1 {
+                return Ok(Err(
+                    "promote another device to owner before removing the last owner",
+                ));
+            }
+        }
+        let removed = guard.remove(pos);
+        let remaining = guard.len();
+        save_sessions(&self.sessions_path, &guard)?;
+        Ok(Ok((
+            Some(voice_owner_principal(&removed.token_sha256)),
+            remaining,
+        )))
+    }
+
+    fn set_device_role(
+        &self,
+        device_id: &str,
+        role: DeviceRole,
+    ) -> Result<Result<Option<PairedDeviceSummary>, &'static str>, String> {
+        let mut guard = self.sessions.lock().unwrap();
+        let Some(pos) = guard.iter().position(|s| s.id == device_id) else {
+            return Ok(Ok(None));
+        };
+        if guard[pos].role == DeviceRole::Owner && role == DeviceRole::Member {
+            let owner_count = guard.iter().filter(|s| s.role == DeviceRole::Owner).count();
+            if owner_count <= 1 {
+                return Ok(Err("cannot demote the last owner device"));
+            }
+        }
+        guard[pos].role = role;
+        let summary = PairedDeviceSummary {
+            id: guard[pos].id.clone(),
+            device_name: guard[pos].device_name.clone(),
+            client_kind: guard[pos].client_kind.clone(),
+            role: guard[pos].role,
+            paired_at: guard[pos].paired_at,
+            last_seen_at: guard[pos].last_seen_at,
+        };
+        save_sessions(&self.sessions_path, &guard)?;
+        Ok(Ok(Some(summary)))
     }
 
     fn forget_revoked_owners(&self, owners: &[String]) -> Result<(), String> {
@@ -670,15 +803,21 @@ impl CompanionState {
             "web".to_string()
         };
         let id = csprng_hex(8)?;
+        let mut guard = self.sessions.lock().unwrap();
+        let role = if guard.iter().any(|s| s.role == DeviceRole::Owner) {
+            DeviceRole::Member
+        } else {
+            DeviceRole::Owner
+        };
         let record = StoredSessionRecord {
             id: id.clone(),
             token_sha256: token_hash,
             device_name: device_name.clone(),
             client_kind: client_kind.clone(),
+            role,
             paired_at: now,
             last_seen_at: now,
         };
-        let mut guard = self.sessions.lock().unwrap();
         guard.push(record);
         save_sessions(&self.sessions_path, &guard)?;
         Ok((
@@ -687,6 +826,7 @@ impl CompanionState {
                 id,
                 device_name,
                 client_kind,
+                role,
                 paired_at: now,
                 last_seen_at: now,
             },
@@ -709,11 +849,16 @@ impl CompanionState {
         let idx = matched_idx?;
         let should_persist = now.saturating_sub(guard[idx].last_seen_at) >= 60;
         guard[idx].last_seen_at = now;
-        let voice_owner = voice_owner_principal(&guard[idx].token_sha256);
+        let device = AuthenticatedDevice {
+            id: guard[idx].id.clone(),
+            device_name: guard[idx].device_name.clone(),
+            role: guard[idx].role,
+            voice_owner: voice_owner_principal(&guard[idx].token_sha256),
+        };
         if should_persist {
             let _ = save_sessions(&self.sessions_path, &guard);
         }
-        Some(AuthenticatedDevice { voice_owner })
+        Some(device)
     }
 
     fn is_pair_rate_limited(&self, peer_ip: IpAddr) -> bool {
@@ -735,6 +880,19 @@ impl CompanionState {
         let list = guard.entry(peer_ip).or_default();
         list.retain(|&ts| ts >= cutoff);
         list.push(now);
+    }
+
+    fn check_and_record_tap_request(&self, peer_ip: IpAddr) -> bool {
+        let now = now_epoch_u64();
+        let cutoff = now.saturating_sub(PAIR_RATE_WINDOW_SECS);
+        let mut guard = self.tap_requests.lock().unwrap();
+        let list = guard.entry(peer_ip).or_default();
+        list.retain(|&ts| ts >= cutoff);
+        if list.len() >= MAX_TAP_REQUESTS_PER_WINDOW {
+            return false;
+        }
+        list.push(now);
+        true
     }
 }
 
@@ -890,15 +1048,41 @@ async fn handle_connection(
                 .await;
             }
         } else if head.method == "GET" && head.path == "/api/backup/latest" {
-            let device_ok = extract_auth_token(&head.headers)
+            let auth_device = extract_auth_token(&head.headers)
                 .as_deref()
-                .is_some_and(|tok| state.authenticate_token(tok).is_some());
-            let pull_ok = !device_ok
-                && extract_bearer_token(&head.headers).is_some_and(|tok| {
+                .and_then(|tok| state.authenticate_token(tok));
+            if let Some(dev) = auth_device {
+                if dev.role != DeviceRole::Owner {
+                    let mut stream = reader.into_inner();
+                    return write_json_error(
+                        &mut stream,
+                        "403 Forbidden",
+                        "owner role required",
+                        true,
+                    )
+                    .await;
+                }
+            } else {
+                let pull_ok = extract_bearer_token(&head.headers).is_some_and(|tok| {
                     !tok.bytes().any(|b| b.is_ascii_control())
                         && backup::verify_pull_token(&state.config.state_dir, &tok)
                 });
-            if !device_ok && !pull_ok {
+                if !pull_ok {
+                    let mut stream = reader.into_inner();
+                    return write_json_error(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "authentication required",
+                        true,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let Some(dev) = extract_auth_token(&head.headers)
+                .as_deref()
+                .and_then(|tok| state.authenticate_token(tok))
+            else {
                 let mut stream = reader.into_inner();
                 return write_json_error(
                     &mut stream,
@@ -907,20 +1091,17 @@ async fn handle_connection(
                     true,
                 )
                 .await;
+            };
+            if is_owner_only_route(&head.method, &head.path) && dev.role != DeviceRole::Owner {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "owner role required",
+                    true,
+                )
+                .await;
             }
-        } else if extract_auth_token(&head.headers)
-            .as_deref()
-            .and_then(|tok| state.authenticate_token(tok))
-            .is_none()
-        {
-            let mut stream = reader.into_inner();
-            return write_json_error(
-                &mut stream,
-                "401 Unauthorized",
-                "authentication required",
-                true,
-            )
-            .await;
         }
     }
 
@@ -1462,6 +1643,7 @@ async fn dispatch_request(
                     "friendly_url": state.friendly_url,
                     "version": env!("CARGO_PKG_VERSION"),
                     "paired": authenticated_device.is_some(),
+                    "role": authenticated_device.as_ref().map(|d| d.role),
                     "capabilities": {
                         "photos": true,
                         "oauth": true,
@@ -1536,15 +1718,20 @@ async fn dispatch_request(
         _ => {}
     }
 
-    // Scoped read-only backup pull endpoint: accepts EITHER paired session OR pull token.
+    // Scoped read-only backup pull endpoint: accepts EITHER Owner paired session OR pull token.
     // Pull tokens are NEVER accepted on any other route.
     if req.method == "GET" && req.path == "/api/backup/latest" {
-        let pull_authorized = authenticated_device.is_none()
-            && extract_bearer_token(&req.headers).is_some_and(|tok| {
-                !tok.bytes().any(|b| b.is_ascii_control())
-                    && backup::verify_pull_token(&state.config.state_dir, &tok)
-            });
-        if authenticated_device.is_none() && !pull_authorized {
+        if let Some(dev) = authenticated_device {
+            if dev.role != DeviceRole::Owner {
+                return HttpResponse::json("403 Forbidden", json!({ "error": "owner role required" }));
+            }
+            return handle_backup_latest(state, req).await;
+        }
+        let pull_authorized = extract_bearer_token(&req.headers).is_some_and(|tok| {
+            !tok.bytes().any(|b| b.is_ascii_control())
+                && backup::verify_pull_token(&state.config.state_dir, &tok)
+        });
+        if !pull_authorized {
             return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
         }
         return handle_backup_latest(state, req).await;
@@ -1554,10 +1741,14 @@ async fn dispatch_request(
         return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
     };
 
+    if is_owner_only_route(&req.method, &req.path) && device.role != DeviceRole::Owner {
+        return HttpResponse::json("403 Forbidden", json!({ "error": "owner role required" }));
+    }
+
     // 4. Authenticated API routes
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state, &device).await,
-        ("POST", "/api/tool") => handle_post_tool(state, req).await,
+        ("POST", "/api/tool") => handle_post_tool(state, req, &device).await,
         ("GET", "/api/family/events") => handle_family_events_list(state),
         ("POST", "/api/family/events") => handle_family_events_add(state, req),
         ("DELETE", "/api/family/events") => handle_family_events_delete(state, req),
@@ -1573,7 +1764,7 @@ async fn dispatch_request(
         ("DELETE", "/api/link/peer") => handle_link_peer_delete(state, req),
         ("POST", "/api/link/shared-albums") => handle_link_shared_albums(state, req),
         ("GET", "/api/backup/status") => handle_backup_status(state, req, peer).await,
-        ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state).await,
+        ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state, req).await,
         ("POST", "/api/backup/pull-token") => handle_backup_pull_token(state, req, peer).await,
         ("POST", "/api/backup/restore") => handle_backup_restore(state, req).await,
         ("GET", "/api/voice-memory") => {
@@ -1594,21 +1785,47 @@ async fn dispatch_request(
             let devices = state.paired_device_summaries();
             HttpResponse::json("200 OK", json!({ "devices": devices }))
         }
+        ("POST", "/api/pair/devices/role") => handle_pair_device_role(state, req),
         ("DELETE", "/api/pair/devices") => {
             let params = parse_query(&req.query);
             let Some(id) = params.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
                 return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
             };
-            match state.revoke_device(id) {
-                Ok(Some(owner)) => {
+            if device.role != DeviceRole::Owner && id != device.id {
+                return HttpResponse::json(
+                    "403 Forbidden",
+                    json!({ "error": "owner role required to remove other devices" }),
+                );
+            }
+            match state.revoke_device_checked(id) {
+                Ok(Ok((Some(owner), remaining))) => {
                     let runtime = state.runtime.clone();
                     let forget = tokio::task::spawn_blocking(move || {
                         runtime.ctx.voice_memory.consent_step(&owner, "forget_me")
                     })
                     .await;
+                    if remaining == 0 {
+                        let state_dir = state.config.state_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            backup::lock_recovery_key_and_revoke_pull_token(&state_dir)
+                        })
+                        .await;
+                    }
                     state.mark_ui_dirty();
+                    let pull_token_configured =
+                        backup::pull_token_configured(&state.config.state_dir);
+                    let linked_peer_count =
+                        state.runtime.ctx.family_link.list_peers_redacted().len();
                     match forget {
-                        Ok(Ok(())) => HttpResponse::json("200 OK", json!({ "revoked": true, "id": id })),
+                        Ok(Ok(())) => HttpResponse::json(
+                            "200 OK",
+                            json!({
+                                "revoked": true,
+                                "id": id,
+                                "pull_token_configured": pull_token_configured,
+                                "linked_peer_count": linked_peer_count,
+                            }),
+                        ),
                         Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
                         Err(_) => HttpResponse::json(
                             "500 Internal Server Error",
@@ -1616,7 +1833,10 @@ async fn dispatch_request(
                         ),
                     }
                 }
-                Ok(None) => HttpResponse::json("404 Not Found", json!({ "error": "device not found" })),
+                Ok(Ok((None, _))) => {
+                    HttpResponse::json("404 Not Found", json!({ "error": "device not found" }))
+                }
+                Ok(Err(msg)) => HttpResponse::json("409 Conflict", json!({ "error": msg })),
                 Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
             }
         }
@@ -1773,6 +1993,12 @@ async fn handle_pair_request(
             json!({ "error": "too many pairing attempts; try again later" }),
         );
     }
+    if !state.check_and_record_tap_request(peer.ip()) {
+        return HttpResponse::json(
+            "429 Too Many Requests",
+            json!({ "error": "too many pairing requests; try again later" }),
+        );
+    }
     let payload: Value = if req.body.is_empty() {
         json!({})
     } else {
@@ -1839,6 +2065,7 @@ async fn handle_pair_request(
             client_kind,
             verification_code: verification_code.clone(),
             poll_token: poll_token.clone(),
+            requester_ip: peer.ip(),
             expires_at,
             approved: false,
             denied: false,
@@ -2004,6 +2231,11 @@ async fn handle_get_state(
             "music": music.output,
             "wake": wake.output,
             "auth": auth,
+            "current_device": {
+                "id": device.id,
+                "device_name": device.device_name,
+                "role": device.role,
+            },
             "paired_devices": paired_devices,
             "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "room_listening": false, "available": false, "consent": "idle", "private_request": null })),
             "family": {
@@ -2073,6 +2305,12 @@ async fn handle_voice_memory(
             json!({ "error": "Invalid voice memory action." }),
         );
     };
+    if matches!(change.action, VoiceMemoryAction::Erase) && device.role != DeviceRole::Owner {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "owner role required to erase all household voice memory" }),
+        );
+    }
     let is_private_decision = matches!(
         change.action,
         VoiceMemoryAction::AllowPrivate | VoiceMemoryAction::DenyPrivate
@@ -2153,7 +2391,11 @@ async fn handle_voice_memory(
     }
 }
 
-async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+async fn handle_post_tool(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    device: &AuthenticatedDevice,
+) -> HttpResponse {
     let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
     };
@@ -2166,6 +2408,12 @@ async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> H
             json!({ "error": format!("tool '{tool_name}' is not allowed via companion") }),
         );
     };
+    if OWNER_ONLY_COMPANION_TOOLS.contains(&canonical_tool) && device.role != DeviceRole::Owner {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "owner role required" }),
+        );
+    }
     let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
     let remove_companion_slug = if canonical_tool == "screensaver.remove_album" {
         args.get("album_id")
@@ -3896,6 +4144,8 @@ async fn handle_backup_status(
         "200 OK",
         json!({
             "recovery_key_initialized": status.recovery_key_initialized,
+            "recovery_key_revealed": status.recovery_key_revealed,
+            "recovery_key_locked": status.recovery_key_locked,
             "pull_token_configured": status.pull_token_configured,
             "content_etag": status.content_etag,
             "last_backup_at_unix": status.last_backup_at_unix,
@@ -3906,15 +4156,131 @@ async fn handle_backup_status(
     )
 }
 
-async fn handle_backup_recovery_key(state: &Arc<CompanionState>) -> HttpResponse {
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryKeyRequest {
+    #[serde(default)]
+    rotate: bool,
+    #[serde(default)]
+    current_recovery_key: Option<String>,
+}
+
+async fn handle_backup_recovery_key(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+) -> HttpResponse {
+    let parsed: RecoveryKeyRequest = if req.body.is_empty() {
+        RecoveryKeyRequest::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+            }
+        }
+    };
     let state_dir = state.config.state_dir.clone();
-    match tokio::task::spawn_blocking(move || backup::ensure_recovery_key(&state_dir)).await {
-        Ok(Ok(recovery_key)) => HttpResponse::json("200 OK", json!({ "recovery_key": recovery_key })),
+    if parsed.rotate {
+        let Some(current) = parsed
+            .current_recovery_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(str::to_string)
+        else {
+            return HttpResponse::json(
+                "403 Forbidden",
+                json!({
+                    "error": "current_recovery_key is required to rotate the recovery key",
+                }),
+            );
+        };
+        return match tokio::task::spawn_blocking(move || {
+            backup::rotate_recovery_key_verified(&state_dir, &current)
+        })
+        .await
+        {
+            Ok(Ok(recovery_key)) => HttpResponse::json(
+                "200 OK",
+                json!({
+                    "recovery_key": recovery_key,
+                    "one_time_reveal": true,
+                    "rotated": true,
+                }),
+            ),
+            Ok(Err(RotateRecoveryKeyError::InvalidCurrentKey)) => HttpResponse::json(
+                "403 Forbidden",
+                json!({ "error": "current recovery key did not match" }),
+            ),
+            Ok(Err(RotateRecoveryKeyError::NotInitialized)) => HttpResponse::json(
+                "409 Conflict",
+                json!({ "error": "recovery key is not initialized yet" }),
+            ),
+            Ok(Err(RotateRecoveryKeyError::Internal(e))) => {
+                HttpResponse::json("500 Internal Server Error", json!({ "error": e }))
+            }
+            Err(e) => HttpResponse::json(
+                "500 Internal Server Error",
+                json!({ "error": format!("recovery key worker: {e}") }),
+            ),
+        };
+    }
+
+    match tokio::task::spawn_blocking(move || backup::reveal_recovery_key_once(&state_dir)).await {
+        Ok(Ok(RecoveryKeyReveal::Revealed(recovery_key))) => HttpResponse::json(
+            "200 OK",
+            json!({
+                "recovery_key": recovery_key,
+                "one_time_reveal": true,
+                "rotated": false,
+            }),
+        ),
+        Ok(Ok(RecoveryKeyReveal::AlreadyRevealed { locked })) => {
+            let msg = if locked {
+                "Recovery key is locked after unpair-all. Provide your saved current recovery key to rotate, or run 'quackctl backup keygen' locally on the display."
+            } else {
+                "Recovery key was already shown once. Provide the current recovery key to rotate, or run 'quackctl backup keygen' locally on the display."
+            };
+            HttpResponse::json(
+                "409 Conflict",
+                json!({
+                    "error": msg,
+                    "already_revealed": true,
+                    "locked": locked,
+                }),
+            )
+        }
         Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
         Err(e) => HttpResponse::json(
             "500 Internal Server Error",
             json!({ "error": format!("recovery key worker: {e}") }),
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairDeviceRoleRequest {
+    id: String,
+    role: DeviceRole,
+}
+
+fn handle_pair_device_role(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<PairDeviceRoleRequest>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let id = payload.id.trim();
+    if id.is_empty() {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
+    }
+    match state.set_device_role(id, payload.role) {
+        Ok(Ok(Some(device))) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "updated": true, "device": device }))
+        }
+        Ok(Ok(None)) => HttpResponse::json("404 Not Found", json!({ "error": "device not found" })),
+        Ok(Err(msg)) => HttpResponse::json("409 Conflict", json!({ "error": msg })),
+        Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
     }
 }
 
@@ -5802,7 +6168,7 @@ mod tests {
             .unwrap();
         }
 
-        // Fetch recovery key.
+        // Fetch recovery key once (one-time HTTP reveal).
         let key_resp = client
             .post(format!("{base}/api/backup/recovery-key"))
             .header("Authorization", &auth_hdr)
@@ -5818,8 +6184,32 @@ mod tests {
             Some("no-store")
         );
         let key_json: Value = key_resp.json().await.unwrap();
+        assert_eq!(key_json["one_time_reveal"], true);
+        assert_eq!(key_json["rotated"], false);
         let recovery_key = key_json["recovery_key"].as_str().unwrap().to_string();
         assert!(!recovery_key.is_empty());
+
+        // Second reveal over HTTP MUST fail closed with 409 Conflict.
+        let second_reveal = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second_reveal.status().as_u16(), 409);
+        let second_json: Value = second_reveal.json().await.unwrap();
+        assert_eq!(second_json["already_revealed"], true);
+        assert_eq!(second_json["locked"], false);
+
+        // Blind or mismatched rotation MUST fail closed with 403 Forbidden.
+        let bad_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "rotate": true, "current_recovery_key": "wrong-key" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_rotate.status().as_u16(), 403);
 
         // Download encrypted backup as paired session.
         let dl = client
@@ -5844,6 +6234,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["recovery_key_initialized"], true);
+        assert_eq!(status["recovery_key_revealed"], true);
+        assert_eq!(status["recovery_key_locked"], false);
         assert!(status["tracked_files"].as_u64().unwrap() >= 1);
         assert!(!status["content_etag"].as_str().unwrap().is_empty());
 
@@ -6593,7 +6985,30 @@ mod tests {
             .unwrap();
         assert_eq!(blocked.status().as_u16(), 409);
 
-        // Revoke device A via HTTP DELETE /api/pair/devices?id=...
+        // Device A is Owner (first paired); Device B is Member (second paired).
+        assert_eq!(devices[0].role, DeviceRole::Owner);
+        assert_eq!(devices[1].role, DeviceRole::Member);
+        let device_b_id = devices[1].id.clone();
+
+        // Member B cannot revoke Owner A until promoted to Owner.
+        let denied_revoke = client
+            .delete(format!("{base}/api/pair/devices?id={device_a_id}"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_revoke.status().as_u16(), 403);
+
+        // Owner A promotes Device B to Owner, then Device B revokes Device A via HTTP DELETE.
+        let promote = client
+            .post(format!("{base}/api/pair/devices/role"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "id": device_b_id, "role": "owner" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(promote.status().as_u16(), 200);
+
         let revoke = client
             .delete(format!("{base}/api/pair/devices?id={device_a_id}"))
             .bearer_auth(&token_b)
@@ -7104,6 +7519,342 @@ mod tests {
             sentinel.exists(),
             "sentinel.txt outside album_dir must NOT be deleted by malicious manifest entry"
         );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn member_device_is_blocked_from_owner_routes_and_can_only_self_unpair() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let owner_tok = pair_via_qr(&handle, &client).await;
+        let member_tok = pair_via_qr(&handle, &client).await;
+        let devices = handle.state.paired_device_summaries();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].role, DeviceRole::Owner);
+        assert_eq!(devices[1].role, DeviceRole::Member);
+        let owner_id = devices[0].id.clone();
+        let member_id = devices[1].id.clone();
+
+        // /api/state exposes current_device.role for both devices.
+        let owner_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(owner_state["current_device"]["role"], "owner");
+        assert_eq!(owner_state["current_device"]["id"], owner_id);
+
+        let member_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(member_state["current_device"]["role"], "member");
+        assert_eq!(member_state["current_device"]["id"], member_id);
+
+        // Mint a scoped pull token as Owner to prove pull-token auth still works on /api/backup/latest.
+        let pull_resp: Value = client
+            .post(format!("{base}/api/backup/pull-token"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pull_tok = pull_resp["pull_token"].as_str().unwrap().to_string();
+
+        // Member MUST receive 403 Forbidden on every Owner-only route.
+        for (method, path, body) in [
+            ("GET", "/api/backup/status", None),
+            ("GET", "/api/backup/latest", None),
+            ("POST", "/api/backup/recovery-key", Some(json!({}))),
+            ("POST", "/api/backup/pull-token", Some(json!({}))),
+            ("GET", "/api/auth/status", None),
+            ("POST", "/api/auth/provider", Some(json!({ "provider": "openai", "api_key": "x" }))),
+            ("POST", "/api/link/invite", Some(json!({ "scope": "extended_family" }))),
+            ("POST", "/api/link/join", Some(json!({ "invite": "invalid" }))),
+            ("DELETE", "/api/link/peer?id=nope", None),
+            ("POST", "/api/pair/devices/role", Some(json!({ "id": member_id, "role": "owner" }))),
+            ("POST", "/api/tool", Some(json!({ "tool": "link.create_invite", "args": {} }))),
+            ("POST", "/api/voice-memory", Some(json!({ "action": "erase" }))),
+        ] {
+            let url = format!("{base}{path}");
+            let mut req = match method {
+                "GET" => client.get(&url),
+                "POST" => client.post(&url),
+                "DELETE" => client.delete(&url),
+                _ => unreachable!(),
+            }
+            .bearer_auth(&member_tok);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                403,
+                "Member must be rejected with 403 on {method} {path}"
+            );
+        }
+
+        // Pre-body gate: Member posting a huge /api/backup/restore gets immediate 403 without sending body.
+        let mut raw = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        let req_head = format!(
+            "POST /api/backup/restore HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {member_tok}\r\nContent-Length: 60000000\r\n\r\n",
+            handle.local_addr()
+        );
+        raw.write_all(req_head.as_bytes()).await.unwrap();
+        raw.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), raw.read_to_end(&mut raw_resp))
+            .await
+            .expect("Member /api/backup/restore must fail immediately pre-body")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw_resp).starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected immediate 403 Forbidden, got: {}",
+            String::from_utf8_lossy(&raw_resp)
+        );
+
+        // Scoped pull token still succeeds on GET /api/backup/latest.
+        let pull_dl = client
+            .get(format!("{base}/api/backup/latest"))
+            .bearer_auth(&pull_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pull_dl.status().as_u16(), 200);
+
+        // Member retains day-to-day household controls (e.g. settings.get).
+        let daily_tool = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "tool": "settings.get", "args": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(daily_tool.status().as_u16(), 200);
+
+        // Owner cannot demote or remove the last remaining Owner while a Member exists.
+        let demote_last = client
+            .post(format!("{base}/api/pair/devices/role"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "id": owner_id, "role": "member" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(demote_last.status().as_u16(), 409);
+
+        let remove_last_owner = client
+            .delete(format!("{base}/api/pair/devices?id={owner_id}"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove_last_owner.status().as_u16(), 409);
+
+        // Member cannot unpair Owner, but CAN self-unpair.
+        let remove_owner = client
+            .delete(format!("{base}/api/pair/devices?id={owner_id}"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove_owner.status().as_u16(), 403);
+
+        let self_unpair = client
+            .delete(format!("{base}/api/pair/devices?id={member_id}"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_unpair.status().as_u16(), 200);
+        let self_json: Value = self_unpair.json().await.unwrap();
+        assert_eq!(self_json["revoked"], true);
+        assert_eq!(self_json["pull_token_configured"], true);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn unpair_all_locks_recovery_key_and_revokes_pull_token_against_re_paired_thief() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Owner pairs, saves AI credentials and mints a pull token, but NEVER clicks Reveal Key.
+        let owner_tok = pair_via_qr(&handle, &client).await;
+        let secret_val = ["theft", "guard", "1357", "mnop"].join("-");
+        let save = client
+            .post(format!("{base}/api/auth/provider"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "provider": "openai", "api_key": secret_val }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save.status().as_u16(), 200);
+        let pull_json: Value = client
+            .post(format!("{base}/api/backup/pull-token"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pull_tok = pull_json["pull_token"].as_str().unwrap().to_string();
+
+        // Thief taps "Unpair All" on a stolen unit.
+        assert_eq!(handle.revoke_all_devices().unwrap(), 1);
+
+        // Old pull token is immediately dead.
+        let dead_pull = client
+            .get(format!("{base}/api/backup/latest"))
+            .bearer_auth(&pull_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dead_pull.status().as_u16(), 401);
+
+        // Thief pairs their phone onto the empty session list (becomes first Owner).
+        let thief_tok = pair_via_qr(&handle, &client).await;
+
+        // Status reports recovery_key_locked=true, recovery_key_revealed=true, pull_token_configured=false.
+        let status: Value = client
+            .get(format!("{base}/api/backup/status"))
+            .bearer_auth(&thief_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["recovery_key_initialized"], true);
+        assert_eq!(status["recovery_key_revealed"], true);
+        assert_eq!(status["recovery_key_locked"], true);
+        assert_eq!(status["pull_token_configured"], false);
+
+        // Thief CANNOT reveal the recovery key (409 locked) and CANNOT blindly rotate it (403).
+        let reveal_attempt = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reveal_attempt.status().as_u16(), 409);
+        let reveal_json: Value = reveal_attempt.json().await.unwrap();
+        assert_eq!(reveal_json["locked"], true);
+
+        let blind_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .json(&json!({ "rotate": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blind_rotate.status().as_u16(), 403);
+
+        let wrong_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .json(&json!({ "rotate": true, "current_recovery_key": "not-the-key" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_rotate.status().as_u16(), 403);
+
+        // Legitimate owner who saved the recovery key on disk CAN still perform verified rotation.
+        let real_key =
+            backup::ensure_recovery_key(&dir.path().join("companion_state")).unwrap();
+        let verified_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .json(&json!({ "rotate": true, "current_recovery_key": real_key }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verified_rotate.status().as_u16(), 200);
+        let rot_json: Value = verified_rotate.json().await.unwrap();
+        assert_eq!(rot_json["rotated"], true);
+        assert_ne!(rot_json["recovery_key"].as_str().unwrap(), real_key);
+
+        // Legacy companion-sessions.json without a "role" field defaults cleanly to Owner.
+        let legacy_json = json!({
+            "sessions": [{
+                "id": "legacy01",
+                "token_sha256": "a".repeat(64),
+                "device_name": "Legacy Phone",
+                "client_kind": "web",
+                "paired_at": 1_700_000_000u64,
+                "last_seen_at": 1_700_000_000u64
+            }]
+        });
+        let parsed: PersistedSessions = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.sessions[0].role, DeviceRole::Owner);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tap_pair_request_rate_limit_and_deny_lockout() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // 3 tap-pair requests succeed; denying each records a failure against requester_ip.
+        for idx in 0..3 {
+            let resp = client
+                .post(format!("{base}/api/pair/request"))
+                .json(&json!({ "device_name": format!("Spammer {idx}") }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let body: Value = resp.json().await.unwrap();
+            let req_id = body["request_id"].as_str().unwrap();
+            assert!(handle.deny_pending(req_id).unwrap());
+        }
+
+        // 4th tap-pair request within the 60s window MUST be rate-limited (429).
+        let fourth = client
+            .post(format!("{base}/api/pair/request"))
+            .json(&json!({ "device_name": "Spammer 3" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fourth.status().as_u16(), 429);
+
+        // 2 more failures push the 3 denied tap-requests over MAX_PAIR_FAILURES_PER_WINDOW (5),
+        // locking out the peer IP on /api/pair/claim as well.
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        handle.state.record_pair_failure(peer_ip);
+        handle.state.record_pair_failure(peer_ip);
+        assert!(handle.state.is_pair_rate_limited(peer_ip));
+
+        let blocked_claim = client
+            .post(format!("{base}/api/pair/claim"))
+            .json(&json!({ "code": "anything" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_claim.status().as_u16(), 429);
 
         handle.shutdown();
     }

@@ -70,7 +70,7 @@ USAGE:
   quackctl mcp-stdio [--principal mcp|maintainer] [--mock-home]
   quackctl mcp-http [--bind 127.0.0.1:0] [--principal mcp|maintainer] [--mock-home]
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
-  quackctl backup <keygen|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
+  quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
 "
     );
@@ -576,7 +576,7 @@ async fn run_cameras_cli(args: &[String]) -> Result<(), String> {
 fn run_backup_cli(args: &[String]) -> Result<(), String> {
     use quack_agent::backup::{
         BackupOptions, backup_status, ensure_recovery_key, export_encrypted_backup,
-        restore_encrypted_backup, write_file_atomic_durable,
+        force_rotate_recovery_key, restore_encrypted_backup, write_file_atomic_durable,
     };
 
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -588,13 +588,19 @@ fn run_backup_cli(args: &[String]) -> Result<(), String> {
 
     match sub {
         "keygen" => {
-            let key = ensure_recovery_key(&state_dir)?;
+            let rotate = has_flag(args, "--rotate");
+            let key = if rotate {
+                force_rotate_recovery_key(&state_dir)?
+            } else {
+                ensure_recovery_key(&state_dir)?
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "state_dir": state_dir.display().to_string(),
                     "recovery_key_file": state_dir.join("backup-recovery.key").display().to_string(),
                     "recovery_key": key,
+                    "rotated": rotate,
                 }))
                 .unwrap()
             );

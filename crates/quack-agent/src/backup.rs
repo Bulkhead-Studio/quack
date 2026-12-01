@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,7 @@ const HEADER_LEN: usize = 4 + 16 + 12;
 const TAG_LEN: usize = 16;
 const MAX_UNCOMPRESSED_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BACKUP_ENTRIES: usize = 2000;
+const MAX_BACKUP_CONTROL_FILE_BYTES: usize = 64 * 1024;
 
 const TRACKED_ROOT_FILES: &[&str] = &[
     "settings.json",
@@ -69,6 +71,7 @@ const TRACKED_DIRS_ALWAYS: &[&str] = &[
 ];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static RECOVERY_KEY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Default)]
 pub struct BackupOptions {
@@ -108,11 +111,36 @@ impl RestoreOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupStatus {
     pub recovery_key_initialized: bool,
+    #[serde(default)]
+    pub recovery_key_revealed: bool,
+    #[serde(default)]
+    pub recovery_key_locked: bool,
     pub pull_token_configured: bool,
     pub content_etag: String,
     pub last_backup_at_unix: Option<u64>,
     pub tracked_files: usize,
     pub estimated_bytes: u64,
+}
+
+/// Result of a one-time HTTP recovery-key reveal attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryKeyReveal {
+    /// First-ever reveal succeeded; caller should present the key once so the owner can save it.
+    Revealed(String),
+    /// Key was already revealed once earlier (or locked after unpair-all); caller must prove
+    /// possession of the current key to rotate, or inspect/rotate locally via `quackctl`.
+    AlreadyRevealed { locked: bool },
+}
+
+/// Failure modes for [`rotate_recovery_key_verified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotateRecoveryKeyError {
+    /// No recovery key exists on disk yet (nothing to verify against).
+    NotInitialized,
+    /// Provided current recovery key was empty, malformed, or did not match on-disk key.
+    InvalidCurrentKey,
+    /// Unexpected filesystem or cryptographic error.
+    Internal(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,11 +169,16 @@ struct PullTokenRecord {
     created_at_unix: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BackupMetaRecord {
-    last_backup_at_unix: u64,
+    #[serde(default)]
+    last_backup_at_unix: Option<u64>,
     #[serde(default)]
     last_etag: String,
+    #[serde(default)]
+    recovery_key_revealed_at_unix: Option<u64>,
+    #[serde(default)]
+    recovery_key_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,31 +517,154 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     Ok(buf)
 }
 
+fn read_backup_meta(state_dir: &Path) -> Result<BackupMetaRecord, String> {
+    let meta_path = state_dir.join(BACKUP_META_FILE);
+    match read_private_regular_file(&meta_path, MAX_BACKUP_CONTROL_FILE_BYTES) {
+        Ok(None) => Ok(BackupMetaRecord::default()),
+        Ok(Some(bytes)) => serde_json::from_slice::<BackupMetaRecord>(&bytes)
+            .map_err(|e| format!("parse {BACKUP_META_FILE}: {e}")),
+        Err(e) => Err(format!("read {BACKUP_META_FILE}: {e}")),
+    }
+}
+
+fn write_backup_meta(state_dir: &Path, meta: &BackupMetaRecord) -> Result<(), String> {
+    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir: {e}"))?;
+    let meta_bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|e| format!("serialize {BACKUP_META_FILE}: {e}"))?;
+    write_file_atomic_durable(&state_dir.join(BACKUP_META_FILE), &meta_bytes, 0o600)
+        .map_err(|e| format!("write {BACKUP_META_FILE}: {e}"))?;
+    Ok(())
+}
+
+fn read_existing_recovery_key(state_dir: &Path) -> Result<Option<String>, String> {
+    let key_path = state_dir.join(RECOVERY_KEY_FILE);
+    match read_private_regular_file(&key_path, MAX_BACKUP_CONTROL_FILE_BYTES) {
+        Ok(None) => Ok(None),
+        Ok(Some(bytes)) => {
+            let raw = String::from_utf8(bytes)
+                .map_err(|_| format!("{RECOVERY_KEY_FILE} is not valid UTF-8"))?;
+            let _ = decode_recovery_key(&raw)?;
+            Ok(Some(raw.trim().to_string()))
+        }
+        Err(e) => Err(format!("read {RECOVERY_KEY_FILE}: {e}")),
+    }
+}
+
+fn write_fresh_recovery_key(state_dir: &Path) -> Result<String, String> {
+    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir: {e}"))?;
+    let raw_bytes = random_bytes::<32>()?;
+    let encoded = URL_SAFE_NO_PAD.encode(raw_bytes);
+    write_file_atomic_durable(
+        &state_dir.join(RECOVERY_KEY_FILE),
+        encoded.as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("write {RECOVERY_KEY_FILE}: {e}"))?;
+    Ok(encoded)
+}
+
 /// Read an existing valid recovery key from `<state_dir>/backup-recovery.key` or create and
 /// durably persist a new 256-bit key (`0600`).
 pub fn ensure_recovery_key(state_dir: &Path) -> Result<String, String> {
-    let key_path = state_dir.join(RECOVERY_KEY_FILE);
-    match fs::symlink_metadata(&key_path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err("backup-recovery.key is not a regular file".into());
-            }
-            let raw = fs::read_to_string(&key_path)
-                .map_err(|e| format!("read backup-recovery.key: {e}"))?;
-            let _ = decode_recovery_key(&raw)?;
-            Ok(raw.trim().to_string())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(state_dir)
-                .map_err(|e| format!("create state_dir: {e}"))?;
-            let raw_bytes = random_bytes::<32>()?;
-            let encoded = URL_SAFE_NO_PAD.encode(raw_bytes);
-            write_file_atomic_durable(&key_path, encoded.as_bytes(), 0o600)
-                .map_err(|e| format!("write backup-recovery.key: {e}"))?;
-            Ok(encoded)
-        }
-        Err(e) => Err(format!("stat backup-recovery.key: {e}")),
+    if let Some(existing) = read_existing_recovery_key(state_dir)? {
+        return Ok(existing);
     }
+    write_fresh_recovery_key(state_dir)
+}
+
+/// Reveal `<state_dir>/backup-recovery.key` over HTTP **at most once**.
+///
+/// The first successful call ensures the key exists, durably persists `recovery_key_revealed_at_unix`
+/// in `backup-meta.json` (`0600`) **before** returning the key, and returns
+/// [`RecoveryKeyReveal::Revealed`]. Subsequent calls — and any call after
+/// [`lock_recovery_key_and_revoke_pull_token`] — return [`RecoveryKeyReveal::AlreadyRevealed`].
+pub fn reveal_recovery_key_once(state_dir: &Path) -> Result<RecoveryKeyReveal, String> {
+    let _guard = RECOVERY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = read_backup_meta(state_dir)?;
+    if meta.recovery_key_locked || meta.recovery_key_revealed_at_unix.is_some() {
+        return Ok(RecoveryKeyReveal::AlreadyRevealed {
+            locked: meta.recovery_key_locked,
+        });
+    }
+    let key = ensure_recovery_key(state_dir)?;
+    meta.recovery_key_revealed_at_unix = Some(now_unix_secs());
+    write_backup_meta(state_dir, &meta)?;
+    Ok(RecoveryKeyReveal::Revealed(key))
+}
+
+/// Rotate `<state_dir>/backup-recovery.key` only after verifying `current_key` against the
+/// on-disk key in constant time. Returns the freshly generated 256-bit key once and keeps
+/// HTTP one-time reveal sealed.
+pub fn rotate_recovery_key_verified(
+    state_dir: &Path,
+    current_key: &str,
+) -> Result<String, RotateRecoveryKeyError> {
+    let _guard = RECOVERY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(candidate_bytes) = decode_recovery_key(current_key) else {
+        return Err(RotateRecoveryKeyError::InvalidCurrentKey);
+    };
+    let existing = read_existing_recovery_key(state_dir)
+        .map_err(RotateRecoveryKeyError::Internal)?
+        .ok_or(RotateRecoveryKeyError::NotInitialized)?;
+    let existing_bytes =
+        decode_recovery_key(&existing).map_err(RotateRecoveryKeyError::Internal)?;
+    if !crate::security::constant_time_eq(&candidate_bytes, &existing_bytes) {
+        return Err(RotateRecoveryKeyError::InvalidCurrentKey);
+    }
+
+    let mut meta = read_backup_meta(state_dir).map_err(RotateRecoveryKeyError::Internal)?;
+    let new_key = write_fresh_recovery_key(state_dir).map_err(RotateRecoveryKeyError::Internal)?;
+    meta.recovery_key_revealed_at_unix = Some(now_unix_secs());
+    meta.recovery_key_locked = false;
+    write_backup_meta(state_dir, &meta).map_err(RotateRecoveryKeyError::Internal)?;
+    Ok(new_key)
+}
+
+/// Unconditionally generate and persist a fresh 256-bit recovery key (local CLI only).
+pub fn force_rotate_recovery_key(state_dir: &Path) -> Result<String, String> {
+    let _guard = RECOVERY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut meta = read_backup_meta(state_dir)?;
+    let new_key = write_fresh_recovery_key(state_dir)?;
+    meta.recovery_key_revealed_at_unix = Some(now_unix_secs());
+    meta.recovery_key_locked = false;
+    write_backup_meta(state_dir, &meta)?;
+    Ok(new_key)
+}
+
+/// Revoke `<state_dir>/backup-pull-token.json` if configured. Returns `true` if a token file existed.
+pub fn revoke_pull_token(state_dir: &Path) -> Result<bool, String> {
+    let path = state_dir.join(PULL_TOKEN_FILE);
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            let _ = sync_parent_dir(&path);
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("remove {PULL_TOKEN_FILE}: {e}")),
+    }
+}
+
+/// Returns `true` if a valid hashed pull token is currently stored in `<state_dir>/backup-pull-token.json`.
+pub fn pull_token_configured(state_dir: &Path) -> bool {
+    let token_path = state_dir.join(PULL_TOKEN_FILE);
+    read_private_regular_file(&token_path, MAX_BACKUP_CONTROL_FILE_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_slice::<PullTokenRecord>(&raw).ok())
+        .is_some_and(|rec| decode_hex_32(&rec.token_sha256).is_some())
+}
+
+/// Called when all companion devices are unpaired ("Unpair All"): revokes any active backup pull
+/// token, ensures a recovery key exists on disk, and seals HTTP one-time reveal so a freshly paired
+/// post-unpair device cannot reveal or blindly rotate the key to decrypt pre-existing credentials.
+pub fn lock_recovery_key_and_revoke_pull_token(state_dir: &Path) -> Result<(), String> {
+    let _guard = RECOVERY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = revoke_pull_token(state_dir)?;
+    let _ = ensure_recovery_key(state_dir)?;
+    let mut meta = read_backup_meta(state_dir)?;
+    meta.recovery_key_locked = true;
+    write_backup_meta(state_dir, &meta)?;
+    Ok(())
 }
 
 /// Rotate the scoped backup pull bearer token, persisting only its SHA-256 digest in
@@ -548,27 +704,17 @@ pub fn verify_pull_token(state_dir: &Path, candidate: &str) -> bool {
         return false;
     }
     let path = state_dir.join(PULL_TOKEN_FILE);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
+    let Ok(Some(raw)) = read_private_regular_file(&path, MAX_BACKUP_CONTROL_FILE_BYTES) else {
         return false;
     };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(record) = serde_json::from_str::<PullTokenRecord>(&raw) else {
+    let Ok(record) = serde_json::from_slice::<PullTokenRecord>(&raw) else {
         return false;
     };
     let Some(expected) = decode_hex_32(&record.token_sha256) else {
         return false;
     };
     let actual: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
-    let mut diff = 0u8;
-    for (a, b) in actual.iter().zip(expected.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    crate::security::constant_time_eq(&actual, &expected)
 }
 
 fn is_disposable_filename(name: &str) -> bool {
@@ -720,35 +866,25 @@ pub fn compute_backup_etag(state_dir: &Path, opts: &BackupOptions) -> Result<Str
 
 /// Inspect current backup readiness, ETag, last backup timestamp, and estimated payload size.
 pub fn backup_status(state_dir: &Path, opts: &BackupOptions) -> Result<BackupStatus, String> {
-    let key_path = state_dir.join(RECOVERY_KEY_FILE);
-    let recovery_key_initialized = fs::symlink_metadata(&key_path)
+    let recovery_key_initialized = read_existing_recovery_key(state_dir)
         .ok()
-        .is_some_and(|m| m.file_type().is_file())
-        && fs::read_to_string(&key_path)
-            .ok()
-            .is_some_and(|raw| decode_recovery_key(&raw).is_ok());
+        .flatten()
+        .is_some();
 
-    let token_path = state_dir.join(PULL_TOKEN_FILE);
-    let pull_token_configured = fs::symlink_metadata(&token_path)
-        .ok()
-        .is_some_and(|m| m.file_type().is_file())
-        && fs::read_to_string(&token_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PullTokenRecord>(&raw).ok())
-            .is_some_and(|rec| decode_hex_32(&rec.token_sha256).is_some());
+    let pull_token_configured = pull_token_configured(state_dir);
 
-    let meta_path = state_dir.join(BACKUP_META_FILE);
-    let last_backup_at_unix = fs::symlink_metadata(&meta_path)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .and_then(|_| fs::read_to_string(&meta_path).ok())
-        .and_then(|raw| serde_json::from_str::<BackupMetaRecord>(&raw).ok())
-        .map(|rec| rec.last_backup_at_unix);
+    let meta = read_backup_meta(state_dir).unwrap_or_default();
+    let last_backup_at_unix = meta.last_backup_at_unix.filter(|&ts| ts > 0);
+    let recovery_key_locked = meta.recovery_key_locked;
+    let recovery_key_revealed =
+        meta.recovery_key_revealed_at_unix.is_some() || recovery_key_locked;
 
     let (content_etag, tracked_files, estimated_bytes) = compute_etag_and_stats(state_dir, opts)?;
 
     Ok(BackupStatus {
         recovery_key_initialized,
+        recovery_key_revealed,
+        recovery_key_locked,
         pull_token_configured,
         content_etag,
         last_backup_at_unix,
@@ -920,14 +1056,13 @@ pub fn export_encrypted_backup(
     out.extend_from_slice(&header);
     out.extend_from_slice(&plaintext);
 
-    let meta = BackupMetaRecord {
-        last_backup_at_unix: created_at_unix,
-        last_etag: etag.clone(),
-    };
-    let meta_bytes = serde_json::to_vec_pretty(&meta)
-        .map_err(|e| format!("serialize backup-meta.json: {e}"))?;
-    write_file_atomic_durable(&state_dir.join(BACKUP_META_FILE), &meta_bytes, 0o600)
-        .map_err(|e| format!("write backup-meta.json: {e}"))?;
+    {
+        let _guard = RECOVERY_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = read_backup_meta(state_dir)?;
+        meta.last_backup_at_unix = Some(created_at_unix);
+        meta.last_etag = etag.clone();
+        write_backup_meta(state_dir, &meta)?;
+    }
 
     Ok(ExportedBackup {
         etag,
@@ -2082,5 +2217,136 @@ mod tests {
         assert_eq!(fresh.weather_location_name.as_deref(), Some("Example Harbor"));
         assert!(!fresh_dir.path().join("linked-units.json").exists());
         assert!(!fresh_dir.path().join("timers.json").exists());
+    }
+
+    #[test]
+    fn recovery_key_one_time_reveal_and_verified_rotation() {
+        let dir = tempdir().unwrap();
+        let state = dir.path();
+        let opts = BackupOptions::default();
+
+        let status0 = backup_status(state, &opts).unwrap();
+        assert!(!status0.recovery_key_initialized);
+        assert!(!status0.recovery_key_revealed);
+        assert!(!status0.recovery_key_locked);
+
+        // First reveal initializes key and returns it once.
+        let key1 = match reveal_recovery_key_once(state).unwrap() {
+            RecoveryKeyReveal::Revealed(k) => k,
+            other => panic!("expected first reveal to succeed, got {other:?}"),
+        };
+        assert_eq!(ensure_recovery_key(state).unwrap(), key1);
+
+        // Status reflects revealed=true, locked=false, and no export yet.
+        let status1 = backup_status(state, &opts).unwrap();
+        assert!(status1.recovery_key_initialized);
+        assert!(status1.recovery_key_revealed);
+        assert!(!status1.recovery_key_locked);
+        assert!(status1.last_backup_at_unix.is_none());
+
+        // Second reveal is blocked.
+        assert_eq!(
+            reveal_recovery_key_once(state).unwrap(),
+            RecoveryKeyReveal::AlreadyRevealed { locked: false }
+        );
+
+        // Exporting a backup must preserve recovery_key_revealed in backup-meta.json.
+        fs::write(state.join("settings.json"), br#"{"volume":50}"#).unwrap();
+        let _ = export_encrypted_backup(state, &opts).unwrap();
+        let status2 = backup_status(state, &opts).unwrap();
+        assert!(status2.recovery_key_revealed);
+        assert!(status2.last_backup_at_unix.is_some());
+        assert_eq!(
+            reveal_recovery_key_once(state).unwrap(),
+            RecoveryKeyReveal::AlreadyRevealed { locked: false }
+        );
+
+        // Rotation with wrong/empty current key fails closed without mutating the on-disk key.
+        assert_eq!(
+            rotate_recovery_key_verified(state, ""),
+            Err(RotateRecoveryKeyError::InvalidCurrentKey)
+        );
+        assert_eq!(
+            rotate_recovery_key_verified(state, "not-a-valid-key"),
+            Err(RotateRecoveryKeyError::InvalidCurrentKey)
+        );
+        assert_eq!(ensure_recovery_key(state).unwrap(), key1);
+
+        // Rotation with valid current key succeeds and keeps one-time reveal sealed.
+        let key2 = rotate_recovery_key_verified(state, &key1).unwrap();
+        assert_ne!(key1, key2);
+        assert_eq!(ensure_recovery_key(state).unwrap(), key2);
+        assert_eq!(
+            reveal_recovery_key_once(state).unwrap(),
+            RecoveryKeyReveal::AlreadyRevealed { locked: false }
+        );
+    }
+
+    #[test]
+    fn unpair_all_locks_recovery_key_and_revokes_pull_token() {
+        let dir = tempdir().unwrap();
+        let state = dir.path();
+        let opts = BackupOptions::default();
+
+        // Owner never clicked reveal, but did configure a pull token.
+        let tok = rotate_pull_token(state).unwrap();
+        assert!(verify_pull_token(state, &tok));
+        assert!(pull_token_configured(state));
+
+        // Simulate "Unpair All": revokes pull token and seals recovery key before a thief pairs.
+        lock_recovery_key_and_revoke_pull_token(state).unwrap();
+        assert!(!pull_token_configured(state));
+        assert!(!verify_pull_token(state, &tok));
+
+        let status = backup_status(state, &opts).unwrap();
+        assert!(status.recovery_key_initialized);
+        assert!(status.recovery_key_revealed);
+        assert!(status.recovery_key_locked);
+        assert!(!status.pull_token_configured);
+
+        // Post-unpair HTTP reveal MUST be refused.
+        assert_eq!(
+            reveal_recovery_key_once(state).unwrap(),
+            RecoveryKeyReveal::AlreadyRevealed { locked: true }
+        );
+
+        // Blind rotation with a bogus key fails; local CLI force-rotate clears the lock.
+        assert_eq!(
+            rotate_recovery_key_verified(state, "wrong"),
+            Err(RotateRecoveryKeyError::InvalidCurrentKey)
+        );
+        let forced = force_rotate_recovery_key(state).unwrap();
+        assert_eq!(ensure_recovery_key(state).unwrap(), forced);
+        let status_after = backup_status(state, &opts).unwrap();
+        assert!(!status_after.recovery_key_locked);
+        assert!(status_after.recovery_key_revealed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_key_and_pull_token_reject_non_0600_or_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let state = dir.path();
+        let _key = ensure_recovery_key(state).unwrap();
+        let tok = rotate_pull_token(state).unwrap();
+        assert!(verify_pull_token(state, &tok));
+
+        // Loosening permissions to 0644 must fail closed.
+        fs::set_permissions(
+            state.join(RECOVERY_KEY_FILE),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(ensure_recovery_key(state).is_err());
+
+        fs::set_permissions(
+            state.join(PULL_TOKEN_FILE),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(!verify_pull_token(state, &tok));
+        assert!(!pull_token_configured(state));
     }
 }
