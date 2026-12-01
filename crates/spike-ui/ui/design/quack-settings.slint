@@ -41,6 +41,7 @@ export component QuackSettingsPage inherits Rectangle {
     callback open-screensaver-setup();
     in property <int> companion-paired-count: 0;
     in property <bool> companion-pending-approval: false;
+    in property <bool> voice-configured: true;
     callback open-companion();
     in property <string> restart-label: "Restart Quack";
     callback restart-requested();
@@ -118,13 +119,14 @@ export component QuackSettingsPage inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                if root.companion-pending-approval || root.companion-paired-count > 0: VerticalLayout {
+                if root.companion-pending-approval || root.companion-paired-count > 0 || !root.voice-configured: VerticalLayout {
                     alignment: center;
                     Rectangle {
                         width: 8px;
                         height: 8px;
                         border-radius: 4px;
-                        background: root.companion-pending-approval ? Theme.on-accent : Theme.ok;
+                        background: root.companion-pending-approval ? Theme.on-accent
+                            : !root.voice-configured ? Theme.accent : Theme.ok;
                     }
                 }
             }
@@ -399,9 +401,11 @@ export component QuackSettingsPage inherits Rectangle {
                     x: 20px;
                     y: 42px;
                     width: parent.width - 150px;
-                    text: root.wake-word-label + " · " + root.wake-word-subtitle;
+                    text: root.voice-configured
+                        ? (root.wake-word-label + " · " + root.wake-word-subtitle)
+                        : "Voice needs API key · Add in Companion";
                     font-size: 14px;
-                    color: Theme.text-2;
+                    color: root.voice-configured ? Theme.text-2 : Theme.accent;
                     overflow: elide;
                 }
 

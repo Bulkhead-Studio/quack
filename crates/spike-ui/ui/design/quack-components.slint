@@ -166,6 +166,7 @@ export component QuackHomeDock inherits Rectangle {
     in property <string> home-label: "Home";
     in property <string> talk-label: "Talk";
     in property <string> apps-label: "Apps";
+    in property <bool> voice-configured: true;
     in property <bool> compact: false;
     in property <bool> still: false;
     callback home-clicked();
@@ -299,8 +300,11 @@ export component QuackHomeDock inherits Rectangle {
         width: 66px;
         height: 66px;
         border-radius: 33px;
-        background: talk-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
-        border-width: 0px;
+        background: root.voice-configured
+            ? (talk-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+            : (talk-touch.pressed ? Theme.surface-3 : Theme.surface-2);
+        border-width: root.voice-configured ? 0px : 1px;
+        border-color: Theme.line;
         transform-scale: talk-touch.pressed ? 0.96 : 1.0;
 
         animate transform-scale {
@@ -313,8 +317,19 @@ export component QuackHomeDock inherits Rectangle {
             y: 18px;
             width: 30px;
             height: 30px;
-            source: Icons.microphone-44;
-            color: Theme.on-accent;
+            source: root.voice-configured ? Icons.microphone-44 : Icons.microphone-off-32;
+            color: root.voice-configured ? Theme.on-accent : Theme.text-3;
+        }
+
+        if !root.voice-configured: Rectangle {
+            x: 49px;
+            y: 7px;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.accent;
+            border-width: 2px;
+            border-color: Theme.surface;
         }
     }
 

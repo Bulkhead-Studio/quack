@@ -591,6 +591,7 @@ export component CompanionWindow inherits Window {
     in-out property <bool> quack-companion-pending-open: false;
     in-out property <string> quack-companion-pending-device: "";
     in-out property <string> quack-companion-pending-code: "";
+    in property <bool> quack-voice-configured: true;
     callback quack-companion-open-requested();
     callback quack-companion-close-requested();
     callback quack-companion-rotate-code();
@@ -1799,7 +1800,7 @@ export component CompanionWindow inherits Window {
         // Sleek quiet hairline context card(s) + active background job cards + optional Calendar glance.
         if home-view.has-cards: Rectangle {
             x: root.desk-cx - home-view.card-w / 2;
-            y: root.home-dock-y - 16px - home-view.preview-rows * 100px;
+            y: root.home-dock-y - (root.quack-voice-configured ? 16px : 68px) - home-view.preview-rows * 100px;
             width: home-view.card-w;
             height: home-view.preview-rows * 100px;
             clip: true;
@@ -1941,6 +1942,53 @@ export component CompanionWindow inherits Window {
             }
         }
 
+        if root.clock-controls-shown && !root.quack-voice-configured && !root.is-night: Rectangle {
+            x: root.desk-cx - self.width / 2;
+            y: root.home-dock-y - 52px + (1.0 - home-view.boot-dock) * 32px;
+            width: min(root.desk-width - 48px, voice-setup-row.preferred-width);
+            height: 40px;
+            border-radius: 20px;
+            opacity: home-view.boot-dock;
+            background: voice-setup-touch.pressed ? Theme.surface-2 : Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            voice-setup-row := HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 8px;
+                alignment: center;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                    }
+                }
+
+                Text {
+                    text: "Voice not set up · Add API key in Phone Companion";
+                    font-size: 15px;
+                    font-weight: 500;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            voice-setup-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: "Set up Voice in Phone Companion";
+                clicked => {
+                    Feedback.tap();
+                    root.quack-companion-open-requested();
+                }
+            }
+        }
+
         if root.clock-controls-shown: QuackHomeDock {
             x: root.desk-cx - self.width / 2;
             y: root.home-dock-y + (1.0 - home-view.boot-dock) * 40px;
@@ -1948,6 +1996,7 @@ export component CompanionWindow inherits Window {
             home-label: "Home";
             talk-label: root.t.talk;
             apps-label: "Apps";
+            voice-configured: root.quack-voice-configured;
             still: root.is-night || root.still || root.orient-snapping;
             home-clicked => {
                 if (root.ha-configured) {
@@ -2269,6 +2318,7 @@ export component CompanionWindow inherits Window {
             restart-requested => { root.request-quack-restart(); }
             companion-paired-count: root.quack-companion-paired-count;
             companion-pending-approval: root.quack-companion-pending-open;
+            voice-configured: root.quack-voice-configured;
             open-companion => {
                 root.quack-companion-open-requested();
             }

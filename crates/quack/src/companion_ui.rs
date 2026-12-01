@@ -343,7 +343,9 @@ impl CompanionUiState {
     }
 
     /// Non-blocking UI tick projection. Returns immediately on the fast path when idle.
-    pub fn poll(&mut self, screen: &impl Screen) {
+    /// Poll companion state without blocking the UI thread.
+    /// Returns `true` when the companion dirty flag fired (e.g. pairing or AI auth update).
+    pub fn poll(&mut self, screen: &impl Screen) -> bool {
         let mut got_qr = false;
         while let Ok(msg) = self.qr_rx.try_recv() {
             match msg {
@@ -366,7 +368,7 @@ impl CompanionUiState {
         let periodic_due = (self.last_pending_open || screen.get_quack_companion_open())
             && self.last_poll.elapsed() >= PERIODIC_REFRESH_INTERVAL;
         if !was_dirty && !got_qr && !periodic_due {
-            return;
+            return false;
         }
         self.last_poll = Instant::now();
 
@@ -374,13 +376,14 @@ impl CompanionUiState {
             self.last_pending_open = false;
             screen.set_companion_snapshot("", "Phone Companion is turned off", 0, false, "", "");
             screen.set_companion_qr(None);
-            return;
+            return was_dirty;
         };
 
         let snap = handle.snapshot();
         self.last_pending_open = snap.pending_request.is_some();
         let (address, status, qr) = self.prepare_projection(&snap);
         apply_snapshot_to_screen(screen, &snap, &address, &status, qr);
+        was_dirty
     }
 
     pub fn clear_qr_pairing(&mut self) {

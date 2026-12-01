@@ -3235,3 +3235,88 @@ fn lane_3_home_back_and_forward_swipes_never_leave_home() {
     drop(ui);
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn voice_unconfigured_home_and_settings_render_clearly() {
+    let out_dir = PathBuf::from(
+        std::env::var("QUACK_VOICE_SETUP_OUT")
+            .unwrap_or_else(|_| "/tmp/quack-voice-setup-proof".into()),
+    );
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let prepared = renderer::prepare_fb(renderer::Kind::Headless, Path::new(""), 0).unwrap();
+    let w = prepared.screen;
+    let companion_opens = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    {
+        let opens = std::rc::Rc::clone(&companion_opens);
+        w.on_quack_companion_open_requested(move || {
+            opens.set(opens.get() + 1);
+        });
+    }
+
+    w.set_still(true);
+    w.set_state("home".into());
+    w.set_clock("06:50".into());
+    w.set_clock_hours("06".into());
+    w.set_clock_minutes("50".into());
+    w.set_clock_face("minimal".into());
+    w.set_page("home".into());
+
+    for (label, size) in [("landscape", (1280u32, 800u32)), ("portrait", (800u32, 1280u32))] {
+        w.window().set_size(PhysicalSize::new(size.0, size.1));
+        w.set_quack_voice_configured(false);
+        w.set_page("home".into());
+        w.invoke_reveal_clock_controls();
+        let img = render_and_save_at_size(&w, &out_dir, &format!("home-unconfigured-{label}.png"), size);
+
+        // Setup pill sits above QuackHomeDock (`y = height - 186..height - 146`) and must have visible text.
+        let pill_y0 = size.1 - 190;
+        let pill_y1 = size.1 - 140;
+        let bright = count_bright_pixels(&img, 120, pill_y0, size.0 - 120, pill_y1, 70);
+        assert!(
+            bright > 250,
+            "{label}: expected visible Voice setup pill above Home dock (bright={bright})"
+        );
+
+        // Tapping the setup pill opens Phone Companion.
+        let before = companion_opens.get();
+        let tap_x = (size.0 / 2) as f32;
+        let tap_y = (size.1 - 166) as f32;
+        let pos = slint::LogicalPosition::new(tap_x, tap_y);
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position: pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        assert_eq!(
+            companion_opens.get(),
+            before + 1,
+            "{label}: tapping Home Voice setup pill must request Phone Companion"
+        );
+
+        // Settings page also shows clear unconfigured Voice hint without clipping.
+        w.set_page("quack-settings".into());
+        let _settings_img = render_and_save_at_size(
+            &w,
+            &out_dir,
+            &format!("settings-unconfigured-{label}.png"),
+            size,
+        );
+
+        // Once configured, the Home setup pill disappears cleanly.
+        w.set_quack_voice_configured(true);
+        w.set_page("home".into());
+        w.invoke_reveal_clock_controls();
+        let img_ok = render_and_save_at_size(&w, &out_dir, &format!("home-configured-{label}.png"), size);
+        let bright_ok = count_bright_pixels(&img_ok, 120, pill_y0, size.0 - 120, pill_y1, 70);
+        assert!(
+            bright_ok < 80,
+            "{label}: Voice setup pill must disappear once configured (bright_ok={bright_ok})"
+        );
+    }
+}
