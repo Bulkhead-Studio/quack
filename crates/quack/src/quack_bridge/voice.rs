@@ -736,6 +736,7 @@ impl QuackApplianceController {
             let mut voice_sound = None;
             let mut sound_job: Option<PendingSoundJob> = None;
             let mut tool_completed_in_turn = false;
+            let mut silent_tool_turn_complete_skipped = false;
             let mut suppress_post_tool_sound_audio = false;
             let mut local_barge_in_suppress_output = false;
             let mut idle_timeout_closed = false;
@@ -1293,6 +1294,7 @@ impl QuackApplianceController {
                             if let Some(prev) = in_flight_tools.insert(call_id, handle) {
                                 prev.abort();
                             }
+                            silent_tool_turn_complete_skipped = false;
                         }
                         Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
                             for id in ids {
@@ -1355,6 +1357,7 @@ impl QuackApplianceController {
                             draining_sound = None;
                             sound_job = None;
                             tool_completed_in_turn = false;
+                            silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
                             local_barge_in_suppress_output = false;
                             sound_boundary.store(0, Ordering::Release);
@@ -1396,17 +1399,21 @@ impl QuackApplianceController {
                                     audio_drain_rx.is_some() || turn_complete_pending,
                                 );
                             }
-                            let awaiting_tool_reply = !in_flight_tools.is_empty()
+                            let awaiting_tool_reply = (!in_flight_tools.is_empty()
+                                || (tool_completed_in_turn && !silent_tool_turn_complete_skipped))
                                 && (memory_socket_used
                                     || (!speaking_notified
                                         && answer.is_empty()
-                                        && audio_feeder.is_none()));
+                                        && audio_feeder.is_none()
+                                        && pending_sound.is_none()
+                                        && draining_sound.is_none()));
                             if awaiting_tool_reply {
                                 // Do not rotate the turn, advance `provider_turn`, or release
                                 // pending Sound Packs before in-flight tools finish and deliver
-                                // `toolResponse` (Gemini 3.x Live emits a silent sub-turn
-                                // `turnComplete` alongside `toolCall`, then emits completion
-                                // again after its spoken reply).
+                                // `toolResponse`, OR when a fast local tool (< 1 ms, e.g.
+                                // `clock_now`/`timer`) finished just before Gemini 3.x Live's
+                                // paired silent sub-turn `turnComplete` arrived.
+                                silent_tool_turn_complete_skipped = true;
                                 timer.trace.premature_turn_complete_count =
                                     timer.trace.premature_turn_complete_count.saturating_add(1);
                                 continue;
@@ -1438,6 +1445,7 @@ impl QuackApplianceController {
                             timer.trace.resumed = true;
                             timer.mark_ws_ready();
                             tool_completed_in_turn = false;
+                            silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
                             let (heard, answer) =
                                 (std::mem::take(&mut heard), std::mem::take(&mut answer));
@@ -2543,6 +2551,70 @@ mod capture_tests {
             "fresh reply after local_barge_in + Interrupted must speak cleanly"
         );
 
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn fast_tool_completion_before_silent_subturn_complete_waits_for_spoken_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c_clock_1".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        // Wait until fast local `clock_now` tool finishes and delivers its toolResponse.
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Now Gemini 3.x Live emits its paired silent sub-turn `TurnComplete` AFTER `clock_now`
+        // already cleared `in_flight_tools`. Must NOT prematurely resume listening or push empty trace!
+        session.push_ok(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(80));
+        while let Ok(ev) = core_rx.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::QuackVoiceResumeListening),
+                "paired silent sub-turn TurnComplete after fast tool must not prematurely resume listening"
+            );
+        }
+
+        // Now Gemini delivers the real spoken reply + real TurnComplete.
+        session.push_ok(VoiceEvent::OutputTranscript("It is 7:15 PM.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![11u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                saw_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_speaking, "spoken reply after fast tool must enter Speaking cleanly");
+        let traces = controller.runtime().ctx.traces.recent(5);
+        assert!(
+            traces.iter().any(|t| t.audio_chunks_post_tool > 0),
+            "completed trace must capture post-tool audio chunks; traces={traces:?}"
+        );
         handle.cancel(&controller);
     }
 }
