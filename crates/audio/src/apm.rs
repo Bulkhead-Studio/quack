@@ -302,19 +302,39 @@ mod imp {
         }
     }
 
-    /// Maximum duration (10 ms frames = 300 ms) of an isolated cold playback burst (such as the
-    /// 220 ms pure-tone wake chime `cues::wake`) that resets a cold AEC3 filter once silent so
-    /// narrowband chimes cannot alias AEC3's initial delay estimator onto a bogus lag.
-    /// Real speech phrases (>= 400 ms) exceed this bound and keep adapting normally.
+    /// Maximum duration (10 ms frames = 300 ms) of an isolated cold click/tick burst that resets
+    /// a cold AEC3 filter once silent.
     const COLD_CHIME_MAX_BURST_FRAMES_10MS: u32 = 30;
-    /// Cumulative active non-chime playback frames (10 ms each = 800 ms) required before AEC3 is
-    /// considered permanently converged and cold-burst resets are disabled.
+    /// Cumulative active broadband (non-tonal) playback frames (10 ms each = 800 ms) required
+    /// before AEC3 is considered permanently converged and cold-burst resets are disabled.
     const COLD_CONVERGENCE_TOTAL_FRAMES_10MS: u32 = 80;
-    /// Silent far-end frames (10 ms each) after a short cold chime burst before resetting AEC3
-    /// back to its clean initial state (250 ms).
+    /// Silent far-end frames (10 ms each) after an unconverged cold chime burst before resetting
+    /// AEC3 back to its clean initial state (250 ms).
     const COLD_BURST_SILENCE_RESET_FRAMES_10MS: u32 = 25;
     /// Normalized far-end RMS threshold (~ -46 dBFS) marking an active playback frame.
     const FAR_ACTIVE_RMS_THRESH: f32 = 0.005;
+    /// Normalized autocorrelation threshold (lags 8..=64, 250 Hz..2 kHz) identifying a strongly
+    /// periodic/tonal frame (system chimes like 721 ms `wake.wav` score ~0.85–0.90 on ~100% of
+    /// frames, whereas real English/Hebrew/Russian speech scores <=0.64 on <=38% of frames).
+    const TONAL_AUTOCORR_THRESH: f32 = 0.72;
+
+    fn is_periodic_tonal_frame(frame: &[f32; AEC_FRAME_SAMPLES], energy: f32) -> bool {
+        if energy <= 1e-9 {
+            return false;
+        }
+        let inv_e = 1.0 / energy;
+        for lag in 8..=64 {
+            let mut dot = 0.0f32;
+            let n = AEC_FRAME_SAMPLES - lag;
+            for i in 0..n {
+                dot += frame[i] * frame[i + lag];
+            }
+            if (dot * inv_e).abs() > TONAL_AUTOCORR_THRESH {
+                return true;
+            }
+        }
+        false
+    }
 
     /// Playback-gated 16 kHz WebRTC AEC3-only processor (no NS, no AGC).
     ///
@@ -327,8 +347,9 @@ mod imp {
         cap_frame: [f32; AEC_FRAME_SAMPLES],
         last_delay_ms: Option<u16>,
         converged: bool,
-        total_speech_frames: u32,
+        total_broadband_frames: u32,
         burst_active_frames: u32,
+        burst_tonal_frames: u32,
         silent_after_burst_frames: u32,
     }
 
@@ -364,8 +385,9 @@ mod imp {
                 cap_frame: [0.0; AEC_FRAME_SAMPLES],
                 last_delay_ms: None,
                 converged: false,
-                total_speech_frames: 0,
+                total_broadband_frames: 0,
                 burst_active_frames: 0,
+                burst_tonal_frames: 0,
                 silent_after_burst_frames: 0,
             })
         }
@@ -374,6 +396,7 @@ mod imp {
             self.p = Self::build_processor(self.rate)?;
             self.last_delay_ms = None;
             self.burst_active_frames = 0;
+            self.burst_tonal_frames = 0;
             self.silent_after_burst_frames = 0;
             Ok(())
         }
@@ -382,17 +405,25 @@ mod imp {
             if self.converged || self.burst_active_frames == 0 {
                 return Ok(());
             }
-            if self.burst_active_frames <= COLD_CHIME_MAX_BURST_FRAMES_10MS
-                && self.total_speech_frames == 0
+            let mostly_tonal = self.burst_tonal_frames.saturating_mul(10)
+                >= self.burst_active_frames.saturating_mul(6);
+            if self.total_broadband_frames == 0
+                && (self.burst_active_frames <= COLD_CHIME_MAX_BURST_FRAMES_10MS || mostly_tonal)
             {
+                // Periodic chimes (e.g. 721 ms `wake.wav`, `bell.wav`, `cues::wake`) alias a cold
+                // AEC3 delay estimator onto a bogus lag; reset back to clean initial state so
+                // Turn 1 speech converges immediately with zero un-cancelled echo burst.
                 self.reset_cold()?;
             } else {
-                self.total_speech_frames = self
-                    .total_speech_frames
-                    .saturating_add(self.burst_active_frames);
+                let broadband = self
+                    .burst_active_frames
+                    .saturating_sub(self.burst_tonal_frames);
+                self.total_broadband_frames =
+                    self.total_broadband_frames.saturating_add(broadband);
                 self.burst_active_frames = 0;
+                self.burst_tonal_frames = 0;
                 self.silent_after_burst_frames = 0;
-                if self.total_speech_frames >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS {
+                if self.total_broadband_frames >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS {
                     self.converged = true;
                 }
             }
@@ -407,8 +438,14 @@ mod imp {
             let far_rms = (sum_sq / AEC_FRAME_SAMPLES as f32).sqrt();
             if far_rms >= FAR_ACTIVE_RMS_THRESH {
                 self.burst_active_frames = self.burst_active_frames.saturating_add(1);
+                if is_periodic_tonal_frame(&self.ref_frame, sum_sq) {
+                    self.burst_tonal_frames = self.burst_tonal_frames.saturating_add(1);
+                }
                 self.silent_after_burst_frames = 0;
-                if self.total_speech_frames.saturating_add(self.burst_active_frames)
+                let burst_broadband = self
+                    .burst_active_frames
+                    .saturating_sub(self.burst_tonal_frames);
+                if self.total_broadband_frames.saturating_add(burst_broadband)
                     >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS
                 {
                     self.converged = true;
@@ -1292,7 +1329,9 @@ mod tests {
         };
 
         let real_wake = {
-            let clip = crate::cues::wake();
+            let clip = crate::Clip::from_wav(std::path::Path::new(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../quack/assets/system-cues/wake.wav")
+            )).unwrap();
             let mut dm = Downmixer48To16::new();
             let mut out = Vec::new();
             dm.push_interleaved(&clip.samples, 1, &mut out);
