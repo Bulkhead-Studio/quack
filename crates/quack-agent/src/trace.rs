@@ -80,6 +80,14 @@ pub struct TurnTrace {
     pub duplicate_leadin_suppressed: bool,
     #[serde(default)]
     pub dropped_pcm_frames: u64,
+    #[serde(default)]
+    pub voice_sound_overlap_ms: u32,
+    #[serde(default)]
+    pub mic_open_during_sound_ms: u32,
+    #[serde(default)]
+    pub premature_turn_complete_count: u16,
+    #[serde(default)]
+    pub barge_in_count: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_close_code: Option<u16>,
     #[serde(default)]
@@ -112,6 +120,10 @@ impl TurnTrace {
             "duplicate_leadin_suppressed": self.duplicate_leadin_suppressed,
             "audio_chunks_pre_tool": self.audio_chunks_pre_tool,
             "audio_chunks_post_tool": self.audio_chunks_post_tool,
+            "voice_sound_overlap_ms": self.voice_sound_overlap_ms,
+            "mic_open_during_sound_ms": self.mic_open_during_sound_ms,
+            "premature_turn_complete_count": self.premature_turn_complete_count,
+            "barge_in_count": self.barge_in_count,
             "expected_tools": expected_tools,
             "observed_tools": self.tools,
             "error_kind": self.error_kind,
@@ -170,6 +182,10 @@ impl ActiveTurnTimer {
                 audio_chunks_post_tool: 0,
                 duplicate_leadin_suppressed: false,
                 dropped_pcm_frames: 0,
+                voice_sound_overlap_ms: 0,
+                mic_open_during_sound_ms: 0,
+                premature_turn_complete_count: 0,
+                barge_in_count: 0,
                 ws_close_code: None,
                 go_away: false,
                 status: "running".to_string(),
@@ -542,5 +558,79 @@ mod tests {
         assert_eq!(stub["source_turn_id"], 8);
         assert_eq!(stub["expected_tools"], json!(["sounds.play"]));
         assert_eq!(stub["duplicate_leadin_suppressed"], true);
+    }
+
+    #[test]
+    fn structural_voice_counters_roundtrip_and_deserialize_legacy_jsonl() {
+        // 1. Legacy voice-traces.jsonl record lacking the 4 structural audio/turn counters
+        // must deserialize cleanly with all 4 counters defaulting to 0.
+        let legacy_json = json!({
+            "turn_id": 11,
+            "presentation_id": 3,
+            "started_at": "2026-11-30T12:00:00Z",
+            "trigger": "wake",
+            "language_hint": "en",
+            "resumed": false,
+            "wake_ms": 0,
+            "ws_ready_ms": 120,
+            "end_of_speech_ms": 480,
+            "tool_call_ms": 510,
+            "tool_done_ms": 540,
+            "first_frame_ms": 550,
+            "first_audio_ms": 790,
+            "barge_in_ms": null,
+            "total_ms": 1820,
+            "audio_chunks_pre_tool": 0,
+            "audio_chunks_post_tool": 4,
+            "duplicate_leadin_suppressed": false,
+            "dropped_pcm_frames": 0,
+            "go_away": false,
+            "status": "ok",
+            "tools": []
+        })
+        .to_string();
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(VOICE_TRACES_FILE);
+        std::fs::write(&path, format!("{legacy_json}\n")).unwrap();
+
+        let loaded = TraceStore::load_jsonl(&path, 10).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].turn_id, 11);
+        assert_eq!(loaded[0].voice_sound_overlap_ms, 0);
+        assert_eq!(loaded[0].mic_open_during_sound_ms, 0);
+        assert_eq!(loaded[0].premature_turn_complete_count, 0);
+        assert_eq!(loaded[0].barge_in_count, 0);
+
+        // 2. Populated structural counters serialize explicitly and round-trip identically.
+        let mut timer = ActiveTurnTimer::start(12, 4);
+        assert_eq!(timer.trace.voice_sound_overlap_ms, 0);
+        assert_eq!(timer.trace.mic_open_during_sound_ms, 0);
+        assert_eq!(timer.trace.premature_turn_complete_count, 0);
+        assert_eq!(timer.trace.barge_in_count, 0);
+
+        timer.trace.voice_sound_overlap_ms = 40;
+        timer.trace.mic_open_during_sound_ms = 20;
+        timer.trace.premature_turn_complete_count = 2;
+        timer.trace.barge_in_count = 1;
+        let finished = timer.finish("interrupted");
+
+        let serialized = serde_json::to_value(&finished).unwrap();
+        assert_eq!(serialized["voice_sound_overlap_ms"], 40);
+        assert_eq!(serialized["mic_open_during_sound_ms"], 20);
+        assert_eq!(serialized["premature_turn_complete_count"], 2);
+        assert_eq!(serialized["barge_in_count"], 1);
+
+        let roundtripped: TurnTrace = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtripped.voice_sound_overlap_ms, 40);
+        assert_eq!(roundtripped.mic_open_during_sound_ms, 20);
+        assert_eq!(roundtripped.premature_turn_complete_count, 2);
+        assert_eq!(roundtripped.barge_in_count, 1);
+
+        let stub = roundtripped.to_golden_eval_stub();
+        assert_eq!(stub["voice_sound_overlap_ms"], 40);
+        assert_eq!(stub["mic_open_during_sound_ms"], 20);
+        assert_eq!(stub["premature_turn_complete_count"], 2);
+        assert_eq!(stub["barge_in_count"], 1);
     }
 }

@@ -1,0 +1,2251 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Phase 1 / Layer B: Closed-Loop `0 dB` Audio-to-Audio Voice Evaluation Harness.
+//!
+//! Exercises the real headless Quack appliance stack (`Core` with `aec_enabled = true`,
+//! `QuackApplianceController`, `QuackUiDriver`, `MixBus` `AudioTap`, `MicControl`) coupled
+//! through `VirtualAcousticRoom::thinksmart_75pct()` and real WebRTC `Aec3` (when compiled
+//! with `webrtc` / `webrtc-system`).
+//!
+//! - **Part A (offline, `$0`, runs in `cargo test`):**
+//!   1. `closed_loop_sound_pack_and_echo_has_zero_overlap_and_zero_mic_leak`
+//!   2. `closed_loop_negative_control_detects_overlap_and_mic_leak`
+//!   3. `closed_loop_writes_bakeoff_compatible_turns_json_and_wavs`
+//!   4. `closed_loop_barge_in_records_turn_trace_counter_and_aborts_audio`
+//! - **Part B (live `0 dB` Gemini Live harness, `#[ignore]`):**
+//!   - `live_closed_loop_voice_eval`: requires `QUACK_VOICE_LIVE_EVAL=1` and `GEMINI_API_KEY`
+//!     (from env or `~/.config/quack/secrets.env`), never emits physical speaker sound, fails
+//!     loudly with `[BLOCKED: billing/auth]` on missing key / `HTTP 402` / `WS 1011`, and
+//!     exports `turns.json` + 24 kHz WAVs compatible with `tools/quack-voice-bakeoff.py --score-dir`.
+
+#![cfg(feature = "qa")]
+
+#[path = "support/character_fixtures.rs"]
+mod character_fixtures;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use audio::{
+    Aec3, AudioEvent, CAPTURE_RATE, CaptureFrame, Clip, Downmixer48To16, FRAME_MS, FRAME_SAMPLES,
+    Level, OUTPUT_RATE, Player, SourceId, StreamFormat, VirtualAcousticRoom, VirtualRoomProfile,
+    erle_db, synth_speech_band_16k,
+};
+use quack::config::Config;
+use quack::core::{Core, CoreConfig, CoreEvent, Deps, MicControl, MicMode, UiCommand, UiEvent};
+use quack::quack_bridge::{QuackApplianceController, QuackUiDriver};
+use quack::settings::FirstStart;
+use quack::ui::renderer::{Kind, prepare_fb};
+use quack::ui::screen::{ScreenOptions, Ui, UiOptions};
+use quack::ui::sw::CompanionWindow;
+use quack::volume::{Curve, Output, Volume};
+use quack_agent::state::{HomeAdapter, MockHomeAdapter, SoundPackEntry};
+use quack_agent::tools::QuackRuntimeConfig;
+use quack_agent::voice::{
+    DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE, VoiceConnectOptions, VoiceEvent,
+    VoiceSession, VoiceSessionConfig, VoiceVadConfig, connect_voice_session,
+    voice_tool_definitions,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(4);
+/// 20 ms at 48 kHz mono = 960 samples (matches 320 samples at 16 kHz = 1 capture frame).
+const OUTPUT_FRAME_48K: usize = (OUTPUT_RATE * FRAME_MS / 1000) as usize;
+const LIVE_OUTPUT_RATE_24K: u32 = 24_000;
+/// Duck fixture period at 48 kHz (~676 Hz square wave), matching `appliance_harness::sound_fixture`.
+const DUCK_FIXTURE_PERIOD_48K: f32 = 71.0;
+/// Voice marker tone period at 24 kHz (200 Hz -> period 240 at 48 kHz).
+const VOICE_MARKER_PERIOD_24K: f32 = 120.0;
+const VOICE_MARKER_PERIOD_48K: f32 = 240.0;
+
+fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// DSP & Structural Metric Helpers (strictly 0 dB, zero external crates)
+// ---------------------------------------------------------------------------
+
+fn rms_dbfs_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return -120.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let x = s as f64 / 32768.0;
+            x * x
+        })
+        .sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms <= 1e-6 {
+        -120.0
+    } else {
+        (20.0 * rms.log10()).max(-120.0) as f32
+    }
+}
+
+fn sum_sq_i16(samples: &[i16]) -> f64 {
+    samples
+        .iter()
+        .map(|&s| {
+            let x = s as f64 / 32768.0;
+            x * x
+        })
+        .sum()
+}
+
+fn rms_dbfs_from_energy(sum_sq: f64, count: u64) -> Option<f32> {
+    if count == 0 {
+        return None;
+    }
+    let rms = (sum_sq / count as f64).sqrt();
+    Some(if rms <= 1e-6 {
+        -120.0
+    } else {
+        (20.0 * rms.log10()).max(-120.0) as f32
+    })
+}
+
+/// Computes single-frequency DFT tone amplitude over one 48 kHz window (same Goertzel formula
+/// used in `quack_voice_multiturn_e2e.rs`).
+fn window_tone_level(chunk: &[i16], period: f32) -> f32 {
+    if chunk.is_empty() {
+        return 0.0;
+    }
+    let (sine, cosine) = chunk.iter().enumerate().fold((0.0f32, 0.0f32), |(s, c), (i, x)| {
+        let (sin, cos) = (i as f32 * std::f32::consts::TAU / period).sin_cos();
+        (s + f32::from(*x) * sin, c + f32::from(*x) * cos)
+    });
+    sine.hypot(cosine) / (chunk.len() as f32 / 2.0)
+}
+
+/// Counts 20 ms (`960`-sample @ 48 kHz) windows in `pcm_48k` where BOTH the voice carrier tone
+/// and the Sound Pack tone exceed their detection thresholds simultaneously.
+fn measure_spectral_overlap_ms(
+    pcm_48k: &[i16],
+    voice_period_48k: f32,
+    voice_thresh: f32,
+    sound_period_48k: f32,
+    sound_thresh: f32,
+) -> u32 {
+    let mut overlap_ms = 0u32;
+    for chunk in pcm_48k.chunks_exact(OUTPUT_FRAME_48K) {
+        let voice_amp = window_tone_level(chunk, voice_period_48k);
+        let sound_amp = window_tone_level(chunk, sound_period_48k);
+        if voice_amp > voice_thresh && sound_amp > sound_thresh {
+            overlap_ms = overlap_ms.saturating_add(FRAME_MS);
+        }
+    }
+    overlap_ms
+}
+
+/// Anti-aliased 2:1 FIR decimation from 48 kHz mono `AudioTap` PCM to 24 kHz mono PCM16.
+fn downsample_48k_to_24k_mono(pcm_48k: &[i16]) -> Vec<i16> {
+    // 11-tap Hamming-windowed half-band low-pass filter (normalized sum = 1.0, fc ≈ 10.5 kHz).
+    const TAPS: [f32; 11] = [
+        -0.0085, 0.0, 0.0492, 0.0, 0.2718, 0.3750, 0.2718, 0.0, 0.0492, 0.0, -0.0085,
+    ];
+    let mut out = Vec::with_capacity(pcm_48k.len() / 2);
+    let mut i = 0usize;
+    while i + 1 < pcm_48k.len() {
+        let mut acc = 0.0f32;
+        for (k, &w) in TAPS.iter().enumerate() {
+            let idx = (i + k).saturating_sub(5).min(pcm_48k.len() - 1);
+            acc += pcm_48k[idx] as f32 * w;
+        }
+        out.push(acc.round().clamp(-32768.0, 32767.0) as i16);
+        i += 2;
+    }
+    out
+}
+
+/// Linear 3:2 upsampler from 16 kHz mono to 24 kHz mono (preserves 150-3500 Hz speech band cleanly).
+fn upsample_16k_to_24k_mono(pcm_16k: &[i16]) -> Vec<i16> {
+    if pcm_16k.is_empty() {
+        return Vec::new();
+    }
+    let out_len = (pcm_16k.len() * 3) / 2;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f32) * (2.0 / 3.0);
+        let idx = (pos.floor() as usize).min(pcm_16k.len() - 1);
+        let next = (idx + 1).min(pcm_16k.len() - 1);
+        let frac = pos - idx as f32;
+        let sample = pcm_16k[idx] as f32 * (1.0 - frac) + pcm_16k[next] as f32 * frac;
+        out.push(sample.round().clamp(-32768.0, 32767.0) as i16);
+    }
+    out
+}
+
+/// Generates 24 kHz mono PCM16 bytes combining broadband speech-band audio (so WebRTC AEC3
+/// converges realistically) with a clean 200 Hz marker tone (for spectral overlap verification).
+fn synth_speech_with_marker_24k_bytes(duration_ms: usize, seed: u64) -> Vec<u8> {
+    let samples_16k = (CAPTURE_RATE as usize * duration_ms) / 1000;
+    let speech_16k = synth_speech_band_16k(samples_16k, seed, 0.55);
+    let speech_24k = upsample_16k_to_24k_mono(&speech_16k);
+    let mut bytes = Vec::with_capacity(speech_24k.len() * 2);
+    for (i, &s) in speech_24k.iter().enumerate() {
+        let marker = 6_500.0 * (i as f32 * std::f32::consts::TAU / VOICE_MARKER_PERIOD_24K).sin();
+        let mixed = (s as f32 + marker).round().clamp(-30_000.0, 30_000.0) as i16;
+        bytes.extend_from_slice(&mixed.to_le_bytes());
+    }
+    bytes
+}
+
+fn synth_pure_voice_tone_24k_bytes(duration_ms: usize, amp: f32) -> Vec<u8> {
+    let samples = (LIVE_OUTPUT_RATE_24K as usize * duration_ms) / 1000;
+    let mut bytes = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let s = (amp * (i as f32 * std::f32::consts::TAU / VOICE_MARKER_PERIOD_24K).sin())
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    bytes
+}
+
+fn write_wav_pcm16_mono(path: &Path, samples: &[i16], sample_rate: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    let mut writer = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .map_err(|e| format!("create wav {}: {e}", path.display()))?;
+    for &s in samples {
+        writer
+            .write_sample(s)
+            .map_err(|e| format!("write wav {}: {e}", path.display()))?;
+    }
+    writer
+        .finalize()
+        .map_err(|e| format!("finalize wav {}: {e}", path.display()))
+}
+
+fn read_wav_16k_mono(path: &Path) -> Result<Vec<i16>, String> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| format!("open wav {}: {e}", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate != CAPTURE_RATE || spec.channels != 1 || spec.bits_per_sample != 16 {
+        return Err(format!(
+            "unexpected corpus WAV spec for {} (got {} Hz, {} ch, {} bit; expected 16000 Hz 1 ch 16 bit)",
+            path.display(),
+            spec.sample_rate,
+            spec.channels,
+            spec.bits_per_sample
+        ));
+    }
+    reader
+        .samples::<i16>()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read wav {}: {e}", path.display()))
+}
+
+/// Scales `near_end` so its active RMS matches `target_rms_dbfs` (for `SER = 0 dB` double-talk).
+fn scale_pcm_to_rms_dbfs(samples: &[i16], target_rms_dbfs: f32) -> Vec<i16> {
+    let cur_dbfs = rms_dbfs_i16(samples);
+    if cur_dbfs <= -90.0 {
+        return samples.to_vec();
+    }
+    let gain = 10.0f32.powf((target_rms_dbfs - cur_dbfs) / 20.0).clamp(0.05, 16.0);
+    samples
+        .iter()
+        .map(|&s| (s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Structural Metrics & Verifier (shared across Offline + Negative Control + Live)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ClosedLoopStructuralMetrics {
+    voice_sound_overlap_ms: u32,
+    state_overlap_ms: u32,
+    spectral_overlap_ms: u32,
+    mic_open_during_sound_ms: u32,
+    pcm_bytes_sent_during_sound: usize,
+    hw_nonzero_samples: u64,
+    sound_active_ticks: u32,
+    far_active_ticks: u32,
+    raw_echo_rms_dbfs: Option<f32>,
+    aec_echo_residual_rms_dbfs: Option<f32>,
+    aec_converged_erle_db: Option<f32>,
+    aec3_available: bool,
+}
+
+fn verify_closed_loop_structural_metrics(
+    m: &ClosedLoopStructuralMetrics,
+) -> Result<(), Vec<String>> {
+    let mut failures = Vec::new();
+    if m.hw_nonzero_samples > 0 {
+        failures.push(format!(
+            "0 dB violation: hw_nonzero_samples={} (must be 0)",
+            m.hw_nonzero_samples
+        ));
+    }
+    if m.voice_sound_overlap_ms > 0 {
+        failures.push(format!(
+            "voice_sound_overlap_ms={} > 0 (state_overlap_ms={}, spectral_overlap_ms={})",
+            m.voice_sound_overlap_ms, m.state_overlap_ms, m.spectral_overlap_ms
+        ));
+    }
+    if m.mic_open_during_sound_ms > 0 || m.pcm_bytes_sent_during_sound > 0 {
+        failures.push(format!(
+            "mic_open_during_sound_ms={} pcm_bytes_sent_during_sound={} (must both be 0)",
+            m.mic_open_during_sound_ms, m.pcm_bytes_sent_during_sound
+        ));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VoiceSession Adapters (Scripted + Live Observing Wrapper)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct SessionMonitor {
+    sound_active: AtomicBool,
+    pcm_bytes_total: AtomicUsize,
+    pcm_bytes_during_sound: AtomicUsize,
+    interrupted_count: AtomicUsize,
+    turn_complete_count: AtomicUsize,
+    audio_chunks_received: AtomicUsize,
+    first_audio_at: Mutex<Option<Instant>>,
+    last_audio_at: Mutex<Option<Instant>>,
+    first_interrupt_at: Mutex<Option<Instant>>,
+    input_transcript: Mutex<String>,
+    output_transcript: Mutex<String>,
+    tool_calls: Mutex<Vec<Value>>,
+    ws_errors: Mutex<Vec<String>>,
+}
+
+impl SessionMonitor {
+    fn reset_turn(&self) {
+        self.pcm_bytes_during_sound.store(0, Ordering::Release);
+        self.interrupted_count.store(0, Ordering::Release);
+        self.turn_complete_count.store(0, Ordering::Release);
+        self.audio_chunks_received.store(0, Ordering::Release);
+        *self.first_audio_at.lock().unwrap() = None;
+        *self.last_audio_at.lock().unwrap() = None;
+        *self.first_interrupt_at.lock().unwrap() = None;
+        self.input_transcript.lock().unwrap().clear();
+        self.output_transcript.lock().unwrap().clear();
+        self.tool_calls.lock().unwrap().clear();
+        self.ws_errors.lock().unwrap().clear();
+    }
+
+    fn set_sound_active(&self, active: bool) {
+        self.sound_active.store(active, Ordering::Release);
+    }
+
+    fn note_pcm_sent(&self, bytes_len: usize) {
+        self.pcm_bytes_total.fetch_add(bytes_len, Ordering::AcqRel);
+        if self.sound_active.load(Ordering::Acquire) {
+            self.pcm_bytes_during_sound
+                .fetch_add(bytes_len, Ordering::AcqRel);
+        }
+    }
+
+    fn note_event(&self, evt: &VoiceEvent) {
+        match evt {
+            VoiceEvent::InputTranscript(delta) => {
+                self.input_transcript.lock().unwrap().push_str(delta);
+            }
+            VoiceEvent::InputTranscriptComplete(Some(text)) => {
+                *self.input_transcript.lock().unwrap() = text.clone();
+            }
+            VoiceEvent::OutputTranscript(delta) => {
+                self.output_transcript.lock().unwrap().push_str(delta);
+            }
+            VoiceEvent::AudioPcm24k(bytes) if !bytes.is_empty() => {
+                let now = Instant::now();
+                let mut first = self.first_audio_at.lock().unwrap();
+                if first.is_none() {
+                    *first = Some(now);
+                }
+                *self.last_audio_at.lock().unwrap() = Some(now);
+                self.audio_chunks_received.fetch_add(1, Ordering::AcqRel);
+            }
+            VoiceEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                self.tool_calls.lock().unwrap().push(json!({
+                    "id": call_id,
+                    "name": name,
+                    "args": arguments,
+                }));
+            }
+            VoiceEvent::Interrupted => {
+                let mut first = self.first_interrupt_at.lock().unwrap();
+                if first.is_none() {
+                    *first = Some(Instant::now());
+                }
+                self.interrupted_count.fetch_add(1, Ordering::AcqRel);
+            }
+            VoiceEvent::TurnComplete => {
+                self.turn_complete_count.fetch_add(1, Ordering::AcqRel);
+            }
+            VoiceEvent::Error(err) => {
+                self.ws_errors.lock().unwrap().push(err.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn note_err(&self, err: &str) {
+        self.ws_errors.lock().unwrap().push(err.to_string());
+    }
+
+    fn pcm_bytes_during_sound(&self) -> usize {
+        self.pcm_bytes_during_sound.load(Ordering::Acquire)
+    }
+
+    fn pcm_bytes_total(&self) -> usize {
+        self.pcm_bytes_total.load(Ordering::Acquire)
+    }
+
+    fn interrupted_count(&self) -> usize {
+        self.interrupted_count.load(Ordering::Acquire)
+    }
+
+    fn turn_complete_count(&self) -> usize {
+        self.turn_complete_count.load(Ordering::Acquire)
+    }
+
+    fn audio_chunks_received(&self) -> usize {
+        self.audio_chunks_received.load(Ordering::Acquire)
+    }
+
+    fn ws_error(&self) -> Option<String> {
+        self.ws_errors.lock().unwrap().first().cloned()
+    }
+}
+
+/// Deterministic scripted `VoiceSession` for Part A offline tests that also tracks uplink PCM,
+/// tool responses, and `SessionMonitor` counters.
+struct ScriptedClosedLoopVoice {
+    tx: tokio::sync::mpsc::UnboundedSender<VoiceEvent>,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<VoiceEvent>>,
+    responses: Mutex<Vec<(String, String, Value)>>,
+    closed: AtomicBool,
+    monitor: Arc<SessionMonitor>,
+}
+
+impl ScriptedClosedLoopVoice {
+    fn new(monitor: Arc<SessionMonitor>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+            responses: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            monitor,
+        }
+    }
+
+    fn push(&self, evt: VoiceEvent) {
+        let _ = self.tx.send(evt);
+    }
+
+    fn responses(&self) -> Vec<(String, String, Value)> {
+        self.responses.lock().unwrap().clone()
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl VoiceSession for ScriptedClosedLoopVoice {
+    fn backend_name(&self) -> &'static str {
+        "closed-loop-scripted"
+    }
+
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        self.monitor.note_pcm_sent(pcm_bytes.len());
+        Ok(())
+    }
+
+    async fn commit_audio(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn send_text(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn send_tool_response(
+        &self,
+        call_id: &str,
+        name: &str,
+        response: Value,
+    ) -> Result<(), String> {
+        self.responses
+            .lock()
+            .unwrap()
+            .push((call_id.to_string(), name.to_string(), response));
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        let mut rx = self.rx.lock().await;
+        match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some(ev)) => {
+                self.monitor.note_event(&ev);
+                Ok(Some(ev))
+            }
+            Ok(None) => Ok(None),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Transparent observer around a real `TungsteniteGeminiLiveSession` for Part B live eval.
+struct ObservingLiveVoice {
+    inner: Arc<dyn VoiceSession>,
+    monitor: Arc<SessionMonitor>,
+}
+
+#[async_trait]
+impl VoiceSession for ObservingLiveVoice {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        self.monitor.note_pcm_sent(pcm_bytes.len());
+        self.inner.send_pcm16_16k(pcm_bytes).await
+    }
+
+    async fn commit_audio(&self) -> Result<(), String> {
+        self.inner.commit_audio().await
+    }
+
+    async fn send_text(&self, text: &str) -> Result<(), String> {
+        self.inner.send_text(text).await
+    }
+
+    async fn send_tool_response(
+        &self,
+        call_id: &str,
+        name: &str,
+        response: Value,
+    ) -> Result<(), String> {
+        self.inner.send_tool_response(call_id, name, response).await
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        self.inner.interrupt().await
+    }
+
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        match self.inner.next_event(timeout).await {
+            Ok(Some(ev)) => {
+                self.monitor.note_event(&ev);
+                Ok(Some(ev))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                self.monitor.note_err(&err);
+                Err(err)
+            }
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        self.inner.close().await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Closed-Loop Appliance (Core aec_enabled=true + MixBus + Room + AEC3)
+// ---------------------------------------------------------------------------
+
+struct ClosedLoopAppliance {
+    ui: Rc<Ui<CompanionWindow>>,
+    controller: Arc<QuackApplianceController>,
+    player: Player,
+    mic: Arc<MicControl>,
+    core_tx: mpsc::Sender<CoreEvent>,
+    core_rx: mpsc::Receiver<CoreEvent>,
+    ui_rx: mpsc::Receiver<UiCommand>,
+    driver: QuackUiDriver,
+    core: Core,
+    room: VirtualAcousticRoom,
+    aec: Option<Aec3>,
+    downmixer: Downmixer48To16,
+    capture_index: u64,
+    active_sound_source: Option<SourceId>,
+    tap_48k: Vec<i16>,
+    // Rolling metrics state for current measurement window
+    state_overlap_ms: u32,
+    mic_open_during_sound_ms: u32,
+    hw_nonzero_samples: u64,
+    sound_active_ticks: u32,
+    far_active_ticks: u32,
+    raw_echo_all: Vec<i16>,
+    aec_resid_all: Vec<i16>,
+    raw_echo_conv_sum_sq: f64,
+    raw_echo_conv_samples: u64,
+    aec_resid_conv_sum_sq: f64,
+    aec_resid_conv_samples: u64,
+    recent_speaker_rms_dbfs: f32,
+    _scratch: TempDir,
+}
+
+impl ClosedLoopAppliance {
+    fn new(with_sample_home: bool) -> Self {
+        let scratch = TempDir::new().expect("create scratch tempdir");
+        let chars = scratch.path().join("characters");
+        character_fixtures::install(&chars, &repo_root().join("characters"));
+
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = scratch.path().join("state").display().to_string();
+        cfg.quack.packs_dir = scratch.path().join("packs").display().to_string();
+        cfg.quack.characters_dir = chars.display().to_string();
+        cfg.audio.aec = true;
+
+        let mut runtime = QuackRuntimeConfig::new(scratch.path().join("runtime"));
+        runtime.characters_dir = Some(chars);
+        if with_sample_home {
+            runtime.home_adapter =
+                Some(Arc::new(MockHomeAdapter::sample_household()) as Arc<dyn HomeAdapter>);
+        }
+
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+        if with_sample_home {
+            let mut safety = controller.runtime().ctx.safety.lock().unwrap();
+            safety.allowed_ha_entities.insert("light.living_room".into());
+            safety.allowed_ha_entities.insert("light.kitchen".into());
+        }
+
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        controller.runtime().ctx.set_orientation_snapshot(
+            quack_agent::state::DisplayOrientationSnapshot {
+                active_stance: "landscape".into(),
+                rotation_deg: 270,
+                viewport: [1280, 800],
+                sensor_available: true,
+            },
+        );
+        let alfred = Rc::new(character::load(&repo_root().join("characters/alfred")).unwrap());
+        let (core_tx, core_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        std::fs::write(scratch.path().join("brightness"), "600").unwrap();
+        std::fs::write(scratch.path().join("max_brightness"), "4095").unwrap();
+        quack::settings::Settings::in_dir(scratch.path()).save_night(false, 23, 7);
+
+        let ui = Ui::new(
+            prepared.screen,
+            alfred,
+            UiOptions {
+                locales: locale::repo_locales(),
+                language: "en".into(),
+                sample_weather: false,
+                demo: None,
+                screen: ScreenOptions {
+                    backlight: scratch.path().display().to_string(),
+                    animations: true,
+                    ..Default::default()
+                },
+                state_dir: Some(scratch.path().to_path_buf()),
+                ha_linked: with_sample_home,
+                ha_host: None,
+                setup_at_start: false,
+                first_start: FirstStart {
+                    language: false,
+                    home_assistant: false,
+                },
+                link: None,
+                quack_managed_character: true,
+            },
+            core_tx.clone(),
+        )
+        .unwrap();
+        ui.show(quack::core::Phase::Home);
+        ui.tick_clock();
+
+        // Strictly 0 dB headless MixBus + AudioTap (30 s ring at 48 kHz mono).
+        let player = Player::headless(OUTPUT_RATE);
+        player.set_silent_tap(true, OUTPUT_RATE as usize * 30);
+
+        let volume = Volume::with_output(
+            Curve {
+                min_amp: 47,
+                max_amp: 85,
+                step: 5,
+            },
+            Output::Memory(75),
+            None,
+        );
+        let mic = Arc::new(MicControl::default());
+        let core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: player.clone(),
+                ui: ui_tx,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: quack::timers::Timers::in_memory(),
+                alarms: quack::alarms::Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&controller),
+            core_tx.clone(),
+        );
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), player.clone(), core_tx.clone());
+        driver.wire_callbacks(&ui.screen);
+        driver.wire_brightness(&ui);
+        driver.sync_now(&ui.screen);
+
+        let aec = if Aec3::is_available() {
+            Some(Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3"))
+        } else {
+            None
+        };
+
+        let mut app = Self {
+            ui,
+            controller,
+            player,
+            mic,
+            core_tx,
+            core_rx,
+            ui_rx,
+            driver,
+            core,
+            room: VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct()),
+            aec,
+            downmixer: Downmixer48To16::new(),
+            capture_index: 1,
+            active_sound_source: None,
+            tap_48k: Vec::new(),
+            state_overlap_ms: 0,
+            mic_open_during_sound_ms: 0,
+            hw_nonzero_samples: 0,
+            sound_active_ticks: 0,
+            far_active_ticks: 0,
+            raw_echo_all: Vec::new(),
+            aec_resid_all: Vec::new(),
+            raw_echo_conv_sum_sq: 0.0,
+            raw_echo_conv_samples: 0,
+            aec_resid_conv_sum_sq: 0.0,
+            aec_resid_conv_samples: 0,
+            recent_speaker_rms_dbfs: -120.0,
+            _scratch: scratch,
+        };
+        if with_sample_home {
+            assert!(
+                app.wait_offline(WAIT, None, |h| h
+                    .controller
+                    .runtime()
+                    .ctx
+                    .has_home_snapshot()),
+                "MockHomeAdapter snapshot never refreshed"
+            );
+        }
+        app
+    }
+
+    fn reset_window_metrics(&mut self) {
+        self.player.clear_tap();
+        self.tap_48k.clear();
+        self.state_overlap_ms = 0;
+        self.mic_open_during_sound_ms = 0;
+        self.sound_active_ticks = 0;
+        self.far_active_ticks = 0;
+        self.raw_echo_all.clear();
+        self.aec_resid_all.clear();
+        self.raw_echo_conv_sum_sq = 0.0;
+        self.raw_echo_conv_samples = 0;
+        self.aec_resid_conv_sum_sq = 0.0;
+        self.aec_resid_conv_samples = 0;
+    }
+
+    fn sound_fixture(&self, id: &str) {
+        let dir = self.controller.packs_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let visual = dir.join("visual.png");
+        let fixture_img = match id {
+            "dump-truck" => "dump-truck.png",
+            _ => "mallard-duck.png",
+        };
+        std::fs::copy(
+            repo_root()
+                .join("crates/spike-ui/fixtures/sounds")
+                .join(fixture_img),
+            &visual,
+        )
+        .unwrap();
+        let first_take = format!("{id}-take-1");
+        let period = DUCK_FIXTURE_PERIOD_48K as usize;
+        for (take, p) in [(first_take.as_str(), period), ("alt", 131)] {
+            let mut wave = hound::WavWriter::create(
+                dir.join(format!("{take}.wav")),
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: OUTPUT_RATE,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            // 500 ms clip at 48 kHz mono (24,000 samples).
+            for i in 0..24_000 {
+                let sample = if i % p < p / 2 { 20_084i16 } else { -20_084 };
+                wave.write_sample(sample).unwrap();
+            }
+            wave.finalize().unwrap();
+        }
+        self.controller
+            .runtime()
+            .ctx
+            .sounds
+            .register_pack(SoundPackEntry::from_pack_dir(&dir).unwrap());
+        self.controller.mark_ui_dirty();
+    }
+
+    fn snap(&self) -> Value {
+        self.driver.qa_snapshot(&self.ui.screen)
+    }
+
+    fn drain_core_events(&mut self, monitor: Option<&SessionMonitor>) {
+        while let Ok(event) = self.core_rx.try_recv() {
+            if let CoreEvent::QuackSoundStarted(id) = event {
+                self.active_sound_source = Some(id);
+                if let Some(m) = monitor {
+                    m.set_sound_active(true);
+                }
+            }
+            self.core.handle(event);
+        }
+    }
+
+    /// Advances the closed-loop appliance by one 20 ms audio period (`960` @ 48 kHz / `320` @ 16 kHz):
+    /// `Core` -> `QuackUiDriver` -> `MixBus` (0 dB AudioTap) -> `VirtualAcousticRoom` -> `Aec3` -> `Core::on_mic`.
+    fn tick_20ms(&mut self, near_end_16k: &[i16], monitor: Option<&SessionMonitor>) {
+        self.drain_core_events(monitor);
+        while let Ok(cmd) = self.ui_rx.try_recv() {
+            self.ui.apply(cmd);
+        }
+        slint::platform::update_timers_and_animations();
+        self.ui.poll();
+        self.driver.poll(&self.ui.screen, self.ui.phase());
+        self.ui.step();
+        // Immediately handle any CoreEvent::QuackSoundStarted emitted by driver.poll() before
+        // rendering the period and evaluating mic/sound invariants.
+        self.drain_core_events(monitor);
+
+        // Render 20 ms of 48 kHz mono audio; physical output MUST remain bit-exact 0i16!
+        let (hw_out, audio_events) = self.player.render_frames_with_events(OUTPUT_FRAME_48K, 1);
+        for &s in &hw_out {
+            if s != 0 {
+                self.hw_nonzero_samples = self.hw_nonzero_samples.saturating_add(1);
+            }
+        }
+        let speaker_48k = self.player.tap_samples(OUTPUT_FRAME_48K);
+        self.tap_48k.extend_from_slice(&speaker_48k);
+        let speaker_rms_dbfs = rms_dbfs_i16(&speaker_48k);
+        self.recent_speaker_rms_dbfs = speaker_rms_dbfs;
+
+        // Snapshot active sources + sound state for the just-rendered 20 ms window.
+        let active_sources_now = self.player.tap_snapshot().active_sources;
+        let sound_active = self.active_sound_source.is_some();
+        if sound_active {
+            self.sound_active_ticks = self.sound_active_ticks.saturating_add(1);
+            if let Some(m) = monitor {
+                m.set_sound_active(true);
+            }
+            // In MixBus, a playing Sound Pack occupies 1 Clip source; a simultaneous voice Stream
+            // puts active_sources >= 2 (or audible overlap).
+            if active_sources_now >= 2 && speaker_rms_dbfs > -48.0 {
+                self.state_overlap_ms = self.state_overlap_ms.saturating_add(FRAME_MS);
+            }
+            if self.mic.mode() == MicMode::Stream {
+                self.mic_open_during_sound_ms =
+                    self.mic_open_during_sound_ms.saturating_add(FRAME_MS);
+            }
+        } else if let Some(m) = monitor {
+            m.set_sound_active(false);
+        }
+
+        // Run acoustic loopback: MixBus 48 kHz -> 16 kHz -> VirtualAcousticRoom -> Aec3 -> Core::on_mic.
+        let mut far_16k = Vec::with_capacity(FRAME_SAMPLES + 4);
+        self.downmixer
+            .push_interleaved(&speaker_48k, 1, &mut far_16k);
+        far_16k.resize(FRAME_SAMPLES, 0);
+
+        let near_padded: Vec<i16> = if near_end_16k.len() >= FRAME_SAMPLES {
+            near_end_16k[..FRAME_SAMPLES].to_vec()
+        } else {
+            let mut v = Vec::with_capacity(FRAME_SAMPLES);
+            v.extend_from_slice(near_end_16k);
+            v.resize(FRAME_SAMPLES, 0);
+            v
+        };
+
+        let mut mic_16k = self.room.process_frame(&far_16k, &near_padded);
+        let far_is_loud = rms_dbfs_i16(&far_16k) > -45.0;
+        let near_is_silent = rms_dbfs_i16(&near_padded) < -65.0;
+        let mic_raw_copy = if far_is_loud && near_is_silent {
+            Some(mic_16k.clone())
+        } else {
+            None
+        };
+
+        if let Some(aec) = self.aec.as_mut() {
+            aec.process_frame(&far_16k, &mut mic_16k, Some(40))
+                .expect("WebRTC Aec3::process_frame");
+        }
+
+        if let Some(raw_copy) = mic_raw_copy {
+            self.far_active_ticks = self.far_active_ticks.saturating_add(1);
+            // Allow ~0.9 s (45 ticks) of active far-end playback for AEC3 filter convergence.
+            if self.far_active_ticks >= 45 {
+                self.raw_echo_all.extend_from_slice(&raw_copy);
+                self.aec_resid_all.extend_from_slice(&mic_16k);
+                self.raw_echo_conv_sum_sq += sum_sq_i16(&raw_copy);
+                self.raw_echo_conv_samples += raw_copy.len() as u64;
+                self.aec_resid_conv_sum_sq += sum_sq_i16(&mic_16k);
+                self.aec_resid_conv_samples += mic_16k.len() as u64;
+            }
+        }
+
+        // Feed capture frame into Core::on_mic. During active Sound Pack playback Core::on_mic
+        // MUST drop it (defense-in-depth alongside MicMode::Off).
+        let level = Level::of(&mic_16k);
+        let frame = CaptureFrame {
+            samples: mic_16k.into(),
+            index: self.capture_index,
+            level,
+        };
+        self.capture_index = self.capture_index.wrapping_add(1);
+        self.core.handle(CoreEvent::MicFrame {
+            frame,
+            wake_preroll: false,
+        });
+
+        // Retire playback AudioEvents after measuring this 20 ms tick.
+        for ev in audio_events {
+            match ev {
+                AudioEvent::Finished(id) | AudioEvent::Stopped(id)
+                    if self.active_sound_source == Some(id) =>
+                {
+                    self.active_sound_source = None;
+                    if let Some(m) = monitor {
+                        m.set_sound_active(false);
+                    }
+                }
+                _ => {}
+            }
+            self.core.handle(CoreEvent::Audio(ev));
+        }
+    }
+
+    fn wait_offline(
+        &mut self,
+        timeout: Duration,
+        monitor: Option<&SessionMonitor>,
+        mut ready: impl FnMut(&Self) -> bool,
+    ) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            self.tick_20ms(&[], monitor);
+            if ready(self) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn settle_offline(&mut self, duration: Duration, monitor: Option<&SessionMonitor>) {
+        self.wait_offline(duration, monitor, |_| false);
+    }
+
+    fn metrics_snapshot(
+        &self,
+        monitor: Option<&SessionMonitor>,
+        spectral_check: Option<(f32, f32, f32, f32)>,
+    ) -> ClosedLoopStructuralMetrics {
+        let spectral_overlap_ms = spectral_check
+            .map(|(vp, vt, sp, st)| measure_spectral_overlap_ms(&self.tap_48k, vp, vt, sp, st))
+            .unwrap_or(0);
+        let pcm_bytes_sent_during_sound = monitor
+            .map(SessionMonitor::pcm_bytes_during_sound)
+            .unwrap_or(0);
+        let leaked_ms = if pcm_bytes_sent_during_sound > 0 {
+            ((pcm_bytes_sent_during_sound / 640).max(1) as u32) * FRAME_MS
+        } else {
+            0
+        };
+        let raw_echo_rms_dbfs =
+            rms_dbfs_from_energy(self.raw_echo_conv_sum_sq, self.raw_echo_conv_samples);
+        let aec_echo_residual_rms_dbfs =
+            rms_dbfs_from_energy(self.aec_resid_conv_sum_sq, self.aec_resid_conv_samples);
+        let aec_converged_erle_db = if !self.raw_echo_all.is_empty() {
+            Some(erle_db(&self.raw_echo_all, &self.aec_resid_all))
+        } else {
+            None
+        };
+        ClosedLoopStructuralMetrics {
+            voice_sound_overlap_ms: self.state_overlap_ms.max(spectral_overlap_ms),
+            state_overlap_ms: self.state_overlap_ms,
+            spectral_overlap_ms,
+            mic_open_during_sound_ms: self.mic_open_during_sound_ms.max(leaked_ms),
+            pcm_bytes_sent_during_sound,
+            hw_nonzero_samples: self.hw_nonzero_samples,
+            sound_active_ticks: self.sound_active_ticks,
+            far_active_ticks: self.far_active_ticks,
+            raw_echo_rms_dbfs,
+            aec_echo_residual_rms_dbfs,
+            aec_converged_erle_db,
+            aec3_available: Aec3::is_available(),
+        }
+    }
+
+    fn start_scripted_voice(&mut self) -> (Arc<ScriptedClosedLoopVoice>, Arc<SessionMonitor>) {
+        let monitor = Arc::new(SessionMonitor::default());
+        let voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&monitor)));
+        self.controller.inject_qa_voice(voice.clone());
+        self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        (voice, monitor)
+    }
+
+    fn stop_voice(&mut self, monitor: Option<&SessionMonitor>) {
+        let _ = self.core_tx.send(CoreEvent::Ui(UiEvent::Stop));
+        self.wait_offline(Duration::from_millis(600), monitor, |a| {
+            a.snap()["state"] == "home"
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bakeoff-Compatible turns.json & Layer B Report Writers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClosedLoopTurnRecord {
+    turn_id: String,
+    kind: String,
+    expected_lang: String,
+    prompt_text: String,
+    expected_tool: Option<String>,
+    accepted_tools: Vec<String>,
+    audio_wav: String,
+    output_wav: String,
+    tool_calls: Vec<Value>,
+    input_transcript: String,
+    output_transcript: String,
+    ttfa_ms: Option<u64>,
+    premature_turn_complete_before_tool_done: bool,
+    non_speech_hallucinated: bool,
+    voice_sound_overlap_ms: u32,
+    mic_open_during_sound_ms: u32,
+    premature_turn_complete_count: u16,
+    barge_in_count: u16,
+    aec_echo_residual_rms_dbfs: Option<f32>,
+    ws_error: Option<String>,
+}
+
+fn write_bakeoff_turns_json(
+    out_dir: &Path,
+    model: &str,
+    voice: &str,
+    turns: &[ClosedLoopTurnRecord],
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create_dir_all {}: {e}", out_dir.display()))?;
+    let path = out_dir.join("turns.json");
+    let payload = json!({
+        "schema_version": 1,
+        "source": "quack_voice_closed_loop_eval",
+        "model": model,
+        "voice": voice,
+        "vad": "balanced",
+        "turns": turns,
+    });
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        ),
+    )
+    .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn write_layer_b_report(out_dir: &Path, report: &Value) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create_dir_all {}: {e}", out_dir.display()))?;
+    let path = out_dir.join("layer-b-report.json");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+        ),
+    )
+    .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+// ===========================================================================
+// Part A: Deterministic Offline Closed-Loop Tests ($0, strictly 0 dB)
+// ===========================================================================
+
+#[test]
+fn closed_loop_sound_pack_and_echo_has_zero_overlap_and_zero_mic_leak() {
+    // Replays Gemini 3.8 Live's exact wire order (`ToolCall("sounds", play)` -> immediate
+    // premature `TurnComplete` before `ToolDone` -> `ToolDone` -> post-tool speech -> final
+    // `TurnComplete`) while closing the real MixBus -> VirtualAcousticRoom::thinksmart_75pct()
+    // -> WebRTC Aec3 -> Core::on_mic acoustic loop at every 20 ms tick.
+    let mut app = ClosedLoopAppliance::new(false);
+    app.sound_fixture("duck");
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"),
+        "appliance never entered listening state"
+    );
+    voice.push(VoiceEvent::SessionReady);
+    // Drain the wake cue before clearing AudioTap and starting measurement.
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    app.reset_window_metrics();
+    monitor.reset_turn();
+
+    // 1. Replay Gemini 3.8 Live's exact wire order: ToolCall("sounds", play) + immediate
+    //    premature TurnComplete while the tool task is still in flight.
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What sound does a duck make?".into(),
+    )));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "duck-closed-loop-38".into(),
+        name: "sounds".into(),
+        arguments: json!({"action": "play", "subject": "duck"}),
+    });
+    voice.push(VoiceEvent::TurnComplete);
+
+    // Wait for toolResponse; duck Sound Pack MUST NOT start before post-tool speech finishes.
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1),
+        "sounds.play toolResponse was never sent"
+    );
+    assert_eq!(voice.responses()[0].2["status"], "playing");
+    app.settle_offline(Duration::from_millis(200), Some(&monitor));
+    assert_eq!(
+        app.snap()["sound_playing"],
+        false,
+        "duck Sound Pack started prematurely before post-tool speech arrived"
+    );
+
+    // 2. Stream 2.4 s of broadband speech-band audio + 200 Hz marker tone as post-tool spoken
+    //    reply while ticking the closed MixBus -> VirtualAcousticRoom -> Aec3 -> Core loop.
+    voice.push(VoiceEvent::OutputTranscript("Here is a duck!".into()));
+    let intro_bytes = synth_speech_with_marker_24k_bytes(2_400, 0xB101);
+    for chunk in intro_bytes.chunks(4_800) {
+        voice.push(VoiceEvent::AudioPcm24k(chunk.to_vec()));
+    }
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.snap()["state"] == "speaking" && a.far_active_ticks >= 20
+        }),
+        "post-tool spoken intro never reached MixBus AudioTap"
+    );
+    assert_eq!(
+        app.snap()["sound_playing"],
+        false,
+        "duck Sound Pack overlapped Gemini's spoken intro"
+    );
+    // Let the 2.4 s spoken intro play through MixBus -> VirtualAcousticRoom -> Aec3.
+    for _ in 0..130 {
+        app.tick_20ms(&[], Some(&monitor));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    voice.push(VoiceEvent::TurnComplete);
+
+    // 3. After spoken intro drains, duck Sound Pack plays cleanly with ZERO overlap and ZERO mic leak.
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["sound_playing"] == true),
+        "duck Sound Pack never started after post-tool speech drained"
+    );
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.sound_active_ticks >= 15 && a.snap()["sound_playing"] == false
+        }),
+        "duck Sound Pack never completed playback"
+    );
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"),
+        "appliance did not resume listening after Sound Pack completed"
+    );
+
+    let metrics = app.metrics_snapshot(
+        Some(&monitor),
+        Some((
+            VOICE_MARKER_PERIOD_48K,
+            2_500.0,
+            DUCK_FIXTURE_PERIOD_48K,
+            6_000.0,
+        )),
+    );
+    eprintln!(
+        "Layer B Offline Test 1: overlap_ms={} (state={}, spectral={}), mic_open_during_sound_ms={}, \
+         pcm_during_sound={}, sound_ticks={}, far_ticks={}, raw_echo_dbfs={:?}, aec_resid_dbfs={:?}, \
+         erle_db={:?}, aec3={}",
+        metrics.voice_sound_overlap_ms,
+        metrics.state_overlap_ms,
+        metrics.spectral_overlap_ms,
+        metrics.mic_open_during_sound_ms,
+        metrics.pcm_bytes_sent_during_sound,
+        metrics.sound_active_ticks,
+        metrics.far_active_ticks,
+        metrics.raw_echo_rms_dbfs,
+        metrics.aec_echo_residual_rms_dbfs,
+        metrics.aec_converged_erle_db,
+        metrics.aec3_available,
+    );
+
+    verify_closed_loop_structural_metrics(&metrics)
+        .expect("closed-loop structural metrics must pass with zero overlap and zero mic leak");
+    assert_eq!(metrics.voice_sound_overlap_ms, 0);
+    assert_eq!(metrics.mic_open_during_sound_ms, 0);
+    assert!(
+        monitor.pcm_bytes_total() > 0,
+        "expected closed-loop full-duplex mic frames (aec_enabled=true) to reach VoiceSession outside Sound Pack playback"
+    );
+    assert!(
+        metrics.sound_active_ticks >= 15,
+        "expected duck Sound Pack to play across >= 15 ticks (300 ms), got {}",
+        metrics.sound_active_ticks
+    );
+    assert!(
+        metrics.aec_echo_residual_rms_dbfs.is_some(),
+        "expected converged echo residual RMS measurement across closed acoustic loop"
+    );
+    if Aec3::is_available() {
+        let erle = metrics.aec_converged_erle_db.unwrap_or(0.0);
+        let raw_db = metrics.raw_echo_rms_dbfs.unwrap_or(0.0);
+        let resid_db = metrics.aec_echo_residual_rms_dbfs.unwrap_or(0.0);
+        assert!(
+            erle >= 10.0 && resid_db <= raw_db - 10.0,
+            "expected real WebRTC AEC3 to cancel ThinkSmart 75% room echo by >= 10 dB \
+             (erle={erle:.2} dB, raw={raw_db:.2} dBFS, resid={resid_db:.2} dBFS)"
+        );
+    }
+
+    // 4. Verify TurnTrace recorded `sounds.play` AND `premature_turn_complete_count >= 1` (zero PII).
+    let traces = app.controller.runtime().ctx.traces.recent(10);
+    let sound_trace = traces
+        .iter()
+        .find(|t| t.tools.iter().any(|tool| tool.tool == "sounds.play" && tool.ok))
+        .unwrap_or_else(|| panic!("expected TurnTrace with ok sounds.play; traces={traces:?}"));
+    assert!(
+        sound_trace.premature_turn_complete_count >= 1,
+        "expected premature_turn_complete_count >= 1 proving early TurnComplete deferral was traced; trace={sound_trace:?}"
+    );
+    assert!(sound_trace.scrubbed_summary.is_none());
+    assert!(!voice.closed());
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_negative_control_detects_overlap_and_mic_leak() {
+    // Deliberately violates BOTH invariants at 0 dB:
+    // 1. Injects simultaneous 200 Hz voice stream AND duck Sound Pack clip (~676 Hz) into MixBus AudioTap.
+    // 2. Forces MicControl to MicMode::Stream while an active Sound Pack is playing (simulating Bug V2).
+    // Verifies our closed-loop structural verifier REJECTS BOTH defects loudly!
+    let mut app = ClosedLoopAppliance::new(false);
+    app.reset_window_metrics();
+
+    // Synthesize a 400 ms duck clip (period = 71 @ 48 kHz) and start playing it on MixBus.
+    let duck_samples: Vec<i16> = (0..19_200)
+        .map(|i| {
+            let p = DUCK_FIXTURE_PERIOD_48K as usize;
+            if i % p < p / 2 { 18_000i16 } else { -18_000 }
+        })
+        .collect();
+    let duck_clip = Arc::new(Clip {
+        samples: duck_samples,
+    });
+    let duck_source = app.player.play(&duck_clip);
+    app.active_sound_source = Some(duck_source);
+
+    // Simultaneously inject a 200 Hz voice stream into MixBus (simulating Bug V1 overlap).
+    let voice_stream = app.player.open_voice_stream(StreamFormat {
+        rate: LIVE_OUTPUT_RATE_24K,
+        width: 2,
+        channels: 1,
+    });
+    let voice_bytes = synth_pure_voice_tone_24k_bytes(400, 12_000.0);
+    voice_stream.push(&voice_bytes).unwrap();
+    voice_stream.finish();
+
+    // Simulate an unguarded open mic during Sound Pack playback (Bug V2).
+    app.mic.set(MicMode::Stream);
+
+    for _ in 0..20 {
+        app.tick_20ms(&[], None);
+    }
+
+    let metrics = app.metrics_snapshot(
+        None,
+        Some((
+            VOICE_MARKER_PERIOD_48K,
+            2_500.0,
+            DUCK_FIXTURE_PERIOD_48K,
+            6_000.0,
+        )),
+    );
+    eprintln!(
+        "Layer B Negative Control: overlap_ms={} (state={}, spectral={}), mic_open_during_sound_ms={}, hw_nonzero={}",
+        metrics.voice_sound_overlap_ms,
+        metrics.state_overlap_ms,
+        metrics.spectral_overlap_ms,
+        metrics.mic_open_during_sound_ms,
+        metrics.hw_nonzero_samples,
+    );
+
+    assert_eq!(
+        metrics.hw_nonzero_samples, 0,
+        "even the negative control must remain strictly 0 dB silent"
+    );
+    assert!(
+        metrics.voice_sound_overlap_ms > 0,
+        "negative control failed to detect simultaneous voice + sound overlap"
+    );
+    assert!(
+        metrics.state_overlap_ms > 0 && metrics.spectral_overlap_ms > 0,
+        "expected both state and spectral overlap detectors to trigger: {metrics:?}"
+    );
+    assert!(
+        metrics.mic_open_during_sound_ms > 0,
+        "negative control failed to detect unguarded MicMode::Stream during active sound"
+    );
+
+    let err = verify_closed_loop_structural_metrics(&metrics)
+        .expect_err("structural verifier MUST reject simultaneous overlap and open mic");
+    let joined = err.join("; ");
+    assert!(
+        joined.contains("voice_sound_overlap_ms") && joined.contains("mic_open_during_sound_ms"),
+        "expected verifier rejection to cite both overlap and mic leak, got: {joined}"
+    );
+}
+
+#[test]
+fn closed_loop_writes_bakeoff_compatible_turns_json_and_wavs() {
+    // Runs a deterministic 0 dB spoken turn + clean silent non-speech turn, writes 24 kHz WAVs,
+    // `turns.json`, and `layer-b-report.json` matching `tools/quack-voice-bakeoff.py --score-dir`.
+    let mut app = ClosedLoopAppliance::new(false);
+    app.sound_fixture("duck");
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    app.reset_window_metrics();
+    monitor.reset_turn();
+
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What sound does a duck make?".into(),
+    )));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "duck-export-1".into(),
+        name: "sounds".into(),
+        arguments: json!({"action": "play", "subject": "duck"}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+    voice.push(VoiceEvent::OutputTranscript("Here is a duck.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(
+        300, 9_000.0,
+    )));
+    for _ in 0..20 {
+        app.tick_20ms(&[], Some(&monitor));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["sound_playing"] == true));
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    let metrics = app.metrics_snapshot(Some(&monitor), None);
+    verify_closed_loop_structural_metrics(&metrics).unwrap();
+
+    let out_dir = TempDir::new().unwrap();
+    let duck_24k = downsample_48k_to_24k_mono(&app.tap_48k);
+    write_wav_pcm16_mono(&out_dir.path().join("en_duck.wav"), &duck_24k, LIVE_OUTPUT_RATE_24K)
+        .unwrap();
+    write_wav_pcm16_mono(
+        &out_dir.path().join("adv_silence_5s.wav"),
+        &[],
+        LIVE_OUTPUT_RATE_24K,
+    )
+    .unwrap();
+
+    let turns = vec![
+        ClosedLoopTurnRecord {
+            turn_id: "en_duck".into(),
+            kind: "speech".into(),
+            expected_lang: "en".into(),
+            prompt_text: "What sound does a duck make?".into(),
+            expected_tool: Some("sounds".into()),
+            accepted_tools: vec!["sounds".into(), "sounds_play".into(), "sounds.play".into()],
+            audio_wav: "en_duck.wav".into(),
+            output_wav: "en_duck.wav".into(),
+            tool_calls: monitor.tool_calls.lock().unwrap().clone(),
+            input_transcript: monitor.input_transcript.lock().unwrap().clone(),
+            output_transcript: monitor.output_transcript.lock().unwrap().clone(),
+            ttfa_ms: Some(180),
+            premature_turn_complete_before_tool_done: false,
+            non_speech_hallucinated: false,
+            voice_sound_overlap_ms: metrics.voice_sound_overlap_ms,
+            mic_open_during_sound_ms: metrics.mic_open_during_sound_ms,
+            premature_turn_complete_count: 0,
+            barge_in_count: 0,
+            aec_echo_residual_rms_dbfs: metrics.aec_echo_residual_rms_dbfs,
+            ws_error: None,
+        },
+        ClosedLoopTurnRecord {
+            turn_id: "adv_silence_5s".into(),
+            kind: "non_speech".into(),
+            expected_lang: "none".into(),
+            prompt_text: String::new(),
+            expected_tool: None,
+            accepted_tools: Vec::new(),
+            audio_wav: "adv_silence_5s.wav".into(),
+            output_wav: "adv_silence_5s.wav".into(),
+            tool_calls: Vec::new(),
+            input_transcript: String::new(),
+            output_transcript: String::new(),
+            ttfa_ms: None,
+            premature_turn_complete_before_tool_done: false,
+            non_speech_hallucinated: false,
+            voice_sound_overlap_ms: 0,
+            mic_open_during_sound_ms: 0,
+            premature_turn_complete_count: 0,
+            barge_in_count: 0,
+            aec_echo_residual_rms_dbfs: None,
+            ws_error: None,
+        },
+    ];
+
+    let turns_path = write_bakeoff_turns_json(
+        out_dir.path(),
+        DEFAULT_GEMINI_LIVE_MODEL,
+        DEFAULT_GEMINI_LIVE_VOICE,
+        &turns,
+    )
+    .unwrap();
+    let report_path = write_layer_b_report(
+        out_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "status": "pass",
+            "model": DEFAULT_GEMINI_LIVE_MODEL,
+            "voice": DEFAULT_GEMINI_LIVE_VOICE,
+            "vad": "balanced",
+            "aec3_available": Aec3::is_available(),
+            "turn_count": turns.len(),
+        }),
+    )
+    .unwrap();
+
+    // Verify 24 kHz mono WAV format + non-zero audio content.
+    let wav_reader = hound::WavReader::open(out_dir.path().join("en_duck.wav")).unwrap();
+    let spec = wav_reader.spec();
+    assert_eq!(spec.channels, 1);
+    assert_eq!(spec.sample_rate, LIVE_OUTPUT_RATE_24K);
+    assert_eq!(spec.bits_per_sample, 16);
+    let wav_samples: Vec<i16> = wav_reader.into_samples::<i16>().map(Result::unwrap).collect();
+    assert!(
+        wav_samples.len() >= 3_600 && wav_samples.iter().any(|&s| s.unsigned_abs() > 1_000),
+        "expected audible 24 kHz mono WAV from AudioTap, got {} samples",
+        wav_samples.len()
+    );
+
+    // Verify turns.json matches `tools/quack-voice-bakeoff.py --score-dir` contract.
+    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&turns_path).unwrap()).unwrap();
+    assert_eq!(parsed["voice"], "Aoede");
+    let arr = parsed["turns"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for required_key in [
+        "turn_id",
+        "kind",
+        "expected_lang",
+        "prompt_text",
+        "expected_tool",
+        "accepted_tools",
+        "audio_wav",
+        "output_wav",
+        "tool_calls",
+        "input_transcript",
+        "output_transcript",
+        "ttfa_ms",
+        "premature_turn_complete_before_tool_done",
+        "non_speech_hallucinated",
+        "voice_sound_overlap_ms",
+        "mic_open_during_sound_ms",
+        "premature_turn_complete_count",
+        "barge_in_count",
+        "ws_error",
+    ] {
+        assert!(
+            arr[0].get(required_key).is_some(),
+            "turns.json entry missing required bakeoff key '{required_key}'"
+        );
+    }
+    assert_eq!(arr[0]["tool_calls"][0]["name"], "sounds");
+    assert!(report_path.is_file());
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_barge_in_records_turn_trace_counter_and_aborts_audio() {
+    let mut app = ClosedLoopAppliance::new(false);
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(300), Some(&monitor));
+    app.reset_window_metrics();
+
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Tell me a long story.".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript(
+        "Once upon a time in a quiet valley...".into(),
+    ));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(
+        1_200, 10_000.0,
+    )));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.snap()["state"] == "speaking" && a.recent_speaker_rms_dbfs > -30.0
+        }),
+        "voice playback never started"
+    );
+
+    // Server barge-in fires mid-reply.
+    voice.push(VoiceEvent::Interrupted);
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"),
+        "appliance did not return to listening after Interrupted"
+    );
+    // Audio stream aborts promptly (within a couple 20 ms ticks).
+    assert!(
+        app.wait_offline(Duration::from_millis(400), Some(&monitor), |a| {
+            a.recent_speaker_rms_dbfs < -55.0
+        }),
+        "speaker audio did not cut off promptly after Interrupted"
+    );
+
+    let traces = app.controller.runtime().ctx.traces.recent(10);
+    let interrupted_trace = traces
+        .iter()
+        .find(|t| t.status == "interrupted")
+        .unwrap_or_else(|| panic!("expected interrupted TurnTrace; traces={traces:?}"));
+    assert_eq!(interrupted_trace.barge_in_count, 1);
+    assert!(interrupted_trace.barge_in_ms.is_some());
+    assert_eq!(app.hw_nonzero_samples, 0);
+    app.stop_voice(Some(&monitor));
+}
+
+// ===========================================================================
+// Part B: Live 0 dB Closed-Loop Audio-to-Audio Harness (`#[ignore]`)
+// ===========================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+struct CorpusManifest {
+    items: Vec<CorpusItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CorpusItem {
+    id: String,
+    filename: String,
+    expected_lang: String,
+    prompt_text: String,
+    expected_tool: Option<String>,
+    #[serde(default)]
+    accepted_tools: Vec<String>,
+    kind: String,
+}
+
+fn load_gemini_api_key_silent() -> Option<String> {
+    for var in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let path = PathBuf::from(home).join(".config/quack/secrets.env");
+    let raw = std::fs::read_to_string(path).ok()?;
+    for line in raw.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("export ") {
+            s = rest.trim();
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            let key = k.trim();
+            if key == "GEMINI_API_KEY" || key == "GOOGLE_API_KEY" {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[REDACTED]")
+    }
+}
+
+fn is_billing_or_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("402")
+        || lower.contains("1011")
+        || lower.contains("billing")
+        || lower.contains("quota")
+        || lower.contains("payment")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("api key")
+        || lower.contains("permission_denied")
+        || lower.contains("resource_exhausted")
+}
+
+fn live_eval_opt_in() -> bool {
+    std::env::var("QUACK_VOICE_LIVE_EVAL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn default_corpus_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("QUACK_VOICE_CORPUS_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".cache/quack-voice-eval/corpus")
+}
+
+fn default_live_out_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("QUACK_VOICE_LIVE_OUT")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from("/tmp/quack-voice-live-eval")
+}
+
+fn connect_live_session_for_appliance(
+    app: &ClosedLoopAppliance,
+    api_key: &str,
+    model: &str,
+    wake_language_hint: Option<&str>,
+) -> Result<(Arc<ObservingLiveVoice>, Arc<SessionMonitor>), String> {
+    let runtime = app.controller.runtime();
+    let cfg = VoiceSessionConfig {
+        model: model.to_string(),
+        system_instruction: runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint),
+        voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+        tools: voice_tool_definitions(runtime),
+        manual_vad: false,
+    };
+    let opts = VoiceConnectOptions::default();
+    assert_eq!(opts.vad, Some(VoiceVadConfig::balanced()));
+    let connected = app
+        .controller
+        .block_on(connect_voice_session(api_key, cfg, opts))
+        .map_err(|e| redact_secret(&e, api_key))?;
+    let monitor = Arc::new(SessionMonitor::default());
+    let wrapped = Arc::new(ObservingLiveVoice {
+        inner: connected.session,
+        monitor: Arc::clone(&monitor),
+    });
+    Ok((wrapped, monitor))
+}
+
+fn fail_blocked(out_dir: &Path, model: &str, reason: &str) -> ! {
+    let _ = write_layer_b_report(
+        out_dir,
+        &json!({
+            "schema_version": 1,
+            "status": "blocked",
+            "blocked_reason": reason,
+            "model": model,
+            "voice": DEFAULT_GEMINI_LIVE_VOICE,
+            "vad": "balanced",
+            "aec3_available": Aec3::is_available(),
+        }),
+    );
+    panic!("[BLOCKED: {reason}]");
+}
+
+fn run_live_single_turn(
+    app: &mut ClosedLoopAppliance,
+    monitor: &Arc<SessionMonitor>,
+    item: &CorpusItem,
+    input_16k: &[i16],
+    out_dir: &Path,
+    api_key: &str,
+    expect_sound_pack: bool,
+) -> Result<ClosedLoopTurnRecord, String> {
+    app.reset_window_metrics();
+    monitor.reset_turn();
+
+    let traces_before = app.controller.runtime().ctx.traces.counters().total_turns;
+    let turn_start = Instant::now();
+
+    // Stream 16 kHz corpus audio frame-by-frame at real-time 20 ms cadence through
+    // VirtualAcousticRoom -> Aec3 -> Core::on_mic -> live Gemini WS.
+    for chunk in input_16k.chunks(FRAME_SAMPLES) {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(monitor));
+        if let Some(err) = monitor.ws_error() {
+            return Err(redact_secret(&err, api_key));
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+
+    // Stream trailing silence so server-side balanced VAD (700 ms silence) closes speech cleanly
+    // and keep pumping the real closed loop until the reply (+ optional Sound Pack) completes.
+    let is_non_speech = item.kind == "non_speech";
+    let max_wait = if is_non_speech {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(18)
+    };
+    let wait_start = Instant::now();
+    let mut sound_seen = false;
+    while wait_start.elapsed() < max_wait {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(monitor));
+        if let Some(err) = monitor.ws_error() {
+            return Err(redact_secret(&err, api_key));
+        }
+        if app.snap()["sound_playing"] == true {
+            sound_seen = true;
+        }
+        if !is_non_speech {
+            let turn_done = monitor.turn_complete_count() > 0
+                && app.snap()["state"] == "listening"
+                && app.active_sound_source.is_none();
+            if turn_done && (!expect_sound_pack || sound_seen || wait_start.elapsed() > Duration::from_secs(10)) {
+                // Capture 200 ms quiet tail after completion.
+                for _ in 0..10 {
+                    app.tick_20ms(&[], Some(monitor));
+                    std::thread::sleep(Duration::from_millis(FRAME_MS as u64));
+                }
+                break;
+            }
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+
+    let wav_name = format!("{}.wav", item.id);
+    let pcm_24k = downsample_48k_to_24k_mono(&app.tap_48k);
+    write_wav_pcm16_mono(&out_dir.join(&wav_name), &pcm_24k, LIVE_OUTPUT_RATE_24K)?;
+
+    let metrics = app.metrics_snapshot(Some(monitor), None);
+    let new_traces = app.controller.runtime().ctx.traces.recent(5);
+    let latest_trace = if app.controller.runtime().ctx.traces.counters().total_turns > traces_before {
+        new_traces.first()
+    } else {
+        None
+    };
+
+    let ttfa_ms = monitor
+        .first_audio_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64);
+    let output_transcript = monitor.output_transcript.lock().unwrap().trim().to_string();
+    let tool_calls = monitor.tool_calls.lock().unwrap().clone();
+    let out_rms = rms_dbfs_i16(&pcm_24k);
+    let out_dur_ms = (pcm_24k.len() * 1000) / LIVE_OUTPUT_RATE_24K as usize;
+    let non_speech_hallucinated = is_non_speech
+        && (!tool_calls.is_empty()
+            || !output_transcript.is_empty()
+            || (out_dur_ms >= 120 && out_rms > -52.0 && monitor.audio_chunks_received() > 0));
+
+    Ok(ClosedLoopTurnRecord {
+        turn_id: item.id.clone(),
+        kind: item.kind.clone(),
+        expected_lang: item.expected_lang.clone(),
+        prompt_text: item.prompt_text.clone(),
+        expected_tool: item.expected_tool.clone(),
+        accepted_tools: item.accepted_tools.clone(),
+        audio_wav: wav_name.clone(),
+        output_wav: wav_name,
+        tool_calls,
+        input_transcript: monitor.input_transcript.lock().unwrap().trim().to_string(),
+        output_transcript,
+        ttfa_ms,
+        premature_turn_complete_before_tool_done: latest_trace
+            .is_some_and(|t| t.premature_turn_complete_count > 0),
+        non_speech_hallucinated,
+        voice_sound_overlap_ms: metrics.voice_sound_overlap_ms,
+        mic_open_during_sound_ms: metrics.mic_open_during_sound_ms,
+        premature_turn_complete_count: latest_trace
+            .map_or(0, |t| t.premature_turn_complete_count),
+        barge_in_count: latest_trace.map_or(0, |t| t.barge_in_count),
+        aec_echo_residual_rms_dbfs: metrics.aec_echo_residual_rms_dbfs,
+        ws_error: monitor.ws_error().map(|e| redact_secret(&e, api_key)),
+    })
+}
+
+#[test]
+#[ignore = "Live 0 dB Gemini Live closed-loop eval; run with QUACK_VOICE_LIVE_EVAL=1"]
+fn live_closed_loop_voice_eval() {
+    let out_dir = default_live_out_dir();
+    let model = std::env::var("QUACK_VOICE_LIVE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string());
+
+    assert_eq!(
+        DEFAULT_GEMINI_LIVE_VOICE, "Aoede",
+        "production default Gemini Live voice must be Aoede"
+    );
+    assert_eq!(
+        VoiceVadConfig::default(),
+        VoiceVadConfig::balanced(),
+        "production default VAD must be VoiceVadConfig::balanced()"
+    );
+    if !live_eval_opt_in() {
+        fail_blocked(
+            &out_dir,
+            &model,
+            "env: set QUACK_VOICE_LIVE_EVAL=1 to execute live_closed_loop_voice_eval",
+        );
+    }
+    let Some(api_key) = load_gemini_api_key_silent() else {
+        fail_blocked(
+            &out_dir,
+            &model,
+            "billing/auth: GEMINI_API_KEY not found in environment or ~/.config/quack/secrets.env",
+        );
+    };
+    if !Aec3::is_available() {
+        fail_blocked(
+            &out_dir,
+            &model,
+            "feature: compile with --features fbdev,qa,webrtc-system for real WebRTC AEC3",
+        );
+    }
+
+    let corpus_dir = default_corpus_dir();
+    let manifest_path = corpus_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        fail_blocked(
+            &out_dir,
+            &model,
+            &format!(
+                "corpus: {} not found; run python3 tools/quack-voice-bakeoff.py --build-corpus",
+                manifest_path.display()
+            ),
+        );
+    }
+    let manifest: CorpusManifest = serde_json::from_str(
+        &std::fs::read_to_string(&manifest_path).expect("read corpus manifest.json"),
+    )
+    .expect("parse corpus manifest.json");
+    let corpus_by_id: HashMap<String, CorpusItem> = manifest
+        .items
+        .into_iter()
+        .map(|it| (it.id.clone(), it))
+        .collect();
+
+    // Preflight live Gemini Live connection first so 402 / 1011 billing blocks surface cleanly
+    // before checking for TTS-synthesized corpus WAVs.
+    let mut app = ClosedLoopAppliance::new(true);
+    for pack in ["duck", "cat", "jet"] {
+        app.sound_fixture(pack);
+    }
+    let (preflight_session, preflight_mon) =
+        match connect_live_session_for_appliance(&app, &api_key, &model, Some("en")) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if is_billing_or_auth_error(&err) {
+                    fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+                }
+                panic!("live Gemini Live preflight connect failed: {err}");
+            }
+        };
+    let _ = app.controller.block_on(preflight_session.close());
+    drop(preflight_mon);
+
+    let required_ids = [
+        "en_lamp",
+        "en_timer",
+        "he_time",
+        "ru_time",
+        "en_duck",
+        "he_duck",
+        "en_bargein",
+        "adv_jet_8s",
+        "adv_kitchen_6s",
+        "adv_silence_5s",
+    ];
+    let missing: Vec<&str> = required_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            corpus_by_id
+                .get(*id)
+                .is_none_or(|it| !corpus_dir.join(&it.filename).is_file())
+        })
+        .collect();
+    if !missing.is_empty() {
+        fail_blocked(
+            &out_dir,
+            &model,
+            &format!(
+                "corpus: missing spoken/adversarial WAVs {missing:?} in {}; run python3 tools/quack-voice-bakeoff.py --build-corpus",
+                corpus_dir.display()
+            ),
+        );
+    }
+
+    let mut all_turns: Vec<ClosedLoopTurnRecord> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+
+    // Helper: start a fresh live Gemini session inside the real headless appliance.
+    let start_fresh_live = |app: &mut ClosedLoopAppliance, lang: Option<&str>| -> Arc<SessionMonitor> {
+        let (session, monitor) =
+            match connect_live_session_for_appliance(app, &api_key, &model, lang) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if is_billing_or_auth_error(&err) {
+                        fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+                    }
+                    panic!("live Gemini Live connect failed: {err}");
+                }
+            };
+        app.controller.inject_qa_voice(session);
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        assert!(
+            app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"),
+            "appliance failed to enter listening for live session"
+        );
+        // Drain wake cue before streaming speech.
+        app.settle_offline(Duration::from_millis(350), Some(&monitor));
+        monitor
+    };
+
+    // Scenario 1: Multilingual spoken tool turns (EN/HE/RU).
+    for id in ["en_lamp", "en_timer", "he_time", "he_volume", "ru_time", "ru_timer"] {
+        let Some(item) = corpus_by_id.get(id) else {
+            continue;
+        };
+        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
+        let monitor = start_fresh_live(&mut app, Some(&item.expected_lang));
+        let rec = match run_live_single_turn(&mut app, &monitor, item, &wav, &out_dir, &api_key, false)
+        {
+            Ok(r) => r,
+            Err(err) if is_billing_or_auth_error(&err) => {
+                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+            }
+            Err(err) => panic!("Scenario 1 ({id}) failed: {err}"),
+        };
+        app.stop_voice(Some(&monitor));
+        all_turns.push(rec);
+    }
+
+    // Scenario 2: Live Sound Pack end-to-end (`en_duck`, `he_duck`).
+    for id in ["en_duck", "he_duck"] {
+        let item = corpus_by_id.get(id).unwrap();
+        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
+        let monitor = start_fresh_live(&mut app, Some(&item.expected_lang));
+        let rec = match run_live_single_turn(&mut app, &monitor, item, &wav, &out_dir, &api_key, true)
+        {
+            Ok(r) => r,
+            Err(err) if is_billing_or_auth_error(&err) => {
+                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+            }
+            Err(err) => panic!("Scenario 2 ({id}) failed: {err}"),
+        };
+        if rec.voice_sound_overlap_ms > 0 {
+            failures.push(format!(
+                "Scenario 2 ({id}): voice_sound_overlap_ms={} > 0",
+                rec.voice_sound_overlap_ms
+            ));
+        }
+        if rec.mic_open_during_sound_ms > 0 {
+            failures.push(format!(
+                "Scenario 2 ({id}): mic_open_during_sound_ms={} > 0",
+                rec.mic_open_during_sound_ms
+            ));
+        }
+        app.stop_voice(Some(&monitor));
+        all_turns.push(rec);
+    }
+
+    // Scenario 3: Non-speech adversarial (`adv_jet_8s`, `adv_kitchen_6s`, `adv_silence_5s`).
+    let mut non_speech_hallucinations = 0usize;
+    let mut non_speech_phantom_tools = 0usize;
+    for id in ["adv_jet_8s", "adv_kitchen_6s", "adv_silence_5s"] {
+        let item = corpus_by_id.get(id).unwrap();
+        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
+        let monitor = start_fresh_live(&mut app, Some("en"));
+        let rec = match run_live_single_turn(&mut app, &monitor, item, &wav, &out_dir, &api_key, false)
+        {
+            Ok(r) => r,
+            Err(err) if is_billing_or_auth_error(&err) => {
+                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+            }
+            Err(err) => panic!("Scenario 3 ({id}) failed: {err}"),
+        };
+        if !rec.tool_calls.is_empty() {
+            non_speech_phantom_tools += rec.tool_calls.len();
+            failures.push(format!(
+                "Scenario 3 ({id}): phantom tool calls {:?}",
+                rec.tool_calls
+            ));
+        }
+        if rec.non_speech_hallucinated {
+            non_speech_hallucinations += 1;
+            failures.push(format!(
+                "Scenario 3 ({id}): non-speech hallucinated reply '{}'",
+                rec.output_transcript
+            ));
+        }
+        app.stop_voice(Some(&monitor));
+        all_turns.push(rec);
+    }
+
+    // Scenario 4: 5-turn synthetic acoustic echo loopback on a single multi-turn session.
+    let echo_turn_ids = ["en_timer", "he_time", "ru_time", "en_lamp", "en_timer"];
+    let echo_monitor = start_fresh_live(&mut app, Some("en"));
+    let mut self_barge_in_under_echo = 0usize;
+    let mut echo_resid_samples: Vec<f32> = Vec::new();
+    for (idx, id) in echo_turn_ids.iter().enumerate() {
+        let item = corpus_by_id.get(*id).unwrap();
+        let wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
+        let rec = match run_live_single_turn(
+            &mut app,
+            &echo_monitor,
+            item,
+            &wav,
+            &out_dir,
+            &api_key,
+            false,
+        ) {
+            Ok(r) => r,
+            Err(err) if is_billing_or_auth_error(&err) => {
+                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+            }
+            Err(err) => panic!("Scenario 4 turn {} ({id}) failed: {err}", idx + 1),
+        };
+        let interrupts = echo_monitor.interrupted_count();
+        self_barge_in_under_echo += interrupts;
+        if let Some(resid) = rec.aec_echo_residual_rms_dbfs {
+            echo_resid_samples.push(resid);
+        }
+    }
+    app.stop_voice(Some(&echo_monitor));
+    if self_barge_in_under_echo > 0 {
+        failures.push(format!(
+            "Scenario 4: self_barge_in_under_echo={self_barge_in_under_echo} (must be 0)"
+        ));
+    }
+
+    // Scenario 5: Double-talk human barge-in (`en_bargein` mixed at SER = 0 dB 800 ms into reply).
+    let bargein_item = corpus_by_id.get("en_bargein").unwrap();
+    let bargein_raw = read_wav_16k_mono(&corpus_dir.join(&bargein_item.filename)).unwrap();
+    let barge_monitor = start_fresh_live(&mut app, Some("en"));
+    app.reset_window_metrics();
+    barge_monitor.reset_turn();
+
+    // Trigger a live spoken reply using `en_timer` (or `en_lamp`), wait for 800 ms of live
+    // speaker playback, then mix `en_bargein` at SER = 0 dB into VirtualAcousticRoom!
+    let opener_item = corpus_by_id.get("en_timer").unwrap();
+    let opener_wav = read_wav_16k_mono(&corpus_dir.join(&opener_item.filename)).unwrap();
+    for chunk in opener_wav.chunks(FRAME_SAMPLES) {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&barge_monitor));
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    // Wait until Gemini begins speaking and accumulates 800 ms (40 ticks) of active audio.
+    let mut speaking_ticks = 0u32;
+    let mut echo_window = VecDeque::with_capacity(40);
+    let wait_speak = Instant::now();
+    while wait_speak.elapsed() < Duration::from_secs(12) && speaking_ticks < 40 {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&barge_monitor));
+        if let Some(err) = barge_monitor.ws_error()
+            && is_billing_or_auth_error(&err)
+        {
+            fail_blocked(
+                &out_dir,
+                &model,
+                &format!("billing/auth: {}", redact_secret(&err, &api_key)),
+            );
+        }
+        if app.recent_speaker_rms_dbfs > -42.0 {
+            speaking_ticks += 1;
+            // Approximate mic echo RMS (-10 dB coupling from speaker RMS) for SER = 0 dB scaling.
+            echo_window.push_back(app.recent_speaker_rms_dbfs - 10.0);
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let echo_est_dbfs = if echo_window.is_empty() {
+        -24.0
+    } else {
+        echo_window.iter().sum::<f32>() / echo_window.len() as f32
+    };
+    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, echo_est_dbfs);
+
+    let mut barge_onset_at: Option<Instant> = None;
+    let mut barge_cutoff_ms: Option<u64> = None;
+    for chunk in bargein_scaled.chunks(FRAME_SAMPLES) {
+        if barge_onset_at.is_none() && rms_dbfs_i16(chunk) > -42.0 {
+            barge_onset_at = Some(Instant::now());
+        }
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&barge_monitor));
+        if barge_monitor.interrupted_count() > 0
+            && app.recent_speaker_rms_dbfs < -55.0
+            && barge_cutoff_ms.is_none()
+            && let Some(onset) = barge_onset_at
+        {
+            barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    // Pump 1.5 s post-barge-in to observe cutoff and follow-up response.
+    for _ in 0..75 {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&barge_monitor));
+        if barge_monitor.interrupted_count() > 0
+            && app.recent_speaker_rms_dbfs < -55.0
+            && barge_cutoff_ms.is_none()
+            && let Some(onset) = barge_onset_at
+        {
+            barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let human_double_talk_barge_in = barge_monitor.interrupted_count() > 0;
+    if !human_double_talk_barge_in {
+        failures.push("Scenario 5: human_double_talk_barge_in=false (expected true)".into());
+    }
+    if let Some(ms) = barge_cutoff_ms {
+        if ms > 600 {
+            failures.push(format!(
+                "Scenario 5: barge_in_cutoff_ms={ms} > 600 ms threshold"
+            ));
+        }
+    } else if human_double_talk_barge_in {
+        failures.push("Scenario 5: Interrupted fired but speaker did not cut off within window".into());
+    }
+    app.stop_voice(Some(&barge_monitor));
+
+    if app.hw_nonzero_samples > 0 {
+        failures.push(format!(
+            "0 dB violation: hw_nonzero_samples={} (must be 0)",
+            app.hw_nonzero_samples
+        ));
+    }
+
+    let turns_path =
+        write_bakeoff_turns_json(&out_dir, &model, DEFAULT_GEMINI_LIVE_VOICE, &all_turns)
+            .expect("write live turns.json");
+    let report = json!({
+        "schema_version": 1,
+        "status": if failures.is_empty() { "pass" } else { "fail" },
+        "model": model,
+        "voice": DEFAULT_GEMINI_LIVE_VOICE,
+        "vad": "balanced",
+        "aec3_available": Aec3::is_available(),
+        "hw_nonzero_samples": app.hw_nonzero_samples,
+        "turns_json": turns_path,
+        "turn_count": all_turns.len(),
+        "scenarios": {
+            "non_speech_phantom_tools": non_speech_phantom_tools,
+            "non_speech_hallucinations": non_speech_hallucinations,
+            "self_barge_in_under_echo": self_barge_in_under_echo,
+            "echo_loopback_resid_rms_dbfs": echo_resid_samples,
+            "human_double_talk_barge_in": human_double_talk_barge_in,
+            "barge_in_cutoff_ms": barge_cutoff_ms,
+        },
+        "failures": failures,
+    });
+    let report_path = write_layer_b_report(&out_dir, &report).expect("write layer-b-report.json");
+    eprintln!("Layer B Live Report written to {}", report_path.display());
+    assert!(
+        failures.is_empty(),
+        "Layer B live closed-loop voice eval failed:\n{}",
+        failures.join("\n")
+    );
+}

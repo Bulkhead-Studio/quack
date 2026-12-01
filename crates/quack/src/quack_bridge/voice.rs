@@ -1236,6 +1236,8 @@ impl QuackApplianceController {
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
                             timer.mark_barge_in();
+                            timer.trace.barge_in_count =
+                                timer.trace.barge_in_count.saturating_add(1);
                             timer.trace.dropped_pcm_frames = dropped_bg.load(Ordering::Relaxed);
                             timer.trace.go_away = go_away_received;
                             turn_complete_pending = false;
@@ -1324,6 +1326,8 @@ impl QuackApplianceController {
                                 // `toolResponse` (Gemini 3.x Live emits a silent sub-turn
                                 // `turnComplete` alongside `toolCall`, then emits completion
                                 // again after its spoken reply).
+                                timer.trace.premature_turn_complete_count =
+                                    timer.trace.premature_turn_complete_count.saturating_add(1);
                                 continue;
                             }
                             provider_turn = provider_turn.wrapping_add(1);
@@ -1714,6 +1718,8 @@ impl QuackApplianceController {
                     VoiceEvent::Interrupted => {
                         sessions.barge_in();
                         timer.mark_barge_in();
+                        timer.trace.barge_in_count =
+                            timer.trace.barge_in_count.saturating_add(1);
                         interrupted = true;
                         break;
                     }
