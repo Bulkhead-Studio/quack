@@ -1,0 +1,695 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Single-owner full-duplex voice & media turn state machine (`DuplexTurnController`).
+//!
+//! Replaces scattered per-phase booleans in `Core` with an explicit typed state machine,
+//! monotonic `epoch` fencing, calm bounded follow-up windows, and AEC3-gated local neural-VAD
+//! barge-in decisions across both `Speaking` (Gemini TTS) and `MediaPlaying` (Sound Packs).
+
+use std::time::{Duration, Instant};
+
+use audio::{SourceId, VadFrameUpdate};
+
+/// Initial interactive listening deadline right after wake-word or Talk button activation.
+pub const INITIAL_LISTEN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Timing and grace-window policy for follow-up listening and local neural-VAD barge-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowupPolicy {
+    /// Calm base follow-up window after a conversational spoken reply finishes (`media_origin = false`).
+    pub conversation_base: Duration,
+    /// Sliding extension granted on confirmed speech during a conversational follow-up window.
+    pub conversation_extend: Duration,
+    /// Hard upper bound on a conversational follow-up window from its start.
+    pub conversation_max: Duration,
+    /// Brief non-ambient-extending follow-up window after a Sound Pack completes (`media_origin = true`).
+    pub media_base: Duration,
+    /// Tight extension allowed ONLY on confirmed `QuackVoiceUserActivity` (live Gemini speech)
+    /// when the user is already mid-sentence right after a Sound Pack ends.
+    pub media_extend: Duration,
+    /// Hard upper bound on a post-Sound-Pack follow-up window.
+    pub media_max: Duration,
+    /// TTS onset grace window before arming local neural-VAD barge-in during `Speaking`
+    /// so WebRTC AEC3 settles on speaker onset transients.
+    pub speaking_barge_in_grace: Duration,
+    /// Sound Pack onset grace window before arming local neural-VAD barge-in during `MediaPlaying`
+    /// so WebRTC AEC3 settles on loud animal/vehicle onset transients.
+    pub media_barge_in_grace: Duration,
+}
+
+impl Default for FollowupPolicy {
+    fn default() -> Self {
+        Self {
+            conversation_base: Duration::from_secs(7),
+            conversation_extend: Duration::from_secs(5),
+            conversation_max: Duration::from_secs(20),
+            media_base: Duration::from_millis(4_500),
+            media_extend: Duration::from_millis(3_500),
+            media_max: Duration::from_secs(8),
+            speaking_barge_in_grace: Duration::from_millis(350),
+            media_barge_in_grace: Duration::from_millis(450),
+        }
+    }
+}
+
+/// Active state owned exclusively by [`DuplexTurnController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplexState {
+    Idle,
+    Listening {
+        epoch: u64,
+        followup: bool,
+        started_at: Instant,
+        deadline: Instant,
+        media_origin: bool,
+    },
+    Thinking {
+        epoch: u64,
+    },
+    Speaking {
+        epoch: u64,
+        started_at: Instant,
+    },
+    MediaPlaying {
+        epoch: u64,
+        source_id: SourceId,
+        started_at: Instant,
+    },
+}
+
+/// Action requested by [`DuplexTurnController::on_vad_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplexVadAction {
+    None,
+    /// Conversational follow-up deadline slid forward on sustained neural-VAD speech.
+    ExtendedFollowup { epoch: u64, deadline: Instant },
+    /// Sustained post-AEC3 human speech interrupted `Speaking`: flush local speaker stream
+    /// while keeping the live WebSocket session and `MicMode::Stream` open.
+    LocalBargeInSpeaking { epoch: u64 },
+    /// Sustained post-AEC3 human speech interrupted `MediaPlaying`: stop active Sound Pack
+    /// and transition into `Listening` (`MicMode::Stream`).
+    LocalBargeInMedia { epoch: u64, source_id: SourceId },
+}
+
+/// Single-owner duplex turn & media state machine with monotonic `epoch` fencing.
+#[derive(Debug, Clone)]
+pub struct DuplexTurnController {
+    state: DuplexState,
+    epoch: u64,
+    policy: FollowupPolicy,
+    /// True while Gemini mic uplink is paused (either pre-media `QuackVoicePauseMic`,
+    /// active `MediaPlaying`, or `Speaking` without WebRTC AEC3).
+    mic_uplink_paused: bool,
+}
+
+impl Default for DuplexTurnController {
+    fn default() -> Self {
+        Self::new(FollowupPolicy::default())
+    }
+}
+
+impl DuplexTurnController {
+    pub fn new(policy: FollowupPolicy) -> Self {
+        Self {
+            state: DuplexState::Idle,
+            epoch: 0,
+            policy,
+            mic_uplink_paused: false,
+        }
+    }
+
+    pub fn state(&self) -> DuplexState {
+        self.state
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn check_epoch(&self, expected: u64) -> bool {
+        self.epoch == expected
+    }
+
+    pub fn policy(&self) -> FollowupPolicy {
+        self.policy
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, DuplexState::Idle)
+    }
+
+    pub fn is_listening(&self) -> bool {
+        matches!(self.state, DuplexState::Listening { .. })
+    }
+
+    pub fn is_followup(&self) -> bool {
+        matches!(self.state, DuplexState::Listening { followup: true, .. })
+    }
+
+    pub fn is_media_origin_followup(&self) -> bool {
+        matches!(
+            self.state,
+            DuplexState::Listening {
+                followup: true,
+                media_origin: true,
+                ..
+            }
+        )
+    }
+
+    pub fn is_media_playing(&self) -> bool {
+        matches!(self.state, DuplexState::MediaPlaying { .. })
+    }
+
+    pub fn active_sound(&self) -> Option<SourceId> {
+        match self.state {
+            DuplexState::MediaPlaying { source_id, .. } => Some(source_id),
+            _ => None,
+        }
+    }
+
+    pub fn listen_deadline(&self) -> Option<Instant> {
+        match self.state {
+            DuplexState::Listening { deadline, .. } => Some(deadline),
+            _ => None,
+        }
+    }
+
+    pub fn is_mic_paused(&self) -> bool {
+        self.mic_uplink_paused || self.is_media_playing()
+    }
+
+    /// Whether `Core::on_mic` may forward capture PCM frames to the active live voice uplink.
+    pub fn can_stream_mic(&self, aec_enabled: bool) -> bool {
+        if self.mic_uplink_paused {
+            return false;
+        }
+        match self.state {
+            DuplexState::Listening { .. } | DuplexState::Thinking { .. } => true,
+            DuplexState::Speaking { .. } => aec_enabled,
+            DuplexState::MediaPlaying { .. } | DuplexState::Idle => false,
+        }
+    }
+
+    /// True when the active `Listening` deadline has elapsed.
+    pub fn is_listen_expired(&self, now: Instant) -> bool {
+        matches!(self.state, DuplexState::Listening { deadline, .. } if now >= deadline)
+    }
+
+    /// True when local neural-VAD barge-in is armed for the current state (requires `aec_enabled`
+    /// and elapsed speaker-onset grace window so AEC3 has converged).
+    pub fn can_local_barge_in(&self, now: Instant, aec_enabled: bool) -> bool {
+        if !aec_enabled {
+            return false;
+        }
+        match self.state {
+            DuplexState::Speaking { started_at, .. } => {
+                !self.mic_uplink_paused
+                    && now.saturating_duration_since(started_at)
+                        >= self.policy.speaking_barge_in_grace
+            }
+            DuplexState::MediaPlaying { started_at, .. } => {
+                now.saturating_duration_since(started_at) >= self.policy.media_barge_in_grace
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the wake thread should run local post-AEC3 neural-VAD barge-in while `MicMode::Wake`
+    /// is active during Sound Pack playback.
+    pub fn should_arm_media_local_barge_in(&self, aec_enabled: bool, has_live_voice: bool) -> bool {
+        aec_enabled && has_live_voice && self.is_media_playing()
+    }
+
+    fn next_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+
+    /// Enters initial interactive `Listening` after wake word or Talk button.
+    pub fn start_listening(&mut self, now: Instant) -> u64 {
+        let epoch = self.next_epoch();
+        self.mic_uplink_paused = false;
+        self.state = DuplexState::Listening {
+            epoch,
+            followup: false,
+            started_at: now,
+            deadline: now + INITIAL_LISTEN_TIMEOUT,
+            media_origin: false,
+        };
+        epoch
+    }
+
+    /// Opens a bounded follow-up `Listening` window after a reply (`media_origin = false`)
+    /// or after a completed Sound Pack (`media_origin = true`).
+    pub fn resume_followup(&mut self, now: Instant, media_origin: bool) -> u64 {
+        let epoch = self.next_epoch();
+        let base = if media_origin {
+            self.policy.media_base
+        } else {
+            self.policy.conversation_base
+        };
+        self.mic_uplink_paused = false;
+        self.state = DuplexState::Listening {
+            epoch,
+            followup: true,
+            started_at: now,
+            deadline: now + base,
+            media_origin,
+        };
+        epoch
+    }
+
+    /// Transitions `Listening -> Thinking` when the user finished speaking or a tool call began.
+    pub fn on_thinking(&mut self) -> Option<u64> {
+        if !matches!(self.state, DuplexState::Listening { .. }) {
+            return None;
+        }
+        let epoch = self.next_epoch();
+        self.mic_uplink_paused = false;
+        self.state = DuplexState::Thinking { epoch };
+        Some(epoch)
+    }
+
+    /// Transitions into `Speaking` unless an active Sound Pack owns the speaker.
+    ///
+    /// Returns `true` when `Speaking` was entered, or `false` if `MediaPlaying` kept ownership
+    /// (preserving zero mic PCM leak during Sound Pack playback).
+    pub fn on_speaking(&mut self, now: Instant, aec_enabled: bool) -> bool {
+        if self.is_media_playing() {
+            self.mic_uplink_paused = true;
+            return false;
+        }
+        let epoch = self.next_epoch();
+        self.mic_uplink_paused = !aec_enabled;
+        self.state = DuplexState::Speaking {
+            epoch,
+            started_at: now,
+        };
+        true
+    }
+
+    /// Pauses Gemini mic uplink (e.g., before a Sound Pack starts playing).
+    pub fn on_pause_mic(&mut self) {
+        self.mic_uplink_paused = true;
+        if matches!(self.state, DuplexState::Listening { .. }) {
+            let epoch = self.next_epoch();
+            self.state = DuplexState::Thinking { epoch };
+        }
+    }
+
+    /// Enters `MediaPlaying` for `source_id`, pausing Gemini mic uplink while keeping local
+    /// wake / stop / AEC3-gated barge-in eligible.
+    pub fn on_media_started(&mut self, source_id: SourceId, now: Instant) -> u64 {
+        let epoch = self.next_epoch();
+        self.mic_uplink_paused = true;
+        self.state = DuplexState::MediaPlaying {
+            epoch,
+            source_id,
+            started_at: now,
+        };
+        epoch
+    }
+
+    /// Retires `MediaPlaying` when `AudioEvent::Finished` or `AudioEvent::Stopped` arrives for
+    /// the active `source_id`. Returns `false` if `source_id` is stale or no media is active.
+    pub fn on_media_finished(
+        &mut self,
+        source_id: SourceId,
+        now: Instant,
+        has_live_voice: bool,
+    ) -> bool {
+        if self.active_sound() != Some(source_id) {
+            return false;
+        }
+        if has_live_voice {
+            self.resume_followup(now, true);
+        } else {
+            self.reset_idle();
+        }
+        true
+    }
+
+    /// Stops active `MediaPlaying` due to local voice `"Stop"`.
+    pub fn on_stop_word_during_media(
+        &mut self,
+        now: Instant,
+        has_live_voice: bool,
+    ) -> Option<SourceId> {
+        let sid = self.active_sound()?;
+        if has_live_voice {
+            self.resume_followup(now, false);
+        } else {
+            self.reset_idle();
+        }
+        Some(sid)
+    }
+
+    /// Stops active `MediaPlaying` due to local post-AEC3 neural-VAD speech barge-in and
+    /// transitions directly into conversational `Listening` (`MicMode::Stream`).
+    pub fn on_media_barge_in(&mut self, now: Instant) -> Option<SourceId> {
+        let sid = self.active_sound()?;
+        self.resume_followup(now, false);
+        Some(sid)
+    }
+
+    /// Handles provider-side `VoiceEvent::Interrupted`, retiring any active Sound Pack and
+    /// resuming conversational `Listening`.
+    pub fn on_interrupted(&mut self, now: Instant) -> Option<SourceId> {
+        let sid = self.active_sound();
+        self.resume_followup(now, false);
+        sid
+    }
+
+    /// Extends an active follow-up deadline on confirmed live provider `InputTranscript` activity.
+    ///
+    /// - Conversational follow-up (`media_origin = false`): `+5 s`, capped at `20 s` total.
+    /// - Post-Sound-Pack follow-up (`media_origin = true`): `+3.5 s`, tightly capped at `8 s` total.
+    pub fn on_user_activity(&mut self, now: Instant) -> Option<Instant> {
+        let DuplexState::Listening {
+            followup: true,
+            started_at,
+            ref mut deadline,
+            media_origin,
+            ..
+        } = self.state
+        else {
+            return None;
+        };
+        let (extend, max) = if media_origin {
+            (self.policy.media_extend, self.policy.media_max)
+        } else {
+            (self.policy.conversation_extend, self.policy.conversation_max)
+        };
+        let cap = started_at + max;
+        let target = (now + extend).min(cap);
+        if target > *deadline {
+            *deadline = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates one neural-VAD frame update against the current duplex state.
+    pub fn on_vad_frame(
+        &mut self,
+        now: Instant,
+        update: VadFrameUpdate,
+        aec_enabled: bool,
+    ) -> DuplexVadAction {
+        match self.state {
+            DuplexState::Listening {
+                epoch,
+                followup: true,
+                started_at,
+                ref mut deadline,
+                media_origin,
+            } => {
+                // Post-Sound-Pack follow-ups NEVER extend on local VAD / ambient chatter.
+                if media_origin || !update.followup_speech_triggered {
+                    return DuplexVadAction::None;
+                }
+                let cap = started_at + self.policy.conversation_max;
+                let target = (now + self.policy.conversation_extend).min(cap);
+                if target > *deadline {
+                    *deadline = target;
+                    DuplexVadAction::ExtendedFollowup {
+                        epoch,
+                        deadline: target,
+                    }
+                } else {
+                    DuplexVadAction::None
+                }
+            }
+            DuplexState::Speaking { epoch, started_at } => {
+                if !aec_enabled
+                    || self.mic_uplink_paused
+                    || now.saturating_duration_since(started_at)
+                        < self.policy.speaking_barge_in_grace
+                    || !update.barge_in_triggered
+                {
+                    return DuplexVadAction::None;
+                }
+                self.resume_followup(now, false);
+                DuplexVadAction::LocalBargeInSpeaking { epoch }
+            }
+            DuplexState::MediaPlaying {
+                epoch,
+                source_id,
+                started_at,
+            } => {
+                if !aec_enabled
+                    || now.saturating_duration_since(started_at) < self.policy.media_barge_in_grace
+                    || !update.barge_in_triggered
+                {
+                    return DuplexVadAction::None;
+                }
+                self.resume_followup(now, false);
+                DuplexVadAction::LocalBargeInMedia { epoch, source_id }
+            }
+            _ => DuplexVadAction::None,
+        }
+    }
+
+    /// Handles `QuackVoiceDone`: preserves an ongoing Sound Pack if one outlived an idle voice
+    /// WebSocket, otherwise resets cleanly to `Idle`.
+    pub fn on_voice_done(&mut self) {
+        if self.is_media_playing() {
+            self.mic_uplink_paused = true;
+        } else {
+            self.reset_idle();
+        }
+    }
+
+    /// Resets completely to `Idle` and bumps the monotonic epoch.
+    pub fn reset_idle(&mut self) {
+        self.next_epoch();
+        self.mic_uplink_paused = false;
+        self.state = DuplexState::Idle;
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn set_listen_window_for_test(&mut self, started_at: Instant, deadline: Instant) {
+        if let DuplexState::Listening {
+            started_at: ref mut s,
+            deadline: ref mut d,
+            ..
+        } = self.state
+        {
+            *s = started_at;
+            *d = deadline;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vad_speech(barge_in: bool, followup: bool) -> VadFrameUpdate {
+        VadFrameUpdate {
+            peak_prob: 0.92,
+            voice_active: true,
+            sustained_speech_ms: if followup { 336 } else { 240 },
+            barge_in_triggered: barge_in,
+            followup_speech_triggered: followup,
+        }
+    }
+
+    #[test]
+    fn single_owner_transitions_bump_epoch_monotonically_and_fence_stale_events() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+        assert!(ctrl.is_idle());
+        assert_eq!(ctrl.epoch(), 0);
+
+        let e1 = ctrl.start_listening(t0);
+        assert_eq!(e1, 1);
+        assert!(ctrl.check_epoch(e1));
+        assert!(ctrl.can_stream_mic(false));
+
+        let e2 = ctrl.on_thinking().expect("Listening -> Thinking");
+        assert!(e2 > e1);
+        assert!(!ctrl.check_epoch(e1));
+        assert!(ctrl.on_thinking().is_none(), "Thinking -> Thinking ignored");
+
+        assert!(ctrl.on_speaking(t0 + Duration::from_secs(1), true));
+        let e3 = ctrl.epoch();
+        assert!(e3 > e2);
+        assert!(ctrl.can_stream_mic(true));
+        assert!(!ctrl.can_stream_mic(false));
+
+        let sid = SourceId(77);
+        let e4 = ctrl.on_media_started(sid, t0 + Duration::from_secs(2));
+        assert!(e4 > e3);
+        assert!(ctrl.is_media_playing());
+        assert!(!ctrl.can_stream_mic(true));
+
+        // Speaking while MediaPlaying MUST NOT overwrite MediaPlaying or unpause mic.
+        assert!(!ctrl.on_speaking(t0 + Duration::from_secs(3), true));
+        assert_eq!(ctrl.active_sound(), Some(sid));
+        assert!(!ctrl.can_stream_mic(true));
+
+        // Stale SourceId cannot retire active MediaPlaying.
+        assert!(!ctrl.on_media_finished(SourceId(999), t0 + Duration::from_secs(4), true));
+        assert_eq!(ctrl.active_sound(), Some(sid));
+
+        // Matching SourceId retires MediaPlaying into brief post-media follow-up.
+        assert!(ctrl.on_media_finished(sid, t0 + Duration::from_secs(4), true));
+        assert!(ctrl.is_media_origin_followup());
+        assert!(ctrl.epoch() > e4);
+    }
+
+    #[test]
+    fn conversational_followup_uses_7s_base_5s_extend_and_20s_hard_cap() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+        ctrl.resume_followup(t0, false);
+
+        assert!(ctrl.is_followup());
+        assert!(!ctrl.is_media_origin_followup());
+        assert_eq!(ctrl.listen_deadline(), Some(t0 + Duration::from_secs(7)));
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_millis(6_999)));
+        assert!(ctrl.is_listen_expired(t0 + Duration::from_secs(7)));
+
+        // Sustained neural-VAD speech at t0 + 5 s extends deadline to t0 + 10 s (+5 s).
+        let act = ctrl.on_vad_frame(t0 + Duration::from_secs(5), vad_speech(false, true), true);
+        assert_eq!(
+            act,
+            DuplexVadAction::ExtendedFollowup {
+                epoch: ctrl.epoch(),
+                deadline: t0 + Duration::from_secs(10),
+            }
+        );
+
+        // Sustained speech near the 20 s cap clamps strictly at t0 + 20 s (no 45 s runaway!).
+        let act2 = ctrl.on_vad_frame(t0 + Duration::from_secs(18), vad_speech(false, true), true);
+        assert_eq!(
+            act2,
+            DuplexVadAction::ExtendedFollowup {
+                epoch: ctrl.epoch(),
+                deadline: t0 + Duration::from_secs(20),
+            }
+        );
+        assert_eq!(ctrl.listen_deadline(), Some(t0 + Duration::from_secs(20)));
+        assert_eq!(ctrl.on_user_activity(t0 + Duration::from_secs(19)), None);
+        assert_eq!(ctrl.listen_deadline(), Some(t0 + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn post_sound_pack_followup_is_4_5s_ignores_ambient_vad_and_caps_user_activity_at_8s() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+        let sid = SourceId(10);
+        ctrl.on_media_started(sid, t0);
+        let t_done = t0 + Duration::from_secs(3);
+        assert!(ctrl.on_media_finished(sid, t_done, true));
+
+        assert!(ctrl.is_followup());
+        assert!(ctrl.is_media_origin_followup());
+        assert_eq!(
+            ctrl.listen_deadline(),
+            Some(t_done + Duration::from_millis(4_500))
+        );
+
+        // Ambient kitchen chatter / local VAD MUST NEVER extend a post-Sound-Pack window!
+        let act = ctrl.on_vad_frame(
+            t_done + Duration::from_secs(3),
+            vad_speech(true, true),
+            true,
+        );
+        assert_eq!(act, DuplexVadAction::None);
+        assert_eq!(
+            ctrl.listen_deadline(),
+            Some(t_done + Duration::from_millis(4_500))
+        );
+
+        // Confirmed Gemini InputTranscript (`on_user_activity`) extends tightly up to 8 s max.
+        let ext1 = ctrl.on_user_activity(t_done + Duration::from_secs(4));
+        assert_eq!(ext1, Some(t_done + Duration::from_millis(7_500)));
+        let ext2 = ctrl.on_user_activity(t_done + Duration::from_secs(6));
+        assert_eq!(ext2, Some(t_done + Duration::from_secs(8)));
+        assert_eq!(ctrl.on_user_activity(t_done + Duration::from_secs(7)), None);
+        assert_eq!(ctrl.listen_deadline(), Some(t_done + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn local_barge_in_during_speaking_and_media_requires_aec_and_grace_window() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+
+        // 1. Speaking with AEC disabled: NEVER triggers local barge-in even after grace.
+        assert!(ctrl.on_speaking(t0, false));
+        assert!(!ctrl.can_local_barge_in(t0 + Duration::from_secs(2), false));
+        assert_eq!(
+            ctrl.on_vad_frame(t0 + Duration::from_secs(2), vad_speech(true, true), false),
+            DuplexVadAction::None
+        );
+
+        // 2. Speaking with AEC enabled: blocked during 350 ms grace, fires after 350 ms.
+        assert!(ctrl.on_speaking(t0, true));
+        let speak_epoch = ctrl.epoch();
+        assert!(!ctrl.can_local_barge_in(t0 + Duration::from_millis(349), true));
+        assert_eq!(
+            ctrl.on_vad_frame(
+                t0 + Duration::from_millis(349),
+                vad_speech(true, false),
+                true
+            ),
+            DuplexVadAction::None
+        );
+        assert!(ctrl.can_local_barge_in(t0 + Duration::from_millis(350), true));
+        assert_eq!(
+            ctrl.on_vad_frame(
+                t0 + Duration::from_millis(360),
+                vad_speech(true, false),
+                true
+            ),
+            DuplexVadAction::LocalBargeInSpeaking { epoch: speak_epoch }
+        );
+        assert!(ctrl.is_listening());
+        assert!(!ctrl.is_media_origin_followup());
+
+        // 3. MediaPlaying with AEC disabled vs enabled + 450 ms grace window.
+        let sid = SourceId(55);
+        let t1 = t0 + Duration::from_secs(5);
+        let media_epoch = ctrl.on_media_started(sid, t1);
+        assert!(!ctrl.should_arm_media_local_barge_in(false, true));
+        assert!(!ctrl.should_arm_media_local_barge_in(true, false));
+        assert!(ctrl.should_arm_media_local_barge_in(true, true));
+
+        assert!(!ctrl.can_local_barge_in(t1 + Duration::from_millis(449), true));
+        assert_eq!(
+            ctrl.on_vad_frame(
+                t1 + Duration::from_millis(449),
+                vad_speech(true, false),
+                true
+            ),
+            DuplexVadAction::None
+        );
+        assert_eq!(
+            ctrl.on_vad_frame(
+                t1 + Duration::from_millis(500),
+                vad_speech(true, false),
+                false
+            ),
+            DuplexVadAction::None
+        );
+        assert!(ctrl.can_local_barge_in(t1 + Duration::from_millis(450), true));
+        assert_eq!(
+            ctrl.on_vad_frame(
+                t1 + Duration::from_millis(460),
+                vad_speech(true, false),
+                true
+            ),
+            DuplexVadAction::LocalBargeInMedia {
+                epoch: media_epoch,
+                source_id: sid,
+            }
+        );
+        assert!(ctrl.is_listening());
+        assert_eq!(ctrl.active_sound(), None);
+    }
+}

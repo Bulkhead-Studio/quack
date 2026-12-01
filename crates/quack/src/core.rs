@@ -16,6 +16,7 @@ use quack_agent::tools::{SpeakerVolumeAction, SpeakerVolumeReply, SpeakerVolumeS
 
 use crate::alarms::{Alarm, Alarms};
 use crate::cues::Cues;
+use crate::duplex::{DuplexTurnController, DuplexVadAction};
 use crate::settings::{Settings, WakeSensitivity};
 use crate::timers::{TimerView, Timers, now_unix};
 use crate::volume::{Volume, VolumeRequest};
@@ -93,6 +94,12 @@ pub enum CoreEvent {
     QuackWakeDetected(wakeword::WakeDetection),
     /// The stop word ("basta", "stop"), while the character thinks, speaks or rings.
     StopWord(wakeword::Detection),
+    /// Sustained post-AEC3 human speech detected locally while a Sound Pack plays (`MicMode::Wake`);
+    /// stops the Sound Pack immediately and transitions into `Listening` (`MicMode::Stream`).
+    LocalBargeIn {
+        peak_prob: f32,
+        sustained_ms: u32,
+    },
     /// Captured audio while streaming to the live voice session.
     MicFrame { frame: CaptureFrame, wake_preroll: bool },
     Audio(AudioEvent),
@@ -316,6 +323,8 @@ pub struct MicControl {
     reset: AtomicBool,
     /// The stop word detector runs too (the character thinks, speaks, rings or announces).
     stop: AtomicBool,
+    /// Post-AEC3 local neural-VAD barge-in runs in `MicMode::Wake` during active Sound Packs.
+    local_barge_in: AtomicBool,
     /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
     sensitivity: AtomicU8,
     /// Pending Quack pluggable wake-word sensitivity level (0: none, 1: less, 2: normal, 3: more).
@@ -356,6 +365,15 @@ impl MicControl {
 
     pub fn stop_listening(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Arms or disarms local post-AEC3 neural-VAD barge-in during `MediaPlaying` (`MicMode::Wake`).
+    pub fn set_local_barge_in(&self, on: bool) {
+        self.local_barge_in.store(on, Ordering::Release);
+    }
+
+    pub fn local_barge_in_enabled(&self) -> bool {
+        self.local_barge_in.load(Ordering::Acquire)
     }
 
     /// Asks the wake word thread to apply this sensitivity before the next frame.
@@ -482,18 +500,6 @@ pub struct Deps {
     pub music: Option<crate::airplay::Music>,
 }
 
-/// Idle follow-up listening window after a Quack turn or Sound Pack finishes before quietly
-/// closing the multi-turn voice session when no user speech is detected.
-const QUACK_FOLLOWUP_IDLE_TIMEOUT: Duration = Duration::from_secs(14);
-/// Sliding extension granted whenever live input transcription or local post-AEC speech energy
-/// indicates the user is actively speaking during the follow-up window.
-const QUACK_FOLLOWUP_SPEECH_EXTEND: Duration = Duration::from_secs(8);
-/// Hard upper bound on a single follow-up listening window so steady background noise cannot
-/// keep a realtime session open indefinitely.
-const QUACK_FOLLOWUP_MAX_DURATION: Duration = Duration::from_secs(45);
-/// Consecutive 20 ms post-AEC speech frames (80 ms) required to extend follow-up locally.
-const QUACK_FOLLOWUP_SPEECH_STREAK_MIN: u8 = 4;
-
 const BARS: usize = 72;
 
 pub struct Core {
@@ -504,7 +510,6 @@ pub struct Core {
     bell: Option<SourceId>,
     ringing: Vec<String>,
     error_until: Option<Instant>,
-    listen_deadline: Option<Instant>,
     wave: VecDeque<f32>,
     wave_t0: Instant,
     last_rows: Vec<TimerView>,
@@ -530,21 +535,11 @@ pub struct Core {
     core_tx: ChanSender<CoreEvent>,
     /// Active live direct-voice turn handle (streams PCM16 to Gemini Live and flushes on barge-in).
     quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
-    /// True while mic frames are temporarily paused during an active Quack multi-turn session
-    /// (e.g. while a Sound Pack or model speech is playing).
-    quack_mic_paused: bool,
-    /// True while quietly awaiting an optional follow-up turn (`QUACK_FOLLOWUP_IDLE_TIMEOUT`),
-    /// so a due timer/alarm can preempt the idle window and ring immediately on time.
-    quack_followup: bool,
-    /// When the current follow-up listening window started (bounds sliding speech extensions to
-    /// `QUACK_FOLLOWUP_MAX_DURATION`).
-    quack_followup_started_at: Option<Instant>,
-    /// Consecutive post-AEC speech frames observed during the current follow-up window.
-    quack_followup_speech_streak: u8,
-    /// Slowly adapting ambient post-AEC RMS floor (dBFS) used for local follow-up speech detection.
-    quack_followup_noise_floor_dbfs: f32,
-    /// Active Sound Pack audio `SourceId` tracked for multi-turn follow-up resume on finish.
-    quack_active_sound: Option<SourceId>,
+    /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
+    duplex: DuplexTurnController,
+    /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in and
+    /// sustained-speech follow-up extension.
+    vad: audio::NeuralVad,
     /// Pending background `sounds.create` ready announcements (`(subject, title)`).
     quack_pending_ready: VecDeque<(String, String)>,
 }
@@ -592,7 +587,6 @@ impl Core {
             bell: None,
             ringing: Vec::new(),
             error_until: None,
-            listen_deadline: None,
             wave: VecDeque::with_capacity(BARS),
             wave_t0: Instant::now(),
             last_rows: Vec::new(),
@@ -611,12 +605,8 @@ impl Core {
             quack,
             core_tx,
             quack_voice: None,
-            quack_mic_paused: false,
-            quack_followup: false,
-            quack_followup_started_at: None,
-            quack_followup_speech_streak: 0,
-            quack_followup_noise_floor_dbfs: -55.0,
-            quack_active_sound: None,
+            duplex: DuplexTurnController::default(),
+            vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             quack_pending_ready: VecDeque::new(),
         }
     }
@@ -683,6 +673,10 @@ impl Core {
             CoreEvent::WakeWord(d) => self.on_wake(d),
             CoreEvent::QuackWakeDetected(d) => self.on_quack_wake(d),
             CoreEvent::StopWord(d) => self.on_stop_word(d),
+            CoreEvent::LocalBargeIn {
+                peak_prob,
+                sustained_ms,
+            } => self.on_local_barge_in(peak_prob, sustained_ms),
             CoreEvent::MicFrame { frame, wake_preroll } => self.on_mic(frame, wake_preroll),
             CoreEvent::Audio(e) => self.on_audio(e),
             CoreEvent::Ui(e) => self.on_ui(e),
@@ -759,90 +753,80 @@ impl Core {
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
             CoreEvent::QuackVoiceUserActivity => {
-                self.extend_quack_followup_deadline(Instant::now());
+                self.duplex.on_user_activity(Instant::now());
             }
             CoreEvent::QuackVoiceThinking => {
-                if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some()) {
+                if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some())
+                    && self.duplex.on_thinking().is_some()
+                {
                     // No `mic_idle()` here: the turn is still live and the realtime session
                     // keeps receiving microphone audio until the model starts speaking.
-                    self.quack_followup = false;
-                    self.quack_followup_started_at = None;
-                    self.quack_followup_speech_streak = 0;
-                    self.listen_deadline = None;
+                    self.vad.reset();
                     self.wave.clear();
                     self.set_phase(Phase::Thinking);
                 }
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
-                    self.quack_followup = false;
-                    self.quack_followup_started_at = None;
-                    self.quack_followup_speech_streak = 0;
-                    if self.quack_active_sound.is_some() {
-                        // Never stream Sound Pack playback into Gemini Live (loud animal/vehicle
-                        // effects trigger phantom hallucinations or replay loops), while keeping
-                        // local wake/stop detection armed (`MicMode::Wake`) so the user can say
-                        // "Stop" or the wake word to interrupt playback immediately.
-                        self.quack_mic_paused = true;
-                        self.mic_idle();
-                    } else if self.cfg.aec_enabled {
-                        // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
-                        // streaming open so the user can talk over Quack naturally for instant
-                        // server-side barge-in (`VoiceEvent::Interrupted`).
-                        self.quack_mic_paused = false;
-                        self.d.mic.set(MicMode::Stream);
+                    if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
+                        self.vad.reset();
+                        if self.cfg.aec_enabled {
+                            // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
+                            // streaming open so the user can talk over Quack naturally for
+                            // instant local neural-VAD + server-side barge-in.
+                            self.d.mic.set(MicMode::Stream);
+                        } else {
+                            self.mic_idle();
+                            self.d.mic.request_reset();
+                        }
+                        self.wave.clear();
+                        self.set_phase(Phase::Speaking);
                     } else {
-                        self.quack_mic_paused = true;
+                        // Never stream Sound Pack playback into Gemini Live while a Sound Pack
+                        // owns the speaker, keeping local wake / stop / media-barge-in armed.
                         self.mic_idle();
-                        self.d.mic.request_reset();
+                        self.sync_mic_guards();
                     }
-                    self.listen_deadline = None;
-                    self.wave.clear();
-                    self.set_phase(Phase::Speaking);
                 }
             }
             CoreEvent::QuackVoicePauseMic => {
                 if self.quack_voice.is_some() {
-                    self.quack_mic_paused = true;
-                    self.quack_followup = false;
-                    self.quack_followup_started_at = None;
-                    self.quack_followup_speech_streak = 0;
-                    self.listen_deadline = None;
-                    if self.quack_active_sound.is_some() {
+                    self.duplex.on_pause_mic();
+                    self.vad.reset();
+                    if self.duplex.is_media_playing() {
                         self.mic_idle();
-                        self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
                     } else {
                         self.d.mic.set(MicMode::Off);
                     }
+                    self.sync_mic_guards();
                     self.wave.clear();
                 }
             }
             CoreEvent::QuackVoiceResumeListening => {
-                if self.quack_voice.is_some() && self.quack_active_sound.is_none() {
-                    self.resume_quack_listening();
+                if self.quack_voice.is_some() && !self.duplex.is_media_playing() {
+                    self.resume_quack_listening(false);
                 }
             }
             CoreEvent::QuackVoiceInterrupted => {
                 if self.quack_voice.is_some() {
-                    if let Some(source) = self.quack_active_sound.take() {
+                    if let Some(source) = self.duplex.on_interrupted(Instant::now()) {
                         self.d.player.stop(source);
                         self.quack.runtime().ctx.sounds.stop();
                     }
-                    self.resume_quack_listening();
+                    self.vad.reset();
+                    self.d.mic.set(MicMode::Stream);
+                    self.wave.clear();
+                    self.set_phase(Phase::Listening);
                 }
             }
             CoreEvent::QuackSoundStarted(source_id) => {
-                self.quack_active_sound = Some(source_id);
+                self.duplex.on_media_started(source_id, Instant::now());
+                self.vad.reset();
                 if self.quack_voice.is_some() {
-                    self.quack_mic_paused = true;
-                    self.quack_followup = false;
-                    self.quack_followup_started_at = None;
-                    self.quack_followup_speech_streak = 0;
-                    self.listen_deadline = None;
                     self.mic_idle();
                     self.wave.clear();
                 }
-                self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
+                self.sync_mic_guards();
             }
             CoreEvent::QuackPackReady { subject, title } => {
                 let norm = quack_agent::state::normalize_subject(&subject);
@@ -871,13 +855,10 @@ impl Core {
             }
             CoreEvent::QuackVoiceDone { ok } => {
                 self.quack_voice = None;
-                self.quack_mic_paused = false;
-                self.quack_followup = false;
-                self.quack_followup_started_at = None;
-                self.quack_followup_speech_streak = 0;
+                self.duplex.on_voice_done();
+                self.vad.reset();
                 self.mic_idle();
                 self.d.mic.request_reset();
-                self.listen_deadline = None;
                 self.wave.clear();
                 if !ok {
                     log::warn!(event = "quack_voice_error"; "Direct voice session failed");
@@ -901,8 +882,6 @@ impl Core {
         if p == Phase::Error {
             self.error_until = Some(Instant::now() + self.cfg.error_show);
         }
-        let stop = self.stop_wanted(p);
-        self.d.mic.set_stop_listening(stop);
         if let Some(m) = &self.d.music {
             // Music goes down under the character's voice, a ringing timer and the user's.
             m.duck(p.in_conversation() || p == Phase::Ringing);
@@ -915,7 +894,19 @@ impl Core {
                 self.wave_t0 = Instant::now();
             }
         }
+        self.sync_mic_guards();
         self.ui(UiCommand::View(p));
+    }
+
+    fn sync_mic_guards(&self) {
+        self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
+        let arm_media_barge_in = !self.mic_muted
+            && !self.mic_switch_off
+            && self.duplex.should_arm_media_local_barge_in(
+                self.cfg.aec_enabled,
+                self.quack_voice.is_some(),
+            );
+        self.d.mic.set_local_barge_in(arm_media_barge_in);
     }
 
     fn idle_phase(&self) -> Phase {
@@ -930,7 +921,7 @@ impl Core {
     fn go_idle(&mut self) {
         self.mic_idle();
         self.d.mic.request_reset();
-        self.listen_deadline = None;
+        self.vad.reset();
         self.wave.clear();
         let p = self.idle_phase();
         self.set_phase(p);
@@ -974,6 +965,10 @@ impl Core {
             self.ui(UiCommand::PackReady(notice));
             return;
         }
+        if let Some(sid) = self.duplex.active_sound() {
+            self.d.player.stop(sid);
+            self.quack.runtime().ctx.sounds.stop();
+        }
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
         }
@@ -986,12 +981,9 @@ impl Core {
         ) {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
-                self.quack_mic_paused = false;
-                self.quack_followup = false;
-                self.quack_followup_started_at = None;
-                self.quack_followup_speech_streak = 0;
+                self.duplex.start_listening(Instant::now());
+                self.vad.reset();
                 self.d.mic.set(MicMode::Stream);
-                self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
                 log::info!(
@@ -1004,6 +996,8 @@ impl Core {
                 );
             }
             Err(e) => {
+                self.duplex.reset_idle();
+                self.vad.reset();
                 log::warn!(event = "quack_voice_start_error", error = e.as_str(); "Project Quack direct voice unavailable: {e}");
                 self.cue("error");
                 self.set_phase(Phase::Error);
@@ -1016,7 +1010,7 @@ impl Core {
 
     /// The local stop-word detector runs while a timer/alarm rings or a Sound Pack clip plays.
     fn stop_wanted(&self, p: Phase) -> bool {
-        self.cfg.stop_word_enabled && (p == Phase::Ringing || self.quack_active_sound.is_some())
+        self.cfg.stop_word_enabled && (p == Phase::Ringing || self.duplex.is_media_playing())
     }
 
     fn on_stop_word(&mut self, d: wakeword::Detection) {
@@ -1031,7 +1025,10 @@ impl Core {
                 "bell stopped by voice stop word {}", d.name
             );
             self.stop_bell();
-        } else if let Some(sid) = self.quack_active_sound.take() {
+        } else if let Some(sid) = self
+            .duplex
+            .on_stop_word_during_media(Instant::now(), self.quack_voice.is_some())
+        {
             log::info!(
                 event = "sound_stopped",
                 by = "stop_word",
@@ -1041,11 +1038,42 @@ impl Core {
             );
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
-            self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
+            self.vad.reset();
             if self.quack_voice.is_some() {
-                self.resume_quack_listening();
+                self.d.mic.set(MicMode::Stream);
+                self.wave.clear();
+                self.set_phase(Phase::Listening);
+            } else {
+                self.sync_mic_guards();
             }
         }
+    }
+
+    fn on_local_barge_in(&mut self, peak_prob: f32, sustained_ms: u32) {
+        if !self.cfg.aec_enabled
+            || self.mic_muted
+            || self.mic_switch_off
+            || self.quack_voice.is_none()
+        {
+            return;
+        }
+        let Some(sid) = self.duplex.on_media_barge_in(Instant::now()) else {
+            return;
+        };
+        log::info!(
+            event = "sound_stopped",
+            by = "local_vad_barge_in",
+            source = sid.0,
+            peak_prob = peak_prob as f64,
+            sustained_ms = sustained_ms as u64;
+            "sound pack stopped by local neural VAD barge-in (prob={peak_prob:.2}, sustained={sustained_ms}ms)"
+        );
+        self.d.player.stop(sid);
+        self.quack.runtime().ctx.sounds.stop();
+        self.vad.reset();
+        self.d.mic.set(MicMode::Stream);
+        self.wave.clear();
+        self.set_phase(Phase::Listening);
     }
 
     fn on_wake(&mut self, d: wakeword::Detection) {
@@ -1094,19 +1122,16 @@ impl Core {
             }
             Phase::Listening => {
                 if self.quack_voice.is_some() {
-                    if let Some(sid) = self.quack_active_sound.take() {
+                    if let Some(sid) = self.duplex.active_sound() {
                         self.d.player.stop(sid);
                         self.quack.runtime().ctx.sounds.stop();
-                        self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
                     }
                     // User spoke the wake word while already in Listening/follow-up state:
                     // unpause mic, refresh idle deadline, and acknowledge instead of ignoring.
-                    self.quack_mic_paused = false;
-                    self.quack_followup = false;
-                    self.quack_followup_started_at = None;
-                    self.quack_followup_speech_streak = 0;
+                    self.duplex.start_listening(Instant::now());
+                    self.vad.reset();
                     self.d.mic.set(MicMode::Stream);
-                    self.listen_deadline = Some(Instant::now() + Duration::from_secs(45));
+                    self.sync_mic_guards();
                     self.cue("wake");
                 } else {
                     self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
@@ -1115,10 +1140,6 @@ impl Core {
             Phase::Speaking | Phase::Thinking if quack_wake_barge_in_allowed(self.phase, true) => {
                 // Wake-word barge-in: cut current speech/sound immediately and capture the new
                 // one-shot prompt + pre-roll with zero wait.
-                if let Some(sid) = self.quack_active_sound.take() {
-                    self.d.player.stop(sid);
-                    self.quack.runtime().ctx.sounds.stop();
-                }
                 self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
             }
             _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
@@ -1130,10 +1151,7 @@ impl Core {
     }
 
     fn on_mic(&mut self, f: CaptureFrame, wake_preroll: bool) {
-        let Some(handle) = &self.quack_voice else {
-            return;
-        };
-        if self.quack_mic_paused || self.quack_active_sound.is_some() {
+        if self.quack_voice.is_none() || !self.duplex.can_stream_mic(self.cfg.aec_enabled) {
             return;
         }
         // Keep streaming while Thinking (server VAD / barge-in), and also while Speaking when
@@ -1142,30 +1160,41 @@ impl Core {
         if self.phase != Phase::Listening && !quack_bg_stream {
             return;
         }
-        // Exclude wake pre-roll and speaker playback, but keep Thinking frames eligible so
-        // an early ordinary tool call before InputTranscriptComplete stays inside capture.
-        handle.push_capture_frame(&f, !wake_preroll && self.phase != Phase::Speaking);
-        if self.phase == Phase::Listening && self.quack_followup && !wake_preroll {
-            let db = f.level.rms_dbfs;
-            if db.is_finite() {
-                let floor = self.quack_followup_noise_floor_dbfs;
-                if db > -38.0 && db >= floor + 8.0 {
-                    self.quack_followup_speech_streak =
-                        self.quack_followup_speech_streak.saturating_add(1);
-                    if self.quack_followup_speech_streak >= QUACK_FOLLOWUP_SPEECH_STREAK_MIN {
-                        self.extend_quack_followup_deadline(Instant::now());
+        if let Some(handle) = self.quack_voice.as_ref() {
+            // Exclude wake pre-roll and speaker playback, but keep Thinking frames eligible so
+            // an early ordinary tool call before InputTranscriptComplete stays inside capture.
+            handle.push_capture_frame(&f, !wake_preroll && self.phase != Phase::Speaking);
+        }
+        let now = Instant::now();
+        let run_vad = !wake_preroll
+            && (self.duplex.can_local_barge_in(now, self.cfg.aec_enabled)
+                || (self.phase == Phase::Listening
+                    && self.duplex.is_followup()
+                    && !self.duplex.is_media_origin_followup()));
+        if run_vad {
+            let update = self.vad.feed(&f.samples);
+            match self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled) {
+                DuplexVadAction::None | DuplexVadAction::ExtendedFollowup { .. } => {}
+                DuplexVadAction::LocalBargeInSpeaking { epoch } => {
+                    log::info!(
+                        event = "quack_local_barge_in_speaking",
+                        epoch = epoch,
+                        peak_prob = update.peak_prob as f64,
+                        sustained_ms = update.sustained_speech_ms as u64;
+                        "Local neural VAD barge-in during Speaking (prob={:.2}, sustained={}ms); flushing speaker",
+                        update.peak_prob,
+                        update.sustained_speech_ms
+                    );
+                    if let Some(handle) = self.quack_voice.as_ref() {
+                        handle.local_barge_in(&self.quack);
                     }
-                    // Adapt slowly upward on continuous noise so steady fan/AC hum cannot extend
-                    // the deadline indefinitely even before the 45 s hard cap.
-                    self.quack_followup_noise_floor_dbfs =
-                        (floor * 0.995 + db * 0.005).clamp(-75.0, -30.0);
-                } else {
-                    self.quack_followup_speech_streak = 0;
-                    if db < floor + 6.0 {
-                        self.quack_followup_noise_floor_dbfs =
-                            (floor * 0.95 + db * 0.05).clamp(-75.0, -30.0);
-                    }
+                    self.vad.reset();
+                    self.wave.clear();
+                    self.d.mic.set(MicMode::Stream);
+                    self.set_phase(Phase::Listening);
+                    return;
                 }
+                DuplexVadAction::LocalBargeInMedia { .. } => {}
             }
         }
         if !quack_bg_stream {
@@ -1195,25 +1224,35 @@ impl Core {
                 if self.bell == Some(id) {
                     self.bell = None;
                     self.clear_ringing();
-                } else if self.quack_active_sound == Some(id) {
-                    self.quack_active_sound = None;
-                    self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
-                    if self.quack_voice.is_some() {
-                        log::info!(
-                            event = "quack_sound_finished",
-                            source = id.0;
-                            "Quack Sound Pack finished; resuming follow-up listening"
-                        );
-                        self.resume_quack_listening();
+                } else {
+                    let has_voice = self.quack_voice.is_some();
+                    if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
+                        self.vad.reset();
+                        if has_voice {
+                            log::info!(
+                                event = "quack_sound_finished",
+                                source = id.0;
+                                "Quack Sound Pack finished; opening brief post-media follow-up window"
+                            );
+                            self.d.mic.set(MicMode::Stream);
+                            self.wave.clear();
+                            self.set_phase(Phase::Listening);
+                        } else {
+                            self.sync_mic_guards();
+                        }
                     }
                 }
             }
             AudioEvent::Stopped(id) => {
-                if self.quack_active_sound == Some(id) {
-                    self.quack_active_sound = None;
-                    self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
-                    if self.quack_voice.is_some() {
-                        self.resume_quack_listening();
+                let has_voice = self.quack_voice.is_some();
+                if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
+                    self.vad.reset();
+                    if has_voice {
+                        self.d.mic.set(MicMode::Stream);
+                        self.wave.clear();
+                        self.set_phase(Phase::Listening);
+                    } else {
+                        self.sync_mic_guards();
                     }
                 }
                 log::debug!("source {} stopped", id.0);
@@ -1273,19 +1312,12 @@ impl Core {
         // If only waiting quietly in post-turn follow-up listening, close the idle follow-up
         // immediately so short timers (e.g. "set a 5-second timer") ring right on time and
         // activate local "Stop" listening.
-        if self.quack_followup && self.phase == Phase::Listening {
+        if self.duplex.is_followup() && self.phase == Phase::Listening {
             log::info!(
                 event = "quack_followup_preempted_by_timer";
                 "closing idle follow-up to ring due timer"
             );
-            if self.quack_voice.is_some() {
-                self.finish_quack_idle();
-            } else {
-                self.quack_followup = false;
-                self.quack_followup_started_at = None;
-                self.quack_followup_speech_streak = 0;
-                self.go_idle();
-            }
+            self.finish_quack_idle();
             return;
         }
         if self.phase.in_conversation() {
@@ -1539,68 +1571,42 @@ impl Core {
         }
     }
 
-    /// Resume multi-turn Quack listening cleanly with the speech-aware follow-up idle timer.
-    fn resume_quack_listening(&mut self) {
-        let now = Instant::now();
-        self.quack_mic_paused = false;
-        self.quack_followup = true;
-        self.quack_followup_started_at = Some(now);
-        self.quack_followup_speech_streak = 0;
-        self.quack_followup_noise_floor_dbfs = -55.0;
+    /// Resume multi-turn Quack listening cleanly with the bounded follow-up window
+    /// (`media_origin = false` -> 7 s calm conversational; `media_origin = true` -> 4.5 s brief).
+    fn resume_quack_listening(&mut self, media_origin: bool) {
+        self.duplex.resume_followup(Instant::now(), media_origin);
+        self.vad.reset();
         self.d.mic.set(MicMode::Stream);
-        self.listen_deadline = Some(now + QUACK_FOLLOWUP_IDLE_TIMEOUT);
         self.wave.clear();
         self.set_phase(Phase::Listening);
-    }
-
-    /// Slide the follow-up idle deadline forward while the user is actively speaking, capped at
-    /// `QUACK_FOLLOWUP_MAX_DURATION` from the start of the follow-up window.
-    fn extend_quack_followup_deadline(&mut self, now: Instant) {
-        if self.phase != Phase::Listening || !self.quack_followup {
-            return;
-        }
-        let started = self.quack_followup_started_at.unwrap_or(now);
-        let cap = started + QUACK_FOLLOWUP_MAX_DURATION;
-        let target = (now + QUACK_FOLLOWUP_SPEECH_EXTEND).min(cap);
-        if self.listen_deadline.is_none_or(|cur| target > cur) {
-            self.listen_deadline = Some(target);
-        }
     }
 
     /// Quietly end an idle Quack follow-up session while preserving `ResumeToken` for context
     /// continuity on the next wake.
     fn finish_quack_idle(&mut self) {
-        self.quack_followup = false;
-        self.quack_followup_started_at = None;
-        self.quack_followup_speech_streak = 0;
         if let Some(handle) = self.quack_voice.take() {
             handle.finish_idle(&self.quack);
-            if let Some(sid) = self.quack_active_sound.take() {
-                self.d.player.stop(sid);
-                self.quack.runtime().ctx.sounds.stop();
-            }
-            self.quack_mic_paused = false;
-            self.mic_idle();
-            self.d.mic.request_reset();
-            self.listen_deadline = None;
-            self.wave.clear();
-            self.go_idle();
         }
+        if let Some(sid) = self.duplex.active_sound() {
+            self.d.player.stop(sid);
+            self.quack.runtime().ctx.sounds.stop();
+        }
+        self.duplex.reset_idle();
+        self.vad.reset();
+        self.go_idle();
     }
 
     fn on_stop(&mut self) {
         log::info!(event = "stop", phase = self.phase.name(); "Stop pressed in {}", self.phase.name());
-        self.quack_followup = false;
-        self.quack_followup_started_at = None;
-        self.quack_followup_speech_streak = 0;
-        if let Some(sid) = self.quack_active_sound.take() {
+        if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
-            self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
         }
+        self.duplex.reset_idle();
+        self.vad.reset();
+        self.sync_mic_guards();
         if let Some(handle) = self.quack_voice.take() {
             handle.cancel(&self.quack);
-            self.quack_mic_paused = false;
             self.go_idle();
             return;
         }
@@ -1660,6 +1666,7 @@ impl Core {
             self.mic_idle();
             self.d.mic.request_reset();
         }
+        self.sync_mic_guards();
         self.send_control();
         if !initial {
             self.ui(UiCommand::MicSwitch(on));
@@ -1681,6 +1688,7 @@ impl Core {
                     self.mic_idle();
                     self.d.mic.request_reset();
                 }
+                self.sync_mic_guards();
             }
             "airplay" => {
                 let Some(m) = &self.d.music else { return };
@@ -1820,7 +1828,7 @@ impl Core {
 
     /// Something else is using the speaker (or the microphone is streaming): no beep.
     fn speaker_busy(&self) -> bool {
-        self.phase.in_conversation() || self.bell.is_some() || self.quack_active_sound.is_some()
+        self.phase.in_conversation() || self.bell.is_some() || self.duplex.is_media_playing()
     }
 
     fn on_volume(&mut self, r: VolumeRequest) {
@@ -1992,8 +2000,12 @@ impl Core {
             self.error_until = None;
             self.go_idle();
         }
-        if self.phase == Phase::Listening && self.listen_deadline.is_some_and(|t| now >= t) {
-            log::info!(event = "quack_followup_idle_timeout"; "Quack multi-turn follow-up timed out quietly");
+        if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
+            log::info!(
+                event = "quack_followup_idle_timeout",
+                media_origin = self.duplex.is_media_origin_followup();
+                "Quack multi-turn follow-up timed out quietly"
+            );
             self.finish_quack_idle();
         }
         if now.duration_since(self.last_stats) >= self.cfg.stats_every {
@@ -2444,10 +2456,10 @@ mod tests {
             core_tx,
         );
 
-        // Simulate sitting in post-turn 10 s idle follow-up listening after setting a short timer.
-        core.resume_quack_listening();
+        // Simulate sitting in post-turn calm idle follow-up listening after setting a short timer.
+        core.resume_quack_listening(false);
         assert_eq!(core.phase, Phase::Listening);
-        assert!(core.quack_followup);
+        assert!(core.duplex.is_followup());
         assert_eq!(mic.mode(), MicMode::Stream);
 
         let past_unix = now_unix() as i64 - 6;
@@ -2461,7 +2473,7 @@ mod tests {
         core.tick();
 
         assert_eq!(core.phase, Phase::Ringing);
-        assert!(!core.quack_followup);
+        assert!(!core.duplex.is_followup());
         assert_eq!(mic.mode(), MicMode::Wake);
         assert!(mic.stop_listening());
 
@@ -2889,28 +2901,31 @@ mod tests {
         core.handle(CoreEvent::Ui(UiEvent::Talk));
         assert!(core.quack_voice.is_some());
         assert_eq!(mic.mode(), MicMode::Stream);
-        assert!(!core.quack_mic_paused);
+        assert!(!core.duplex.is_mic_paused());
         assert!(!mic.stop_listening());
+        assert!(!mic.local_barge_in_enabled());
 
-        // Sound Pack begins playing: Gemini mic uplink pauses, while local wake/stop stays armed.
+        // Sound Pack begins playing: Gemini mic uplink pauses, while local wake/stop/barge-in stay armed.
         let sound_id = audio::SourceId(42);
         core.handle(CoreEvent::QuackSoundStarted(sound_id));
-        assert_eq!(core.quack_active_sound, Some(sound_id));
-        assert!(core.quack_mic_paused);
+        assert_eq!(core.duplex.active_sound(), Some(sound_id));
+        assert!(core.duplex.is_mic_paused());
         assert_eq!(mic.mode(), MicMode::Wake);
         assert!(mic.stop_listening());
+        assert!(mic.local_barge_in_enabled());
 
-        // Late QuackVoicePauseMic after QuackSoundStarted must keep local wake/stop armed.
+        // Late QuackVoicePauseMic after QuackSoundStarted must keep local wake/stop/barge-in armed.
         core.handle(CoreEvent::QuackVoicePauseMic);
-        assert!(core.quack_mic_paused);
+        assert!(core.duplex.is_mic_paused());
         assert_eq!(mic.mode(), MicMode::Wake);
         assert!(mic.stop_listening());
+        assert!(mic.local_barge_in_enabled());
 
         // Even with `aec_enabled = true`, QuackVoiceSpeaking MUST NOT unpause the mic while a
         // Sound Pack clip is actively playing.
         core.handle(CoreEvent::QuackVoiceSpeaking);
         assert!(
-            core.quack_mic_paused,
+            core.duplex.is_mic_paused(),
             "QuackVoiceSpeaking unpaused mic during active Sound Pack"
         );
         assert_eq!(
@@ -2919,11 +2934,12 @@ mod tests {
             "QuackVoiceSpeaking switched mic to Stream during active Sound Pack"
         );
         assert!(mic.stop_listening());
+        assert!(mic.local_barge_in_enabled());
 
         // Likewise, QuackVoiceResumeListening MUST NOT unpause the mic while the Sound Pack plays.
         core.handle(CoreEvent::QuackVoiceResumeListening);
         assert!(
-            core.quack_mic_paused,
+            core.duplex.is_mic_paused(),
             "QuackVoiceResumeListening unpaused mic during active Sound Pack"
         );
         assert_eq!(
@@ -2932,43 +2948,63 @@ mod tests {
             "QuackVoiceResumeListening switched mic to Stream during active Sound Pack"
         );
 
-        // Once AudioEvent::Finished retires the Sound Pack, Core clears `quack_active_sound` and
-        // resumes follow-up listening cleanly.
+        // Once AudioEvent::Finished retires the Sound Pack, Core clears MediaPlaying and opens
+        // a brief post-media follow-up window (`media_origin = true`).
         core.handle(CoreEvent::Audio(AudioEvent::Finished(sound_id)));
-        assert_eq!(core.quack_active_sound, None);
-        assert!(!core.quack_mic_paused);
+        assert_eq!(core.duplex.active_sound(), None);
+        assert!(!core.duplex.is_mic_paused());
         assert_eq!(mic.mode(), MicMode::Stream);
         assert!(!mic.stop_listening());
+        assert!(!mic.local_barge_in_enabled());
         assert_eq!(core.phase, Phase::Listening);
-        assert!(core.quack_followup);
+        assert!(core.duplex.is_followup());
+        assert!(core.duplex.is_media_origin_followup());
 
         // Saying local "Stop" during a second Sound Pack immediately stops playback and resumes
-        // follow-up listening without waiting for the clip to finish.
+        // conversational follow-up listening without waiting for the clip to finish.
         let sound_id2 = audio::SourceId(43);
         core.handle(CoreEvent::QuackSoundStarted(sound_id2));
-        assert_eq!(core.quack_active_sound, Some(sound_id2));
-        assert!(core.quack_mic_paused);
+        assert_eq!(core.duplex.active_sound(), Some(sound_id2));
+        assert!(core.duplex.is_mic_paused());
         assert_eq!(mic.mode(), MicMode::Wake);
         assert!(mic.stop_listening());
+        assert!(mic.local_barge_in_enabled());
         core.handle(CoreEvent::StopWord(wakeword::Detection {
             name: "stop".into(),
             probability: 0.95,
             at: Duration::from_secs(1),
             at_samples: 16_000,
         }));
-        assert_eq!(core.quack_active_sound, None);
-        assert!(!core.quack_mic_paused);
+        assert_eq!(core.duplex.active_sound(), None);
+        assert!(!core.duplex.is_mic_paused());
         assert_eq!(mic.mode(), MicMode::Stream);
         assert!(!mic.stop_listening());
+        assert!(!mic.local_barge_in_enabled());
         assert_eq!(core.phase, Phase::Listening);
-        assert!(core.quack_followup);
+        assert!(core.duplex.is_followup());
+        assert!(!core.duplex.is_media_origin_followup());
+
+        // Local neural-VAD barge-in during a third Sound Pack also stops playback and switches
+        // cleanly into Listening (`MicMode::Stream`).
+        let sound_id3 = audio::SourceId(44);
+        core.handle(CoreEvent::QuackSoundStarted(sound_id3));
+        assert_eq!(core.duplex.active_sound(), Some(sound_id3));
+        assert!(mic.local_barge_in_enabled());
+        core.handle(CoreEvent::LocalBargeIn {
+            peak_prob: 0.94,
+            sustained_ms: 272,
+        });
+        assert_eq!(core.duplex.active_sound(), None);
+        assert_eq!(mic.mode(), MicMode::Stream);
+        assert!(!mic.local_barge_in_enabled());
+        assert_eq!(core.phase, Phase::Listening);
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
 
     #[cfg(feature = "qa")]
     #[test]
-    fn followup_deadline_extends_on_user_activity_and_local_speech_within_cap() {
+    fn followup_deadline_extends_on_user_activity_and_neural_vad_speech_within_cap() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
@@ -3006,14 +3042,15 @@ mod tests {
         let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
         quack.inject_qa_voice(voice);
         core.handle(CoreEvent::Ui(UiEvent::Talk));
-        core.resume_quack_listening();
-        assert!(core.quack_followup);
+        core.resume_quack_listening(false);
+        assert!(core.duplex.is_followup());
 
-        // Pull deadline to 1 s from now as if 13 s elapsed silently.
-        let near_expiry = Instant::now() + Duration::from_secs(1);
-        core.listen_deadline = Some(near_expiry);
+        // Pull deadline to 1 s from now as if 6 s elapsed silently.
+        let now = Instant::now();
+        let near_expiry = now + Duration::from_secs(1);
+        core.duplex.set_listen_window_for_test(now, near_expiry);
 
-        // Quiet room frames (~ -60 dBFS) must NOT extend the follow-up deadline.
+        // Quiet room frames (~ -60 dBFS) and non-speech DC spikes must NOT extend follow-up.
         for idx in 0..8 {
             let quiet = vec![32i16; 320];
             core.handle(CoreEvent::MicFrame {
@@ -3025,44 +3062,161 @@ mod tests {
                 wake_preroll: false,
             });
         }
-        assert_eq!(core.listen_deadline, Some(near_expiry));
-
-        // 4 consecutive post-AEC speech frames (~ -18 dBFS) extend the deadline smoothly.
-        for idx in 8..12 {
-            let speech = vec![4_000i16; 320];
+        for idx in 8..16 {
+            let dc = vec![4_000i16; 320];
             core.handle(CoreEvent::MicFrame {
                 frame: CaptureFrame {
-                    level: audio::Level::of(&speech),
-                    samples: speech.into(),
+                    level: audio::Level::of(&dc),
+                    samples: dc.into(),
                     index: idx,
                 },
                 wake_preroll: false,
             });
         }
-        let after_speech = core.listen_deadline.expect("deadline set");
+        assert_eq!(core.duplex.listen_deadline(), Some(near_expiry));
+
+        // Sustained real human speech (>= 320 ms) confirmed by NeuralVad slides the deadline by +5 s.
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 20 + i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let after_speech = core.duplex.listen_deadline().expect("deadline set");
         assert!(
-            after_speech >= near_expiry + Duration::from_secs(5),
-            "local speech frames must slide follow-up deadline forward"
+            after_speech >= near_expiry + Duration::from_secs(3),
+            "sustained neural-VAD human speech must slide conversational follow-up deadline forward"
         );
 
         // Live Gemini InputTranscript activity also extends a nearly-expired deadline.
-        let near_expiry2 = Instant::now() + Duration::from_secs(1);
-        core.listen_deadline = Some(near_expiry2);
+        let now2 = Instant::now();
+        let near_expiry2 = now2 + Duration::from_secs(1);
+        core.duplex.set_listen_window_for_test(now2, near_expiry2);
         core.handle(CoreEvent::QuackVoiceUserActivity);
-        let after_transcript = core.listen_deadline.expect("deadline set");
+        let after_transcript = core.duplex.listen_deadline().expect("deadline set");
         assert!(
-            after_transcript >= near_expiry2 + Duration::from_secs(5),
+            after_transcript >= near_expiry2 + Duration::from_secs(3),
             "QuackVoiceUserActivity must slide follow-up deadline forward"
         );
 
-        // Hard cap: if follow-up started 44 s ago, extension cannot pass 45 s from start.
-        let old_start = Instant::now() - Duration::from_secs(44);
-        core.quack_followup_started_at = Some(old_start);
-        let cap = old_start + QUACK_FOLLOWUP_MAX_DURATION;
-        core.listen_deadline = Some(old_start + Duration::from_secs(43));
+        // Hard conversational cap: 20 s max from follow-up start (no 45 s runaway!).
+        let old_start = Instant::now() - Duration::from_secs(19);
+        let cap = old_start + core.duplex.policy().conversation_max;
+        core.duplex
+            .set_listen_window_for_test(old_start, old_start + Duration::from_secs(18));
         core.handle(CoreEvent::QuackVoiceUserActivity);
-        assert_eq!(core.listen_deadline, Some(cap));
+        assert_eq!(core.duplex.listen_deadline(), Some(cap));
 
+        // Post-Sound-Pack follow-up (`media_origin = true`) NEVER extends on ambient / local speech.
+        core.resume_quack_listening(true);
+        assert!(core.duplex.is_media_origin_followup());
+        let media_now = Instant::now();
+        let media_near_expiry = media_now + Duration::from_secs(1);
+        core.duplex
+            .set_listen_window_for_test(media_now, media_near_expiry);
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 200 + i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        assert_eq!(
+            core.duplex.listen_deadline(),
+            Some(media_near_expiry),
+            "post-Sound-Pack follow-up must NEVER extend on local room speech"
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn speaking_local_barge_in_flushes_on_sustained_speech_only_when_aec_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(voice);
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        // Simulate Speaking that started 500 ms ago (past the 350 ms TTS onset grace window).
+        assert!(core
+            .duplex
+            .on_speaking(Instant::now() - Duration::from_millis(500), true));
+        core.set_phase(Phase::Speaking);
+        assert_eq!(mic.mode(), MicMode::Stream);
+
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: i as u64,
+                },
+                wake_preroll: false,
+            });
+            if core.phase == Phase::Listening {
+                break;
+            }
+        }
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "sustained post-AEC3 speech during Speaking must trigger local barge-in to Listening"
+        );
+        assert_eq!(mic.mode(), MicMode::Stream);
         core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
 }

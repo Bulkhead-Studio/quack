@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Pure-Rust streaming neural Voice Activity Detector (VAD) built on `earshot`.
+//!
+//! Accepts arbitrary 16 kHz mono `&[i16]` capture slices (such as 320-sample / 20 ms
+//! [`CaptureFrame`](crate::CaptureFrame) payloads), stages them into exact 256-sample (16 ms)
+//! frames with zero per-frame heap allocations, and enforces dual neural-probability + RMS
+//! energy + sustained-duration gates for:
+//!
+//! - **Local post-AEC3 barge-in** (`barge_in_min_speech_ms`, `barge_in_min_rms_dbfs`): requires
+//!   sustained near/mid-field voice energy so `-55..-57 dBFS` AEC residual echo and brief
+//!   kitchen clinks / coughs / baby coos cannot self-trigger barge-in.
+//! - **Conversational follow-up extension** (`followup_min_speech_ms`): ignores brief ambient
+//!   vocalizations so only sustained human speech slides a follow-up deadline.
+
+use std::fmt;
+
+use crate::Level;
+
+/// Expected input sample rate for [`NeuralVad`] (`16_000` Hz).
+pub const VAD_SAMPLE_RATE: u32 = earshot::SAMPLE_RATE as u32;
+/// Exact sample count consumed by each `earshot` inference step (`256` samples = 16 ms).
+pub const VAD_FRAME_SAMPLES: usize = earshot::FRAME_SIZE;
+/// Duration of one `earshot` inference frame in milliseconds (`16` ms at 16 kHz).
+pub const VAD_FRAME_MS: u32 = 16;
+
+/// Quiet-room RMS floor (dBFS) below which frames are never classified as active human speech,
+/// ensuring `-55..-60 dBFS` AEC residual echo (including brief `-45 dBFS` peaks) and room noise
+/// floors cannot accumulate speech streaks even if spectral shape resembles voice.
+const DEFAULT_VOICE_FLOOR_DBFS: f32 = -42.0;
+
+/// Brief unvoiced gap bridged across plosive / stop-consonant closures (3 chunks = 48 ms)
+/// inside continuous human speech without merging separate transient clinks or baby coos.
+const CONSONANT_BRIDGE_MS: u32 = 48;
+
+/// Tunable thresholds for [`NeuralVad`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VadConfig {
+    /// Neural speech probability threshold (`0.0..=1.0`, default `0.62`).
+    pub speech_threshold: f32,
+    /// Sustained speech duration (ms) required to trigger local barge-in (default `220` ms).
+    pub barge_in_min_speech_ms: u32,
+    /// Minimum RMS energy (dBFS) required for barge-in (default `-34.0` dBFS) so residual
+    /// speaker echo around `-55..-57 dBFS` can never self-barge-in.
+    pub barge_in_min_rms_dbfs: f32,
+    /// Sustained speech duration (ms) required to extend a conversational follow-up window
+    /// (default `320` ms, rejecting brief toddler vocalizations / clinks).
+    pub followup_min_speech_ms: u32,
+    /// Trailing hangover duration (ms) keeping [`VadFrameUpdate::voice_active`] true across
+    /// brief trailing dips (default `250` ms).
+    pub hangover_ms: u32,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            speech_threshold: 0.62,
+            barge_in_min_speech_ms: 220,
+            barge_in_min_rms_dbfs: -34.0,
+            followup_min_speech_ms: 320,
+            hangover_ms: 250,
+        }
+    }
+}
+
+impl VadConfig {
+    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 220 ms`, `>= -32 dBFS`).
+    pub fn for_speaking_barge_in() -> Self {
+        Self {
+            barge_in_min_speech_ms: 220,
+            barge_in_min_rms_dbfs: -32.0,
+            ..Self::default()
+        }
+    }
+
+    /// Profile for local post-AEC3 barge-in during Sound Pack playback (`>= 260 ms`, `>= -32 dBFS`).
+    pub fn for_media_barge_in() -> Self {
+        Self {
+            barge_in_min_speech_ms: 260,
+            barge_in_min_rms_dbfs: -32.0,
+            ..Self::default()
+        }
+    }
+}
+
+/// Summary returned by [`NeuralVad::feed`] for a single input slice.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VadFrameUpdate {
+    /// Peak raw neural speech probability (`0.0..=1.0`) across the 16 ms chunk(s) processed.
+    pub peak_prob: f32,
+    /// Smoothed voice activity indicator (including trailing hangover).
+    pub voice_active: bool,
+    /// Current sustained voiced speech streak in milliseconds.
+    pub sustained_speech_ms: u32,
+    /// True when sustained near/mid-field voice meets both barge-in duration and RMS gates.
+    pub barge_in_triggered: bool,
+    /// True when sustained voice meets the follow-up speech extension duration gate.
+    pub followup_speech_triggered: bool,
+}
+
+/// Zero-allocation streaming wrapper over `Box<earshot::Detector>`.
+pub struct NeuralVad {
+    detector: Box<earshot::Detector>,
+    cfg: VadConfig,
+    pending: [i16; VAD_FRAME_SAMPLES],
+    pending_len: usize,
+    voice_active: bool,
+    hangover_remaining_ms: u32,
+    sustained_speech_ms: u32,
+    unvoiced_gap_ms: u32,
+    barge_in_speech_ms: u32,
+    barge_in_gap_ms: u32,
+}
+
+impl fmt::Debug for NeuralVad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NeuralVad")
+            .field("cfg", &self.cfg)
+            .field("pending_len", &self.pending_len)
+            .field("voice_active", &self.voice_active)
+            .field("hangover_remaining_ms", &self.hangover_remaining_ms)
+            .field("sustained_speech_ms", &self.sustained_speech_ms)
+            .field("barge_in_speech_ms", &self.barge_in_speech_ms)
+            .finish()
+    }
+}
+
+impl Default for NeuralVad {
+    fn default() -> Self {
+        Self::new(VadConfig::default())
+    }
+}
+
+impl NeuralVad {
+    /// Allocates the underlying neural detector directly on the heap with `cfg`.
+    pub fn new(cfg: VadConfig) -> Self {
+        Self {
+            detector: earshot::Detector::default_boxed(),
+            cfg,
+            pending: [0; VAD_FRAME_SAMPLES],
+            pending_len: 0,
+            voice_active: false,
+            hangover_remaining_ms: 0,
+            sustained_speech_ms: 0,
+            unvoiced_gap_ms: 0,
+            barge_in_speech_ms: 0,
+            barge_in_gap_ms: 0,
+        }
+    }
+
+    /// Returns the active [`VadConfig`].
+    pub fn config(&self) -> VadConfig {
+        self.cfg
+    }
+
+    /// Updates [`VadConfig`] in place without reallocating the detector.
+    pub fn set_config(&mut self, cfg: VadConfig) {
+        self.cfg = cfg;
+    }
+
+    /// Current sustained barge-in-eligible speech streak in milliseconds.
+    pub fn barge_in_speech_ms(&self) -> u32 {
+        self.barge_in_speech_ms
+    }
+
+    /// Resets detector state, staging buffer, and all speech/hangover counters cleanly.
+    pub fn reset(&mut self) {
+        self.detector.reset();
+        self.pending_len = 0;
+        self.voice_active = false;
+        self.hangover_remaining_ms = 0;
+        self.sustained_speech_ms = 0;
+        self.unvoiced_gap_ms = 0;
+        self.barge_in_speech_ms = 0;
+        self.barge_in_gap_ms = 0;
+    }
+
+    /// Feeds an arbitrary slice of 16 kHz mono PCM16 samples with zero heap allocations.
+    pub fn feed(&mut self, mut samples: &[i16]) -> VadFrameUpdate {
+        let mut peak_prob = 0.0f32;
+        let mut barge_in_triggered = false;
+        let mut followup_speech_triggered = false;
+
+        if self.pending_len > 0 && !samples.is_empty() {
+            let need = (VAD_FRAME_SAMPLES - self.pending_len).min(samples.len());
+            self.pending[self.pending_len..self.pending_len + need]
+                .copy_from_slice(&samples[..need]);
+            self.pending_len += need;
+            samples = &samples[need..];
+
+            if self.pending_len == VAD_FRAME_SAMPLES {
+                self.pending_len = 0;
+                let chunk = self.pending;
+                let (prob, barge_hit, followup_hit) = self.process_chunk(&chunk);
+                peak_prob = peak_prob.max(prob);
+                barge_in_triggered |= barge_hit;
+                followup_speech_triggered |= followup_hit;
+            }
+        }
+
+        while samples.len() >= VAD_FRAME_SAMPLES {
+            let (head, tail) = samples.split_at(VAD_FRAME_SAMPLES);
+            let (prob, barge_hit, followup_hit) = self.process_chunk(head);
+            peak_prob = peak_prob.max(prob);
+            barge_in_triggered |= barge_hit;
+            followup_speech_triggered |= followup_hit;
+            samples = tail;
+        }
+
+        if !samples.is_empty() {
+            self.pending[..samples.len()].copy_from_slice(samples);
+            self.pending_len = samples.len();
+        }
+
+        VadFrameUpdate {
+            peak_prob,
+            voice_active: self.voice_active,
+            sustained_speech_ms: self.sustained_speech_ms,
+            barge_in_triggered,
+            followup_speech_triggered,
+        }
+    }
+
+    fn process_chunk(&mut self, chunk: &[i16]) -> (f32, bool, bool) {
+        let score = self.detector.predict(chunk);
+        let prob = score.as_f32();
+        let rms_dbfs = Level::of(chunk).rms_dbfs;
+        let threshold = self.cfg.speech_threshold.clamp(0.0, 1.0);
+        let voice_floor = self.cfg.barge_in_min_rms_dbfs.min(DEFAULT_VOICE_FLOOR_DBFS);
+
+        let chunk_voiced = prob >= threshold && rms_dbfs.is_finite() && rms_dbfs >= voice_floor;
+        let chunk_barge_in = chunk_voiced && rms_dbfs >= self.cfg.barge_in_min_rms_dbfs;
+
+        if chunk_voiced {
+            self.voice_active = true;
+            self.hangover_remaining_ms = self.cfg.hangover_ms;
+            self.unvoiced_gap_ms = 0;
+            self.sustained_speech_ms = self.sustained_speech_ms.saturating_add(VAD_FRAME_MS);
+        } else {
+            self.unvoiced_gap_ms = self.unvoiced_gap_ms.saturating_add(VAD_FRAME_MS);
+            if self.unvoiced_gap_ms > CONSONANT_BRIDGE_MS {
+                self.sustained_speech_ms = 0;
+            }
+            if self.hangover_remaining_ms > VAD_FRAME_MS {
+                self.hangover_remaining_ms -= VAD_FRAME_MS;
+                self.voice_active = true;
+            } else {
+                self.hangover_remaining_ms = 0;
+                self.voice_active = false;
+            }
+        }
+
+        if chunk_barge_in {
+            self.barge_in_gap_ms = 0;
+            self.barge_in_speech_ms = self.barge_in_speech_ms.saturating_add(VAD_FRAME_MS);
+        } else {
+            self.barge_in_gap_ms = self.barge_in_gap_ms.saturating_add(VAD_FRAME_MS);
+            if self.barge_in_gap_ms > CONSONANT_BRIDGE_MS {
+                self.barge_in_speech_ms = 0;
+            }
+        }
+
+        let barge_in_hit = chunk_barge_in
+            && self.barge_in_speech_ms >= self.cfg.barge_in_min_speech_ms.max(VAD_FRAME_MS);
+        let followup_hit = chunk_voiced
+            && self.sustained_speech_ms >= self.cfg.followup_min_speech_ms.max(VAD_FRAME_MS);
+
+        (prob, barge_in_hit, followup_hit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FRAME_SAMPLES;
+    use std::f32::consts::TAU;
+
+    /// Deterministic formant-modulated synthetic speech burst at 16 kHz.
+    fn synth_voice_burst(duration_ms: usize, target_rms_dbfs: f32) -> Vec<i16> {
+        let len = (VAD_SAMPLE_RATE as usize * duration_ms) / 1000;
+        let mut raw = Vec::with_capacity(len);
+        let mut phase = 0.0f32;
+        for i in 0..len {
+            let t = i as f32 / VAD_SAMPLE_RATE as f32;
+            // Natural pitch contour around 130 Hz with formant harmonics (F1~520 Hz, F2~1450 Hz).
+            let f0 = 128.0 + 18.0 * (TAU * 2.4 * t).sin();
+            phase += TAU * f0 / VAD_SAMPLE_RATE as f32;
+            let mut s = 0.0f32;
+            for h in 1..=14 {
+                let freq = f0 * h as f32;
+                let f1_env = (-((freq - 520.0) / 180.0).powi(2)).exp();
+                let f2_env = 0.7 * (-((freq - 1450.0) / 280.0).powi(2)).exp();
+                let f3_env = 0.35 * (-((freq - 2500.0) / 350.0).powi(2)).exp();
+                let amp = (0.2 + f1_env + f2_env + f3_env) / (h as f32).sqrt();
+                s += amp * (phase * h as f32).sin();
+            }
+            // Syllable amplitude modulation (~4 Hz) so it sounds like active vocalization.
+            let syllable = 0.75 + 0.25 * (TAU * 4.0 * t).sin();
+            raw.push(s * syllable);
+        }
+        let rms = (raw.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+            / raw.len().max(1) as f64)
+            .sqrt() as f32;
+        let target_linear = 10.0f32.powf(target_rms_dbfs / 20.0) * 32768.0;
+        let scale = if rms > 1e-6 { target_linear / rms } else { 0.0 };
+        raw.into_iter()
+            .map(|x| (x * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    fn load_real_speech_fixture() -> Vec<i16> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../quack/fixtures/e2e-okay-alfred-what-time.wav");
+        let mut reader = hound::WavReader::open(&path)
+            .unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()));
+        reader.samples::<i16>().map(Result::unwrap).collect()
+    }
+
+    fn scale_to_dbfs(samples: &[i16], target_dbfs: f32) -> Vec<i16> {
+        let cur_db = Level::of(samples).rms_dbfs;
+        if !cur_db.is_finite() || cur_db <= -119.0 {
+            return vec![0; samples.len()];
+        }
+        let gain = 10.0f32.powf((target_dbfs - cur_db) / 20.0);
+        samples
+            .iter()
+            .map(|&s| ((s as f32) * gain).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    #[test]
+    fn neural_vad_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<NeuralVad>();
+    }
+
+    #[test]
+    fn rejects_silence_and_residual_echo_at_minus_55_dbfs() {
+        let mut vad = NeuralVad::default();
+
+        // 1. Digital silence (1.2 s in 20 ms CaptureFrame chunks).
+        let silence = vec![0i16; FRAME_SAMPLES];
+        for _ in 0..60 {
+            let upd = vad.feed(&silence);
+            assert!(!upd.voice_active);
+            assert!(!upd.barge_in_triggered);
+            assert!(!upd.followup_speech_triggered);
+            assert_eq!(upd.sustained_speech_ms, 0);
+        }
+
+        // 2. Active real human speech attenuated to -55 dBFS (simulating AEC3 residual echo).
+        let speech = load_real_speech_fixture();
+        let active_start = speech
+            .windows(FRAME_SAMPLES)
+            .position(|w| Level::of(w).rms_dbfs > -24.0)
+            .expect("voiced region in speech fixture");
+        let active_end = (active_start + VAD_SAMPLE_RATE as usize).min(speech.len());
+        let residual_echo = scale_to_dbfs(&speech[active_start..active_end], -55.0);
+        let level = Level::of(&residual_echo);
+        assert!(
+            level.rms_dbfs <= -52.0,
+            "residual echo fixture should sit near -55 dBFS, got {:.1}",
+            level.rms_dbfs
+        );
+        for chunk in residual_echo.chunks(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            assert!(
+                !upd.barge_in_triggered,
+                "AEC residual echo at -55 dBFS must NEVER trigger barge-in"
+            );
+            assert!(
+                !upd.followup_speech_triggered,
+                "AEC residual echo at -55 dBFS must NEVER trigger follow-up speech"
+            );
+            assert_eq!(upd.sustained_speech_ms, 0);
+        }
+    }
+
+    #[test]
+    fn rejects_brief_babble_and_clink_bursts_under_180ms() {
+        let mut vad = NeuralVad::default();
+        let speech = load_real_speech_fixture();
+        // Extract a loud 160 ms slice from the active voiced region of real speech.
+        let active_start = speech
+            .windows(FRAME_SAMPLES)
+            .position(|w| Level::of(w).rms_dbfs > -24.0)
+            .expect("voiced region in speech fixture");
+        let brief_samples = (VAD_SAMPLE_RATE as usize * 160) / 1000;
+        let brief_burst = scale_to_dbfs(
+            &speech[active_start..active_start + brief_samples],
+            -18.0,
+        );
+
+        let mut max_sustained = 0u32;
+        for chunk in brief_burst.chunks(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            max_sustained = max_sustained.max(upd.sustained_speech_ms);
+            assert!(
+                !upd.barge_in_triggered,
+                "160 ms burst must not trigger 220 ms barge-in (sustained={}ms)",
+                upd.sustained_speech_ms
+            );
+            assert!(
+                !upd.followup_speech_triggered,
+                "160 ms burst must not trigger 320 ms follow-up (sustained={}ms)",
+                upd.sustained_speech_ms
+            );
+        }
+        assert!(max_sustained < 220);
+
+        // Follow with 400 ms of silence: streak resets and hangover expires cleanly.
+        let silence = vec![0i16; FRAME_SAMPLES];
+        let mut last = VadFrameUpdate::default();
+        for _ in 0..20 {
+            last = vad.feed(&silence);
+            assert!(!last.barge_in_triggered);
+            assert!(!last.followup_speech_triggered);
+        }
+        assert_eq!(last.sustained_speech_ms, 0);
+        assert!(!last.voice_active);
+
+        // Sharp metallic kitchen clink (short broadband impulse train < 120 ms).
+        let mut clink = vec![0i16; (VAD_SAMPLE_RATE as usize * 120) / 1000];
+        for (i, s) in clink.iter_mut().enumerate() {
+            let decay = (-(i as f32) / 350.0).exp();
+            *s = (18_000.0 * decay * (i as f32 * 0.91).sin()) as i16;
+        }
+        for chunk in clink.chunks(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            assert!(!upd.barge_in_triggered);
+            assert!(!upd.followup_speech_triggered);
+        }
+    }
+
+    #[test]
+    fn triggers_barge_in_and_followup_on_sustained_speech_and_resets_cleanly() {
+        let mut vad = NeuralVad::default();
+        let speech = scale_to_dbfs(&load_real_speech_fixture(), -18.0);
+
+        let mut saw_barge_in = false;
+        let mut saw_followup = false;
+        let mut max_prob = 0.0f32;
+        let mut barge_in_at_ms = None;
+        let mut followup_at_ms = None;
+        for (idx, chunk) in speech.chunks(FRAME_SAMPLES).enumerate() {
+            let upd = vad.feed(chunk);
+            max_prob = max_prob.max(upd.peak_prob);
+            if upd.barge_in_triggered && !saw_barge_in {
+                saw_barge_in = true;
+                barge_in_at_ms = Some((idx + 1) * 20);
+            }
+            if upd.followup_speech_triggered && !saw_followup {
+                saw_followup = true;
+                followup_at_ms = Some((idx + 1) * 20);
+            }
+        }
+        assert!(
+            max_prob >= 0.62,
+            "expected earshot probability >= 0.62 on speech fixture, got {max_prob:.3}"
+        );
+        assert!(saw_barge_in, "sustained speech must trigger barge-in");
+        assert!(saw_followup, "sustained speech must trigger follow-up speech");
+        assert!(
+            barge_in_at_ms.unwrap() <= followup_at_ms.unwrap(),
+            "barge-in ({barge_in_at_ms:?} ms) should fire at or before follow-up ({followup_at_ms:?} ms)"
+        );
+
+        // Synthetic speech-like voice burst (>= 450 ms) also triggers cleanly when streamed
+        // in irregular chunk sizes (testing zero-alloc staging buffer across arbitrary boundaries).
+        vad.reset();
+        let synth = synth_voice_burst(500, -18.0);
+        let mut synth_barge = false;
+        let mut offset = 0usize;
+        let step_sizes = [100usize, 320, 77, 512, 199];
+        let mut step_i = 0;
+        while offset < synth.len() {
+            let step = step_sizes[step_i % step_sizes.len()].min(synth.len() - offset);
+            step_i += 1;
+            let upd = vad.feed(&synth[offset..offset + step]);
+            synth_barge |= upd.barge_in_triggered;
+            offset += step;
+        }
+        assert!(
+            synth_barge,
+            "sustained 500 ms voice-like burst across irregular chunk sizes must trigger barge-in"
+        );
+
+        // Reset clears every counter immediately.
+        vad.reset();
+        let after = vad.feed(&[0i16; FRAME_SAMPLES]);
+        assert!(!after.voice_active);
+        assert_eq!(after.sustained_speech_ms, 0);
+        assert_eq!(vad.barge_in_speech_ms(), 0);
+        assert!(!after.barge_in_triggered);
+        assert!(!after.followup_speech_triggered);
+    }
+}

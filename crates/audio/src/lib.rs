@@ -31,6 +31,7 @@ mod recorder;
 mod resample;
 mod stats;
 pub mod ultrasonic;
+pub mod vad;
 pub mod virtual_room;
 pub mod wav;
 
@@ -44,6 +45,9 @@ pub use stats::{Stats, process_cpu_seconds};
 pub use ultrasonic::{
     RoomEchoSimulator, SubbandProbeResult, UltrasonicConfig, UltrasonicObservation,
     UltrasonicProbeReport,
+};
+pub use vad::{
+    NeuralVad, VAD_FRAME_MS, VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE, VadConfig, VadFrameUpdate,
 };
 pub use virtual_room::{
     Downmixer48To16, VirtualAcousticRoom, VirtualRoomProfile,

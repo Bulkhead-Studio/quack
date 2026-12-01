@@ -15,6 +15,7 @@ pub mod config;
 pub mod core;
 pub mod cues;
 pub mod dial;
+pub mod duplex;
 pub mod ha;
 pub mod history;
 pub mod logger;

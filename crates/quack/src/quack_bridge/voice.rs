@@ -300,6 +300,8 @@ pub struct LiveVoiceTurnHandle {
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) preserve_resume: Arc<AtomicBool>,
     pub(super) cancel_wake: Arc<tokio::sync::Notify>,
+    pub(super) local_barge_in: Arc<AtomicBool>,
+    pub(super) barge_in_wake: Arc<tokio::sync::Notify>,
     pub(super) voice_stream: Arc<Mutex<Option<Arc<Stream>>>>,
     pub(super) dropped_pcm_frames: Arc<AtomicU64>,
     pub(super) turn_id: u64,
@@ -417,6 +419,24 @@ impl LiveVoiceTurnHandle {
             self.turn_id
         );
     }
+
+    /// Immediately flushes local speaker playback on post-AEC3 neural-VAD barge-in while keeping
+    /// the live WebSocket session and mic uplink open so the provider hears the user cleanly.
+    pub fn local_barge_in(&self, controller: &QuackApplianceController) {
+        self.local_barge_in.store(true, Ordering::Release);
+        self.barge_in_wake.notify_one();
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
+            stream.abort();
+        }
+        controller.mark_ui_dirty();
+        log::info!(
+            event = "quack_voice_local_barge_in",
+            turn_id = self.turn_id;
+            "Project Quack direct voice turn {} local barge-in flushed speaker audio",
+            self.turn_id
+        );
+    }
 }
 
 pub(super) fn voice_provider_id_for_env(api_key_env: &str) -> Option<&'static str> {
@@ -507,6 +527,10 @@ impl QuackApplianceController {
         let preserve_resume = Arc::new(AtomicBool::new(false));
         let cancel_wake = Arc::new(tokio::sync::Notify::new());
         let wake_bg = Arc::clone(&cancel_wake);
+        let local_barge_in = Arc::new(AtomicBool::new(false));
+        let local_barge_in_bg = Arc::clone(&local_barge_in);
+        let barge_in_wake = Arc::new(tokio::sync::Notify::new());
+        let barge_in_wake_bg = Arc::clone(&barge_in_wake);
         let voice_stream: Arc<Mutex<Option<Arc<Stream>>>> = Arc::new(Mutex::new(None));
         let dropped_pcm_frames = Arc::new(AtomicU64::new(0));
 
@@ -569,6 +593,7 @@ impl QuackApplianceController {
                 PlaybackComplete,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
                 InboxWake,
+                LocalBargeIn,
                 Cancelled,
             }
 
@@ -712,6 +737,8 @@ impl QuackApplianceController {
             let mut sound_job: Option<PendingSoundJob> = None;
             let mut tool_completed_in_turn = false;
             let mut suppress_post_tool_sound_audio = false;
+            let mut local_barge_in_suppress_output = false;
+            let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
 
             let mark_setup_ready = || {
@@ -731,13 +758,16 @@ impl QuackApplianceController {
                     && audio_drain_rx.is_none()
                     && in_flight_tools.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
-                let action = if turn_complete_pending && in_flight_tools.is_empty() {
+                let action = if local_barge_in_bg.load(Ordering::Acquire) {
+                    LoopAction::LocalBargeIn
+                } else if turn_complete_pending && in_flight_tools.is_empty() {
                     turn_complete_pending = false;
                     LoopAction::PlaybackComplete
                 } else {
                     tokio::select! {
                         biased;
                         _ = wake_bg.notified() => LoopAction::Cancelled,
+                        _ = barge_in_wake_bg.notified() => LoopAction::LocalBargeIn,
                         event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
                         Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
                         _ = async {
@@ -774,6 +804,36 @@ impl QuackApplianceController {
                 }
                 match action {
                     LoopAction::Cancelled => break,
+                    LoopAction::LocalBargeIn => {
+                        if !local_barge_in_bg.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                        if let Some(handle) = audio_drain_task.take() {
+                            handle.abort();
+                        }
+                        let was_draining = audio_drain_rx.take().is_some();
+                        turn_complete_pending = false;
+                        if let Some(mut feeder) = audio_feeder.take() {
+                            feeder.tx.take();
+                            feeder.task.abort();
+                        }
+                        if let Some(st) = stream_bg.lock().unwrap().take() {
+                            st.abort();
+                        }
+                        if was_draining {
+                            dialogue(DialogueUpdate::PlaybackSettled);
+                        }
+                        if let Some(id) = pending_sound.take().or_else(|| draining_sound.take()) {
+                            runtime.ctx.sounds.stop_presentation(id);
+                            ui_dirty.mark();
+                        }
+                        sound_boundary.store(0, Ordering::Release);
+                        speaking_notified = false;
+                        local_barge_in_suppress_output = true;
+                        capture_bg.lock().unwrap().cancel();
+                        timer.mark_barge_in();
+                        ui_dirty.mark();
+                    }
                     LoopAction::AudioDrained => {
                         audio_drain_rx = None;
                         audio_drain_task = None;
@@ -988,6 +1048,7 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::Heard(heard.clone()));
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            local_barge_in_suppress_output = false;
                             if memory_socket_used && finalized_input {
                                 abort_playback = true;
                                 break;
@@ -1031,7 +1092,9 @@ impl QuackApplianceController {
                                 );
                             }
                             mark_setup_ready();
-                            if !runtime.ctx.sessions.is_turn_current(turn_id) {
+                            if !runtime.ctx.sessions.is_turn_current(turn_id)
+                                || local_barge_in_suppress_output
+                            {
                                 continue;
                             }
                             if suppress_post_tool_sound_audio {
@@ -1058,6 +1121,7 @@ impl QuackApplianceController {
                             mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
+                                || local_barge_in_suppress_output
                             {
                                 runtime.ctx.traces.record_dropped_stale_audio(1);
                                 continue;
@@ -1280,6 +1344,7 @@ impl QuackApplianceController {
                             sound_job = None;
                             tool_completed_in_turn = false;
                             suppress_post_tool_sound_audio = false;
+                            local_barge_in_suppress_output = false;
                             sound_boundary.store(0, Ordering::Release);
                             if let Some(id) = voice_sound.take() {
                                 runtime.ctx.sounds.stop_presentation(id);
@@ -1307,6 +1372,7 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
                             mark_setup_ready();
+                            local_barge_in_suppress_output = false;
                             memory_socket_used |= memory_request.used_memory();
                             if memory_socket_used {
                                 capture_bg.lock().unwrap().seal_and_block_input(
@@ -1444,9 +1510,19 @@ impl QuackApplianceController {
                         Ok(Some(_)) => {}
                         Err(err) => {
                             if !cancel_bg.load(Ordering::Acquire) {
-                                timer.trace.ws_close_code = extract_ws_close_code(&err);
-                                timer.trace.error_kind = Some(classify_voice_error(&err));
-                                outcome_ok = false;
+                                if turn_idle && is_idle_next_event_timeout(&err) {
+                                    idle_timeout_closed = true;
+                                    outcome_ok = true;
+                                    log::info!(
+                                        event = "quack_voice_idle_timeout",
+                                        turn_id = turn_id;
+                                        "Project Quack voice session timed out quietly while idle (resume token preserved)"
+                                    );
+                                } else {
+                                    timer.trace.ws_close_code = extract_ws_close_code(&err);
+                                    timer.trace.error_kind = Some(classify_voice_error(&err));
+                                    outcome_ok = false;
+                                }
                             }
                             break;
                         }
@@ -1506,7 +1582,7 @@ impl QuackApplianceController {
                 runtime.ctx.sounds.stop_presentation(id);
                 ui_dirty.mark();
             }
-            let preserve_idle = preserve_resume_bg.load(Ordering::Acquire);
+            let preserve_idle = preserve_resume_bg.load(Ordering::Acquire) || idle_timeout_closed;
             if runtime.ctx.sessions.is_turn_current(turn_id) {
                 if !outcome_ok
                     || recognition_transport
@@ -1558,6 +1634,8 @@ impl QuackApplianceController {
 
             let status = if cancel_bg.load(Ordering::Acquire) && !preserve_idle {
                 "interrupted"
+            } else if idle_timeout_closed {
+                "idle_timeout"
             } else if outcome_ok {
                 "ok"
             } else {
@@ -1581,6 +1659,8 @@ impl QuackApplianceController {
             cancel,
             preserve_resume,
             cancel_wake,
+            local_barge_in,
+            barge_in_wake,
             voice_stream,
             dropped_pcm_frames,
             turn_id: initial_turn_id,
@@ -1819,6 +1899,14 @@ fn extract_ws_close_code(msg: &str) -> Option<u16> {
         }
     }
     None
+}
+
+/// True when `session.next_event(...)` returned an inactivity read timeout rather than a
+/// transport failure. When observed while `turn_idle == true`, the live session closes quietly
+/// instead of surfacing `Phase::Error`.
+fn is_idle_next_event_timeout(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("next_event timed out") || lower.contains("next_event timeout")
 }
 
 fn classify_voice_error(msg: &str) -> String {
@@ -2171,5 +2259,274 @@ mod capture_tests {
             })
             .unwrap();
         assert_eq!(resolve_live_voice(&rt), "Charon");
+    }
+
+    #[test]
+    fn idle_next_event_timeout_matcher_distinguishes_timeout_from_transport_errors() {
+        assert!(is_idle_next_event_timeout("tungstenite next_event timed out"));
+        assert!(is_idle_next_event_timeout("adk-realtime next_event timed out"));
+        assert!(is_idle_next_event_timeout("next_event timeout"));
+        assert!(!is_idle_next_event_timeout("ws close 1006 abnormal"));
+        assert!(!is_idle_next_event_timeout("tls handshake failed"));
+        assert!(!is_idle_next_event_timeout("connection reset by peer"));
+    }
+
+    #[cfg(feature = "qa")]
+    struct ScriptedResultVoiceSession {
+        tx: tokio::sync::mpsc::UnboundedSender<Result<Option<VoiceEvent>, String>>,
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Result<Option<VoiceEvent>, String>>>,
+        closed: AtomicBool,
+    }
+
+    #[cfg(feature = "qa")]
+    impl ScriptedResultVoiceSession {
+        fn new() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn push_ok(&self, ev: VoiceEvent) {
+            let _ = self.tx.send(Ok(Some(ev)));
+        }
+
+        fn push_err(&self, err: &str) {
+            let _ = self.tx.send(Err(err.to_string()));
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[async_trait::async_trait]
+    impl VoiceSession for ScriptedResultVoiceSession {
+        fn backend_name(&self) -> &'static str {
+            "scripted-result-qa"
+        }
+        async fn send_pcm16_16k(&self, _pcm: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_tool_response(
+            &self,
+            _call_id: &str,
+            _name: &str,
+            _response: Value,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            let mut rx = self.rx.lock().await;
+            match tokio::time::timeout(timeout, rx.recv()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => Ok(None),
+                Err(_) => Err("tungstenite next_event timed out".to_string()),
+            }
+        }
+        async fn close(&self) -> Result<(), String> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn idle_next_event_timeout_closes_quietly_and_preserves_resume_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ResumeToken("keep-on-idle-timeout".into()));
+        session.push_err("tungstenite next_event timed out");
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::QuackVoiceDone { ok }) = core_rx.try_recv() {
+                done = Some(ok);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            done,
+            Some(true),
+            "25 s idle timeout while listening must close quietly (ok = true, zero Phase::Error)"
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("keep-on-idle-timeout"),
+            "idle timeout must preserve ResumeToken for follow-up wakes"
+        );
+        let traces = controller.runtime().ctx.traces.recent(5);
+        assert!(
+            traces
+                .iter()
+                .any(|t| t.status == "idle_timeout" && t.error_kind.is_none()),
+            "expected idle_timeout trace with no error_kind; traces={traces:?}"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn mid_thinking_next_event_timeout_still_surfaces_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ResumeToken("drop-on-stall-timeout".into()));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What is the weather?".into(),
+        )));
+        session.push_err("tungstenite next_event timed out");
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::QuackVoiceDone { ok }) = core_rx.try_recv() {
+                done = Some(ok);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            done,
+            Some(false),
+            "timeout while model is actively thinking must still surface error (ok = false)"
+        );
+        assert!(
+            controller.runtime().ctx.sessions.resume_token().is_none(),
+            "error timeout must clear ResumeToken"
+        );
+        let traces = controller.runtime().ctx.traces.recent(5);
+        assert!(
+            traces
+                .iter()
+                .any(|t| t.status == "error" && t.error_kind.as_deref() == Some("timeout")),
+            "expected error trace with timeout error_kind; traces={traces:?}"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn local_barge_in_flushes_audio_suppresses_stale_reply_and_keeps_session_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::OutputTranscript("Counting slowly one two three...".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 24_000 * 2]));
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        // Wait for Speaking to begin.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                saw_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_speaking, "expected initial QuackVoiceSpeaking");
+
+        // Trigger instant local barge-in flush.
+        handle.local_barge_in(&controller);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !session.is_closed(),
+            "local_barge_in must keep the live WebSocket open"
+        );
+
+        // Trailing AudioPcm24k from the interrupted old reply must be dropped silently.
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![99u8; 9_600]));
+        std::thread::sleep(Duration::from_millis(60));
+        while let Ok(ev) = core_rx.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::QuackVoiceSpeaking),
+                "stale trailing audio after local_barge_in must not re-enter Speaking"
+            );
+        }
+
+        // Server Interrupted arrives, followed by a fresh answer on the same socket.
+        session.push_ok(VoiceEvent::Interrupted);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_interrupted = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceInterrupted)) {
+                saw_interrupted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_interrupted, "expected QuackVoiceInterrupted");
+
+        session.push_ok(VoiceEvent::OutputTranscript("Okay, timer set!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_new_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                saw_new_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_new_speaking,
+            "fresh reply after local_barge_in + Interrupted must speak cleanly"
+        );
+
+        handle.cancel(&controller);
     }
 }

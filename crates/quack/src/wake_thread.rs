@@ -19,6 +19,73 @@ use crate::core::{CoreEvent, MicControl, MicMode};
 
 /// Frames of audio from before a detection sent with the utterance (8 x 20 ms).
 const PRE_ROLL_FRAMES: usize = 8;
+/// Start-of-sound grace window before arming local neural-VAD barge-in during `MediaPlaying`
+/// so WebRTC AEC3 settles on speaker onset transients (matches `FollowupPolicy::media_barge_in_grace`).
+const MEDIA_BARGE_IN_GRACE_MS: u32 = 450;
+/// Pre-roll frames buffered during `MediaPlaying` VAD confirmation (16 x 20 ms = 320 ms) so
+/// the user's interrupting opening words reach Gemini Live cleanly once `LocalBargeIn` fires.
+const MEDIA_BARGE_IN_PREROLL_FRAMES: usize = 16;
+
+struct MediaBargeInGuard {
+    vad: audio::NeuralVad,
+    armed: bool,
+    elapsed_ms: u32,
+    fired: bool,
+    preroll: VecDeque<CaptureFrame>,
+}
+
+impl MediaBargeInGuard {
+    fn new() -> Self {
+        Self {
+            vad: audio::NeuralVad::new(audio::VadConfig::for_media_barge_in()),
+            armed: false,
+            elapsed_ms: 0,
+            fired: false,
+            preroll: VecDeque::with_capacity(MEDIA_BARGE_IN_PREROLL_FRAMES + 1),
+        }
+    }
+
+    fn disarm(&mut self) {
+        if self.armed {
+            self.vad.reset();
+            self.preroll.clear();
+        }
+        self.armed = false;
+        self.elapsed_ms = 0;
+        self.fired = false;
+    }
+
+    /// Evaluates one post-AEC3 capture frame while `MicMode::Wake && mic.local_barge_in_enabled()`.
+    fn feed(&mut self, frame: &CaptureFrame) -> Option<(f32, u32, Vec<CaptureFrame>)> {
+        if !self.armed {
+            self.vad.reset();
+            self.preroll.clear();
+            self.armed = true;
+            self.elapsed_ms = 0;
+            self.fired = false;
+        }
+        if self.fired {
+            return None;
+        }
+        let frame_ms = (frame.samples.len() as u64 * 1000 / audio::CAPTURE_RATE as u64) as u32;
+        self.elapsed_ms = self.elapsed_ms.saturating_add(frame_ms);
+        if self.elapsed_ms <= MEDIA_BARGE_IN_GRACE_MS {
+            return None;
+        }
+        self.preroll.push_back(frame.clone());
+        while self.preroll.len() > MEDIA_BARGE_IN_PREROLL_FRAMES {
+            self.preroll.pop_front();
+        }
+        let update = self.vad.feed(&frame.samples);
+        if update.barge_in_triggered {
+            self.fired = true;
+            let preroll: Vec<CaptureFrame> = self.preroll.drain(..).collect();
+            self.vad.reset();
+            return Some((update.peak_prob, update.sustained_speech_ms, preroll));
+        }
+        None
+    }
+}
 
 /// Legacy single-detector wake thread (preserved for stock Alfred mode & legacy integration tests).
 pub fn spawn(
@@ -34,6 +101,7 @@ pub fn spawn(
         .spawn(move || {
             let mut last_stats = Instant::now();
             let mut stop_was_on = false;
+            let mut barge_in = MediaBargeInGuard::new();
             let mut last_sensitivity: Option<crate::settings::WakeSensitivity> = None;
             // The last frames heard by the detector: sent after a detection, so the phrase keeps
             // a first word said without a pause (the detector fires a little after "Alfred").
@@ -95,6 +163,7 @@ pub fn spawn(
                 // any of them stops.
                 let stop_on = mic.stop_listening() && mic.mode() == MicMode::Wake;
                 let mut gone = false;
+                let mut stop_fired = false;
                 if stop_on {
                     for s in &mut stop_detectors {
                         if !stop_was_on {
@@ -102,6 +171,7 @@ pub fn spawn(
                         }
                         match s.feed(&frame.samples) {
                             Ok(Some(det)) => {
+                                stop_fired = true;
                                 if core.send(CoreEvent::StopWord(det)).is_err() {
                                     gone = true;
                                 }
@@ -115,6 +185,45 @@ pub fn spawn(
                     break;
                 }
                 stop_was_on = stop_on;
+                if stop_fired {
+                    barge_in.disarm();
+                } else if mic.local_barge_in_enabled() && mic.mode() == MicMode::Wake {
+                    if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
+                        mic.set_local_barge_in(false);
+                        mic.set(MicMode::Stream);
+                        if let Some(d) = &mut detector {
+                            d.reset();
+                        }
+                        recent.clear();
+                        if core
+                            .send(CoreEvent::LocalBargeIn {
+                                peak_prob,
+                                sustained_ms,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        for f in preroll {
+                            if core
+                                .send(CoreEvent::MicFrame {
+                                    frame: f,
+                                    wake_preroll: false,
+                                })
+                                .is_err()
+                            {
+                                gone = true;
+                                break;
+                            }
+                        }
+                        if gone {
+                            break;
+                        }
+                        continue;
+                    }
+                } else {
+                    barge_in.disarm();
+                }
                 match mic.mode() {
                     MicMode::Wake => {
                         let Some(d) = &mut detector else { continue };
@@ -187,6 +296,7 @@ pub fn spawn_manager(
         .spawn(move || {
             let mut last_stats = Instant::now();
             let mut stop_was_on = false;
+            let mut barge_in = MediaBargeInGuard::new();
             let mut pre_roll_limit = manager
                 .as_ref()
                 .map_or(PRE_ROLL_FRAMES, wakeword::WakeManager::recommended_pre_roll_frames);
@@ -307,11 +417,49 @@ pub fn spawn_manager(
                 stop_was_on = stop_on;
 
                 if stop_fired {
+                    barge_in.disarm();
                     if let Some(m) = &mut manager {
                         m.reset();
                     }
                     recent.clear();
                 } else {
+                    if mic.local_barge_in_enabled() && mic.mode() == MicMode::Wake {
+                        if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
+                            mic.set_local_barge_in(false);
+                            mic.set(MicMode::Stream);
+                            if let Some(m) = &mut manager {
+                                m.reset();
+                            }
+                            recent.clear();
+                            if core
+                                .send(CoreEvent::LocalBargeIn {
+                                    peak_prob,
+                                    sustained_ms,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            for f in preroll {
+                                if core
+                                    .send(CoreEvent::MicFrame {
+                                        frame: f,
+                                        wake_preroll: false,
+                                    })
+                                    .is_err()
+                                {
+                                    gone = true;
+                                    break;
+                                }
+                            }
+                            if gone {
+                                break;
+                            }
+                            continue;
+                        }
+                    } else {
+                        barge_in.disarm();
+                    }
                     match mic.mode() {
                         MicMode::Wake => {
                             let Some(m) = &mut manager else { continue };
@@ -370,4 +518,107 @@ pub fn spawn_manager(
             }
             log::debug!("wake word manager thread stopped");
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn load_speech_fixture() -> Vec<i16> {
+        let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        hound::WavReader::open(&wav)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn run_manager_with_pcm(samples: &[i16], local_barge_in: bool) -> (Vec<CoreEvent>, Arc<MicControl>) {
+        let (tx, rx) = mpsc::sync_channel(samples.len() / audio::FRAME_SAMPLES + 2);
+        for (i, chunk) in samples.chunks_exact(audio::FRAME_SAMPLES).enumerate() {
+            tx.send(CaptureFrame {
+                samples: chunk.to_vec().into(),
+                index: i as u64,
+                level: audio::Level::of(chunk),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        mic.set_local_barge_in(local_barge_in);
+        let (core_tx, core_rx) = mpsc::channel();
+        let h = spawn_manager(
+            rx,
+            None,
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&mic),
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap();
+        h.join().unwrap();
+        (core_rx.try_iter().collect(), mic)
+    }
+
+    #[test]
+    fn media_local_barge_in_fires_only_when_armed_and_past_450ms_grace_window() {
+        let speech = load_speech_fixture();
+        // Prepend 500 ms of silence (simulating Sound Pack onset grace window) before speech.
+        let mut after_grace = vec![0i16; 8_000];
+        after_grace.extend_from_slice(&speech);
+
+        // 1. Disarmed (e.g. AEC disabled or idle): zero LocalBargeIn events.
+        let (idle_events, idle_mic) = run_manager_with_pcm(&after_grace, false);
+        assert!(
+            idle_events.is_empty(),
+            "disarmed local_barge_in must never emit events"
+        );
+        assert_eq!(idle_mic.mode(), MicMode::Wake);
+
+        // 2. Armed, speech ONLY during first 440 ms grace window followed by silence: zero LocalBargeIn.
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let mut only_during_grace = speech[active_start..active_start + 7_040].to_vec(); // 440 ms
+        only_during_grace.extend(std::iter::repeat_n(0i16, 16_000));
+        let (grace_events, grace_mic) = run_manager_with_pcm(&only_during_grace, true);
+        assert!(
+            !grace_events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::LocalBargeIn { .. })),
+            "speech solely within 450 ms Sound Pack onset grace must not trigger LocalBargeIn"
+        );
+        assert_eq!(grace_mic.mode(), MicMode::Wake);
+
+        // 3. Armed, sustained speech AFTER 450 ms grace: emits LocalBargeIn, switches mic to
+        //    Stream, disarms local_barge_in, and forwards pre-roll MicFrames right after it.
+        let (events, mic) = run_manager_with_pcm(&after_grace, true);
+        let first_barge_pos = events
+            .iter()
+            .position(|e| matches!(e, CoreEvent::LocalBargeIn { .. }))
+            .expect("expected CoreEvent::LocalBargeIn on sustained speech after grace window");
+        assert_eq!(first_barge_pos, 0, "LocalBargeIn must precede forwarded MicFrames");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::LocalBargeIn { .. }))
+                .count(),
+            1,
+            "LocalBargeIn must fire once"
+        );
+        assert!(
+            events[1..]
+                .iter()
+                .any(|e| matches!(e, CoreEvent::MicFrame { wake_preroll: false, .. })),
+            "expected pre-roll / live MicFrames forwarded right after LocalBargeIn"
+        );
+        assert_eq!(mic.mode(), MicMode::Stream);
+        assert!(!mic.local_barge_in_enabled());
+    }
 }
