@@ -121,9 +121,14 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     );
 
     if runtime.music_configured() {
+        let desc = if runtime.youtube_configured() {
+            "Control Spotify/Apple Music/AirPlay (pause, resume, next, previous, stop, lyrics) or play via linked catalog. Use youtube for YouTube songs/videos."
+        } else {
+            "Use discover for general music requests; play for a named song, artist or playlist; control/lyrics for active AirPlay or Spotify Connect."
+        };
         defs.push(
             ToolDefinition::new("music")
-                .with_description("Use discover for general music requests; play for a named song, artist or playlist.")
+                .with_description(desc)
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -139,7 +144,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("Search, play, or control YouTube videos.")
+                .with_description("Search, play, or control songs and videos on YouTube TV.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {

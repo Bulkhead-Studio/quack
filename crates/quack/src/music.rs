@@ -299,15 +299,23 @@ impl SpotifyConnectSupervisor {
             }
         };
 
+        let provider_id = if cfg.id.is_empty() {
+            "spotify".to_string()
+        } else {
+            cfg.id.clone()
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stdout = child.stdout.take();
         let stop_pcm = Arc::clone(&stop);
+        let music_pcm = Arc::clone(&music);
+        let pcm_provider_id = provider_id.clone();
         let pcm_thread = stdout.map(|mut pipe| {
             thread::Builder::new()
                 .name("spotify-pcm".into())
                 .spawn(move || {
                     let mut buf = [0u8; 4096];
                     let mut active_stream = None;
+                    let mut last_audible = true;
                     while !stop_pcm.load(Ordering::Relaxed) {
                         match pipe.read(&mut buf) {
                             Ok(0) => break,
@@ -315,6 +323,16 @@ impl SpotifyConnectSupervisor {
                                 let stream = active_stream.get_or_insert_with(|| {
                                     player.open_stream(SPOTIFY_PCM)
                                 });
+                                let np = music_pcm.now_playing();
+                                let audible = match np.active_provider_id.as_deref() {
+                                    Some(id) if id == pcm_provider_id => np.playing,
+                                    Some(_) => !(np.playing || np.paused),
+                                    None => true,
+                                };
+                                if audible != last_audible {
+                                    stream.set_gain(if audible { 1.0 } else { 0.0 });
+                                    last_audible = audible;
+                                }
                                 // Always drain the pipe even if muted/ducked so Spotify clients
                                 // never stall and auto-skip tracks.
                                 let _ = stream.push(&buf[..n]);
@@ -326,11 +344,6 @@ impl SpotifyConnectSupervisor {
                 .expect("spawn spotify-pcm")
         });
 
-        let provider_id = if cfg.id.is_empty() {
-            "spotify".to_string()
-        } else {
-            cfg.id.clone()
-        };
         let stop_ev = Arc::clone(&stop);
         let sock_clone = sock_path.clone();
         let event_thread = listener.map(|listener| {

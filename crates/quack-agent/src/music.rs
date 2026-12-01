@@ -1957,6 +1957,22 @@ pub struct ProviderSummary {
     pub accounts: Vec<MusicAccountPublic>,
 }
 
+/// Live external receiver snapshot (e.g. AirPlay 2) reported to `MusicService` without
+/// clobbering any background Spotify/plugin state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalPlaybackSummary {
+    pub provider_id: String,
+    pub provider_kind: MusicProviderKind,
+    pub source_label: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub playing: bool,
+    pub paused: bool,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+}
+
 /// Unified multi-provider music service shared by voice, touch, CLI, MCP, and LAN receivers.
 pub struct MusicService {
     providers: Vec<Arc<dyn MusicProvider>>,
@@ -1964,6 +1980,9 @@ pub struct MusicService {
     default_provider: Mutex<Option<String>>,
     default_account: Mutex<Option<String>>,
     now_playing: Mutex<NowPlayingState>,
+    external_session: Mutex<Option<ExternalPlaybackSummary>>,
+    pending_external_controls: Mutex<Vec<MusicTransportAction>>,
+    pending_lyrics_open: Mutex<Option<bool>>,
     clock: Mutex<PlaybackClock>,
     active_challenge: Mutex<Option<AccountLinkChallenge>>,
 }
@@ -1997,6 +2016,9 @@ impl MusicService {
             default_provider: Mutex::new(config.default_provider.clone()),
             default_account: Mutex::new(config.default_account.clone()),
             now_playing: Mutex::new(NowPlayingState::default()),
+            external_session: Mutex::new(None),
+            pending_external_controls: Mutex::new(Vec::new()),
+            pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
             active_challenge: Mutex::new(None),
         })
@@ -2016,6 +2038,9 @@ impl MusicService {
             default_provider: Mutex::new(default_provider),
             default_account: Mutex::new(default_account),
             now_playing: Mutex::new(NowPlayingState::default()),
+            external_session: Mutex::new(None),
+            pending_external_controls: Mutex::new(Vec::new()),
+            pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
             active_challenge: Mutex::new(None),
         }
@@ -2023,6 +2048,25 @@ impl MusicService {
 
     pub fn accounts(&self) -> &Arc<MusicAccountStore> {
         &self.accounts
+    }
+
+    pub fn set_external_session(&self, session: Option<ExternalPlaybackSummary>) {
+        *self.external_session.lock().unwrap() = session;
+    }
+
+    pub fn take_pending_external_controls(&self) -> Vec<MusicTransportAction> {
+        std::mem::take(&mut *self.pending_external_controls.lock().unwrap())
+    }
+
+    pub fn take_pending_lyrics_open(&self) -> Option<bool> {
+        self.pending_lyrics_open.lock().unwrap().take()
+    }
+
+    pub fn has_catalog_provider(&self) -> bool {
+        self.providers.iter().any(|p| {
+            let account = self.accounts.active_for(p.id());
+            p.has_usable_backend(account.as_ref())
+        })
     }
 
     /// True ONLY when at least one enabled provider has a real usable voice backend
@@ -2035,10 +2079,10 @@ impl MusicService {
                 return true;
             }
         }
-        self.providers.iter().any(|p| {
-            let account = self.accounts.active_for(p.id());
-            p.has_usable_backend(account.as_ref())
-        })
+        if self.external_session.lock().unwrap().is_some() {
+            return true;
+        }
+        self.has_catalog_provider()
     }
 
     pub fn default_provider_id(&self) -> Option<String> {
@@ -2119,10 +2163,20 @@ impl MusicService {
         let provider = match explicit_provider.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => self.find_provider(p)?,
             None => {
-                let default_id = self
-                    .default_provider_id()
-                    .ok_or(MusicError::NoProviders)?;
-                self.find_provider(&default_id)?
+                let explicit_default = self.default_provider.lock().unwrap().clone();
+                if let Some(ref raw) = explicit_default {
+                    self.find_provider(raw)?
+                } else if let Some(usable) = self.providers.iter().find(|p| {
+                    let acc = self.accounts.active_for(p.id());
+                    p.has_usable_backend(acc.as_ref())
+                }) {
+                    Arc::clone(usable)
+                } else {
+                    let default_id = self
+                        .default_provider_id()
+                        .ok_or(MusicError::NoProviders)?;
+                    self.find_provider(&default_id)?
+                }
             }
         };
         let account = if let Some(acc_q) = explicit_account.map(str::trim).filter(|s| !s.is_empty())
@@ -2270,9 +2324,66 @@ impl MusicService {
         action: MusicTransportAction,
         explicit_provider: Option<&str>,
     ) -> Result<NowPlayingState, MusicError> {
+        let local_active = {
+            let state = self.now_playing.lock().unwrap();
+            state.playing || state.paused
+        };
+        if !local_active {
+            let mut ext_guard = self.external_session.lock().unwrap();
+            if let Some(ext) = ext_guard.as_mut() {
+                let matches_explicit = explicit_provider
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|p| {
+                        p.eq_ignore_ascii_case(&ext.provider_id)
+                            || MusicProviderKind::from_alias(p) == Some(ext.provider_kind)
+                    });
+                if matches_explicit {
+                    self.pending_external_controls.lock().unwrap().push(action);
+                    match action {
+                        MusicTransportAction::Play => {
+                            ext.playing = true;
+                            ext.paused = false;
+                        }
+                        MusicTransportAction::Pause => {
+                            ext.playing = false;
+                            ext.paused = true;
+                        }
+                        MusicTransportAction::Toggle => {
+                            ext.playing = !ext.playing;
+                            ext.paused = !ext.playing;
+                        }
+                        MusicTransportAction::Stop => {
+                            let lyrics_visible = self.now_playing.lock().unwrap().lyrics_visible;
+                            *ext_guard = None;
+                            let mut idle = NowPlayingState::default();
+                            idle.lyrics_visible = lyrics_visible;
+                            return Ok(idle);
+                        }
+                        MusicTransportAction::Seek { position_ms } => {
+                            ext.position_ms = position_ms;
+                        }
+                        MusicTransportAction::Next | MusicTransportAction::Previous => {
+                            ext.position_ms = 0;
+                        }
+                    }
+                    let lyrics_visible = self.now_playing.lock().unwrap().lyrics_visible;
+                    return Ok(external_summary_to_state(ext, lyrics_visible));
+                }
+            }
+        }
+
         let active_id = explicit_provider
             .map(String::from)
             .or_else(|| self.now_playing.lock().unwrap().active_provider_id.clone());
+        if !local_active && explicit_provider.is_none() {
+            if action == MusicTransportAction::Stop {
+                return Ok(self.now_playing());
+            }
+            return Err(MusicError::Unavailable(
+                "No active music playback to control".into(),
+            ));
+        }
         if let Some(ref pid) = active_id
             && let Ok(provider) = self.find_provider(pid)
         {
@@ -2391,37 +2502,75 @@ impl MusicService {
     }
 
     fn stop_local_for(&self, provider: Option<&str>) -> bool {
+        let mut was_external = false;
+        if provider.is_none()
+            && self.external_session.lock().unwrap().take().is_some()
+        {
+            self.pending_external_controls
+                .lock()
+                .unwrap()
+                .push(MusicTransportAction::Stop);
+            was_external = true;
+        }
         let mut state = self.now_playing.lock().unwrap();
         if provider.is_some() && state.active_provider_id.as_deref() != provider {
-            return false;
+            return was_external;
         }
         let was_playing = state.playing || state.paused;
         state.playing = false;
         state.paused = false;
         state.position_ms = 0;
         *self.clock.lock().unwrap() = PlaybackClock::default();
-        was_playing
+        was_playing || was_external
     }
 
     pub fn set_lyrics_visible(&self, visible: bool) -> NowPlayingState {
         let mut state = self.now_playing.lock().unwrap();
         state.lyrics_visible = visible;
-        state.clone()
+        *self.pending_lyrics_open.lock().unwrap() = Some(visible);
+        let mut snap = state.clone();
+        drop(state);
+        if !(snap.playing || snap.paused)
+            && let Some(ext) = self.external_session.lock().unwrap().as_ref()
+        {
+            snap = external_summary_to_state(ext, visible);
+        }
+        snap
     }
 
     pub fn toggle_lyrics(&self) -> NowPlayingState {
         let mut state = self.now_playing.lock().unwrap();
         state.lyrics_visible = !state.lyrics_visible;
-        state.clone()
+        let visible = state.lyrics_visible;
+        *self.pending_lyrics_open.lock().unwrap() = Some(visible);
+        let mut snap = state.clone();
+        drop(state);
+        if !(snap.playing || snap.paused)
+            && let Some(ext) = self.external_session.lock().unwrap().as_ref()
+        {
+            snap = external_summary_to_state(ext, visible);
+        }
+        snap
     }
 
     pub fn now_playing(&self) -> NowPlayingState {
         let state = self.now_playing.lock().unwrap();
-        let mut snapshot = state.clone();
-        if snapshot.playing {
-            snapshot.position_ms = self.clock.lock().unwrap().current_pos_ms(Instant::now());
+        if state.playing || state.paused {
+            let mut snapshot = state.clone();
+            if snapshot.playing {
+                snapshot.position_ms = self.clock.lock().unwrap().current_pos_ms(Instant::now());
+            }
+            return snapshot;
         }
-        snapshot
+        let lyrics_visible = state.lyrics_visible;
+        drop(state);
+        if let Some(ext) = self.external_session.lock().unwrap().as_ref() {
+            return external_summary_to_state(ext, lyrics_visible);
+        }
+        NowPlayingState {
+            lyrics_visible,
+            ..NowPlayingState::default()
+        }
     }
 
     /// Ingest live track and timeline updates from a music receiver.
@@ -2489,6 +2638,33 @@ impl MusicService {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn external_summary_to_state(
+    ext: &ExternalPlaybackSummary,
+    lyrics_visible: bool,
+) -> NowPlayingState {
+    NowPlayingState {
+        active_provider_id: Some(ext.provider_id.clone()),
+        provider_kind: Some(ext.provider_kind),
+        source_label: ext.source_label.clone(),
+        active_account_name: None,
+        title: ext.title.clone(),
+        artist: ext.artist.clone(),
+        album: ext.album.clone(),
+        cover_url: None,
+        track_id: None,
+        playing: ext.playing,
+        paused: ext.paused,
+        position_ms: ext.position_ms,
+        duration_ms: ext.duration_ms,
+        lyrics_visible,
+        clock_confidence: if ext.duration_ms.is_some() {
+            ClockConfidence::Exact
+        } else {
+            ClockConfidence::Unsynced
+        },
+    }
+}
 
 fn encode_form_pairs(pairs: &[(&str, &str)]) -> String {
     let mut url = reqwest::Url::parse("https://localhost/").expect("valid base url");
@@ -3089,5 +3265,69 @@ mod tests {
             })
             .unwrap();
         assert!(svc.is_voice_configured());
+    }
+
+    #[tokio::test]
+    async fn active_airplay_and_spotify_connect_sessions_support_transport_without_catalog_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig::default();
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        assert!(!svc.is_voice_configured());
+
+        // Idle pause returns explicit error rather than silently succeeding.
+        assert!(svc.control(MusicTransportAction::Pause, None).await.is_err());
+
+        // Active AirPlay session enables voice control & queues external DACP controls.
+        svc.set_external_session(Some(ExternalPlaybackSummary {
+            provider_id: "apple_music".into(),
+            provider_kind: MusicProviderKind::AppleMusic,
+            source_label: "AirPlay · iPhone".into(),
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            album: Some("Hurry Up, We're Dreaming".into()),
+            playing: true,
+            paused: false,
+            position_ms: 12_000,
+            duration_ms: Some(243_000),
+        }));
+        assert!(svc.is_voice_configured());
+        let paused = svc.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert!(paused.paused);
+        assert!(!paused.playing);
+        let lyr = svc.set_lyrics_visible(true);
+        assert!(lyr.lyrics_visible);
+        assert_eq!(lyr.title, "Midnight City");
+        assert_eq!(svc.take_pending_lyrics_open(), Some(true));
+        let stopped = svc.control(MusicTransportAction::Stop, None).await.unwrap();
+        assert!(!stopped.playing && !stopped.paused);
+        assert_eq!(
+            svc.take_pending_external_controls(),
+            vec![MusicTransportAction::Pause, MusicTransportAction::Stop]
+        );
+        assert!(!svc.is_voice_configured());
+
+        // Active Spotify Connect (librespot) session without Web API token can be controlled cleanly.
+        svc.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Starlight",
+            "Muse",
+            None,
+            None,
+            true,
+            5_000,
+            Some(240_000),
+            100,
+            ClockConfidence::Exact,
+            Some("family"),
+        );
+        assert!(svc.is_voice_configured());
+        let sp_paused = svc.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert!(sp_paused.paused);
+        let sp_resumed = svc.control(MusicTransportAction::Play, None).await.unwrap();
+        assert!(sp_resumed.playing);
+        assert!(svc.stop_local());
+        assert!(!svc.now_playing().playing);
     }
 }

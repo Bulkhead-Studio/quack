@@ -182,6 +182,7 @@ pub struct NowPlaying {
     pub cover_at: Option<Instant>,
     pub playing: bool,
     audio_started: bool,
+    audio_latency_ms: u64,
     timeline: Option<TrackTimeline>,
     progress_track: Option<u32>,
     metadata_progress_track: Option<u32>,
@@ -221,7 +222,8 @@ impl NowPlaying {
         } else {
             0
         };
-        Some((timeline.position_ms + elapsed_ms).min(timeline.duration_ms))
+        let raw = (timeline.position_ms + elapsed_ms).min(timeline.duration_ms);
+        Some(raw.saturating_sub(self.audio_latency_ms))
     }
 
     pub fn set_playing(&mut self, playing: bool) {
@@ -901,6 +903,7 @@ impl Music {
             let s = self.0.player.open_stream(PCM);
             s.set_gain(if st.ducked { self.0.cfg.duck } else { 1.0 });
             log::info!(event = "airplay_audio", state = "start"; "AirPlay: audio");
+            st.now.audio_latency_ms = s.queued().as_millis() as u64;
             st.stream = Some(s);
             st.opened = Some(now);
             st.session = true;
@@ -925,6 +928,11 @@ impl Music {
         }
         if let Some(s) = &st.stream {
             let _ = s.push(data);
+            let queued_ms = s.queued().as_millis() as u64;
+            if queued_ms.abs_diff(st.now.audio_latency_ms) >= 50 {
+                st.now.audio_latency_ms = queued_ms;
+                (self.0.events)(MusicEvent::Now(st.now.clone()));
+            }
         }
         // The spectrum is off on the music page: not measured.
         if SPECTRUM && let Some((b, p)) = st.spectrum.feed(data, now) {
@@ -937,6 +945,7 @@ impl Music {
         let mut st = lock(&self.0.state);
         if let Some(s) = st.stream.take() {
             s.finish();
+            st.now.audio_latency_ms = 0;
             if SPECTRUM {
                 let (b, p) = st.spectrum.silence();
                 (self.0.events)(MusicEvent::Spectrum(b, p));
@@ -955,6 +964,7 @@ impl Music {
         let mut st = lock(&self.0.state);
         if let Some(s) = st.stream.take() {
             s.abort();
+            st.now.audio_latency_ms = 0;
             log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
             if st.session && st.now.playing {
                 st.now.set_playing(false);
@@ -1076,6 +1086,12 @@ impl Music {
             ev => {
                 let mut st = lock(&self.0.state);
                 st.session = true;
+                if matches!(ev, Event::Progress { .. }) {
+                    st.now.audio_latency_ms = st
+                        .stream
+                        .as_ref()
+                        .map_or(0, |s| s.queued().as_millis() as u64);
+                }
                 if let Some(out) = apply(&mut st.now, &ev) {
                     (self.0.events)(out);
                 }
@@ -1753,6 +1769,15 @@ mod tests {
         assert_eq!(parse_event("@hc progress 1 2 3"), Some(progress(1, 2, 3)));
         assert_eq!(parse_event("@hc progress 1 3 2"), None);
         assert_eq!(parse_event("@hc progress 1 0 0"), None);
+
+        // Compensating MixBus audio_latency_ms subtracts queued latency cleanly without underflow.
+        now.audio_latency_ms = 220;
+        apply(&mut now, &progress(300, 44_100, 441_000));
+        let anchor = now.timeline.as_ref().unwrap().anchored_at;
+        assert_eq!(now.position_at(anchor), Some(780));
+        apply(&mut now, &progress(300, 4_410, 441_000));
+        let anchor = now.timeline.as_ref().unwrap().anchored_at;
+        assert_eq!(now.position_at(anchor), Some(0));
     }
 
     #[test]

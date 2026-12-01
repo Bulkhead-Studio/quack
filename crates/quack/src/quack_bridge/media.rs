@@ -32,6 +32,30 @@ struct MusicSnapshot {
 
 impl QuackApplianceController {
     pub(crate) fn set_airplay_music(&self, music: Option<crate::airplay::NowPlaying>) {
+        let ext = music
+            .as_ref()
+            .filter(|session| session.is_audio_session())
+            .map(|session| quack_agent::music::ExternalPlaybackSummary {
+                provider_id: "apple_music".into(),
+                provider_kind: quack_agent::music::MusicProviderKind::AppleMusic,
+                source_label: if session.source.is_empty() {
+                    "AirPlay".into()
+                } else {
+                    format!("AirPlay · {}", session.source)
+                },
+                title: if session.title.is_empty() {
+                    "Now Playing".into()
+                } else {
+                    session.title.clone()
+                },
+                artist: session.artist.clone(),
+                album: (!session.album.is_empty()).then(|| session.album.clone()),
+                playing: session.playing,
+                paused: !session.playing,
+                position_ms: session.position_ms().unwrap_or(0),
+                duration_ms: session.duration_ms(),
+            });
+        self.runtime.ctx.music.set_external_session(ext);
         *self.airplay_music.lock().unwrap() = music;
         self.mark_ui_dirty();
     }
@@ -153,8 +177,83 @@ impl QuackUiDriver {
         }
     }
 
+    fn spawn_strict_lyrics_fetch(&mut self, track: &LyricsTrack, duration_secs: Option<u64>) {
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let album = track.album.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.music_lyrics_rx = Some(rx);
+        let dirty = self.controller.ui_dirty.clone();
+        self.controller.tokio_rt.spawn(async move {
+            let query = quack_agent::lyrics::LyricsQuery {
+                artist: &artist,
+                title: &title,
+                album: (!album.is_empty()).then_some(album.as_str()),
+                duration_secs,
+            };
+            let lyrics = quack_agent::lyrics::fetch_strict_synced_lyrics_for(None, &query)
+                .await
+                .ok()
+                .flatten();
+            if tx.send(lyrics).is_ok() {
+                dirty.mark();
+            }
+        });
+    }
+
     pub(super) fn project_music(&mut self, screen: &impl Screen) {
         use quack_agent::music::MusicProviderKind;
+        let pending_controls = self
+            .controller
+            .runtime
+            .ctx
+            .music
+            .take_pending_external_controls();
+        if !pending_controls.is_empty() {
+            let mut ap_playing = self
+                .controller
+                .airplay_music
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.playing);
+            for action in pending_controls {
+                let mapped = match action {
+                    quack_agent::music::MusicTransportAction::Pause => {
+                        if ap_playing {
+                            ap_playing = false;
+                            Some(quack_agent::music::MusicTransportAction::Toggle)
+                        } else {
+                            None
+                        }
+                    }
+                    quack_agent::music::MusicTransportAction::Play => {
+                        if !ap_playing {
+                            ap_playing = true;
+                            Some(quack_agent::music::MusicTransportAction::Toggle)
+                        } else {
+                            None
+                        }
+                    }
+                    quack_agent::music::MusicTransportAction::Toggle => {
+                        ap_playing = !ap_playing;
+                        Some(quack_agent::music::MusicTransportAction::Toggle)
+                    }
+                    other @ (quack_agent::music::MusicTransportAction::Next
+                    | quack_agent::music::MusicTransportAction::Previous
+                    | quack_agent::music::MusicTransportAction::Stop) => Some(other),
+                    quack_agent::music::MusicTransportAction::Seek { .. } => None,
+                };
+                if let Some(mapped) = mapped {
+                    let _ = self.core_tx.send(CoreEvent::Ui(
+                        crate::core::UiEvent::MusicTransport {
+                            target: "airplay".into(),
+                            action: mapped,
+                        },
+                    ));
+                }
+            }
+        }
         let airplay = self.controller.airplay_music.lock().unwrap().clone();
         let provider = self.controller.runtime.ctx.music.now_playing();
         let state = if let Some(airplay) =
@@ -270,6 +369,7 @@ impl QuackUiDriver {
                 self.music_cover_rx = None;
                 self.music_cover_dirty = false;
                 self.last_lyrics_track = None;
+                self.last_lyrics_duration_secs = None;
                 self.music_lyrics_rx = None;
                 *self.controller.active_lyrics.lock().unwrap() = None;
                 screen.set_music(None);
@@ -281,35 +381,38 @@ impl QuackUiDriver {
             return;
         };
         self.quack_music_active = true;
+        if let Some(open) = self.controller.runtime.ctx.music.take_pending_lyrics_open() {
+            screen.set_music_lyrics_open(open);
+        }
         if self.last_lyrics_track != lyrics_track {
             self.music_lyrics_rx = None;
             *self.controller.active_lyrics.lock().unwrap() = None;
-            self.last_lyrics_track = lyrics_track;
-            if let Some(LyricsTrack {
-                title,
-                artist,
-                album,
-                ..
-            }) = self.last_lyrics_track.clone()
-            {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.music_lyrics_rx = Some(rx);
-                let dirty = self.controller.ui_dirty.clone();
-                self.controller.tokio_rt.spawn(async move {
-                    let query = quack_agent::lyrics::LyricsQuery {
-                        artist: &artist,
-                        title: &title,
-                        album: (!album.is_empty()).then_some(album.as_str()),
-                        duration_secs,
-                    };
-                    let lyrics = quack_agent::lyrics::fetch_synced_lyrics_for(None, &query)
-                        .await
-                        .ok()
-                        .flatten();
-                    if tx.send(lyrics).is_ok() {
-                        dirty.mark();
-                    }
-                });
+            self.last_lyrics_track = lyrics_track.clone();
+            self.last_lyrics_duration_secs = duration_secs;
+            if let Some(ref track) = lyrics_track {
+                self.spawn_strict_lyrics_fetch(track, duration_secs);
+            }
+        } else if self.last_lyrics_duration_secs.is_none()
+            && let Some(d) = duration_secs
+            && let Some(ref track) = lyrics_track
+        {
+            self.last_lyrics_duration_secs = Some(d);
+            let needs_refetch = {
+                let mut current = self.controller.active_lyrics.lock().unwrap();
+                match current.as_ref() {
+                    None => true,
+                    Some(active) => match active.lyrics.duration_secs {
+                        Some(lyr_dur) if (lyr_dur as i64 - d as i64).abs() > 8 => {
+                            *current = None;
+                            true
+                        }
+                        None => true,
+                        Some(_) => false,
+                    },
+                }
+            };
+            if needs_refetch {
+                self.spawn_strict_lyrics_fetch(track, Some(d));
             }
         }
         {
@@ -318,13 +421,24 @@ impl QuackUiDriver {
                 && let Ok(lyrics) = rx.try_recv()
             {
                 self.music_lyrics_rx = None;
-                *current = lyrics.map(|lyrics| ActiveLyricsState {
-                    lyrics,
-                    position_ms: position.unwrap_or(0),
-                });
+                *current = match (lyrics, position) {
+                    (Some(lyrics), Some(position_ms)) if lyrics.synced => Some(ActiveLyricsState {
+                        lyrics,
+                        position_ms,
+                    }),
+                    _ => None,
+                };
             }
-            if let (Some(lyrics), Some(position_ms)) = (current.as_mut(), position) {
-                lyrics.position_ms = position_ms;
+            if let Some(position_ms) = position {
+                if let Some(active) = current.as_mut() {
+                    if active.lyrics.synced {
+                        active.position_ms = position_ms;
+                    } else {
+                        *current = None;
+                    }
+                }
+            } else {
+                *current = None;
             }
         }
 
@@ -434,6 +548,36 @@ impl QuackUiDriver {
         }
         let helper_online = youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
             && crate::ui::webview::youtube_available();
+        let launch_rev = youtube.launch_revision();
+        if launch_rev != self.last_youtube_launch_revision {
+            self.last_youtube_launch_revision = launch_rev;
+            let state = youtube.playback_state();
+            if state.status != YouTubeStatus::Idle {
+                if let Some(prev) = self.active_sound_source.take() {
+                    self.player.stop(prev);
+                }
+                let _ = self.controller.runtime.ctx.sounds.stop();
+                self.controller.stop_local_music();
+                if self
+                    .controller
+                    .airplay_music
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.is_audio_session())
+                {
+                    let _ = self.core_tx.send(CoreEvent::Ui(
+                        crate::core::UiEvent::MusicTransport {
+                            target: "airplay".into(),
+                            action: quack_agent::music::MusicTransportAction::Stop,
+                        },
+                    ));
+                }
+            }
+            if helper_online && let Some(url) = state.viewer_url {
+                crate::ui::webview::request_youtube_url(url);
+            }
+        }
         let dial = self.controller.dial.lock().unwrap();
         if let Some(server) = dial.as_ref().filter(|_| !helper_online) {
             server.mark_youtube_stopped();
@@ -837,5 +981,102 @@ duration_ms = 1200
             &runtime,
             &mut last_fp
         ));
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn airplay_lyrics_strict_sync_and_duration_arrival_refetch() {
+        use crate::airplay::{Event, NowPlaying, apply};
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::lyrics::{LyricLine, SyncedLyrics};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        rt_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+
+        // 1. AirPlay starts with Title/Artist before @hc progress (duration_secs = None, position = None).
+        let mut ap = NowPlaying::default();
+        ap.source = "Phone".into();
+        ap.playing = true;
+        apply(&mut ap, &Event::Title("Song One".into()));
+        apply(&mut ap, &Event::Artist("Artist A".into()));
+        controller.set_airplay_music(Some(ap.clone()));
+        driver.project_music(&prepared.screen);
+        assert_eq!(driver.last_lyrics_duration_secs, None);
+        assert!(controller.active_lyrics.lock().unwrap().is_none());
+
+        // Inject unsynced plainLyrics via music_lyrics_rx while position is None -> must be rejected!
+        let (tx_plain, rx_plain) = tokio::sync::oneshot::channel();
+        tx_plain
+            .send(Some(SyncedLyrics {
+                synced: false,
+                duration_secs: None,
+                lines: vec![LyricLine {
+                    at_ms: 0,
+                    text: "Unsynced line".into(),
+                }],
+            }))
+            .unwrap();
+        driver.music_lyrics_rx = Some(rx_plain);
+        driver.project_music(&prepared.screen);
+        assert!(controller.active_lyrics.lock().unwrap().is_none());
+
+        // Even synced lyrics must NOT populate active_lyrics while position is None.
+        let (tx_synced_nopos, rx_synced_nopos) = tokio::sync::oneshot::channel();
+        tx_synced_nopos
+            .send(Some(SyncedLyrics {
+                synced: true,
+                duration_secs: Some(150),
+                lines: vec![LyricLine {
+                    at_ms: 5_000,
+                    text: "Synced line".into(),
+                }],
+            }))
+            .unwrap();
+        driver.music_lyrics_rx = Some(rx_synced_nopos);
+        driver.project_music(&prepared.screen);
+        assert!(controller.active_lyrics.lock().unwrap().is_none());
+
+        // 2. Simulate synced lyrics with mismatched duration (150s) stored once position arrives,
+        //    then @hc progress arrives with 210s -> clears stale mismatched lyrics & re-fetches!
+        *controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
+            lyrics: SyncedLyrics {
+                synced: true,
+                duration_secs: Some(150),
+                lines: vec![LyricLine {
+                    at_ms: 5_000,
+                    text: "Wrong cut".into(),
+                }],
+            },
+            position_ms: 1_000,
+        });
+        apply(
+            &mut ap,
+            &Event::Progress {
+                start: 100,
+                position: 44_100,
+                duration: 210 * 44_100,
+            },
+        );
+        controller.set_airplay_music(Some(ap));
+        driver.project_music(&prepared.screen);
+        assert_eq!(driver.last_lyrics_duration_secs, Some(210));
+        assert!(
+            controller.active_lyrics.lock().unwrap().is_none(),
+            "stale >8s mismatched lyrics must be cleared immediately on duration arrival"
+        );
+        assert!(
+            driver.music_lyrics_rx.is_some(),
+            "duration arrival must trigger a fresh LRCLIB lookup"
+        );
     }
 }

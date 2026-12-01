@@ -1685,7 +1685,7 @@ async fn youtube_invidious_device_flow_and_single_mixer_with_mock_server() {
     assert_eq!(play.output["playback"]["viewer_backend"], "wpe_tv");
     assert_eq!(
         play.output["playback"]["viewer_url"],
-        "https://www.youtube.com/tv#/watch?v=inv12345678"
+        "https://www.youtube.com/tv?v=inv12345678"
     );
 
     // Pause, seek, resume via `youtube.control`.

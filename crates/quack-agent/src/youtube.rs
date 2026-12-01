@@ -12,6 +12,7 @@
 //! - Single-mixer speaker ownership: starting YouTube playback stops any active Sound playback,
 //!   and `media.stop` stops both Sounds and YouTube.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,8 +29,10 @@ pub const DEFAULT_GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/
 pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
 pub const YOUTUBE_TV_URL: &str = "https://www.youtube.com/tv";
+pub const DEFAULT_YOUTUBE_INNERTUBE_BASE_URL: &str = "https://www.youtube.com";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
+pub const MAX_INNERTUBE_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 fn is_valid_youtube_video_id(id: &str) -> bool {
     id.len() == 11
@@ -366,6 +369,301 @@ fn pick_16_9_thumbnail(item: &Value) -> Option<String> {
     best.map(|(_, u)| u)
 }
 
+/// Zero-config YouTube catalog provider querying YouTube's public Innertube `/youtubei/v1/search`
+/// and `/oembed` endpoints with strict video ID validation, 2 MiB bounded JSON reads, and no redirects.
+pub struct HttpYouTubeInnertubeProvider {
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl Default for HttpYouTubeInnertubeProvider {
+    fn default() -> Self {
+        Self::new(DEFAULT_YOUTUBE_INNERTUBE_BASE_URL, None)
+            .expect("default YouTube Innertube client")
+    }
+}
+
+impl HttpYouTubeInnertubeProvider {
+    pub fn new(base_url: impl Into<String>, timeout: Option<Duration>) -> Result<Self, String> {
+        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return Err("YouTube Innertube base_url must start with http:// or https://".into());
+        }
+        ensure_rustls_crypto_provider();
+        let client = reqwest::Client::builder()
+            .timeout(timeout.unwrap_or(DEFAULT_YOUTUBE_HTTP_TIMEOUT))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Mozilla/5.0")
+            .build()
+            .map_err(|e| format!("init youtube innertube client: {e}"))?;
+        Ok(Self { base_url, client })
+    }
+}
+
+#[async_trait]
+impl YouTubeCatalogProvider for HttpYouTubeInnertubeProvider {
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
+        let limit = limit.clamp(1, 20);
+        let url = format!("{}/youtubei/v1/search?prettyPrint=false", self.base_url);
+        let body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250501.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": query
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("youtube innertube search error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("youtube innertube search HTTP {}", resp.status()));
+        }
+        let val =
+            read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube search").await?;
+        let mut out = Vec::with_capacity(limit);
+        let mut seen = HashSet::new();
+        collect_innertube_videos(&val, limit, &mut seen, &mut out);
+        Ok(out)
+    }
+
+    async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+        let clean = video_id.trim();
+        if !is_valid_youtube_video_id(clean) {
+            return Err(format!("invalid video_id '{clean}'"));
+        }
+        let watch_url = format!("https://www.youtube.com/watch?v={clean}");
+        let url = format!("{}/oembed", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .query(&[("url", watch_url.as_str()), ("format", "json")])
+            .send()
+            .await
+            .map_err(|e| format!("youtube oembed error: {}", e.without_url()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::BAD_REQUEST
+        {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("youtube oembed HTTP {}", resp.status()));
+        }
+        let item = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "youtube oembed").await?;
+        let title = sanitize_text(
+            item.get("title").and_then(Value::as_str).unwrap_or("").trim(),
+            160,
+        );
+        if title.trim().is_empty() {
+            return Ok(None);
+        }
+        let channel_raw = sanitize_text(
+            item.get("author_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim(),
+            96,
+        );
+        let channel = if channel_raw.trim().is_empty() {
+            "YouTube".to_string()
+        } else {
+            channel_raw
+        };
+        let thumb_url = item
+            .get("thumbnail_url")
+            .and_then(Value::as_str)
+            .and_then(sanitize_youtube_thumb_url)
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{clean}/hqdefault.jpg"));
+        Ok(Some(YouTubeVideo {
+            video_id: clean.to_string(),
+            title,
+            channel,
+            duration_secs: 0,
+            thumb_url,
+        }))
+    }
+}
+
+fn extract_innertube_text(val: Option<&Value>) -> String {
+    let Some(val) = val else {
+        return String::new();
+    };
+    if let Some(simple) = val.get("simpleText").and_then(Value::as_str) {
+        return simple.to_string();
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        let mut out = String::new();
+        for run in runs {
+            if let Some(t) = run.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn parse_duration_hms_or_ms(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    match parts.as_slice() {
+        [mins, secs] => {
+            let m: u64 = mins.trim().parse().ok()?;
+            let s: u64 = secs.trim().parse().ok()?;
+            if s >= 60 {
+                return None;
+            }
+            Some(m.saturating_mul(60).saturating_add(s))
+        }
+        [hours, mins, secs] => {
+            let h: u64 = hours.trim().parse().ok()?;
+            let m: u64 = mins.trim().parse().ok()?;
+            let s: u64 = secs.trim().parse().ok()?;
+            if m >= 60 || s >= 60 {
+                return None;
+            }
+            Some(
+                h.saturating_mul(3600)
+                    .saturating_add(m.saturating_mul(60))
+                    .saturating_add(s),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn is_live_video_renderer(obj: &Value) -> bool {
+    if obj.get("upcomingEventData").is_some() {
+        return true;
+    }
+    if let Some(badges) = obj.get("badges").and_then(Value::as_array) {
+        for badge in badges {
+            let style = badge
+                .pointer("/metadataBadgeRenderer/style")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let label = badge
+                .pointer("/metadataBadgeRenderer/label")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if style.to_ascii_uppercase().contains("LIVE") || label.eq_ignore_ascii_case("LIVE") {
+                return true;
+            }
+        }
+    }
+    if let Some(overlays) = obj.get("thumbnailOverlays").and_then(Value::as_array) {
+        for overlay in overlays {
+            let style = overlay
+                .pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let text = overlay
+                .pointer("/thumbnailOverlayTimeStatusRenderer/text/simpleText")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if style.eq_ignore_ascii_case("LIVE") || text.trim().eq_ignore_ascii_case("LIVE") {
+                return true;
+            }
+        }
+    }
+    let view_text = extract_innertube_text(obj.get("viewCountText"));
+    if obj.get("lengthText").is_none() && view_text.to_ascii_lowercase().contains("watching") {
+        return true;
+    }
+    false
+}
+
+fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
+    let video_id = obj.get("videoId")?.as_str()?.trim().to_string();
+    if !is_valid_youtube_video_id(&video_id) {
+        return None;
+    }
+    if is_live_video_renderer(obj) {
+        return None;
+    }
+    let title = sanitize_text(extract_innertube_text(obj.get("title")).trim(), 160);
+    if title.trim().is_empty() {
+        return None;
+    }
+    let duration_secs = match obj.get("lengthText") {
+        Some(lt) => {
+            let raw_dur = extract_innertube_text(Some(lt));
+            if raw_dur.trim().eq_ignore_ascii_case("LIVE") {
+                return None;
+            }
+            parse_duration_hms_or_ms(&raw_dur)?
+        }
+        None => return None,
+    };
+    let channel_raw = [
+        obj.get("ownerText"),
+        obj.get("longBylineText"),
+        obj.get("shortBylineText"),
+    ]
+    .into_iter()
+    .map(|v| sanitize_text(extract_innertube_text(v).trim(), 96))
+    .find(|s| !s.trim().is_empty());
+    let channel = channel_raw.unwrap_or_else(|| "YouTube".to_string());
+    let thumb_url = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+    Some(YouTubeVideo {
+        video_id,
+        title,
+        channel,
+        duration_secs,
+        thumb_url,
+    })
+}
+
+fn collect_innertube_videos(
+    val: &Value,
+    limit: usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<YouTubeVideo>,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("videoRenderer")
+                && let Some(video) = parse_innertube_video_renderer(renderer)
+                && seen.insert(video.video_id.clone())
+            {
+                out.push(video);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+            for (k, child) in map {
+                if k == "videoRenderer" {
+                    continue;
+                }
+                collect_innertube_videos(child, limit, seen, out);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_innertube_videos(child, limit, seen, out);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Google OAuth Device Flow / TV-code linking configuration.
 #[derive(Clone)]
 pub struct YouTubeDeviceFlowConfig {
@@ -500,6 +798,7 @@ pub struct YouTubeService {
     provider: Arc<dyn YouTubeCatalogProvider>,
     viewer_backend: YouTubeViewerBackend,
     playback: Mutex<YouTubePlaybackState>,
+    launch_revision: AtomicU64,
     stop_revision: AtomicU64,
     last_results: Mutex<Vec<YouTubeVideo>>,
     device_link: Mutex<DeviceLink>,
@@ -539,6 +838,7 @@ impl YouTubeService {
             provider,
             viewer_backend,
             playback: Mutex::new(initial_pb),
+            launch_revision: AtomicU64::new(0),
             stop_revision: AtomicU64::new(0),
             last_results: Mutex::new(Vec::new()),
             device_link: Mutex::new(DeviceLink {
@@ -587,7 +887,12 @@ impl YouTubeService {
         if pb.status == YouTubeStatus::Idle {
             pb.status = YouTubeStatus::Browsing;
         }
+        self.launch_revision.fetch_add(1, Ordering::Relaxed);
         pb.clone()
+    }
+
+    pub fn launch_revision(&self) -> u64 {
+        self.launch_revision.load(Ordering::Relaxed)
     }
 
     pub fn stop_revision(&self) -> u64 {
@@ -837,7 +1142,7 @@ impl YouTubeService {
 
         let viewer_url = match self.viewer_backend {
             YouTubeViewerBackend::WpeTv | YouTubeViewerBackend::CatTube => {
-                format!("{YOUTUBE_TV_URL}#/watch?v={video_id}")
+                format!("{YOUTUBE_TV_URL}?v={video_id}")
             }
             YouTubeViewerBackend::MpvYtDlp => {
                 format!("https://www.youtube.com/watch?v={video_id}")
@@ -855,6 +1160,7 @@ impl YouTubeService {
             position_secs: 0,
             thumb_url: Some(thumb_url),
         };
+        self.launch_revision.fetch_add(1, Ordering::Relaxed);
         Ok(pb.clone())
     }
 
@@ -1147,5 +1453,145 @@ mod tests {
 
         let fixture = YouTubeService::with_fixture();
         assert!(fixture.is_configured());
+    }
+
+    #[tokio::test]
+    async fn innertube_provider_parses_search_oembed_and_increments_launch_revision() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("POST /youtubei/v1/search") {
+                        assert!(req.contains("User-Agent: Mozilla/5.0") || req.contains("user-agent: Mozilla/5.0"));
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "contents": {
+                                    "twoColumnSearchResultsRenderer": {
+                                        "primaryContents": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "bad",
+                                                                    "title": { "runs": [{ "text": "Invalid ID" }] },
+                                                                    "lengthText": { "simpleText": "1:00" }
+                                                                }
+                                                            },
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "emptyTitle1",
+                                                                    "title": { "runs": [{ "text": "   " }] },
+                                                                    "lengthText": { "simpleText": "2:00" }
+                                                                }
+                                                            },
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "liveStream1",
+                                                                    "title": { "runs": [{ "text": "24/7 Nursery Rhymes Live" }] },
+                                                                    "badges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }]
+                                                                }
+                                                            },
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "e_04-95_M-k",
+                                                                    "title": { "runs": [{ "text": "Wheels on the Bus" }, { "text": " | Kids Songs" }] },
+                                                                    "ownerText": { "runs": [{ "text": "Super Simple Songs" }] },
+                                                                    "lengthText": { "simpleText": "3:48" }
+                                                                }
+                                                            },
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "longVid1234",
+                                                                    "title": { "runs": [{ "text": "Long Nursery Mix" }] },
+                                                                    "longBylineText": { "runs": [{ "text": "Cozy Kids" }] },
+                                                                    "lengthText": { "simpleText": "1:02:03" }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("GET /oembed?") && first.contains("directVid99") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "title": "Direct Watch Video",
+                                "author_name": "Direct Channel",
+                                "thumbnail_url": "https://i.ytimg.com/vi/directVid99/hqdefault.jpg"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = HttpYouTubeInnertubeProvider::new(format!("http://{addr}"), None).unwrap();
+        let yt = YouTubeService::with_backend(Arc::new(provider), YouTubeViewerBackend::WpeTv, None)
+            .unwrap();
+        assert!(yt.is_configured());
+        assert_eq!(yt.launch_revision(), 0);
+
+        let hits = yt.search("Wheels on the Bus", 5).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].video_id, "e_04-95_M-k");
+        assert_eq!(hits[0].title, "Wheels on the Bus | Kids Songs");
+        assert_eq!(hits[0].channel, "Super Simple Songs");
+        assert_eq!(hits[0].duration_secs, 228);
+        assert_eq!(
+            hits[0].thumb_url,
+            "https://i.ytimg.com/vi/e_04-95_M-k/hqdefault.jpg"
+        );
+        assert_eq!(hits[1].video_id, "longVid1234");
+        assert_eq!(hits[1].channel, "Cozy Kids");
+        assert_eq!(hits[1].duration_secs, 3723);
+
+        let opened = yt.open(Some("wheels on the bus"));
+        assert_eq!(yt.launch_revision(), 1);
+        assert_eq!(
+            opened.viewer_url.as_deref(),
+            Some("https://www.youtube.com/tv#/search?q=wheels+on+the+bus")
+        );
+
+        let playing = yt.play(None, Some("Wheels on the Bus")).await.unwrap();
+        assert_eq!(yt.launch_revision(), 2);
+        assert_eq!(playing.video_id.as_deref(), Some("e_04-95_M-k"));
+        assert_eq!(
+            playing.viewer_url.as_deref(),
+            Some("https://www.youtube.com/tv?v=e_04-95_M-k")
+        );
+
+        let direct = yt.play(Some("directVid99"), None).await.unwrap();
+        assert_eq!(yt.launch_revision(), 3);
+        assert_eq!(direct.title.as_deref(), Some("Direct Watch Video"));
+        assert_eq!(direct.channel.as_deref(), Some("Direct Channel"));
+        assert_eq!(
+            direct.viewer_url.as_deref(),
+            Some("https://www.youtube.com/tv?v=directVid99")
+        );
     }
 }

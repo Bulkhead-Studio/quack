@@ -31,7 +31,9 @@ pub struct QuackUiDriver {
     pub(super) camera_wall_open: bool,
     #[cfg(target_os = "linux")]
     pub(super) camera_wall: Option<crate::cameras::CameraWallFeed>,
+    pub(super) last_youtube_launch_revision: u64,
     pub(super) last_youtube_stop_revision: u64,
+    pub(super) last_external_media_playing: bool,
     pub(super) quack_music_active: bool,
     pub(super) last_music_key: Option<(MusicView, bool, String)>,
     pub(super) last_music_artwork: Option<super::media::MusicArtwork>,
@@ -39,6 +41,7 @@ pub struct QuackUiDriver {
     pub(super) music_cover_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     pub(super) music_cover_dirty: bool,
     pub(super) last_lyrics_track: Option<super::media::LyricsTrack>,
+    pub(super) last_lyrics_duration_secs: Option<u64>,
     pub(super) music_lyrics_rx: Option<tokio::sync::oneshot::Receiver<Option<SyncedLyrics>>>,
     pub(super) active_sound_source: Option<SourceId>,
     pub(super) active_sound_in_voice: bool,
@@ -151,7 +154,9 @@ impl QuackUiDriver {
             camera_wall_open: false,
             #[cfg(target_os = "linux")]
             camera_wall: None,
+            last_youtube_launch_revision: 0,
             last_youtube_stop_revision: 0,
+            last_external_media_playing: false,
             quack_music_active: false,
             last_music_key: None,
             last_music_artwork: None,
@@ -159,6 +164,7 @@ impl QuackUiDriver {
             music_cover_rx: None,
             music_cover_dirty: false,
             last_lyrics_track: None,
+            last_lyrics_duration_secs: None,
             music_lyrics_rx: None,
             active_sound_source: None,
             active_sound_in_voice: false,
@@ -389,6 +395,11 @@ impl QuackUiDriver {
             .projected_wake_key
             .as_ref()
             .is_some_and(|(_, _, prev_gen)| *prev_gen != self.controller.wake_reload_generation());
+        let sync_interval = if self.quack_music_active && screen.get_music_lyrics_open() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
         if ready
             || dirty
             || wake_gen_changed
@@ -397,7 +408,7 @@ impl QuackUiDriver {
             || enroll_active
             || self.projected_focus != Some(settings.focus_mode)
             || (revision_changed && !volume_only)
-            || self.last_sync.elapsed() >= Duration::from_millis(250)
+            || self.last_sync.elapsed() >= sync_interval
         {
             self.project(screen);
             self.last_sync = Instant::now();
@@ -510,6 +521,14 @@ impl QuackUiDriver {
         self.prepare_sound();
         self.project_music(screen);
         self.project_youtube(screen);
+        let external_media_playing = (self.quack_music_active && !screen.get_music_paused())
+            || crate::ui::webview::youtube_active();
+        if external_media_playing != self.last_external_media_playing {
+            self.last_external_media_playing = external_media_playing;
+            let _ = self
+                .core_tx
+                .send(CoreEvent::QuackMediaPlaying(external_media_playing));
+        }
         self.controller.project_runtime_to_screen(
             screen,
             self.sound_image

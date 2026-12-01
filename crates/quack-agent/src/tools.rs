@@ -3742,6 +3742,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let query = args.get("query").and_then(Value::as_str);
+                    let _ = c.sounds.stop();
+                    let _ = c.music.stop_local();
                     let playback = c.youtube.open(query);
                     let _ = c.settings.set_active_app("youtube");
                     Ok(json!({
@@ -3810,12 +3812,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let video_id = args.get("video_id").and_then(Value::as_str);
                     let query = args.get("query").and_then(Value::as_str);
-                    let stopped_sound = c.sounds.stop();
                     let playback = c.youtube.play(video_id, query).await.map_err(tool_err)?;
+                    let stopped_sound = c.sounds.stop();
+                    let stopped_music = c.music.stop_local();
                     let _ = c.settings.set_active_app("youtube");
                     Ok(json!({
                         "status": "playing",
                         "stopped_sound": stopped_sound,
+                        "stopped_music": stopped_music,
                         "playback": playback,
                     }))
                 }
@@ -4025,14 +4029,28 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         None
                     };
-                    // Single-mixer handoff: stop active Sounds and YouTube video first.
-                    let _ = c.sounds.stop();
-                    let _ = c.youtube.stop();
-                    let (track, dispatch, now_playing) = c
+                    let (track, dispatch, now_playing) = match c
                         .music
                         .play_with_history(query, provider, account, recent.as_deref())
                         .await
-                        .map_err(|e| tool_err(e.to_string()))?;
+                    {
+                        Ok(res) => res,
+                        Err(
+                            err @ (crate::music::MusicError::AuthRequired(_)
+                            | crate::music::MusicError::Unavailable(_)),
+                        ) => {
+                            let hint = if c.youtube.is_configured() {
+                                "No music catalog account is linked for autonomous music.play. Cast via Spotify Connect or AirPlay on the same Wi-Fi, link a Spotify/music plugin account, or use the youtube tool to play songs/videos on YouTube TV."
+                            } else {
+                                "No music catalog account is linked for autonomous music.play. Cast via Spotify Connect or AirPlay on the same Wi-Fi, or link a Spotify/music plugin account."
+                            };
+                            return Err(tool_err(format!("{err} ({hint})")));
+                        }
+                        Err(err) => return Err(tool_err(err.to_string())),
+                    };
+                    // Single-mixer handoff: stop active Sounds and YouTube video once playback starts.
+                    let _ = c.sounds.stop();
+                    let _ = c.youtube.stop();
                     let _ = c.settings.set_active_app("airplay");
                     Ok(json!({
                         "track": track,

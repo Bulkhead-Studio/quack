@@ -272,6 +272,7 @@ pub fn request_open() {
 
 enum YouTubeRequest {
     Launch(crate::dial::YouTubeLaunchUrl),
+    LaunchUrl(String),
     Open,
     Stop,
 }
@@ -301,6 +302,26 @@ pub fn qa_set_youtube_active(active: bool) {
 
 pub fn request_youtube(url: crate::dial::YouTubeLaunchUrl) {
     *YOUTUBE_REQUESTED.lock().unwrap() = Some(YouTubeRequest::Launch(url));
+}
+
+pub fn request_youtube_url(url: String) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with(quack_agent::youtube::YOUTUBE_TV_URL)
+        || trimmed.chars().any(char::is_control)
+    {
+        log::warn!("rejecting invalid YouTube TV launch URL");
+        return;
+    }
+    let suffix = &trimmed[quack_agent::youtube::YOUTUBE_TV_URL.len()..];
+    if !suffix.is_empty()
+        && !suffix.starts_with('?')
+        && !suffix.starts_with('#')
+        && !suffix.starts_with('/')
+    {
+        log::warn!("rejecting invalid YouTube TV launch URL suffix");
+        return;
+    }
+    *YOUTUBE_REQUESTED.lock().unwrap() = Some(YouTubeRequest::LaunchUrl(trimmed.to_string()));
 }
 
 pub fn request_open_youtube() {
@@ -2221,6 +2242,7 @@ impl<S: Screen> Casa<S> {
         let youtube_request = YOUTUBE_REQUESTED.lock().unwrap().take();
         match youtube_request {
             Some(YouTubeRequest::Launch(url)) => self.launch_youtube(url.into_string()),
+            Some(YouTubeRequest::LaunchUrl(url)) => self.launch_youtube(url),
             Some(YouTubeRequest::Open) => {
                 if self.inner.borrow().youtube {
                     self.open();

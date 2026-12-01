@@ -50,6 +50,8 @@ pub struct LyricWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedLyrics {
     pub synced: bool,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
     pub lines: Vec<LyricLine>,
 }
 
@@ -260,31 +262,129 @@ fn build_plain_lyrics(plain_raw: &str, duration_secs: Option<u64>) -> Option<Syn
         .collect();
     Some(SyncedLyrics {
         synced: false,
+        duration_secs,
         lines,
     })
 }
 
-fn parse_lrclib_record(v: &Value, duration_secs: Option<u64>) -> Option<SyncedLyrics> {
+fn candidate_duration_secs(v: &Value) -> Option<u64> {
+    v.get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| d.round() as u64)
+}
+
+fn synced_duration_matches(v: &Value, want_duration_secs: Option<u64>) -> bool {
+    let Some(want) = want_duration_secs.filter(|&d| d > 0) else {
+        return true;
+    };
+    let Some(cand) = candidate_duration_secs(v) else {
+        return true;
+    };
+    (cand as i64 - want as i64).abs() <= 10
+}
+
+fn parse_lrclib_record(
+    v: &Value,
+    duration_secs: Option<u64>,
+    allow_plain: bool,
+) -> Option<SyncedLyrics> {
     if v.get("instrumental").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
+    let cand_dur = candidate_duration_secs(v).or(duration_secs);
     if let Some(synced_raw) = v.get("syncedLyrics").and_then(Value::as_str) {
         let lines = parse_lrc(synced_raw);
         if !lines.is_empty() {
             return Some(SyncedLyrics {
                 synced: true,
+                duration_secs: cand_dur,
                 lines,
             });
         }
     }
-    if let Some(plain_raw) = v.get("plainLyrics").and_then(Value::as_str) {
-        let dur = duration_secs.or_else(|| {
-            v.get("duration")
-                .and_then(Value::as_f64)
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .map(|d| d.round() as u64)
-        });
-        return build_plain_lyrics(plain_raw, dur);
+    if allow_plain && let Some(plain_raw) = v.get("plainLyrics").and_then(Value::as_str) {
+        return build_plain_lyrics(plain_raw, cand_dur);
+    }
+    None
+}
+
+fn split_raw_artists(raw: &str) -> Vec<String> {
+    // Split multi-artist metadata (e.g. Spotify Connect "Artist A, Artist B", "Artist A & Artist B",
+    // "Artist A feat. Artist B") while preserving individual artist names cleanly.
+    let mut work = raw.to_string();
+    for sep in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " with ",
+        " & ",
+        " / ",
+        ";",
+        ",",
+    ] {
+        // Case-insensitive ASCII delimiter replacement without changing non-ASCII chars.
+        let lower = work.to_ascii_lowercase();
+        if lower.contains(sep) {
+            let mut next = String::with_capacity(work.len());
+            let mut pos = 0;
+            while let Some(rel) = lower[pos..].find(sep) {
+                let abs = pos + rel;
+                next.push_str(&work[pos..abs]);
+                next.push('\n');
+                pos = abs + sep.len();
+            }
+            next.push_str(&work[pos..]);
+            work = next;
+        }
+    }
+    let mut parts = Vec::new();
+    for seg in work.lines() {
+        let trimmed = seg.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|p: &String| p.eq_ignore_ascii_case(trimmed)) {
+            parts.push(trimmed.to_string());
+        }
+    }
+    parts
+}
+
+fn split_normalized_artists(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in split_raw_artists(raw) {
+        let norm = normalize_lyrics_text(&part);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn match_artist_score(want_raw: &str, cand_raw: &str) -> Option<i32> {
+    let want_full = normalize_lyrics_text(want_raw);
+    let cand_full = normalize_lyrics_text(cand_raw);
+    if want_full.is_empty() || cand_full.is_empty() {
+        return None;
+    }
+    if cand_full == want_full {
+        return Some(50);
+    }
+    let want_parts = split_normalized_artists(want_raw);
+    let cand_parts = split_normalized_artists(cand_raw);
+    if let (Some(wp), Some(cp)) = (want_parts.first(), cand_parts.first()) {
+        if wp == cp {
+            return Some(40);
+        }
+        if cand_parts.iter().any(|c| c == wp) || want_parts.iter().any(|w| w == cp) {
+            return Some(35);
+        }
+        if token_overlap_ratio(wp, cp) >= 0.80 {
+            return Some(25);
+        }
+    }
+    if token_overlap_ratio(&want_full, &cand_full) >= 0.80 {
+        return Some(25);
     }
     None
 }
@@ -300,7 +400,11 @@ fn token_overlap_ratio(a: &str, b: &str) -> f32 {
     shared as f32 / denom
 }
 
-fn select_best_search_match(candidates: &[Value], query: &LyricsQuery<'_>) -> Option<SyncedLyrics> {
+fn select_best_search_match(
+    candidates: &[Value],
+    query: &LyricsQuery<'_>,
+    allow_plain: bool,
+) -> Option<SyncedLyrics> {
     let want_artist = normalize_lyrics_text(query.artist);
     let want_title = normalize_lyrics_text(query.title);
     let want_album = query
@@ -320,46 +424,42 @@ fn select_best_search_match(candidates: &[Value], query: &LyricsQuery<'_>) -> Op
         {
             continue;
         }
-        let cand_artist = candidate
+        let raw_cand_artist = candidate
             .get("artistName")
             .and_then(Value::as_str)
-            .map(normalize_lyrics_text)
-            .unwrap_or_default();
+            .unwrap_or("");
         let cand_title = candidate
             .get("trackName")
             .or_else(|| candidate.get("name"))
             .and_then(Value::as_str)
             .map(normalize_lyrics_text)
             .unwrap_or_default();
-        if cand_artist.is_empty() || cand_title.is_empty() {
+        if raw_cand_artist.trim().is_empty() || cand_title.is_empty() {
             continue;
         }
 
-        // Artist must match (exact, substring, or strong token match).
-        let artist_score = if cand_artist == want_artist {
-            50
-        } else if cand_artist.contains(&want_artist) || want_artist.contains(&cand_artist) {
-            35
-        } else if token_overlap_ratio(&want_artist, &cand_artist) >= 0.75 {
-            25
-        } else {
+        // Artist must match via full normalized equality, split primary/multi-artist equality,
+        // or strong token overlap (>= 0.80). Never match loose substrings like "Air" in "Chairlift".
+        let Some(artist_score) = match_artist_score(query.artist, raw_cand_artist) else {
             continue;
         };
 
-        // Title must match closely after punctuation/edition normalization.
+        // Title must match exactly or with >= 0.85 token overlap after punctuation/edition
+        // normalization. Never match loose substrings like "One" in "Someone Like You".
         let title_score = if cand_title == want_title {
             80
-        } else if token_overlap_ratio(&want_title, &cand_title) >= 0.75 {
+        } else if token_overlap_ratio(&want_title, &cand_title) >= 0.85 {
             55
-        } else if cand_title.contains(&want_title) || want_title.contains(&cand_title) {
-            40
         } else {
             continue;
         };
 
-        let Some(lyrics) = parse_lrclib_record(candidate, query.duration_secs) else {
+        let Some(lyrics) = parse_lrclib_record(candidate, query.duration_secs, allow_plain) else {
             continue;
         };
+        if lyrics.synced && !synced_duration_matches(candidate, query.duration_secs) {
+            continue;
+        }
 
         let mut score = artist_score + title_score;
         if lyrics.synced {
@@ -371,27 +471,23 @@ fn select_best_search_match(candidates: &[Value], query: &LyricsQuery<'_>) -> Op
                 .and_then(Value::as_str)
                 .map(normalize_lyrics_text)
                 .unwrap_or_default();
-            if !cand_album.is_empty() && (cand_album == *album || cand_album.contains(album) || album.contains(&cand_album)) {
+            if !cand_album.is_empty()
+                && (cand_album == *album || token_overlap_ratio(&cand_album, album) >= 0.80)
+            {
                 score += 15;
             }
         }
         if let (Some(want_dur), Some(cand_dur)) = (
             query.duration_secs.filter(|&d| d > 0),
-            candidate
-                .get("duration")
-                .and_then(Value::as_f64)
-                .filter(|d| d.is_finite() && *d > 0.0),
+            candidate_duration_secs(candidate),
         ) {
-            let diff = (cand_dur.round() as i64 - want_dur as i64).abs();
+            let diff = (cand_dur as i64 - want_dur as i64).abs();
             if diff <= 3 {
                 score += 40;
             } else if diff <= 10 {
                 score += 20;
             } else if diff <= 20 {
                 score += 5;
-            } else if lyrics.synced && diff > 30 {
-                // Reject synced LRC from a wildly different cut (e.g. radio edit vs album track).
-                continue;
             } else {
                 score -= 25;
             }
@@ -427,6 +523,7 @@ async fn query_lrclib_search(
     base: &str,
     params: &[(&str, &str)],
     query: &LyricsQuery<'_>,
+    allow_plain: bool,
 ) -> Option<SyncedLyrics> {
     let url = format!("{base}/api/search");
     let resp = client.get(&url).query(params).send().await.ok()?;
@@ -435,7 +532,42 @@ async fn query_lrclib_search(
     }
     let list = read_bounded_json(resp, MAX_LYRICS_JSON_BYTES).await?;
     let candidates = list.as_array()?;
-    select_best_search_match(candidates, query)
+    select_best_search_match(candidates, query, allow_plain)
+}
+
+async fn query_lrclib_get(
+    client: &reqwest::Client,
+    base: &str,
+    artist: &str,
+    title: &str,
+    album: Option<&str>,
+    duration_secs: Option<u64>,
+    allow_plain: bool,
+) -> Option<(bool, Option<SyncedLyrics>)> {
+    let mut get_params: Vec<(&str, String)> = vec![
+        ("artist_name", artist.to_string()),
+        ("track_name", title.to_string()),
+    ];
+    if let Some(alb) = album {
+        get_params.push(("album_name", alb.to_string()));
+    }
+    if let Some(dur) = duration_secs {
+        get_params.push(("duration", dur.to_string()));
+    }
+    let get_url = format!("{base}/api/get");
+    let resp = client.get(&get_url).query(&get_params).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v = read_bounded_json(resp, MAX_LYRICS_JSON_BYTES).await?;
+    if v.get("instrumental").and_then(Value::as_bool).unwrap_or(false) {
+        return Some((true, None));
+    }
+    let parsed = parse_lrclib_record(&v, duration_secs, allow_plain)?;
+    if parsed.synced && !synced_duration_matches(&v, duration_secs) {
+        return None;
+    }
+    Some((false, Some(parsed)))
 }
 
 /// Fetch synced (or plain fallback) lyrics from LRCLIB (`base_url` defaults to `https://lrclib.net`).
@@ -457,11 +589,28 @@ pub async fn fetch_synced_lyrics(
     .await
 }
 
+/// Fetch strictly timestamped LRC lyrics (`synced == true` only, never plain-text interpolation).
+/// Used by the live Now Playing UI so unsynced or unverified lyrics never scroll with fake timing.
+pub async fn fetch_strict_synced_lyrics_for(
+    base_url: Option<&str>,
+    query: &LyricsQuery<'_>,
+) -> Result<Option<SyncedLyrics>, String> {
+    fetch_lyrics_inner(base_url, query, false).await
+}
+
 /// Fetch synced (or plain fallback) lyrics using full metadata (`artist`, `title`, optional `album`
 /// and `duration_secs`), falling back from `/api/get` to `/api/search` when needed.
 pub async fn fetch_synced_lyrics_for(
     base_url: Option<&str>,
     query: &LyricsQuery<'_>,
+) -> Result<Option<SyncedLyrics>, String> {
+    fetch_lyrics_inner(base_url, query, true).await
+}
+
+async fn fetch_lyrics_inner(
+    base_url: Option<&str>,
+    query: &LyricsQuery<'_>,
+    allow_plain: bool,
 ) -> Result<Option<SyncedLyrics>, String> {
     let artist = query.artist.trim();
     let title = query.title.trim();
@@ -476,6 +625,11 @@ pub async fn fetch_synced_lyrics_for(
         album,
         duration_secs,
     };
+    let artist_parts = split_raw_artists(artist);
+    let primary_artist = artist_parts
+        .first()
+        .map(String::as_str)
+        .filter(|p| !p.eq_ignore_ascii_case(artist));
 
     ensure_rustls_crypto_provider();
     let client = match reqwest::Client::builder()
@@ -495,30 +649,36 @@ pub async fn fetch_synced_lyrics_for(
         .trim_end_matches('/');
 
     // 1. Exact lookup via /api/get (passing album_name & duration when available).
-    let mut get_params: Vec<(&str, String)> = vec![
-        ("artist_name", artist.to_string()),
-        ("track_name", title.to_string()),
-    ];
-    if let Some(alb) = album {
-        get_params.push(("album_name", alb.to_string()));
-    }
-    if let Some(dur) = duration_secs {
-        get_params.push(("duration", dur.to_string()));
-    }
     let mut plain_fallback: Option<SyncedLyrics> = None;
-    let get_url = format!("{base}/api/get");
-    if let Ok(resp) = client.get(&get_url).query(&get_params).send().await
-        && resp.status().is_success()
-        && let Some(v) = read_bounded_json(resp, MAX_LYRICS_JSON_BYTES).await
+    if let Some((instrumental, parsed)) =
+        query_lrclib_get(&client, base, artist, title, album, duration_secs, allow_plain).await
     {
-        if v.get("instrumental").and_then(Value::as_bool).unwrap_or(false) {
+        if instrumental {
             return Ok(None);
         }
-        if let Some(parsed) = parse_lrclib_record(&v, duration_secs) {
-            if parsed.synced {
-                return Ok(Some(parsed));
+        if let Some(found) = parsed {
+            if found.synced {
+                return Ok(Some(found));
             }
-            plain_fallback = Some(parsed);
+            if allow_plain {
+                plain_fallback = Some(found);
+            }
+        }
+    }
+    if let Some(primary) = primary_artist
+        && let Some((instrumental, parsed)) =
+            query_lrclib_get(&client, base, primary, title, album, duration_secs, allow_plain).await
+    {
+        if instrumental {
+            return Ok(None);
+        }
+        if let Some(found) = parsed {
+            if found.synced {
+                return Ok(Some(found));
+            }
+            if allow_plain && plain_fallback.is_none() {
+                plain_fallback = Some(found);
+            }
         }
     }
 
@@ -528,36 +688,60 @@ pub async fn fetch_synced_lyrics_for(
         base,
         &[("artist_name", artist), ("track_name", title)],
         &normalized_query,
+        allow_plain,
     )
     .await
     {
         if found.synced {
             return Ok(Some(found));
         }
-        if plain_fallback.is_none() {
+        if allow_plain && plain_fallback.is_none() {
+            plain_fallback = Some(found);
+        }
+    }
+    if let Some(primary) = primary_artist
+        && let Some(found) = query_lrclib_search(
+            &client,
+            base,
+            &[("artist_name", primary), ("track_name", title)],
+            &normalized_query,
+            allow_plain,
+        )
+        .await
+    {
+        if found.synced {
+            return Ok(Some(found));
+        }
+        if allow_plain && plain_fallback.is_none() {
             plain_fallback = Some(found);
         }
     }
 
     // 3. Fallback to /api/search?q=... with normalized punctuation/edition title
     //    (e.g. "Wings for Marie, Pt. 1" -> "tool wings for marie pt 1").
-    let norm_artist = normalize_lyrics_text(artist);
+    let norm_artist = normalize_lyrics_text(primary_artist.unwrap_or(artist));
     let norm_title = normalize_lyrics_text(title);
     if !norm_artist.is_empty() && !norm_title.is_empty() {
         let free_q = format!("{norm_artist} {norm_title}");
-        if let Some(found) =
-            query_lrclib_search(&client, base, &[("q", free_q.as_str())], &normalized_query).await
+        if let Some(found) = query_lrclib_search(
+            &client,
+            base,
+            &[("q", free_q.as_str())],
+            &normalized_query,
+            allow_plain,
+        )
+        .await
         {
             if found.synced {
                 return Ok(Some(found));
             }
-            if plain_fallback.is_none() {
+            if allow_plain && plain_fallback.is_none() {
                 plain_fallback = Some(found);
             }
         }
     }
 
-    Ok(plain_fallback)
+    Ok(if allow_plain { plain_fallback } else { None })
 }
 
 #[cfg(test)]
@@ -771,5 +955,229 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn strict_matching_rejects_substrings_and_duration_mismatches_and_matches_multi_artist() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Substring false positives must NEVER match.
+        let one_false = vec![json!({
+            "artistName": "Adele",
+            "trackName": "Someone Like You",
+            "duration": 285.0,
+            "syncedLyrics": "[00:10.00]Never mind I'll find someone like you\n"
+        })];
+        assert!(
+            select_best_search_match(
+                &one_false,
+                &LyricsQuery {
+                    artist: "Adele",
+                    title: "One",
+                    album: None,
+                    duration_secs: None,
+                },
+                false,
+            )
+            .is_none()
+        );
+
+        let air_false = vec![json!({
+            "artistName": "Chairlift",
+            "trackName": "Bruises",
+            "duration": 240.0,
+            "syncedLyrics": "[00:10.00]I tried to do handstands for you\n"
+        })];
+        assert!(
+            select_best_search_match(
+                &air_false,
+                &LyricsQuery {
+                    artist: "Air",
+                    title: "Bruises",
+                    album: None,
+                    duration_secs: None,
+                },
+                false,
+            )
+            .is_none()
+        );
+
+        // 2. Duration mismatch > 10s rejected in /api/search.
+        let wrong_dur = vec![json!({
+            "artistName": "Artist A",
+            "trackName": "Song X",
+            "duration": 200.0,
+            "syncedLyrics": "[00:05.00]Wrong cut\n"
+        })];
+        assert!(
+            select_best_search_match(
+                &wrong_dur,
+                &LyricsQuery {
+                    artist: "Artist A",
+                    title: "Song X",
+                    album: None,
+                    duration_secs: Some(180),
+                },
+                false,
+            )
+            .is_none()
+        );
+
+        // 3. Multi-artist splitting matches primary artist cleanly across comma / & / feat.
+        let multi_cand = vec![json!({
+            "artistName": "Artist A",
+            "trackName": "Collab Track",
+            "duration": 210.0,
+            "syncedLyrics": "[00:04.00]Matched primary\n"
+        })];
+        for multi_artist in [
+            "Artist A, Artist B",
+            "Artist A & Artist B",
+            "Artist A feat. Artist B",
+        ] {
+            let matched = select_best_search_match(
+                &multi_cand,
+                &LyricsQuery {
+                    artist: multi_artist,
+                    title: "Collab Track",
+                    album: None,
+                    duration_secs: Some(212),
+                },
+                false,
+            )
+            .expect("multi-artist should match primary artist");
+            assert!(matched.synced);
+            assert_eq!(matched.duration_secs, Some(210));
+            assert_eq!(matched.lines[0].text, "Matched primary");
+        }
+
+        // 4. Mock server verifying /api/get duration rejection (> 10s), strict lookup skipping plainLyrics,
+        //    and multi-artist primary fallback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /api/get?") {
+                        if first.contains("track_name=BadDuration") {
+                            // /api/get returns wrong duration (120s vs wanted 240s) -> must be rejected!
+                            (
+                                "200 OK",
+                                json!({
+                                    "duration": 120.0,
+                                    "syncedLyrics": "[00:01.00]Wrong cut from get\n"
+                                })
+                                .to_string(),
+                            )
+                        } else if first.contains("track_name=PlainOnly") {
+                            (
+                                "200 OK",
+                                json!({
+                                    "duration": 180.0,
+                                    "syncedLyrics": null,
+                                    "plainLyrics": "Should not appear in strict mode\n"
+                                })
+                                .to_string(),
+                            )
+                        } else if first.contains("artist_name=Artist+A&")
+                            && first.contains("track_name=Collab")
+                        {
+                            (
+                                "200 OK",
+                                json!({
+                                    "duration": 215.0,
+                                    "syncedLyrics": "[00:08.00]Primary artist match\n"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        }
+                    } else if first.starts_with("GET /api/search?")
+                        && first.contains("BadDuration")
+                    {
+                        (
+                            "200 OK",
+                            json!([
+                                {
+                                    "artistName": "Band",
+                                    "trackName": "BadDuration",
+                                    "duration": 120.0,
+                                    "syncedLyrics": "[00:01.00]Still wrong\n"
+                                },
+                                {
+                                    "artistName": "Band",
+                                    "trackName": "BadDuration",
+                                    "duration": 238.0,
+                                    "syncedLyrics": "[00:09.00]Exact cut\n"
+                                }
+                            ])
+                            .to_string(),
+                        )
+                    } else {
+                        ("200 OK", "[]".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // /api/get returned duration 120s for want 240s -> rejected -> fell back to /api/search 238s!
+        let dur_res = fetch_strict_synced_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Band",
+                title: "BadDuration",
+                album: None,
+                duration_secs: Some(240),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(dur_res.duration_secs, Some(238));
+        assert_eq!(dur_res.lines[0].text, "Exact cut");
+
+        // Strict lookup never emits plainLyrics.
+        assert!(
+            fetch_strict_synced_lyrics_for(
+                Some(&base),
+                &LyricsQuery {
+                    artist: "Band",
+                    title: "PlainOnly",
+                    album: None,
+                    duration_secs: Some(180),
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Multi-artist query matches primary artist in LRCLIB.
+        let multi = fetch_strict_synced_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Artist A, Artist B",
+                title: "Collab",
+                album: None,
+                duration_secs: Some(215),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(multi.synced);
+        assert_eq!(multi.duration_secs, Some(215));
+        assert_eq!(multi.lines[0].text, "Primary artist match");
     }
 }

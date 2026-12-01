@@ -321,6 +321,9 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
             None,
         )?);
         YouTubeService::with_backend(provider, viewer_backend, device_flow)?
+    } else if cfg.web.enabled || viewer_backend != YouTubeViewerBackend::WpeTv {
+        let provider = Arc::new(quack_agent::youtube::HttpYouTubeInnertubeProvider::default());
+        YouTubeService::with_backend(provider, viewer_backend, device_flow)?
     } else {
         YouTubeService::unconfigured(viewer_backend, device_flow)?
     };
@@ -388,5 +391,29 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_runtime_config_enables_zero_config_youtube_when_web_or_non_wpe_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars_dir = dir.path().join("characters");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+
+        let mut cfg_default = Config::default();
+        cfg_default.paths.state_dir = dir.path().join("state-default").display().to_string();
+        let rt_default = build_runtime_config(&cfg_default, &chars_dir).unwrap();
+        assert!(!rt_default.youtube_service.unwrap().is_configured());
+
+        let mut cfg_web = Config::default();
+        cfg_web.paths.state_dir = dir.path().join("state-web").display().to_string();
+        cfg_web.web.enabled = true;
+        let rt_web = build_runtime_config(&cfg_web, &chars_dir).unwrap();
+        assert!(rt_web.youtube_service.unwrap().is_configured());
+
+        let mut cfg_mpv = Config::default();
+        cfg_mpv.paths.state_dir = dir.path().join("state-mpv").display().to_string();
+        cfg_mpv.quack.youtube_viewer = "mpv_ytdlp".into();
+        let rt_mpv = build_runtime_config(&cfg_mpv, &chars_dir).unwrap();
+        assert!(rt_mpv.youtube_service.unwrap().is_configured());
     }
 }
