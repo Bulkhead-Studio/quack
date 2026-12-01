@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::SAMPLE_RATE;
 use crate::engine::{WakeEngineKind, WakeModelMeta};
 use crate::rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, WakewordRef, calibrate_against_negatives, score_take_consistency,
+    RPW_DEFAULT_MFCC_SIZE, WakewordRef, calibrate_cluster_thresholds, score_take_consistency,
 };
 
 /// Required takes per speaker voice cluster (sweet spot of Rustpotter's 3..=8 range).
@@ -270,7 +270,11 @@ pub struct QuackWakeSidecar {
     pub created_unix: i64,
 }
 
+/// Current managed sidecar schema version (`2`: real LOO positive + unclamped negative calibration).
+pub const QUACK_WAKE_SIDECAR_VERSION: u32 = 2;
+
 /// Builds and calibrates a [`WakewordRef`] speaker cluster from validated takes.
+/// Returns `(cluster, threshold, pos_median, peak_neg)`.
 pub fn build_calibrated_cluster(
     id: &str,
     takes: &[&[i16]],
@@ -278,15 +282,15 @@ pub fn build_calibrated_cluster(
     let mut rpw = WakewordRef::build_from_pcm_takes(
         id.to_string(),
         takes,
-        Some(0.55),
-        Some(0.35),
+        None,
+        None,
         RPW_DEFAULT_MFCC_SIZE,
     )?;
     let neg = synthetic_kitchen_negative_pcm();
-    let (th, avg_th, peak_neg) = calibrate_against_negatives(&rpw, &neg, 0.55, 0.35);
+    let (th, avg_th, pos_med, peak_neg) = calibrate_cluster_thresholds(&rpw, &neg);
     rpw.threshold = Some(th);
     rpw.avg_threshold = Some(avg_th);
-    Ok((rpw, th, avg_th, peak_neg))
+    Ok((rpw, th, pos_med, peak_neg))
 }
 
 /// Sanitizes a phrase or requested slug into a safe lowercase ASCII filename stem.
@@ -360,7 +364,7 @@ pub fn save_enrolled_wakeword(
         (sc, next_file)
     } else {
         let sc = QuackWakeSidecar {
-            version: 1,
+            version: QUACK_WAKE_SIDECAR_VERSION,
             id: id.to_string(),
             phrase: phrase.trim().to_string(),
             engine: WakeEngineKind::Rustpotter,
@@ -368,8 +372,8 @@ pub fn save_enrolled_wakeword(
                 .map(|l| normalize_iso_lang(&l))
                 .filter(|l| !l.is_empty()),
             clusters: Vec::new(),
-            calibrated_threshold: cluster.threshold.unwrap_or(0.55),
-            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.35),
+            calibrated_threshold: cluster.threshold.unwrap_or(0.49),
+            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.34),
             created_unix: now_unix,
         };
         (sc, format!("{id}.rpw"))
@@ -585,9 +589,12 @@ mod tests {
         let v3 = trim_and_validate_take(&t3, floor, Some(&v1.pcm)).unwrap();
         let v4 = trim_and_validate_take(&t4, floor, Some(&v1.pcm)).unwrap();
 
-        let (rpw, th, _, _) =
+        let (rpw, th, pos_med, peak_neg) =
             build_calibrated_cluster("quack_he", &[&v1.pcm, &v2.pcm, &v3.pcm, &v4.pcm]).unwrap();
-        assert!(th >= 0.55);
+        assert!(peak_neg > 0.05, "peak_neg={peak_neg}");
+        assert!(pos_med > 0.50, "pos_med={pos_med}");
+        assert!(th >= (peak_neg + 0.08).clamp(0.42, 0.68) - 1e-5, "th={th}");
+        assert!(th <= 0.68, "th={th}");
 
         let meta1 = save_enrolled_wakeword(
             &dir,

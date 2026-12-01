@@ -52,8 +52,9 @@ enabled = @AIRPLAY@
 hls = @AIRPLAY@
 
 [audio]
-# Playback-gated 16 kHz WebRTC AEC3 for full-duplex voice barge-in
+# Playback-gated 16 kHz WebRTC AEC3 for full-duplex voice barge-in + adaptive AGC2 for far-field speech
 aec = true
+agc = true
 
 [audio.record]
 # Keep the phrases said after the wake word (to tune the wake word and the reflexes)

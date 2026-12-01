@@ -141,14 +141,16 @@ pub struct VoiceVadConfig {
 }
 
 impl VoiceVadConfig {
-    /// Echo-resistant household smart-display default: resists speaker echo self-barge-in and
-    /// mid-sentence cutoffs while preserving natural human barge-in.
+    /// Far-field household smart-display default paired with WebRTC AEC3 + AGC2:
+    /// `START_SENSITIVITY_HIGH` + `300 ms` prefix catches quiet/far-field opening words and
+    /// intentional barge-in without dead-air misses, while `END_SENSITIVITY_LOW` + `600 ms`
+    /// protects natural mid-sentence pauses without sluggish turn latency.
     pub const fn balanced() -> Self {
         Self {
-            start_of_speech_sensitivity: "START_SENSITIVITY_LOW",
+            start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
             end_of_speech_sensitivity: "END_SENSITIVITY_LOW",
-            prefix_padding_ms: 200,
-            silence_duration_ms: 700,
+            prefix_padding_ms: 300,
+            silence_duration_ms: 600,
             activity_handling: "START_OF_ACTIVITY_INTERRUPTS",
         }
     }
@@ -2035,7 +2037,7 @@ mod tests {
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["startOfSpeechSensitivity"],
-            "START_SENSITIVITY_LOW"
+            "START_SENSITIVITY_HIGH"
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
@@ -2043,11 +2045,11 @@ mod tests {
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],
-            200
+            300
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
-            700
+            600
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["activityHandling"],

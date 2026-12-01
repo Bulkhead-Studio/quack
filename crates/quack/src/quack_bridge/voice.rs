@@ -965,6 +965,9 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                            if !delta.trim().is_empty() {
+                                let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
+                            }
                             if memory_socket_used && finalized_input {
                                 abort_playback = true;
                                 break;

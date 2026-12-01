@@ -542,9 +542,12 @@ impl RollingDtwScratch {
         }
     }
 
-    /// Mean-normalizes the first `len` frames of `ring` into flat scratch buffers (zero alloc).
+    /// Mean-normalizes the newest `len` frames of `ring` (right-aligned to the phrase end) into
+    /// flat scratch buffers (zero alloc). Right-alignment ensures shorter and longer takes in the
+    /// same cluster peak at the exact same instant when the user finishes speaking the wake word.
     fn normalize_window(&mut self, ring: &VecDeque<Vec<f32>>, len: usize, dim: usize) {
         let n = len.min(ring.len());
+        let start = ring.len().saturating_sub(n);
         if self.norm_data.len() < n * dim {
             self.norm_data.resize(n * dim, 0.0);
         }
@@ -556,7 +559,7 @@ impl RollingDtwScratch {
         }
         self.dim_sum[..dim].fill(0.0);
         for i in 0..n {
-            let src = &ring[i];
+            let src = &ring[start + i];
             for j in 0..dim {
                 self.dim_sum[j] += src[j];
             }
@@ -566,7 +569,7 @@ impl RollingDtwScratch {
             *s *= inv_n;
         }
         for i in 0..n {
-            let src = &ring[i];
+            let src = &ring[start + i];
             let base = i * dim;
             let mut sq = 0.0f32;
             for j in 0..dim {
@@ -682,7 +685,39 @@ impl CompiledCluster {
         }
     }
 
-    fn score(
+    /// Unclamped `(unified_score, avg_score)` across this cluster's templates for offline
+    /// calibration against negative audio (never gated by stored cluster thresholds).
+    fn raw_score(
+        &self,
+        ring: &VecDeque<Vec<f32>>,
+        dim: usize,
+        band_size: u16,
+        score_ref: f32,
+        score_mode: ScoreMode,
+        scratch: &mut RollingDtwScratch,
+        score_buf: &mut Vec<f32>,
+    ) -> Option<(f32, f32)> {
+        let avg_score = if let Some(avg_tpl) = &self.avg {
+            let n = avg_tpl.frames.min(ring.len());
+            scratch.normalize_window(ring, n, dim);
+            scratch.score_against_template(avg_tpl, n, band_size, score_ref)
+        } else {
+            0.0
+        };
+        score_buf.clear();
+        for tpl in &self.samples {
+            let n = tpl.frames.min(ring.len());
+            scratch.normalize_window(ring, n, dim);
+            let s = scratch.score_against_template(tpl, n, band_size, score_ref);
+            score_buf.push(s);
+        }
+        if score_buf.is_empty() {
+            return None;
+        }
+        Some((aggregate_scores(score_buf, score_mode), avg_score))
+    }
+
+    fn score_detail(
         &self,
         ring: &VecDeque<Vec<f32>>,
         dim: usize,
@@ -694,20 +729,25 @@ impl CompiledCluster {
         score_mode: ScoreMode,
         scratch: &mut RollingDtwScratch,
         score_buf: &mut Vec<f32>,
-    ) -> Option<(f32, f32)> {
+    ) -> ClusterScoreDetail {
         let avg_th = (self.avg_threshold.unwrap_or(default_avg_th) + sensitivity_delta * 0.5)
             .clamp(0.0, 0.95);
-        if let Some(avg_tpl) = &self.avg
+        let th = (self.threshold.unwrap_or(default_th) + sensitivity_delta).clamp(0.25, 0.95);
+        let avg_score = if let Some(avg_tpl) = &self.avg
             && avg_th > 0.0
         {
             let n = avg_tpl.frames.min(ring.len());
             scratch.normalize_window(ring, n, dim);
-            let avg_score = scratch.score_against_template(avg_tpl, n, band_size, score_ref);
-            if avg_score < avg_th {
-                return None;
+            let s = scratch.score_against_template(avg_tpl, n, band_size, score_ref);
+            // Fast-path reject clearly unrelated audio while allowing near-threshold speech
+            // through to full template scoring so near-miss telemetry can report it.
+            if s < avg_th * 0.72 {
+                return ClusterScoreDetail::Below;
             }
-        }
-        let th = (self.threshold.unwrap_or(default_th) + sensitivity_delta).clamp(0.25, 0.95);
+            s
+        } else {
+            1.0
+        };
         score_buf.clear();
         for tpl in &self.samples {
             let n = tpl.frames.min(ring.len());
@@ -716,11 +756,43 @@ impl CompiledCluster {
             score_buf.push(s);
         }
         if score_buf.is_empty() {
-            return None;
+            return ClusterScoreDetail::Below;
         }
         let unified = aggregate_scores(score_buf, score_mode);
-        (unified >= th).then_some((unified, th))
+        if avg_score >= avg_th && unified >= th {
+            ClusterScoreDetail::Hit {
+                score: unified,
+                threshold: th,
+                avg_score,
+                avg_threshold: avg_th,
+            }
+        } else if unified >= th * 0.78 {
+            ClusterScoreDetail::NearMiss {
+                score: unified,
+                threshold: th,
+                avg_score,
+                avg_threshold: avg_th,
+            }
+        } else {
+            ClusterScoreDetail::Below
+        }
     }
+}
+
+enum ClusterScoreDetail {
+    Hit {
+        score: f32,
+        threshold: f32,
+        avg_score: f32,
+        avg_threshold: f32,
+    },
+    NearMiss {
+        score: f32,
+        threshold: f32,
+        avg_score: f32,
+        avg_threshold: f32,
+    },
+    Below,
 }
 
 fn aggregate_scores(scores: &mut [f32], mode: ScoreMode) -> f32 {
@@ -771,14 +843,14 @@ impl Default for RustpotterSpotterConfig {
     fn default() -> Self {
         Self {
             mfcc_size: RPW_DEFAULT_MFCC_SIZE,
-            threshold: 0.55,
-            avg_threshold: 0.35,
-            min_scores: 7,
+            threshold: 0.49,
+            avg_threshold: 0.34,
+            min_scores: 4,
             eager: false,
             score_mode: ScoreMode::Median,
             band_size: RPW_DEFAULT_BAND_SIZE,
             score_ref: RPW_DEFAULT_SCORE_REF,
-            vad_mode: Some(VadMode::Medium),
+            vad_mode: Some(VadMode::Easy),
             vad_hang_frames: 150, // 1.5 s hang (vs upstream 5.0 s)
             gain_normalizer: true,
             min_gain: 0.25,
@@ -796,6 +868,17 @@ pub struct SpotterHit {
     pub counter: usize,
 }
 
+/// Peak sub-threshold wake attempt observed in one speech burst (diagnostic telemetry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpotterNearMiss {
+    pub slot_index: usize,
+    pub score: f32,
+    pub threshold: f32,
+    pub avg_score: f32,
+    pub avg_threshold: f32,
+    pub frames: usize,
+}
+
 struct SpotterSlot {
     clusters: Vec<CompiledCluster>,
     score_mode: ScoreMode,
@@ -807,13 +890,19 @@ pub(crate) struct RustpotterSpotter {
     sensitivity_delta: f32,
     extractor: FastMfccExtractor,
     vad: Option<MfccVad>,
+    rms_floor: f32,
+    rms_hang: usize,
     gain: Option<FloorGatedGainNormalizer>,
     slots: Vec<SpotterSlot>,
     max_mfcc_frames: usize,
     window: VecDeque<Vec<f32>>,
     free_vecs: Vec<Vec<f32>>,
     partial: Option<SpotterHit>,
+    partial_avg: (f32, f32),
     countdown: usize,
+    near_active: Option<SpotterNearMiss>,
+    near_gap: usize,
+    ready_near: Option<SpotterNearMiss>,
     scratch: RollingDtwScratch,
     score_buf: Vec<f32>,
     pcm_accum: Vec<i16>,
@@ -831,13 +920,19 @@ impl RustpotterSpotter {
         Self {
             extractor: FastMfccExtractor::new(cfg.mfcc_size),
             vad,
+            rms_floor: 0.004,
+            rms_hang: 0,
             gain,
             slots: Vec::new(),
             max_mfcc_frames: 0,
             window: VecDeque::new(),
             free_vecs: Vec::new(),
             partial: None,
+            partial_avg: (0.0, 0.0),
             countdown: 0,
+            near_active: None,
+            near_gap: 0,
+            ready_near: None,
             scratch: RollingDtwScratch::new(220, dim),
             score_buf: Vec::with_capacity(16),
             pcm_accum: Vec::with_capacity(RPW_FRAME_SAMPLES * 2),
@@ -881,11 +976,16 @@ impl RustpotterSpotter {
         self.sensitivity_delta = delta;
     }
 
+    pub fn take_near(&mut self) -> Option<SpotterNearMiss> {
+        self.ready_near.take()
+    }
+
     pub fn reset(&mut self) {
         self.extractor.reset();
         if let Some(v) = &mut self.vad {
             v.reset();
         }
+        self.rms_hang = 0;
         if let Some(g) = &mut self.gain {
             g.reset();
         }
@@ -893,7 +993,11 @@ impl RustpotterSpotter {
             self.free_vecs.push(v);
         }
         self.partial = None;
+        self.partial_avg = (0.0, 0.0);
         self.countdown = 0;
+        self.near_active = None;
+        self.near_gap = 0;
+        self.ready_near = None;
         self.pcm_accum.clear();
     }
 
@@ -932,6 +1036,15 @@ impl RustpotterSpotter {
                 *dst = s as f32 / 32768.0;
             }
             let rms = rms_f32(&self.f32_frame);
+            // Time-domain RMS voice activity supplements MFCC spectral-shape VAD (which drops
+            // log-energy `c0`), ensuring real far-field/AGC2 speech immediately opens DTW scoring
+            // while keeping quiet rooms at 0% DTW CPU.
+            if rms > (self.rms_floor * 2.0).max(0.006) {
+                self.rms_hang = self.cfg.vad_hang_frames;
+                self.rms_floor = (self.rms_floor * 0.995 + rms * 0.005).clamp(0.001, 0.04);
+            } else {
+                self.rms_floor = (self.rms_floor * 0.96 + rms * 0.04).clamp(0.001, 0.04);
+            }
             if let Some(g) = &mut self.gain {
                 g.apply(&mut self.f32_frame, rms);
             }
@@ -961,8 +1074,14 @@ impl RustpotterSpotter {
     }
 
     fn push_mfcc_slice(&mut self, mfcc: &[f32]) -> Option<SpotterHit> {
-        let should_run = self.partial.is_some()
-            || self.vad.as_mut().is_none_or(|v| v.is_voice(mfcc));
+        let mfcc_voice = self.vad.as_mut().is_none_or(|v| v.is_voice(mfcc));
+        let rms_voice = if self.rms_hang > 0 {
+            self.rms_hang -= 1;
+            true
+        } else {
+            false
+        };
+        let should_run = self.partial.is_some() || mfcc_voice || rms_voice;
         let mut vec = self
             .free_vecs
             .pop()
@@ -975,12 +1094,31 @@ impl RustpotterSpotter {
         if self.window.len() >= self.max_mfcc_frames {
             if should_run {
                 emitted = self.step_detection();
+            } else if let Some(nm) = self.near_active.take()
+                && nm.frames >= 2
+            {
+                self.ready_near = Some(nm);
             }
             if let Some(old) = self.window.pop_front() {
                 self.free_vecs.push(old);
             }
         }
         emitted
+    }
+
+    fn record_near_miss(&mut self, cand: SpotterNearMiss) {
+        self.near_gap = 0;
+        match &mut self.near_active {
+            None => self.near_active = Some(cand),
+            Some(prev) => {
+                prev.frames = prev.frames.saturating_add(cand.frames);
+                if cand.score > prev.score {
+                    let frames = prev.frames;
+                    *prev = cand;
+                    prev.frames = frames;
+                }
+            }
+        }
     }
 
     fn step_detection(&mut self) -> Option<SpotterHit> {
@@ -992,18 +1130,33 @@ impl RustpotterSpotter {
             let done = self.countdown == 0 || (self.cfg.eager && partial.counter >= self.cfg.min_scores);
             if done {
                 let hit = self.partial.take().unwrap();
+                let (avg_score, avg_threshold) = self.partial_avg;
+                self.partial_avg = (0.0, 0.0);
                 if hit.counter >= self.cfg.min_scores {
                     self.reset();
                     return Some(hit);
                 }
+                // Crossed threshold briefly (< min_scores frames): surface as a high-signal near miss.
+                self.ready_near = Some(SpotterNearMiss {
+                    slot_index: hit.slot_index,
+                    score: hit.score,
+                    threshold: hit.threshold,
+                    avg_score,
+                    avg_threshold,
+                    frames: hit.counter,
+                });
+                self.near_active = None;
+                self.near_gap = 0;
             }
         }
         let dim = self.extractor.out_dim();
-        let mut best: Option<SpotterHit> = None;
+        let mut best: Option<(SpotterHit, f32, f32)> = None;
         let mut best_margin = f32::NEG_INFINITY;
+        let mut best_near: Option<SpotterNearMiss> = None;
+        let mut best_near_margin = f32::NEG_INFINITY;
         for (slot_index, slot) in self.slots.iter().enumerate() {
             for cluster in &slot.clusters {
-                if let Some((score, threshold)) = cluster.score(
+                match cluster.score_detail(
                     &self.window,
                     dim,
                     self.cfg.avg_threshold,
@@ -1015,34 +1168,83 @@ impl RustpotterSpotter {
                     &mut self.scratch,
                     &mut self.score_buf,
                 ) {
-                    let margin = score - threshold;
-                    if margin > best_margin {
-                        best_margin = margin;
-                        best = Some(SpotterHit {
-                            slot_index,
-                            score,
-                            threshold,
-                            counter: 1,
-                        });
+                    ClusterScoreDetail::Hit {
+                        score,
+                        threshold,
+                        avg_score,
+                        avg_threshold,
+                    } => {
+                        let margin = score - threshold;
+                        if margin > best_margin {
+                            best_margin = margin;
+                            best = Some((
+                                SpotterHit {
+                                    slot_index,
+                                    score,
+                                    threshold,
+                                    counter: 1,
+                                },
+                                avg_score,
+                                avg_threshold,
+                            ));
+                        }
                     }
+                    ClusterScoreDetail::NearMiss {
+                        score,
+                        threshold,
+                        avg_score,
+                        avg_threshold,
+                    } => {
+                        let margin = score - threshold;
+                        if margin > best_near_margin {
+                            best_near_margin = margin;
+                            best_near = Some(SpotterNearMiss {
+                                slot_index,
+                                score,
+                                threshold,
+                                avg_score,
+                                avg_threshold,
+                                frames: 1,
+                            });
+                        }
+                    }
+                    ClusterScoreDetail::Below => {}
                 }
             }
         }
-        if let Some(mut hit) = best {
+        if let Some((mut hit, avg_score, avg_threshold)) = best {
             hit.counter = self.partial.as_ref().map_or(1, |p| p.counter + 1);
             match &mut self.partial {
-                None => self.partial = Some(hit),
+                None => {
+                    self.partial = Some(hit);
+                    self.partial_avg = (avg_score, avg_threshold);
+                }
                 Some(prev) => {
                     if hit.score > prev.score {
                         *prev = hit;
+                        self.partial_avg = (avg_score, avg_threshold);
                     } else {
                         prev.counter = hit.counter;
                     }
                 }
             }
+            self.near_active = None;
+            self.near_gap = 0;
             // Settle window after peak match: 80..180 ms (fast, snappy response while still
             // letting the best-scoring alignment win across nearby frames).
             self.countdown = (self.max_mfcc_frames / 5).clamp(8, 18);
+        } else if let Some(nm) = best_near {
+            self.record_near_miss(nm);
+        } else if self.near_active.is_some() {
+            self.near_gap += 1;
+            if self.near_gap >= 15 {
+                self.near_gap = 0;
+                if let Some(nm) = self.near_active.take()
+                    && nm.frames >= 2
+                {
+                    self.ready_near = Some(nm);
+                }
+            }
         }
         None
     }
@@ -1216,8 +1418,52 @@ pub fn score_take_consistency(take_a: &[i16], take_b: &[i16], mfcc_size: u16) ->
     Ok(s)
 }
 
-/// Auto-calibrates `(threshold, avg_threshold)` against negative audio so noisy/short phrases
-/// keep a safe noise margin above the highest negative score.
+/// Computes leave-one-out positive DTW scores across the enrolled takes in `rpw`.
+/// Each take is scored against the remaining takes using the same banded cosine-DTW and
+/// aggregation (`score_mode`) used at runtime.
+pub fn leave_one_out_positive_scores(rpw: &WakewordRef, score_mode: ScoreMode) -> Vec<f32> {
+    let dim = rpw.mfcc_size as usize;
+    let mut keys: Vec<&String> = rpw.samples_features.keys().collect();
+    keys.sort();
+    if keys.len() < 2 {
+        return Vec::new();
+    }
+    let templates: Vec<FlatMfccTemplate> = keys
+        .iter()
+        .map(|k| FlatMfccTemplate::from_nested(&rpw.samples_features[*k], dim))
+        .collect();
+    let max_frames = templates.iter().map(|t| t.frames).max().unwrap_or(0);
+    let mut scratch = RollingDtwScratch::new(max_frames.max(32), dim);
+    let mut score_buf = Vec::with_capacity(templates.len());
+    let mut out = Vec::with_capacity(templates.len());
+
+    for (i, key) in keys.iter().enumerate() {
+        let frames = &rpw.samples_features[*key];
+        let ring: VecDeque<Vec<f32>> = frames.iter().cloned().collect();
+        let n = ring.len();
+        scratch.normalize_window(&ring, n, dim);
+        score_buf.clear();
+        for (j, tpl) in templates.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let s = scratch.score_against_template(
+                tpl,
+                n,
+                RPW_DEFAULT_BAND_SIZE,
+                RPW_DEFAULT_SCORE_REF,
+            );
+            score_buf.push(s);
+        }
+        if !score_buf.is_empty() {
+            out.push(aggregate_scores(&mut score_buf, score_mode));
+        }
+    }
+    out
+}
+
+/// Computes the true peak unclamped negative score of `rpw` across `negative_pcm` and returns
+/// `(calibrated_th, calibrated_avg, peak_neg)`.
 pub fn calibrate_against_negatives(
     rpw: &WakewordRef,
     negative_pcm: &[i16],
@@ -1226,6 +1472,11 @@ pub fn calibrate_against_negatives(
 ) -> (f32, f32, f32) {
     let dim = rpw.mfcc_size as usize;
     let cluster = CompiledCluster::from_ref(rpw);
+    let score_mode = if cluster.samples.len() >= 3 {
+        ScoreMode::Median
+    } else {
+        ScoreMode::Average
+    };
     let mut extractor = FastMfccExtractor::new(rpw.mfcc_size);
     let mut window: VecDeque<Vec<f32>> = VecDeque::with_capacity(cluster.max_frames + 2);
     let mut scratch = RollingDtwScratch::new(cluster.max_frames.max(32), dim);
@@ -1248,15 +1499,12 @@ pub fn calibrate_against_negatives(
         for slice in slices.iter().take(n_slices) {
             window.push_back(slice[..dim].to_vec());
             if window.len() >= cluster.max_frames {
-                if let Some((score, _)) = cluster.score(
+                if let Some((score, _)) = cluster.raw_score(
                     &window,
                     dim,
-                    0.0,
-                    0.0,
-                    0.0,
                     RPW_DEFAULT_BAND_SIZE,
                     RPW_DEFAULT_SCORE_REF,
-                    ScoreMode::Median,
+                    score_mode,
                     &mut scratch,
                     &mut score_buf,
                 ) {
@@ -1269,6 +1517,34 @@ pub fn calibrate_against_negatives(
     let calibrated_th = base_threshold.max((peak_neg + 0.08).min(0.72));
     let calibrated_avg = base_avg_threshold.max((peak_neg - 0.05).clamp(0.28, 0.55));
     (calibrated_th, calibrated_avg, peak_neg)
+}
+
+/// Calibrates `(threshold, avg_threshold, pos_median, peak_neg)` jointly from the cluster's
+/// leave-one-out positive scores and unclamped negative background scores.
+pub fn calibrate_cluster_thresholds(
+    rpw: &WakewordRef,
+    negative_pcm: &[i16],
+) -> (f32, f32, f32, f32) {
+    let score_mode = if rpw.samples_features.len() >= 3 {
+        ScoreMode::Median
+    } else {
+        ScoreMode::Average
+    };
+    let (_, _, peak_neg) = calibrate_against_negatives(rpw, negative_pcm, 0.0, 0.0);
+    let mut pos_scores = leave_one_out_positive_scores(rpw, score_mode);
+    let (pos_med, pos_min) = if pos_scores.is_empty() {
+        (0.55, 0.52)
+    } else {
+        pos_scores.sort_by(|a, b| a.total_cmp(b));
+        let med = percentile_sorted(&pos_scores, 50.0);
+        let min = pos_scores[0];
+        (med, min)
+    };
+    let safe_floor = (peak_neg + 0.08).clamp(0.42, 0.68);
+    let pos_target = (pos_min * 0.88).min(pos_med * 0.88).clamp(0.44, 0.56);
+    let threshold = safe_floor.max(pos_target).min(0.68);
+    let avg_threshold = (threshold - 0.14).max(peak_neg * 0.85).clamp(0.28, 0.45);
+    (threshold, avg_threshold, pos_med, peak_neg)
 }
 
 #[cfg(test)]
@@ -1385,5 +1661,75 @@ mod tests {
         neg_stream.extend(std::iter::repeat_n(0i16, 24_000));
         let neg_hit = neg_stream.chunks(320).find_map(|c| spotter.feed_i16(c));
         assert!(neg_hit.is_none(), "unexpected false positive: {neg_hit:?}");
+    }
+
+    #[test]
+    fn calibration_measures_real_negatives_and_loo_positives_and_reports_near_miss() {
+        // Variable-length takes (720..880 ms) mirror real household enrollment timing spread.
+        let take1 = synth_chirp_phrase(240.0, 920.0, 720, 0.30);
+        let take2 = synth_chirp_phrase(250.0, 940.0, 780, 0.28);
+        let take3 = synth_chirp_phrase(235.0, 900.0, 860, 0.34);
+        let take4 = synth_chirp_phrase(245.0, 930.0, 880, 0.32);
+
+        // Even when the WakewordRef carries a stored threshold=Some(0.55), calibration MUST
+        // measure unclamped negative scores (never silently returning peak_neg == 0.000).
+        let mut rpw = WakewordRef::build_from_pcm_takes(
+            "hey_quack".into(),
+            &[&take1, &take2, &take3, &take4],
+            Some(0.55),
+            Some(0.35),
+            RPW_DEFAULT_MFCC_SIZE,
+        )
+        .unwrap();
+        let neg = crate::enroll::synthetic_kitchen_negative_pcm();
+        let (th, avg_th, pos_med, peak_neg) = calibrate_cluster_thresholds(&rpw, &neg);
+        assert!(
+            peak_neg > 0.05,
+            "calibration must compute real unclamped negative peak (got {peak_neg})"
+        );
+        assert!(
+            pos_med > 0.50,
+            "LOO positive median must reflect real take agreement (got {pos_med})"
+        );
+        assert!(
+            th >= (peak_neg + 0.08).clamp(0.42, 0.68) - 1e-5,
+            "threshold {th} must stay >= peak_neg+0.08 (peak_neg={peak_neg})"
+        );
+        assert!(avg_th >= 0.28 && avg_th <= 0.45, "avg_th={avg_th}");
+
+        // Default config (min_scores=4, right-aligned window, RMS+Easy VAD) must detect
+        // even with mixed take durations (720 ms vs 880 ms).
+        rpw.threshold = Some(th);
+        rpw.avg_threshold = Some(avg_th);
+        let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig::default());
+        spotter.add_slot(vec![rpw.clone()]).unwrap();
+        let mut stream = vec![0i16; 16_000];
+        stream.extend_from_slice(&synth_chirp_phrase(242.0, 925.0, 810, 0.26));
+        stream.extend(std::iter::repeat_n(0i16, 24_000));
+        let hit = stream
+            .chunks(320)
+            .find_map(|c| spotter.feed_i16(c))
+            .expect("expected detection with default config");
+        assert!(hit.score >= hit.threshold);
+
+        // Raise threshold slightly above the measured peak so the exact same phrase falls into
+        // the sub-threshold near-miss band and surfaces once via `take_near()`.
+        let mut high = rpw;
+        high.threshold = Some((hit.score + 0.06).min(0.95));
+        high.avg_threshold = Some(0.30);
+        let mut nm_spotter = RustpotterSpotter::new(RustpotterSpotterConfig::default());
+        nm_spotter.add_slot(vec![high]).unwrap();
+        let mut near = None;
+        for chunk in stream.chunks(320) {
+            assert!(nm_spotter.feed_i16(chunk).is_none());
+            if let Some(n) = nm_spotter.take_near() {
+                near = Some(n);
+            }
+        }
+        let near = near.expect("sub-threshold wake attempt must report a near miss");
+        assert_eq!(near.slot_index, 0);
+        assert!(near.score < near.threshold);
+        assert!(near.score >= near.threshold * 0.78);
+        assert!(near.frames >= 2);
     }
 }

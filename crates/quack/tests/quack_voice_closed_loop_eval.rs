@@ -645,6 +645,11 @@ impl ClosedLoopAppliance {
 
         let mut runtime = QuackRuntimeConfig::new(scratch.path().join("runtime"));
         runtime.characters_dir = Some(chars);
+        runtime.locale = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
         if with_sample_home {
             runtime.home_adapter =
                 Some(Arc::new(MockHomeAdapter::sample_household()) as Arc<dyn HomeAdapter>);
@@ -2287,6 +2292,66 @@ fn live_closed_loop_voice_eval() {
     }
     app.stop_voice(Some(&barge_monitor));
 
+    // Scenario 6: Far-field quiet speech (-36 dBFS input through VirtualAcousticRoom -> Aec3 -> Agc2).
+    let mut far_field_turns_passed = 0usize;
+    let mut far_field_turns_total = 0usize;
+    for (id, expect_sound) in [("en_duck", true), ("he_time", false)] {
+        let Some(item) = corpus_by_id.get(id) else {
+            continue;
+        };
+        far_field_turns_total += 1;
+        let raw_wav = read_wav_16k_mono(&corpus_dir.join(&item.filename)).unwrap();
+        let quiet_wav = scale_pcm_to_rms_dbfs(&raw_wav, -36.0);
+        let monitor = start_fresh_live(&mut app, Some(&item.expected_lang));
+        let rec = match run_live_single_turn(
+            &mut app,
+            &monitor,
+            item,
+            &quiet_wav,
+            &out_dir,
+            &api_key,
+            expect_sound,
+        ) {
+            Ok(r) => r,
+            Err(err) if is_billing_or_auth_error(&err) => {
+                fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+            }
+            Err(err) => panic!("Scenario 6 far-field ({id}) failed: {err}"),
+        };
+        let responded = !rec.output_transcript.trim().is_empty() || !rec.tool_calls.is_empty();
+        if !responded {
+            failures.push(format!(
+                "Scenario 6 far-field ({id}): dead air / missed -36 dBFS utterance"
+            ));
+        } else if let Some(exp) = item.expected_tool.as_deref().filter(|s| !s.is_empty())
+            && !rec
+                .tool_calls
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some(exp))
+        {
+            failures.push(format!(
+                "Scenario 6 far-field ({id}): expected tool '{exp}', got {:?} (heard='{}')",
+                rec.tool_calls, rec.input_transcript
+            ));
+        } else {
+            far_field_turns_passed += 1;
+        }
+        if expect_sound && rec.voice_sound_overlap_ms > 0 {
+            failures.push(format!(
+                "Scenario 6 far-field ({id}): voice_sound_overlap_ms={} > 0",
+                rec.voice_sound_overlap_ms
+            ));
+        }
+        if expect_sound && rec.mic_open_during_sound_ms > 0 {
+            failures.push(format!(
+                "Scenario 6 far-field ({id}): mic_open_during_sound_ms={} > 0",
+                rec.mic_open_during_sound_ms
+            ));
+        }
+        app.stop_voice(Some(&monitor));
+        all_turns.push(rec);
+    }
+
     if app.hw_nonzero_samples > 0 {
         failures.push(format!(
             "0 dB violation: hw_nonzero_samples={} (must be 0)",
@@ -2315,6 +2380,8 @@ fn live_closed_loop_voice_eval() {
             "human_double_talk_barge_in": human_double_talk_barge_in,
             "barge_in_cutoff_ms": barge_cutoff_ms,
             "barge_in_local_flush_ms": barge_local_flush_ms,
+            "far_field_turns_passed": far_field_turns_passed,
+            "far_field_turns_total": far_field_turns_total,
         },
         "failures": failures,
     });

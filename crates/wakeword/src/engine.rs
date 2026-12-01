@@ -505,17 +505,40 @@ impl RustpotterGroup {
         let mut by_dim: BTreeMap<u16, Vec<(WakeModelMeta, Vec<WakewordRef>, WakeSensitivityLevel)>> =
             BTreeMap::new();
         for spec in slots {
+            let legacy_v1_sidecar = spec
+                .meta
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".quack-wake.json"))
+                && std::fs::read_to_string(&spec.meta.path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<crate::enroll::QuackWakeSidecar>(&raw).ok())
+                    .is_some_and(|sc| sc.version < crate::enroll::QUACK_WAKE_SIDECAR_VERSION);
             let paths = if spec.meta.cluster_paths.is_empty() {
                 vec![spec.meta.path.clone()]
             } else {
                 spec.meta.cluster_paths.clone()
             };
             let mut clusters = Vec::new();
+            let mut neg_pcm: Option<Vec<i16>> = None;
             for p in &paths {
                 match WakewordRef::load_from_file(p) {
                     Ok(mut rpw) => {
                         if let Some(cut) = spec.detector_cfg.cutoff {
                             rpw.threshold = Some(cut);
+                        } else if legacy_v1_sidecar {
+                            let neg = neg_pcm
+                                .get_or_insert_with(crate::enroll::synthetic_kitchen_negative_pcm);
+                            let (th, avg_th, pos_med, peak_neg) =
+                                crate::rustpotter_ref::calibrate_cluster_thresholds(&rpw, neg);
+                            log::info!(
+                                "wake_slot_recalibrated: {} ({}) legacy v1 -> th={th:.3} avg_th={avg_th:.3} (pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
+                                spec.meta.id,
+                                p.display()
+                            );
+                            rpw.threshold = Some(th);
+                            rpw.avg_threshold = Some(avg_th);
                         }
                         clusters.push(rpw);
                     }
@@ -550,6 +573,8 @@ impl RustpotterGroup {
             for (meta, clusters, s) in entries {
                 sens = s;
                 let n_clusters = clusters.len();
+                let first_th = clusters.first().and_then(|c| c.threshold).unwrap_or(0.49);
+                let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.34);
                 if let Err(e) = spotter.add_slot(clusters) {
                     log::warn!(
                         "wake_slot_load_error: skipping rustpotter slot {}: {e}",
@@ -558,7 +583,7 @@ impl RustpotterGroup {
                     continue;
                 }
                 log::info!(
-                    "wake slot {} (rustpotter, shared MFCC dim={dim}): {n_clusters} voice cluster(s), lang={:?}",
+                    "wake slot {} (rustpotter, shared MFCC dim={dim}): {n_clusters} voice cluster(s), th={first_th:.3}, avg_th={first_avg:.3}, lang={:?}",
                     meta.id,
                     meta.language_hint
                 );
@@ -646,6 +671,19 @@ impl WakeDetectorGroup for RustpotterGroup {
                 {
                     best = Some(candidate);
                 }
+            }
+            if let Some(near) = bucket.spotter.take_near()
+                && let Some(meta) = bucket.metas.get(near.slot_index)
+            {
+                log::info!(
+                    "wake word {} (rustpotter): near miss, score={:.3}/{:.3} avg={:.3}/{:.3} frames={}",
+                    meta.id,
+                    near.score,
+                    near.threshold,
+                    near.avg_score,
+                    near.avg_threshold,
+                    near.frames
+                );
             }
         }
         self.stats.invocations = self.buckets.iter().map(|b| b.spotter.invocations).sum();

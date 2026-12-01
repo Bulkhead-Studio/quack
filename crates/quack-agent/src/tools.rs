@@ -769,6 +769,21 @@ impl QuackRuntime {
     pub fn new(cfg: QuackRuntimeConfig) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("create data dir: {e}"))?;
         let settings = Arc::new(SettingsStore::open(&cfg.data_dir)?);
+        let cfg_locale = cfg.locale.normalized();
+        let persisted_locale = settings.get().locale.normalized();
+        let effective_locale = if persisted_locale == LocaleConfig::default()
+            && cfg_locale != LocaleConfig::default()
+        {
+            let _ = settings.patch(SettingsPatch {
+                locale: Some(cfg_locale.clone()),
+                ..Default::default()
+            });
+            cfg_locale
+        } else if persisted_locale != LocaleConfig::default() {
+            persisted_locale
+        } else {
+            cfg_locale
+        };
         let timers = Arc::new(TimerStore::default());
         let packs_root = cfg
             .packs_dir
@@ -963,7 +978,7 @@ impl QuackRuntime {
             traces,
             memory,
             prompts,
-            locale: std::sync::RwLock::new(cfg.locale.normalized()),
+            locale: std::sync::RwLock::new(effective_locale),
             strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
@@ -9156,5 +9171,51 @@ mod tests {
         assert_eq!(cleared.output["cleared"], 1);
         assert!(rt.ctx.jobs.get("j2").is_none());
         assert!(rt.ctx.jobs.get("j3").is_some(), "active job stays after clear");
+    }
+
+    #[test]
+    fn runtime_syncs_declarative_locale_into_default_settings_and_preserves_custom_override() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.locale = LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let rt = QuackRuntime::new(cfg).unwrap();
+        assert_eq!(
+            rt.ctx.settings.get().locale.spoken_languages,
+            vec!["en", "he", "ru"],
+            "default settings.json locale must inherit declarative quack.toml locale"
+        );
+        assert_eq!(
+            rt.ctx.locale.read().unwrap().spoken_languages,
+            vec!["en", "he", "ru"]
+        );
+
+        // User customizes locale via settings.patch -> subsequent boot preserves custom override.
+        let custom = LocaleConfig {
+            ui_language: "he".into(),
+            spoken_languages: vec!["he".into(), "en".into()],
+            follow_spoken_language: true,
+        };
+        rt.ctx
+            .settings
+            .patch(SettingsPatch {
+                locale: Some(custom.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(rt);
+
+        let mut cfg2 = QuackRuntimeConfig::new(dir.path());
+        cfg2.locale = LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        let rt2 = QuackRuntime::new(cfg2).unwrap();
+        assert_eq!(rt2.ctx.settings.get().locale, custom);
+        assert_eq!(*rt2.ctx.locale.read().unwrap(), custom);
     }
 }

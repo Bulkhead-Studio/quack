@@ -542,7 +542,7 @@ impl Default for AudioCfg {
             capture_channel: "left".into(),
             period_ms: 20,
             keep_open: true,
-            agc: false,
+            agc: cfg!(any(feature = "webrtc", feature = "webrtc-system")),
             aec: false,
             realtime: true,
             volume: 1.0,
