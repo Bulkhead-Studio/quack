@@ -54,10 +54,12 @@ export PKG_CONFIG_SYSROOT_DIR=/ PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgco
 
 echo "== binaries ($TARGET)"
 cargo build -q --locked --release --target $TARGET -p quack --no-default-features --features fbdev,gpu
+cargo build -q --locked --release --target $TARGET -p quack-agent --bin quackctl
 
 rm -rf "$STAGE" "$OUT/$NAME.tar.gz"
 mkdir -p "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/licenses" "$STAGE/source"
 $STRIP -o "$STAGE/opt/quack" "$REL/quack"
+$STRIP -o "$STAGE/opt/quackctl" "$REL/quackctl"
 
 echo "== web helper"
 mkdir -p "$STAGE/opt/web-gstreamer"
@@ -141,7 +143,7 @@ if [ -n "${SOUND_PACKS_DIR:-}" ]; then
         exit 1
     fi
 fi
-cp packaging/quack.service packaging/quack-web.service \
+cp packaging/quack.service packaging/quack-web.service packaging/quack-sound-packs.service \
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
     packaging/quack.toml.in "$STAGE/packaging/"

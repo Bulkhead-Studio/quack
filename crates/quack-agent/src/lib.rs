@@ -39,6 +39,7 @@ pub mod session;
 pub mod sounds_pipeline;
 pub mod speaker_profiles;
 pub mod state;
+pub mod stock_packs;
 pub mod system2;
 pub mod tools;
 pub mod trace;

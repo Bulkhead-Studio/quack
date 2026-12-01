@@ -72,6 +72,7 @@ USAGE:
   quackctl cameras <sources|list|test <id>|presets [list|save|delete]> [--config <path>]
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
+  quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--force] [--json]
 "
     );
 }
@@ -187,6 +188,7 @@ async fn run_cli() -> Result<(), String> {
             Ok(())
         }
         "traces" => run_traces_cli(&args[1..]),
+        "packs" => run_packs_cli(&args[1..]).await,
         "eval" => {
             if has_flag(&args, "--compare-facade") {
                 match run_facade_ab_eval().await {
@@ -780,6 +782,101 @@ fn run_traces_cli(args: &[String]) -> Result<(), String> {
         println!();
     }
     Ok(())
+}
+
+async fn run_packs_cli(args: &[String]) -> Result<(), String> {
+    use quack_agent::stock_packs::{
+        DEFAULT_STOCK_PACKS_DIR, STOCK_PACKS_RELEASE_URL, STOCK_PACKS_SHA256, STOCK_PACKS_VERSION,
+        StockPacksSyncConfig, stamp_local_stock_packs, stock_packs_status, sync_stock_packs,
+    };
+
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let packs_dir = parse_flag(args, "--packs-dir")
+        .or_else(|| {
+            std::env::var("QUACK_PACKS_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STOCK_PACKS_DIR));
+    let as_json = has_flag(args, "--json");
+
+    match sub {
+        "sync-stock" => {
+            let cfg = StockPacksSyncConfig {
+                packs_dir,
+                version: parse_flag(args, "--version")
+                    .unwrap_or_else(|| STOCK_PACKS_VERSION.to_string()),
+                url: parse_flag(args, "--url")
+                    .unwrap_or_else(|| STOCK_PACKS_RELEASE_URL.to_string()),
+                sha256: parse_flag(args, "--sha256")
+                    .unwrap_or_else(|| STOCK_PACKS_SHA256.to_string()),
+                local_tar: parse_flag(args, "--file").map(PathBuf::from),
+                force: has_flag(args, "--force"),
+                allow_http_for_tests: false,
+            };
+            let report = sync_stock_packs(&cfg).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "stock-packs: status={} version={} installed={} updated={} skipped_user={} skipped_existing={} bytes_verified={}",
+                    report.status,
+                    report.version,
+                    report.installed_packs,
+                    report.updated_packs,
+                    report.skipped_user_generated,
+                    report.skipped_existing,
+                    report.bytes_verified,
+                );
+            }
+            Ok(())
+        }
+        "stamp-stock" => {
+            let version = parse_flag(args, "--version")
+                .unwrap_or_else(|| STOCK_PACKS_VERSION.to_string());
+            let sha256 =
+                parse_flag(args, "--sha256").unwrap_or_else(|| STOCK_PACKS_SHA256.to_string());
+            let pack_count = parse_flag(args, "--pack-count")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let report = stamp_local_stock_packs(&packs_dir, &version, &sha256, pack_count)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "stock-packs: status={} version={} installed={} skipped_user={}",
+                    report.status,
+                    report.version,
+                    report.installed_packs,
+                    report.skipped_user_generated,
+                );
+            }
+            Ok(())
+        }
+        "status" => {
+            let status = stock_packs_status(&packs_dir);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            } else {
+                println!(
+                    "stock-packs: synced={} packs_dir={} pack_count={} stock={} user_generated={} expected_version={} has_attribution={}",
+                    status["synced"],
+                    status["packs_dir"].as_str().unwrap_or(""),
+                    status["pack_count"],
+                    status["stock_pack_count"],
+                    status["user_generated_pack_count"],
+                    status["expected_version"].as_str().unwrap_or(""),
+                    status["has_attribution"],
+                );
+            }
+            Ok(())
+        }
+        _ => Err(
+            "usage: quackctl packs <sync-stock|stamp-stock|status> [--packs-dir <dir>] [--file <tar>] [--url <url>] [--sha256 <hex>] [--version <ver>] [--force] [--json]"
+                .to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
