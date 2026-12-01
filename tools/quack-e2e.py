@@ -1973,7 +1973,15 @@ def run_workflows(
 
     def tap_clock_timer_card(label: str):
         snap = client.call("qa.snapshot")
-        client.call("qa.act", action="tap", dispatch=dispatch, x=snap["viewport_width"] // 2, y=120, settle_ms=220)
+        # Tap the center of the Clock stage (clearing both top timer glance pill and date/weather eyebrow).
+        client.call(
+            "qa.act",
+            action="tap",
+            dispatch=dispatch,
+            x=snap["viewport_width"] // 2,
+            y=snap["viewport_height"] // 2,
+            settle_ms=220,
+        )
         deadline = time.monotonic() + 3.0
         while True:
             cards = client.call("qa.ui_tree")["elements"]
@@ -3351,7 +3359,7 @@ def run_workflows(
                             client.call("qa.wait_for", focus_mode="off", timeout_ms=3000)
 
                             # Visible over Photo Screensaver.
-                            client.call("screensaver.preview")
+                            client.call("screensaver.start", style="diptych")
                             on_saver = client.call("qa.wait_for", screensaver_active=True,
                                                    active_timer_glance_visible=True, timeout_ms=4000)["snapshot"]
                             grab(f"16d-timer-glance-screensaver-{orientation}", annotate=False, expected_size=size)
@@ -5015,11 +5023,13 @@ def run_workflows(
                             client.call("settings.patch", clock_face=face_id)
                             reset_clock()
                             client.call("qa.presence", action="inject", zone="away")
-                            client.call("qa.wait_for", page="home", presence_near=False, settled=True, timeout_ms=3000)
-                            # Ensure idle state (dismiss touch reveal if any).
-                            client.call("qa.act", action="swipe", dispatch=dispatch,
-                                        points=[[size[0] // 2, size[1] - 6], [size[0] // 2, size[1] - 220]],
-                                        duration_ms=200, settle_ms=260)
+                            # Reset clock-controls-seconds to 0 cleanly via Sleep -> Off without
+                            # tripping the 8 s manual-swipe hide cooldown.
+                            client.call("focus.set", mode="sleep")
+                            client.call("qa.wait_for", page="home", focus_mode="sleep", timeout_ms=3000)
+                            client.call("focus.set", mode="off")
+                            client.call("qa.wait_for", page="home", focus_mode="off",
+                                        presence_near=False, settled=True, timeout_ms=3000)
                             far_el = next(
                                 (e for e in client.call("qa.ui_tree")["elements"] if e.get("type") == slint_type),
                                 None,
@@ -5033,6 +5043,7 @@ def run_workflows(
                                 settled=True,
                                 timeout_ms=3000,
                             )["snapshot"]
+                            time.sleep(0.32)  # allow 240 ms spring morph to settle cleanly
                             near_el = next(
                                 (e for e in client.call("qa.ui_tree")["elements"] if e.get("type") == slint_type),
                                 None,
@@ -5040,8 +5051,8 @@ def run_workflows(
                             grab(f"24b-clock-morph-{face_id}-{orientation}", annotate=False, expected_size=size)
                             morphed = (
                                 far_el is not None and near_el is not None
-                                and (near_el["bounds"][1] < far_el["bounds"][1]
-                                     or near_el["bounds"][3] < far_el["bounds"][3])
+                                and (near_el["bounds"][1] < far_el["bounds"][1] - 2.0
+                                     or near_el["bounds"][3] < far_el["bounds"][3] - 2.0)
                             )
                             check(
                                 f"11-clock-morph-{face_id}-{orientation}",
