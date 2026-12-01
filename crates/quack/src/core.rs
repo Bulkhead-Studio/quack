@@ -92,8 +92,10 @@ pub enum CoreEvent {
     WakeWord(wakeword::Detection),
     /// Multi-engine wake detection (`microWakeWord v2` or `Rustpotter` + optional language hint).
     QuackWakeDetected(wakeword::WakeDetection),
-    /// The stop word ("basta", "stop"), while the character thinks, speaks or rings.
+    /// The stop word ("basta", "stop"), while the character thinks, speaks, rings, or media plays.
     StopWord(wakeword::Detection),
+    /// Context-gated offline quick phrase ("Snooze") strictly while a timer or alarm rings.
+    SnoozeWord(wakeword::Detection),
     /// Sustained post-AEC3 human speech detected locally while a Sound Pack plays (`MicMode::Wake`);
     /// stops the Sound Pack immediately and transitions into `Listening` (`MicMode::Stream`).
     LocalBargeIn {
@@ -167,6 +169,11 @@ pub enum CoreEvent {
     },
     /// Project Quack direct-voice turn finished cleanly or with an error.
     QuackVoiceDone { ok: bool },
+    /// Chime-only confirmation for same-room Home / local device setting actions (`#46`):
+    /// plays `cues.success` immediately and pauses mic uplink until the turn closes.
+    QuackVoiceChimeAck,
+    /// Updates external media (Music / YouTube) playing status for AEC3-gated offline `"Stop"`.
+    QuackMediaPlaying(bool),
     /// SIGTERM/SIGINT, `--exit-after`, the window closed.
     Quit,
 }
@@ -317,12 +324,14 @@ pub enum MicMode {
     Enroll = 3,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MicControl {
     mode: AtomicU8,
     reset: AtomicBool,
     /// The stop word detector runs too (the character thinks, speaks, rings or announces).
     stop: AtomicBool,
+    /// The offline `"Snooze"` quick-phrase detector runs strictly in `Phase::Ringing`.
+    snooze: AtomicBool,
     /// Post-AEC3 local neural-VAD barge-in runs in `MicMode::Wake` during active Sound Packs.
     local_barge_in: AtomicBool,
     /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
@@ -334,6 +343,19 @@ pub struct MicControl {
     /// Pending live multi-slot wake-word swap (1..=4 microWakeWord + Rustpotter slots).
     wake_slots:
         std::sync::Mutex<Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)>>,
+    /// Optional `"Snooze"` quick-phrase manager handed off to the wake thread.
+    snooze_manager: std::sync::Mutex<Option<wakeword::WakeManager>>,
+}
+
+impl std::fmt::Debug for MicControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicControl")
+            .field("mode", &self.mode())
+            .field("stop", &self.stop_listening())
+            .field("snooze", &self.snooze_listening())
+            .field("local_barge_in", &self.local_barge_in.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
 }
 
 impl MicControl {
@@ -365,6 +387,24 @@ impl MicControl {
 
     pub fn stop_listening(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    pub fn set_snooze_listening(&self, on: bool) {
+        self.snooze.store(on, Ordering::Release);
+    }
+
+    pub fn snooze_listening(&self) -> bool {
+        self.snooze.load(Ordering::Acquire)
+    }
+
+    pub fn set_snooze_manager(&self, mgr: wakeword::WakeManager) {
+        if let Ok(mut guard) = self.snooze_manager.lock() {
+            *guard = Some(mgr);
+        }
+    }
+
+    pub fn take_snooze_manager(&self) -> Option<wakeword::WakeManager> {
+        self.snooze_manager.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Arms or disarms local post-AEC3 neural-VAD barge-in during `MediaPlaying` (`MicMode::Wake`).
@@ -452,6 +492,8 @@ pub struct CoreConfig {
     pub aec_enabled: bool,
     /// True when local stop-word models (e.g. "Stop") are loaded on the wake thread.
     pub stop_word_enabled: bool,
+    /// True when an optional offline "Snooze" quick-phrase model is loaded for `Phase::Ringing`.
+    pub snooze_word_enabled: bool,
 }
 
 impl Default for CoreConfig {
@@ -466,6 +508,7 @@ impl Default for CoreConfig {
             sounds_dir: None,
             aec_enabled: false,
             stop_word_enabled: false,
+            snooze_word_enabled: false,
         }
     }
 }
@@ -525,6 +568,7 @@ pub struct Core {
     mic_switch_off: bool,
     airplay_on: bool,
     now_playing: Option<crate::airplay::NowPlaying>,
+    external_media_playing: bool,
     /// "Non disturbare" until then (seconds since the epoch): no card, reminder or announcement
     /// sounds, no final ticks; timers and alarms still ring.
     dnd_until: Option<u64>,
@@ -540,6 +584,10 @@ pub struct Core {
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in and
     /// sustained-speech follow-up extension.
     vad: audio::NeuralVad,
+    /// Rolling 300 ms (15 x 20 ms) post-AEC3 pre-roll held during `Phase::Speaking` so raw
+    /// residual echo / cold-boot AEC3 burps never hit Gemini Live's server VAD directly, while a
+    /// confirmed local neural-VAD barge-in replays the full interrupting utterance from onset.
+    speaking_barge_in_preroll: VecDeque<CaptureFrame>,
     /// Pending background `sounds.create` ready announcements (`(subject, title)`).
     quack_pending_ready: VecDeque<(String, String)>,
 }
@@ -564,12 +612,18 @@ fn level_to_bar(db: f32) -> f32 {
 
 impl Core {
     pub fn new(
-        cfg: CoreConfig,
+        mut cfg: CoreConfig,
         d: Deps,
         quack: Arc<crate::quack_bridge::QuackApplianceController>,
         core_tx: ChanSender<CoreEvent>,
     ) -> Core {
         let cues = cfg.sounds_dir.as_deref().map_or_else(Cues::new, Cues::load);
+        if !cfg.snooze_word_enabled
+            && let Some(snooze_mgr) = quack.build_snooze_manager()
+        {
+            d.mic.set_snooze_manager(snooze_mgr);
+            cfg.snooze_word_enabled = true;
+        }
         let speaker_tx = core_tx.clone();
         quack
             .runtime()
@@ -599,6 +653,7 @@ impl Core {
             mic_switch_off: false,
             airplay_on: true,
             now_playing: None,
+            external_media_playing: false,
             dnd_until: None,
             focus_mode: Default::default(),
             qa_saved_speaker_mute: None,
@@ -607,6 +662,7 @@ impl Core {
             quack_voice: None,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
+            speaking_barge_in_preroll: VecDeque::with_capacity(15),
             quack_pending_ready: VecDeque::new(),
         }
     }
@@ -673,6 +729,7 @@ impl Core {
             CoreEvent::WakeWord(d) => self.on_wake(d),
             CoreEvent::QuackWakeDetected(d) => self.on_quack_wake(d),
             CoreEvent::StopWord(d) => self.on_stop_word(d),
+            CoreEvent::SnoozeWord(d) => self.on_snooze_word(d),
             CoreEvent::LocalBargeIn {
                 peak_prob,
                 sustained_ms,
@@ -872,6 +929,16 @@ impl Core {
                     self.go_idle();
                 }
             }
+            CoreEvent::QuackVoiceChimeAck => {
+                self.cue("success");
+                self.duplex.on_pause_mic();
+                self.vad.reset();
+                self.d.mic.set(MicMode::Off);
+            }
+            CoreEvent::QuackMediaPlaying(playing) => {
+                self.external_media_playing = playing;
+                self.sync_mic_guards();
+            }
             CoreEvent::Quit => self.quit = true,
         }
     }
@@ -893,6 +960,7 @@ impl Core {
         if p != self.phase {
             log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
             self.phase = p;
+            self.speaking_barge_in_preroll.clear();
             self.summary.phases.push(p);
             if p.in_conversation() && self.wave.is_empty() {
                 self.wave_t0 = Instant::now();
@@ -904,6 +972,7 @@ impl Core {
 
     fn sync_mic_guards(&self) {
         self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
+        self.d.mic.set_snooze_listening(self.snooze_wanted(self.phase));
         let arm_media_barge_in = !self.mic_muted
             && !self.mic_switch_off
             && self.duplex.should_arm_media_local_barge_in(
@@ -1012,9 +1081,68 @@ impl Core {
         }
     }
 
-    /// The local stop-word detector runs while a timer/alarm rings or a Sound Pack clip plays.
+    fn external_media_playing(&self) -> bool {
+        if self.external_media_playing
+            || self.now_playing.as_ref().is_some_and(|n| n.playing)
+            || self.d.music.as_ref().is_some_and(|m| m.playing())
+        {
+            return true;
+        }
+        let music = self.quack.runtime().ctx.music.now_playing();
+        if music.playing && !music.paused {
+            return true;
+        }
+        let yt = self.quack.runtime().ctx.youtube.playback_state();
+        matches!(yt.status, quack_agent::youtube::YouTubeStatus::Playing)
+            || crate::ui::webview::youtube_active()
+    }
+
+    /// The local stop-word detector runs while a timer/alarm rings, a Sound Pack clip plays,
+    /// or Music/AirPlay/YouTube is playing (strictly gated on active AEC3 and unmuted mic).
     fn stop_wanted(&self, p: Phase) -> bool {
-        self.cfg.stop_word_enabled && (p == Phase::Ringing || self.duplex.is_media_playing())
+        if !self.cfg.stop_word_enabled {
+            return false;
+        }
+        if p == Phase::Ringing || self.duplex.is_media_playing() {
+            return true;
+        }
+        self.cfg.aec_enabled
+            && !self.mic_muted
+            && !self.mic_switch_off
+            && !p.in_conversation()
+            && self.external_media_playing()
+    }
+
+    /// The local `"Snooze"` quick-phrase detector runs strictly during `Phase::Ringing`.
+    fn snooze_wanted(&self, p: Phase) -> bool {
+        self.cfg.snooze_word_enabled && p == Phase::Ringing
+    }
+
+    fn on_snooze(&mut self) {
+        if self.phase == Phase::Ringing {
+            let name = self
+                .ringing
+                .first()
+                .and_then(|id| self.d.timers.get(id))
+                .map(|t| t.label());
+            self.stop_bell();
+            let id = self.d.timers.start_local(name, 60, now_unix());
+            log::info!(event = "timer_snoozed", id = id.as_str(); "one more minute: {id}");
+            self.refresh_rows(true);
+        }
+    }
+
+    fn on_snooze_word(&mut self, d: wakeword::Detection) {
+        if !self.snooze_wanted(self.phase) || self.mic_muted || self.mic_switch_off {
+            return;
+        }
+        log::info!(
+            event = "bell_snoozed",
+            by = "snooze_word",
+            word = d.name.as_str();
+            "bell snoozed by voice quick phrase {}", d.name
+        );
+        self.on_snooze();
     }
 
     fn on_stop_word(&mut self, d: wakeword::Detection) {
@@ -1050,6 +1178,23 @@ impl Core {
             } else {
                 self.sync_mic_guards();
             }
+        } else if self.external_media_playing() {
+            log::info!(
+                event = "media_stopped",
+                by = "stop_word",
+                word = d.name.as_str();
+                "media playback stopped offline by voice stop word {}", d.name
+            );
+            if let Some(m) = self.d.music.as_ref() {
+                m.drop_session();
+            }
+            self.set_airplay_now_playing(None);
+            self.quack.stop_local_music();
+            self.quack.stop_youtube_receiver();
+            let _ = self.quack.runtime().ctx.youtube.stop();
+            self.quack.invoke_touch_media_stop();
+            self.external_media_playing = false;
+            self.sync_mic_guards();
         }
     }
 
@@ -1167,10 +1312,23 @@ impl Core {
         if self.phase != Phase::Listening && !quack_bg_stream {
             return;
         }
-        if let Some(handle) = self.quack_voice.as_ref() {
-            // Exclude wake pre-roll and speaker playback, but keep Thinking frames eligible so
-            // an early ordinary tool call before InputTranscriptComplete stays inside capture.
-            handle.push_capture_frame(&f, !wake_preroll && self.phase != Phase::Speaking);
+        const SPEAKING_BARGE_IN_PREROLL_FRAMES: usize = 15;
+        let in_speaking = self.phase == Phase::Speaking;
+        if in_speaking {
+            // Hold post-AEC3 frames locally during Speaking instead of streaming raw residual echo
+            // directly to Gemini Live's server VAD. Once local neural VAD confirms human double-talk
+            // barge-in (~120-160 ms), flush local speaker in 0 ms and replay this 300 ms pre-roll
+            // so Gemini receives every interrupting syllable from consonant onset with zero echo false-stops.
+            if !wake_preroll {
+                if self.speaking_barge_in_preroll.len() >= SPEAKING_BARGE_IN_PREROLL_FRAMES {
+                    self.speaking_barge_in_preroll.pop_front();
+                }
+                self.speaking_barge_in_preroll.push_back(f.clone());
+            }
+        } else if let Some(handle) = self.quack_voice.as_ref() {
+            // Exclude wake pre-roll, but keep Thinking frames eligible so an early ordinary tool
+            // call before InputTranscriptComplete stays inside capture.
+            handle.push_capture_frame(&f, !wake_preroll);
         }
         let run_vad = !wake_preroll
             && (self.duplex.can_local_barge_in(now, self.cfg.aec_enabled)
@@ -1186,13 +1344,20 @@ impl Core {
                         event = "quack_local_barge_in_speaking",
                         epoch = epoch,
                         peak_prob = update.peak_prob as f64,
-                        sustained_ms = update.sustained_speech_ms as u64;
-                        "Local neural VAD barge-in during Speaking (prob={:.2}, sustained={}ms); flushing speaker",
+                        sustained_ms = update.sustained_speech_ms as u64,
+                        preroll_frames = self.speaking_barge_in_preroll.len() as u64;
+                        "Local neural VAD barge-in during Speaking (prob={:.2}, sustained={}ms); flushing speaker and replaying {} pre-roll frames",
                         update.peak_prob,
-                        update.sustained_speech_ms
+                        update.sustained_speech_ms,
+                        self.speaking_barge_in_preroll.len()
                     );
                     if let Some(handle) = self.quack_voice.as_ref() {
                         handle.local_barge_in(&self.quack);
+                        for pre in self.speaking_barge_in_preroll.drain(..) {
+                            handle.push_capture_frame(&pre, true);
+                        }
+                    } else {
+                        self.speaking_barge_in_preroll.clear();
                     }
                     self.vad.reset();
                     self.wave.clear();
@@ -1484,19 +1649,7 @@ impl Core {
                 }
                 self.refresh_rows(true);
             }
-            UiEvent::Snooze => {
-                if self.phase == Phase::Ringing {
-                    let name = self
-                        .ringing
-                        .first()
-                        .and_then(|id| self.d.timers.get(id))
-                        .map(|t| t.label());
-                    self.stop_bell();
-                    let id = self.d.timers.start_local(name, 60, now_unix());
-                    log::info!(event = "timer_snoozed", id = id.as_str(); "one more minute: {id}");
-                    self.refresh_rows(true);
-                }
-            }
+            UiEvent::Snooze => self.on_snooze(),
             UiEvent::AlarmSave(h, m, days) => {
                 let id = self.d.alarms.add(h, m, days);
                 log::info!(event = "alarm_set", id = id, days = days; "alarm {h:02}:{m:02} set");
@@ -1604,6 +1757,7 @@ impl Core {
 
     fn on_stop(&mut self) {
         log::info!(event = "stop", phase = self.phase.name(); "Stop pressed in {}", self.phase.name());
+        self.quack.clear_voice_tool_pill();
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
@@ -1748,6 +1902,7 @@ impl Core {
         self.now_playing = now_playing.clone();
         self.quack.set_airplay_music(now_playing.clone());
         self.ui(UiCommand::Music(now_playing));
+        self.sync_mic_guards();
     }
 
     /// Pause/play: the sender's own (the track stops there too, the screen follows its
@@ -1979,6 +2134,9 @@ impl Core {
         let now = Instant::now();
         self.ring_due();
         self.refresh_rows(false);
+        if self.d.mic.stop_listening() != self.stop_wanted(self.phase) {
+            self.sync_mic_guards();
+        }
         let unix = now_unix();
         if self.dnd_until.is_some_and(|until| unix >= until as f64) {
             self.set_dnd(None);
@@ -2246,7 +2404,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -2299,7 +2458,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -2431,7 +2591,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -2614,7 +2775,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -2678,7 +2840,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -2799,7 +2962,8 @@ mod tests {
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
         config.quack.api_key_env = "QUACK_TEST_CORE_MISSING_VOICE_KEY".into();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -2869,7 +3033,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -3014,7 +3179,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -3156,7 +3322,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
-        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
             &config,
             Some(runtime),
@@ -3224,5 +3391,198 @@ mod tests {
         );
         assert_eq!(mic.mode(), MicMode::Stream);
         core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn stop_word_arms_during_music_airplay_youtube_only_with_aec_and_unmuted_mic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+
+        // 1. Without AEC3: media playing MUST NOT arm offline StopWord.
+        let mut core_no_aec = Core::new(
+            CoreConfig {
+                aec_enabled: false,
+                stop_word_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui: ui.clone(),
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx.clone(),
+        );
+        core_no_aec.handle(CoreEvent::QuackMediaPlaying(true));
+        assert!(
+            !mic.stop_listening(),
+            "stop_wanted must stay false during media playback without AEC3"
+        );
+
+        // 2. With AEC3 + unmuted mic: AirPlay / Music / YouTube arms StopWord, and mute disarms it.
+        let mic2 = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                stop_word_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic2),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        assert!(!mic2.stop_listening());
+
+        // AirPlay NowPlaying active -> stop_listening true.
+        let mut np = crate::airplay::NowPlaying::default();
+        np.source = "Phone".into();
+        np.title = "Track".into();
+        np.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(np)));
+        assert!(mic2.stop_listening());
+
+        // Muting mic disarms stop_listening immediately.
+        core.handle(CoreEvent::Ui(UiEvent::ControlTile("mic".into())));
+        assert!(!mic2.stop_listening());
+        // Unmuting restores stop_listening.
+        core.handle(CoreEvent::Ui(UiEvent::ControlTile("mic".into())));
+        assert!(mic2.stop_listening());
+
+        // Saying offline "Stop" clears AirPlay + YouTube + Music and disarms stop_listening.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(quack.runtime().ctx.youtube.play(None, Some("lofi")))
+            .unwrap();
+        assert_eq!(
+            quack.runtime().ctx.youtube.playback_state().status,
+            quack_agent::youtube::YouTubeStatus::Playing
+        );
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.95,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert!(core.now_playing.is_none());
+        assert_eq!(
+            quack.runtime().ctx.youtube.playback_state().status,
+            quack_agent::youtube::YouTubeStatus::Idle
+        );
+        assert!(!mic2.stop_listening());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn snooze_word_arms_strictly_in_ringing_and_extends_timer_by_60_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                stop_word_enabled: true,
+                snooze_word_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Disarmed in Home, Listening, Thinking, Speaking, Error, and during media playback.
+        for phase in [
+            Phase::Home,
+            Phase::Listening,
+            Phase::Thinking,
+            Phase::Speaking,
+            Phase::Error,
+        ] {
+            core.set_phase(phase);
+            assert!(!mic.snooze_listening(), "snooze must be off in {phase:?}");
+        }
+        core.set_phase(Phase::Home);
+        core.handle(CoreEvent::QuackMediaPlaying(true));
+        assert!(!mic.snooze_listening());
+        core.handle(CoreEvent::QuackMediaPlaying(false));
+
+        // Start an immediately-due timer -> Phase::Ringing arms snooze_listening.
+        core.handle(CoreEvent::Ui(UiEvent::TimerStart(0, Some("Pasta".into()))));
+        core.tick();
+        assert_eq!(core.phase, Phase::Ringing);
+        assert!(mic.snooze_listening(), "snooze must arm in Phase::Ringing");
+
+        // Saying "Snooze" stops the bell, returns to Home, disarms snooze, and schedules +60s timer.
+        core.handle(CoreEvent::SnoozeWord(wakeword::Detection {
+            name: "snooze".into(),
+            probability: 0.93,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(!mic.snooze_listening());
+        assert!(core.bell.is_none());
+        let now = now_unix();
+        let rows = core.d.timers.rows(now);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Pasta");
+        let remaining_s = rows[0].due_unix - now;
+        assert!(
+            (55.0..=61.0).contains(&remaining_s),
+            "expected ~60s snoozed timer, got {remaining_s}s (left={})",
+            rows[0].left
+        );
     }
 }

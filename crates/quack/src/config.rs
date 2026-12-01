@@ -155,6 +155,10 @@ pub struct QuackCfg {
     /// Declarative multi-source Weather providers (`[quack.weather]` + `[[quack.weather.sources]]`).
     #[serde(default)]
     pub weather: quack_agent::WeatherConfig,
+    /// Optional room / Home Assistant area name for this unit (`""` = always speak confirmations;
+    /// non-empty enables chime-only ack for same-room lights/switches/fans/media_players and local volume/brightness/focus).
+    #[serde(default)]
+    pub room: String,
 }
 
 /// Declarative pluggable wake-word settings (`[quack.wake]`).
@@ -232,6 +236,7 @@ impl Default for QuackCfg {
             companion_bind: "0.0.0.0:8080".into(),
             companion_name: String::new(),
             weather: quack_agent::WeatherConfig::default(),
+            room: String::new(),
         }
     }
 }
@@ -1629,5 +1634,19 @@ priority = 20
             "version = 1\n[quack]\nenabled = true\ncompanion_name = \"Kitchen\\nEvil\"\n",
         );
         assert!(load(Some(&p_bad_name), false).is_err());
+    }
+
+    #[test]
+    fn quack_room_defaults_empty_and_parses_from_toml() {
+        let def = Config::default();
+        assert!(def.quack.room.is_empty());
+
+        let d = tmp("quack-room");
+        let p = write(
+            &d,
+            "version = 1\n[quack]\nroom = \"Living Room\"\n",
+        );
+        let (cfg, _) = load(Some(&p), false).unwrap();
+        assert_eq!(cfg.quack.room, "Living Room");
     }
 }

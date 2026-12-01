@@ -389,6 +389,7 @@ impl LiveVoiceTurnHandle {
         if let Some(stream) = self.voice_stream.lock().unwrap().take() {
             stream.abort();
         }
+        controller.clear_voice_tool_pill();
         controller.mark_ui_dirty();
         log::info!(
             event = "quack_voice_cancelled",
@@ -459,6 +460,12 @@ impl QuackApplianceController {
         *self.qa_next_voice.lock().unwrap() = Some(session);
     }
 
+    /// Enable or disable `CloseMicPreserveSession` session exit on injected QA transports.
+    #[cfg(feature = "qa")]
+    pub fn set_qa_close_on_terminal_turn(&self, close: bool) {
+        self.qa_close_on_terminal_turn.store(close, Ordering::Release);
+    }
+
     /// Resolves the live voice provider API key from `<state_dir>/ai-auth.json` first,
     /// falling back to `self.api_key_env` in the process environment.
     pub(super) fn resolve_voice_api_key(&self) -> Result<String, String> {
@@ -515,11 +522,24 @@ impl QuackApplianceController {
         let injected = self.qa_next_voice.lock().unwrap().take();
         #[cfg(not(feature = "qa"))]
         let injected: Option<Arc<dyn VoiceSession>> = None;
+        #[cfg(feature = "qa")]
+        let close_on_terminal_turn =
+            injected.is_none() || self.qa_close_on_terminal_turn.load(Ordering::Acquire);
+        #[cfg(not(feature = "qa"))]
+        let close_on_terminal_turn = true;
         let api_key = if injected.is_some() {
             String::new()
         } else {
             self.resolve_voice_api_key()?
         };
+
+        self.clear_voice_tool_pill();
+        let pill_bridge = VoicePillBridge {
+            pill: Arc::clone(&self.voice_tool_pill),
+            ui_dirty: self.ui_dirty.clone(),
+            tokio_handle: self.tokio_rt.handle().clone(),
+        };
+        let device_room = self.device_room.clone();
 
         let (pcm_tx, mut pcm_rx) =
             tokio::sync::mpsc::channel::<Vec<u8>>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
@@ -573,10 +593,17 @@ impl QuackApplianceController {
             activity.speaking.store(true, Ordering::Release);
         }
         self.tokio_rt.spawn(async move {
+            struct StartedToolCall {
+                provider_turn: u64,
+                canonical_tool: String,
+                canonical_args: Value,
+            }
             struct CompletedToolCall {
                 provider_turn: u64,
                 call_id: String,
                 wire_name: String,
+                canonical_args: Value,
+                previous_home: Option<PreviousHomeSnapshot>,
                 started_ms: u64,
                 arguments: Value,
                 res: ToolInvocationResult,
@@ -588,6 +615,7 @@ impl QuackApplianceController {
             }
             enum LoopAction {
                 Voice(Result<Option<VoiceEvent>, String>),
+                ToolStarted(StartedToolCall),
                 ToolDone(CompletedToolCall),
                 AudioDrained,
                 PlaybackComplete,
@@ -708,6 +736,8 @@ impl QuackApplianceController {
 
             let mut job_rx = runtime.ctx.jobs.subscribe();
 
+            let (tool_start_tx, mut tool_start_rx) =
+                tokio::sync::mpsc::unbounded_channel::<StartedToolCall>();
             let (tool_res_tx, mut tool_res_rx) =
                 tokio::sync::mpsc::unbounded_channel::<CompletedToolCall>();
             let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
@@ -738,6 +768,11 @@ impl QuackApplianceController {
             let mut tool_completed_in_turn = false;
             let mut silent_tool_turn_complete_skipped = false;
             let mut suppress_post_tool_sound_audio = false;
+            let mut suppress_post_tool_chime_audio = false;
+            let mut post_tool_output_suppressed = false;
+            let mut turn_tool_outcomes: Vec<crate::duplex::ToolTurnOutcome> = Vec::new();
+            let mut pending_turn_closure: Option<crate::duplex::TurnClosurePolicy> = None;
+            let mut closed_for_terminal_action = false;
             let mut local_barge_in_suppress_output = false;
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
@@ -769,8 +804,9 @@ impl QuackApplianceController {
                         biased;
                         _ = wake_bg.notified() => LoopAction::Cancelled,
                         _ = barge_in_wake_bg.notified() => LoopAction::LocalBargeIn,
-                        event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
+                        Some(started) = tool_start_rx.recv() => LoopAction::ToolStarted(started),
                         Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
+                        event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
                         _ = async {
                             if let Some(rx) = audio_drain_rx.as_mut() {
                                 let _ = rx.await;
@@ -831,6 +867,11 @@ impl QuackApplianceController {
                         sound_boundary.store(0, Ordering::Release);
                         speaking_notified = false;
                         local_barge_in_suppress_output = true;
+                        suppress_post_tool_chime_audio = false;
+                        post_tool_output_suppressed = false;
+                        pending_turn_closure = None;
+                        turn_tool_outcomes.clear();
+                        pill_bridge.clear();
                         capture_bg.lock().unwrap().cancel();
                         timer.mark_barge_in();
                         ui_dirty.mark();
@@ -846,6 +887,12 @@ impl QuackApplianceController {
                         speaking_notified = false;
                         restart_confirmation_requested = false;
                         thinking_notified = std::mem::take(&mut next_input_complete);
+                        let close_now = pending_turn_closure.take()
+                            == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
+                            && close_on_terminal_turn
+                            && !thinking_notified
+                            && heard.is_empty()
+                            && in_flight_tools.is_empty();
                         if (thinking_notified || !heard.is_empty())
                             && let Some(id) = draining_sound.take()
                         {
@@ -859,6 +906,15 @@ impl QuackApplianceController {
                         }) {
                             let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
                             sound_boundary.store(id, Ordering::Release);
+                        } else if close_now && !go_away_received {
+                            preserve_resume_bg.store(true, Ordering::Release);
+                            closed_for_terminal_action = true;
+                            log::info!(
+                                event = "quack_voice_terminal_close",
+                                turn_id = turn_id;
+                                "closing live voice turn cleanly after terminal action (resume token preserved)"
+                            );
+                            break;
                         } else if !go_away_received {
                             let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
                             if thinking_notified {
@@ -901,6 +957,21 @@ impl QuackApplianceController {
                             )
                         {
                             let _ = session.send_text(&msg).await;
+                        }
+                    }
+                    LoopAction::ToolStarted(started) => {
+                        if started.provider_turn == provider_turn {
+                            let home_snapshot = if runtime.ctx.has_home_snapshot() {
+                                runtime.ctx.home_entities_cached(Duration::from_secs(86_400))
+                            } else {
+                                Vec::new()
+                            };
+                            let label = format_pending_tool_pill(
+                                &started.canonical_tool,
+                                &started.canonical_args,
+                                &home_snapshot,
+                            );
+                            pill_bridge.set_pending(label);
                         }
                     }
                     LoopAction::ToolDone(completed) => {
@@ -969,6 +1040,42 @@ impl QuackApplianceController {
                         }
                         if !late {
                             tool_completed_in_turn = true;
+                            let outcome = crate::duplex::ToolTurnOutcome::from_invocation(
+                                &completed.res.tool,
+                                &completed.canonical_args,
+                                completed.res.ok,
+                                &completed.res.output,
+                                presentation_id.is_some(),
+                            );
+                            turn_tool_outcomes.push(outcome);
+                            let home_snapshot = if runtime.ctx.has_home_snapshot() {
+                                runtime.ctx.home_entities_cached(Duration::from_secs(86_400))
+                            } else {
+                                Vec::new()
+                            };
+                            let (pill_text, pill_ok, undo_action) = build_committed_tool_pill(
+                                &completed.res,
+                                &completed.canonical_args,
+                                completed.previous_home.as_ref(),
+                                &home_snapshot,
+                                &runtime,
+                            );
+                            let chime_ack = in_flight_tools.is_empty()
+                                && crate::duplex::should_chime_only_ack(
+                                    &device_room,
+                                    &turn_tool_outcomes,
+                                    &home_snapshot,
+                                );
+                            let pill_ttl = if chime_ack {
+                                Duration::from_millis(2200)
+                            } else {
+                                Duration::from_secs(6)
+                            };
+                            pill_bridge.set_committed(pill_text, pill_ok, undo_action, pill_ttl);
+                            if chime_ack {
+                                suppress_post_tool_chime_audio = true;
+                                let _ = core_tx.send(CoreEvent::QuackVoiceChimeAck);
+                            }
                         }
                         if completed.res.ok && completed.res.tool == "sounds.close" {
                             sound_job = None;
@@ -1109,8 +1216,11 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            if suppress_post_tool_sound_audio {
-                                timer.trace.duplicate_leadin_suppressed = true;
+                            if suppress_post_tool_sound_audio || suppress_post_tool_chime_audio {
+                                post_tool_output_suppressed = true;
+                                if suppress_post_tool_sound_audio {
+                                    timer.trace.duplicate_leadin_suppressed = true;
+                                }
                                 continue;
                             }
                             if audio_drain_rx.is_some() || turn_complete_pending {
@@ -1138,10 +1248,13 @@ impl QuackApplianceController {
                                 runtime.ctx.traces.record_dropped_stale_audio(1);
                                 continue;
                             }
-                            if suppress_post_tool_sound_audio {
+                            if suppress_post_tool_sound_audio || suppress_post_tool_chime_audio {
+                                post_tool_output_suppressed = true;
                                 timer.trace.audio_chunks_post_tool =
                                     timer.trace.audio_chunks_post_tool.saturating_add(1);
-                                timer.trace.duplicate_leadin_suppressed = true;
+                                if suppress_post_tool_sound_audio {
+                                    timer.trace.duplicate_leadin_suppressed = true;
+                                }
                                 continue;
                             }
                             if tool_completed_in_turn {
@@ -1243,7 +1356,33 @@ impl QuackApplianceController {
                             timer.mark_tool_call();
                             // Any subsequent tool call in a compound turn re-enables spoken responses.
                             suppress_post_tool_sound_audio = false;
+                            suppress_post_tool_chime_audio = false;
                             let started_ms = timer.elapsed_ms();
+                            let (canonical_tool, canonical_args) =
+                                quack_agent::voice_facade::resolve_voice_facade_call(
+                                    &name,
+                                    arguments.clone(),
+                                )
+                                .unwrap_or_else(|_| (name.clone(), arguments.clone()));
+                            let previous_home = if canonical_tool == "home.set"
+                                && runtime.ctx.has_home_snapshot()
+                            {
+                                let eid = canonical_args
+                                    .get("entity_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                capture_previous_home_snapshot(
+                                    &runtime.ctx.home_entities_cached(Duration::from_secs(86_400)),
+                                    eid,
+                                )
+                            } else {
+                                None
+                            };
+                            let _ = tool_start_tx.send(StartedToolCall {
+                                provider_turn,
+                                canonical_tool: canonical_tool.clone(),
+                                canonical_args: canonical_args.clone(),
+                            });
                             let needs_sound_lang = matches!(
                                 name.as_str(),
                                 "sounds_play"
@@ -1288,6 +1427,8 @@ impl QuackApplianceController {
                                     provider_turn,
                                     call_id: call_id_bg,
                                     wire_name: wire_name_bg,
+                                    canonical_args,
+                                    previous_home,
                                     started_ms,
                                     arguments: args_bg,
                                     res,
@@ -1298,6 +1439,7 @@ impl QuackApplianceController {
                                 prev.abort();
                             }
                             silent_tool_turn_complete_skipped = false;
+                            post_tool_output_suppressed = false;
                         }
                         Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
                             for id in ids {
@@ -1362,6 +1504,11 @@ impl QuackApplianceController {
                             tool_completed_in_turn = false;
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
+                            suppress_post_tool_chime_audio = false;
+                            post_tool_output_suppressed = false;
+                            pending_turn_closure = None;
+                            turn_tool_outcomes.clear();
+                            pill_bridge.clear();
                             local_barge_in_suppress_output = false;
                             sound_boundary.store(0, Ordering::Release);
                             if let Some(id) = voice_sound.take() {
@@ -1406,6 +1553,7 @@ impl QuackApplianceController {
                                 || (tool_completed_in_turn && !silent_tool_turn_complete_skipped))
                                 && (memory_socket_used
                                     || (!speaking_notified
+                                        && !post_tool_output_suppressed
                                         && answer.is_empty()
                                         && audio_feeder.is_none()
                                         && pending_sound.is_none()
@@ -1450,6 +1598,13 @@ impl QuackApplianceController {
                             tool_completed_in_turn = false;
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
+                            suppress_post_tool_chime_audio = false;
+                            post_tool_output_suppressed = false;
+                            pending_turn_closure = Some(crate::duplex::classify_turn_closure(
+                                &turn_tool_outcomes,
+                            ));
+                            turn_tool_outcomes.clear();
+                            pill_bridge.tighten_expiry(Duration::from_millis(2200));
                             let (heard, answer) =
                                 (std::mem::take(&mut heard), std::mem::take(&mut answer));
                             let save_shared_history = memory_request.allows_shared_history();
@@ -1670,7 +1825,9 @@ impl QuackApplianceController {
             };
             timer.trace.dropped_pcm_frames = dropped;
             timer.trace.go_away = go_away_received;
-            runtime.ctx.traces.push(timer.finish(status));
+            if !closed_for_terminal_action {
+                runtime.ctx.traces.push(timer.finish(status));
+            }
             ui_dirty.mark();
             drop(activity);
             if !cancel_bg.load(Ordering::Acquire) && runtime.ctx.sessions.is_turn_current(turn_id) {
@@ -1951,6 +2108,450 @@ fn classify_voice_error(msg: &str) -> String {
         "ws_closed".to_string()
     } else {
         "provider_error".to_string()
+    }
+}
+
+#[derive(Clone)]
+struct VoicePillBridge {
+    pill: Arc<Mutex<Option<VoiceToolPillState>>>,
+    ui_dirty: UiDirtyWake,
+    tokio_handle: tokio::runtime::Handle,
+}
+
+impl VoicePillBridge {
+    fn spawn_expiry(&self, delay: Duration) {
+        let pill = Arc::clone(&self.pill);
+        let dirty = self.ui_dirty.clone();
+        self.tokio_handle.spawn(async move {
+            tokio::time::sleep(delay + Duration::from_millis(20)).await;
+            let cleared = {
+                let mut guard = pill.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|p| Instant::now() >= p.expires_at)
+                {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                dirty.mark();
+            }
+        });
+    }
+
+    fn set_pending(&self, text: String) {
+        let mut guard = self.pill.lock().unwrap();
+        *guard = Some(VoiceToolPillState {
+            text,
+            ok: false,
+            undo_action: None,
+            expires_at: Instant::now() + Duration::from_secs(6),
+        });
+        drop(guard);
+        self.ui_dirty.mark();
+    }
+
+    fn set_committed(
+        &self,
+        text: String,
+        ok: bool,
+        undo_action: Option<VoiceToolUndoAction>,
+        ttl: Duration,
+    ) {
+        let mut guard = self.pill.lock().unwrap();
+        *guard = Some(VoiceToolPillState {
+            text,
+            ok,
+            undo_action,
+            expires_at: Instant::now() + ttl,
+        });
+        drop(guard);
+        self.spawn_expiry(ttl);
+        self.ui_dirty.mark();
+    }
+
+    fn tighten_expiry(&self, max_remaining: Duration) {
+        let target = Instant::now() + max_remaining;
+        let delay = {
+            let mut guard = self.pill.lock().unwrap();
+            let Some(ref mut pill) = *guard else {
+                return;
+            };
+            if pill.expires_at > target {
+                pill.expires_at = target;
+            }
+            pill.expires_at.saturating_duration_since(Instant::now())
+        };
+        self.spawn_expiry(delay);
+    }
+
+    fn clear(&self) {
+        if self.pill.lock().unwrap().take().is_some() {
+            self.ui_dirty.mark();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreviousHomeSnapshot {
+    state: String,
+    brightness_pct: Option<u64>,
+}
+
+fn capture_previous_home_snapshot(
+    home_cache: &[quack_agent::state::HomeEntity],
+    entity_id: &str,
+) -> Option<PreviousHomeSnapshot> {
+    let ent = home_cache.iter().find(|e| e.entity_id == entity_id)?;
+    let brightness_pct = ent
+        .attributes
+        .get("brightness")
+        .and_then(Value::as_u64)
+        .map(|b| ((b * 100) + 127) / 255)
+        .filter(|&pct| pct > 0);
+    Some(PreviousHomeSnapshot {
+        state: ent.state.clone(),
+        brightness_pct,
+    })
+}
+
+fn clamp_pill_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars().take(max_chars.saturating_sub(1)) {
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn humanize_identifier(raw: &str) -> String {
+    let tail = raw.split_once('.').map(|(_, t)| t).unwrap_or(raw);
+    let mut out = Vec::new();
+    for word in tail.split(['_', '-']).filter(|w| !w.is_empty()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.push(format!("{}{}", first.to_uppercase(), chars.as_str()));
+        }
+    }
+    if out.is_empty() {
+        "Action".to_string()
+    } else {
+        out.join(" ")
+    }
+}
+
+fn capitalize_word(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn format_timer_duration_short(secs: u64) -> String {
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m}:{s:02}")
+    }
+}
+
+fn resolve_home_friendly_name(
+    home_cache: &[quack_agent::state::HomeEntity],
+    entity_id: &str,
+) -> String {
+    home_cache
+        .iter()
+        .find(|e| e.entity_id == entity_id)
+        .map(|e| e.friendly_name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| humanize_identifier(entity_id))
+}
+
+fn format_pending_tool_pill(
+    canonical_tool: &str,
+    canonical_args: &Value,
+    home_cache: &[quack_agent::state::HomeEntity],
+) -> String {
+    let label = match canonical_tool {
+        "home.set" => {
+            let eid = canonical_args
+                .get("entity_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("{}…", resolve_home_friendly_name(home_cache, eid))
+        }
+        "home.scene" => {
+            let sid = canonical_args
+                .get("scene_id")
+                .or_else(|| canonical_args.get("entity_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("{}…", resolve_home_friendly_name(home_cache, sid))
+        }
+        "timer.set" => "Setting timer…".to_string(),
+        "timer.cancel" => "Cancelling timer…".to_string(),
+        "settings.patch" => {
+            if canonical_args.get("volume").is_some() {
+                "Volume…".to_string()
+            } else if canonical_args.get("brightness").is_some() {
+                "Brightness…".to_string()
+            } else if canonical_args.get("focus_mode").is_some()
+                || canonical_args.get("night_mode").is_some()
+            {
+                "Focus…".to_string()
+            } else {
+                "Settings…".to_string()
+            }
+        }
+        "speaker.volume" => "Volume…".to_string(),
+        "focus.set" => "Focus…".to_string(),
+        "music.play" | "music.control" => "Music…".to_string(),
+        "youtube.play" | "youtube.control" => "YouTube…".to_string(),
+        "app.open" => {
+            let app = canonical_args
+                .get("app")
+                .and_then(Value::as_str)
+                .map(humanize_identifier)
+                .unwrap_or_else(|| "App".to_string());
+            format!("Opening {app}…")
+        }
+        "media.stop" => "Stopping…".to_string(),
+        other => format!("{}…", humanize_identifier(other)),
+    };
+    clamp_pill_text(&label, 42)
+}
+
+fn build_committed_tool_pill(
+    res: &ToolInvocationResult,
+    canonical_args: &Value,
+    previous_home: Option<&PreviousHomeSnapshot>,
+    home_cache: &[quack_agent::state::HomeEntity],
+    runtime: &QuackRuntime,
+) -> (String, bool, Option<VoiceToolUndoAction>) {
+    let tool = res.tool.as_str();
+    let needs_confirmation =
+        res.output.get("status").and_then(Value::as_str) == Some("confirmation_required");
+
+    if !res.ok {
+        let base = match tool {
+            "home.set" | "home.scene" => {
+                let eid = canonical_args
+                    .get("entity_id")
+                    .or_else(|| canonical_args.get("scene_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                resolve_home_friendly_name(home_cache, eid)
+            }
+            "timer.set" | "timer.cancel" => "Timer".to_string(),
+            "speaker.volume" => "Volume".to_string(),
+            _ => humanize_identifier(tool),
+        };
+        return (clamp_pill_text(&format!("{base} · Failed"), 42), false, None);
+    }
+
+    if needs_confirmation {
+        let eid = canonical_args
+            .get("entity_id")
+            .or_else(|| canonical_args.get("scene_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = if eid.is_empty() {
+            humanize_identifier(tool)
+        } else {
+            resolve_home_friendly_name(home_cache, eid)
+        };
+        return (clamp_pill_text(&format!("{name} · Confirm"), 42), false, None);
+    }
+
+    match tool {
+        "home.set" => {
+            let observed = &res.output["observed"];
+            let eid = observed
+                .get("entity_id")
+                .and_then(Value::as_str)
+                .or_else(|| canonical_args.get("entity_id").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            let friendly = observed
+                .get("friendly_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| resolve_home_friendly_name(home_cache, &eid));
+            let state_raw = observed
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("done");
+            let state_label = if let Some(pct) = canonical_args.get("brightness_pct").and_then(Value::as_u64)
+                && state_raw.eq_ignore_ascii_case("on")
+            {
+                format!("{pct}%")
+            } else {
+                capitalize_word(state_raw)
+            };
+            let domain = eid.split('.').next().unwrap_or("");
+            let undo = if matches!(domain, "light" | "switch" | "fan" | "media_player") {
+                let (prev_state, prev_brightness) = match previous_home {
+                    Some(prev) => (prev.state.clone(), prev.brightness_pct),
+                    None => {
+                        let fallback = if state_raw.eq_ignore_ascii_case("on") {
+                            "off"
+                        } else if state_raw.eq_ignore_ascii_case("off") {
+                            "on"
+                        } else {
+                            ""
+                        };
+                        (fallback.to_string(), None)
+                    }
+                };
+                if prev_state.is_empty() {
+                    None
+                } else {
+                    Some(VoiceToolUndoAction::HomeRevert {
+                        entity_id: eid,
+                        previous_state: prev_state,
+                        previous_brightness_pct: prev_brightness,
+                    })
+                }
+            } else {
+                None
+            };
+            (
+                clamp_pill_text(&format!("{friendly} · {state_label}"), 42),
+                true,
+                undo,
+            )
+        }
+        "home.scene" => {
+            let observed = &res.output["observed"];
+            let sid = observed
+                .get("entity_id")
+                .and_then(Value::as_str)
+                .or_else(|| canonical_args.get("scene_id").and_then(Value::as_str))
+                .unwrap_or("");
+            let friendly = observed
+                .get("friendly_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| resolve_home_friendly_name(home_cache, sid));
+            (clamp_pill_text(&format!("{friendly} · Active"), 42), true, None)
+        }
+        "timer.set" => {
+            let timer = &res.output["timer"];
+            let secs = timer.get("duration_secs").and_then(Value::as_u64).unwrap_or(0);
+            let formatted = format_timer_duration_short(secs);
+            let label = timer
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("timer"))
+                .unwrap_or("Timer");
+            let undo = timer
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|id| VoiceToolUndoAction::TimerCancel {
+                    timer_id: id.to_string(),
+                });
+            (
+                clamp_pill_text(&format!("{label} · {formatted}"), 42),
+                true,
+                undo,
+            )
+        }
+        "timer.cancel" => ("Timer · Cancelled".to_string(), true, None),
+        "settings.patch" => {
+            let settings = &res.output["settings"];
+            let label = if canonical_args.get("volume").is_some()
+                && let Some(vol) = settings.get("volume").and_then(Value::as_u64)
+            {
+                format!("Volume · {vol}%")
+            } else if canonical_args.get("brightness").is_some()
+                && let Some(b) = settings.get("brightness").and_then(Value::as_u64)
+            {
+                format!("Brightness · {b}%")
+            } else if let Some(mode) = canonical_args.get("focus_mode").and_then(Value::as_str) {
+                format!("Focus · {}", humanize_identifier(mode))
+            } else {
+                "Settings · Updated".to_string()
+            };
+            let undo = (runtime.ctx.settings.undo_depth() > 0)
+                .then_some(VoiceToolUndoAction::SettingsUndo);
+            (clamp_pill_text(&label, 42), true, undo)
+        }
+        "speaker.volume" => {
+            let read_only = canonical_args.get("action").and_then(Value::as_str) == Some("status");
+            if read_only {
+                let pct = res.output.get("percent").and_then(Value::as_u64).unwrap_or(0);
+                return (format!("Volume · {pct}%"), true, None);
+            }
+            let muted = res.output.get("muted").and_then(Value::as_bool) == Some(true);
+            let label = if muted {
+                "Volume · Muted".to_string()
+            } else {
+                let pct = res.output.get("percent").and_then(Value::as_u64).unwrap_or(0);
+                format!("Volume · {pct}%")
+            };
+            let undo = (runtime.ctx.settings.undo_depth() > 0)
+                .then_some(VoiceToolUndoAction::SettingsUndo);
+            (label, true, undo)
+        }
+        "focus.set" => {
+            let mode = canonical_args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(humanize_identifier)
+                .unwrap_or_else(|| "Updated".to_string());
+            let undo = (runtime.ctx.settings.undo_depth() > 0)
+                .then_some(VoiceToolUndoAction::SettingsUndo);
+            (clamp_pill_text(&format!("Focus · {mode}"), 42), true, undo)
+        }
+        "app.open" => {
+            let app = canonical_args
+                .get("app")
+                .and_then(Value::as_str)
+                .map(humanize_identifier)
+                .unwrap_or_else(|| "App".to_string());
+            (clamp_pill_text(&format!("Opened · {app}"), 42), true, None)
+        }
+        "media.stop" => ("Media · Stopped".to_string(), true, None),
+        "music.play" => ("Music · Playing".to_string(), true, None),
+        "music.control" => {
+            let act = canonical_args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(capitalize_word)
+                .unwrap_or_else(|| "Updated".to_string());
+            (clamp_pill_text(&format!("Music · {act}"), 42), true, None)
+        }
+        "youtube.play" => ("YouTube · Playing".to_string(), true, None),
+        "youtube.control" => {
+            let act = canonical_args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(capitalize_word)
+                .unwrap_or_else(|| "Updated".to_string());
+            (clamp_pill_text(&format!("YouTube · {act}"), 42), true, None)
+        }
+        other => (clamp_pill_text(&format!("{} · Done", humanize_identifier(other)), 42), true, None),
     }
 }
 
@@ -2619,5 +3220,265 @@ mod capture_tests {
             "completed trace must capture post-tool audio chunks; traces={traces:?}"
         );
         handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn voice_tool_pill_optimistic_pending_committed_and_undo_flows_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let home = Arc::new(quack_agent::state::MockHomeAdapter::sample_household());
+        rt_cfg.home_adapter = Some(home.clone());
+        rt_cfg.safety.allowed_ha_entities.insert("light.living_room".into());
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        // Warm home cache so previous_state ("off") and friendly_name ("Living Room Light") are known.
+        let _ = controller.runtime().ctx.home_entities_cached(Duration::ZERO);
+
+        // 1. Home light toggle -> committed pill + HomeRevert undo reverts back to "off".
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "pill-home-1".into(),
+            name: "home_control".into(),
+            arguments: json!({ "action": "set", "entity_id": "light.living_room", "command": "on" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut committed = None;
+        while Instant::now() < deadline {
+            let snap = controller.voice_tool_pill_snapshot();
+            if snap.1 && snap.2 && snap.0.contains("Living Room Light") {
+                committed = Some(snap);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (pill_text, pill_ok, can_undo) =
+            committed.expect("expected committed Living Room Light pill with Undo");
+        assert!(pill_ok);
+        assert!(can_undo);
+        assert!(pill_text.contains("On"), "pill={pill_text}");
+        assert_eq!(
+            home.get_entity("light.living_room").unwrap().state,
+            "on"
+        );
+
+        // Tap Undo -> reverts light.living_room back to "off" and updates pill to "Undone".
+        controller.trigger_voice_tool_undo();
+        controller.flush_touch_queue();
+        assert_eq!(
+            home.get_entity("light.living_room").unwrap().state,
+            "off"
+        );
+        assert_eq!(
+            controller.voice_tool_pill_snapshot(),
+            ("Undone".to_string(), true, false)
+        );
+        handle.cancel(&controller);
+
+        // 2. Timer set -> committed pill + TimerCancel undo removes the created timer.
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(ScriptedResultVoiceSession::new());
+        session2.push_ok(VoiceEvent::SessionReady);
+        session2.push_ok(VoiceEvent::ToolCall {
+            call_id: "pill-timer-1".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 300, "label": "Tea" }),
+        });
+        controller.inject_qa_voice(session2.clone());
+        let handle2 = controller
+            .start_live_voice_turn(player.clone(), core_tx2, ui_tx2, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = controller.voice_tool_pill_snapshot();
+            if snap.1 && snap.2 && snap.0.contains("5:00") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(controller.runtime().ctx.timers.list().len(), 1);
+        assert_eq!(
+            controller.voice_tool_pill_snapshot(),
+            ("Tea · 5:00".to_string(), true, true)
+        );
+        controller.trigger_voice_tool_undo();
+        controller.flush_touch_queue();
+        assert!(
+            controller.runtime().ctx.timers.list().is_empty(),
+            "TimerCancel undo must cancel the created timer"
+        );
+        assert_eq!(
+            controller.voice_tool_pill_snapshot(),
+            ("Undone".to_string(), true, false)
+        );
+        handle2.cancel(&controller);
+
+        // 3. settings.patch -> committed pill + SettingsUndo restores brightness.
+        let before_brightness = controller.runtime().ctx.settings.get().brightness;
+        let (core_tx3, _core_rx3) = std::sync::mpsc::channel();
+        let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
+        let session3 = Arc::new(ScriptedResultVoiceSession::new());
+        session3.push_ok(VoiceEvent::SessionReady);
+        session3.push_ok(VoiceEvent::ToolCall {
+            call_id: "pill-set-1".into(),
+            name: "device_control".into(),
+            arguments: json!({ "action": "brightness", "level": 42 }),
+        });
+        controller.inject_qa_voice(session3);
+        let handle3 = controller
+            .start_live_voice_turn(player, core_tx3, ui_tx3, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = controller.voice_tool_pill_snapshot();
+            if snap.1 && snap.2 && snap.0.contains("42%") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(controller.runtime().ctx.settings.get().brightness, 42);
+        controller.trigger_voice_tool_undo();
+        controller.flush_touch_queue();
+        assert_eq!(
+            controller.runtime().ctx.settings.get().brightness,
+            before_brightness
+        );
+        handle3.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn same_room_chime_ack_suppresses_tts_and_closes_session_preserving_resume_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.room = "Living Room".into();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let home = quack_agent::state::MockHomeAdapter::sample_household();
+        // Annotate light.living_room with area_name = "Living Room".
+        let mut lr = home.get_entity("light.living_room").unwrap();
+        lr.attributes["area_name"] = json!("Living Room");
+        let home = Arc::new(home);
+        // Seed entity attributes via a custom wrapper so home_cache sees area_name = "Living Room".
+        struct RoomHome(Arc<quack_agent::state::MockHomeAdapter>);
+        impl quack_agent::state::HomeAdapter for RoomHome {
+            fn list_entities(&self) -> Vec<quack_agent::state::HomeEntity> {
+                self.0
+                    .list_entities()
+                    .into_iter()
+                    .map(|mut e| {
+                        if e.entity_id == "light.living_room" {
+                            e.attributes["area_name"] = json!("Living Room");
+                        }
+                        e
+                    })
+                    .collect()
+            }
+            fn get_entity(&self, id: &str) -> Option<quack_agent::state::HomeEntity> {
+                self.0.get_entity(id)
+            }
+            fn set_entity(
+                &self,
+                id: &str,
+                action: &str,
+                params: &Value,
+            ) -> Result<quack_agent::state::HomeEntity, String> {
+                self.0.set_entity(id, action, params)
+            }
+            fn activate_scene(
+                &self,
+                id: &str,
+            ) -> Result<quack_agent::state::HomeEntity, String> {
+                self.0.activate_scene(id)
+            }
+        }
+        rt_cfg.home_adapter = Some(Arc::new(RoomHome(home.clone())));
+        rt_cfg.safety.allowed_ha_entities.insert("light.living_room".into());
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let _ = controller.runtime().ctx.home_entities_cached(Duration::ZERO);
+        controller.set_qa_close_on_terminal_turn(true);
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ResumeToken("warm-after-chime".into()));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Turn on the living room light".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "chime-1".into(),
+            name: "home_control".into(),
+            arguments: json!({ "action": "set", "entity_id": "light.living_room", "command": "on" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+
+        // Wait for QuackVoiceChimeAck (emitted immediately on ToolDone), then feed redundant
+        // post-tool Gemini TTS audio + TurnComplete.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_chime = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceChimeAck)) {
+                saw_chime = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_chime, "same-room light must emit CoreEvent::QuackVoiceChimeAck");
+
+        session.push_ok(VoiceEvent::OutputTranscript("Sure, turned it on.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![99u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_done = false;
+        let mut saw_speaking = false;
+        let mut saw_resume = false;
+        while Instant::now() < deadline {
+            match core_rx.try_recv() {
+                Ok(CoreEvent::QuackVoiceSpeaking) => saw_speaking = true,
+                Ok(CoreEvent::QuackVoiceResumeListening) => saw_resume = true,
+                Ok(CoreEvent::QuackVoiceDone { ok: true }) => {
+                    saw_done = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_done, "terminal action must close live turn cleanly");
+        assert!(
+            !saw_speaking,
+            "redundant post-tool TTS must be suppressed on chime-only ack"
+        );
+        assert!(
+            !saw_resume,
+            "CloseMicPreserveSession must not reopen bounded follow-up listening"
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("warm-after-chime"),
+            "ResumeToken must remain preserved for the next wake word"
+        );
+        assert!(
+            controller.voice_tool_pill_snapshot().0.contains("Living Room Light"),
+            "committed tool pill must remain visible for 2.2s hold"
+        );
     }
 }

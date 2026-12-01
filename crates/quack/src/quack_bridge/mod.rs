@@ -168,6 +168,28 @@ pub(super) struct HomeTileError {
     pub(super) expires_at: Instant,
 }
 
+/// Reversible action stored alongside a committed voice tool pill for 1-tap Undo (`#47`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VoiceToolUndoAction {
+    HomeRevert {
+        entity_id: String,
+        previous_state: String,
+        previous_brightness_pct: Option<u64>,
+    },
+    SettingsUndo,
+    TimerCancel {
+        timer_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VoiceToolPillState {
+    pub(crate) text: String,
+    pub(crate) ok: bool,
+    pub(crate) undo_action: Option<VoiceToolUndoAction>,
+    pub(crate) expires_at: Instant,
+}
+
 enum TouchCommand {
     Invoke(&'static str, Value),
     #[cfg_attr(not(any(test, feature = "qa")), allow(dead_code))]
@@ -199,6 +221,7 @@ pub struct QuackApplianceController {
     model: String,
     api_key_env: String,
     language: String,
+    device_room: String,
     characters_dir: PathBuf,
     packs_dir: PathBuf,
     airplay_device_name: String,
@@ -209,6 +232,7 @@ pub struct QuackApplianceController {
     airplay_music: Mutex<Option<crate::airplay::NowPlaying>>,
     voice_speaking: Arc<AtomicBool>,
     live_turns: Arc<Mutex<usize>>,
+    voice_tool_pill: Arc<Mutex<Option<VoiceToolPillState>>>,
     camera: Option<CameraPrivacyMonitor>,
     voice_sound_boundary: Arc<AtomicU64>,
     dial: Arc<Mutex<Option<crate::dial::DialServer>>>,
@@ -249,6 +273,8 @@ pub struct QuackApplianceController {
     qa_rx: Mutex<tokio::sync::mpsc::Receiver<crate::quack_qa::Request>>,
     #[cfg(feature = "qa")]
     qa_next_voice: Mutex<Option<Arc<dyn VoiceSession>>>,
+    #[cfg(feature = "qa")]
+    qa_close_on_terminal_turn: AtomicBool,
     #[cfg(feature = "qa")]
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
@@ -468,12 +494,15 @@ impl QuackApplianceController {
             #[cfg(feature = "qa")]
             qa_next_voice: Mutex::new(None),
             #[cfg(feature = "qa")]
+            qa_close_on_terminal_turn: AtomicBool::new(false),
+            #[cfg(feature = "qa")]
             qa_home_fixture,
             tokio_rt,
             runtime,
             model: cfg.quack.model.clone(),
             api_key_env: cfg.quack.api_key_env.clone(),
             language,
+            device_room: cfg.quack.room.trim().to_string(),
             characters_dir,
             packs_dir,
             airplay_device_name: cfg.satellite.name.clone(),
@@ -516,6 +545,7 @@ impl QuackApplianceController {
             wake_toast: Arc::new(Mutex::new(None)),
             voice_speaking: Arc::new(AtomicBool::new(false)),
             live_turns: Arc::new(Mutex::new(0)),
+            voice_tool_pill: Arc::new(Mutex::new(None)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
             dial: Arc::new(Mutex::new(None)),
             spotify: Mutex::new(None),
@@ -960,6 +990,124 @@ impl QuackApplianceController {
         &self.state_dir
     }
 
+    /// Snapshot of the active voice tool confirmation pill (`(text, ok, can_undo)`),
+    /// automatically clearing expired entries.
+    pub(super) fn voice_tool_pill_snapshot(&self) -> (String, bool, bool) {
+        let mut guard = self.voice_tool_pill.lock().unwrap();
+        let Some(ref pill) = *guard else {
+            return (String::new(), true, false);
+        };
+        if Instant::now() >= pill.expires_at {
+            *guard = None;
+            return (String::new(), true, false);
+        }
+        (pill.text.clone(), pill.ok, pill.undo_action.is_some())
+    }
+
+    fn spawn_voice_tool_pill_expiry(&self, delay: Duration) {
+        let pill = Arc::clone(&self.voice_tool_pill);
+        let dirty = self.ui_dirty.clone();
+        self.tokio_rt.spawn(async move {
+            tokio::time::sleep(delay + Duration::from_millis(20)).await;
+            let cleared = {
+                let mut guard = pill.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|p| Instant::now() >= p.expires_at)
+                {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                dirty.mark();
+            }
+        });
+    }
+
+    pub(crate) fn clear_voice_tool_pill(&self) {
+        let had = self.voice_tool_pill.lock().unwrap().take().is_some();
+        if had {
+            self.mark_ui_dirty();
+        }
+    }
+
+    pub(super) fn trigger_voice_tool_undo(&self) {
+        let action = {
+            let mut guard = self.voice_tool_pill.lock().unwrap();
+            let Some(ref mut pill) = *guard else {
+                return;
+            };
+            let action = pill.undo_action.take();
+            if action.is_some() {
+                pill.text = "Undone".to_string();
+                pill.ok = true;
+                pill.expires_at = Instant::now() + Duration::from_millis(1800);
+            } else {
+                *guard = None;
+            }
+            action
+        };
+        if let Some(action) = action {
+            match action {
+                VoiceToolUndoAction::HomeRevert {
+                    entity_id,
+                    previous_state,
+                    previous_brightness_pct,
+                } => {
+                    let norm = previous_state.trim().to_ascii_lowercase();
+                    let payload = match norm.as_str() {
+                        "off" => json!({ "entity_id": entity_id, "action": "off" }),
+                        "on" => {
+                            if entity_id.starts_with("light.")
+                                && let Some(pct) = previous_brightness_pct
+                            {
+                                json!({
+                                    "entity_id": entity_id,
+                                    "action": "on",
+                                    "brightness_pct": pct.clamp(1, 100),
+                                })
+                            } else {
+                                json!({ "entity_id": entity_id, "action": "on" })
+                            }
+                        }
+                        "open" => json!({ "entity_id": entity_id, "action": "open" }),
+                        "closed" => json!({ "entity_id": entity_id, "action": "close" }),
+                        _ => json!({ "entity_id": entity_id, "action": "toggle" }),
+                    };
+                    self.invoke_touch("home.set", payload);
+                }
+                VoiceToolUndoAction::SettingsUndo => {
+                    self.invoke_touch("settings.undo", json!({}));
+                }
+                VoiceToolUndoAction::TimerCancel { timer_id } => {
+                    self.invoke_touch("timer.cancel", json!({ "id": timer_id }));
+                }
+            }
+            self.spawn_voice_tool_pill_expiry(Duration::from_millis(1800));
+        }
+        self.mark_ui_dirty();
+    }
+
+    pub(crate) fn invoke_touch_media_stop(&self) {
+        self.invoke_touch("media.stop", json!({}));
+    }
+
+    pub(crate) fn build_snooze_manager(&self) -> Option<wakeword::WakeManager> {
+        let locale = self.runtime.ctx.locale();
+        crate::wake_models::build_snooze_manager(
+            &self.state_dir,
+            &self.character_dir,
+            &self.characters_dir,
+            &locale.spoken_languages,
+            &locale.ui_language,
+            &self.language,
+            &self.wake_detector_cfg,
+        )
+    }
+
     pub fn set_ui_wake_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
         self.ui_dirty.set_callback(cb);
     }
@@ -1048,7 +1196,7 @@ impl QuackApplianceController {
         }
     }
 
-    fn stop_youtube_receiver(&self) {
+    pub(crate) fn stop_youtube_receiver(&self) {
         let dial = self.dial.lock().unwrap();
         if let Some(server) = dial.as_ref() {
             server.mark_youtube_stopped();

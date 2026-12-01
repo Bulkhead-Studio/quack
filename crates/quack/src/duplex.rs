@@ -10,6 +10,197 @@
 use std::time::{Duration, Instant};
 
 use audio::{SourceId, VadFrameUpdate};
+use quack_agent::state::HomeEntity;
+use serde_json::Value;
+
+/// Action-aware turn closure decision evaluated when a voice turn finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnClosurePolicy {
+    /// Terminal utility action completed cleanly: close mic uplink / end active turn while
+    /// preserving `ResumeToken` so the next wake word resumes warm.
+    CloseMicPreserveSession,
+    /// Conversational Q&A, read-only query, confirmation prompt, cache miss, active Sound Pack,
+    /// or error: keep the bounded follow-up window open.
+    KeepBoundedFollowUp,
+}
+
+/// Deterministic summary of one tool execution inside a voice turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolTurnOutcome {
+    pub canonical_tool: String,
+    pub ok: bool,
+    pub needs_confirmation: bool,
+    pub cache_miss: bool,
+    pub sound_started: bool,
+    pub read_only_action: bool,
+    pub target_entity_id: Option<String>,
+    pub observed_area_name: Option<String>,
+    pub settings_keys: Vec<String>,
+}
+
+impl ToolTurnOutcome {
+    /// Construct a `ToolTurnOutcome` from canonical tool name, arguments, and invocation output.
+    pub fn from_invocation(
+        canonical_tool: &str,
+        args: &Value,
+        ok: bool,
+        output: &Value,
+        sound_started: bool,
+    ) -> Self {
+        let needs_confirmation =
+            output.get("status").and_then(Value::as_str) == Some("confirmation_required");
+        let cache_miss = output.get("status").and_then(Value::as_str) == Some("cache_miss");
+        let read_only_action = canonical_tool == "speaker.volume"
+            && args.get("action").and_then(Value::as_str) == Some("status");
+        let target_entity_id = match canonical_tool {
+            "home.set" => args
+                .get("entity_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            "home.scene" => args
+                .get("scene_id")
+                .or_else(|| args.get("entity_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            _ => None,
+        };
+        let observed_area_name = output
+            .pointer("/observed/attributes/area_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let settings_keys = if canonical_tool == "settings.patch" {
+            args.as_object()
+                .map(|m| m.keys().filter(|k| *k != "expected_revision").cloned().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self {
+            canonical_tool: canonical_tool.to_string(),
+            ok,
+            needs_confirmation,
+            cache_miss,
+            sound_started,
+            read_only_action,
+            target_entity_id,
+            observed_area_name,
+            settings_keys,
+        }
+    }
+}
+
+fn is_terminal_utility_action(canonical_tool: &str, read_only_action: bool) -> bool {
+    if read_only_action {
+        return false;
+    }
+    matches!(
+        canonical_tool,
+        "home.set"
+            | "home.scene"
+            | "timer.set"
+            | "timer.cancel"
+            | "settings.patch"
+            | "speaker.volume"
+            | "focus.set"
+            | "music.play"
+            | "music.control"
+            | "media.stop"
+            | "app.open"
+            | "youtube.play"
+            | "youtube.control"
+    )
+}
+
+/// Classify whether a completed voice turn should close the mic while preserving `ResumeToken`
+/// (`CloseMicPreserveSession`) or keep a bounded follow-up window (`KeepBoundedFollowUp`).
+pub fn classify_turn_closure(tool_outcomes: &[ToolTurnOutcome]) -> TurnClosurePolicy {
+    if tool_outcomes.is_empty() {
+        return TurnClosurePolicy::KeepBoundedFollowUp;
+    }
+    let all_terminal_clean = tool_outcomes.iter().all(|o| {
+        o.ok
+            && !o.needs_confirmation
+            && !o.cache_miss
+            && !o.sound_started
+            && is_terminal_utility_action(&o.canonical_tool, o.read_only_action)
+    });
+    if all_terminal_clean {
+        TurnClosurePolicy::CloseMicPreserveSession
+    } else {
+        TurnClosurePolicy::KeepBoundedFollowUp
+    }
+}
+
+fn is_chime_eligible_home_entity(canonical_tool: &str, entity_id: &str) -> bool {
+    let domain = entity_id.split('.').next().unwrap_or("");
+    match canonical_tool {
+        "home.set" => matches!(domain, "light" | "switch" | "fan" | "media_player"),
+        "home.scene" => matches!(
+            domain,
+            "scene" | "light" | "switch" | "fan" | "media_player"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` only when `device_room` is configured (non-empty) AND every tool in the turn
+/// succeeded without confirmation/error/sound and is either:
+/// - a local device setting (`settings.patch` for `volume`/`brightness`/`focus_mode`/`night_mode`,
+///   `speaker.volume` mutation, or `focus.set`), or
+/// - a same-room `home.set` / `home.scene` targeting `light.*`, `switch.*`, `fan.*`,
+///   `media_player.*` (or `scene.*` for `home.scene`) whose cached HA `area_name` matches
+///   `device_room` case-insensitively.
+pub fn should_chime_only_ack(
+    device_room: &str,
+    tool_outcomes: &[ToolTurnOutcome],
+    home_cache: &[HomeEntity],
+) -> bool {
+    let room = device_room.trim();
+    if room.is_empty() || tool_outcomes.is_empty() {
+        return false;
+    }
+    tool_outcomes.iter().all(|o| {
+        if !o.ok || o.needs_confirmation || o.cache_miss || o.sound_started || o.read_only_action
+        {
+            return false;
+        }
+        match o.canonical_tool.as_str() {
+            "settings.patch" => {
+                !o.settings_keys.is_empty()
+                    && o.settings_keys.iter().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "volume" | "brightness" | "focus_mode" | "night_mode"
+                        )
+                    })
+            }
+            "speaker.volume" | "focus.set" => true,
+            "home.set" | "home.scene" => {
+                let Some(eid) = o.target_entity_id.as_deref() else {
+                    return false;
+                };
+                if !is_chime_eligible_home_entity(&o.canonical_tool, eid) {
+                    return false;
+                }
+                let area = home_cache
+                    .iter()
+                    .find(|ent| ent.entity_id == eid)
+                    .and_then(|ent| ent.attributes.get("area_name").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(o.observed_area_name.as_deref());
+                area.is_some_and(|a| a.eq_ignore_ascii_case(room))
+            }
+            _ => false,
+        }
+    })
+}
 
 /// Initial interactive listening deadline right after wake-word or Talk button activation.
 pub const INITIAL_LISTEN_TIMEOUT: Duration = Duration::from_secs(45);
@@ -764,5 +955,217 @@ mod tests {
         ctrl.resume_followup(t0 + Duration::from_secs(1), false);
         assert!(!ctrl.is_mic_paused());
         assert!(ctrl.can_stream_mic_at(t0 + Duration::from_secs(1), true));
+    }
+
+    fn outcome(tool: &str, ok: bool) -> ToolTurnOutcome {
+        ToolTurnOutcome {
+            canonical_tool: tool.to_string(),
+            ok,
+            needs_confirmation: false,
+            cache_miss: false,
+            sound_started: false,
+            read_only_action: false,
+            target_entity_id: None,
+            observed_area_name: None,
+            settings_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn turn_closure_policy_closes_only_for_clean_terminal_utility_actions() {
+        // Pure conversational Q&A (0 tools) -> KeepBoundedFollowUp
+        assert_eq!(
+            classify_turn_closure(&[]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+
+        // Terminal utility actions -> CloseMicPreserveSession
+        for tool in [
+            "home.set",
+            "home.scene",
+            "timer.set",
+            "timer.cancel",
+            "settings.patch",
+            "speaker.volume",
+            "focus.set",
+            "music.play",
+            "music.control",
+            "media.stop",
+            "app.open",
+            "youtube.play",
+            "youtube.control",
+        ] {
+            assert_eq!(
+                classify_turn_closure(&[outcome(tool, true)]),
+                TurnClosurePolicy::CloseMicPreserveSession,
+                "expected CloseMicPreserveSession for {tool}"
+            );
+        }
+
+        // Read-only queries -> KeepBoundedFollowUp
+        for tool in [
+            "home.get",
+            "timer.list",
+            "weather.get",
+            "weather.show",
+            "calendar.next",
+            "clock.now",
+            "device.status",
+        ] {
+            assert_eq!(
+                classify_turn_closure(&[outcome(tool, true)]),
+                TurnClosurePolicy::KeepBoundedFollowUp,
+                "expected KeepBoundedFollowUp for {tool}"
+            );
+        }
+
+        // Read-only speaker.volume status -> KeepBoundedFollowUp
+        let mut vol_status = outcome("speaker.volume", true);
+        vol_status.read_only_action = true;
+        assert_eq!(
+            classify_turn_closure(&[vol_status]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+
+        // Errors, Gate::Confirm, cache_miss, sound_started -> KeepBoundedFollowUp
+        assert_eq!(
+            classify_turn_closure(&[outcome("home.set", false)]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+        let mut confirm = outcome("home.set", true);
+        confirm.needs_confirmation = true;
+        assert_eq!(
+            classify_turn_closure(&[confirm]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+        let mut miss = outcome("sounds.play", true);
+        miss.cache_miss = true;
+        assert_eq!(
+            classify_turn_closure(&[miss]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+        let mut sound = outcome("sounds.play", true);
+        sound.sound_started = true;
+        assert_eq!(
+            classify_turn_closure(&[sound]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+
+        // Compound turn: terminal + read-only query -> KeepBoundedFollowUp
+        assert_eq!(
+            classify_turn_closure(&[outcome("home.set", true), outcome("weather.get", true)]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+        // Compound turn: two terminal utility actions -> CloseMicPreserveSession
+        assert_eq!(
+            classify_turn_closure(&[outcome("home.set", true), outcome("timer.set", true)]),
+            TurnClosurePolicy::CloseMicPreserveSession
+        );
+    }
+
+    #[test]
+    fn chime_only_ack_requires_non_empty_room_and_same_room_safe_actions() {
+        let home_cache = vec![
+            HomeEntity {
+                entity_id: "light.living_room".into(),
+                domain: "light".into(),
+                friendly_name: "Living Room Lamp".into(),
+                device_class: String::new(),
+                state: "on".into(),
+                attributes: serde_json::json!({ "area_name": "Living Room" }),
+            },
+            HomeEntity {
+                entity_id: "light.kitchen".into(),
+                domain: "light".into(),
+                friendly_name: "Kitchen Light".into(),
+                device_class: String::new(),
+                state: "on".into(),
+                attributes: serde_json::json!({ "area_name": "Kitchen" }),
+            },
+            HomeEntity {
+                entity_id: "climate.living_room".into(),
+                domain: "climate".into(),
+                friendly_name: "Thermostat".into(),
+                device_class: String::new(),
+                state: "heat".into(),
+                attributes: serde_json::json!({ "area_name": "Living Room" }),
+            },
+            HomeEntity {
+                entity_id: "cover.living_room_shutter".into(),
+                domain: "cover".into(),
+                friendly_name: "Shutter".into(),
+                device_class: "shutter".into(),
+                state: "open".into(),
+                attributes: serde_json::json!({ "area_name": "Living Room" }),
+            },
+            HomeEntity {
+                entity_id: "lock.living_room".into(),
+                domain: "lock".into(),
+                friendly_name: "Side Door".into(),
+                device_class: String::new(),
+                state: "locked".into(),
+                attributes: serde_json::json!({ "area_name": "Living Room" }),
+            },
+        ];
+
+        let mut same_room_lamp = outcome("home.set", true);
+        same_room_lamp.target_entity_id = Some("light.living_room".into());
+
+        let mut vol_patch = outcome("settings.patch", true);
+        vol_patch.settings_keys = vec!["volume".into()];
+
+        // Default empty room MUST NEVER suppress TTS (C1 compatibility invariant).
+        assert!(!should_chime_only_ack("", &[same_room_lamp.clone()], &home_cache));
+        assert!(!should_chime_only_ack("   ", &[vol_patch.clone()], &home_cache));
+
+        // Same-room light matches case-insensitively -> true.
+        assert!(should_chime_only_ack(
+            "living room",
+            &[same_room_lamp.clone()],
+            &home_cache
+        ));
+
+        // Local volume/brightness/focus with configured room -> true.
+        assert!(should_chime_only_ack("Living Room", &[vol_patch], &home_cache));
+        assert!(should_chime_only_ack(
+            "Living Room",
+            &[outcome("speaker.volume", true)],
+            &home_cache
+        ));
+
+        // Cross-room light -> false.
+        let mut kitchen_lamp = outcome("home.set", true);
+        kitchen_lamp.target_entity_id = Some("light.kitchen".into());
+        assert!(!should_chime_only_ack(
+            "Living Room",
+            &[kitchen_lamp],
+            &home_cache
+        ));
+
+        // climate.*, cover.*, lock.* even in the same room -> false.
+        for sensitive in ["climate.living_room", "cover.living_room_shutter", "lock.living_room"] {
+            let mut o = outcome("home.set", true);
+            o.target_entity_id = Some(sensitive.into());
+            assert!(
+                !should_chime_only_ack("Living Room", &[o], &home_cache),
+                "{sensitive} must never chime-only ack"
+            );
+        }
+
+        // Gate::Confirm or error -> false.
+        let mut confirm = same_room_lamp.clone();
+        confirm.needs_confirmation = true;
+        assert!(!should_chime_only_ack("Living Room", &[confirm], &home_cache));
+
+        let mut err = same_room_lamp.clone();
+        err.ok = false;
+        assert!(!should_chime_only_ack("Living Room", &[err], &home_cache));
+
+        // timer.set -> false (never chime-only).
+        assert!(!should_chime_only_ack(
+            "Living Room",
+            &[outcome("timer.set", true)],
+            &home_cache
+        ));
     }
 }

@@ -286,7 +286,7 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_voice_tool_undo(move || {
-                c.invoke_touch("settings.undo", json!({}));
+                c.trigger_voice_tool_undo();
             });
         }
         {
@@ -531,16 +531,6 @@ impl QuackApplianceController {
                 );
             });
         }
-        {
-            let c = Arc::clone(&controller);
-            screen.on_quack_presence_glance_action_clicked(move || {
-                if !c.runtime.ctx.timers.list().is_empty() {
-                    c.invoke_touch("app.open", json!({ "app": "timers" }));
-                } else {
-                    c.invoke_touch("app.open", json!({ "app": "home" }));
-                }
-            });
-        }
     }
 }
 
@@ -616,21 +606,6 @@ impl QuackUiDriver {
             let dismissed = Arc::clone(&self.startup_dismissed);
             screen.on_startup_dismissed(move || {
                 dismissed.store(true, Ordering::Release);
-            });
-        }
-        {
-            let c = Arc::clone(&self.controller);
-            let tx = self.core_tx.clone();
-            let ringing_fn = std::rc::Rc::clone(&self.presence_ui_ringing);
-            screen.on_quack_presence_glance_action_clicked(move || {
-                let ringing = ringing_fn.borrow().as_ref().is_some_and(|f| f());
-                if ringing {
-                    let _ = tx.send(CoreEvent::Ui(UiEvent::Stop));
-                } else if !c.runtime.ctx.timers.list().is_empty() {
-                    c.invoke_touch("app.open", json!({ "app": "timers" }));
-                } else {
-                    c.invoke_touch("app.open", json!({ "app": "home" }));
-                }
             });
         }
         {

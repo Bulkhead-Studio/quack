@@ -283,8 +283,35 @@ pub fn spawn(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_manager(
     frames: Receiver<CaptureFrame>,
+    manager: Option<wakeword::WakeManager>,
+    stop_manager: Option<wakeword::WakeManager>,
+    refractory: Duration,
+    mic: Arc<MicControl>,
+    core: Sender<CoreEvent>,
+    enroll_tx: Option<SyncSender<CaptureFrame>>,
+    stats: Arc<Mutex<Option<wakeword::Stats>>>,
+) -> std::io::Result<JoinHandle<()>> {
+    spawn_manager_with_snooze(
+        frames,
+        manager,
+        stop_manager,
+        None,
+        refractory,
+        mic,
+        core,
+        enroll_tx,
+        stats,
+    )
+}
+
+/// Pluggable multi-slot wake thread with optional dedicated `"Snooze"` quick-phrase manager
+/// armed strictly during `Phase::Ringing`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_manager_with_snooze(
+    frames: Receiver<CaptureFrame>,
     mut manager: Option<wakeword::WakeManager>,
     mut stop_manager: Option<wakeword::WakeManager>,
+    mut snooze_manager: Option<wakeword::WakeManager>,
     refractory: Duration,
     mic: Arc<MicControl>,
     core: Sender<CoreEvent>,
@@ -296,6 +323,7 @@ pub fn spawn_manager(
         .spawn(move || {
             let mut last_stats = Instant::now();
             let mut stop_was_on = false;
+            let mut snooze_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
             let mut pre_roll_limit = manager
                 .as_ref()
@@ -303,6 +331,10 @@ pub fn spawn_manager(
             let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(24);
 
             while let Ok(frame) = frames.recv() {
+                if let Some(new_snooze) = mic.take_snooze_manager() {
+                    snooze_manager = Some(new_snooze);
+                    snooze_was_on = false;
+                }
                 // Zero-restart atomic multi-slot hot-swap (1..=4 microWakeWord + Rustpotter slots).
                 if let Some((slots, sens)) = mic.take_wake_slots() {
                     let mut adjusted = slots;
@@ -416,7 +448,37 @@ pub fn spawn_manager(
                 }
                 stop_was_on = stop_on;
 
-                if stop_fired {
+                let snooze_on = !stop_fired && mic.snooze_listening() && mic.mode() == MicMode::Wake;
+                let mut snooze_fired = false;
+                if snooze_on {
+                    if let Some(snz) = &mut snooze_manager {
+                        if !snooze_was_on {
+                            snz.reset();
+                        }
+                        match snz.feed(&frame.samples) {
+                            Ok(Some(det)) => {
+                                snooze_fired = true;
+                                let legacy = wakeword::Detection {
+                                    name: det.id,
+                                    probability: det.score,
+                                    at: det.at,
+                                    at_samples: det.at_samples,
+                                };
+                                if core.send(CoreEvent::SnoozeWord(legacy)).is_err() {
+                                    gone = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => log::warn!("snooze quick-phrase manager: {e}"),
+                        }
+                    }
+                }
+                if gone {
+                    break;
+                }
+                snooze_was_on = snooze_on;
+
+                if stop_fired || snooze_fired {
                     barge_in.disarm();
                     if let Some(m) = &mut manager {
                         m.reset();
@@ -620,5 +682,75 @@ mod tests {
         );
         assert_eq!(mic.mode(), MicMode::Stream);
         assert!(!mic.local_barge_in_enabled());
+    }
+
+    #[test]
+    fn snooze_quick_phrase_fires_strictly_when_snooze_listening_and_wake_mode() {
+        let alfred_manifest =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../characters/alfred/wakeword/okay_alfred.json");
+        let mut cfg = wakeword::DetectorConfig::default();
+        cfg.cooloff = crate::STOP_WORD_COOLOFF;
+        let spec = wakeword::WakeSlotSpec {
+            meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+            detector_cfg: cfg,
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        };
+        let speech = load_speech_fixture();
+
+        let run_snooze = |mode: MicMode, snooze_on: bool| -> Vec<CoreEvent> {
+            let mgr = wakeword::WakeManager::from_slots_with_limit(
+                &[spec.clone()],
+                crate::STOP_WORD_REFRACTORY,
+                4,
+            )
+            .unwrap();
+            let (tx, rx) = mpsc::sync_channel(speech.len() / audio::FRAME_SAMPLES + 2);
+            for (i, chunk) in speech.chunks_exact(audio::FRAME_SAMPLES).enumerate() {
+                tx.send(CaptureFrame {
+                    samples: chunk.to_vec().into(),
+                    index: i as u64,
+                    level: audio::Level::of(chunk),
+                })
+                .unwrap();
+            }
+            drop(tx);
+            let mic = Arc::new(MicControl::default());
+            mic.set(mode);
+            mic.set_snooze_listening(snooze_on);
+            let (core_tx, core_rx) = mpsc::channel();
+            let h = spawn_manager_with_snooze(
+                rx,
+                None,
+                None,
+                Some(mgr),
+                Duration::from_secs(2),
+                mic,
+                core_tx,
+                None,
+                Arc::new(Mutex::new(None)),
+            )
+            .unwrap();
+            h.join().unwrap();
+            core_rx.try_iter().collect()
+        };
+
+        assert!(
+            run_snooze(MicMode::Wake, false)
+                .iter()
+                .all(|e| !matches!(e, CoreEvent::SnoozeWord(_))),
+            "snooze must never fire when snooze_listening is false"
+        );
+        assert!(
+            run_snooze(MicMode::Off, true)
+                .iter()
+                .all(|e| !matches!(e, CoreEvent::SnoozeWord(_))),
+            "snooze must never fire when MicMode::Off"
+        );
+        assert!(
+            run_snooze(MicMode::Wake, true)
+                .iter()
+                .any(|e| matches!(e, CoreEvent::SnoozeWord(_))),
+            "expected SnoozeWord when snooze_listening is true and MicMode::Wake"
+        );
     }
 }

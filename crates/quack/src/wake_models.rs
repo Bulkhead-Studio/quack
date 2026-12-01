@@ -610,6 +610,125 @@ pub fn discover_stop_models(
     out
 }
 
+/// Returns `true` for quick-phrase IDs dedicated to ringing-timer snooze (`snooze`, `snooze_*`, `snooze-*`).
+pub fn is_snooze_model_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower == "snooze" || lower.starts_with("snooze_") || lower.starts_with("snooze-")
+}
+
+/// Discover optional offline `"Snooze"` quick-phrase models (`snooze.json` + `snooze.tflite`, or
+/// user-enrolled `snooze.rpw` / `.quack-wake.json`). Gracefully returns an empty `Vec` when absent.
+pub fn discover_snooze_models(
+    state_dir: &Path,
+    character_dir: &Path,
+    characters_dir: &Path,
+    spoken_languages: &[String],
+    ui_language: &str,
+    character_language: &str,
+) -> Vec<WakeWordModelInfo> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for sub in ["quickphrases", "stopwords", "wakewords"] {
+        scan_dir(&state_dir.join(sub), false, &mut seen, &mut out);
+    }
+
+    for install_root in [
+        characters_dir.parent(),
+        character_dir.parent().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for sub in ["quickphrases", "stopwords"] {
+            scan_dir(&install_root.join(sub), true, &mut seen, &mut out);
+        }
+    }
+    for system_dir in [
+        Path::new("/opt/quack/quickphrases"),
+        Path::new("/opt/quack/stopwords"),
+        Path::new("/opt/home-companion/quickphrases"),
+        Path::new("/usr/share/quack/quickphrases"),
+    ] {
+        if system_dir.is_dir() {
+            scan_dir(system_dir, true, &mut seen, &mut out);
+        }
+    }
+
+    for sub in ["quickword", "stopword", "wakeword"] {
+        scan_dir(&character_dir.join(sub), true, &mut seen, &mut out);
+    }
+    let repo_characters = character::repo_characters();
+    scan_dir(&repo_characters.join("alfred/quickword"), true, &mut seen, &mut out);
+
+    let mut active_langs: HashSet<String> = spoken_languages
+        .iter()
+        .filter_map(|s| base_lang(s))
+        .collect();
+    if let Some(lang) = base_lang(ui_language) {
+        active_langs.insert(lang);
+    }
+    if let Some(lang) = base_lang(character_language) {
+        active_langs.insert(lang);
+    }
+
+    out.retain(|m| {
+        if !is_snooze_model_id(&m.id) {
+            return false;
+        }
+        if !m.read_only {
+            return true;
+        }
+        match m.language_hint.as_deref().and_then(base_lang) {
+            None => true,
+            Some(ref lang) if lang == "en" => true,
+            Some(ref lang) => active_langs.contains(lang),
+        }
+    });
+
+    out
+}
+
+/// Build an optional [`wakeword::WakeManager`] for `"Snooze"` quick-phrase detection strictly during
+/// ringing alarms/timers. Returns `None` gracefully if no `snooze` model is installed.
+pub fn build_snooze_manager(
+    state_dir: &Path,
+    character_dir: &Path,
+    characters_dir: &Path,
+    spoken_languages: &[String],
+    ui_language: &str,
+    character_language: &str,
+    base_detector_cfg: &DetectorConfig,
+) -> Option<wakeword::WakeManager> {
+    let models = discover_snooze_models(
+        state_dir,
+        character_dir,
+        characters_dir,
+        spoken_languages,
+        ui_language,
+        character_language,
+    );
+    if models.is_empty() {
+        return None;
+    }
+    let mut cfg = base_detector_cfg.clone();
+    cfg.cutoff = None;
+    cfg.cooloff = cfg.cooloff.min(crate::STOP_WORD_COOLOFF);
+    cfg.refractory = crate::STOP_WORD_REFRACTORY;
+    let specs: Vec<WakeSlotSpec> = models
+        .iter()
+        .map(|m| m.to_slot_spec(&cfg, WakeSensitivityLevel::Normal))
+        .collect();
+    match wakeword::WakeManager::from_slots_with_limit(&specs, crate::STOP_WORD_REFRACTORY, 4) {
+        Ok(mgr) if mgr.active_count() > 0 => Some(mgr),
+        Ok(_) => None,
+        Err(err) => {
+            log::warn!(event = "snooze_model_error"; "snooze quick-phrase init failed: {err}");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,6 +944,80 @@ mod tests {
         );
         let explicit_ids: Vec<&str> = explicit.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(explicit_ids, vec!["stop", "stop_he"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovers_optional_snooze_models_and_returns_none_when_absent() {
+        let base = std::env::temp_dir().join(format!("quack-snooze-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let chars_dir = base.join("opt/characters");
+        let char_dir = chars_dir.join("alfred");
+        std::fs::create_dir_all(state_dir.join("wakewords")).unwrap();
+        std::fs::create_dir_all(&char_dir).unwrap();
+
+        // Unrelated wake/stop models must never populate the snooze slot.
+        std::fs::write(state_dir.join("wakewords/hey_quack.tflite"), b"dummy").unwrap();
+        std::fs::write(
+            state_dir.join("wakewords/hey_quack.json"),
+            r#"{"type":"micro","wake_word":"Hey Quack","model":"hey_quack.tflite","version":2,"micro":{"probability_cutoff":0.9,"sliding_window_size":5}}"#,
+        )
+        .unwrap();
+
+        assert!(
+            discover_snooze_models(&state_dir, &char_dir, &chars_dir, &["en".into()], "en", "en")
+                .is_empty()
+        );
+        assert!(
+            build_snooze_manager(
+                &state_dir,
+                &char_dir,
+                &chars_dir,
+                &["en".into()],
+                "en",
+                "en",
+                &DetectorConfig::default()
+            )
+            .is_none()
+        );
+
+        // User-enrolled `snooze.rpw` in `<state_dir>/wakewords/` is discovered cleanly.
+        let pcm: Vec<i16> = (0..12_800)
+            .map(|i| (8000.0 * (2.0 * std::f32::consts::PI * 360.0 * i as f32 / 16000.0).sin()) as i16)
+            .collect();
+        let rpw =
+            WakewordRef::build_from_pcm_takes("snooze".into(), &[&pcm], Some(0.68), None, 16)
+                .unwrap();
+        save_enrolled_wakeword(
+            &state_dir.join("wakewords"),
+            "snooze",
+            "Snooze",
+            Some("en".into()),
+            &rpw,
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+
+        let found =
+            discover_snooze_models(&state_dir, &char_dir, &chars_dir, &["en".into()], "en", "en");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "snooze");
+        assert_eq!(found[0].engine, WakeEngineKind::Rustpotter);
+        assert!(
+            build_snooze_manager(
+                &state_dir,
+                &char_dir,
+                &chars_dir,
+                &["en".into()],
+                "en",
+                "en",
+                &DetectorConfig::default()
+            )
+            .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
