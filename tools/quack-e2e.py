@@ -668,6 +668,41 @@ def audit_transition_frames(frames_png_b64: list[str]) -> dict:
     }
 
 
+def _motion_signature(img: Image.Image) -> tuple[float, float, float]:
+    """Return coarse (mean_luma, fg_centroid_x, fg_centroid_y) on an 80x50 grayscale grid."""
+    gray = img.convert("L").resize((80, 50), Image.Resampling.BILINEAR)
+    px = list(gray.getdata())
+    w, h = gray.size
+    mean_luma = sum(px) / len(px)
+    tw = 0.0
+    sx = 0.0
+    sy = 0.0
+    for idx, val in enumerate(px):
+        if val > 32:
+            y, x = divmod(idx, w)
+            tw += val
+            sx += val * x
+            sy += val * y
+    if tw > 0.0:
+        return (mean_luma, sx / tw, sy / tw)
+    return (mean_luma, w / 2.0, h / 2.0)
+
+
+def _motion_cosine(
+    prev_sig: tuple[float, float, float],
+    curr_sig: tuple[float, float, float],
+    next_sig: tuple[float, float, float],
+) -> float:
+    """Cosine similarity between consecutive coarse motion steps; 0.0 if either step is degenerate."""
+    v1 = (curr_sig[0] - prev_sig[0], curr_sig[1] - prev_sig[1], curr_sig[2] - prev_sig[2])
+    v2 = (next_sig[0] - curr_sig[0], next_sig[1] - curr_sig[1], next_sig[2] - curr_sig[2])
+    n1 = math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2])
+    n2 = math.sqrt(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2])
+    if n1 < 1.0 or n2 < 1.0:
+        return 0.0
+    return (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (n1 * n2)
+
+
 def audit_drag_smoothness(
     frames_png_b64: list[str],
     *,
@@ -696,6 +731,7 @@ def audit_drag_smoothness(
         }
 
     step_diffs = [mean_abs_pixel_diff(imgs[i], imgs[i + 1]) for i in range(len(imgs) - 1)]
+    motion_sigs = [_motion_signature(img) for img in imgs]
     path_len = sum(step_diffs)
     denom = max(0.01, path_len)
     step_shares = [s / denom for s in step_diffs]
@@ -719,7 +755,16 @@ def audit_drag_smoothness(
         if dp >= 0.8 and dn >= 0.8:
             dskip = mean_abs_pixel_diff(imgs[i - 1], imgs[i + 1])
             if dskip < 0.80 * max(dp, dn):
-                oscillations += 1
+                # Extreme foldback (< 0.45 of the smaller step) is always a flash/reversal.
+                # Moderate triangle-inequality dips (0.45..0.80) can occur when a periodic
+                # bright/dark/bright UI (e.g. Control Tray tiles + sliders) translates
+                # monotonically at coarse capture cadence; confirm reversal via coarse motion
+                # direction alignment in (mean_luma, fg_centroid_x, fg_centroid_y).
+                if (
+                    dskip < 0.45 * min(dp, dn)
+                    or _motion_cosine(motion_sigs[i - 1], motion_sigs[i], motion_sigs[i + 1]) < 0.25
+                ):
+                    oscillations += 1
 
     flash = audit_transition_frames(frames_png_b64)
     ok = (
@@ -5753,6 +5798,26 @@ def run_self_test() -> int:
 
     drag_jitter = audit_drag_smoothness([_rect_b64(x) for x in (10, 70, 15, 80, 20, 90)])
     assert not drag_jitter["ok"] and drag_jitter["oscillations"] > 0, drag_jitter
+
+    # Monotonic periodic bright/dark/bright tray sliding at coarse hardware capture cadence must
+    # not false-positive when bright top tiles slide into the band vacated by bright bottom sliders;
+    # a real bounce-back of the same striped tray must still fail.
+    def _striped_tray_b64(y_offset: int) -> str:
+        img = Image.new("RGB", (160, 120), (8, 10, 14))
+        d = ImageDraw.Draw(img)
+        top = y_offset - 92
+        d.rectangle([16, top, 144, top + 92], fill=(20, 24, 32))
+        d.rectangle([22, top + 4, 138, top + 28], fill=(242, 238, 230))
+        d.rectangle([22, top + 32, 138, top + 58], fill=(24, 28, 36))
+        d.rectangle([22, top + 62, 138, top + 88], fill=(242, 238, 230))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    striped_smooth = audit_drag_smoothness([_striped_tray_b64(y) for y in (0, 8, 24, 50, 86, 98)])
+    assert striped_smooth["ok"] and striped_smooth["oscillations"] == 0, striped_smooth
+    striped_bounce = audit_drag_smoothness([_striped_tray_b64(y) for y in (0, 24, 86, 30, 98)])
+    assert not striped_bounce["ok"] and striped_bounce["oscillations"] > 0, striped_bounce
 
     clean_clock = {"page": "home", "character_visible": False, "family_gathering": False, "family_sprites": []}
     face = {"type": "QuackMinimalClock"}
