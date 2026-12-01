@@ -31,9 +31,12 @@ mod recorder;
 mod resample;
 mod stats;
 pub mod ultrasonic;
+pub mod virtual_room;
 pub mod wav;
 
-pub use apm::AEC_REVERB_TAIL_MS;
+pub use apm::{
+    AEC_FRAME_SAMPLES, AEC_REVERB_TAIL_MS, Aec3, AecRefBus, AecStats, Decimator48To16,
+};
 pub use mixer::TapStats;
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
@@ -41,6 +44,11 @@ pub use stats::{Stats, process_cpu_seconds};
 pub use ultrasonic::{
     RoomEchoSimulator, SubbandProbeResult, UltrasonicConfig, UltrasonicObservation,
     UltrasonicProbeReport,
+};
+pub use virtual_room::{
+    Downmixer48To16, VirtualAcousticRoom, VirtualRoomProfile,
+    double_talk_correlation_and_retention, downmix_48k_stereo_to_16k_mono, erle_db,
+    synth_broadband_jet_16k, synth_speech_band_16k,
 };
 
 use std::path::PathBuf;

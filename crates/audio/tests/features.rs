@@ -161,7 +161,8 @@ fn spdx_headers() {
             if p.is_file() {
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
                 if !text.contains("SPDX-License-Identifier: GPL-3.0-or-later")
-                    || !text.contains("SPDX-FileCopyrightText: 2026 Andrea Mattera")
+                    || (!text.contains("SPDX-FileCopyrightText: 2026 Andrea Mattera")
+                        && !text.contains("SPDX-FileCopyrightText: 2026 Guy Dahan"))
                 {
                     missing.push(p.display().to_string());
                 }

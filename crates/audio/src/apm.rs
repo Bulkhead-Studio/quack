@@ -13,6 +13,7 @@
 
 use crate::CAPTURE_RATE;
 use crate::resample::{Quality, StreamResampler};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -26,10 +27,20 @@ const TAIL_FRAMES_10MS: u32 = AEC_REVERB_TAIL_MS / 10;
 /// Maximum queued 16 kHz reference samples (200 ms) to bound memory and prevent stale drift.
 const MAX_REF_SAMPLES: usize = (CAPTURE_RATE as usize) / 5;
 
+/// Feature-independent snapshot of WebRTC AEC3 internal metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct AecStats {
+    pub echo_return_loss_db: Option<f64>,
+    pub echo_return_loss_enhancement_db: Option<f64>,
+    pub residual_echo_likelihood: Option<f64>,
+    pub residual_echo_likelihood_recent_max: Option<f64>,
+    pub delay_ms: Option<u32>,
+}
+
 /// Lightweight 48→16 kHz (3:1) anti-aliased FIR decimator with general-rate fallback.
 ///
 /// Only runs when [`AecRefBus`] is active (0% CPU during silence).
-pub(crate) struct Decimator48To16 {
+pub struct Decimator48To16 {
     kind: DecimatorKind,
 }
 
@@ -47,7 +58,7 @@ enum DecimatorKind {
 }
 
 // Hamming-windowed sinc 15-tap low-pass filter normalized to sum = 1.0 (fc = 0.135 * fs = 6.48 kHz).
-const FIR3_TAPS: [f32; 15] = [
+pub(crate) const FIR3_TAPS: [f32; 15] = [
     -0.0029, -0.0091, -0.0111, 0.0046, 0.0493, 0.1235, 0.1972, 0.2286, 0.1972, 0.1235, 0.0493,
     0.0046, -0.0111, -0.0091, -0.0029,
 ];
@@ -113,7 +124,7 @@ impl Decimator48To16 {
 }
 
 /// Shared lock-light far-end reference bus between `audio-play` and `audio-capture`.
-pub(crate) struct AecRefBus {
+pub struct AecRefBus {
     output_rate: u32,
     /// Remaining 10 ms frames of playback + 450 ms reverb tail; 0 = gate closed (0% CPU).
     tail_remaining_10ms: AtomicU32,
@@ -133,19 +144,16 @@ impl AecRefBus {
     }
 
     /// Fast atomic check: true during playback or within the 450 ms reverb tail.
-    #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.tail_remaining_10ms.load(Ordering::Acquire) > 0
     }
 
     /// Remaining reverb tail in 10 ms frames (0 when idle).
-    #[cfg(test)]
     pub fn tail_frames_remaining(&self) -> u32 {
         self.tail_remaining_10ms.load(Ordering::Relaxed)
     }
 
     /// Latest playback delay estimate in milliseconds.
-    #[allow(dead_code)]
     pub fn delay_ms(&self) -> u16 {
         self.delay_ms.load(Ordering::Relaxed).clamp(0, 500) as u16
     }
@@ -227,7 +235,7 @@ impl AecRefBus {
 
 #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 mod imp {
-    use super::{AEC_FRAME_SAMPLES, AecRefBus};
+    use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats};
     use crate::Error;
     use webrtc_audio_processing::Processor;
     use webrtc_audio_processing::config::{
@@ -278,7 +286,7 @@ mod imp {
     ///
     /// Stays allocated across silent intervals so its adaptive echo path remains warm without
     /// cold resets, while consuming 0% CPU when `bus.is_active()` is false.
-    pub(crate) struct Aec3 {
+    pub struct Aec3 {
         p: Processor,
         ref_frame: [f32; AEC_FRAME_SAMPLES],
         cap_frame: [f32; AEC_FRAME_SAMPLES],
@@ -286,6 +294,11 @@ mod imp {
     }
 
     impl Aec3 {
+        /// Returns `true` when compiled with WebRTC AEC3 (`webrtc` or `webrtc-system` feature).
+        pub const fn is_available() -> bool {
+            true
+        }
+
         pub fn new(rate: u32) -> Result<Self, Error> {
             let p = Processor::new(rate).map_err(|e| Error::Device(format!("webrtc aec3: {e}")))?;
             if p.num_samples_per_frame() != AEC_FRAME_SAMPLES {
@@ -308,6 +321,21 @@ mod imp {
             })
         }
 
+        fn maybe_update_stream_delay(&mut self, stream_delay_ms: Option<u16>) {
+            let needs_update = match (self.last_delay_ms, stream_delay_ms) {
+                (None, None) => false,
+                (Some(prev), Some(next)) => prev.abs_diff(next) >= 5,
+                _ => true,
+            };
+            if needs_update {
+                self.p.set_config(Config {
+                    echo_canceller: Some(EchoCanceller::Full { stream_delay_ms }),
+                    ..Default::default()
+                });
+                self.last_delay_ms = stream_delay_ms;
+            }
+        }
+
         /// Runs AEC3 in place if and only if playback (or its 450 ms reverb tail) is active.
         /// Returns `Ok(true)` when AEC3 processed the frame, `Ok(false)` when bypassed at 0% CPU.
         pub fn process_if_active(
@@ -320,18 +348,7 @@ mod imp {
             }
             for chunk in samples.chunks_exact_mut(AEC_FRAME_SAMPLES) {
                 let delay_ms = bus.pop_render_frame(&mut self.ref_frame);
-                if self
-                    .last_delay_ms
-                    .is_none_or(|prev| prev.abs_diff(delay_ms) >= 5)
-                {
-                    self.p.set_config(Config {
-                        echo_canceller: Some(EchoCanceller::Full {
-                            stream_delay_ms: Some(delay_ms),
-                        }),
-                        ..Default::default()
-                    });
-                    self.last_delay_ms = Some(delay_ms);
-                }
+                self.maybe_update_stream_delay(Some(delay_ms));
                 self.p
                     .analyze_render_frame([self.ref_frame.as_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
@@ -348,6 +365,65 @@ mod imp {
             Ok(true)
         }
 
+        /// Directly processes matching 16 kHz mono far-end render and near-end capture frames in
+        /// place (for offline / in-process acoustic loop harnesses such as [`crate::VirtualAcousticRoom`]).
+        ///
+        /// Both slices must have equal length that is a multiple of [`AEC_FRAME_SAMPLES`] (160).
+        pub fn process_frame(
+            &mut self,
+            far_end_16k: &[i16],
+            capture_16k: &mut [i16],
+            stream_delay_ms: Option<u16>,
+        ) -> Result<(), Error> {
+            if far_end_16k.len() != capture_16k.len()
+                || far_end_16k.len() % AEC_FRAME_SAMPLES != 0
+            {
+                return Err(Error::Unsupported(format!(
+                    "webrtc aec3 expects equal-length multiples of {AEC_FRAME_SAMPLES} samples, got far={} cap={}",
+                    far_end_16k.len(),
+                    capture_16k.len()
+                )));
+            }
+            self.maybe_update_stream_delay(stream_delay_ms);
+            for (far_chunk, cap_chunk) in far_end_16k
+                .chunks_exact(AEC_FRAME_SAMPLES)
+                .zip(capture_16k.chunks_exact_mut(AEC_FRAME_SAMPLES))
+            {
+                for (f, &s) in self.ref_frame.iter_mut().zip(far_chunk.iter()) {
+                    *f = s as f32 / 32768.0;
+                }
+                self.p
+                    .analyze_render_frame([self.ref_frame.as_slice()])
+                    .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
+                for (f, &s) in self.cap_frame.iter_mut().zip(cap_chunk.iter()) {
+                    *f = s as f32 / 32768.0;
+                }
+                self.p
+                    .process_capture_frame([self.cap_frame.as_mut_slice()])
+                    .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
+                for (s, &f) in cap_chunk.iter_mut().zip(self.cap_frame.iter()) {
+                    *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+            Ok(())
+        }
+
+        /// Feature-independent snapshot of WebRTC AEC3 internal metrics.
+        ///
+        /// Note: WebRTC APM buffers statistics in a 1-slot queue (discarding newer updates until
+        /// read), so callers inspecting live converged metrics should poll periodically during
+        /// processing.
+        pub fn aec_stats(&self) -> AecStats {
+            let st = self.p.get_stats();
+            AecStats {
+                echo_return_loss_db: st.echo_return_loss,
+                echo_return_loss_enhancement_db: st.echo_return_loss_enhancement,
+                residual_echo_likelihood: st.residual_echo_likelihood,
+                residual_echo_likelihood_recent_max: st.residual_echo_likelihood_recent_max,
+                delay_ms: st.delay_ms,
+            }
+        }
+
         #[cfg(test)]
         pub fn stats(&self) -> webrtc_audio_processing::Stats {
             self.p.get_stats()
@@ -357,7 +433,7 @@ mod imp {
 
 #[cfg(not(any(feature = "webrtc", feature = "webrtc-system")))]
 mod imp {
-    use super::AecRefBus;
+    use super::{AecRefBus, AecStats};
     use crate::Error;
 
     /// Stand-in without the webrtc features: creating it fails with `Error::Feature`.
@@ -374,9 +450,14 @@ mod imp {
     }
 
     /// Stand-in without the webrtc features: creating it fails with `Error::Feature`.
-    pub(crate) enum Aec3 {}
+    pub struct Aec3(std::convert::Infallible);
 
     impl Aec3 {
+        /// Returns `false` when compiled without `webrtc` or `webrtc-system`.
+        pub const fn is_available() -> bool {
+            false
+        }
+
         pub fn new(_rate: u32) -> Result<Self, Error> {
             Err(Error::Feature("webrtc"))
         }
@@ -386,12 +467,26 @@ mod imp {
             _samples: &mut [i16],
             _bus: &AecRefBus,
         ) -> Result<bool, Error> {
-            match *self {}
+            match self.0 {}
+        }
+
+        pub fn process_frame(
+            &mut self,
+            _far_end_16k: &[i16],
+            _capture_16k: &mut [i16],
+            _stream_delay_ms: Option<u16>,
+        ) -> Result<(), Error> {
+            match self.0 {}
+        }
+
+        pub fn aec_stats(&self) -> AecStats {
+            match self.0 {}
         }
     }
 }
 
-pub(crate) use imp::{Aec3, Agc};
+pub use imp::Aec3;
+pub(crate) use imp::Agc;
 
 #[cfg(test)]
 mod tests {
@@ -577,6 +672,391 @@ mod tests {
         assert!(
             erle_db > 15.0,
             "expected WebRTC AEC3 echo attenuation > 15 dB with 40ms unmeasured capture latency, got {erle_db:.2} dB"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    fn run_virtual_room_aec3(
+        profile: crate::virtual_room::VirtualRoomProfile,
+        far_end_16k: &[i16],
+        near_end_16k: &[i16],
+        stream_delay_ms: Option<u16>,
+        zero_render_ref: bool,
+    ) -> (Vec<i16>, Vec<i16>, AecStats) {
+        use crate::FRAME_SAMPLES;
+        use crate::virtual_room::VirtualAcousticRoom;
+
+        let mut room = VirtualAcousticRoom::new(profile);
+        let mut aec = Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3");
+        let n = far_end_16k.len();
+        let mut mic_raw_all = Vec::with_capacity(n);
+        let mut aec_out_all = Vec::with_capacity(n);
+        let silence = vec![0i16; FRAME_SAMPLES];
+
+        for (idx, far_frame) in far_end_16k.chunks_exact(FRAME_SAMPLES).enumerate() {
+            let offset = idx * FRAME_SAMPLES;
+            let near_frame = if offset + FRAME_SAMPLES <= near_end_16k.len() {
+                &near_end_16k[offset..offset + FRAME_SAMPLES]
+            } else {
+                &[]
+            };
+            let mut mic_frame = room.process_frame(far_frame, near_frame);
+            mic_raw_all.extend_from_slice(&mic_frame);
+            let ref_frame = if zero_render_ref {
+                &silence[..]
+            } else {
+                far_frame
+            };
+            aec.process_frame(ref_frame, &mut mic_frame, stream_delay_ms)
+                .expect("process AEC3 frame");
+            let _ = aec.aec_stats();
+            aec_out_all.extend_from_slice(&mic_frame);
+        }
+        (mic_raw_all, aec_out_all, aec.aec_stats())
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn layer_a2_linear_rir_baseline_meets_erle_target() {
+        use crate::virtual_room::{VirtualRoomProfile, erle_db, synth_speech_band_16k};
+
+        // 4.0 s speech-band far-end (150-3500 Hz) through linear RIR (rt60=250 ms, delay=60 ms).
+        let total = CAPTURE_RATE as usize * 4;
+        let conv = CAPTURE_RATE as usize * 2;
+        let far = synth_speech_band_16k(total, 0xA201, 0.75);
+        let profile = VirtualRoomProfile::linear_clean();
+        assert_eq!(profile.rt60_ms, 250);
+        assert_eq!(profile.delay_ms, 60);
+
+        let (mic_raw, aec_out, stats) = run_virtual_room_aec3(profile, &far, &[], Some(40), false);
+        let erle = erle_db(&mic_raw[conv..], &aec_out[conv..]);
+        let lin_erle = stats.echo_return_loss_enhancement_db.unwrap_or(0.0);
+        let est_delay = stats.delay_ms.unwrap_or(0);
+
+        eprintln!(
+            "Layer A2 Test 1 [linear_clean rt60=250ms delay=60ms speech]: erle_db={erle:.2} dB, \
+             lin_erle_db={lin_erle:.2} dB, est_delay_ms={est_delay}, stats={stats:?}"
+        );
+        assert!(
+            erle >= 18.0,
+            "expected linear RIR baseline ERLE >= 18.0 dB, got {erle:.2} dB (stats={stats:?})"
+        );
+        assert!(
+            lin_erle >= 8.0,
+            "expected converged AEC3 linear ERLE >= 8.0 dB, got {lin_erle:.2} dB"
+        );
+        assert!(
+            (48..=68).contains(&est_delay),
+            "expected AEC3 delay lock near 60 ms (48..=68 ms), got {est_delay} ms"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn layer_a2_thinksmart_75pct_nonlinear_rir_speech_and_jet_erle() {
+        use crate::virtual_room::{
+            VirtualRoomProfile, erle_db, synth_broadband_jet_16k, synth_speech_band_16k,
+        };
+
+        let total = CAPTURE_RATE as usize * 4;
+        let conv = CAPTURE_RATE as usize * 2;
+        let speech = synth_speech_band_16k(total, 0xA202, 0.75);
+        let jet = synth_broadband_jet_16k(total, 0xA203, 0.75);
+
+        let (m_250_sp, o_250_sp, st_250_sp) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct(),
+            &speech,
+            &[],
+            Some(40),
+            false,
+        );
+        let erle_250_sp = erle_db(&m_250_sp[conv..], &o_250_sp[conv..]);
+        let lin_250_sp = st_250_sp.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        let (m_250_jet, o_250_jet, st_250_jet) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct(),
+            &jet,
+            &[],
+            Some(40),
+            false,
+        );
+        let erle_250_jet = erle_db(&m_250_jet[conv..], &o_250_jet[conv..]);
+        let lin_250_jet = st_250_jet.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        let (m_500_sp, o_500_sp, st_500_sp) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct_reverberant(),
+            &speech,
+            &[],
+            Some(40),
+            false,
+        );
+        let erle_500_sp = erle_db(&m_500_sp[conv..], &o_500_sp[conv..]);
+        let lin_500_sp = st_500_sp.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        let (m_500_jet, o_500_jet, st_500_jet) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct_reverberant(),
+            &jet,
+            &[],
+            Some(40),
+            false,
+        );
+        let erle_500_jet = erle_db(&m_500_jet[conv..], &o_500_jet[conv..]);
+        let lin_500_jet = st_500_jet.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        eprintln!(
+            "Layer A2 Test 2 [thinksmart_75pct rt60=250ms speech]: erle_db={erle_250_sp:.2} dB, \
+             lin_erle_db={lin_250_sp:.2} dB, stats={st_250_sp:?}"
+        );
+        eprintln!(
+            "Layer A2 Test 2 [thinksmart_75pct rt60=250ms jet   ]: erle_db={erle_250_jet:.2} dB, \
+             lin_erle_db={lin_250_jet:.2} dB, stats={st_250_jet:?}"
+        );
+        eprintln!(
+            "Layer A2 Test 2 [thinksmart_75pct rt60=500ms speech]: erle_db={erle_500_sp:.2} dB, \
+             lin_erle_db={lin_500_sp:.2} dB, stats={st_500_sp:?}"
+        );
+        eprintln!(
+            "Layer A2 Test 2 [thinksmart_75pct rt60=500ms jet   ]: erle_db={erle_500_jet:.2} dB, \
+             lin_erle_db={lin_500_jet:.2} dB, stats={st_500_jet:?}"
+        );
+
+        // Total post-suppressor ERLE floors (250 ms target >= 12 dB; 500 ms >= 12 dB).
+        assert!(
+            erle_250_sp >= 12.0,
+            "expected thinksmart_75pct (250 ms) speech ERLE >= 12.0 dB, got {erle_250_sp:.2} dB"
+        );
+        assert!(
+            erle_250_jet >= 12.0,
+            "expected thinksmart_75pct (250 ms) broadband jet ERLE >= 12.0 dB, got {erle_250_jet:.2} dB"
+        );
+        assert!(
+            erle_500_sp >= 12.0,
+            "expected thinksmart_75pct_reverberant (500 ms) speech ERLE >= 12.0 dB, got {erle_500_sp:.2} dB"
+        );
+        assert!(
+            erle_500_jet >= 12.0,
+            "expected thinksmart_75pct_reverberant (500 ms) jet ERLE >= 12.0 dB, got {erle_500_jet:.2} dB"
+        );
+
+        // Also enforce genuine linear adaptive filter convergence (prevents blind-mute false passes).
+        assert!(
+            lin_250_sp >= 6.0 && lin_250_jet >= 6.0,
+            "expected linear filter ERLE >= 6.0 dB on 250 ms room (speech={lin_250_sp:.2}, jet={lin_250_jet:.2})"
+        );
+        assert!(
+            lin_500_sp >= 4.0 && lin_500_jet >= 4.0,
+            "expected linear filter ERLE >= 4.0 dB on 500 ms room (speech={lin_500_sp:.2}, jet={lin_500_jet:.2})"
+        );
+        for (label, st) in [
+            ("250ms speech", st_250_sp),
+            ("250ms jet", st_250_jet),
+            ("500ms speech", st_500_sp),
+            ("500ms jet", st_500_jet),
+        ] {
+            let d = st.delay_ms.unwrap_or(0);
+            assert!(
+                (56..=76).contains(&d),
+                "expected AEC3 delay lock near 70 ms for {label}, got {d} ms"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn layer_a2_double_talk_preserves_near_end_speech_under_nonlinear_echo() {
+        use crate::virtual_room::{
+            VirtualAcousticRoom, VirtualRoomProfile, double_talk_correlation_and_retention, erle_db,
+            synth_speech_band_16k,
+        };
+
+        // 0.0-2.5 s: far-end only (convergence + echo-only verification in 1.5-2.5 s).
+        // 2.5-4.5 s: double-talk with independent near-end human utterance calibrated to SER = 0 dB.
+        let total = CAPTURE_RATE as usize * 4 + CAPTURE_RATE as usize / 2; // 4.5 s
+        let dt_start = (CAPTURE_RATE as usize * 5) / 2; // 2.5 s
+        let erle_start = (CAPTURE_RATE as usize * 3) / 2; // 1.5 s
+        let dt_len = total - dt_start;
+
+        let far = synth_speech_band_16k(total, 0xA210, 0.75);
+        let profile = VirtualRoomProfile::thinksmart_75pct();
+
+        // Measure exact echo-only signal over the double-talk window so near-end SER = 0.0 dB.
+        let echo_only = VirtualAcousticRoom::new(profile.clone()).process_frame(&far, &[]);
+        let echo_rms = (echo_only[dt_start..]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
+            / dt_len as f64)
+            .sqrt();
+
+        let near_unit = synth_speech_band_16k(dt_len, 0xBEEF_9901, 0.75);
+        let near_unit_rms = (near_unit
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
+            / dt_len as f64)
+            .sqrt()
+            .max(1.0);
+        let near_scale = echo_rms / near_unit_rms;
+
+        let mut near_all = vec![0i16; total];
+        for (dst, &s) in near_all[dt_start..].iter_mut().zip(near_unit.iter()) {
+            *dst = (s as f64 * near_scale).round().clamp(-32768.0, 32767.0) as i16;
+        }
+
+        let (mic_raw, aec_out, stats) =
+            run_virtual_room_aec3(profile, &far, &near_all, Some(40), false);
+
+        let pre_dt_erle = erle_db(&mic_raw[erle_start..dt_start], &aec_out[erle_start..dt_start]);
+        let (raw_near_corr, raw_near_ret) =
+            double_talk_correlation_and_retention(&near_all[dt_start..], &mic_raw[dt_start..]);
+        let (aec_near_corr, aec_near_ret) =
+            double_talk_correlation_and_retention(&near_all[dt_start..], &aec_out[dt_start..]);
+        let (raw_echo_corr, raw_echo_ret) =
+            double_talk_correlation_and_retention(&echo_only[dt_start..], &mic_raw[dt_start..]);
+        let (aec_echo_corr, aec_echo_ret) =
+            double_talk_correlation_and_retention(&echo_only[dt_start..], &aec_out[dt_start..]);
+        let dt_ser_gain_db =
+            20.0 * ((aec_near_ret.max(1e-5)) / (aec_echo_ret.abs().max(1e-5))).log10();
+
+        eprintln!(
+            "Layer A2 Test 3 [double-talk SER=0dB]: pre_dt_erle={pre_dt_erle:.2} dB, \
+             raw_near=({raw_near_corr:.3},{raw_near_ret:.3}), raw_echo=({raw_echo_corr:.3},{raw_echo_ret:.3}), \
+             aec_near=({aec_near_corr:.3},{aec_near_ret:.3}), aec_echo=({aec_echo_corr:.3},{aec_echo_ret:.3}), \
+             dt_ser_out={dt_ser_gain_db:.2} dB, stats={stats:?}"
+        );
+
+        assert!(
+            pre_dt_erle >= 12.0,
+            "expected pre-double-talk echo ERLE >= 12.0 dB, got {pre_dt_erle:.2} dB"
+        );
+        // Echo component must be strongly suppressed during active double-talk.
+        assert!(
+            aec_echo_ret.abs() < 0.20,
+            "expected far-end echo projection to drop below 0.20 during double-talk, got {aec_echo_ret:.3}"
+        );
+        // Near-end human voice must stay strongly correlated and clearly preserved (not muted).
+        assert!(
+            aec_near_corr >= 0.65,
+            "expected near-end correlation >= 0.65 during double-talk, got {aec_near_corr:.3}"
+        );
+        assert!(
+            aec_near_ret >= 0.35,
+            "expected near-end speech retention >= 0.35 during double-talk, got {aec_near_ret:.3}"
+        );
+        assert!(
+            dt_ser_gain_db >= 10.0,
+            "expected output SER during double-talk >= +10 dB (from 0 dB input), got {dt_ser_gain_db:.2} dB"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn layer_a2_negative_control_misaligned_delay_and_zero_ref_collapse_erle() {
+        use crate::virtual_room::{
+            VirtualAcousticRoom, VirtualRoomProfile, double_talk_correlation_and_retention, erle_db,
+            synth_speech_band_16k,
+        };
+
+        let total = CAPTURE_RATE as usize * 4;
+        let conv = CAPTURE_RATE as usize * 2;
+        let far = synth_speech_band_16k(total, 0xA220, 0.75);
+
+        // Negative control A: zeroed / disconnected render reference -> ERLE must collapse (< 3 dB).
+        let (mic_zero, out_zero, st_zero) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct(),
+            &far,
+            &[],
+            Some(40),
+            true,
+        );
+        let erle_zero = erle_db(&mic_zero[conv..], &out_zero[conv..]);
+        let lin_zero = st_zero.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        // Negative control B: bulk delay outside WebRTC AEC3's ~512 ms internal delay search
+        // window (650 ms) on realistic bursty speech phrases (400 ms speech + 700 ms pause) vs
+        // aligned 70 ms positive control on the exact same signal.
+        let period = (CAPTURE_RATE as usize * 11) / 10; // 1.1 s
+        let burst = (CAPTURE_RATE as usize * 4) / 10; // 0.4 s
+        let base_speech = synth_speech_band_16k(period * 4, 0xA299, 0.75);
+        let mut bursty = vec![0i16; period * 4];
+        for p in 0..4 {
+            let s0 = p * period;
+            bursty[s0..s0 + burst].copy_from_slice(&base_speech[s0..s0 + burst]);
+        }
+        let conv_b = period * 2;
+
+        let (m_ok, o_ok, st_ok) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct(),
+            &bursty,
+            &[],
+            Some(40),
+            false,
+        );
+        let erle_bursty_aligned = erle_db(&m_ok[conv_b..], &o_ok[conv_b..]);
+        let lin_bursty_aligned = st_ok.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        let mut misaligned_650 = VirtualRoomProfile::thinksmart_75pct();
+        misaligned_650.delay_ms = 650;
+        let (m_bad, o_bad, st_bad) =
+            run_virtual_room_aec3(misaligned_650.clone(), &bursty, &[], Some(40), false);
+        let erle_bursty_misaligned = erle_db(&m_bad[conv_b..], &o_bad[conv_b..]);
+        let lin_bursty_misaligned = st_bad.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        // Negative control C: continuous speech at misaligned 650 ms during double-talk proves
+        // unconverged AEC3 collapses linear ERLE and crushes near-end speech (contrast Test 3).
+        let dt_start = CAPTURE_RATE as usize * 2;
+        let dt_len = total - dt_start;
+        let echo_bad = VirtualAcousticRoom::new(misaligned_650.clone()).process_frame(&far, &[]);
+        let echo_rms = (echo_bad[dt_start..]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
+            / dt_len as f64)
+            .sqrt();
+        let near_unit = synth_speech_band_16k(dt_len, 0xBEEF_9902, 0.75);
+        let near_rms = (near_unit
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>()
+            / dt_len as f64)
+            .sqrt()
+            .max(1.0);
+        let mut near_all = vec![0i16; total];
+        for (dst, &s) in near_all[dt_start..].iter_mut().zip(near_unit.iter()) {
+            *dst = (s as f64 * (echo_rms / near_rms))
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+        }
+        let (_, out_dt_bad, st_dt_bad) =
+            run_virtual_room_aec3(misaligned_650, &far, &near_all, Some(40), false);
+        let (dt_bad_corr, dt_bad_ret) =
+            double_talk_correlation_and_retention(&near_all[dt_start..], &out_dt_bad[dt_start..]);
+        let lin_dt_bad = st_dt_bad.echo_return_loss_enhancement_db.unwrap_or(0.0);
+
+        eprintln!(
+            "Layer A2 Test 4 [negative controls]: \
+             zero_ref=(erle={erle_zero:.2} dB, lin={lin_zero:.2} dB), \
+             bursty_aligned_70ms=(erle={erle_bursty_aligned:.2} dB, lin={lin_bursty_aligned:.2} dB, delay={:?}), \
+             bursty_misaligned_650ms=(erle={erle_bursty_misaligned:.2} dB, lin={lin_bursty_misaligned:.2} dB, delay={:?}), \
+             dt_misaligned_650ms=(corr={dt_bad_corr:.3}, ret={dt_bad_ret:.3}, lin={lin_dt_bad:.2} dB)",
+            st_ok.delay_ms, st_bad.delay_ms
+        );
+
+        assert!(
+            erle_zero < 3.0 && lin_zero < 1.0,
+            "negative control (zeroed render ref) must collapse ERLE < 3 dB, got erle={erle_zero:.2} dB lin={lin_zero:.2} dB"
+        );
+        assert!(
+            erle_bursty_aligned >= 15.0 && lin_bursty_aligned >= 5.0,
+            "aligned 70 ms bursty control must cancel echo cleanly, got erle={erle_bursty_aligned:.2} dB lin={lin_bursty_aligned:.2} dB"
+        );
+        assert!(
+            erle_bursty_misaligned < 3.0 && lin_bursty_misaligned < 1.0,
+            "negative control (650 ms bulk delay outside AEC3 search) must collapse ERLE < 3 dB, got erle={erle_bursty_misaligned:.2} dB lin={lin_bursty_misaligned:.2} dB"
+        );
+        assert!(
+            lin_dt_bad < 1.0 && dt_bad_ret < 0.10,
+            "negative control (misaligned 650 ms double-talk) must show unconverged failure, got lin={lin_dt_bad:.2} dB ret={dt_bad_ret:.3}"
         );
     }
 }
