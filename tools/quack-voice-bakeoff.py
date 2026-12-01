@@ -789,13 +789,9 @@ def _gemini_tts_synthesize_pcm16_16k(
     """Synthesize a single spoken utterance via Gemini TTS REST API -> 16 kHz mono PCM16."""
     model_id = tts_model.removeprefix("models/")
     url = f"{GEMINI_REST_BASE}/{model_id}:generateContent"
-    prompt = (
-        "Read the following utterance aloud clearly and naturally as a household user "
-        "speaking to a countertop smart display. Speak ONLY the exact text below, "
-        f"with no extra words:\n\n{text}"
-    )
+    # Dedicated Gemini TTS models read the user text verbatim; never prepend instruction prose.
     payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
