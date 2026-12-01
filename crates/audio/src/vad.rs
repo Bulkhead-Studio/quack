@@ -65,14 +65,13 @@ impl Default for VadConfig {
 }
 
 impl VadConfig {
-    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 280 ms`, `>= -28 dBFS`,
-    /// `prob >= 0.70`): rejects brief cold-AEC3 residual burps (`<= 240 ms`) on Turn 1 while
-    /// keeping human double-talk barge-in responsive (`~300 ms` with `0 ms` local flush).
+    /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 260 ms`, `>= -32 dBFS`,
+    /// `prob >= 0.62`): rejects brief cold-AEC3 residual burps (`<= 240 ms`) on Turn 1 while
+    /// preserving reliable SER = 0 dB double-talk barge-in under AEC3 attenuation.
     pub fn for_speaking_barge_in() -> Self {
         Self {
-            speech_threshold: 0.70,
-            barge_in_min_speech_ms: 280,
-            barge_in_min_rms_dbfs: -28.0,
+            barge_in_min_speech_ms: 260,
+            barge_in_min_rms_dbfs: -32.0,
             ..Self::default()
         }
     }
