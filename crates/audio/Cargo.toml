@@ -37,6 +37,9 @@ log = "0.4"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Pure-Rust streaming neural VAD (~75 KiB crate, ~8 KiB runtime state, zero transitive deps, MIT/Apache-2.0)
+# for <150 ms post-AEC3 local barge-in and baby-babble / room-noise filtering without ONNX Runtime bloat.
+earshot = "2.0"
 webrtc-audio-processing = { version = "2.1", optional = true }
 # cpal 0.18 (the latest release) depends on alsa 0.11 / alsa-sys 0.4, which cannot coexist with
 # alsa 0.12 / alsa-sys 0.6 (used here and by spike-audio) in one workspace (`links = "alsa"`).

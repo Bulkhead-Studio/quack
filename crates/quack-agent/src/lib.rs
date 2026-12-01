@@ -8,6 +8,7 @@
 //! `adk-plugin`, and optional `adk-realtime` via `adk-realtime-legacy`)
 //! with zero WebRTC/LiveKit/Opus bloat.
 
+pub mod asr_filter;
 pub mod backup;
 pub mod calendar_ical;
 pub mod cameras;
@@ -50,6 +51,7 @@ pub mod voice_memory;
 pub mod weather;
 pub mod youtube;
 
+pub use asr_filter::{AsrFilterOutcome, classify_input_transcript, sanitize_input_transcript};
 pub use backup::{
     BackupOptions, BackupStatus, ExportedBackup, RecoveryKeyReveal, RestoreSummary,
     RotateRecoveryKeyError,
