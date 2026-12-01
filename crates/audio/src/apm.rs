@@ -302,15 +302,34 @@ mod imp {
         }
     }
 
+    /// Maximum duration (10 ms frames = 300 ms) of an isolated cold playback burst (such as the
+    /// 220 ms pure-tone wake chime `cues::wake`) that resets a cold AEC3 filter once silent so
+    /// narrowband chimes cannot alias AEC3's initial delay estimator onto a bogus lag.
+    /// Real speech phrases (>= 400 ms) exceed this bound and keep adapting normally.
+    const COLD_CHIME_MAX_BURST_FRAMES_10MS: u32 = 30;
+    /// Cumulative active non-chime playback frames (10 ms each = 800 ms) required before AEC3 is
+    /// considered permanently converged and cold-burst resets are disabled.
+    const COLD_CONVERGENCE_TOTAL_FRAMES_10MS: u32 = 80;
+    /// Silent far-end frames (10 ms each) after a short cold chime burst before resetting AEC3
+    /// back to its clean initial state (250 ms).
+    const COLD_BURST_SILENCE_RESET_FRAMES_10MS: u32 = 25;
+    /// Normalized far-end RMS threshold (~ -46 dBFS) marking an active playback frame.
+    const FAR_ACTIVE_RMS_THRESH: f32 = 0.005;
+
     /// Playback-gated 16 kHz WebRTC AEC3-only processor (no NS, no AGC).
     ///
-    /// Stays allocated across silent intervals so its adaptive echo path remains warm without
-    /// cold resets, while consuming 0% CPU when `bus.is_active()` is false.
+    /// Stays allocated across silent intervals once converged so its adaptive echo path remains
+    /// warm without cold resets, while consuming 0% CPU when `bus.is_active()` is false.
     pub struct Aec3 {
+        rate: u32,
         p: Processor,
         ref_frame: [f32; AEC_FRAME_SAMPLES],
         cap_frame: [f32; AEC_FRAME_SAMPLES],
         last_delay_ms: Option<u16>,
+        converged: bool,
+        total_speech_frames: u32,
+        burst_active_frames: u32,
+        silent_after_burst_frames: u32,
     }
 
     impl Aec3 {
@@ -319,7 +338,7 @@ mod imp {
             true
         }
 
-        pub fn new(rate: u32) -> Result<Self, Error> {
+        fn build_processor(rate: u32) -> Result<Processor, Error> {
             let p = Processor::new(rate).map_err(|e| Error::Device(format!("webrtc aec3: {e}")))?;
             if p.num_samples_per_frame() != AEC_FRAME_SAMPLES {
                 return Err(Error::Unsupported(format!(
@@ -333,12 +352,74 @@ mod imp {
                 }),
                 ..Default::default()
             });
+            Ok(p)
+        }
+
+        pub fn new(rate: u32) -> Result<Self, Error> {
+            let p = Self::build_processor(rate)?;
             Ok(Self {
+                rate,
                 p,
                 ref_frame: [0.0; AEC_FRAME_SAMPLES],
                 cap_frame: [0.0; AEC_FRAME_SAMPLES],
                 last_delay_ms: None,
+                converged: false,
+                total_speech_frames: 0,
+                burst_active_frames: 0,
+                silent_after_burst_frames: 0,
             })
+        }
+
+        fn reset_cold(&mut self) -> Result<(), Error> {
+            self.p = Self::build_processor(self.rate)?;
+            self.last_delay_ms = None;
+            self.burst_active_frames = 0;
+            self.silent_after_burst_frames = 0;
+            Ok(())
+        }
+
+        fn finish_cold_burst_on_silence(&mut self) -> Result<(), Error> {
+            if self.converged || self.burst_active_frames == 0 {
+                return Ok(());
+            }
+            if self.burst_active_frames <= COLD_CHIME_MAX_BURST_FRAMES_10MS
+                && self.total_speech_frames == 0
+            {
+                self.reset_cold()?;
+            } else {
+                self.total_speech_frames = self
+                    .total_speech_frames
+                    .saturating_add(self.burst_active_frames);
+                self.burst_active_frames = 0;
+                self.silent_after_burst_frames = 0;
+                if self.total_speech_frames >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS {
+                    self.converged = true;
+                }
+            }
+            Ok(())
+        }
+
+        fn track_cold_burst_frame(&mut self) -> Result<(), Error> {
+            if self.converged {
+                return Ok(());
+            }
+            let sum_sq: f32 = self.ref_frame.iter().map(|&x| x * x).sum();
+            let far_rms = (sum_sq / AEC_FRAME_SAMPLES as f32).sqrt();
+            if far_rms >= FAR_ACTIVE_RMS_THRESH {
+                self.burst_active_frames = self.burst_active_frames.saturating_add(1);
+                self.silent_after_burst_frames = 0;
+                if self.total_speech_frames.saturating_add(self.burst_active_frames)
+                    >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS
+                {
+                    self.converged = true;
+                }
+            } else if self.burst_active_frames > 0 {
+                self.silent_after_burst_frames = self.silent_after_burst_frames.saturating_add(1);
+                if self.silent_after_burst_frames >= COLD_BURST_SILENCE_RESET_FRAMES_10MS {
+                    self.finish_cold_burst_on_silence()?;
+                }
+            }
+            Ok(())
         }
 
         fn maybe_update_stream_delay(&mut self, stream_delay_ms: Option<u16>) {
@@ -364,6 +445,7 @@ mod imp {
             bus: &AecRefBus,
         ) -> Result<bool, Error> {
             if !bus.is_active() {
+                self.finish_cold_burst_on_silence()?;
                 return Ok(false);
             }
             for chunk in samples.chunks_exact_mut(AEC_FRAME_SAMPLES) {
@@ -381,6 +463,7 @@ mod imp {
                 for (s, &f) in chunk.iter_mut().zip(self.cap_frame.iter()) {
                     *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                 }
+                self.track_cold_burst_frame()?;
             }
             Ok(true)
         }
@@ -404,11 +487,11 @@ mod imp {
                     capture_16k.len()
                 )));
             }
-            self.maybe_update_stream_delay(stream_delay_ms);
             for (far_chunk, cap_chunk) in far_end_16k
                 .chunks_exact(AEC_FRAME_SAMPLES)
                 .zip(capture_16k.chunks_exact_mut(AEC_FRAME_SAMPLES))
             {
+                self.maybe_update_stream_delay(stream_delay_ms);
                 for (f, &s) in self.ref_frame.iter_mut().zip(far_chunk.iter()) {
                     *f = s as f32 / 32768.0;
                 }
@@ -424,6 +507,7 @@ mod imp {
                 for (s, &f) in cap_chunk.iter_mut().zip(self.cap_frame.iter()) {
                     *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                 }
+                self.track_cold_burst_frame()?;
             }
             Ok(())
         }
@@ -447,6 +531,11 @@ mod imp {
         #[cfg(test)]
         pub fn stats(&self) -> webrtc_audio_processing::Stats {
             self.p.get_stats()
+        }
+
+        #[cfg(test)]
+        pub fn is_converged(&self) -> bool {
+            self.converged
         }
     }
 }
@@ -1192,5 +1281,101 @@ mod tests {
             erle_db > 15.0,
             "expected WebRTC AEC3 > 15 dB ERLE after 12 prior playback bursts, got {erle_db:.2} dB"
         );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn cold_wake_chime_does_not_poison_aec3_delay_or_leak_echo() {
+        use crate::vad::{NeuralVad, VadConfig};
+        use crate::virtual_room::{
+            Downmixer48To16, VirtualAcousticRoom, VirtualRoomProfile, synth_speech_band_16k,
+        };
+
+        let real_wake = {
+            let clip = crate::cues::wake();
+            let mut dm = Downmixer48To16::new();
+            let mut out = Vec::new();
+            dm.push_interleaved(&clip.samples, 1, &mut out);
+            out
+        };
+        let zero_far = vec![0i16; 320];
+        let speech = synth_speech_band_16k(CAPTURE_RATE as usize * 2 + 8_000, 0xCAFE_1234, 0.55);
+        let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+        let mut aec = Aec3::new(CAPTURE_RATE).unwrap();
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+
+        // 1. Cold boot wake chime (`cues::wake`, 220 ms pure-tone 660 -> 880 Hz) + 1.5 s silence.
+        for chunk in real_wake.chunks(320) {
+            let mut pad = chunk.to_vec();
+            pad.resize(320, 0);
+            let mut mic = room.process_frame(&pad, &[]);
+            aec.process_frame(&pad, &mut mic, Some(40)).unwrap();
+            agc.process(&mut mic).unwrap();
+        }
+        for _ in 0..75 {
+            let mut mic = room.process_frame(&zero_far, &[]);
+            aec.process_frame(&zero_far, &mut mic, Some(40)).unwrap();
+            agc.process(&mut mic).unwrap();
+        }
+        assert!(
+            !aec.is_converged(),
+            "220 ms wake chime must not mark cold AEC3 converged"
+        );
+
+        // 2. Turn 1 broadband speech reply must lock cleanly with zero echo leak or false barge-in.
+        let mut leak_frames = 0usize;
+        let mut barge_hits = 0usize;
+        for (i, chunk) in speech.chunks_exact(320).enumerate() {
+            let mut mic = room.process_frame(chunk, &[]);
+            aec.process_frame(chunk, &mut mic, Some(40)).unwrap();
+            let aec_db = crate::Level::of(&mic).rms_dbfs;
+            if aec_db > -35.0 {
+                leak_frames += 1;
+            }
+            agc.process(&mut mic).unwrap();
+            let u = vad.feed(&mic);
+            if i * 20 >= 350 && u.barge_in_triggered {
+                barge_hits += 1;
+            }
+        }
+        assert!(
+            aec.is_converged(),
+            "2.5 s Turn 1 speech must mark AEC3 permanently converged"
+        );
+        assert_eq!(leak_frames, 0, "Turn 1 leaked {leak_frames} frames > -35 dBFS after wake chime");
+        assert_eq!(barge_hits, 0, "Turn 1 echo triggered {barge_hits} false local barge-ins");
+
+        // 3. Subsequent wake chime on already-converged AEC3 must preserve convergence with 0 leaks.
+        for chunk in real_wake.chunks(320) {
+            let mut pad = chunk.to_vec();
+            pad.resize(320, 0);
+            let mut mic = room.process_frame(&pad, &[]);
+            aec.process_frame(&pad, &mut mic, Some(40)).unwrap();
+            agc.process(&mut mic).unwrap();
+        }
+        for _ in 0..75 {
+            let mut mic = room.process_frame(&zero_far, &[]);
+            aec.process_frame(&zero_far, &mut mic, Some(40)).unwrap();
+            agc.process(&mut mic).unwrap();
+        }
+        assert!(aec.is_converged(), "warm AEC3 must stay converged across later wake chimes");
+        vad.reset();
+        let mut turn2_leaks = 0usize;
+        let mut turn2_hits = 0usize;
+        for (i, chunk) in speech.chunks_exact(320).enumerate() {
+            let mut mic = room.process_frame(chunk, &[]);
+            aec.process_frame(chunk, &mut mic, Some(40)).unwrap();
+            if crate::Level::of(&mic).rms_dbfs > -35.0 {
+                turn2_leaks += 1;
+            }
+            agc.process(&mut mic).unwrap();
+            let u = vad.feed(&mic);
+            if i * 20 >= 350 && u.barge_in_triggered {
+                turn2_hits += 1;
+            }
+        }
+        assert_eq!(turn2_leaks, 0, "Turn 2 leaked {turn2_leaks} frames > -35 dBFS after warm chime");
+        assert_eq!(turn2_hits, 0, "Turn 2 echo triggered {turn2_hits} false local barge-ins");
     }
 }
