@@ -1045,7 +1045,11 @@ impl QuackApplianceController {
                             mark_setup_ready();
                             append_live_caption(&mut heard, &delta);
 
-                            dialogue(DialogueUpdate::Heard(heard.clone()));
+                            let spoken_langs = runtime.ctx.locale().spoken_languages;
+                            let safe_heard =
+                                quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                    .unwrap_or_default();
+                            dialogue(DialogueUpdate::Heard(safe_heard));
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
                             local_barge_in_suppress_output = false;
@@ -1072,7 +1076,11 @@ impl QuackApplianceController {
                                 heard.clear();
                                 append_live_caption(&mut heard, &transcript);
 
-                                dialogue(DialogueUpdate::Heard(heard.clone()));
+                                let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                let safe_heard =
+                                    quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                        .unwrap_or_default();
+                                dialogue(DialogueUpdate::Heard(safe_heard));
                             }
                             finalized_input = true;
                             memory_request.set_final_input(&heard);
@@ -1248,9 +1256,13 @@ impl QuackApplianceController {
                             if needs_sound_lang
                                 && let Some(args) = arguments.as_object_mut()
                             {
+                                let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                let safe_heard =
+                                    quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                        .unwrap_or_default();
                                 args.entry("lang").or_insert_with(|| {
                                     json!(runtime.ctx.language_for_transcript_with_hint(
-                                        &heard,
+                                        &safe_heard,
                                         wake_language_hint.as_deref()
                                     ))
                                 });
@@ -1442,9 +1454,13 @@ impl QuackApplianceController {
                                 memory_input_blocked_bg.clone(),
                                 CaptureWindow::WaitingForPlayback,
                             );
-                            if !heard.trim().is_empty() || !answer.trim().is_empty() {
+                            let spoken_langs = runtime.ctx.locale().spoken_languages;
+                            let safe_heard =
+                                quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                    .unwrap_or_default();
+                            if !safe_heard.trim().is_empty() || !answer.trim().is_empty() {
                                 dialogue(DialogueUpdate::Complete {
-                                    heard,
+                                    heard: safe_heard,
                                     answer,
                                     playback_pending: playback_pending || audio_drain_rx.is_some(),
                                     save_shared_history,

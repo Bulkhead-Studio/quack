@@ -423,6 +423,8 @@ pub struct Ui<S: Screen> {
     desk: RefCell<Desk>,
     history: RefCell<History>,
     settings: Option<Settings>,
+    /// Cached household spoken languages loaded once at startup (zero per-turn UI-thread disk I/O).
+    spoken_languages: RefCell<Vec<String>>,
     /// Linked to Home Assistant (a token of either kind); starts as `opts.ha_linked`.
     ha_linked: Cell<bool>,
     /// The camera (camera.rs): there is one, a photo is being taken (its result comes here),
@@ -495,6 +497,34 @@ struct HaPage {
     step: String,
     /// `--state ha`: set up already (no state file).
     demo_configured: bool,
+}
+
+/// Reads configured `spoken_languages` once during startup (`Ui::new`) so live voice turns
+/// never perform blocking disk I/O on the Slint UI thread.
+fn read_spoken_languages_from_state_dir(state_dir: Option<&Path>, fallback_code: &str) -> Vec<String> {
+    if let Some(dir) = state_dir
+        && let Ok(raw) = std::fs::read_to_string(dir.join("settings.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(arr) = val
+            .pointer("/current/locale/spoken_languages")
+            .and_then(|v| v.as_array())
+    {
+        let langs: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !langs.is_empty() {
+            return langs;
+        }
+    }
+    let code = fallback_code.trim();
+    let mut langs = vec!["en".to_string(), "he".to_string(), "ru".to_string()];
+    if !code.is_empty() && !langs.iter().any(|l| l.eq_ignore_ascii_case(code)) {
+        langs.push(code.to_string());
+    }
+    langs
 }
 
 /// "14:02" of a time in seconds since the epoch, and the day it is on (days since the epoch, local).
@@ -589,6 +619,8 @@ impl<S: Screen> Ui<S> {
             present_time: Duration::ZERO,
         };
         let settings = opts.state_dir.as_deref().map(Settings::in_dir);
+        let initial_spoken_languages =
+            read_spoken_languages_from_state_dir(opts.state_dir.as_deref(), &locale.code);
         let history = match (&opts.state_dir, &settings) {
             (Some(dir), Some(s)) => History::load(
                 &dir.join("conversations.json"),
@@ -641,6 +673,7 @@ impl<S: Screen> Ui<S> {
             }),
             history: RefCell::new(history),
             settings,
+            spoken_languages: RefCell::new(initial_spoken_languages),
             ha_linked: Cell::new(opts_linked),
             camera: has_camera,
             photo_rx: RefCell::new(None),
@@ -1359,29 +1392,16 @@ impl<S: Screen> Ui<S> {
     }
 
     fn configured_spoken_languages(&self) -> Vec<String> {
-        if let Some(dir) = self.opts.state_dir.as_deref()
-            && let Ok(raw) = std::fs::read_to_string(dir.join("settings.json"))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(arr) = val
-                .pointer("/current/locale/spoken_languages")
-                .and_then(|v| v.as_array())
-        {
-            let langs: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !langs.is_empty() {
-                return langs;
-            }
+        let langs = self.spoken_languages.borrow();
+        if !langs.is_empty() {
+            return langs.clone();
         }
         let code = self.locale.borrow().code.trim().to_string();
-        let mut langs = vec!["en".to_string(), "he".to_string(), "ru".to_string()];
-        if !code.is_empty() && !langs.iter().any(|l| l.eq_ignore_ascii_case(&code)) {
-            langs.push(code);
+        let mut fallback = vec!["en".to_string(), "he".to_string(), "ru".to_string()];
+        if !code.is_empty() && !fallback.iter().any(|l| l.eq_ignore_ascii_case(&code)) {
+            fallback.push(code);
         }
-        langs
+        fallback
     }
 
     fn project_dialogue(&self) {
@@ -1399,7 +1419,11 @@ impl<S: Screen> Ui<S> {
 
     fn clear_dialogue(&self) {
         let mut desk = self.desk.borrow_mut();
-        desk.dialogue = LiveDialogue::default();
+        let spoken_languages = std::mem::take(&mut desk.dialogue.spoken_languages);
+        desk.dialogue = LiveDialogue {
+            spoken_languages,
+            ..LiveDialogue::default()
+        };
         drop(desk);
         self.close_dialogue_thread();
         self.project_dialogue();

@@ -804,17 +804,18 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
         .collect();
     assert_eq!(thread_texts, vec!["Valid household question"]);
 
-    // Suppressed transcript clears live thread user row and never persists to history.
+    // Suppressed out-of-locale ASR hallucinations (Japanese/Spanish on baby babbling)
+    // clear live thread user row and never persist to history.
     ui.apply(UiCommand::Dialogue {
         session_id: 7,
-        update: DialogueUpdate::Heard("   ".into()),
+        update: DialogueUpdate::Heard("うん。ヘリコプター。".into()),
     });
     assert_eq!(ui.screen.get_dialogue_thread().row_count(), 0);
 
     ui.apply(UiCommand::Dialogue {
         session_id: 7,
         update: DialogueUpdate::Complete {
-            heard: "   ".into(),
+            heard: "¿Es el perro que quieres?".into(),
             answer: "Calm reply".into(),
             playback_pending: false,
             save_shared_history: true,

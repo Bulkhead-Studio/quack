@@ -42,8 +42,7 @@ use quack_agent::voice::{
     voice_tool_definitions,
 };
 use quack_agent::youtube::{
-    FixtureYouTubeProvider, YouTubeDeviceFlowConfig, YouTubeService,
-    YouTubeStatus, YouTubeViewerBackend,
+    YouTubeDeviceFlowConfig, YouTubeService, YouTubeStatus, YouTubeViewerBackend,
 };
 use serde_json::{Value, json};
 use slint::Image;
