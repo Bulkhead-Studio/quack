@@ -246,6 +246,50 @@ def run_music_player_checks(client, dispatch, grab, check):
             visible = any(e.get("label") == line for e in client.call("qa.ui_tree")["elements"])
             check(f"07-player-lyrics-{orientation}", bool(line) and visible and snap["music_lyrics_open"]
                   and snap["audio_tap"]["nonzero_frames"] > 1000, f"artwork opened player; visible line={line!r}")
+
+            # Clean lyrics empty state when track has no synced lyrics.
+            client.call("qa.music_sim", action="update", title="Instrumental Echo",
+                        lyrics_open=True, lyrics_empty=True)
+            client.call("qa.wait_for", page="airplay", music_lyrics_open=True,
+                        music_lyric_current="", timeout_ms=3000)
+            empty_tree = client.call("qa.ui_tree")["elements"]
+            empty_label_ok = any(
+                e.get("label") == "Synced lyrics unavailable for this track" for e in empty_tree
+            )
+            grab(f"14c-lyrics-empty-{orientation}", annotate=False, expected_size=size)
+            check(f"07-player-lyrics-empty-{orientation}", empty_label_ok,
+                  f"empty lyrics state visible={empty_label_ok}")
+
+            # Issue #50: Background Now Playing Mini-Pill on sub-pages (Near only, hidden Away & Sleep).
+            client.call("qa.music_sim", action="update", title="Golden Hour",
+                        artist="Quack Quartet", lyrics_open=False)
+            client.call("app.open", app="settings")
+            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
+            client.call("qa.presence", action="inject", zone="away")
+            away_np = client.call("qa.wait_for", page="quack-settings", presence_near=False,
+                                  now_playing_mini_pill_visible=False, timeout_ms=3000)["snapshot"]
+            client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
+            near_np = client.call("qa.wait_for", page="quack-settings", presence_near=True,
+                                  now_playing_mini_pill_visible=True, timeout_ms=3000)["snapshot"]
+            grab(f"14b-now-playing-mini-pill-{orientation}", annotate=False, expected_size=size)
+            np_tree = client.call("qa.ui_tree")["elements"]
+            np_pill_el = next((e for e in np_tree if e.get("type") == "QuackNowPlayingMiniPill"), None)
+            if np_pill_el is not None:
+                client.call("qa.act", action="tap", dispatch=dispatch,
+                            x=round(np_pill_el["center"][0]), y=round(np_pill_el["center"][1]),
+                            settle_ms=300)
+                opened_player = client.call("qa.wait_for", page="airplay", timeout_ms=3000)["snapshot"]
+            else:
+                opened_player = {"page": ""}
+            client.call("qa.presence", action="reset")
+            check(f"07-now-playing-mini-pill-{orientation}",
+                  away_np.get("now_playing_mini_pill_visible") is False
+                  and near_np.get("now_playing_mini_pill_visible") is True
+                  and near_np.get("now_playing_mini_pill_text") == "Golden Hour · Quack Quartet"
+                  and opened_player.get("page") == "airplay",
+                  f"away={away_np.get('now_playing_mini_pill_visible')} "
+                  f"near={near_np.get('now_playing_mini_pill_text')!r} "
+                  f"opened={opened_player.get('page')}")
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", timeout_ms=3000)
             client.call("qa.music_sim", action="update", title="Second Track", paused=True, lyrics_open=False)
@@ -3252,6 +3296,97 @@ def run_workflows(
                           and after_cancel == timers["timer_count"],
                           f"cancel_target={bool(cancel)} timer_count={before_cancel}->{after_cancel}")
 
+                    # Issue #48: Persistent Glanceable Multi-Timer Pill (1 timer, 3 timers urgent, Screensaver, Sleep hide, tap -> timers).
+                    t_ids = []
+                    try:
+                        for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
+                            client.call("display.orientation_set", mode=orientation)
+                            client.call("qa.wait_for", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
+                            reset_clock()
+                            zero_snap = client.call("qa.wait_for", page="home", timer_count=0,
+                                                    active_timer_glance_visible=False, timeout_ms=3000)["snapshot"]
+                            t1 = client.call("timer.set", label="Pasta", duration_secs=462)["timer"]["id"]
+                            t_ids.append(t1)
+                            one_clock = client.call("qa.wait_for", page="home", timer_count=1,
+                                                    active_timer_glance_visible=True, timeout_ms=3000)["snapshot"]
+                            client.call("app.open", app="settings")
+                            one_sub = client.call("qa.wait_for", page="quack-settings",
+                                                  active_timer_glance_visible=True, timeout_ms=3000)["snapshot"]
+                            sub_tree = client.call("qa.ui_tree")["elements"]
+                            pill_1 = next((e for e in sub_tree if e.get("type") == "QuackTimerGlancePill"), None)
+                            hdr_1 = next((e for e in sub_tree if e.get("label") == "Settings" and e.get("role") == "Text"), None)
+                            no_hdr_overlap = (
+                                pill_1 is not None and hdr_1 is not None
+                                and pill_1["bounds"][0] >= hdr_1["bounds"][0] + hdr_1["bounds"][2]
+                            )
+                            grab(f"16b-timer-glance-single-{orientation}", annotate=False, expected_size=size)
+
+                            t2 = client.call("timer.set", label="Tea", duration_secs=180)["timer"]["id"]
+                            t3 = client.call("timer.set", label="Eggs", duration_secs=45)["timer"]["id"]
+                            t_ids.extend([t2, t3])
+                            multi_sub = client.call("qa.wait_for", page="quack-settings", timer_count=3,
+                                                    active_timer_glance_urgent=True,
+                                                    active_timer_glance_visible=True, timeout_ms=3000)["snapshot"]
+                            grab(f"16c-timer-glance-multi-{orientation}", annotate=False, expected_size=size)
+
+                            # Hidden on timers page itself and in Sleep focus.
+                            if pill_1 is not None:
+                                pill_now = next(
+                                    (e for e in client.call("qa.ui_tree")["elements"]
+                                     if e.get("type") == "QuackTimerGlancePill"),
+                                    None,
+                                )
+                                if pill_now is not None:
+                                    client.call("qa.act", action="tap", dispatch=dispatch,
+                                                x=round(pill_now["center"][0]), y=round(pill_now["center"][1]),
+                                                settle_ms=260)
+                            on_timers = client.call("qa.wait_for", page="timers",
+                                                    active_timer_glance_visible=False, timeout_ms=3000)["snapshot"]
+
+                            client.call("app.open", app="clock")
+                            client.call("focus.set", mode="sleep")
+                            in_sleep = client.call("qa.wait_for", page="home", focus_mode="sleep",
+                                                   active_timer_glance_visible=False, timeout_ms=3000)["snapshot"]
+                            client.call("focus.set", mode="off")
+                            client.call("qa.wait_for", focus_mode="off", timeout_ms=3000)
+
+                            # Visible over Photo Screensaver.
+                            client.call("screensaver.preview")
+                            on_saver = client.call("qa.wait_for", screensaver_active=True,
+                                                   active_timer_glance_visible=True, timeout_ms=4000)["snapshot"]
+                            grab(f"16d-timer-glance-screensaver-{orientation}", annotate=False, expected_size=size)
+                            client.call("screensaver.stop")
+                            client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)
+
+                            for tid in t_ids:
+                                client.call("timer.cancel", id=tid)
+                            t_ids.clear()
+                            client.call("qa.wait_for", timer_count=0, active_timer_glance_visible=False, timeout_ms=3000)
+
+                            check(
+                                f"07-timer-glance-pill-{orientation}",
+                                zero_snap.get("active_timer_glance_text") == ""
+                                and one_clock["active_timer_glance_text"].startswith("Pasta · ")
+                                and one_sub["active_timer_glance_visible"] is True
+                                and no_hdr_overlap
+                                and multi_sub["active_timer_glance_text"].endswith(" +2")
+                                and multi_sub["active_timer_glance_urgent"] is True
+                                and on_timers["active_timer_glance_visible"] is False
+                                and in_sleep["active_timer_glance_visible"] is False
+                                and on_saver["active_timer_glance_visible"] is True,
+                                f"1={one_clock.get('active_timer_glance_text')!r} "
+                                f"3={multi_sub.get('active_timer_glance_text')!r} "
+                                f"urgent={multi_sub.get('active_timer_glance_urgent')} "
+                                f"no_hdr_overlap={no_hdr_overlap}",
+                            )
+                    finally:
+                        for tid in t_ids:
+                            client.call("timer.cancel", id=tid)
+                        client.call("screensaver.stop")
+                        client.call("focus.set", mode="off")
+                        client.call("display.orientation_set", mode="landscape")
+                        reset_clock()
+
             if not unit01 and not audible:
                 with collect_workflow("simulator-feature-fixtures"):
                     client.call("qa.lease", action="renew", audible=False, ttl_secs=360)
@@ -4867,7 +5002,58 @@ def run_workflows(
                 client.call("qa.act", action="tap", dispatch=dispatch, ref=done_btn["ref"], settle_ms=240)
                 client.call("qa.wait_for", presence_setup_open=False, timeout_ms=3000)
 
-                # 2. Approach reveals the dock without placing a proximity label on Clock.
+                # 2. Approach reveals the dock without placing a proximity label on Clock,
+                # and smoothly morphs all 3 daytime clock faces (Far <-> Near) in Landscape & Portrait.
+                saved_face = client.call("settings.get")["settings"]["clock_face"]
+                try:
+                    for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
+                        client.call("display.orientation_set", mode=orientation)
+                        client.call("qa.wait_for", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
+                        for face_id, slint_type in (("minimal", "QuackMinimalClock"),
+                                                    ("flip", "QuackFlipClock"),
+                                                    ("analog", "QuackAnalogClock")):
+                            client.call("settings.patch", clock_face=face_id)
+                            reset_clock()
+                            client.call("qa.presence", action="inject", zone="away")
+                            client.call("qa.wait_for", page="home", presence_near=False, settled=True, timeout_ms=3000)
+                            # Ensure idle state (dismiss touch reveal if any).
+                            client.call("qa.act", action="swipe", dispatch=dispatch,
+                                        points=[[size[0] // 2, size[1] - 6], [size[0] // 2, size[1] - 220]],
+                                        duration_ms=200, settle_ms=260)
+                            far_el = next(
+                                (e for e in client.call("qa.ui_tree")["elements"] if e.get("type") == slint_type),
+                                None,
+                            )
+                            client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
+                            near_snap = client.call(
+                                "qa.wait_for",
+                                page="home",
+                                presence_near=True,
+                                presence_zone="near",
+                                settled=True,
+                                timeout_ms=3000,
+                            )["snapshot"]
+                            near_el = next(
+                                (e for e in client.call("qa.ui_tree")["elements"] if e.get("type") == slint_type),
+                                None,
+                            )
+                            grab(f"24b-clock-morph-{face_id}-{orientation}", annotate=False, expected_size=size)
+                            morphed = (
+                                far_el is not None and near_el is not None
+                                and (near_el["bounds"][1] < far_el["bounds"][1]
+                                     or near_el["bounds"][3] < far_el["bounds"][3])
+                            )
+                            check(
+                                f"11-clock-morph-{face_id}-{orientation}",
+                                morphed and near_snap.get("presence_near") is True,
+                                f"far={far_el['bounds'] if far_el else None} "
+                                f"near={near_el['bounds'] if near_el else None}",
+                            )
+                finally:
+                    client.call("settings.patch", clock_face=saved_face)
+                    client.call("display.orientation_set", mode="landscape")
+                    client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
+
                 reset_clock()
                 client.call("qa.presence", action="inject", zone="near", distance_m=0.72)
                 near_snap = client.call(

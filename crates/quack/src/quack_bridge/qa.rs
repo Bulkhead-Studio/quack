@@ -843,36 +843,42 @@ impl QuackUiDriver {
                         self.music_cover = Some(cover_img);
                         self.music_cover_dirty = true;
                         self.music_lyrics_rx = None;
-                        self.last_lyrics_track = Some(super::media::LyricsTrack {
-                            owner: format!("provider:{provider_id}"),
-                            title: title.clone(),
-                            artist: artist.clone(),
-                            album: album.clone(),
-                        });
-                        *self.controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
-                            lyrics: SyncedLyrics {
-                                synced: true,
-                                lines: vec![
-                                    quack_agent::lyrics::LyricLine {
-                                        at_ms: 4_000,
-                                        text: "Soft amber glow on midnight glass".into(),
-                                    },
-                                    quack_agent::lyrics::LyricLine {
-                                        at_ms: 10_000,
-                                        text: "Counting the stars as shadows pass".into(),
-                                    },
-                                    quack_agent::lyrics::LyricLine {
-                                        at_ms: 18_000,
-                                        text: "Echoes of rain along the bay".into(),
-                                    },
-                                    quack_agent::lyrics::LyricLine {
-                                        at_ms: 24_000,
-                                        text: "Waiting for dawn to light the way".into(),
-                                    },
-                                ],
-                            },
-                            position_ms,
-                        });
+                        if args["lyrics_empty"].as_bool() == Some(true) {
+                            self.last_lyrics_track = None;
+                            *self.controller.active_lyrics.lock().unwrap() = None;
+                        } else {
+                            self.last_lyrics_track = Some(super::media::LyricsTrack {
+                                owner: format!("provider:{provider_id}"),
+                                title: title.clone(),
+                                artist: artist.clone(),
+                                album: album.clone(),
+                            });
+                            *self.controller.active_lyrics.lock().unwrap() = Some(ActiveLyricsState {
+                                lyrics: SyncedLyrics {
+                                    synced: true,
+                                    duration_secs: Some(210),
+                                    lines: vec![
+                                        quack_agent::lyrics::LyricLine {
+                                            at_ms: 4_000,
+                                            text: "Soft amber glow on midnight glass".into(),
+                                        },
+                                        quack_agent::lyrics::LyricLine {
+                                            at_ms: 10_000,
+                                            text: "Counting the stars as shadows pass".into(),
+                                        },
+                                        quack_agent::lyrics::LyricLine {
+                                            at_ms: 18_000,
+                                            text: "Echoes of rain along the bay".into(),
+                                        },
+                                        quack_agent::lyrics::LyricLine {
+                                            at_ms: 24_000,
+                                            text: "Waiting for dawn to light the way".into(),
+                                        },
+                                    ],
+                                },
+                                position_ms,
+                            });
+                        }
                         if action == "play" {
                             screen.set_page("music");
                         }

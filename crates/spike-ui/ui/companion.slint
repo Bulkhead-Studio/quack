@@ -32,7 +32,8 @@ import { Icons } from "design/icons.slint";
 import { QuackIcons } from "design/quack-icons.slint";
 import {
     QuackPageHeader, QuackHomeDock, QuackStartupOverlay,
-    QuackVoiceToolPill, QuackCalendarGlanceCard, GlassActionButton
+    QuackVoiceToolPill, QuackCalendarGlanceCard, GlassActionButton,
+    QuackTimerGlancePill, QuackNowPlayingMiniPill
 } from "design/quack-components.slint";
 import {
     QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
@@ -602,8 +603,6 @@ export component CompanionWindow inherits Window {
     // Auto Presence Sensing.
     in property <bool> quack-presence-near: false;
     in property <string> quack-presence-zone: "Room";
-    in property <string> quack-presence-glance-label: "";
-    in property <string> quack-presence-glance-action: "";
     in-out property <bool> quack-presence-setup-open: false;
     in-out property <bool> quack-presence-auto-wake: true;
     in-out property <bool> quack-presence-dark-sleep: false;
@@ -620,7 +619,6 @@ export component CompanionWindow inherits Window {
     callback quack-presence-ultrasonic-changed(bool);
     callback quack-presence-ultrasonic-pet-pause-changed(bool);
     callback quack-presence-empty-sleep-secs-changed(int);
-    callback quack-presence-glance-action-clicked();
     // Project Quack Play Library & Interactive Canvas Stage.
     in property <[CanvasLibraryCard]> quack-play-cards: [];
     callback quack-play-open-pack(string);
@@ -875,6 +873,9 @@ export component CompanionWindow inherits Window {
     in property <[TimerRow]> timer-rows: [];
     // Timers owned by the Quack agent store; kept separate so native pause/cancel/Undo remain core-owned.
     in property <[TimerRow]> quack-timer-rows: [];
+    // Persistent glance pill summary (soonest-first across native + Quack timers).
+    in property <string> active-timer-glance-text: "";
+    in property <bool> active-timer-glance-urgent: false;
     in property <[AlarmRow]> alarm-rows: [];
     // The days of the week, Monday first, one letter or two ("L", "M"…).
     in property <[string]> day-letters: ["M", "T", "W", "T", "F", "S", "S"];
@@ -1230,6 +1231,90 @@ export component CompanionWindow inherits Window {
     out property <bool> qa-voice-bar-settled: !root.voice-bar-visible
         ? root.voice-bar-height <= 0.5px
         : root.voice-bar-height >= (root.voice-tool-text != "" || root.show-false-wake ? 117.5px : 75.5px);
+    property <bool> timer-glance-page-allowed: root.quack-screensaver-active
+        || root.norm-page == "home"
+        || root.norm-page == "sounds-library"
+        || root.norm-page == "home-app"
+        || root.norm-page == "weather"
+        || root.norm-page == "quack-settings"
+        || root.norm-page == "settings"
+        || root.norm-page == "apps"
+        || root.norm-page == "airplay"
+        || root.norm-page == "music";
+    property <bool> timer-glance-visible: root.active-timer-glance-text != ""
+        && root.desk
+        && !root.is-night
+        && !root.ringing
+        && !root.starting
+        && !root.noticing
+        && !root.control-open
+        && !root.control-dragging
+        && !root.has-back-overlay
+        && !root.wake-enroll-open
+        && !root.live-thread-visible
+        && !root.restart-confirmation-open
+        && !root.ask-shown
+        && !root.ask-done
+        && !root.done-popup
+        && !CasaBridge.visible
+        && root.mirror-t < 0.001
+        && root.norm-page != "timers"
+        && root.norm-page != "youtube"
+        && root.timer-glance-page-allowed;
+    property <bool> floating-voice-tool-visible: !root.voice-bar-visible
+        && !root.live-thread-visible
+        && root.desk
+        && !root.is-night
+        && !root.ringing
+        && !root.starting
+        && !root.noticing
+        && !root.control-open
+        && !root.control-dragging
+        && !root.has-back-overlay
+        && !root.wake-enroll-open
+        && !root.restart-confirmation-open
+        && !root.ask-shown
+        && !root.ask-done
+        && !root.done-popup
+        && !CasaBridge.visible
+        && root.mirror-t < 0.001
+        && root.voice-tool-text != "";
+    property <bool> now-playing-mini-pill-visible: ((root.music-playing && !root.music-paused)
+            || (root.youtube-receiver-active && !root.youtube-paused))
+        && root.quack-presence-near
+        && root.desk
+        && !root.is-night
+        && !root.ringing
+        && !root.starting
+        && !root.noticing
+        && !root.control-open
+        && !root.control-dragging
+        && !root.has-back-overlay
+        && !root.wake-enroll-open
+        && !root.live-thread-visible
+        && !root.restart-confirmation-open
+        && !root.ask-shown
+        && !root.ask-done
+        && !root.done-popup
+        && !CasaBridge.visible
+        && !root.quack-screensaver-active
+        && root.sounds-title == ""
+        && root.mirror-t < 0.001
+        && root.norm-page != "home"
+        && root.norm-page != "airplay"
+        && root.norm-page != "music"
+        && root.norm-page != "youtube"
+        && root.norm-page != "mirror"
+        && root.norm-page != "cameras";
+    property <string> now-playing-mini-pill-text: root.music-playing
+        ? (root.music-title != ""
+            ? (root.music-artist != "" ? root.music-title + " · " + root.music-artist : root.music-title)
+            : "Now Playing")
+        : (root.youtube-current-title != "" ? "YouTube · " + root.youtube-current-title : "YouTube");
+    out property <bool> qa-timer-glance-visible: root.timer-glance-visible;
+    out property <bool> qa-voice-tool-pill-visible: root.floating-voice-tool-visible || (root.voice-bar-visible && root.voice-tool-text != "");
+    out property <bool> qa-now-playing-mini-pill-visible: root.now-playing-mini-pill-visible;
+    out property <string> qa-now-playing-mini-pill-text: root.now-playing-mini-pill-visible ? root.now-playing-mini-pill-text : "";
     property <bool> control-open-notified: false;
     property <length> control-max-dy: 0px;
     property <length> control-close-max-dy: 0px;
@@ -1694,21 +1779,29 @@ export component CompanionWindow inherits Window {
             }
         }
 
+        property <duration> morph-dur: (root.is-night || root.still || root.orient-snapping) ? 0ms : 240ms;
+        property <length> top-pill-offset: (root.timer-glance-visible && root.floating-voice-tool-visible) ? 100px
+            : (root.timer-glance-visible || root.floating-voice-tool-visible) ? 48px : 0px;
+
         if root.clock-face == "flip": QuackFlipClock {
             big: true;
+            approached: root.clock-controls-shown;
             rows: home-view.preview-rows;
             // The scrim is translucent. Only the settled panel's square interior can hide tiles.
             property <bool> has-opaque-cover: root.control-open && !root.control-dragging
                 && control.y == 0px && root.orient-settle == 1.0 && !root.orient-snapping
                 && root.covered == 0.0 && home-view.home-active && home-view.transform-scale == 1.0;
             x: root.desk-cx - self.width / 2;
-            y: root.clock-controls-shown ? (root.portrait ? 78px : 84px) : (parent.height - self.height) / 2;
-            animate y { duration: root.still || root.orient-snapping ? 0ms : 180ms; easing: ease-out; }
+            y: root.clock-controls-shown
+                ? ((root.portrait ? 78px : 84px) + home-view.top-pill-offset * 0.45)
+                : (parent.height - self.height) / 2;
+            animate x { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate y { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
             opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
             stacked: root.portrait;
-            still: root.is-night || root.still;
+            still: root.is-night || root.still || root.orient-snapping;
             gpu-transforms: root.gpu-renderer;
             debug-flip-t: root.flip-debug-t;
             debug-prev-minutes: root.flip-debug-prev-minutes;
@@ -1720,14 +1813,19 @@ export component CompanionWindow inherits Window {
             } : { left: 0px, top: 0px, right: 0px, bottom: 0px };
         }
 
-        property <length> face-top: root.clock-controls-shown && root.clock-face != "flip"
-            && (root.clock-show-date || root.weather-shown) ? 76px : 0px;
+        property <length> face-top: root.clock-controls-shown
+            ? ((root.clock-face != "flip" && (root.clock-show-date || root.weather-shown) ? 76px : 0px) + home-view.top-pill-offset)
+            : 0px;
         property <length> face-bottom: root.clock-controls-shown
             ? root.home-dock-y - 40px - home-view.preview-rows * 100px : home-view.height;
         property <length> face-h: max(120px, self.face-bottom - self.face-top);
         if root.clock-face == "minimal" || root.clock-face == "night": QuackMinimalClock {
             x: (root.width - self.width) / 2;
             y: home-view.face-top + (home-view.face-h - self.height) / 2;
+            transform-scale: root.clock-controls-shown ? (home-view.has-cards ? 0.92 : 0.90) : 1.0;
+            animate x { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate y { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate transform-scale { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
             opacity: home-view.boot-clock;
             hours: root.display-hours;
             minutes: root.clock-minutes;
@@ -1735,17 +1833,20 @@ export component CompanionWindow inherits Window {
             dim: root.clock-face == "night";
             digit-size: home-view.has-cards ? 242px : 300px;
             stacked-size: home-view.has-cards ? 242px : 300px;
-            still: root.still;
+            still: root.is-night || root.still || root.orient-snapping;
         }
         if root.clock-face == "analog": QuackAnalogClock {
             x: (root.width - self.width) / 2;
             y: home-view.face-top + (home-view.face-h - self.height) / 2;
-            dial-size: min(root.width * 0.78, home-view.face-h * (root.clock-controls-shown ? 0.88 : 0.79));
+            dial-size: min(root.width * (root.clock-controls-shown ? 0.70 : 0.78),
+                home-view.face-h * (root.clock-controls-shown ? 0.86 : 0.79));
+            animate x { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate y { duration: home-view.morph-dur; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
             hours: root.clock-hours;
             minutes: root.clock-minutes;
-            still: root.still;
+            still: root.is-night || root.still || root.orient-snapping;
         }
-        property <length> eyebrow-y: 24px;
+        property <length> eyebrow-y: 24px + home-view.top-pill-offset;
         if root.clock-controls-shown && root.clock-face != "flip" && (root.clock-show-date || root.weather-shown): HorizontalLayout {
             x: root.desk-cx - self.width / 2;
             y: home-view.eyebrow-y - (1.0 - home-view.boot-eyebrow) * 16px;
@@ -5453,6 +5554,57 @@ export component CompanionWindow inherits Window {
             font-size: 20px;
         }
     }
+    // ---- Persistent Active Timer Glance Pill (#48): top-center (top-left offset on Weather) ----
+    if root.timer-glance-visible: QuackTimerGlancePill {
+        property <bool> on-weather: root.norm-page == "weather" && !root.quack-screensaver-active;
+        x: self.on-weather ? 84px : (root.width - self.width) / 2;
+        y: root.voice-bar-height + ((root.quack-screensaver-active && root.quack-screensaver-paused) ? 70px : 16px);
+        max-w: self.on-weather ? max(160px, root.width / 2 - 180px) : min(320px, root.width - 420px);
+        text: root.active-timer-glance-text;
+        urgent: root.active-timer-glance-urgent;
+        still: root.is-night || root.still;
+        clicked => {
+            if (root.quack-screensaver-active) {
+                root.quack-screensaver-exit();
+            }
+            root.page = "timers";
+            root.app-opened("timers");
+        }
+    }
+
+    // ---- Floating Voice Tool Confirmation Pill (#47) when docked voice bar closes after chime-only ack ----
+    if root.floating-voice-tool-visible: QuackVoiceToolPill {
+        x: (root.width - self.width) / 2;
+        y: (root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px;
+        height: 44px;
+        max-w: min(640px, root.width - 200px);
+        text: root.voice-tool-text;
+        ok: root.voice-tool-ok;
+        undo-shown: root.voice-tool-undo-shown;
+        undo-label: root.t.undo;
+        still: root.is-night || root.still;
+        undo-clicked => { root.voice-tool-undo(); }
+    }
+
+    // ---- Background Now Playing Mini-Pill (#50): bottom-centered on sub-pages when Near ----
+    if root.now-playing-mini-pill-visible: QuackNowPlayingMiniPill {
+        x: (root.width - self.width) / 2;
+        y: root.norm-page == "home-app" ? root.height - 48px : root.height - 56px;
+        height: root.norm-page == "home-app" ? 38px : 40px;
+        max-w: min(480px, root.width - 96px);
+        text: root.now-playing-mini-pill-text;
+        youtube: root.youtube-receiver-active && !root.music-playing;
+        still: root.is-night || root.still;
+        clicked => {
+            if (root.music-playing) {
+                root.page = "airplay";
+            } else if (root.youtube-receiver-active) {
+                root.page = "youtube";
+                root.youtube-viewer-clicked();
+            }
+        }
+    }
+
     // Google Nest Hub–style full-width docked top voice bar (pushes active stage down cleanly).
     if root.voice-bar-visible: Rectangle {
         x: 0px;
@@ -5461,7 +5613,33 @@ export component CompanionWindow inherits Window {
         height: root.voice-bar-height;
         background: Theme.surface;
         clip: true;
-        TouchArea { }
+        TouchArea {
+            property <bool> swiped-up: false;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    self.swiped-up = false;
+                } else if (ev.kind == PointerEventKind.up) {
+                    let dy = self.pressed-y - self.mouse-y;
+                    let dx = abs(self.mouse-x - self.pressed-x);
+                    if ((dy >= 28px || self.swiped-up) && dy >= 28px && dy > dx * 1.15) {
+                        Feedback.back();
+                        root.dismiss-voice();
+                    }
+                    self.swiped-up = false;
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    self.swiped-up = false;
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    let dy = self.pressed-y - self.mouse-y;
+                    let dx = abs(self.mouse-x - self.pressed-x);
+                    if (dy >= 28px && dy > dx * 1.15) {
+                        self.swiped-up = true;
+                    }
+                }
+            }
+        }
 
         // Anchor bar content to the bottom edge so slide-in/out glides cleanly from the top bezel
         // instead of slicing text mid-transition.
@@ -5549,10 +5727,12 @@ export component CompanionWindow inherits Window {
                 x: 20px;
                 y: 72px;
                 height: 40px;
+                max-w: parent.width - (root.show-false-wake ? 216px : 40px);
                 text: root.voice-tool-text;
                 ok: root.voice-tool-ok;
                 undo-shown: root.voice-tool-undo-shown;
                 undo-label: root.t.undo;
+                still: root.is-night || root.still;
                 undo-clicked => { root.voice-tool-undo(); }
             }
             if root.show-false-wake: VoiceAction {

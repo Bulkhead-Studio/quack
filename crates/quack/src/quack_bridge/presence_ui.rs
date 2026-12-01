@@ -161,40 +161,6 @@ impl QuackUiDriver {
         ctx: PresenceContext,
     ) {
         let snap = self.auto_presence.snapshot();
-        let distance_m = snap.distance_m.or(self.qa_distance_override);
-        let (glance_label, glance_action) = if snap.approach_ui {
-            let timers = self.controller.runtime.ctx.timers.list();
-            if ctx.ringing {
-                ("Timer ringing".to_string(), "Stop".to_string())
-            } else if let Some(first) = timers.first() {
-                let label = if timers.len() == 1 {
-                    format!("{} · {}", first.label, fmt_mmss(first.remaining_secs()))
-                } else {
-                    format!(
-                        "{} timers · {} left",
-                        timers.len(),
-                        fmt_mmss(first.remaining_secs())
-                    )
-                };
-                (label, "Timers".to_string())
-            } else if self.quack_music_active {
-                let np = self.controller.runtime.ctx.music.now_playing();
-                let label = if np.artist.is_empty() {
-                    np.title
-                } else {
-                    format!("{} · {}", np.title, np.artist)
-                };
-                (label, "Home".to_string())
-            } else {
-                let label = match distance_m {
-                    Some(d) => format!("Near · {d:.1} m"),
-                    None => "Near".to_string(),
-                };
-                (label, "Home".to_string())
-            }
-        } else {
-            (String::new(), String::new())
-        };
 
         let vcnl_part = if snap.vcnl_active {
             "VCNL4200 IR · Active"
@@ -225,8 +191,6 @@ impl QuackUiDriver {
         let view = QuackAutoPresenceView {
             near: snap.approach_ui,
             zone: snap.zone.as_str().to_string(),
-            glance_label,
-            glance_action,
             auto_wake: settings.presence_auto_wake,
             dark_sleep: settings.presence_dark_sleep,
             wave_gestures: settings.presence_wave_gestures,

@@ -829,11 +829,13 @@ export component QuackAirPlayApp inherits Rectangle {
                     wrap: word-wrap;
                 }
 
-                if root.lyric-current == "" && root.lyric-prev == "" && root.lyric-next == "": Text {
+                if root.lyric-prev == "" && root.lyric-current == "" && root.lyric-next == "" && root.lyric-next2 == "": Text {
                     width: parent.width;
-                    text: "No synced lyrics available";
+                    text: "Synced lyrics unavailable for this track";
                     font-size: 26px;
                     color: Theme.text-3;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }

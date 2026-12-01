@@ -353,27 +353,29 @@ export component QuackVoiceToolPill inherits Rectangle {
     in property <bool> ok: true;
     in property <bool> undo-shown: false;
     in property <string> undo-label: "Undo";
+    in property <length> max-w: 720px;
+    in property <bool> still: false;
     callback undo-clicked();
 
     height: 52px;
-    width: pill-row.preferred-width;
+    width: min(root.max-w, pill-row.preferred-width);
     border-radius: 12px;
     background: Theme.surface-2;
     border-width: 1px;
     border-color: Theme.line;
 
     pill-row := HorizontalLayout {
-        padding-left: 18px;
-        padding-right: root.undo-shown ? 12px : 18px;
-        spacing: 12px;
+        padding-left: 16px;
+        padding-right: root.undo-shown ? 6px : 16px;
+        spacing: 10px;
         alignment: center;
 
         Rectangle {
             width: 10px;
-            height: 52px;
+            height: root.height;
             Rectangle {
                 x: 0;
-                y: 21px;
+                y: (root.height - 10px) / 2;
                 width: 10px;
                 height: 10px;
                 border-radius: 5px;
@@ -383,43 +385,57 @@ export component QuackVoiceToolPill inherits Rectangle {
 
         Text {
             text: root.text;
-            font-size: 21px;
-            color: Theme.text-2;
+            font-size: root.height <= 42px ? 18px : 20px;
+            font-weight: 500;
+            color: Theme.text;
             vertical-alignment: center;
+            overflow: elide;
         }
 
         if root.undo-shown: Rectangle {
             width: 1px;
-            height: 52px;
+            height: root.height;
             Rectangle {
                 x: 0;
-                y: 14px;
+                y: (root.height - 20px) / 2;
                 width: 1px;
-                height: 24px;
+                height: 20px;
                 background: Theme.line;
             }
         }
 
-        if root.undo-shown: Rectangle {
-            width: undo-txt.preferred-width + 16px;
-            height: 52px;
-            border-radius: 10px;
-            background: undo-touch.pressed ? Theme.surface-3 : transparent;
+        if root.undo-shown: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: max(64px, undo-txt.preferred-width + 20px);
+                height: max(32px, root.height - 8px);
+                border-radius: 9px;
+                transform-scale: undo-touch.pressed ? 0.96 : 1.0;
+                background: undo-touch.pressed ? Theme.surface-3 : Theme.surface;
 
-            undo-txt := Text {
-                x: 8px;
-                height: parent.height;
-                text: root.undo-label;
-                font-size: 21px;
-                font-weight: 500;
-                color: Theme.text;
-                vertical-alignment: center;
-            }
+                animate transform-scale {
+                    duration: root.still ? 0ms : 140ms;
+                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                }
 
-            undo-touch := TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    root.undo-clicked();
+                undo-txt := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.undo-label;
+                    font-size: root.height <= 42px ? 17px : 19px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                undo-touch := TouchArea {
+                    accessible-role: button;
+                    accessible-label: root.undo-label;
+                    clicked => {
+                        Feedback.tap();
+                        root.undo-clicked();
+                    }
                 }
             }
         }
@@ -639,26 +655,93 @@ export component QuackToggleSwitch inherits Rectangle {
     }
 }
 
-// ---- 6. Auto Presence Approach Glance Pill & Setup Overlay ----
+// ---- 6. Persistent Timer Glance Pill & Background Now Playing Mini-Pill ----
 
-export component QuackApproachGlancePill inherits Rectangle {
-    in property <string> label: "";
-    in property <string> action-label: "";
+// Compact Quiet Hardware active-timer glance pill (#101116 surface, 14px radius, tabular countdown,
+// warm amber accent in final 60 s). Tap opens the Timers page directly.
+export component QuackTimerGlancePill inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> urgent: false;
     in property <bool> still: false;
-    callback action-clicked();
+    in property <length> max-w: 340px;
+    callback clicked();
 
-    height: 46px;
-    border-radius: 12px;
-    background: Theme.surface;
+    height: 40px;
+    width: min(root.max-w, max(112px, glance-row.preferred-width));
+    border-radius: 14px;
+    transform-scale: glance-touch.pressed ? 0.96 : 1.0;
+    background: glance-touch.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: 1px;
+    border-color: root.urgent ? #f59e0b66 : Theme.line;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    glance-row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 16px;
+        spacing: 8px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 18px;
+                height: 18px;
+                source: Icons.timer-24;
+                color: root.urgent ? #f59e0b : Theme.accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-family: "Inter Tnum";
+            font-size: 18px;
+            font-weight: 500;
+            color: root.urgent ? #f59e0b : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    glance-touch := TouchArea {
+        accessible-role: button;
+        accessible-label: "Timers: " + root.text;
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+// Calm bottom-centered Now Playing mini-pill surfaced on sub-pages when Near and audio/YouTube is active.
+export component QuackNowPlayingMiniPill inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> youtube: false;
+    in property <bool> still: false;
+    in property <length> max-w: 480px;
+    callback clicked();
+
+    height: 40px;
+    width: min(root.max-w, max(168px, np-row.preferred-width));
+    border-radius: 14px;
+    transform-scale: np-touch.pressed ? 0.96 : 1.0;
+    background: np-touch.pressed ? Theme.surface-2 : Theme.surface;
     border-width: 1px;
     border-color: Theme.line;
 
-    HorizontalLayout {
-        width: parent.width;
-        height: parent.height;
-        padding-left: 16px;
-        padding-right: root.action-label != "" ? 8px : 16px;
+    animate transform-scale {
+        duration: root.still ? 0ms : 140ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    np-row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 16px;
         spacing: 10px;
+        alignment: center;
 
         VerticalLayout {
             alignment: center;
@@ -666,56 +749,36 @@ export component QuackApproachGlancePill inherits Rectangle {
                 width: 8px;
                 height: 8px;
                 border-radius: 4px;
-                background: Theme.accent;
+                background: Theme.ok;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 18px;
+                height: 18px;
+                source: root.youtube ? QuackIcons.youtube-play : Icons.play-44;
+                color: Theme.accent;
             }
         }
 
         Text {
-            horizontal-stretch: 1;
-            text: root.label;
+            text: root.text;
             font-size: 17px;
             font-weight: 500;
             color: Theme.text;
             vertical-alignment: center;
-            horizontal-alignment: root.action-label != "" ? left : center;
             overflow: elide;
         }
+    }
 
-        if root.action-label != "": VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: max(84px, glance-act-txt.preferred-width + 24px);
-                height: 32px;
-                border-radius: 8px;
-                transform-scale: glance-act-touch.pressed ? 0.96 : 1.0;
-                background: glance-act-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
-                border-width: 0px;
-
-                animate transform-scale {
-                    duration: root.still ? 0ms : 140ms;
-                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                }
-
-                glance-act-txt := Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: root.action-label;
-                    font-size: 14px;
-                    font-weight: 600;
-                    color: Theme.on-accent;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                glance-act-touch := TouchArea {
-                    accessible-role: button;
-                    accessible-label: root.action-label;
-                    clicked => {
-                        Feedback.tap();
-                        root.action-clicked();
-                    }
-                }
-            }
+    np-touch := TouchArea {
+        accessible-role: button;
+        accessible-label: "Now Playing: " + root.text;
+        clicked => {
+            Feedback.tap();
+            root.clicked();
         }
     }
 }

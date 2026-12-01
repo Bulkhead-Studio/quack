@@ -276,6 +276,63 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             check(f"09-voice-conversation-{orientation}", True,
                   "underlying Settings stays visible with zero top-bar occlusion, current thread expands, "
                   "reading survives completion, and Stop and Close restore Settings")
+
+            # Issue #47 (UI): Docked voice bar swipe-up-to-cancel (>= 28px) returns cleanly to Idle.
+            client.call("qa.voice", step="start")
+            try:
+                client.call("qa.wait_for", page="quack-settings", state="listening", settled=True, timeout_ms=3000)
+                assert_topbar_bounds("Settings", "Text")
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[size[0] // 2, 58], [size[0] // 2, 16]],
+                            duration_ms=180, settle_ms=260)
+                swipe_snap = client.call("qa.wait_for", page="quack-settings", state="home",
+                                         voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
+                grab(f"09-voice-swipe-cancel-{orientation}", annotate=False, expected_size=size)
+                check(f"09-voice-swipe-up-cancel-{orientation}",
+                      swipe_snap["state"] == "home" and swipe_snap["voice_bar_height"] == 0,
+                      f"swipe up on docked bar cancelled voice cleanly: state={swipe_snap['state']}")
+            finally:
+                if client.call("qa.snapshot")["state"] != "home":
+                    client.call("qa.voice", step="finish")
+
+            # Issue #47 (UI): QuackVoiceToolPill + 1-tap Undo with zero stage overlap.
+            saved_brightness = client.call("settings.get")["settings"]["brightness"]
+            target_brightness = 65 if saved_brightness != 65 else 45
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                tool_turn = executor.submit(
+                    client.call,
+                    "qa.voice_turn",
+                    utterance=f"Set brightness to {target_brightness} percent",
+                    reply=f"Brightness set to {target_brightness}%.",
+                    speech_ms=2400,
+                    tool_call={"name": "device_control",
+                               "arguments": {"action": "brightness", "level": target_brightness}},
+                )
+                try:
+                    pill_snap = client.call("qa.wait_for", page="quack-settings",
+                                            voice_tool_pill_visible=True, settled=True,
+                                            timeout_ms=4000)["snapshot"]
+                    pill_tree = client.call("qa.ui_tree")["elements"]
+                    settings_hdr = require_label("Settings", "Text")
+                    pill_el = next((el for el in pill_tree if el.get("type") == "QuackVoiceToolPill"), None)
+                    undo_el = element("Undo", "Button")
+                    no_overlap = (
+                        pill_el is not None
+                        and pill_el["bounds"][1] + pill_el["bounds"][3] <= settings_hdr["bounds"][1] + 4.0
+                    )
+                    grab(f"09-voice-tool-pill-{orientation}", annotate=False, expected_size=size)
+                    check(f"09-voice-tool-pill-{orientation}",
+                          pill_snap.get("voice_tool_pill_visible") is True
+                          and bool(pill_snap.get("voice_tool_text"))
+                          and no_overlap and undo_el is not None,
+                          f"pill={pill_snap.get('voice_tool_text')!r} undo={undo_el is not None} "
+                          f"pill_bounds={pill_el['bounds'] if pill_el else None} hdr_y={settings_hdr['bounds'][1]}")
+                    if undo_el is not None:
+                        tap("Undo", "Button")
+                finally:
+                    tool_turn.result()
+                    client.call("settings.patch", brightness=saved_brightness)
+
             nest_hub_topbar_sounds(portrait, orientation, size)
             avatar_free_voice(portrait, orientation, size)
             if verify_history:

@@ -287,6 +287,13 @@ impl QuackApplianceController {
         cards.truncate(crate::ui::cards::MAX_CARDS);
         screen.set_cards(&cards);
         screen.set_quack_timer_rows(&timer_rows);
+        let core_timer_rows = screen.get_timer_rows_vec();
+        let (timer_glance_text, timer_glance_urgent) =
+            crate::ui::format_active_timer_glance(&core_timer_rows, &timer_rows);
+        screen.set_active_timer_glance(&timer_glance_text, timer_glance_urgent);
+
+        let (pill_text, pill_ok, pill_can_undo) = self.voice_tool_pill_snapshot();
+        screen.set_voice_tool_pill(&pill_text, pill_ok, pill_can_undo);
 
         // 5. Clock Family / Calendar Glance (notes in Off, today's celebrations, calendar next-event,
         // upcoming celebrations; suppressed in Sleep focus) + linked unit count for Companion overlay.

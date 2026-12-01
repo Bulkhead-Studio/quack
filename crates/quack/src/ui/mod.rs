@@ -263,8 +263,6 @@ pub struct QuackSettingsView {
 pub struct QuackAutoPresenceView {
     pub near: bool,
     pub zone: String,
-    pub glance_label: String,
-    pub glance_action: String,
     pub auto_wake: bool,
     pub dark_sleep: bool,
     pub wave_gestures: bool,
@@ -534,8 +532,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_voice_thread_open(&self, open: bool);
     fn set_voice_keep_reading(&self, keep: bool);
     fn set_timer_rows(&self, rows: &[TimerLineView]);
+    fn get_timer_rows_vec(&self) -> Vec<TimerLineView>;
     /// Agent-owned timers, displayed alongside native timers but cancelled through Quack.
     fn set_quack_timer_rows(&self, rows: &[TimerLineView]);
+    fn get_quack_timer_rows_vec(&self) -> Vec<TimerLineView>;
+    fn set_active_timer_glance(&self, text: &str, urgent: bool);
     fn set_alarm_rows(&self, rows: &[AlarmLineView]);
     fn set_undo(&self, text: &str);
     fn set_settings_values(&self, v: &SettingsView);
@@ -944,7 +945,6 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_presence_ultrasonic_changed(&self, f: impl Fn(bool) + 'static);
     fn on_quack_presence_ultrasonic_pet_pause_changed(&self, f: impl Fn(bool) + 'static);
     fn on_quack_presence_empty_sleep_secs_changed(&self, f: impl Fn(i32) + 'static);
-    fn on_quack_presence_glance_action_clicked(&self, f: impl Fn() + 'static);
 
     // ---- Project Quack Weather & Morning Sight ----
     fn set_quack_weather(&self, _v: &QuackWeatherView) {}
@@ -1225,12 +1225,18 @@ macro_rules! impl_screen {
                     obj.insert("home_tiles".into(), serde_json::Value::Array(home_tiles));
                     obj.insert("cameras_available".into(), serde_json::json!(self.get_cameras_available()));
                     obj.insert("camera_streaming".into(), serde_json::json!(self.get_camera_streaming()));
+                    obj.insert("music_playing".into(), serde_json::json!(self.get_music_playing()));
                     obj.insert("music_paused".into(), serde_json::json!(self.get_music_paused()));
                     obj.insert("music_lyrics_open".into(), serde_json::json!(self.get_music_lyrics_open()));
                     obj.insert("music_lyric_current".into(), serde_json::json!(self.get_music_lyric_current().as_str()));
+                    obj.insert("now_playing_mini_pill_visible".into(), serde_json::json!(self.get_qa_now_playing_mini_pill_visible()));
+                    obj.insert("now_playing_mini_pill_text".into(), serde_json::json!(self.get_qa_now_playing_mini_pill_text().as_str()));
                     obj.insert("timer_count".into(), serde_json::json!(
                         self.get_timer_rows().row_count() + self.get_quack_timer_rows().row_count()
                     ));
+                    obj.insert("active_timer_glance_text".into(), serde_json::json!(self.get_active_timer_glance_text().as_str()));
+                    obj.insert("active_timer_glance_urgent".into(), serde_json::json!(self.get_active_timer_glance_urgent()));
+                    obj.insert("active_timer_glance_visible".into(), serde_json::json!(self.get_qa_timer_glance_visible()));
                     obj.insert("stop_word_enabled".into(), serde_json::json!(self.get_stop_word_enabled()));
                     let active_slot_obj = if self.get_quack_screensaver_active_slot() == 0 {
                         self.get_quack_screensaver_slot_a()
@@ -1276,6 +1282,10 @@ macro_rules! impl_screen {
                     obj.insert("voice_configured".into(), serde_json::json!(self.get_quack_voice_configured()));
                     obj.insert("voice_bar_height".into(), serde_json::json!(self.get_qa_voice_bar_height()));
                     obj.insert("voice_bar_settled".into(), serde_json::json!(self.get_qa_voice_bar_settled()));
+                    obj.insert("voice_tool_text".into(), serde_json::json!(self.get_voice_tool_text().as_str()));
+                    obj.insert("voice_tool_ok".into(), serde_json::json!(self.get_voice_tool_ok()));
+                    obj.insert("voice_tool_undo_shown".into(), serde_json::json!(self.get_voice_tool_undo_shown()));
+                    obj.insert("voice_tool_pill_visible".into(), serde_json::json!(self.get_qa_voice_tool_pill_visible()));
                     obj.insert("calendar_glance_shown".into(), serde_json::json!(self.get_calendar_glance_shown()));
                     obj.insert("calendar_glance_kind".into(), serde_json::json!(self.get_calendar_glance_kind().as_str()));
                     obj.insert("calendar_glance_title".into(), serde_json::json!(self.get_calendar_glance_title().as_str()));
@@ -1655,10 +1665,46 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::get_qa_voice_bar_settled(self)
             }
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
-                set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows)
+                set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows);
+                let quack_rows = self.get_quack_timer_rows_vec();
+                let (text, urgent) = format_active_timer_glance(rows, &quack_rows);
+                self.set_active_timer_glance(&text, urgent);
+            }
+            fn get_timer_rows_vec(&self) -> Vec<TimerLineView> {
+                $m::CompanionWindow::get_timer_rows(self)
+                    .iter()
+                    .map(|r| TimerLineView {
+                        id: r.id.into(),
+                        name: r.name.into(),
+                        detail: r.detail.into(),
+                        left: r.left.into(),
+                        remaining: r.remaining,
+                        paused: r.paused,
+                    })
+                    .collect()
             }
             fn set_quack_timer_rows(&self, rows: &[TimerLineView]) {
-                set_timer_model!($m, self, rows, get_quack_timer_rows, set_quack_timer_rows)
+                set_timer_model!($m, self, rows, get_quack_timer_rows, set_quack_timer_rows);
+                let core_rows = self.get_timer_rows_vec();
+                let (text, urgent) = format_active_timer_glance(&core_rows, rows);
+                self.set_active_timer_glance(&text, urgent);
+            }
+            fn get_quack_timer_rows_vec(&self) -> Vec<TimerLineView> {
+                $m::CompanionWindow::get_quack_timer_rows(self)
+                    .iter()
+                    .map(|r| TimerLineView {
+                        id: r.id.into(),
+                        name: r.name.into(),
+                        detail: r.detail.into(),
+                        left: r.left.into(),
+                        remaining: r.remaining,
+                        paused: r.paused,
+                    })
+                    .collect()
+            }
+            fn set_active_timer_glance(&self, text: &str, urgent: bool) {
+                $m::CompanionWindow::set_active_timer_glance_text(self, text.into());
+                $m::CompanionWindow::set_active_timer_glance_urgent(self, urgent);
             }
             fn set_alarm_rows(&self, rows: &[AlarmLineView]) {
                 let v: Vec<$m::AlarmRow> = rows
@@ -3196,8 +3242,6 @@ macro_rules! impl_screen {
             fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView) {
                 $m::CompanionWindow::set_quack_presence_near(self, v.near);
                 $m::CompanionWindow::set_quack_presence_zone(self, v.zone.as_str().into());
-                $m::CompanionWindow::set_quack_presence_glance_label(self, v.glance_label.as_str().into());
-                $m::CompanionWindow::set_quack_presence_glance_action(self, v.glance_action.as_str().into());
                 $m::CompanionWindow::set_quack_presence_auto_wake(self, v.auto_wake);
                 $m::CompanionWindow::set_quack_presence_dark_sleep(self, v.dark_sleep);
                 $m::CompanionWindow::set_quack_presence_wave_gestures(self, v.wave_gestures);
@@ -3235,9 +3279,6 @@ macro_rules! impl_screen {
             }
             fn on_quack_presence_empty_sleep_secs_changed(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_quack_presence_empty_sleep_secs_changed(self, f)
-            }
-            fn on_quack_presence_glance_action_clicked(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_quack_presence_glance_action_clicked(self, f)
             }
             fn set_quack_weather(&self, v: &QuackWeatherView) {
                 $m::CompanionWindow::set_quack_weather_ready(self, v.ready);
@@ -3303,11 +3344,61 @@ macro_rules! impl_screen {
     };
 }
 
+/// Parse a formatted timer countdown (`MM:SS` or `H:MM:SS`) into remaining whole seconds.
+pub fn parse_timer_left_secs(left: &str) -> Option<u64> {
+    let parts: Vec<&str> = left.trim().split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => Some(mm.parse::<u64>().ok()? * 60 + ss.parse::<u64>().ok()?),
+        [hh, mm, ss] => Some(
+            hh.parse::<u64>().ok()? * 3600
+                + mm.parse::<u64>().ok()? * 60
+                + ss.parse::<u64>().ok()?,
+        ),
+        _ => None,
+    }
+}
+
+/// Compute the soonest-first active timer glance label and `<= 60 s` urgency flag across
+/// both core `timer_rows` and Quack agent `quack_timer_rows`.
+pub fn format_active_timer_glance(
+    timer_rows: &[TimerLineView],
+    quack_timer_rows: &[TimerLineView],
+) -> (String, bool) {
+    let mut entries: Vec<(bool, u64, &str, &str)> = timer_rows
+        .iter()
+        .chain(quack_timer_rows.iter())
+        .map(|row| {
+            let secs = parse_timer_left_secs(&row.left).unwrap_or(u64::MAX);
+            (row.paused, secs, row.name.as_str(), row.left.as_str())
+        })
+        .collect();
+    if entries.is_empty() {
+        return (String::new(), false);
+    }
+    entries.sort_by_key(|(paused, secs, _, _)| (*paused, *secs));
+    let (paused, soonest_secs, name, left) = entries[0];
+    let text = if entries.len() == 1 {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            left.to_string()
+        } else {
+            format!("{trimmed} · {left}")
+        }
+    } else {
+        format!("{left} +{}", entries.len() - 1)
+    };
+    let urgent = !paused && soonest_secs <= 60;
+    (text, urgent)
+}
+
 impl_screen!(sw);
 
 #[cfg(test)]
 mod tests {
-    use super::{Screen, StageModelOps, control::ControlTileView, renderer, sync_family_stage_model};
+    use super::{
+        Screen, StageModelOps, TimerLineView, control::ControlTileView,
+        format_active_timer_glance, parse_timer_left_secs, renderer, sync_family_stage_model,
+    };
     use slint::{Model as _, VecModel};
     use std::cell::RefCell;
 
@@ -3515,5 +3606,38 @@ mod tests {
         screen.set_control(true, &tiles, 62, true, "Auto");
         assert!(mounted != screen.get_control_tiles());
         assert_eq!(screen.get_control_tiles().row_data(0).unwrap().key.as_str(), "airplay");
+    }
+
+    #[test]
+    fn active_timer_glance_formats_single_multi_and_urgent_soonest_first() {
+        let row = |name: &str, left: &str, paused: bool| TimerLineView {
+            id: name.into(),
+            name: name.into(),
+            detail: String::new(),
+            left: left.into(),
+            remaining: 0.5,
+            paused,
+        };
+        assert_eq!(format_active_timer_glance(&[], &[]), (String::new(), false));
+        assert_eq!(parse_timer_left_secs("07:42"), Some(462));
+        assert_eq!(parse_timer_left_secs("1:02:03"), Some(3723));
+        assert_eq!(
+            format_active_timer_glance(&[row("Pasta", "07:42", false)], &[]),
+            ("Pasta · 07:42".to_string(), false)
+        );
+        assert_eq!(
+            format_active_timer_glance(
+                &[row("Pasta", "07:42", false), row("Tea", "03:10", false)],
+                &[row("Eggs", "00:45", false)],
+            ),
+            ("00:45 +2".to_string(), true)
+        );
+        assert_eq!(
+            format_active_timer_glance(
+                &[row("Paused", "00:20", true)],
+                &[row("Soup", "05:00", false)],
+            ),
+            ("05:00 +1".to_string(), false)
+        );
     }
 }

@@ -97,15 +97,15 @@ export component QuackFlipTile inherits Rectangle {
     }
 
     animate width {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 240ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate height {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 240ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate border-radius {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 240ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
@@ -457,6 +457,7 @@ export component QuackFlipClock inherits Rectangle {
     in property <string> hours: "07";
     in property <string> minutes: "24";
     in property <bool> big: false;
+    in property <bool> approached: false;
     in property <int> rows: 0;
     in property <bool> compact-stage: false;
     in property <bool> stacked: false;
@@ -473,9 +474,15 @@ export component QuackFlipClock inherits Rectangle {
             || x + w + 2px > root.opaque-cover.right || y + h + 2px > root.opaque-cover.bottom;
     }
 
-    property <length> tile-w: root.big ? (root.stacked ? 694px : 570px) : root.stacked ? 316px : root.compact-stage ? 210px : 248px;
-    property <length> tile-h: root.big ? (root.stacked ? 492px - root.rows * 49px : 520px - root.rows * 82px) : root.stacked ? 236px : root.compact-stage ? 194px : 228px;
-    property <length> gap: root.stacked ? 22px : root.compact-stage ? 32px : 36px;
+    property <length> tile-w: root.big
+        ? (root.stacked ? (root.approached ? 624px : 694px) : (root.approached ? 512px : 570px))
+        : root.stacked ? 316px : root.compact-stage ? 210px : 248px;
+    property <length> tile-h: root.big
+        ? (root.stacked
+            ? ((root.approached ? 442px : 492px) - root.rows * 44px)
+            : ((root.approached ? 468px : 520px) - root.rows * 74px))
+        : root.stacked ? 236px : root.compact-stage ? 194px : 228px;
+    property <length> gap: root.stacked ? (root.approached ? 18px : 22px) : root.compact-stage ? 32px : (root.approached ? 30px : 36px);
 
     width: root.stacked ? self.tile-w : self.tile-w * 2 + self.gap;
     height: root.stacked ? self.tile-h * 2 + self.gap : self.tile-h;
@@ -559,11 +566,11 @@ export component QuackAnalogClock inherits Rectangle {
     border-color: Theme.line;
 
     animate width {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 240ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     animate height {
-        duration: root.still ? 0ms : 320ms;
+        duration: root.still ? 0ms : 240ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
