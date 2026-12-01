@@ -33,7 +33,7 @@ const MAX_RESPONSE: usize = 64 << 10;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What `ha-auth.json` holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     /// Home Assistant's origin when the link was made ("http://ha.example:8123").
     pub hass_url: String,
@@ -43,6 +43,18 @@ pub struct Tokens {
     pub refresh_token: String,
     /// Seconds since the epoch.
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("hass_url", &self.hass_url)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,32 +94,50 @@ pub fn load(path: &Path) -> io::Result<Option<Tokens>> {
     }
 }
 
+static AUTH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Writes the tokens atomically, mode 600. Run as root (`home-companion web-login` from the helper's unit),
 /// the file is given to the owner of its directory, so the body can still read it.
 pub fn save(path: &Path, t: &Tokens) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{AUTH_FILE}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(
-            serde_json::to_string(t)
-                .map_err(io::Error::other)?
-                .as_bytes(),
-        )?;
+
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let seq = AUTH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{AUTH_FILE}.tmp.{}.{seq}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let res: io::Result<()> = (|| {
+        let json = serde_json::to_string(t).map_err(io::Error::other)?;
+        f.write_all(json.as_bytes())?;
         f.sync_all()?;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            let m = std::fs::symlink_metadata(dir)?;
+            if m.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to chown auth file under symlink directory",
+                ));
+            }
+            // SAFETY: `f` is an open file descriptor owned by this function.
+            if unsafe { libc::fchown(f.as_raw_fd(), m.uid(), m.gid()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        let m = std::fs::metadata(dir)?;
-        std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid()))?;
-    }
-    std::fs::rename(&tmp, path)
+    res
 }
 
 /// Percent-encoding of a query or form value (everything but RFC 3986's unreserved characters).
@@ -640,6 +670,40 @@ pub(crate) mod tests {
         h.join().unwrap();
         assert!(!auth.is_linked());
         assert_eq!(auth.access_token().unwrap(), "long-lived");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tokens_debug_redacts_secrets_and_save_load_roundtrips_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = Tokens {
+            hass_url: "http://ha.example:8123".into(),
+            client_id: "http://192.0.2.5:8124/".into(),
+            access_token: "super-secret-access-token".into(),
+            refresh_token: "super-secret-refresh-token".into(),
+            expires_at: 1_900_000_000,
+        };
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains("super-secret-access-token"), "{dbg}");
+        assert!(!dbg.contains("super-secret-refresh-token"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(dbg.contains("http://ha.example:8123"), "{dbg}");
+
+        let d = tmpdir("roundtrip");
+        let p = d.join(AUTH_FILE);
+        save(&p, &t).unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(load(&p).unwrap(), Some(t));
+        let entries: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![AUTH_FILE.to_string()]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

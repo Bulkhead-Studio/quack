@@ -56,6 +56,7 @@ ROOT="$TMP_DIR/root-0011"
 mkdir -p \
   "$ROOT/etc/nftables.d" \
   "$ROOT/etc/systemd/system/quack.service.d" \
+  "$ROOT/etc/systemd/system/home-companion.service.d" \
   "$ROOT/etc/systemd/system/user@.service.d" \
   "$ROOT/usr/local/bin" \
   "$ROOT/usr/share/quack/os/user@.service.d"
@@ -68,10 +69,14 @@ EOF
 cat > "$ROOT/etc/nftables.d/home-companion.nft" <<'EOF'
 ip saddr $LAN_V4 tcp dport 8124 accept comment "legacy"
 EOF
-# - Broken 20-quack-camera-orientation.conf without '-' prefix (caused 226/NAMESPACE)
+# - Broken 20-quack-camera-orientation.conf without '-' prefix or /handoff suffix
 cat > "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf" <<'EOF'
 [Service]
 ReadWritePaths=/run/quack-camera
+EOF
+cat > "$ROOT/etc/systemd/system/home-companion.service.d/20-quack-camera-orientation.conf" <<'EOF'
+[Service]
+ReadWritePaths=-/run/quack-camera
 EOF
 # - Broken user@.service.d/10-quack-shutdown.conf with invalid [Manager] section
 cat > "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf" <<'EOF'
@@ -99,16 +104,25 @@ grep -q 'tcp dport 8080 accept' "$ROOT/etc/nftables.d/quack.nft" \
 [ ! -e "$ROOT/etc/nftables.d/home-companion.nft" ] \
   || fail "0011 did not remove stale home-companion.nft"
 
-# Verify tmpfiles.d installed
+# Verify tmpfiles.d installed with separated shutter/handoff permissions
 [ -f "$ROOT/etc/tmpfiles.d/quack-camera.conf" ] \
   || fail "0011 missing /etc/tmpfiles.d/quack-camera.conf"
-grep -qx 'd /run/quack-camera 0775 root quack -' "$ROOT/etc/tmpfiles.d/quack-camera.conf" \
-  || fail "0011 tmpfiles entry mismatch"
+grep -qx 'd /run/quack-camera 0755 root root -' "$ROOT/etc/tmpfiles.d/quack-camera.conf" \
+  || fail "0011 tmpfiles root entry mismatch"
+grep -qx 'd /run/quack-camera/handoff 0755 quack quack -' "$ROOT/etc/tmpfiles.d/quack-camera.conf" \
+  || fail "0011 tmpfiles handoff entry mismatch"
+! grep -q '0775 root quack' "$ROOT/etc/tmpfiles.d/quack-camera.conf" \
+  || fail "0011 tmpfiles still grants group write on /run/quack-camera"
 
-# Verify 20-quack-camera-orientation.conf now uses ReadWritePaths=-/run/quack-camera
-grep -qx 'ReadWritePaths=-/run/quack-camera' \
+# Verify 20-quack-camera-orientation.conf now uses ReadWritePaths=-/run/quack-camera/handoff
+for dropin in \
   "$ROOT/etc/systemd/system/quack.service.d/20-quack-camera-orientation.conf" \
-  || fail "0011 did not add '-' prefix to ReadWritePaths=/run/quack-camera"
+  "$ROOT/etc/systemd/system/home-companion.service.d/20-quack-camera-orientation.conf"; do
+  grep -qx 'ReadWritePaths=-/run/quack-camera/handoff' "$dropin" \
+    || fail "0011 did not rewrite $dropin to ReadWritePaths=-/run/quack-camera/handoff"
+  ! grep -q '/handoff/handoff' "$dropin" \
+    || fail "0011 double-appended /handoff in $dropin"
+done
 
 # Verify user@.service.d/10-quack-shutdown.conf uses [Service] + TimeoutStopSec=5s
 grep -qx '\[Service\]' "$ROOT/etc/systemd/system/user@.service.d/10-quack-shutdown.conf" \
@@ -228,12 +242,29 @@ if run_pub_plan >/dev/null 2>&1; then
 fi
 echo "open" > "$CAM/shutter"
 
-# 2i. Service unit scheduling bounds
+# 2h-bis. Symlinked orientation file is ignored (falls back to landscape, never follows symlink)
+echo "portrait" > "$CAM/portrait-target"
+rm -f "$CAM/orientation"
+ln -s "$CAM/portrait-target" "$CAM/orientation"
+rm -f "$CAM/refs"/*
+touch "$CAM/refs/main.1001"
+plan="$(run_pub_plan)"
+assert_contains "$plan" "FILTER_GRAPH=[0:v]format=yuv420p[m]" "symlinked orientation must be ignored"
+rm -f "$CAM/orientation" "$CAM/portrait-target"
+echo "landscape" > "$CAM/orientation"
+
+# 2i. Service unit scheduling & hardening bounds
 grep -qx 'Nice=15' "$REPO_ROOT/packaging/quack-camera-publisher.service" || fail "missing Nice=15"
 grep -qx 'CPUWeight=20' "$REPO_ROOT/packaging/quack-camera-publisher.service" || fail "missing CPUWeight=20"
 grep -qx 'CPUQuota=140%' "$REPO_ROOT/packaging/quack-camera-publisher.service" || fail "missing CPUQuota=140%"
 grep -qx 'ReadWritePaths=-/run/quack-camera' "$REPO_ROOT/packaging/quack-camera-publisher.service" \
   || fail "missing ReadWritePaths=-/run/quack-camera"
+grep -qx 'ReadWritePaths=-/run/quack-camera/handoff' "$REPO_ROOT/packaging/quack.service" \
+  || fail "quack.service missing ReadWritePaths=-/run/quack-camera/handoff"
+grep -qx 'StateDirectoryMode=0700' "$REPO_ROOT/packaging/quack.service" \
+  || fail "quack.service missing StateDirectoryMode=0700"
+grep -q 'p=\$\${p%/\*}; p=\$\${p%/\*};' "$REPO_ROOT/packaging/quack.service" \
+  || fail "quack.service missing single-% parent strip in i2c udev walk"
 
 echo "PASS: quack-camera-publisher filter-graph & scheduling checks"
 

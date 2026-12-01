@@ -20,7 +20,9 @@ for arg in "$@"; do
 done
 
 SHUTTER_FILE="/run/quack-camera/shutter"
-ORIENTATION_FILE="/run/quack-camera/orientation"
+ORIENTATION_FILE="/run/quack-camera/handoff/orientation"
+LEGACY_ORIENTATION_FILE="/run/quack-camera/orientation"
+ORIENTATION_OVERRIDDEN=0
 REFDIR="/run/quack-camera/refs"
 ACTIVE_STREAMS_FILE="/run/quack-camera/active-streams"
 POLICY_FILE="/etc/quack/camera-orientation-policy"
@@ -31,7 +33,10 @@ SKIP_PID_CHECK=0
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   SHUTTER_FILE="${QUACK_CAMERA_SHUTTER_FILE:-$SHUTTER_FILE}"
-  ORIENTATION_FILE="${QUACK_CAMERA_ORIENTATION_FILE:-$ORIENTATION_FILE}"
+  if [ -n "${QUACK_CAMERA_ORIENTATION_FILE:-}" ]; then
+    ORIENTATION_FILE="$QUACK_CAMERA_ORIENTATION_FILE"
+    ORIENTATION_OVERRIDDEN=1
+  fi
   REFDIR="${QUACK_CAMERA_REF_DIR:-$REFDIR}"
   ACTIVE_STREAMS_FILE="${QUACK_CAMERA_ACTIVE_STREAMS_FILE:-$ACTIVE_STREAMS_FILE}"
   POLICY_FILE="${QUACK_CAMERA_POLICY_FILE:-$POLICY_FILE}"
@@ -59,8 +64,15 @@ if [ -r "$POLICY_FILE" ]; then
   [ -n "$file_policy" ] && PORTRAIT_POLICY="$file_policy"
 fi
 STANCE="landscape"
-if [ -r "$ORIENTATION_FILE" ]; then
-  file_stance=$(tr -d '[:space:]' < "$ORIENTATION_FILE" 2>/dev/null || true)
+READ_ORIENTATION_FILE=""
+if [ ! -L "$ORIENTATION_FILE" ] && [ -f "$ORIENTATION_FILE" ] && [ -r "$ORIENTATION_FILE" ]; then
+  READ_ORIENTATION_FILE="$ORIENTATION_FILE"
+elif [ "$ORIENTATION_OVERRIDDEN" -eq 0 ] && [ ! -e "$ORIENTATION_FILE" ] && [ ! -L "$ORIENTATION_FILE" ] \
+  && [ ! -L "$LEGACY_ORIENTATION_FILE" ] && [ -f "$LEGACY_ORIENTATION_FILE" ] && [ -r "$LEGACY_ORIENTATION_FILE" ]; then
+  READ_ORIENTATION_FILE="$LEGACY_ORIENTATION_FILE"
+fi
+if [ -n "$READ_ORIENTATION_FILE" ]; then
+  file_stance=$(tr -d '[:space:]' < "$READ_ORIENTATION_FILE" 2>/dev/null || true)
   [ -n "$file_stance" ] && STANCE="$file_stance"
 fi
 

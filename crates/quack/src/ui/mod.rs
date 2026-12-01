@@ -731,6 +731,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_job_retry_clicked(&self, f: impl Fn(String) + 'static);
     fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static);
     fn reveal_clock_controls(&self);
+    fn reveal_clock_controls_from_presence(&self);
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
     fn set_accent_preset(&self, preset: &str);
@@ -914,6 +915,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     );
     fn set_companion_linked_count(&self, count: i32);
     fn set_companion_qr(&self, image: Option<Image>);
+    fn set_quack_voice_configured(&self, configured: bool);
     fn on_quack_companion_open_requested(&self, f: impl Fn() + 'static);
     fn on_quack_companion_close_requested(&self, f: impl Fn() + 'static);
     fn on_quack_companion_rotate_code(&self, f: impl Fn() + 'static);
@@ -1271,6 +1273,7 @@ macro_rules! impl_screen {
                     obj.insert("companion_pending_open".into(), serde_json::json!(self.get_quack_companion_pending_open()));
                     obj.insert("companion_pending_code".into(), serde_json::json!(self.get_quack_companion_pending_code().as_str()));
                     obj.insert("companion_pending_device".into(), serde_json::json!(self.get_quack_companion_pending_device().as_str()));
+                    obj.insert("voice_configured".into(), serde_json::json!(self.get_quack_voice_configured()));
                     obj.insert("calendar_glance_shown".into(), serde_json::json!(self.get_calendar_glance_shown()));
                     obj.insert("calendar_glance_kind".into(), serde_json::json!(self.get_calendar_glance_kind().as_str()));
                     obj.insert("calendar_glance_title".into(), serde_json::json!(self.get_calendar_glance_title().as_str()));
@@ -2332,6 +2335,9 @@ macro_rules! impl_screen {
             fn reveal_clock_controls(&self) {
                 $m::CompanionWindow::invoke_reveal_clock_controls(self);
             }
+            fn reveal_clock_controls_from_presence(&self) {
+                $m::CompanionWindow::invoke_reveal_clock_controls_from_presence(self);
+            }
             fn set_clock_face(&self, face: &str) {
                 $m::CompanionWindow::set_clock_face(self, face.into())
             }
@@ -3091,6 +3097,9 @@ macro_rules! impl_screen {
             }
             fn set_companion_qr(&self, image: Option<Image>) {
                 $m::CompanionWindow::set_quack_companion_qr_image(self, image.unwrap_or_default())
+            }
+            fn set_quack_voice_configured(&self, configured: bool) {
+                $m::CompanionWindow::set_quack_voice_configured(self, configured)
             }
             fn on_quack_companion_open_requested(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_companion_open_requested(self, f)

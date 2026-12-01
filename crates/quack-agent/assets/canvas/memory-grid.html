@@ -345,7 +345,11 @@
               im.src = card.pair.image_uri;
               im.alt = card.pair.label;
               im.onerror = function () {
-                th.innerHTML = '<span class="q-mem-emoji">' + (card.pair.emoji || "✨") + "</span>";
+                th.textContent = "";
+                var em = document.createElement("span");
+                em.className = "q-mem-emoji";
+                em.textContent = card.pair.emoji || "✨";
+                th.appendChild(em);
               };
               th.appendChild(im);
               btn.appendChild(th);

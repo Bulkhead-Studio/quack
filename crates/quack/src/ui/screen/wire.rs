@@ -6,14 +6,31 @@
 
 use super::*;
 
-struct ShellHistory {
+pub(super) struct ShellHistory {
     pages: Vec<String>,
     position: usize,
 }
 
 impl ShellHistory {
-    fn observe(&mut self, page: String) {
-        if page == "mirror" || self.pages[self.position] == page {
+    pub(super) fn new() -> Self {
+        Self {
+            pages: vec!["home".into()],
+            position: 0,
+        }
+    }
+
+    pub(super) fn observe(&mut self, page: String) {
+        if page == "mirror" {
+            return;
+        }
+        // Home (Clock) is always the shell root, never a child entry in history.
+        if page == "home" {
+            self.pages.clear();
+            self.pages.push("home".into());
+            self.position = 0;
+            return;
+        }
+        if self.pages[self.position] == page {
             return;
         }
         self.pages.truncate(self.position + 1);
@@ -24,8 +41,12 @@ impl ShellHistory {
         self.position = self.pages.len() - 1;
     }
 
-    fn visit(&mut self, page: String, direction: i32, commit: bool) -> String {
+    pub(super) fn visit(&mut self, page: String, direction: i32, commit: bool) -> String {
         self.observe(page);
+        // Never swipe Back or Forward out of Home into stale apps.
+        if self.pages[self.position] == "home" {
+            return String::new();
+        }
         // A pointer-down can look up the Back underlay without moving the cursor.
         let position = match direction {
             -1 => self.position.saturating_sub(1),
@@ -39,10 +60,17 @@ impl ShellHistory {
         if position == self.position {
             return String::new();
         }
+        let target = self.pages[position].clone();
         if commit {
-            self.position = position;
+            if target == "home" {
+                self.pages.clear();
+                self.pages.push("home".into());
+                self.position = 0;
+            } else {
+                self.position = position;
+            }
         }
-        self.pages[position].clone()
+        target
     }
 }
 
@@ -67,10 +95,7 @@ impl<S: Screen> Ui<S> {
             };
             ui.set_pose(app, state);
         });
-        let history = Rc::new(RefCell::new(ShellHistory {
-            pages: vec!["home".into()],
-            position: 0,
-        }));
+        let history = Rc::new(RefCell::new(ShellHistory::new()));
         let shell_history = Rc::clone(&history);
         self.screen
             .on_shell_history(move |page, direction, commit| {

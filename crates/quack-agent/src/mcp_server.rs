@@ -24,6 +24,7 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-0
 const MAX_HTTP_BODY: usize = 1 << 20;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
+const MAX_JSONRPC_BATCH: usize = 32;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 32;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -118,6 +119,16 @@ pub async fn handle_payload(
 ) -> Option<Value> {
     match payload {
         Value::Array(batch) => {
+            if batch.len() > MAX_JSONRPC_BATCH {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("batch exceeds max length of {MAX_JSONRPC_BATCH}"),
+                    }
+                }));
+            }
             let mut answers = Vec::new();
             for item in batch {
                 if let Some(ans) = handle_message(runtime, principal, item).await {
@@ -464,9 +475,10 @@ async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin>(
     if let Some(expected) = expected_bearer {
         let authorized = !duplicate_auth
             && auth_header.as_deref().is_some_and(|raw| {
-                raw.len() >= 7
-                    && raw[..7].eq_ignore_ascii_case("bearer ")
-                    && constant_time_eq(raw[7..].as_bytes(), expected.as_bytes())
+                raw.as_bytes()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+                    && constant_time_eq(&raw.as_bytes()[7..], expected.as_bytes())
             });
         if !authorized {
             return Err(HttpReject::Unauthorized);
@@ -643,7 +655,7 @@ async fn write_http_response_with_headers<W: AsyncWriteExt + Unpin>(
         "Content-Type: application/json\r\n"
     };
     let resp = format!(
-        "HTTP/1.1 {status}\r\n{extra_headers}{ctype}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{extra_headers}{ctype}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     w.write_all(resp.as_bytes()).await?;
@@ -906,7 +918,35 @@ mod tests {
             ok_auth_resp.starts_with("HTTP/1.1 200 OK\r\n"),
             "expected 200 OK for valid bearer token, got: {ok_auth_resp}"
         );
+        assert!(ok_auth_resp.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(ok_auth_resp.contains("Cache-Control: no-store\r\n"));
+
+        // 5. Multi-byte UTF-8 Authorization header crossing byte index 7 must return 401 without panicking.
+        let utf8_auth_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: aaaaaaé\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            addr.port(),
+            body.len()
+        );
+        let utf8_auth_resp = send_raw_http_request(addr, &utf8_auth_req).await;
+        assert!(
+            utf8_auth_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected clean 401 for non-ASCII Authorization header, got: {utf8_auth_resp}"
+        );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_batch_above_cap_returns_invalid_request() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let oversized: Vec<Value> = (0..=MAX_JSONRPC_BATCH)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect();
+        let resp = handle_payload(&rt, CallerPrincipal::ExternalMcp, &Value::Array(oversized))
+            .await
+            .expect("oversized batch must return JSON-RPC error");
+        assert_eq!(resp["error"]["code"], -32600);
     }
 }

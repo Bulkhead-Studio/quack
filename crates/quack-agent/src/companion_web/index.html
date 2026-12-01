@@ -220,11 +220,12 @@
                 <input
                   id="shared-album-url"
                   type="text"
+                  maxlength="2048"
                   autocomplete="off"
                   autocorrect="off"
                   autocapitalize="none"
                   spellcheck="false"
-                  placeholder="https://www.icloud.com/sharedalbum/#… or bare token"
+                  placeholder="https://www.icloud.com/sharedalbum/#… or https://photos.app.goo.gl/…"
                   required
                 >
               </div>
@@ -232,7 +233,7 @@
                 <label for="shared-album-label">Album name <span class="muted">(optional)</span></label>
                 <input id="shared-album-label" type="text" maxlength="64" placeholder="e.g. Family Favorites">
               </div>
-              <p class="muted small m-0">Make sure Public Website is enabled in iCloud Shared Album settings.</p>
+              <p class="muted small m-0">iCloud: use a Shared Album with Public Website turned on. Google Photos: use Share &rarr; Create link.</p>
               <div class="row gap-sm wrap">
                 <button id="btn-add-shared-submit" class="btn btn-primary" type="submit">Add &amp; Sync Album</button>
                 <button id="btn-cancel-add-album" class="btn btn-ghost" type="button">Cancel</button>
@@ -286,7 +287,7 @@
 
       <!-- SETTINGS TAB (AI, FAMILY & LINKED UNITS, VOICE MEMORY, DEVICES, BACKUP) -->
       <section id="tab-settings" class="tab-panel hidden">
-        <div class="card">
+        <div class="card" id="auth-providers-card">
           <div class="card-head">
             <h2>AI Providers</h2>
             <span class="muted small">Keys stay on your unit</span>
@@ -437,7 +438,7 @@
             </div>
           </div>
 
-          <div class="backup-section mt-md">
+          <div id="link-invite-section" class="backup-section mt-md">
             <span class="label-text">Create Single-Use Invite</span>
             <div class="row gap-sm mt-xs wrap">
               <select id="invite-scope" class="flex-1">
@@ -473,7 +474,7 @@
             </div>
           </form>
 
-          <div class="backup-section mt-md">
+          <div id="link-shared-albums-section" class="backup-section mt-md">
             <div class="row between gap-sm mb-xs">
               <span class="label-text">Shared Family Albums (&ldquo;On This Day&rdquo;)</span>
               <button id="btn-save-shared-albums" class="btn btn-secondary btn-sm" type="button">Save</button>
@@ -487,6 +488,7 @@
         <div class="card">
           <div class="card-head">
             <h2>Paired Devices</h2>
+            <span class="pill" id="paired-role-badge"></span>
           </div>
           <div id="paired-devices-list" class="stack-sm"></div>
         </div>
@@ -505,12 +507,12 @@
             <div class="row between wrap gap-sm">
               <div>
                 <div class="label-text">Emergency Recovery Key</div>
-                <p class="muted small m-0">Required to decrypt backups on a new display.</p>
+                <p id="backup-recovery-hint" class="muted small m-0">Shown once to save offline. Required to decrypt backups on a new display.</p>
               </div>
-              <button id="btn-backup-recovery-key" class="btn btn-secondary btn-sm" type="button">Show / Save Key</button>
+              <button id="btn-backup-recovery-key" class="btn btn-secondary btn-sm" type="button">Show / Save Key Once</button>
             </div>
             <div id="backup-recovery-panel" class="backup-secret-box hidden mt-sm">
-              <div class="muted small">Save this key somewhere safe. Never share it.</div>
+              <div class="muted small">One-time reveal: save this key somewhere safe now. It will not be shown again over HTTP.</div>
               <code id="backup-recovery-value" class="secret-code"></code>
               <div class="row gap-xs wrap mt-xs">
                 <button id="btn-backup-copy-key" class="btn btn-secondary btn-sm" type="button">Copy Key</button>
@@ -518,6 +520,16 @@
                 <button id="btn-backup-hide-key" class="btn btn-ghost btn-sm" type="button">Hide</button>
               </div>
             </div>
+            <details id="backup-rotate-details" class="mt-sm hidden">
+              <summary class="ha-summary">Rotate Recovery Key</summary>
+              <p class="muted small mt-xs">
+                Requires your saved current key. If you lost it, run <code>quackctl backup keygen --rotate</code> locally on the display.
+              </p>
+              <div class="row gap-sm mt-xs wrap">
+                <input id="backup-rotate-current-key" type="password" autocomplete="off" placeholder="Current Recovery Key">
+                <button id="btn-backup-rotate-key" class="btn btn-secondary btn-sm" type="button">Rotate Key</button>
+              </div>
+            </details>
           </div>
 
           <details id="backup-ha-details" class="backup-section mt-md">

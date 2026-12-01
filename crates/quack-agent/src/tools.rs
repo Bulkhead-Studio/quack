@@ -4947,9 +4947,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         add(FunctionTool::new(
             "screensaver.add_album",
             "Add a shared photo album (iCloud Shared Album link/token, Google Photos Shared Album link, local folder, or HTTP plugin) without exposing tokens or share URLs.",
-            move |_tctx, args| {
+            move |tctx, args| {
                 let c = c.clone();
                 async move {
+                    let principal = CallerPrincipal::from_user_id(tctx.user_id());
+                    if !crate::policy::is_screensaver_add_album_allowed_for_principal(principal, &args) {
+                        c.traces.record_policy_denial();
+                        return Err(AdkError::new(
+                            ErrorComponent::Guardrail,
+                            ErrorCategory::Forbidden,
+                            "quack.policy.principal_denied",
+                            format!(
+                                "tool 'screensaver.add_album' source is restricted for principal {}",
+                                principal.as_str()
+                            ),
+                        ));
+                    }
                     let label = args
                         .get("label")
                         .and_then(Value::as_str)
@@ -7937,8 +7950,8 @@ mod tests {
         rt.ctx.attach_wake_backend(Arc::new(MockWakeBackend {
             models: Mutex::new(vec![
                 WakeModelSummary {
-                    id: "okay_nabu".into(),
-                    phrase: "Okay Nabu".into(),
+                    id: "hey_quack".into(),
+                    phrase: "Hey Quack".into(),
                     engine: "micro_wake_word".into(),
                     language_hint: Some("en".into()),
                     active: true,
@@ -7965,11 +7978,11 @@ mod tests {
             .invoke(
                 CallerPrincipal::TouchUi,
                 "wake.set_active",
-                json!({ "ids": ["okay_nabu", "quack_he"] }),
+                json!({ "ids": ["hey_quack", "quack_he"] }),
             )
             .await;
         assert!(set_ok.ok, "{:?}", set_ok.output);
-        assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["okay_nabu", "quack_he"]);
+        assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["hey_quack", "quack_he"]);
 
         // 2. Reject >4 active wake words cleanly.
         let too_many = rt

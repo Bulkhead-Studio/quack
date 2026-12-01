@@ -82,6 +82,9 @@ pub struct QuackUiDriver {
     pub(super) presence_ui_snooze: std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
     pub(super) startup_welcome: Option<StartupWelcomeState>,
     pub(super) startup_dismissed: Arc<AtomicBool>,
+    pub(super) voice_configured: Arc<AtomicBool>,
+    pub(super) voice_configured_refreshing: Arc<AtomicBool>,
+    pub(super) voice_configured_projected: Option<bool>,
     pub(super) boot_at: Instant,
     pub(super) thumb_prewarm_started: bool,
     #[cfg(feature = "qa")]
@@ -128,6 +131,7 @@ impl QuackUiDriver {
                 ),
                 None => (Arc::new(AtomicBool::new(false)), None, None, 0),
             };
+        let initial_voice_configured = controller.has_voice_api_key();
         Self {
             controller,
             player,
@@ -200,6 +204,9 @@ impl QuackUiDriver {
             presence_ui_snooze: std::rc::Rc::new(std::cell::RefCell::new(None)),
             startup_welcome: None,
             startup_dismissed: Arc::new(AtomicBool::new(false)),
+            voice_configured: Arc::new(AtomicBool::new(initial_voice_configured)),
+            voice_configured_refreshing: Arc::new(AtomicBool::new(false)),
+            voice_configured_projected: None,
             boot_at: Instant::now(),
             thumb_prewarm_started: false,
             #[cfg(feature = "qa")]
@@ -242,7 +249,8 @@ impl QuackUiDriver {
             self.last_portrait,
             true,
         );
-        self.companion.lock().unwrap().poll(screen);
+        let companion_dirty = self.companion.lock().unwrap().poll(screen);
+        self.sync_voice_configured(screen, companion_dirty);
         self.poll_presence(screen, crate::core::Phase::Home);
         self.sync_weather_ui(screen);
         self.initialized = true;
@@ -386,7 +394,8 @@ impl QuackUiDriver {
             .poll(&self.controller, screen, &self.player, portrait, dirty);
         self.screensaver
             .poll(&self.controller, screen, phase, portrait, dirty);
-        self.companion.lock().unwrap().poll(screen);
+        let companion_dirty = self.companion.lock().unwrap().poll(screen);
+        self.sync_voice_configured(screen, companion_dirty);
         self.poll_presence(screen, phase);
         if self
             .controller
@@ -436,6 +445,29 @@ impl QuackUiDriver {
         {
             self.qa.last_ui_tick_ms = poll_started.elapsed().as_secs_f64() * 1000.0;
             self.poll_qa(screen);
+        }
+    }
+
+    pub(super) fn sync_voice_configured(&mut self, screen: &impl Screen, companion_dirty: bool) {
+        if companion_dirty
+            && self
+                .voice_configured_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let controller = Arc::clone(&self.controller);
+            let flag = Arc::clone(&self.voice_configured);
+            let refreshing = Arc::clone(&self.voice_configured_refreshing);
+            controller.tokio_handle().spawn_blocking(move || {
+                let configured = controller.has_voice_api_key();
+                flag.store(configured, Ordering::Release);
+                refreshing.store(false, Ordering::Release);
+            });
+        }
+        let configured = self.voice_configured.load(Ordering::Acquire);
+        if self.voice_configured_projected != Some(configured) {
+            screen.set_quack_voice_configured(configured);
+            self.voice_configured_projected = Some(configured);
         }
     }
 

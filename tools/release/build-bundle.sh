@@ -17,6 +17,8 @@
 #   SPEAKER_BUNDLE=<dir>  verified prebuilt ARM64 worker bundle from packaging/speaker/build-bundle.sh
 #                         (required when cross-building from a non-ARM64 host)
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
+#   SOUND_PACKS_DIR=<dir>  optional directory of prebuilt stock Sound Packs (<id>/pack.toml) to
+#                          stage into sound-packs/ inside the bundle (off by default)
 #   JOBS=<n>           cargo's jobs (default 6)
 set -eu
 
@@ -38,6 +40,10 @@ if [ -n "${SPEAKER_BUNDLE:-}" ]; then
     SPEAKER_BUNDLE=$(realpath -es -- "$SPEAKER_BUNDLE")
     "$ROOT/packaging/speaker/verify-bundle.sh" "$SPEAKER_BUNDLE" "$ROOT/tools/speaker/quack-speaker.c"
 fi
+if [ -n "${SOUND_PACKS_DIR:-}" ]; then
+    [ -d "$SOUND_PACKS_DIR" ] || { echo "SOUND_PACKS_DIR not found: $SOUND_PACKS_DIR" >&2; exit 1; }
+    SOUND_PACKS_DIR=$(realpath -es -- "$SOUND_PACKS_DIR")
+fi
 cd "$ROOT"
 COMMIT=$(git rev-parse --short HEAD)
 DIRTY=
@@ -47,12 +53,13 @@ export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS="${JOBS:-6}"
 export PKG_CONFIG_SYSROOT_DIR=/ PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig PKG_CONFIG_ALLOW_CROSS=1
 
 echo "== binaries ($TARGET)"
-cargo build -q --release --target $TARGET -p quack --no-default-features --features fbdev,gpu
-git checkout -q Cargo.lock 2>/dev/null || true
+cargo build -q --locked --release --target $TARGET -p quack --no-default-features --features fbdev,gpu
+cargo build -q --locked --release --target $TARGET -p quack-agent --bin quackctl
 
 rm -rf "$STAGE" "$OUT/$NAME.tar.gz"
 mkdir -p "$STAGE/opt/airplay" "$STAGE/packaging" "$STAGE/licenses" "$STAGE/source"
 $STRIP -o "$STAGE/opt/quack" "$REL/quack"
+$STRIP -o "$STAGE/opt/quackctl" "$REL/quackctl"
 
 echo "== web helper"
 mkdir -p "$STAGE/opt/web-gstreamer"
@@ -98,10 +105,6 @@ echo "== data, packaging, docs"
 cp -R characters "$STAGE/opt/characters"
 cp -R locales "$STAGE/opt/locales"
 mkdir -p "$STAGE/opt/wakewords"
-for file in okay_nabu.json okay_nabu.tflite; do
-    install -m 0644 "crates/wakeword/fixtures/okay_nabu/$file" "$STAGE/opt/wakewords/$file"
-done
-install -m 0644 crates/wakeword/fixtures/okay_nabu/LICENSE "$STAGE/opt/wakewords/LICENSE-okay-nabu"
 mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
@@ -109,7 +112,34 @@ for file in stop.json stop.tflite LICENSE-stop; do
         ln -s "../../../stopwords/$file" "$STAGE/opt/characters/alfred/stopword/$file"
     fi
 done
-cp packaging/quack.service packaging/quack-web.service \
+if [ -n "${SOUND_PACKS_DIR:-}" ]; then
+    echo "== sound packs ($SOUND_PACKS_DIR)"
+    mkdir -p "$STAGE/sound-packs"
+    _bundled_packs=0
+    for _pack in "$SOUND_PACKS_DIR"/*; do
+        [ -d "$_pack" ] && [ ! -L "$_pack" ] || continue
+        [ -f "$_pack/pack.toml" ] || [ -f "$_pack/manifest.json" ] || continue
+        _pack_id=$(basename "$_pack")
+        case "$_pack_id" in
+        "" | .* | *[!A-Za-z0-9_-]*)
+            echo "SOUND_PACKS_DIR: unsafe pack directory name '$_pack_id'" >&2
+            exit 1
+            ;;
+        esac
+        if find "$_pack" -type l | grep -q .; then
+            echo "SOUND_PACKS_DIR: refusing symlink inside pack '$_pack_id'" >&2
+            exit 1
+        fi
+        cp -R -- "$_pack" "$STAGE/sound-packs/$_pack_id"
+        chmod -R u+rwX,go+rX,go-w "$STAGE/sound-packs/$_pack_id"
+        _bundled_packs=$((_bundled_packs + 1))
+    done
+    if [ "$_bundled_packs" -eq 0 ]; then
+        echo "SOUND_PACKS_DIR has no valid Sound Packs (<id>/pack.toml): $SOUND_PACKS_DIR" >&2
+        exit 1
+    fi
+fi
+cp packaging/quack.service packaging/quack-web.service packaging/quack-sound-packs.service \
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
     packaging/quack.toml.in "$STAGE/packaging/"
@@ -131,7 +161,6 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
     echo "opt/characters/alfred/stopword/README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
-    echo "- opt/wakewords/okay_nabu.tflite: ESPHome micro-wake-word-models, Apache-2.0 (opt/wakewords/LICENSE-okay-nabu)."
     echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch and source/uxplay-1.73.7-transport.patch, built by source/build-uxplay.sh."

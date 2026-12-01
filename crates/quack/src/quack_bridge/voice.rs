@@ -419,11 +419,66 @@ impl LiveVoiceTurnHandle {
     }
 }
 
+pub(super) fn voice_provider_id_for_env(api_key_env: &str) -> Option<&'static str> {
+    match api_key_env.trim() {
+        "OPENAI_API_KEY"
+        | "ANTHROPIC_API_KEY"
+        | "OPENROUTER_API_KEY"
+        | "FAL_KEY"
+        | "ELEVENLABS_API_KEY" => None,
+        // `start_live_voice_turn` connects strictly to Google Gemini Live, so only Gemini/custom
+        // env names may resolve the `"gemini"` credential from `ai-auth.json`.
+        "" | "GEMINI_API_KEY" | "GOOGLE_API_KEY" | _ => Some("gemini"),
+    }
+}
+
 impl QuackApplianceController {
     /// Substitutes the transport for the next real Core-triggered voice turn.
     #[cfg(feature = "qa")]
     pub fn inject_qa_voice(&self, session: Arc<dyn VoiceSession>) {
         *self.qa_next_voice.lock().unwrap() = Some(session);
+    }
+
+    /// Resolves the live voice provider API key from `<state_dir>/ai-auth.json` first,
+    /// falling back to `self.api_key_env` in the process environment.
+    pub(super) fn resolve_voice_api_key(&self) -> Result<String, String> {
+        let Some(provider_id) = voice_provider_id_for_env(&self.api_key_env) else {
+            return Err(format!(
+                "unsupported voice provider env {} (live voice only supports Gemini)",
+                self.api_key_env
+            ));
+        };
+        quack_agent::companion::resolve_provider_api_key(
+            &self.state_dir,
+            provider_id,
+            &self.api_key_env,
+        )
+        .ok_or_else(|| {
+            format!(
+                "missing voice API key for provider '{provider_id}' (not in ai-auth.json or env {})",
+                self.api_key_env
+            )
+        })
+    }
+
+    /// Pre-flight credential check: returns `true` when either a QA voice transport is
+    /// injected or a non-empty provider API key is available in `<state_dir>/ai-auth.json`
+    /// or `self.api_key_env`.
+    pub fn has_voice_api_key(&self) -> bool {
+        #[cfg(feature = "qa")]
+        if self.qa_next_voice.lock().unwrap().is_some() {
+            return true;
+        }
+        self.resolve_voice_api_key().is_ok()
+    }
+
+    /// Short, calm household setup notice for the configured voice provider when no key is set.
+    pub fn voice_api_key_setup_notice(&self) -> String {
+        let (article, provider) = match voice_provider_id_for_env(&self.api_key_env) {
+            Some("gemini") | None => ("a", "Gemini"),
+            Some(_) => ("a", "Gemini"),
+        };
+        format!("Voice needs {article} {provider} API key — add it in Phone Companion.")
     }
 
     /// Starts a live direct-voice turn on the shared Tokio runtime, streaming 16 kHz mic PCM16
@@ -443,11 +498,7 @@ impl QuackApplianceController {
         let api_key = if injected.is_some() {
             String::new()
         } else {
-            std::env::var(&self.api_key_env)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("missing voice API key in env {}", self.api_key_env))?
+            self.resolve_voice_api_key()?
         };
 
         let (pcm_tx, mut pcm_rx) =
@@ -528,10 +579,11 @@ impl QuackApplianceController {
             let system_instruction =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
+            let voice = resolve_live_voice(&runtime);
             let cfg = VoiceSessionConfig {
                 model: model.clone(),
                 system_instruction,
-                voice: quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE.to_owned(),
+                voice,
                 tools,
                 manual_vad: false,
             };
@@ -1184,6 +1236,8 @@ impl QuackApplianceController {
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
                             timer.mark_barge_in();
+                            timer.trace.barge_in_count =
+                                timer.trace.barge_in_count.saturating_add(1);
                             timer.trace.dropped_pcm_frames = dropped_bg.load(Ordering::Relaxed);
                             timer.trace.go_away = go_away_received;
                             turn_complete_pending = false;
@@ -1261,9 +1315,19 @@ impl QuackApplianceController {
                                     audio_drain_rx.is_some() || turn_complete_pending,
                                 );
                             }
-                            if memory_socket_used && !in_flight_tools.is_empty() {
-                                // Do not rotate the capability before its original tool reply.
-                                // The provider emits completion again after receiving that result.
+                            let awaiting_tool_reply = !in_flight_tools.is_empty()
+                                && (memory_socket_used
+                                    || (!speaking_notified
+                                        && answer.is_empty()
+                                        && audio_feeder.is_none()));
+                            if awaiting_tool_reply {
+                                // Do not rotate the turn, advance `provider_turn`, or release
+                                // pending Sound Packs before in-flight tools finish and deliver
+                                // `toolResponse` (Gemini 3.x Live emits a silent sub-turn
+                                // `turnComplete` alongside `toolCall`, then emits completion
+                                // again after its spoken reply).
+                                timer.trace.premature_turn_complete_count =
+                                    timer.trace.premature_turn_complete_count.saturating_add(1);
                                 continue;
                             }
                             provider_turn = provider_turn.wrapping_add(1);
@@ -1654,6 +1718,8 @@ impl QuackApplianceController {
                     VoiceEvent::Interrupted => {
                         sessions.barge_in();
                         timer.mark_barge_in();
+                        timer.trace.barge_in_count =
+                            timer.trace.barge_in_count.saturating_add(1);
                         interrupted = true;
                         break;
                     }
@@ -1712,6 +1778,15 @@ pub(super) async fn drain_voice_audio(
     }
 }
 
+pub(super) fn resolve_live_voice(runtime: &QuackRuntime) -> String {
+    let settings = runtime.ctx.settings.get();
+    runtime.ctx.characters.resolve_voice(
+        settings.effective_lead_character_id(),
+        quack_agent::voice::GEMINI_LIVE_VOICES,
+        quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE,
+    )
+}
+
 pub(super) fn speech_pace_label(pace: f32) -> &'static str {
     if pace < 0.9 {
         "calm"
@@ -1725,7 +1800,9 @@ pub(super) fn speech_pace_label(pace: f32) -> &'static str {
 pub(super) fn remove_model_confirmation(arguments: &mut Value) {
     // A model-generated tool argument cannot attest to the user's confirmation.
     if let Some(params) = arguments.as_object_mut() {
-        params.remove("confirmed");
+        params.retain(|k, _| {
+            !quack_agent::policy::sanitize_text(k, 128).eq_ignore_ascii_case("confirmed")
+        });
     }
 }
 
@@ -1850,5 +1927,246 @@ mod capture_tests {
         assert!(capture.push_unframed());
         assert!(!request.is_current_consent());
         assert_eq!(capture.window, CaptureWindow::Cancelled);
+    }
+
+    #[test]
+    fn voice_provider_id_maps_gemini_and_blocks_cross_provider_env_vars() {
+        assert_eq!(voice_provider_id_for_env("GEMINI_API_KEY"), Some("gemini"));
+        assert_eq!(voice_provider_id_for_env("GOOGLE_API_KEY"), Some("gemini"));
+        assert_eq!(voice_provider_id_for_env("CUSTOM_VOICE_KEY"), Some("gemini"));
+        assert_eq!(voice_provider_id_for_env("OPENAI_API_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("ANTHROPIC_API_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("OPENROUTER_API_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("FAL_KEY"), None);
+        assert_eq!(voice_provider_id_for_env("ELEVENLABS_API_KEY"), None);
+    }
+
+    #[test]
+    fn non_gemini_env_vars_never_pull_other_provider_keys_into_gemini_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let openai_key = ["test", "openai", "wrong", "provider"].join("-");
+        let anthropic_key = ["test", "anthropic", "wrong", "provider"].join("-");
+        let openrouter_key = ["test", "openrouter", "wrong", "provider"].join("-");
+        let auth_json = serde_json::json!({
+            "providers": {
+                "openai": {
+                    "credential": openai_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                },
+                "anthropic": {
+                    "credential": anthropic_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                },
+                "openrouter": {
+                    "credential": openrouter_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                }
+            }
+        });
+        let auth_path = dir.path().join("ai-auth.json");
+        std::fs::write(&auth_path, serde_json::to_vec(&auth_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        for env_name in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"] {
+            let mut cfg = crate::config::Config::default();
+            cfg.paths.state_dir = dir.path().display().to_string();
+            cfg.quack.api_key_env = env_name.into();
+            let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+            let controller =
+                QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+            assert!(!controller.has_voice_api_key(), "{env_name} must not resolve");
+            assert!(controller.resolve_voice_api_key().is_err(), "{env_name} must error");
+        }
+    }
+
+    #[test]
+    fn remove_model_confirmation_strips_invisible_and_case_variants() {
+        let mut args = serde_json::json!({
+            "entity_id": "light.kitchen",
+            "confirmed": true,
+            "CONFIRMED": true,
+            "conf\u{200B}irmed": true,
+        });
+        remove_model_confirmation(&mut args);
+        let obj = args.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj.get("entity_id").and_then(Value::as_str), Some("light.kitchen"));
+    }
+
+    #[test]
+    fn voice_api_key_resolves_from_companion_ai_auth_when_env_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved_key = ["voice", "companion", "gemini", "8080"].join("-");
+        let auth_json = serde_json::json!({
+            "providers": {
+                "gemini": {
+                    "credential": saved_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                }
+            }
+        });
+        let auth_path = dir.path().join("ai-auth.json");
+        std::fs::write(&auth_path, serde_json::to_vec(&auth_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.api_key_env = "QUACK_TEST_UNSET_VOICE_ENV_KEY".into();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        assert!(controller.has_voice_api_key());
+        assert_eq!(
+            controller.resolve_voice_api_key().unwrap(),
+            saved_key
+        );
+    }
+
+    #[test]
+    fn voice_api_key_returns_clear_error_when_missing_in_ai_auth_and_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.api_key_env = "QUACK_TEST_MISSING_VOICE_ENV_KEY".into();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        assert!(!controller.has_voice_api_key());
+        assert_eq!(
+            controller.voice_api_key_setup_notice(),
+            "Voice needs a Gemini API key — add it in Phone Companion."
+        );
+        let err = controller.resolve_voice_api_key().unwrap_err();
+        assert!(err.contains("missing voice API key"), "unexpected error: {err}");
+        assert!(err.contains("gemini"), "unexpected error: {err}");
+        assert!(err.contains("QUACK_TEST_MISSING_VOICE_ENV_KEY"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn has_voice_api_key_accepts_qa_injected_session_without_consuming_it() {
+        struct NoopQaVoiceSession;
+
+        #[async_trait::async_trait]
+        impl VoiceSession for NoopQaVoiceSession {
+            fn backend_name(&self) -> &'static str {
+                "noop-qa"
+            }
+            async fn send_pcm16_16k(&self, _pcm: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_tool_response(
+                &self,
+                _call_id: &str,
+                _name: &str,
+                _response: Value,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn next_event(&self, _timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+                Ok(None)
+            }
+            async fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.api_key_env = "QUACK_TEST_MISSING_QA_VOICE_ENV_KEY".into();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        assert!(!controller.has_voice_api_key());
+        controller.inject_qa_voice(Arc::new(NoopQaVoiceSession));
+        // Must report true twice without consuming the injected transport.
+        assert!(controller.has_voice_api_key());
+        assert!(controller.has_voice_api_key());
+    }
+
+    #[test]
+    fn resolve_live_voice_uses_lead_character_preference_and_defaults_to_aoede() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars_dir = dir.path().join("characters");
+        let png = quack_agent::sounds_pipeline::encode_solid_png(32, 32, [3, 5, 13]).unwrap();
+
+        let bramble = chars_dir.join("bramble");
+        std::fs::create_dir_all(bramble.join("poses")).unwrap();
+        std::fs::write(bramble.join("poses/idle.png"), &png).unwrap();
+        std::fs::write(
+            bramble.join("character.toml"),
+            "format = 1\nid = \"bramble\"\nname = \"Bramble\"\n[colors]\nbackground = \"#03050d\"\n[voice]\nprefer = [\"onyx\", \"charon\", \"orus\"]\n",
+        )
+        .unwrap();
+
+        let plain = chars_dir.join("plain");
+        std::fs::create_dir_all(plain.join("poses")).unwrap();
+        std::fs::write(plain.join("poses/idle.png"), &png).unwrap();
+        std::fs::write(
+            plain.join("character.toml"),
+            "format = 1\nid = \"plain\"\nname = \"Plain\"\n[colors]\nbackground = \"#03050d\"\n",
+        )
+        .unwrap();
+
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.characters_dir = Some(chars_dir);
+        let rt = QuackRuntime::new(rt_cfg).unwrap();
+
+        // Character without `[voice]` falls back to calm default (`Aoede`, never cartoony `Puck`).
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("plain".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Aoede");
+        assert_ne!(resolve_live_voice(&rt), "Puck");
+
+        // Character with `[voice] prefer` resolves its matching Gemini Live voice (`Charon`).
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("bramble".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Charon");
+
+        // Explicit `lead_character_id` takes precedence over `active_character_id`.
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("plain".into()),
+                lead_character_id: Some("bramble".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Charon");
     }
 }

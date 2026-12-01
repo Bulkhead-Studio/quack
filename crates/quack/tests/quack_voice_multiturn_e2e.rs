@@ -235,7 +235,9 @@ fn test_unarchived_cat_never_substitutes_lion() {
         .jobs
         .list(None, Some("sounds.create"))
         .jobs;
-    let substituted = result.to_string().to_lowercase().contains("lion") || stage_lion;
+    let substituted = result["status"] != "cache_miss"
+        || result.get("presentation").is_some_and(|v| !v.is_null())
+        || stage_lion;
     let queued = jobs
         .iter()
         .any(|job| job.label.to_lowercase().contains("cat"));
@@ -605,4 +607,227 @@ fn interrupting_an_active_effect_allows_followup_speech() {
     assert_eq!(active_ranges(&pcm, 60.0, 2200.0).len(), 1);
     assert!(app.pcm.iter().all(|sample| *sample == 0));
     assert!(!voice.closed());
+}
+
+#[test]
+fn premature_turn_complete_with_in_flight_sound_tool_never_overlaps_speech_or_drops_trace() {
+    // Reproduces Unit 01 Bug V1 (`models/gemini-3.8-live` emitting `TurnComplete` alongside
+    // `ToolCall` while `in_flight_tools` is non-empty on `sounds.play`).
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.sound_fixture("duck");
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    app.player.clear_tap();
+
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "What sound does a duck make?".into(),
+    )));
+    // Push ToolCall and immediately follow with premature sub-turn TurnComplete before the tool
+    // task completes (exact Gemini 3.8 Live wire ordering).
+    voice.push(tool("duck-38", "sounds.play", json!({"subject": "duck"})));
+    voice.push(VoiceEvent::TurnComplete);
+
+    // Wait for toolResponse; duck sound MUST NOT start playing before Gemini finishes speaking!
+    assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+    assert_eq!(voice.responses()[0].1["status"], "playing");
+    app.settle(Duration::from_millis(250));
+    assert_eq!(
+        app.snap()["sound_playing"],
+        false,
+        "duck Sound Pack started prematurely before post-tool speech arrived"
+    );
+
+    // Now Gemini speaks its post-tool intro and sends the real final TurnComplete.
+    voice.push(VoiceEvent::OutputTranscript("Here's a duck!".into()));
+    voice.push(tone(120.0, 180));
+    assert!(app.wait(WAIT, |a| {
+        a.snap()["state"] == "speaking" && tone_level(&a.player.tap_samples(480), 240.0) > 4000.0
+    }));
+    assert_eq!(
+        app.snap()["sound_playing"],
+        false,
+        "duck Sound Pack overlapped Gemini's spoken intro"
+    );
+    voice.push(VoiceEvent::TurnComplete);
+
+    // After spoken intro drains, duck Sound Pack plays cleanly with ZERO overlap.
+    assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
+    app.settle(Duration::from_millis(750));
+    let pcm = app.player.tap_samples(48_000 * 8);
+    let intro = active_ranges(&pcm, 240.0, 4000.0);
+    let effect = active_ranges(&pcm, 71.0, 8000.0);
+    assert!(
+        !intro.is_empty() && !effect.is_empty(),
+        "expected both spoken intro and duck effect PCM; intro={intro:?}, effect={effect:?}"
+    );
+    assert!(
+        intro.last().unwrap().end <= effect[0].start,
+        "spoken intro overlapped duck Sound Pack: intro={intro:?}, effect={effect:?}"
+    );
+
+    // Voice trace must have recorded `sounds.play` (not dropped as `late = true` with `tools: []`).
+    let traces = app.controller.runtime().ctx.traces.recent(10);
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.tools.iter().any(|tool| tool.tool == "sounds.play" && tool.ok)),
+        "expected VoiceTrace to record sounds.play tool call; traces={traces:?}"
+    );
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+    assert!(!voice.closed());
+}
+
+struct RecordingVoice {
+    input: tokio::sync::mpsc::UnboundedSender<VoiceEvent>,
+    events: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<VoiceEvent>>,
+    pcm_bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl RecordingVoice {
+    fn new() -> Self {
+        let (input, events) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            input,
+            events: tokio::sync::Mutex::new(events),
+            pcm_bytes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&self, event: VoiceEvent) {
+        let _ = self.input.send(event);
+    }
+
+    fn pcm_bytes(&self) -> usize {
+        self.pcm_bytes.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[async_trait::async_trait]
+impl quack_agent::voice::VoiceSession for RecordingVoice {
+    fn backend_name(&self) -> &'static str {
+        "recording-qa"
+    }
+
+    async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+        self.pcm_bytes
+            .fetch_add(pcm_bytes.len(), std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    async fn commit_audio(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn send_text(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn send_tool_response(
+        &self,
+        _call_id: &str,
+        _name: &str,
+        _response: Value,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        let mut rx = self.events.lock().await;
+        match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(ev) => Ok(ev),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn active_sound_blocks_mic_pcm_uplink_despite_speaking_and_resume_events() {
+    // Reproduces Unit 01 Bug V2 end-to-end: while a Sound Pack is playing, stray
+    // QuackVoiceSpeaking / QuackVoiceResumeListening events + incoming MicFrames must NEVER
+    // forward a single PCM byte to Gemini Live until AudioEvent::Finished retires the sound.
+    let mut app = Appliance::new(false);
+    let voice = std::sync::Arc::new(RecordingVoice::new());
+    app.controller.inject_qa_voice(voice.clone());
+    app.core_tx
+        .send(quack::core::CoreEvent::Ui(quack::core::UiEvent::Talk))
+        .unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle(Duration::from_millis(60));
+
+    let make_mic_frame = |index: u64| audio::CaptureFrame {
+        samples: vec![6_000i16; 320].into(),
+        index,
+        level: audio::Level::of(&[6_000i16; 320]),
+    };
+
+    // Baseline: while listening normally, mic PCM reaches the session.
+    app.core_tx
+        .send(quack::core::CoreEvent::MicFrame {
+            frame: make_mic_frame(1),
+            wake_preroll: false,
+        })
+        .unwrap();
+    assert!(
+        app.wait(WAIT, |_| voice.pcm_bytes() >= 640),
+        "expected baseline mic frame to reach VoiceSession"
+    );
+
+    // Sound Pack starts -> mic paused. Inject QuackVoiceSpeaking + QuackVoiceResumeListening +
+    // loud MicFrames while sound is active -> zero new PCM bytes may reach Gemini Live!
+    let sound_id = audio::SourceId(99);
+    app.core_tx
+        .send(quack::core::CoreEvent::QuackSoundStarted(sound_id))
+        .unwrap();
+    app.settle(Duration::from_millis(40));
+    let before_sound_bytes = voice.pcm_bytes();
+
+    app.core_tx
+        .send(quack::core::CoreEvent::QuackVoiceSpeaking)
+        .unwrap();
+    app.core_tx
+        .send(quack::core::CoreEvent::QuackVoiceResumeListening)
+        .unwrap();
+    for idx in 2..8 {
+        app.core_tx
+            .send(quack::core::CoreEvent::MicFrame {
+                frame: make_mic_frame(idx),
+                wake_preroll: false,
+            })
+            .unwrap();
+    }
+    app.settle(Duration::from_millis(120));
+    assert_eq!(
+        voice.pcm_bytes(),
+        before_sound_bytes,
+        "mic PCM leaked into Gemini Live while Sound Pack was actively playing"
+    );
+
+    // Once Sound Pack finishes, follow-up listening resumes and mic PCM flows again.
+    app.core_tx
+        .send(quack::core::CoreEvent::Audio(audio::AudioEvent::Finished(
+            sound_id,
+        )))
+        .unwrap();
+    app.tick();
+    app.core_tx
+        .send(quack::core::CoreEvent::MicFrame {
+            frame: make_mic_frame(10),
+            wake_preroll: false,
+        })
+        .unwrap();
+    assert!(
+        app.wait(WAIT, |_| voice.pcm_bytes() > before_sound_bytes),
+        "expected mic PCM to resume after AudioEvent::Finished retired the Sound Pack"
+    );
 }

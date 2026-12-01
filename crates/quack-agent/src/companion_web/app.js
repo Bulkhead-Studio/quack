@@ -322,8 +322,25 @@
     state.pollTimer = setInterval(tick, 1500);
   }
 
+  function isOwnerDevice() {
+    const role = (state.snapshot && state.snapshot.current_device && state.snapshot.current_device.role)
+      || (state.info && state.info.role)
+      || "owner";
+    return role === "owner";
+  }
+
   function renderState(data) {
     state.snapshot = data;
+    const owner = isOwnerDevice();
+    for (const id of ["auth-providers-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
+      const el = $(id);
+      if (el) el.classList.toggle("hidden", !owner);
+    }
+    const roleBadge = $("paired-role-badge");
+    if (roleBadge) {
+      roleBadge.textContent = owner ? "Owner" : "Member";
+      roleBadge.className = owner ? "pill pill-accent" : "pill";
+    }
     const settings = (data.settings && data.settings.settings) || {};
     const focus = (data.focus && data.focus.mode) || settings.focus_mode || "off";
     $("focus-badge").textContent = focus.replace(/_/g, " ");
@@ -352,7 +369,7 @@
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
     renderAuthProviders((data.auth && data.auth.providers) || []);
     renderMusicWake(data.music || {}, data.wake || {});
-    renderPairedDevices(data.paired_devices || []);
+    renderPairedDevices(data.paired_devices || [], data.current_device || null);
     renderVoiceMemory(data.voice_memory);
   }
 
@@ -1514,7 +1531,7 @@
     });
   }
 
-  function renderPairedDevices(devices) {
+  function renderPairedDevices(devices, currentDevice) {
     const root = $("paired-devices-list");
     root.replaceChildren();
     if (!devices.length) {
@@ -1524,27 +1541,75 @@
       root.appendChild(p);
       return;
     }
+    const viewerIsOwner = isOwnerDevice();
+    const currentId = currentDevice && currentDevice.id;
+    const ownerCount = devices.filter((d) => (d.role || "owner") === "owner").length;
     devices.forEach((d) => {
+      const role = d.role || "owner";
+      const isSelf = Boolean(currentId && d.id === currentId);
       const row = document.createElement("div");
       row.className = "list-item";
       const left = document.createElement("div");
       const name = document.createElement("div");
-      name.textContent = d.device_name || "Device";
+      name.textContent = (d.device_name || "Device") + (isSelf ? " (This phone)" : "");
       const meta = document.createElement("div");
       meta.className = "muted small";
-      meta.textContent = d.client_kind || "web";
+      meta.textContent = (d.client_kind || "web") + " · " + (role === "owner" ? "Owner" : "Member");
       left.append(name, meta);
 
-      const rev = document.createElement("button");
-      rev.className = "btn btn-danger btn-sm";
-      rev.type = "button";
-      rev.textContent = "Revoke";
-      rev.addEventListener("click", () => runAction(rev, async () => {
-        await apiFetch("/api/pair/devices?id=" + encodeURIComponent(d.id), { method: "DELETE" });
-        await loadAppState();
-        showToast("Device revoked");
-      }, { errorPrefix: "Revoke failed" }));
-      row.append(left, rev);
+      const actions = document.createElement("div");
+      actions.className = "row gap-xs wrap";
+
+      if (viewerIsOwner && role === "member") {
+        const promote = document.createElement("button");
+        promote.className = "btn btn-secondary btn-sm";
+        promote.type = "button";
+        promote.textContent = "Make Owner";
+        promote.addEventListener("click", () => runAction(promote, async () => {
+          await apiFetch("/api/pair/devices/role", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: d.id, role: "owner" }),
+          });
+          await loadAppState();
+          showToast("Device promoted to Owner", "ok");
+        }, { errorPrefix: "Role update failed" }));
+        actions.appendChild(promote);
+      } else if (viewerIsOwner && role === "owner" && ownerCount > 1 && !isSelf) {
+        const demote = document.createElement("button");
+        demote.className = "btn btn-ghost btn-sm";
+        demote.type = "button";
+        demote.textContent = "Make Member";
+        demote.addEventListener("click", () => runAction(demote, async () => {
+          await apiFetch("/api/pair/devices/role", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: d.id, role: "member" }),
+          });
+          await loadAppState();
+          showToast("Device set to Member");
+        }, { errorPrefix: "Role update failed" }));
+        actions.appendChild(demote);
+      }
+
+      if (viewerIsOwner || isSelf) {
+        const rev = document.createElement("button");
+        rev.className = "btn btn-danger btn-sm";
+        rev.type = "button";
+        rev.textContent = isSelf ? "Unpair" : "Revoke";
+        rev.addEventListener("click", () => runAction(rev, async () => {
+          const res = await apiFetch("/api/pair/devices?id=" + encodeURIComponent(d.id), { method: "DELETE" });
+          await loadAppState();
+          if (res && res.pull_token_configured && !isSelf) {
+            showToast("Device revoked · Rotate Backup Sync Token if shared");
+          } else {
+            showToast(isSelf ? "Device unpaired" : "Device revoked");
+          }
+        }, { errorPrefix: "Revoke failed" }));
+        actions.appendChild(rev);
+      }
+
+      row.append(left, actions);
       root.appendChild(row);
     });
   }
@@ -1607,8 +1672,10 @@
   function hideRecoveryKeyPanel() {
     const val = $("backup-recovery-value");
     const panel = $("backup-recovery-panel");
+    const cur = $("backup-rotate-current-key");
     if (val) val.textContent = "";
     if (panel) panel.classList.add("hidden");
+    if (cur) cur.value = "";
   }
 
   function buildHaSnippet(pullUrl, token) {
@@ -1797,14 +1864,34 @@
       "HA auto-pull: " + (status.pull_token_configured ? "Configured" : "Not configured"),
     ];
     summary.textContent = parts.join(" · ");
+
+    const revealBtn = $("btn-backup-recovery-key");
+    const rotateDetails = $("backup-rotate-details");
+    const hint = $("backup-recovery-hint");
+    if (status.recovery_key_revealed) {
+      if (revealBtn) revealBtn.classList.add("hidden");
+      if (rotateDetails) rotateDetails.classList.remove("hidden");
+      if (hint) {
+        hint.textContent = status.recovery_key_locked
+          ? "Locked after unpair-all. Rotate with your saved key below, or run quackctl backup keygen locally."
+          : "Already shown once. Save your offline copy, or rotate below using your current key.";
+      }
+    } else {
+      if (revealBtn) revealBtn.classList.remove("hidden");
+      if (rotateDetails) rotateDetails.classList.add("hidden");
+      if (hint) {
+        hint.textContent = "Shown once to save offline. Required to decrypt backups on a new display.";
+      }
+    }
   }
 
   async function loadBackupStatus() {
+    if (!isOwnerDevice()) return;
     try {
       const status = await apiFetch("/api/backup/status");
       renderBackupStatus(status);
     } catch (err) {
-      if (err.status === 401) return;
+      if (err.status === 401 || err.status === 403) return;
       const summary = $("backup-status-summary");
       if (summary) summary.textContent = "Backup status unavailable";
     }
@@ -1812,11 +1899,39 @@
 
   async function revealRecoveryKey() {
     return runAction($("btn-backup-recovery-key"), async () => {
-      const res = await apiFetch("/api/backup/recovery-key", { method: "POST" });
+      try {
+        const res = await apiFetch("/api/backup/recovery-key", { method: "POST" });
+        $("backup-recovery-value").textContent = res.recovery_key || "";
+        $("backup-recovery-panel").classList.remove("hidden");
+        await loadBackupStatus();
+      } catch (err) {
+        if (err.status === 409) {
+          await loadBackupStatus();
+        }
+        throw err;
+      }
+    }, { errorPrefix: "Failed to load Recovery Key" });
+  }
+
+  async function rotateRecoveryKey() {
+    const input = $("backup-rotate-current-key");
+    const current = (input && input.value ? input.value : "").trim();
+    if (!current) {
+      showToast("Enter your saved current recovery key first", "error");
+      return;
+    }
+    return runAction($("btn-backup-rotate-key"), async () => {
+      const res = await apiFetch("/api/backup/recovery-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rotate: true, current_recovery_key: current }),
+      });
+      if (input) input.value = "";
       $("backup-recovery-value").textContent = res.recovery_key || "";
       $("backup-recovery-panel").classList.remove("hidden");
       await loadBackupStatus();
-    }, { errorPrefix: "Failed to load Recovery Key" });
+      showToast("Recovery key rotated — save your new copy now", "ok");
+    }, { errorPrefix: "Key rotation failed" });
   }
 
   async function generateHaPullToken() {
@@ -2162,7 +2277,7 @@
       const urlInput = $("shared-album-url");
       const labelInput = $("shared-album-label");
       const submitBtn = $("btn-add-shared-submit");
-      const rawUrl = urlInput.value.trim();
+      const rawUrl = urlInput.value.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "").trim();
       const rawLabel = labelInput.value.trim();
       if (!rawUrl) {
         setAddAlbumStatus("Paste an iCloud Shared Album link, Google Photos link, or bare iCloud token.", "error");
@@ -2196,8 +2311,10 @@
 
         const effectiveErr = syncErr || (syncResult && syncResult.last_error);
         if (effectiveErr) {
+          const hasGuidance = /Public Website|link sharing|sign-in|Shared Album/i.test(effectiveErr);
           setAddAlbumStatus(
-            "Album saved, but sync failed: " + effectiveErr + " Check that the link is valid and Public Website is turned on.",
+            "Album saved, but sync failed: " + effectiveErr +
+              (hasGuidance ? "" : " Check that the link is valid and Public Website or link sharing is turned on."),
             "warn"
           );
           showToast("Album added with sync issue", "error");
@@ -2416,6 +2533,7 @@
     // Backup & Restore
     $("btn-backup-download").addEventListener("click", downloadBackupNow);
     $("btn-backup-recovery-key").addEventListener("click", revealRecoveryKey);
+    $("btn-backup-rotate-key").addEventListener("click", rotateRecoveryKey);
     $("btn-backup-hide-key").addEventListener("click", hideRecoveryKeyPanel);
     $("btn-backup-copy-key").addEventListener("click", () => {
       copyText($("backup-recovery-value").textContent, "Recovery Key");

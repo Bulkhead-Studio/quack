@@ -24,7 +24,7 @@ ExecCondition=+/opt/quack/quack web-url --config /etc/quack/quack.toml
 # (packaging/install.sh), the socket itself 0660 (UMask). WebKit's own runtime directory (D-Bus proxy, sandbox) is
 # in the unit's private /tmp.
 ExecStartPre=+/bin/sh -c 'set -e; umask 077; d=/run/quack-web; rm -f $d/quack-web.sock; /opt/quack/quack web-url --config /etc/quack/quack.toml > $d/url; /opt/quack/quack web-login --config /etc/quack/quack.toml > $d/login; chown quack-web: $d/url $d/login'
-ExecStart=/bin/sh -c 'd=/run/quack-web; exec 3< $d/login; rm -f $d/login; mkdir -p -m 700 "$XDG_RUNTIME_DIR"; exec /opt/quack/quack-web --token-stdin --url "$(cat $d/url)" --socket $d/quack-web.sock --scale 1.25 --theme dark --hidden --data-dir /var/lib/quack-web/data --cache-dir /var/cache/quack-web <&3 3<&-'
+ExecStart=/bin/sh -c 'd=/run/quack-web; mkdir -p -m 700 "$XDG_RUNTIME_DIR"; url=$(cat "$d/url"); case "$(head -c 1 "$d/login" 2>/dev/null)" in "{") exec 3< "$d/login"; rm -f "$d/login"; exec /opt/quack/quack-web --token-stdin --url "$url" --socket "$d/quack-web.sock" --scale 1.25 --theme dark --hidden --data-dir /var/lib/quack-web/data --cache-dir /var/cache/quack-web <&3 3<&- ;; *) rm -f "$d/login"; exec /opt/quack/quack-web --url "$url" --socket "$d/quack-web.sock" --scale 1.25 --theme dark --hidden --data-dir /var/lib/quack-web/data --cache-dir /var/cache/quack-web ;; esac'
 # The freezer: the body (user quack) freezes this unit's cgroup after [web] freeze_after_seconds hidden
 ExecStartPost=+/bin/chown quack /sys/fs/cgroup/system.slice/quack-web.service/cgroup.freeze /sys/fs/cgroup/system.slice/quack-web.service/cgroup.kill
 Environment=HOME=/var/lib/quack-web XDG_RUNTIME_DIR=/tmp/xdg

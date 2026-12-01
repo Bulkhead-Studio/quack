@@ -39,6 +39,7 @@ pub mod session;
 pub mod sounds_pipeline;
 pub mod speaker_profiles;
 pub mod state;
+pub mod stock_packs;
 pub mod system2;
 pub mod tools;
 pub mod trace;
@@ -49,7 +50,10 @@ pub mod voice_memory;
 pub mod weather;
 pub mod youtube;
 
-pub use backup::{BackupOptions, BackupStatus, ExportedBackup, RestoreSummary};
+pub use backup::{
+    BackupOptions, BackupStatus, ExportedBackup, RecoveryKeyReveal, RestoreSummary,
+    RotateRecoveryKeyError,
+};
 pub use calendar_ical::{CalendarEvent, CalendarService, NextCalendarEvent, next_event, parse_ics};
 pub use canvas::{
     BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, BUILTIN_SOUND_MEMORY_ID, CanvasGenerator,
@@ -70,8 +74,8 @@ pub use cloud_media::{
     MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend,
 };
 pub use companion::{
-    CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, PairedDeviceSummary,
-    PendingPairRequest, mdns_fqdn, start_companion_server,
+    CompanionConfig, CompanionServerHandle, CompanionUiSnapshot, DeviceRole, PairedDeviceSummary,
+    PendingPairRequest, mdns_fqdn, resolve_provider_api_key, start_companion_server,
 };
 pub use events::{
     AmbientMoment, AmbientMomentKind, EventBusSnapshot, EventEnvelope, MomentPolicy, QuackEvent,

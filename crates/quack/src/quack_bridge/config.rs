@@ -132,9 +132,91 @@ pub(super) fn discover_ha_weather_credentials(cfg: &Config) -> (Option<String>, 
     (Some(ha_url), ha_token)
 }
 
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_env_api_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Build the production visual provider chain, resolving Gemini and OpenAI keys from
+/// `<state_dir>/ai-auth.json` (Phone Companion) with process environment fallback.
+pub(super) fn build_visual_provider(
+    state_dir: &Path,
+    decisions: Option<Arc<quack_agent::decisions::DecisionSelector>>,
+) -> Result<ChainedVisualProvider, String> {
+    use quack_agent::cloud_media::{HttpVisualProvider, VisualBackend};
+    use quack_agent::sounds_pipeline::VisualProvider;
+
+    let mut chain: Vec<(String, Arc<dyn VisualProvider>)> = Vec::new();
+    chain.push((
+        "wikimedia".to_string(),
+        Arc::new(HttpVisualProvider::wikimedia_default()?),
+    ));
+    chain.push((
+        "inaturalist".to_string(),
+        Arc::new(HttpVisualProvider::inaturalist_default()?),
+    ));
+    if let Some(key) = std::env::var("QUACK_IMAGEN_API_KEY")
+        .ok()
+        .and_then(|v| sanitize_env_api_key(&v))
+        .or_else(|| {
+            quack_agent::companion::resolve_provider_api_key(state_dir, "gemini", "GEMINI_API_KEY")
+        })
+    {
+        let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
+            .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
+        chain.push((
+            "gemini-image".to_string(),
+            Arc::new(HttpVisualProvider::gemini_generate_image(
+                key,
+                model.as_deref(),
+            )?),
+        ));
+    }
+    if let Some(key) =
+        quack_agent::companion::resolve_provider_api_key(state_dir, "openai", "OPENAI_API_KEY")
+    {
+        let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
+            .unwrap_or_else(|| "gpt-image-2.6-flare".to_string());
+        chain.push((
+            "openai-images".to_string(),
+            Arc::new(HttpVisualProvider::new(
+                VisualBackend::OpenAiImages {
+                    endpoint: "https://api.openai.com/v1/images/generations".to_string(),
+                    api_key: key,
+                    model,
+                },
+                None,
+                None,
+                None,
+            )?),
+        ));
+    }
+    if let Some(url) = env_non_empty("QUACK_VISUAL_ENDPOINT") {
+        chain.push((
+            "direct-url".to_string(),
+            Arc::new(HttpVisualProvider::direct_url(url)?),
+        ));
+    }
+    Ok(ChainedVisualProvider::new(chain).with_decisions(decisions))
+}
+
 pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Result<QuackRuntimeConfig, String> {
     let data_dir = cfg.state_dir();
-    let mut rt_cfg = QuackRuntimeConfig::new(data_dir);
+    let mut rt_cfg = QuackRuntimeConfig::new(data_dir.clone());
     rt_cfg.characters_dir = Some(characters_dir.to_path_buf());
     rt_cfg.locale = cfg.quack.locale.to_agent_locale();
     rt_cfg.packs_dir = Some(resolve_packs_dir(cfg));
@@ -149,14 +231,17 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     rt_cfg.screensaver_demo_fixtures = qa_fixtures_env;
     let decisions = quack_agent::decisions::DecisionSelector::from_config(&cfg.quack.decisions)
         .map(Arc::new);
-    rt_cfg.visual_provider = Some(Arc::new(
-        ChainedVisualProvider::from_env()?.with_decisions(decisions.clone()),
-    ));
+    rt_cfg.visual_provider = Some(Arc::new(build_visual_provider(
+        &data_dir,
+        decisions.clone(),
+    )?));
     rt_cfg.audio_provider = Some(Arc::new(
         ChainedAudioProvider::from_env()?.with_decisions(decisions.clone()),
     ));
     rt_cfg.decisions = decisions;
     rt_cfg.system2_config = cfg.quack.system2.clone();
+    // System2Router::from_config currently resolves `api_key_env` strictly from process env,
+    // so only synthesize the default env source when GEMINI_API_KEY is present in env.
     if rt_cfg.system2_config.enabled
         && rt_cfg.system2_config.sources.is_empty()
         && std::env::var("GEMINI_API_KEY")
@@ -238,4 +323,66 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     rt_cfg.youtube_service = Some(Arc::new(yt));
 
     Ok(rt_cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_visual_provider_loads_gemini_and_openai_keys_from_ai_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_key = ["sounds", "gemini", "key", "5150"].join("-");
+        let openai_key = ["sounds", "openai", "key", "6160"].join("-");
+        let auth_json = serde_json::json!({
+            "providers": {
+                "gemini": {
+                    "credential": gemini_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                },
+                "openai": {
+                    "credential": openai_key,
+                    "source": "saved",
+                    "updated_at": 1_700_000_000u64,
+                }
+            }
+        });
+        let auth_path = dir.path().join("ai-auth.json");
+        std::fs::write(&auth_path, serde_json::to_vec(&auth_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let chain = build_visual_provider(dir.path(), None).unwrap();
+        let names = chain.provider_names();
+        assert!(names.contains(&"wikimedia"));
+        assert!(names.contains(&"inaturalist"));
+        assert!(names.contains(&"gemini-image"));
+        assert!(names.contains(&"openai-images"));
+    }
+
+    #[test]
+    fn sanitize_env_api_key_rejects_control_characters() {
+        assert_eq!(
+            sanitize_env_api_key("  valid-key-123  ").as_deref(),
+            Some("valid-key-123")
+        );
+        for bad in [
+            "",
+            "   ",
+            "key\r\nX-Injected: 1",
+            "key\nvalue",
+            "key\rvalue",
+            "key\0",
+            "key\x1b[31m",
+        ] {
+            assert!(
+                sanitize_env_api_key(bad).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
 }

@@ -38,7 +38,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 
 use crate::backup::{
-    self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES, RestoreSummary,
+    self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES,
+    RecoveryKeyReveal, RestoreSummary, RotateRecoveryKeyError,
 };
 use crate::family_link::{
     AcceptInviteRequest, AuthenticatedPeer, CompanionEventInput, FamilyEventInput, LinkScope,
@@ -70,6 +71,7 @@ const TAP_PAIR_TTL_SECS: u64 = 120;
 const OAUTH_STATE_TTL_SECS: u64 = 300;
 const SESSION_MAX_AGE_SECS: u64 = 2_592_000; // 30 days
 const MAX_PAIR_FAILURES_PER_WINDOW: usize = 5;
+const MAX_TAP_REQUESTS_PER_WINDOW: usize = 3;
 const PAIR_RATE_WINDOW_SECS: u64 = 60;
 const MAX_API_KEY_BYTES: usize = 4096;
 const MAX_OAUTH_PENDING: usize = 16;
@@ -141,6 +143,34 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "events.recent",
 ];
 
+const OWNER_ONLY_COMPANION_TOOLS: &[&str] = &[
+    "link.create_invite",
+    "link.join",
+    "link.update",
+    "link.unlink",
+    "link.set_shared_albums",
+];
+
+fn is_owner_only_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/backup/status")
+            | ("POST", "/api/backup/recovery-key")
+            | ("POST", "/api/backup/pull-token")
+            | ("POST", "/api/backup/restore")
+            | ("GET", "/api/auth/status")
+            | ("POST", "/api/auth/provider")
+            | ("POST", "/api/auth/oauth/start")
+            | ("POST", "/api/auth/oauth/exchange")
+            | ("POST", "/api/link/invite")
+            | ("POST", "/api/link/join")
+            | ("POST", "/api/link/update")
+            | ("DELETE", "/api/link/peer")
+            | ("POST", "/api/link/shared-albums")
+            | ("POST", "/api/pair/devices/role")
+    )
+}
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for the embedded Local Web Companion HTTP server.
@@ -162,12 +192,29 @@ pub struct PendingPairRequest {
     pub expires_at: u64,
 }
 
+/// Authorization tier for a paired Local Web Companion device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRole {
+    /// Household administrator: first paired device (or explicitly promoted by an existing Owner).
+    /// Required for backups/recovery keys, AI provider keys/OAuth, Family Link admin mutations,
+    /// device role changes, and revoking other devices.
+    #[default]
+    Owner,
+    /// Household member: subsequent devices paired while at least one Owner exists.
+    /// Retains full day-to-day control (clock, focus, timers, photos, family events/notes,
+    /// personal voice memory, self-unpair) without access to backups, secrets, or other devices.
+    Member,
+}
+
 /// Redacted summary of a paired companion device/session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDeviceSummary {
     pub id: String,
     pub device_name: String,
     pub client_kind: String, // "web" | "ios"
+    #[serde(default)]
+    pub role: DeviceRole,
     pub paired_at: u64,
     pub last_seen_at: u64,
 }
@@ -187,6 +234,9 @@ pub struct CompanionUiSnapshot {
 
 #[derive(Debug, Clone)]
 struct AuthenticatedDevice {
+    id: String,
+    device_name: String,
+    role: DeviceRole,
     voice_owner: String,
 }
 
@@ -200,6 +250,8 @@ struct StoredSessionRecord {
     token_sha256: String,
     device_name: String,
     client_kind: String,
+    #[serde(default)]
+    role: DeviceRole,
     paired_at: u64,
     last_seen_at: u64,
 }
@@ -223,6 +275,7 @@ struct PendingTapInternal {
     client_kind: String,
     verification_code: String,
     poll_token: String,
+    requester_ip: IpAddr,
     expires_at: u64,
     approved: bool,
     denied: bool,
@@ -292,9 +345,11 @@ struct CompanionState {
     qr_pairing: Mutex<Option<QrPairingState>>,
     pending_tap: Mutex<Option<PendingTapInternal>>,
     pair_failures: Mutex<HashMap<IpAddr, Vec<u64>>>,
+    tap_requests: Mutex<HashMap<IpAddr, Vec<u64>>>,
     oauth_pending: Mutex<Vec<OAuthPendingEntry>>,
     auth_file_lock: Mutex<()>,
     photos_lock: AsyncMutex<()>,
+    backup_op_sem: Arc<Semaphore>,
 }
 
 /// Handle to a running Local Web Companion server.
@@ -340,14 +395,31 @@ impl CompanionServerHandle {
         let owners = self.state.revoke_all_devices()?;
         let count = owners.len();
         self.state.forget_revoked_owners(&owners)?;
+        if let Err(err) =
+            backup::lock_recovery_key_and_revoke_pull_token(&self.state.config.state_dir)
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to lock recovery key and revoke pull token after unpair-all"
+            );
+        }
         self.state.mark_ui_dirty();
         Ok(count)
     }
 
     pub fn revoke_device(&self, device_id: &str) -> Result<bool, String> {
-        let revoked = self.state.revoke_device(device_id)?;
+        let (revoked, remaining) = self.state.revoke_device(device_id)?;
         if let Some(owner) = revoked {
             self.state.forget_revoked_owners(&[owner])?;
+            if remaining == 0
+                && let Err(err) =
+                    backup::lock_recovery_key_and_revoke_pull_token(&self.state.config.state_dir)
+            {
+                tracing::warn!(
+                    error = %err,
+                    "failed to lock recovery key after revoking last companion device"
+                );
+            }
             self.state.mark_ui_dirty();
             Ok(true)
         } else {
@@ -440,9 +512,11 @@ pub async fn start_companion_server(
         qr_pairing: Mutex::new(None),
         pending_tap: Mutex::new(None),
         pair_failures: Mutex::new(HashMap::new()),
+        tap_requests: Mutex::new(HashMap::new()),
         oauth_pending: Mutex::new(Vec::new()),
         auth_file_lock: Mutex::new(()),
         photos_lock: AsyncMutex::new(()),
+        backup_op_sem: Arc::new(Semaphore::new(1)),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -583,19 +657,25 @@ impl CompanionState {
 
     fn deny_pending(&self, request_id: &str) -> Result<bool, String> {
         let now = now_epoch_u64();
-        let mut guard = self.pending_tap.lock().unwrap();
-        let Some(entry) = guard.as_mut() else {
-            return Ok(false);
+        let denied_ip = {
+            let mut guard = self.pending_tap.lock().unwrap();
+            let Some(entry) = guard.as_mut() else {
+                return Ok(false);
+            };
+            if now >= entry.expires_at {
+                *guard = None;
+                return Ok(false);
+            }
+            if entry.request_id != request_id {
+                return Ok(false);
+            }
+            entry.denied = true;
+            entry.approved = false;
+            Some(entry.requester_ip)
         };
-        if now >= entry.expires_at {
-            *guard = None;
-            return Ok(false);
+        if let Some(ip) = denied_ip {
+            self.record_pair_failure(ip);
         }
-        if entry.request_id != request_id {
-            return Ok(false);
-        }
-        entry.denied = true;
-        entry.approved = false;
         Ok(true)
     }
 
@@ -608,6 +688,7 @@ impl CompanionState {
                 id: s.id.clone(),
                 device_name: s.device_name.clone(),
                 client_kind: s.client_kind.clone(),
+                role: s.role,
                 paired_at: s.paired_at,
                 last_seen_at: s.last_seen_at,
             })
@@ -625,7 +706,7 @@ impl CompanionState {
         Ok(owners)
     }
 
-    fn revoke_device(&self, device_id: &str) -> Result<Option<String>, String> {
+    fn revoke_device(&self, device_id: &str) -> Result<(Option<String>, usize), String> {
         let mut guard = self.sessions.lock().unwrap();
         let mut revoked_owner = None;
         guard.retain(|s| {
@@ -636,10 +717,64 @@ impl CompanionState {
                 true
             }
         });
+        let remaining = guard.len();
         if revoked_owner.is_some() {
             save_sessions(&self.sessions_path, &guard)?;
         }
-        Ok(revoked_owner)
+        Ok((revoked_owner, remaining))
+    }
+
+    fn revoke_device_checked(
+        &self,
+        device_id: &str,
+    ) -> Result<Result<(Option<String>, usize), &'static str>, String> {
+        let mut guard = self.sessions.lock().unwrap();
+        let Some(pos) = guard.iter().position(|s| s.id == device_id) else {
+            return Ok(Ok((None, guard.len())));
+        };
+        if guard[pos].role == DeviceRole::Owner && guard.len() > 1 {
+            let owner_count = guard.iter().filter(|s| s.role == DeviceRole::Owner).count();
+            if owner_count <= 1 {
+                return Ok(Err(
+                    "promote another device to owner before removing the last owner",
+                ));
+            }
+        }
+        let removed = guard.remove(pos);
+        let remaining = guard.len();
+        save_sessions(&self.sessions_path, &guard)?;
+        Ok(Ok((
+            Some(voice_owner_principal(&removed.token_sha256)),
+            remaining,
+        )))
+    }
+
+    fn set_device_role(
+        &self,
+        device_id: &str,
+        role: DeviceRole,
+    ) -> Result<Result<Option<PairedDeviceSummary>, &'static str>, String> {
+        let mut guard = self.sessions.lock().unwrap();
+        let Some(pos) = guard.iter().position(|s| s.id == device_id) else {
+            return Ok(Ok(None));
+        };
+        if guard[pos].role == DeviceRole::Owner && role == DeviceRole::Member {
+            let owner_count = guard.iter().filter(|s| s.role == DeviceRole::Owner).count();
+            if owner_count <= 1 {
+                return Ok(Err("cannot demote the last owner device"));
+            }
+        }
+        guard[pos].role = role;
+        let summary = PairedDeviceSummary {
+            id: guard[pos].id.clone(),
+            device_name: guard[pos].device_name.clone(),
+            client_kind: guard[pos].client_kind.clone(),
+            role: guard[pos].role,
+            paired_at: guard[pos].paired_at,
+            last_seen_at: guard[pos].last_seen_at,
+        };
+        save_sessions(&self.sessions_path, &guard)?;
+        Ok(Ok(Some(summary)))
     }
 
     fn forget_revoked_owners(&self, owners: &[String]) -> Result<(), String> {
@@ -668,15 +803,21 @@ impl CompanionState {
             "web".to_string()
         };
         let id = csprng_hex(8)?;
+        let mut guard = self.sessions.lock().unwrap();
+        let role = if guard.iter().any(|s| s.role == DeviceRole::Owner) {
+            DeviceRole::Member
+        } else {
+            DeviceRole::Owner
+        };
         let record = StoredSessionRecord {
             id: id.clone(),
             token_sha256: token_hash,
             device_name: device_name.clone(),
             client_kind: client_kind.clone(),
+            role,
             paired_at: now,
             last_seen_at: now,
         };
-        let mut guard = self.sessions.lock().unwrap();
         guard.push(record);
         save_sessions(&self.sessions_path, &guard)?;
         Ok((
@@ -685,6 +826,7 @@ impl CompanionState {
                 id,
                 device_name,
                 client_kind,
+                role,
                 paired_at: now,
                 last_seen_at: now,
             },
@@ -707,11 +849,16 @@ impl CompanionState {
         let idx = matched_idx?;
         let should_persist = now.saturating_sub(guard[idx].last_seen_at) >= 60;
         guard[idx].last_seen_at = now;
-        let voice_owner = voice_owner_principal(&guard[idx].token_sha256);
+        let device = AuthenticatedDevice {
+            id: guard[idx].id.clone(),
+            device_name: guard[idx].device_name.clone(),
+            role: guard[idx].role,
+            voice_owner: voice_owner_principal(&guard[idx].token_sha256),
+        };
         if should_persist {
             let _ = save_sessions(&self.sessions_path, &guard);
         }
-        Some(AuthenticatedDevice { voice_owner })
+        Some(device)
     }
 
     fn is_pair_rate_limited(&self, peer_ip: IpAddr) -> bool {
@@ -734,6 +881,28 @@ impl CompanionState {
         list.retain(|&ts| ts >= cutoff);
         list.push(now);
     }
+
+    fn check_and_record_tap_request(&self, peer_ip: IpAddr) -> bool {
+        let now = now_epoch_u64();
+        let cutoff = now.saturating_sub(PAIR_RATE_WINDOW_SECS);
+        let mut guard = self.tap_requests.lock().unwrap();
+        let list = guard.entry(peer_ip).or_default();
+        list.retain(|&ts| ts >= cutoff);
+        if list.len() >= MAX_TAP_REQUESTS_PER_WINDOW {
+            return false;
+        }
+        list.push(now);
+        true
+    }
+}
+
+struct ParsedHead {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    content_length: Option<usize>,
+    chunked: bool,
 }
 
 struct ParsedRequest {
@@ -752,17 +921,15 @@ enum ReadRequestError {
     Io,
 }
 
-async fn handle_connection(
-    state: Arc<CompanionState>,
-    mut stream: TcpStream,
-    peer: SocketAddr,
+async fn write_read_request_error(
+    stream: &mut TcpStream,
+    err: ReadRequestError,
 ) -> std::io::Result<()> {
-    let parsed = match read_http_request(&mut stream).await {
-        Ok(req) => req,
-        Err(ReadRequestError::Empty) | Err(ReadRequestError::Io) => return Ok(()),
-        Err(ReadRequestError::HeadersTooLarge) => {
-            return write_simple_response(
-                &mut stream,
+    match err {
+        ReadRequestError::Empty | ReadRequestError::Io => Ok(()),
+        ReadRequestError::HeadersTooLarge => {
+            write_simple_response(
+                stream,
                 "431 Request Header Fields Too Large",
                 "application/json",
                 b"{\"error\":\"request headers too large\"}",
@@ -770,11 +937,11 @@ async fn handle_connection(
                 false,
                 None,
             )
-            .await;
+            .await
         }
-        Err(ReadRequestError::PayloadTooLarge) => {
-            return write_simple_response(
-                &mut stream,
+        ReadRequestError::PayloadTooLarge => {
+            write_simple_response(
+                stream,
                 "413 Payload Too Large",
                 "application/json",
                 b"{\"error\":\"payload too large\"}",
@@ -782,12 +949,12 @@ async fn handle_connection(
                 false,
                 None,
             )
-            .await;
+            .await
         }
-        Err(ReadRequestError::BadRequest(msg)) => {
+        ReadRequestError::BadRequest(msg) => {
             let body = json!({ "error": msg }).to_string();
-            return write_simple_response(
-                &mut stream,
+            write_simple_response(
+                stream,
                 "400 Bad Request",
                 "application/json",
                 body.as_bytes(),
@@ -795,42 +962,164 @@ async fn handle_connection(
                 false,
                 None,
             )
-            .await;
+            .await
+        }
+    }
+}
+
+async fn handle_connection(
+    state: Arc<CompanionState>,
+    stream: TcpStream,
+    peer: SocketAddr,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let head = match read_http_head(&mut reader).await {
+        Ok(h) => h,
+        Err(err) => {
+            let mut stream = reader.into_inner();
+            return write_read_request_error(&mut stream, err).await;
         }
     };
 
     // Host header check (fail closed on missing, duplicate, or untrusted host).
-    let hosts: Vec<&str> = parsed
+    let hosts: Vec<&str> = head
         .headers
         .iter()
         .filter(|(k, _)| k == "host")
         .map(|(_, v)| v.as_str())
         .collect();
     if hosts.len() != 1 {
+        let mut stream = reader.into_inner();
         return write_json_error(&mut stream, "403 Forbidden", "missing or duplicate Host header", true).await;
     }
     let host_header = hosts[0];
     if !is_allowed_host_header(host_header, &state.mdns_host) {
+        let mut stream = reader.into_inner();
         return write_json_error(&mut stream, "403 Forbidden", "untrusted Host header", true).await;
     }
 
-    let is_api = parsed.path.starts_with("/api/");
-    if is_api || parsed.path == QR_LINK_PATH {
-        let origins: Vec<&str> = parsed
+    let is_api = head.path.starts_with("/api/");
+    if is_api || head.path == QR_LINK_PATH {
+        let origins: Vec<&str> = head
             .headers
             .iter()
             .filter(|(k, _)| k == "origin")
             .map(|(_, v)| v.as_str())
             .collect();
         if origins.len() > 1 {
+            let mut stream = reader.into_inner();
             return write_json_error(&mut stream, "403 Forbidden", "duplicate Origin header", true).await;
         }
         if let Some(&origin) = origins.first()
-            && !origin_matches_request(origin, host_header, &parsed.headers, peer)
+            && !origin_matches_request(origin, host_header, &head.headers, peer)
         {
+            let mut stream = reader.into_inner();
             return write_json_error(&mut stream, "403 Forbidden", "Origin does not match Host", true).await;
         }
     }
+
+    // Pre-body authentication gate: reject unauthenticated /api/* requests BEFORE reading or
+    // allocating any request body bytes.
+    let is_public_api = matches!(
+        (head.method.as_str(), head.path.as_str()),
+        ("GET", "/api/info")
+            | ("POST", "/api/pair/claim")
+            | ("POST", "/api/pair/request")
+            | ("GET", "/api/pair/status")
+            | ("POST", "/api/link/accept")
+    );
+    let is_peer_route = matches!(
+        (head.method.as_str(), head.path.as_str()),
+        ("GET", "/api/link/feed")
+            | ("GET", "/api/link/photo")
+            | ("POST", "/api/link/note")
+            | ("POST", "/api/link/focus")
+    );
+    if is_api && !is_public_api {
+        if is_peer_route {
+            if authenticate_peer_headers(&state, &head.headers).is_none() {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "peer authentication required",
+                    true,
+                )
+                .await;
+            }
+        } else if head.method == "GET" && head.path == "/api/backup/latest" {
+            let auth_device = extract_auth_token(&head.headers)
+                .as_deref()
+                .and_then(|tok| state.authenticate_token(tok));
+            if let Some(dev) = auth_device {
+                if dev.role != DeviceRole::Owner {
+                    let mut stream = reader.into_inner();
+                    return write_json_error(
+                        &mut stream,
+                        "403 Forbidden",
+                        "owner role required",
+                        true,
+                    )
+                    .await;
+                }
+            } else {
+                let pull_ok = extract_bearer_token(&head.headers).is_some_and(|tok| {
+                    !tok.bytes().any(|b| b.is_ascii_control())
+                        && backup::verify_pull_token(&state.config.state_dir, &tok)
+                });
+                if !pull_ok {
+                    let mut stream = reader.into_inner();
+                    return write_json_error(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "authentication required",
+                        true,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let Some(dev) = extract_auth_token(&head.headers)
+                .as_deref()
+                .and_then(|tok| state.authenticate_token(tok))
+            else {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "authentication required",
+                    true,
+                )
+                .await;
+            };
+            if is_owner_only_route(&head.method, &head.path) && dev.role != DeviceRole::Owner {
+                let mut stream = reader.into_inner();
+                return write_json_error(
+                    &mut stream,
+                    "403 Forbidden",
+                    "owner role required",
+                    true,
+                )
+                .await;
+            }
+        }
+    }
+
+    let body = match read_http_body(&mut reader, &head).await {
+        Ok(b) => b,
+        Err(err) => {
+            let mut stream = reader.into_inner();
+            return write_read_request_error(&mut stream, err).await;
+        }
+    };
+    let mut stream = reader.into_inner();
+    let parsed = ParsedRequest {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        headers: head.headers,
+        body,
+    };
 
     let resp = dispatch_request(&state, &parsed, peer).await;
     let write_timeout = if resp.body.len() > MAX_UPLOAD_BODY {
@@ -855,8 +1144,7 @@ async fn handle_connection(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, ReadRequestError> {
-    let mut reader = BufReader::new(stream);
+async fn read_http_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedHead, ReadRequestError> {
     let mut total_header_bytes = 0usize;
 
     let mut req_line = String::new();
@@ -968,13 +1256,27 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
         return Err(ReadRequestError::BadRequest("both Transfer-Encoding and Content-Length"));
     }
 
-    let is_photo_upload = method == "POST" && path == "/api/photos/upload";
-    let is_backup_restore = method == "POST" && path == "/api/backup/restore";
+    Ok(ParsedHead {
+        method,
+        path,
+        query,
+        headers,
+        content_length: content_lengths.first().copied(),
+        chunked,
+    })
+}
+
+async fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    head: &ParsedHead,
+) -> Result<Vec<u8>, ReadRequestError> {
+    let is_photo_upload = head.method == "POST" && head.path == "/api/photos/upload";
+    let is_backup_restore = head.method == "POST" && head.path == "/api/backup/restore";
     let max_body = if is_backup_restore {
         MAX_BACKUP_RESTORE_BODY
     } else if is_photo_upload {
         MAX_UPLOAD_BODY
-    } else if path == QR_LINK_PATH {
+    } else if head.path == QR_LINK_PATH {
         QR_LINK_MAX_BODY_BYTES
     } else {
         MAX_JSON_BODY
@@ -988,8 +1290,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
     };
 
     let mut body = Vec::new();
-    if chunked {
+    if head.chunked {
         tokio::time::timeout(io_timeout, async {
+            let mut buf = [0u8; 64 * 1024];
             loop {
                 let mut size_line = String::new();
                 let n = reader
@@ -1005,22 +1308,28 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
                     .next()
                     .unwrap_or("")
                     .trim();
-                let chunk_len = usize::from_str_radix(size_hex, 16)
+                let mut remaining_chunk = usize::from_str_radix(size_hex, 16)
                     .map_err(|_| ReadRequestError::BadRequest("invalid chunk hex size"))?;
-                if chunk_len == 0 {
+                if remaining_chunk == 0 {
                     let mut trailer = String::new();
                     let _ = reader.read_line_bounded(&mut trailer, 128).await;
                     break;
                 }
-                if body.len().saturating_add(chunk_len) > max_body {
+                if body.len().saturating_add(remaining_chunk) > max_body {
                     return Err(ReadRequestError::PayloadTooLarge);
                 }
-                let start = body.len();
-                body.resize(start + chunk_len, 0);
-                reader
-                    .read_exact(&mut body[start..])
-                    .await
-                    .map_err(|_| ReadRequestError::Io)?;
+                while remaining_chunk > 0 {
+                    let to_read = remaining_chunk.min(buf.len());
+                    reader
+                        .read_exact(&mut buf[..to_read])
+                        .await
+                        .map_err(|_| ReadRequestError::Io)?;
+                    if body.len().saturating_add(to_read) > max_body {
+                        return Err(ReadRequestError::PayloadTooLarge);
+                    }
+                    body.extend_from_slice(&buf[..to_read]);
+                    remaining_chunk -= to_read;
+                }
                 let mut crlf = [0u8; 2];
                 reader
                     .read_exact(&mut crlf)
@@ -1031,26 +1340,37 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, Read
         })
         .await
         .map_err(|_| ReadRequestError::Io)??;
-    } else if let Some(&cl) = content_lengths.first()
+    } else if let Some(cl) = head.content_length
         && cl > 0
     {
         if cl > max_body {
             return Err(ReadRequestError::PayloadTooLarge);
         }
-        body.resize(cl, 0);
-        tokio::time::timeout(io_timeout, reader.read_exact(&mut body))
-            .await
-            .map_err(|_| ReadRequestError::Io)?
-            .map_err(|_| ReadRequestError::Io)?;
+        tokio::time::timeout(io_timeout, async {
+            let mut remaining = cl;
+            let mut buf = [0u8; 64 * 1024];
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                let n = reader
+                    .read(&mut buf[..to_read])
+                    .await
+                    .map_err(|_| ReadRequestError::Io)?;
+                if n == 0 {
+                    return Err(ReadRequestError::Io);
+                }
+                if body.len().saturating_add(n) > max_body {
+                    return Err(ReadRequestError::PayloadTooLarge);
+                }
+                body.extend_from_slice(&buf[..n]);
+                remaining -= n;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ReadRequestError::Io)??;
     }
 
-    Ok(ParsedRequest {
-        method,
-        path,
-        query,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 
 #[async_trait::async_trait]
@@ -1323,6 +1643,7 @@ async fn dispatch_request(
                     "friendly_url": state.friendly_url,
                     "version": env!("CARGO_PKG_VERSION"),
                     "paired": authenticated_device.is_some(),
+                    "role": authenticated_device.as_ref().map(|d| d.role),
                     "capabilities": {
                         "photos": true,
                         "oauth": true,
@@ -1397,15 +1718,20 @@ async fn dispatch_request(
         _ => {}
     }
 
-    // Scoped read-only backup pull endpoint: accepts EITHER paired session OR pull token.
+    // Scoped read-only backup pull endpoint: accepts EITHER Owner paired session OR pull token.
     // Pull tokens are NEVER accepted on any other route.
     if req.method == "GET" && req.path == "/api/backup/latest" {
-        let pull_authorized = authenticated_device.is_none()
-            && extract_bearer_token(&req.headers).is_some_and(|tok| {
-                !tok.bytes().any(|b| b.is_ascii_control())
-                    && backup::verify_pull_token(&state.config.state_dir, &tok)
-            });
-        if authenticated_device.is_none() && !pull_authorized {
+        if let Some(dev) = authenticated_device {
+            if dev.role != DeviceRole::Owner {
+                return HttpResponse::json("403 Forbidden", json!({ "error": "owner role required" }));
+            }
+            return handle_backup_latest(state, req).await;
+        }
+        let pull_authorized = extract_bearer_token(&req.headers).is_some_and(|tok| {
+            !tok.bytes().any(|b| b.is_ascii_control())
+                && backup::verify_pull_token(&state.config.state_dir, &tok)
+        });
+        if !pull_authorized {
             return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
         }
         return handle_backup_latest(state, req).await;
@@ -1415,10 +1741,14 @@ async fn dispatch_request(
         return HttpResponse::json("401 Unauthorized", json!({ "error": "authentication required" }));
     };
 
+    if is_owner_only_route(&req.method, &req.path) && device.role != DeviceRole::Owner {
+        return HttpResponse::json("403 Forbidden", json!({ "error": "owner role required" }));
+    }
+
     // 4. Authenticated API routes
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => handle_get_state(state, &device).await,
-        ("POST", "/api/tool") => handle_post_tool(state, req).await,
+        ("POST", "/api/tool") => handle_post_tool(state, req, &device).await,
         ("GET", "/api/family/events") => handle_family_events_list(state),
         ("POST", "/api/family/events") => handle_family_events_add(state, req),
         ("DELETE", "/api/family/events") => handle_family_events_delete(state, req),
@@ -1434,7 +1764,7 @@ async fn dispatch_request(
         ("DELETE", "/api/link/peer") => handle_link_peer_delete(state, req),
         ("POST", "/api/link/shared-albums") => handle_link_shared_albums(state, req),
         ("GET", "/api/backup/status") => handle_backup_status(state, req, peer).await,
-        ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state).await,
+        ("POST", "/api/backup/recovery-key") => handle_backup_recovery_key(state, req).await,
         ("POST", "/api/backup/pull-token") => handle_backup_pull_token(state, req, peer).await,
         ("POST", "/api/backup/restore") => handle_backup_restore(state, req).await,
         ("GET", "/api/voice-memory") => {
@@ -1455,21 +1785,47 @@ async fn dispatch_request(
             let devices = state.paired_device_summaries();
             HttpResponse::json("200 OK", json!({ "devices": devices }))
         }
+        ("POST", "/api/pair/devices/role") => handle_pair_device_role(state, req),
         ("DELETE", "/api/pair/devices") => {
             let params = parse_query(&req.query);
             let Some(id) = params.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
                 return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
             };
-            match state.revoke_device(id) {
-                Ok(Some(owner)) => {
+            if device.role != DeviceRole::Owner && id != device.id {
+                return HttpResponse::json(
+                    "403 Forbidden",
+                    json!({ "error": "owner role required to remove other devices" }),
+                );
+            }
+            match state.revoke_device_checked(id) {
+                Ok(Ok((Some(owner), remaining))) => {
                     let runtime = state.runtime.clone();
                     let forget = tokio::task::spawn_blocking(move || {
                         runtime.ctx.voice_memory.consent_step(&owner, "forget_me")
                     })
                     .await;
+                    if remaining == 0 {
+                        let state_dir = state.config.state_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            backup::lock_recovery_key_and_revoke_pull_token(&state_dir)
+                        })
+                        .await;
+                    }
                     state.mark_ui_dirty();
+                    let pull_token_configured =
+                        backup::pull_token_configured(&state.config.state_dir);
+                    let linked_peer_count =
+                        state.runtime.ctx.family_link.list_peers_redacted().len();
                     match forget {
-                        Ok(Ok(())) => HttpResponse::json("200 OK", json!({ "revoked": true, "id": id })),
+                        Ok(Ok(())) => HttpResponse::json(
+                            "200 OK",
+                            json!({
+                                "revoked": true,
+                                "id": id,
+                                "pull_token_configured": pull_token_configured,
+                                "linked_peer_count": linked_peer_count,
+                            }),
+                        ),
                         Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
                         Err(_) => HttpResponse::json(
                             "500 Internal Server Error",
@@ -1477,7 +1833,10 @@ async fn dispatch_request(
                         ),
                     }
                 }
-                Ok(None) => HttpResponse::json("404 Not Found", json!({ "error": "device not found" })),
+                Ok(Ok((None, _))) => {
+                    HttpResponse::json("404 Not Found", json!({ "error": "device not found" }))
+                }
+                Ok(Err(msg)) => HttpResponse::json("409 Conflict", json!({ "error": msg })),
                 Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
             }
         }
@@ -1634,6 +1993,12 @@ async fn handle_pair_request(
             json!({ "error": "too many pairing attempts; try again later" }),
         );
     }
+    if !state.check_and_record_tap_request(peer.ip()) {
+        return HttpResponse::json(
+            "429 Too Many Requests",
+            json!({ "error": "too many pairing requests; try again later" }),
+        );
+    }
     let payload: Value = if req.body.is_empty() {
         json!({})
     } else {
@@ -1700,6 +2065,7 @@ async fn handle_pair_request(
             client_kind,
             verification_code: verification_code.clone(),
             poll_token: poll_token.clone(),
+            requester_ip: peer.ip(),
             expires_at,
             approved: false,
             denied: false,
@@ -1865,6 +2231,11 @@ async fn handle_get_state(
             "music": music.output,
             "wake": wake.output,
             "auth": auth,
+            "current_device": {
+                "id": device.id,
+                "device_name": device.device_name,
+                "role": device.role,
+            },
             "paired_devices": paired_devices,
             "voice_memory": voice_memory.unwrap_or_else(|_| json!({ "enabled": false, "room_listening": false, "available": false, "consent": "idle", "private_request": null })),
             "family": {
@@ -1934,6 +2305,12 @@ async fn handle_voice_memory(
             json!({ "error": "Invalid voice memory action." }),
         );
     };
+    if matches!(change.action, VoiceMemoryAction::Erase) && device.role != DeviceRole::Owner {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "owner role required to erase all household voice memory" }),
+        );
+    }
     let is_private_decision = matches!(
         change.action,
         VoiceMemoryAction::AllowPrivate | VoiceMemoryAction::DenyPrivate
@@ -2014,7 +2391,11 @@ async fn handle_voice_memory(
     }
 }
 
-async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+async fn handle_post_tool(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    device: &AuthenticatedDevice,
+) -> HttpResponse {
     let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
     };
@@ -2027,6 +2408,12 @@ async fn handle_post_tool(state: &Arc<CompanionState>, req: &ParsedRequest) -> H
             json!({ "error": format!("tool '{tool_name}' is not allowed via companion") }),
         );
     };
+    if OWNER_ONLY_COMPANION_TOOLS.contains(&canonical_tool) && device.role != DeviceRole::Owner {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "owner role required" }),
+        );
+    }
     let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
     let remove_companion_slug = if canonical_tool == "screensaver.remove_album" {
         args.get("album_id")
@@ -2164,6 +2551,40 @@ async fn handle_photos_synced(state: &Arc<CompanionState>, req: &ParsedRequest) 
     }
 }
 
+fn is_valid_photo_filename(raw_file: &str) -> bool {
+    raw_file.len() == 68
+        && raw_file.ends_with(".jpg")
+        && raw_file[..64]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn resolve_contained_album_file(album_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let candidate = album_dir.join(file_name);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if !canon.starts_with(album_dir) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn remove_contained_photo_pair(album_dir: &Path, filename: &str) {
+    if !is_valid_photo_filename(filename) {
+        return;
+    }
+    if let Some(img_canon) = resolve_contained_album_file(album_dir, filename) {
+        let _ = std::fs::remove_file(img_canon);
+    }
+    let meta_name = format!("{filename}.json");
+    if let Some(meta_canon) = resolve_contained_album_file(album_dir, &meta_name) {
+        let _ = std::fs::remove_file(meta_canon);
+    }
+}
+
 async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     let params = parse_query(&req.query);
     let raw_slug = params.get("album").map(String::as_str).unwrap_or("");
@@ -2172,12 +2593,7 @@ async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -
         Err(msg) => return HttpResponse::json("400 Bad Request", json!({ "error": msg })),
     };
     let raw_file = params.get("file").map(String::as_str).unwrap_or("");
-    let valid_file = raw_file.len() == 68
-        && raw_file.ends_with(".jpg")
-        && raw_file[..64]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    if !valid_file {
+    if !is_valid_photo_filename(raw_file) {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid photo filename" }));
     }
 
@@ -2186,10 +2602,9 @@ async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -
         Ok(d) => d,
         Err(e) => return HttpResponse::json("400 Bad Request", json!({ "error": e })),
     };
-    let img_path = album_dir.join(raw_file);
-    if !img_path.starts_with(&album_dir) || !img_path.is_file() {
+    let Some(img_path) = resolve_contained_album_file(&album_dir, raw_file) else {
         return HttpResponse::json("404 Not Found", json!({ "error": "photo not found" }));
-    }
+    };
     match std::fs::read(&img_path) {
         Ok(bytes) => HttpResponse {
             status: "200 OK",
@@ -2337,8 +2752,7 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         && prev_file != filename
         && !manifest.assets.iter().any(|a| a.filename == prev_file)
     {
-        let _ = std::fs::remove_file(album_dir.join(&prev_file));
-        let _ = std::fs::remove_file(album_dir.join(format!("{prev_file}.json")));
+        remove_contained_photo_pair(&album_dir, &prev_file);
     }
 
     let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
@@ -2414,14 +2828,7 @@ async fn handle_photos_delete(state: &Arc<CompanionState>, req: &ParsedRequest) 
     }
 
     if !manifest.assets.iter().any(|a| a.filename == removed.filename) {
-        let img_path = album_dir.join(&removed.filename);
-        let meta_path = album_dir.join(format!("{}.json", removed.filename));
-        if img_path.starts_with(&album_dir) {
-            let _ = std::fs::remove_file(&img_path);
-        }
-        if meta_path.starts_with(&album_dir) {
-            let _ = std::fs::remove_file(&meta_path);
-        }
+        remove_contained_photo_pair(&album_dir, &removed.filename);
     }
 
     if state
@@ -2448,15 +2855,22 @@ async fn handle_photos_delete(state: &Arc<CompanionState>, req: &ParsedRequest) 
     )
 }
 
-fn authenticate_peer_bearer(
+fn authenticate_peer_headers(
     state: &CompanionState,
-    req: &ParsedRequest,
+    headers: &[(String, String)],
 ) -> Option<AuthenticatedPeer> {
-    let tok = extract_bearer_token(&req.headers)?;
+    let tok = extract_bearer_token(headers)?;
     if tok.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     state.runtime.ctx.family_link.authenticate_peer_token(&tok)
+}
+
+fn authenticate_peer_bearer(
+    state: &CompanionState,
+    req: &ParsedRequest,
+) -> Option<AuthenticatedPeer> {
+    authenticate_peer_headers(state, &req.headers)
 }
 
 fn effective_base_url(
@@ -3122,11 +3536,13 @@ fn redact_secret_hint(secret: &str) -> String {
 }
 
 fn load_ai_auth(path: &Path) -> Result<PersistedAiAuth, String> {
-    if !path.exists() {
+    let Some(bytes) = crate::backup::read_private_regular_file(path, 256 * 1024)
+        .map_err(|e| format!("read ai-auth.json: {e}"))?
+    else {
         return Ok(PersistedAiAuth::default());
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read ai-auth.json: {e}"))?;
-    serde_json::from_str::<PersistedAiAuth>(&raw).map_err(|e| format!("parse ai-auth.json: {e}"))
+    };
+    serde_json::from_slice::<PersistedAiAuth>(&bytes)
+        .map_err(|e| format!("parse ai-auth.json: {e}"))
 }
 
 fn save_ai_auth(path: &Path, data: &PersistedAiAuth) -> Result<(), String> {
@@ -3172,6 +3588,51 @@ fn build_auth_status(path: &Path) -> Value {
         })
         .collect();
     json!({ "providers": providers })
+}
+
+fn resolve_provider_api_key_with_env(
+    state_dir: &Path,
+    provider_id: &str,
+    env_var: &str,
+    env_lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let provider_id = provider_id.trim();
+    if !provider_id.is_empty() {
+        let auth_path = state_dir.join("ai-auth.json");
+        if let Ok(saved) = load_ai_auth(&auth_path)
+            && let Some(entry) = saved.providers.get(provider_id)
+        {
+            let trimmed = entry.credential.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let env_var = env_var.trim();
+    if env_var.is_empty() {
+        return None;
+    }
+    let env_val = env_lookup(env_var)?;
+    let trimmed = env_val.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve a provider's API key using the same precedence as [`build_auth_status`]:
+/// `<state_dir>/ai-auth.json` (`providers[provider_id].credential`, trimmed and non-empty)
+/// first, falling back to `std::env::var(env_var)` (trimmed and non-empty).
+///
+/// Never logs or prints secret values.
+pub fn resolve_provider_api_key(
+    state_dir: &Path,
+    provider_id: &str,
+    env_var: &str,
+) -> Option<String> {
+    resolve_provider_api_key_with_env(state_dir, provider_id, env_var, |name| {
+        std::env::var(name).ok()
+    })
 }
 
 async fn handle_auth_provider(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
@@ -3584,6 +4045,12 @@ fn backup_pull_url(state: &CompanionState, req: &ParsedRequest, peer: SocketAddr
 }
 
 async fn handle_backup_latest(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(_backup_permit) = state.backup_op_sem.try_acquire() else {
+        return HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "backup operation already in progress" }),
+        );
+    };
     let mut opts = BackupOptions::default();
     opts.include_packs = parse_include_packs(&req.query);
 
@@ -3677,6 +4144,8 @@ async fn handle_backup_status(
         "200 OK",
         json!({
             "recovery_key_initialized": status.recovery_key_initialized,
+            "recovery_key_revealed": status.recovery_key_revealed,
+            "recovery_key_locked": status.recovery_key_locked,
             "pull_token_configured": status.pull_token_configured,
             "content_etag": status.content_etag,
             "last_backup_at_unix": status.last_backup_at_unix,
@@ -3687,15 +4156,131 @@ async fn handle_backup_status(
     )
 }
 
-async fn handle_backup_recovery_key(state: &Arc<CompanionState>) -> HttpResponse {
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryKeyRequest {
+    #[serde(default)]
+    rotate: bool,
+    #[serde(default)]
+    current_recovery_key: Option<String>,
+}
+
+async fn handle_backup_recovery_key(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+) -> HttpResponse {
+    let parsed: RecoveryKeyRequest = if req.body.is_empty() {
+        RecoveryKeyRequest::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+            }
+        }
+    };
     let state_dir = state.config.state_dir.clone();
-    match tokio::task::spawn_blocking(move || backup::ensure_recovery_key(&state_dir)).await {
-        Ok(Ok(recovery_key)) => HttpResponse::json("200 OK", json!({ "recovery_key": recovery_key })),
+    if parsed.rotate {
+        let Some(current) = parsed
+            .current_recovery_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(str::to_string)
+        else {
+            return HttpResponse::json(
+                "403 Forbidden",
+                json!({
+                    "error": "current_recovery_key is required to rotate the recovery key",
+                }),
+            );
+        };
+        return match tokio::task::spawn_blocking(move || {
+            backup::rotate_recovery_key_verified(&state_dir, &current)
+        })
+        .await
+        {
+            Ok(Ok(recovery_key)) => HttpResponse::json(
+                "200 OK",
+                json!({
+                    "recovery_key": recovery_key,
+                    "one_time_reveal": true,
+                    "rotated": true,
+                }),
+            ),
+            Ok(Err(RotateRecoveryKeyError::InvalidCurrentKey)) => HttpResponse::json(
+                "403 Forbidden",
+                json!({ "error": "current recovery key did not match" }),
+            ),
+            Ok(Err(RotateRecoveryKeyError::NotInitialized)) => HttpResponse::json(
+                "409 Conflict",
+                json!({ "error": "recovery key is not initialized yet" }),
+            ),
+            Ok(Err(RotateRecoveryKeyError::Internal(e))) => {
+                HttpResponse::json("500 Internal Server Error", json!({ "error": e }))
+            }
+            Err(e) => HttpResponse::json(
+                "500 Internal Server Error",
+                json!({ "error": format!("recovery key worker: {e}") }),
+            ),
+        };
+    }
+
+    match tokio::task::spawn_blocking(move || backup::reveal_recovery_key_once(&state_dir)).await {
+        Ok(Ok(RecoveryKeyReveal::Revealed(recovery_key))) => HttpResponse::json(
+            "200 OK",
+            json!({
+                "recovery_key": recovery_key,
+                "one_time_reveal": true,
+                "rotated": false,
+            }),
+        ),
+        Ok(Ok(RecoveryKeyReveal::AlreadyRevealed { locked })) => {
+            let msg = if locked {
+                "Recovery key is locked after unpair-all. Provide your saved current recovery key to rotate, or run 'quackctl backup keygen' locally on the display."
+            } else {
+                "Recovery key was already shown once. Provide the current recovery key to rotate, or run 'quackctl backup keygen' locally on the display."
+            };
+            HttpResponse::json(
+                "409 Conflict",
+                json!({
+                    "error": msg,
+                    "already_revealed": true,
+                    "locked": locked,
+                }),
+            )
+        }
         Ok(Err(e)) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
         Err(e) => HttpResponse::json(
             "500 Internal Server Error",
             json!({ "error": format!("recovery key worker: {e}") }),
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairDeviceRoleRequest {
+    id: String,
+    role: DeviceRole,
+}
+
+fn handle_pair_device_role(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<PairDeviceRoleRequest>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
+    };
+    let id = payload.id.trim();
+    if id.is_empty() {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing id" }));
+    }
+    match state.set_device_role(id, payload.role) {
+        Ok(Ok(Some(device))) => {
+            state.mark_ui_dirty();
+            HttpResponse::json("200 OK", json!({ "updated": true, "device": device }))
+        }
+        Ok(Ok(None)) => HttpResponse::json("404 Not Found", json!({ "error": "device not found" })),
+        Ok(Err(msg)) => HttpResponse::json("409 Conflict", json!({ "error": msg })),
+        Err(e) => HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
     }
 }
 
@@ -3722,6 +4307,12 @@ async fn handle_backup_pull_token(
 }
 
 async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Ok(_backup_permit) = state.backup_op_sem.try_acquire() else {
+        return HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "backup operation already in progress" }),
+        );
+    };
     if req.body.is_empty() {
         return HttpResponse::json("400 Bad Request", json!({ "error": "empty backup archive" }));
     }
@@ -3778,9 +4369,14 @@ async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest)
 }
 
 fn extract_bearer_token(headers: &[(String, String)]) -> Option<String> {
-    let (_, auth) = headers.iter().find(|(k, _)| k == "authorization")?;
+    let mut auth_iter = headers.iter().filter(|(k, _)| k == "authorization");
+    let (_, auth) = auth_iter.next()?;
+    if auth_iter.next().is_some() {
+        return None;
+    }
     let trimmed = auth.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
         let tok = trimmed[7..].trim();
         if !tok.is_empty() {
             return Some(tok.to_string());
@@ -5572,7 +6168,7 @@ mod tests {
             .unwrap();
         }
 
-        // Fetch recovery key.
+        // Fetch recovery key once (one-time HTTP reveal).
         let key_resp = client
             .post(format!("{base}/api/backup/recovery-key"))
             .header("Authorization", &auth_hdr)
@@ -5588,8 +6184,32 @@ mod tests {
             Some("no-store")
         );
         let key_json: Value = key_resp.json().await.unwrap();
+        assert_eq!(key_json["one_time_reveal"], true);
+        assert_eq!(key_json["rotated"], false);
         let recovery_key = key_json["recovery_key"].as_str().unwrap().to_string();
         assert!(!recovery_key.is_empty());
+
+        // Second reveal over HTTP MUST fail closed with 409 Conflict.
+        let second_reveal = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second_reveal.status().as_u16(), 409);
+        let second_json: Value = second_reveal.json().await.unwrap();
+        assert_eq!(second_json["already_revealed"], true);
+        assert_eq!(second_json["locked"], false);
+
+        // Blind or mismatched rotation MUST fail closed with 403 Forbidden.
+        let bad_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "rotate": true, "current_recovery_key": "wrong-key" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_rotate.status().as_u16(), 403);
 
         // Download encrypted backup as paired session.
         let dl = client
@@ -5614,6 +6234,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["recovery_key_initialized"], true);
+        assert_eq!(status["recovery_key_revealed"], true);
+        assert_eq!(status["recovery_key_locked"], false);
         assert!(status["tracked_files"].as_u64().unwrap() >= 1);
         assert!(!status["content_etag"].as_str().unwrap().is_empty());
 
@@ -6363,7 +6985,30 @@ mod tests {
             .unwrap();
         assert_eq!(blocked.status().as_u16(), 409);
 
-        // Revoke device A via HTTP DELETE /api/pair/devices?id=...
+        // Device A is Owner (first paired); Device B is Member (second paired).
+        assert_eq!(devices[0].role, DeviceRole::Owner);
+        assert_eq!(devices[1].role, DeviceRole::Member);
+        let device_b_id = devices[1].id.clone();
+
+        // Member B cannot revoke Owner A until promoted to Owner.
+        let denied_revoke = client
+            .delete(format!("{base}/api/pair/devices?id={device_a_id}"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_revoke.status().as_u16(), 403);
+
+        // Owner A promotes Device B to Owner, then Device B revokes Device A via HTTP DELETE.
+        let promote = client
+            .post(format!("{base}/api/pair/devices/role"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "id": device_b_id, "role": "owner" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(promote.status().as_u16(), 200);
+
         let revoke = client
             .delete(format!("{base}/api/pair/devices?id={device_a_id}"))
             .bearer_auth(&token_b)
@@ -6635,6 +7280,581 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth_tool.status().as_u16(), 401);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn resolve_provider_api_key_prefers_saved_ai_auth_and_trims() {
+        let dir = tempdir().unwrap();
+        let saved_key = ["companion", "gemini", "key", "4242"].join("-");
+        let mut auth = PersistedAiAuth::default();
+        auth.providers.insert(
+            "gemini".to_string(),
+            StoredAuthCredential {
+                credential: format!("  {saved_key}  "),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_000,
+            },
+        );
+        let auth_path = dir.path().join("ai-auth.json");
+        save_ai_auth(&auth_path, &auth).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let resolved = resolve_provider_api_key(
+            dir.path(),
+            "gemini",
+            "QUACK_TEST_UNSET_PROVIDER_KEY_SAVED",
+        );
+        assert_eq!(resolved.as_deref(), Some(saved_key.as_str()));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_falls_back_to_env_when_not_saved() {
+        let dir = tempdir().unwrap();
+        let env_key = ["env", "gemini", "fallback", "7777"].join("-");
+        let env_var = "QUACK_TEST_RESOLVE_PROVIDER_API_KEY_FALLBACK";
+        // SAFETY: dedicated test-only environment variable name not shared with other tests.
+        unsafe {
+            std::env::set_var(env_var, format!("  {env_key}  "));
+        }
+        let resolved = resolve_provider_api_key(dir.path(), "gemini", env_var);
+        // SAFETY: restore dedicated test-only environment variable.
+        unsafe {
+            std::env::remove_var(env_var);
+        }
+        assert_eq!(resolved.as_deref(), Some(env_key.as_str()));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_saved_overrides_env() {
+        let dir = tempdir().unwrap();
+        let saved_key = ["saved", "override", "key", "1111"].join("-");
+        let env_key = ["env", "shadowed", "key", "2222"].join("-");
+        let mut auth = PersistedAiAuth::default();
+        auth.providers.insert(
+            "gemini".to_string(),
+            StoredAuthCredential {
+                credential: saved_key.clone(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_001,
+            },
+        );
+        save_ai_auth(&dir.path().join("ai-auth.json"), &auth).unwrap();
+
+        let resolved = resolve_provider_api_key_with_env(
+            dir.path(),
+            "gemini",
+            "GEMINI_API_KEY",
+            |_| Some(env_key.clone()),
+        );
+        assert_eq!(resolved.as_deref(), Some(saved_key.as_str()));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_returns_none_when_missing_empty_or_control_chars() {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            resolve_provider_api_key(
+                dir.path(),
+                "gemini",
+                "QUACK_TEST_UNSET_PROVIDER_KEY_MISSING",
+            ),
+            None
+        );
+
+        // Whitespace-only or control-char saved credentials are ignored (falling back to env).
+        let mut auth = PersistedAiAuth::default();
+        auth.providers.insert(
+            "gemini".to_string(),
+            StoredAuthCredential {
+                credential: "   ".to_string(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_002,
+            },
+        );
+        auth.providers.insert(
+            "openai".to_string(),
+            StoredAuthCredential {
+                credential: "bad\ncred".to_string(),
+                refresh_token: None,
+                source: "saved".to_string(),
+                updated_at: 1_700_000_002,
+            },
+        );
+        save_ai_auth(&dir.path().join("ai-auth.json"), &auth).unwrap();
+
+        assert_eq!(
+            resolve_provider_api_key_with_env(dir.path(), "gemini", "GEMINI_API_KEY", |_| {
+                Some("   ".to_string())
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_provider_api_key_with_env(dir.path(), "openai", "OPENAI_API_KEY", |_| {
+                Some("bad\r\nenv".to_string())
+            }),
+            None
+        );
+        let fallback_key = ["clean", "env", "key", "3333"].join("-");
+        assert_eq!(
+            resolve_provider_api_key_with_env(dir.path(), "gemini", "GEMINI_API_KEY", |_| {
+                Some(fallback_key.clone())
+            }),
+            Some(fallback_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn bearer_token_utf8_and_duplicate_header_rejected_without_panic() {
+        let headers_utf8 = vec![("authorization".to_string(), "aaaaaaé".to_string())];
+        assert_eq!(extract_bearer_token(&headers_utf8), None);
+
+        let headers_dup = vec![
+            ("authorization".to_string(), "Bearer tok1".to_string()),
+            ("authorization".to_string(), "Bearer tok2".to_string()),
+        ];
+        assert_eq!(extract_bearer_token(&headers_dup), None);
+
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let addr = handle.local_addr();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let raw_req = format!(
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: aaaaaaé\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+            .await
+            .expect("HTTP response should arrive quickly")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected 401 Unauthorized, got: {resp_str}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_backup_restore_rejects_before_reading_body() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let addr = handle.local_addr();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        // Declare a 64 MiB Content-Length with ZERO body bytes sent and no auth token.
+        let raw_req = format!(
+            "POST /api/backup/restore HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 67108864\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+            .await
+            .expect("unauthenticated backup restore must fail immediately without waiting for body")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "expected immediate 401 Unauthorized, got: {resp_str}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn malicious_photo_manifest_filename_cannot_delete_outside_album_dir() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let tok = pair_via_qr(&handle, &client).await;
+        let auth_hdr = bearer_header(&tok);
+
+        let photos_root = dir.path().join("companion_state/companion-photos");
+        let album_dir = photos_root.join("family");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let sentinel = dir.path().join("companion_state/sentinel.txt");
+        std::fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let malicious_manifest = json!({
+            "album_id": "companion_family",
+            "slug": "family",
+            "assets": [{
+                "asset_id": "evil-asset",
+                "filename": "../../sentinel.txt",
+                "sha256": "a".repeat(64),
+                "uploaded_at": 1_700_000_000u64,
+            }]
+        });
+        std::fs::write(
+            album_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&malicious_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let del_resp = client
+            .delete(format!("{base}/api/photos/upload?album=family&asset_id=evil-asset"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status().as_u16(), 200);
+        assert!(
+            sentinel.exists(),
+            "sentinel.txt outside album_dir must NOT be deleted by malicious manifest entry"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn member_device_is_blocked_from_owner_routes_and_can_only_self_unpair() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let owner_tok = pair_via_qr(&handle, &client).await;
+        let member_tok = pair_via_qr(&handle, &client).await;
+        let devices = handle.state.paired_device_summaries();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].role, DeviceRole::Owner);
+        assert_eq!(devices[1].role, DeviceRole::Member);
+        let owner_id = devices[0].id.clone();
+        let member_id = devices[1].id.clone();
+
+        // /api/state exposes current_device.role for both devices.
+        let owner_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(owner_state["current_device"]["role"], "owner");
+        assert_eq!(owner_state["current_device"]["id"], owner_id);
+
+        let member_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(member_state["current_device"]["role"], "member");
+        assert_eq!(member_state["current_device"]["id"], member_id);
+
+        // Mint a scoped pull token as Owner to prove pull-token auth still works on /api/backup/latest.
+        let pull_resp: Value = client
+            .post(format!("{base}/api/backup/pull-token"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pull_tok = pull_resp["pull_token"].as_str().unwrap().to_string();
+
+        // Member MUST receive 403 Forbidden on every Owner-only route.
+        for (method, path, body) in [
+            ("GET", "/api/backup/status", None),
+            ("GET", "/api/backup/latest", None),
+            ("POST", "/api/backup/recovery-key", Some(json!({}))),
+            ("POST", "/api/backup/pull-token", Some(json!({}))),
+            ("GET", "/api/auth/status", None),
+            ("POST", "/api/auth/provider", Some(json!({ "provider": "openai", "api_key": "x" }))),
+            ("POST", "/api/link/invite", Some(json!({ "scope": "extended_family" }))),
+            ("POST", "/api/link/join", Some(json!({ "invite": "invalid" }))),
+            ("DELETE", "/api/link/peer?id=nope", None),
+            ("POST", "/api/pair/devices/role", Some(json!({ "id": member_id, "role": "owner" }))),
+            ("POST", "/api/tool", Some(json!({ "tool": "link.create_invite", "args": {} }))),
+            ("POST", "/api/voice-memory", Some(json!({ "action": "erase" }))),
+        ] {
+            let url = format!("{base}{path}");
+            let mut req = match method {
+                "GET" => client.get(&url),
+                "POST" => client.post(&url),
+                "DELETE" => client.delete(&url),
+                _ => unreachable!(),
+            }
+            .bearer_auth(&member_tok);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                403,
+                "Member must be rejected with 403 on {method} {path}"
+            );
+        }
+
+        // Pre-body gate: Member posting a huge /api/backup/restore gets immediate 403 without sending body.
+        let mut raw = tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap();
+        let req_head = format!(
+            "POST /api/backup/restore HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {member_tok}\r\nContent-Length: 60000000\r\n\r\n",
+            handle.local_addr()
+        );
+        raw.write_all(req_head.as_bytes()).await.unwrap();
+        raw.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), raw.read_to_end(&mut raw_resp))
+            .await
+            .expect("Member /api/backup/restore must fail immediately pre-body")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw_resp).starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected immediate 403 Forbidden, got: {}",
+            String::from_utf8_lossy(&raw_resp)
+        );
+
+        // Scoped pull token still succeeds on GET /api/backup/latest.
+        let pull_dl = client
+            .get(format!("{base}/api/backup/latest"))
+            .bearer_auth(&pull_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pull_dl.status().as_u16(), 200);
+
+        // Member retains day-to-day household controls (e.g. settings.get).
+        let daily_tool = client
+            .post(format!("{base}/api/tool"))
+            .bearer_auth(&member_tok)
+            .json(&json!({ "tool": "settings.get", "args": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(daily_tool.status().as_u16(), 200);
+
+        // Owner cannot demote or remove the last remaining Owner while a Member exists.
+        let demote_last = client
+            .post(format!("{base}/api/pair/devices/role"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "id": owner_id, "role": "member" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(demote_last.status().as_u16(), 409);
+
+        let remove_last_owner = client
+            .delete(format!("{base}/api/pair/devices?id={owner_id}"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove_last_owner.status().as_u16(), 409);
+
+        // Member cannot unpair Owner, but CAN self-unpair.
+        let remove_owner = client
+            .delete(format!("{base}/api/pair/devices?id={owner_id}"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove_owner.status().as_u16(), 403);
+
+        let self_unpair = client
+            .delete(format!("{base}/api/pair/devices?id={member_id}"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_unpair.status().as_u16(), 200);
+        let self_json: Value = self_unpair.json().await.unwrap();
+        assert_eq!(self_json["revoked"], true);
+        assert_eq!(self_json["pull_token_configured"], true);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn unpair_all_locks_recovery_key_and_revokes_pull_token_against_re_paired_thief() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Owner pairs, saves AI credentials and mints a pull token, but NEVER clicks Reveal Key.
+        let owner_tok = pair_via_qr(&handle, &client).await;
+        let secret_val = ["theft", "guard", "1357", "mnop"].join("-");
+        let save = client
+            .post(format!("{base}/api/auth/provider"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "provider": "openai", "api_key": secret_val }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save.status().as_u16(), 200);
+        let pull_json: Value = client
+            .post(format!("{base}/api/backup/pull-token"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pull_tok = pull_json["pull_token"].as_str().unwrap().to_string();
+
+        // Thief taps "Unpair All" on a stolen unit.
+        assert_eq!(handle.revoke_all_devices().unwrap(), 1);
+
+        // Old pull token is immediately dead.
+        let dead_pull = client
+            .get(format!("{base}/api/backup/latest"))
+            .bearer_auth(&pull_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dead_pull.status().as_u16(), 401);
+
+        // Thief pairs their phone onto the empty session list (becomes first Owner).
+        let thief_tok = pair_via_qr(&handle, &client).await;
+
+        // Status reports recovery_key_locked=true, recovery_key_revealed=true, pull_token_configured=false.
+        let status: Value = client
+            .get(format!("{base}/api/backup/status"))
+            .bearer_auth(&thief_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["recovery_key_initialized"], true);
+        assert_eq!(status["recovery_key_revealed"], true);
+        assert_eq!(status["recovery_key_locked"], true);
+        assert_eq!(status["pull_token_configured"], false);
+
+        // Thief CANNOT reveal the recovery key (409 locked) and CANNOT blindly rotate it (403).
+        let reveal_attempt = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reveal_attempt.status().as_u16(), 409);
+        let reveal_json: Value = reveal_attempt.json().await.unwrap();
+        assert_eq!(reveal_json["locked"], true);
+
+        let blind_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .json(&json!({ "rotate": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blind_rotate.status().as_u16(), 403);
+
+        let wrong_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .json(&json!({ "rotate": true, "current_recovery_key": "not-the-key" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_rotate.status().as_u16(), 403);
+
+        // Legitimate owner who saved the recovery key on disk CAN still perform verified rotation.
+        let real_key =
+            backup::ensure_recovery_key(&dir.path().join("companion_state")).unwrap();
+        let verified_rotate = client
+            .post(format!("{base}/api/backup/recovery-key"))
+            .bearer_auth(&thief_tok)
+            .json(&json!({ "rotate": true, "current_recovery_key": real_key }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verified_rotate.status().as_u16(), 200);
+        let rot_json: Value = verified_rotate.json().await.unwrap();
+        assert_eq!(rot_json["rotated"], true);
+        assert_ne!(rot_json["recovery_key"].as_str().unwrap(), real_key);
+
+        // Legacy companion-sessions.json without a "role" field defaults cleanly to Owner.
+        let legacy_json = json!({
+            "sessions": [{
+                "id": "legacy01",
+                "token_sha256": "a".repeat(64),
+                "device_name": "Legacy Phone",
+                "client_kind": "web",
+                "paired_at": 1_700_000_000u64,
+                "last_seen_at": 1_700_000_000u64
+            }]
+        });
+        let parsed: PersistedSessions = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.sessions[0].role, DeviceRole::Owner);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tap_pair_request_rate_limit_and_deny_lockout() {
+        let dir = tempdir().unwrap();
+        let (_rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // 3 tap-pair requests succeed; denying each records a failure against requester_ip.
+        for idx in 0..3 {
+            let resp = client
+                .post(format!("{base}/api/pair/request"))
+                .json(&json!({ "device_name": format!("Spammer {idx}") }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let body: Value = resp.json().await.unwrap();
+            let req_id = body["request_id"].as_str().unwrap();
+            assert!(handle.deny_pending(req_id).unwrap());
+        }
+
+        // 4th tap-pair request within the 60s window MUST be rate-limited (429).
+        let fourth = client
+            .post(format!("{base}/api/pair/request"))
+            .json(&json!({ "device_name": "Spammer 3" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fourth.status().as_u16(), 429);
+
+        // 2 more failures push the 3 denied tap-requests over MAX_PAIR_FAILURES_PER_WINDOW (5),
+        // locking out the peer IP on /api/pair/claim as well.
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        handle.state.record_pair_failure(peer_ip);
+        handle.state.record_pair_failure(peer_ip);
+        assert!(handle.state.is_pair_rate_limited(peer_ip));
+
+        let blocked_claim = client
+            .post(format!("{base}/api/pair/claim"))
+            .json(&json!({ "code": "anything" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_claim.status().as_u16(), 429);
 
         handle.shutdown();
     }

@@ -29,6 +29,50 @@ pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token"
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
 pub const YOUTUBE_TV_URL: &str = "https://www.youtube.com/tv";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
+
+fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn sanitize_youtube_thumb_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+async fn read_bounded_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Value, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("{label} response exceeds {max_bytes} byte cap"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{label} body error: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} response exceeds {max_bytes} byte cap"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("{label} JSON decode: {e}"))
+}
 
 /// Off-the-shelf Linux TV viewer backend reused by Quack (no custom video player).
 /// - `WpeTv`: reuses Alfred's existing WPE WebKit viewer (`crates/quack/src/ui/webview/`)
@@ -88,11 +132,11 @@ impl Default for FixtureYouTubeProvider {
                     thumb_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into(),
                 },
                 YouTubeVideo {
-                    video_id: "qkDuckSong01".into(),
+                    video_id: "qkDuckSng01".into(),
                     title: "Five Little Ducks — Kids Sing-Along".into(),
                     channel: "Little Pond Music".into(),
                     duration_secs: 185,
-                    thumb_url: "https://i.ytimg.com/vi/qkDuckSong01/hqdefault.jpg".into(),
+                    thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
                 },
                 YouTubeVideo {
                     video_id: "qkLullaby02".into(),
@@ -184,6 +228,7 @@ impl HttpInvidiousProvider {
         ensure_rustls_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(timeout.unwrap_or(DEFAULT_YOUTUBE_HTTP_TIMEOUT))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("init invidious client: {e}"))?;
         Ok(Self { base_url, client })
@@ -205,13 +250,13 @@ impl YouTubeCatalogProvider for HttpInvidiousProvider {
         if !resp.status().is_success() {
             return Err(format!("invidious search HTTP {}", resp.status()));
         }
-        let items: Vec<Value> = resp
-            .json()
-            .await
-            .map_err(|e| format!("invidious search JSON decode: {e}"))?;
+        let val = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "invidious search").await?;
+        let items = val
+            .as_array()
+            .ok_or_else(|| "invidious search JSON decode: expected array".to_string())?;
         let mut out = Vec::with_capacity(items.len().min(limit));
         for item in items {
-            if let Some(video) = parse_invidious_video(&item) {
+            if let Some(video) = parse_invidious_video(item) {
                 out.push(video);
                 if out.len() >= limit {
                     break;
@@ -223,11 +268,7 @@ impl YouTubeCatalogProvider for HttpInvidiousProvider {
 
     async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
         let clean = video_id.trim();
-        if clean.is_empty()
-            || !clean
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !is_valid_youtube_video_id(clean) {
             return Err(format!("invalid video_id '{clean}'"));
         }
         let url = format!("{}/api/v1/videos/{}", self.base_url, clean);
@@ -243,17 +284,14 @@ impl YouTubeCatalogProvider for HttpInvidiousProvider {
         if !resp.status().is_success() {
             return Err(format!("invidious video HTTP {}", resp.status()));
         }
-        let item: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("invidious video JSON decode: {e}"))?;
+        let item = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "invidious video").await?;
         Ok(parse_invidious_video(&item))
     }
 }
 
 fn parse_invidious_video(item: &Value) -> Option<YouTubeVideo> {
     let video_id = item.get("videoId")?.as_str()?.trim().to_string();
-    if video_id.is_empty() {
+    if !is_valid_youtube_video_id(&video_id) {
         return None;
     }
     let title = sanitize_text(
@@ -270,6 +308,7 @@ fn parse_invidious_video(item: &Value) -> Option<YouTubeVideo> {
         .unwrap_or(0);
 
     let thumb_url = pick_16_9_thumbnail(item)
+        .and_then(|u| sanitize_youtube_thumb_url(&u))
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
 
     Some(YouTubeVideo {
@@ -286,7 +325,11 @@ fn pick_16_9_thumbnail(item: &Value) -> Option<String> {
     // Prefer a 16:9 (or medium/high) thumbnail URL.
     let mut best: Option<(u64, String)> = None;
     for t in thumbs {
-        let Some(url) = t.get("url").and_then(Value::as_str) else {
+        let Some(url) = t
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(sanitize_youtube_thumb_url)
+        else {
             continue;
         };
         let w = t.get("width").and_then(Value::as_u64).unwrap_or(0);
@@ -294,7 +337,7 @@ fn pick_16_9_thumbnail(item: &Value) -> Option<String> {
         let is_16_9 = w > 0 && h > 0 && ((w as f64 / h as f64) - (16.0 / 9.0)).abs() < 0.12;
         let score = if is_16_9 { 10_000 + w } else { w };
         if best.as_ref().is_none_or(|(b, _)| score > *b) {
-            best = Some((score, url.to_string()));
+            best = Some((score, url));
         }
     }
     best.map(|(_, u)| u)
@@ -464,6 +507,7 @@ impl YouTubeService {
             .unwrap_or(DEFAULT_YOUTUBE_HTTP_TIMEOUT);
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("init youtube http client: {e}"))?;
         let mut initial_pb = YouTubePlaybackState::default();
@@ -589,10 +633,7 @@ impl YouTubeService {
         if !resp.status().is_success() {
             return Err(format!("device_code HTTP {}", resp.status()));
         }
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("device_code JSON decode: {e}"))?;
+        let v = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "device_code").await?;
         let device_code = v
             .get("device_code")
             .and_then(Value::as_str)
@@ -702,10 +743,7 @@ impl YouTubeService {
             .map_err(|e| format!("device token poll HTTP error: {e}"))?;
 
         let status = resp.status();
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("device token JSON decode: {e}"))?;
+        let v = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "device token").await?;
 
         Ok((status, v))
     }
@@ -752,12 +790,19 @@ impl YouTubeService {
             return Err("youtube.play requires video_id or query".into());
         };
 
+        let video_id = video.video_id.trim().to_string();
+        if !is_valid_youtube_video_id(&video_id) {
+            return Err(format!("invalid YouTube video_id '{video_id}'"));
+        }
+        let thumb_url = sanitize_youtube_thumb_url(&video.thumb_url)
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+
         let viewer_url = match self.viewer_backend {
             YouTubeViewerBackend::WpeTv | YouTubeViewerBackend::CatTube => {
-                format!("{YOUTUBE_TV_URL}#/watch?v={}", video.video_id)
+                format!("{YOUTUBE_TV_URL}#/watch?v={video_id}")
             }
             YouTubeViewerBackend::MpvYtDlp => {
-                format!("https://www.youtube.com/watch?v={}", video.video_id)
+                format!("https://www.youtube.com/watch?v={video_id}")
             }
         };
         let mut pb = self.playback.lock().unwrap();
@@ -765,12 +810,12 @@ impl YouTubeService {
             status: YouTubeStatus::Playing,
             viewer_backend: self.viewer_backend,
             viewer_url: Some(viewer_url),
-            video_id: Some(video.video_id),
+            video_id: Some(video_id),
             title: Some(video.title),
             channel: Some(video.channel),
             duration_secs: video.duration_secs,
             position_secs: 0,
-            thumb_url: Some(video.thumb_url),
+            thumb_url: Some(thumb_url),
         };
         Ok(pb.clone())
     }
@@ -1019,5 +1064,35 @@ mod tests {
         assert!(yt.stop());
         assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
         assert!(!yt.stop());
+    }
+
+    #[test]
+    fn invidious_video_validates_11_char_id_and_https_thumbnail() {
+        assert!(is_valid_youtube_video_id("dQw4w9WgXcQ"));
+        assert!(!is_valid_youtube_video_id("short"));
+        assert!(!is_valid_youtube_video_id("too_long_123"));
+        assert!(!is_valid_youtube_video_id("bad/../id12"));
+
+        assert!(parse_invidious_video(&serde_json::json!({
+            "videoId": "bad/../id12",
+            "title": "Evil",
+            "author": "A"
+        }))
+        .is_none());
+
+        let parsed = parse_invidious_video(&serde_json::json!({
+            "videoId": "dQw4w9WgXcQ",
+            "title": "Valid",
+            "author": "Quack",
+            "videoThumbnails": [
+                { "url": "http://127.0.0.1/evil.jpg", "width": 1280, "height": 720 },
+                { "url": "https://img.example/good\n.jpg", "width": 1280, "height": 720 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.thumb_url,
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        );
     }
 }

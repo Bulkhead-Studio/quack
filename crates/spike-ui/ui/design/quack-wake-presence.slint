@@ -242,8 +242,41 @@ export component QuackWakeWordsPage inherits Rectangle {
         }
     }
 
+    // Calm empty state when no wake words are enrolled yet (zero legacy third-party defaults).
+    if root.items.length == 0: Rectangle {
+        x: root.pad-x;
+        y: root.toast != "" ? 148px : 116px;
+        width: parent.width - root.pad-x * 2;
+        height: 156px;
+        border-radius: 18px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 8px;
+            alignment: center;
+
+            Text {
+                text: "No wake words set up";
+                font-size: 22px;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Tap + Record New to enroll your own wake phrase, or tap Talk anytime.";
+                font-size: 16px;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
     // Scrollable fluid 2-column (landscape) / 1-column (portrait) wake-word card grid.
-    wake-flick := Flickable {
+    if root.items.length > 0: wake-flick := Flickable {
         x: root.pad-x;
         y: root.toast != "" ? 132px : 100px;
         width: parent.width - root.pad-x * 2;

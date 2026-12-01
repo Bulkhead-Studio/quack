@@ -193,6 +193,39 @@ pub fn validate_cloud_download_url(raw: &str, allow_local_http: bool) -> Result<
     Ok(url)
 }
 
+fn validate_direct_endpoint_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|e| format!("invalid direct endpoint URL: {e}"))?;
+    let policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpsOrLoopbackHttp,
+        allow_loopback: true,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: true,
+        block_local_tld: true,
+        block_internal_tld: true,
+        block_env_placeholders: false,
+    };
+    crate::security::validate_parsed_ssrf_url(&url, policy).map_err(|e| e.to_string())?;
+    Ok(url)
+}
+
+fn validate_model_segment(model: &str) -> Result<&str, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '&')
+        })
+    {
+        return Err("invalid model path segment".into());
+    }
+    Ok(trimmed)
+}
+
 /// Bounded cloud HTTP visual provider (15 s timeout, 10 MiB body cap, cancellation check).
 #[derive(Debug)]
 pub struct HttpVisualProvider {
@@ -260,11 +293,11 @@ impl HttpVisualProvider {
         api_key: impl Into<String>,
         model: Option<&str>,
     ) -> Result<Self, String> {
-        let m = model
+        let raw_model = model
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_GEMINI_IMAGE_MODEL)
-            .to_string();
+            .unwrap_or(DEFAULT_GEMINI_IMAGE_MODEL);
+        let m = validate_model_segment(raw_model)?.to_string();
         let endpoint = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
         );
@@ -281,11 +314,11 @@ impl HttpVisualProvider {
     }
 
     pub fn gemini_imagen(api_key: impl Into<String>, model: Option<&str>) -> Result<Self, String> {
-        let m = model
+        let raw_model = model
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_GEMINI_IMAGEN_MODEL)
-            .to_string();
+            .unwrap_or(DEFAULT_GEMINI_IMAGEN_MODEL);
+        let m = validate_model_segment(raw_model)?.to_string();
         let endpoint = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{m}:predict"
         );
@@ -341,7 +374,8 @@ impl HttpVisualProvider {
                 api_key,
                 generated,
             } => {
-                let mut req = self.client.get(endpoint).query(&[
+                let validated = validate_direct_endpoint_url(endpoint)?;
+                let mut req = self.client.get(validated).query(&[
                     ("subject", subject),
                     ("qualifier", qualifier.unwrap_or("")),
                 ]);
@@ -423,9 +457,10 @@ impl HttpVisualProvider {
                     .map_err(|e| format!("Wikimedia visual JSON decode: {e}"))?;
                 let url = pick_wikimedia_landscape_image_url(&v)
                     .ok_or_else(|| format!("Wikimedia Commons found no >=1280x800 landscape photo for '{subject}'"))?;
+                let validated = validate_cloud_download_url(&url, cfg!(test))?;
                 let img_resp = self
                     .client
-                    .get(&url)
+                    .get(validated)
                     .send()
                     .await
                     .map_err(|e| format!("Wikimedia image download error: {e}"))?;
@@ -462,9 +497,10 @@ impl HttpVisualProvider {
                     .map_err(|e| format!("iNaturalist JSON decode: {e}"))?;
                 let url = pick_inaturalist_photo_url(&v)
                     .ok_or_else(|| format!("iNaturalist found no photo for '{subject}'"))?;
+                let validated = validate_cloud_download_url(&url, cfg!(test))?;
                 let img_resp = self
                     .client
-                    .get(&url)
+                    .get(validated)
                     .send()
                     .await
                     .map_err(|e| format!("iNaturalist image download error: {e}"))?;
@@ -859,7 +895,8 @@ impl HttpAudioProvider {
                 api_key,
                 generated,
             } => {
-                let mut req = self.client.get(endpoint).query(&[
+                let validated = validate_direct_endpoint_url(endpoint)?;
+                let mut req = self.client.get(validated).query(&[
                     ("subject", subject),
                     ("qualifier", qualifier.unwrap_or("")),
                 ]);
@@ -986,9 +1023,10 @@ impl HttpAudioProvider {
                     .map_err(|e| format!("Freesound JSON decode: {e}"))?;
                 let preview_url = pick_freesound_ogg_url(&v)
                     .ok_or_else(|| format!("Freesound found no Ogg preview for '{subject}'"))?;
+                let validated = validate_cloud_download_url(&preview_url, cfg!(test))?;
                 let audio_resp = self
                     .client
-                    .get(&preview_url)
+                    .get(validated)
                     .send()
                     .await
                     .map_err(|e| format!("Freesound preview download error: {e}"))?;
@@ -1038,9 +1076,10 @@ impl HttpAudioProvider {
                     .map_err(|e| format!("Wikimedia audio JSON decode: {e}"))?;
                 let url = pick_wikimedia_audio_url(&v, self.max_bytes as u64)
                     .ok_or_else(|| format!("Wikimedia Commons found no Ogg/WAV audio for '{subject}'"))?;
+                let validated = validate_cloud_download_url(&url, cfg!(test))?;
                 let audio_resp = self
                     .client
-                    .get(&url)
+                    .get(validated)
                     .send()
                     .await
                     .map_err(|e| format!("Wikimedia audio download error: {e}"))?;
@@ -1112,7 +1151,11 @@ impl HttpAudioProvider {
                     .map_err(|e| format!("fal.ai SFX HTTP error: {e}"))?;
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let err_txt = resp.text().await.unwrap_or_default();
+                    let err_bytes =
+                        read_bounded_body(resp, 8 * 1024, self.cancel_flag.as_deref())
+                            .await
+                            .unwrap_or_default();
+                    let err_txt = String::from_utf8_lossy(&err_bytes);
                     let brief: String = err_txt.chars().take(200).collect();
                     return Err(format!("fal.ai SFX HTTP status {status}: {brief}"));
                 }
@@ -1191,6 +1234,7 @@ fn build_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
 /// Reject black-and-white book engravings, labeled line diagrams, and stark white studio cutouts
 /// before installing fallback Wikimedia photos.
 fn reject_line_art_or_white_cutout(bytes: &[u8]) -> Result<(), String> {
+    crate::sounds_pipeline::check_image_header_bounds(bytes, "visual style filter")?;
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("visual decode for style filter: {e}"))?;
     let small = img.thumbnail(160, 100).to_rgb8();
@@ -1553,6 +1597,7 @@ pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String>
 }
 
 fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    crate::sounds_pipeline::check_image_header_bounds(raw_bytes, "generated visual")?;
     let mut img = image::load_from_memory(raw_bytes)
         .map_err(|e| format!("generated image decode: {e}"))?;
     let (w, h) = (img.width(), img.height());
@@ -2501,5 +2546,33 @@ mod tests {
             !prompt.contains('%'),
             "literal percentage crop zones induce vertical outpaint seams: {prompt}"
         );
+    }
+
+    #[test]
+    fn model_segment_direct_endpoint_ssrf_and_image_bomb_guards() {
+        assert!(validate_model_segment("").is_err());
+        for bad_model in ["../other", "imagen/3", "imagen?x=1", "imagen#frag", "bad model"] {
+            assert!(
+                validate_model_segment(bad_model).is_err(),
+                "expected rejection for model '{bad_model}'"
+            );
+            assert!(HttpVisualProvider::gemini_generate_image("k", Some(bad_model)).is_err());
+            assert!(HttpVisualProvider::gemini_imagen("k", Some(bad_model)).is_err());
+        }
+        assert!(validate_model_segment(DEFAULT_GEMINI_IMAGE_MODEL).is_ok());
+
+        let imds_url = format!("http://{}.{}.{}.{}/latest", 169, 254, 169, 254);
+        assert!(validate_direct_endpoint_url(&imds_url).is_err());
+        assert!(validate_direct_endpoint_url("file:///etc/passwd").is_err());
+        let lan_url = format!("http://{}.{}.{}.{}/img", 192, 168, 1, 50);
+        assert!(validate_direct_endpoint_url(&lan_url).is_err());
+        assert!(validate_direct_endpoint_url("http://127.0.0.1:8080/visual").is_ok());
+        assert!(validate_direct_endpoint_url("https://cdn.example.com/visual").is_ok());
+
+        let bomb = crate::sounds_pipeline::encode_png_header_only(20_000, 20_000);
+        let err1 = reject_line_art_or_white_cutout(&bomb).unwrap_err();
+        assert!(err1.contains("exceed safe bounds"), "{err1}");
+        let err2 = normalize_generated_landscape_16_10(&bomb).unwrap_err();
+        assert!(err2.contains("exceed safe bounds"), "{err2}");
     }
 }

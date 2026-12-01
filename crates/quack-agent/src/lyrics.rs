@@ -404,6 +404,24 @@ fn select_best_search_match(candidates: &[Value], query: &LyricsQuery<'_>) -> Op
     best.map(|(_, lyrics)| lyrics)
 }
 
+const MAX_LYRICS_JSON_BYTES: usize = 512 * 1024;
+
+async fn read_bounded_json(mut resp: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 async fn query_lrclib_search(
     client: &reqwest::Client,
     base: &str,
@@ -415,7 +433,7 @@ async fn query_lrclib_search(
     if !resp.status().is_success() {
         return None;
     }
-    let list = resp.json::<Value>().await.ok()?;
+    let list = read_bounded_json(resp, MAX_LYRICS_JSON_BYTES).await?;
     let candidates = list.as_array()?;
     select_best_search_match(candidates, query)
 }
@@ -462,6 +480,7 @@ pub async fn fetch_synced_lyrics_for(
     ensure_rustls_crypto_provider();
     let client = match reqwest::Client::builder()
         .timeout(DEFAULT_LYRICS_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("ProjectQuack/0.3 (LRCLIB client)")
         .build()
     {
@@ -490,7 +509,7 @@ pub async fn fetch_synced_lyrics_for(
     let get_url = format!("{base}/api/get");
     if let Ok(resp) = client.get(&get_url).query(&get_params).send().await
         && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
+        && let Some(v) = read_bounded_json(resp, MAX_LYRICS_JSON_BYTES).await
     {
         if v.get("instrumental").and_then(Value::as_bool).unwrap_or(false) {
             return Ok(None);

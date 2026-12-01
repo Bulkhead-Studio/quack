@@ -75,6 +75,9 @@ address are chosen on the device's screen at first start unless given here.
   --camera              install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack (default: on when /dev/media0 is present)
   --tailscale           install official Tailscale and enable tailscaled
   --no-tailscale        skip Tailscale setup (default)
+  --sound-packs-dir DIR install stock Sound Packs from DIR into /var/lib/quack/packs
+                        (default: bundled sound-packs/ or SOUND_PACKS_DIR when set)
+  --no-sound-packs-sync do not enable/start background stock Sound Packs sync service
   --keep-config         keep an existing configuration without asking (the default with --yes)
   --new-config          write a new configuration over an existing one (the old one is kept as *.prev)
   --yes, -y             do not ask whether to keep an existing configuration: keep it (also when
@@ -87,6 +90,8 @@ EOF
 }
 
 LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BTPROXY='' TAILSCALE=no REFLEXES=no CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
+SOUND_PACKS_DIR=${SOUND_PACKS_DIR:-}
+SOUND_PACKS_SYNC=yes
 _keep=''
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -106,6 +111,10 @@ while [ $# -gt 0 ]; do
     --no-camera) CAMERA=no ;;
     --tailscale) TAILSCALE=yes ;;
     --no-tailscale) TAILSCALE=no ;;
+    --sound-packs-dir) SOUND_PACKS_DIR=${2:?--sound-packs-dir needs a value}; shift ;;
+    --sound-packs-dir=*) SOUND_PACKS_DIR=${1#*=} ;;
+    --sound-packs-sync) SOUND_PACKS_SYNC=yes ;;
+    --no-sound-packs-sync) SOUND_PACKS_SYNC=no ;;
     --keep-config) CONFIG_MODE=keep ;;
     --new-config) CONFIG_MODE=new ;;
     --yes | -y) YES=1 ;;
@@ -164,11 +173,11 @@ fi
 # ---------------------------------------------------------------- uninstall
 if [ -n "$UNINSTALL" ]; then
     say "removing quack $(sed -n 's/^version=//p' "$PREFIX/VERSION" 2>/dev/null || echo '(unknown version)')"
-    for u in quack-web quack home-companion-web home-companion-brain home-companion; do
+    for u in quack-sound-packs quack-web quack home-companion-web home-companion-brain home-companion; do
         have_unit "$u.service" && run systemctl disable --now "$u.service"
     done
     have_unit home-companion-update.path && run systemctl disable --now home-companion-update.path
-    for f in "$UNITS/quack.service" "$UNITS/quack-web.service" "$UNITS/home-companion.service" "$UNITS/home-companion-web.service" "$UNITS/home-companion-brain.service" "$UNITS/home-companion-update.service" "$UNITS/home-companion-update.path" "$UDEV_RULE" /etc/udev/rules.d/99-home-companion-backlight.rules "$WEB_MESA_DROPIN" "$UNITS/home-companion-web.service.d/mesa-gmem.conf" "$BTPROXY_LIMITS_DROPIN" "$AVAHI_SERVICE"; do
+    for f in "$UNITS/quack.service" "$UNITS/quack-web.service" "$UNITS/quack-sound-packs.service" "$UNITS/home-companion.service" "$UNITS/home-companion-web.service" "$UNITS/home-companion-brain.service" "$UNITS/home-companion-update.service" "$UNITS/home-companion-update.path" "$UDEV_RULE" /etc/udev/rules.d/99-home-companion-backlight.rules "$WEB_MESA_DROPIN" "$UNITS/home-companion-web.service.d/mesa-gmem.conf" "$BTPROXY_LIMITS_DROPIN" "$AVAHI_SERVICE"; do
         [ -e "$f" ] || [ -L "$f" ] && run rm -f "$f"
     done
     for d in "$UNITS/quack.service.wants" "$UNITS/home-companion.service.wants"; do
@@ -182,6 +191,9 @@ if [ -n "$UNINSTALL" ]; then
     fi
     [ -d "$PREFIX" ] && run rm -rf "$PREFIX"
     [ -L /opt/home-companion ] && run rm -f /opt/home-companion
+    if [ -L /usr/local/bin/quackctl ] && [ "$(readlink /usr/local/bin/quackctl 2>/dev/null || true)" = "$PREFIX/quackctl" ]; then
+        run rm -f /usr/local/bin/quackctl
+    fi
     run systemctl daemon-reload
     run udevadm control --reload
     if [ -n "$PURGE" ]; then
@@ -208,7 +220,7 @@ say "quack $BUNDLE_VERSION"
 # in a subshell: os-release's variables (NAME, VERSION...) stay out of this script
 # shellcheck disable=SC1091
 OS=$(. /etc/os-release && echo "${ID:-}-${VERSION_ID:-} ${PRETTY_NAME:-unknown}")
-case "$OS" in debian-13\ *) ;; *) die "needs Debian 13 (trixie); this is ${OS#* }" ;; esac
+case "$OS" in debian-13\ *|quackos-*) ;; *) die "needs Debian 13 (trixie) or QuackOS; this is ${OS#* }" ;; esac
 [ -d /run/systemd/system ] || die "needs systemd"
 installed mesa-freedreno || die "mesa-freedreno is not installed: quack needs thinksmart-view-debian's Mesa (v0.3-rc3 or later)"
 note "Debian 13 arm64, mesa-freedreno $(pkg_version mesa-freedreno)"
@@ -423,6 +435,11 @@ tree() {
 say "files in $PREFIX"
 run install -d -m 0755 "$PREFIX" "$PREFIX/airplay"
 put "$HERE/opt/quack" "$PREFIX/quack" 0755
+if [ -x "$HERE/opt/quackctl" ]; then
+    put "$HERE/opt/quackctl" "$PREFIX/quackctl" 0755
+    run install -d -m 0755 /usr/local/bin
+    run ln -sfn "$PREFIX/quackctl" /usr/local/bin/quackctl
+fi
 put "$HERE/packaging/quack-audio-reboot.sh" "$PREFIX/quack-audio-reboot.sh" 0755
 if [ -f "$HERE/packaging/quack-companion-tailscale.sh" ]; then
     put "$HERE/packaging/quack-companion-tailscale.sh" "$PREFIX/quack-companion-tailscale.sh" 0755
@@ -442,10 +459,20 @@ for kit in "$HERE"/opt/characters/*; do
 done
 tree "$HERE/opt/locales" "$PREFIX/locales"
 tree "$HERE/opt/speaker" "$PREFIX/speaker"
+run install -d -m 0755 "$PREFIX/wakewords"
+# Purge unrelated legacy third-party wake-word models (test fixtures / upstream HA models)
+# so upgraded units never wake on or display unrelated wake phrases.
+for legacy in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu \
+              ok_nabu.json ok_nabu.tflite \
+              hey_jarvis.json hey_jarvis.tflite \
+              hey_mycroft.json hey_mycroft.tflite \
+              alexa.json alexa.tflite; do
+    [ -e "$PREFIX/wakewords/$legacy" ] && run rm -f "$PREFIX/wakewords/$legacy"
+done
 if [ -d "$HERE/opt/wakewords" ]; then
-    run install -d -m 0755 "$PREFIX/wakewords"
-    for file in okay_nabu.json okay_nabu.tflite LICENSE-okay-nabu; do
-        put "$HERE/opt/wakewords/$file" "$PREFIX/wakewords/$file" 0644
+    for f in "$HERE"/opt/wakewords/*; do
+        [ -f "$f" ] || continue
+        put "$f" "$PREFIX/wakewords/${f##*/}" 0644
     done
 fi
 if [ -d "$HERE/opt/stopwords" ]; then
@@ -456,6 +483,76 @@ if [ -d "$HERE/opt/stopwords" ]; then
 fi
 if [ ! -e /opt/home-companion ] && [ ! -L /opt/home-companion ]; then
     run ln -s "$PREFIX" /opt/home-companion
+fi
+
+_sound_packs_src=''
+_sound_packs_installed_local=no
+if [ -n "$SOUND_PACKS_DIR" ]; then
+    [ -d "$SOUND_PACKS_DIR" ] || die "SOUND_PACKS_DIR not found: $SOUND_PACKS_DIR"
+    _sound_packs_src=$SOUND_PACKS_DIR
+elif [ -d "$HERE/sound-packs" ]; then
+    _sound_packs_src=$HERE/sound-packs
+elif [ -d "$HERE/opt/sound-packs" ]; then
+    _sound_packs_src=$HERE/opt/sound-packs
+fi
+if [ -n "$_sound_packs_src" ]; then
+    say "sound packs in /var/lib/quack/packs"
+    if [ ! -d /var/lib/quack ]; then
+        run install -d -m 0755 -o quack -g quack /var/lib/quack
+    fi
+    run install -d -m 0755 -o quack -g quack /var/lib/quack/packs
+    _sound_pack_count=0
+    for _pack in "$_sound_packs_src"/*; do
+        [ -d "$_pack" ] && [ ! -L "$_pack" ] || continue
+        [ -f "$_pack/pack.toml" ] || [ -f "$_pack/manifest.json" ] || continue
+        _pack_id=$(basename "$_pack")
+        case "$_pack_id" in
+        "" | .* | *[!A-Za-z0-9_-]*)
+            warn "skipping sound pack with unsafe directory name: $_pack_id"
+            continue
+            ;;
+        esac
+        if find "$_pack" -type l | grep -q .; then
+            warn "skipping sound pack containing symlinks: $_pack_id"
+            continue
+        fi
+        _dst="/var/lib/quack/packs/$_pack_id"
+        if [ -f "$_dst/pack.toml" ] && grep -Eq '^[[:space:]]*generated[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$_dst/pack.toml"; then
+            note "preserving user-generated sound pack: $_pack_id"
+            continue
+        fi
+        run rm -rf "$_dst.new" "$_dst.old"
+        run cp -R -- "$_pack" "$_dst.new"
+        run chown -R quack:quack "$_dst.new"
+        run chmod -R u+rwX,go+rX,go-w "$_dst.new"
+        [ -e "$_dst" ] && run mv "$_dst" "$_dst.old"
+        run mv "$_dst.new" "$_dst"
+        run rm -rf "$_dst.old"
+        _sound_pack_count=$((_sound_pack_count + 1))
+    done
+    if [ -f "$_sound_packs_src/ATTRIBUTION.md" ] && [ ! -L "$_sound_packs_src/ATTRIBUTION.md" ]; then
+        run install -m 0644 -o quack -g quack "$_sound_packs_src/ATTRIBUTION.md" /var/lib/quack/packs/ATTRIBUTION.md
+    fi
+    note "installed $_sound_pack_count stock sound pack(s) from $_sound_packs_src"
+    if [ "$_sound_pack_count" -gt 0 ]; then
+        _sound_packs_installed_local=yes
+        _quackctl=''
+        if [ -x /usr/local/bin/quackctl ]; then
+            _quackctl=/usr/local/bin/quackctl
+        elif [ -x "$PREFIX/quackctl" ]; then
+            _quackctl=$PREFIX/quackctl
+        elif command -v quackctl >/dev/null 2>&1; then
+            _quackctl=$(command -v quackctl)
+        elif [ -n "$DRY" ] && [ -x "$HERE/opt/quackctl" ]; then
+            _quackctl=/usr/local/bin/quackctl
+        fi
+        if [ -n "$_quackctl" ]; then
+            run "$_quackctl" packs stamp-stock --packs-dir /var/lib/quack/packs --pack-count "$_sound_pack_count"
+            run chown quack:quack /var/lib/quack/packs/.stock-packs-sync.json
+        else
+            warn "quackctl not found; skipping .stock-packs-sync.json stamp"
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------- configuration files
@@ -515,6 +612,9 @@ for legacy_u in home-companion.service home-companion-web.service; do
     fi
 done
 put "$HERE/packaging/quack.service" "$UNITS/quack.service" 0644
+if [ -f "$HERE/packaging/quack-sound-packs.service" ]; then
+    put "$HERE/packaging/quack-sound-packs.service" "$UNITS/quack-sound-packs.service" 0644
+fi
 # Retired: the inherited GitHub self-updater (home-companion-update.{path,service}) followed the
 # upstream fork's releases as root. Upgrades come only from a release bundle run through this
 # script, so an upgrade stops and removes every piece an older install left behind.
@@ -708,8 +808,8 @@ EOF
     put "$HERE/packaging/quack-camera-gate.service" "$UNITS/quack-camera-gate.service" 0644
     put "$HERE/packaging/quack-camera-publisher.service" "$UNITS/quack-camera-publisher.service" 0644
     put "$HERE/packaging/mediamtx.service" "$UNITS/mediamtx.service" 0644
-    # Create /run/quack-camera at boot via tmpfiles.d and use optional ReadWritePaths=-/run/quack-camera
-    # so quack.service never hits 226/NAMESPACE on cold boot before ExecStartPre runs.
+    # Create /run/quack-camera at boot via tmpfiles.d and use optional ReadWritePaths=-/run/quack-camera/handoff
+    # so quack.service never hits 226/NAMESPACE on cold boot and cannot alter shutter/refs.
     if [ -n "$DRY" ]; then
         note "write /etc/tmpfiles.d/quack-camera.conf and $UNITS/quack.service.d/20-quack-camera-orientation.conf"
     else
@@ -719,14 +819,15 @@ EOF
             cat > /etc/tmpfiles.d/quack-camera.conf.new <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
-d /run/quack-camera 0775 root quack -
+d /run/quack-camera 0755 root root -
+d /run/quack-camera/handoff 0755 quack quack -
 EOF
             mv -f /etc/tmpfiles.d/quack-camera.conf.new /etc/tmpfiles.d/quack-camera.conf
             cat > "$UNITS/quack.service.d/20-quack-camera-orientation.conf.new" <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 [Service]
-ReadWritePaths=-/run/quack-camera
+ReadWritePaths=-/run/quack-camera/handoff
 EOF
             mv -f "$UNITS/quack.service.d/20-quack-camera-orientation.conf.new" \
                 "$UNITS/quack.service.d/20-quack-camera-orientation.conf"
@@ -903,6 +1004,22 @@ else
     say "starting the services"
     # shellcheck disable=SC2086
     run systemctl start $UNITS_ON
+fi
+if have_unit quack-sound-packs.service || { [ -n "$DRY" ] && [ -f "$HERE/packaging/quack-sound-packs.service" ]; }; then
+    if [ "$SOUND_PACKS_SYNC" = no ]; then
+        have_unit quack-sound-packs.service && run systemctl disable quack-sound-packs.service
+        note "stock sound packs background sync disabled (--no-sound-packs-sync)"
+    elif [ "$_sound_packs_installed_local" = yes ]; then
+        note "stock sound packs stamped locally; skipping background download"
+    else
+        if [ ! -d /var/lib/quack ]; then
+            run install -d -m 0755 -o quack -g quack /var/lib/quack
+        fi
+        run install -d -m 0755 -o quack -g quack /var/lib/quack/packs
+        run systemctl enable quack-sound-packs.service
+        run systemctl start --no-block quack-sound-packs.service
+        note "stock sound packs background sync started (non-blocking; journalctl -u quack-sound-packs -f)"
+    fi
 fi
 
 # ---------------------------------------------------------------- next steps

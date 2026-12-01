@@ -241,7 +241,8 @@ mkdir -p "$ROOTFS/etc/tmpfiles.d" "$ROOTFS/usr/share/quack/os"
 cat > "$ROOTFS/etc/tmpfiles.d/quack-camera.conf" <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Guy Dahan
-d /run/quack-camera 0775 root quack -
+d /run/quack-camera 0755 root root -
+d /run/quack-camera/handoff 0755 quack quack -
 EOF
 chmod 0644 "$ROOTFS/etc/tmpfiles.d/quack-camera.conf"
 install -D -m 0644 "$ROOTFS/etc/tmpfiles.d/quack-camera.conf" \

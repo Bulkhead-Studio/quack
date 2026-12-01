@@ -635,3 +635,55 @@ fn home_music_card_requires_audio_session_and_tracks_pause() {
     drop(ui);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shell_history_treats_home_as_root_and_preserves_app_back_forward() {
+    let mut history = wire::ShellHistory::new();
+
+    // Navigating home -> apps -> quack-settings -> home must reset root cleanly so Back/Forward
+    // on Home never jump into stale apps (Bug #5).
+    history.observe("apps".into());
+    history.observe("quack-settings".into());
+    history.observe("home".into());
+    assert_eq!(
+        history.visit("home".into(), -1, true),
+        "",
+        "swiping Back on Home after returning via non-Back navigation must be a no-op"
+    );
+    assert_eq!(
+        history.visit("home".into(), 1, true),
+        "",
+        "swiping Forward on Home must be a no-op"
+    );
+
+    // App-to-app Back and Forward still work across sibling screens.
+    history.observe("apps".into());
+    history.observe("quack-settings".into());
+    assert_eq!(history.visit("quack-settings".into(), -1, false), "apps");
+    assert_eq!(history.visit("quack-settings".into(), -1, true), "apps");
+    assert_eq!(history.visit("apps".into(), 1, true), "quack-settings");
+    assert_eq!(history.visit("quack-settings".into(), -1, true), "apps");
+    // Previewing Back from apps to home does not clobber the stack until committed.
+    assert_eq!(history.visit("apps".into(), -1, false), "home");
+    assert_eq!(history.visit("apps".into(), 1, true), "quack-settings");
+    // Committing Back all the way to home resets the stack root.
+    assert_eq!(history.visit("quack-settings".into(), -1, true), "apps");
+    assert_eq!(history.visit("apps".into(), -1, true), "home");
+    assert_eq!(
+        history.visit("home".into(), -1, true),
+        "",
+        "Back on Home after backing out of apps must be a no-op"
+    );
+    assert_eq!(
+        history.visit("home".into(), 1, true),
+        "",
+        "Forward on Home after backing out of apps must be a no-op"
+    );
+
+    // Bottom-edge Home gesture (direction == 0) from deep inside an app resets to root.
+    history.observe("apps".into());
+    history.observe("quack-settings".into());
+    assert_eq!(history.visit("quack-settings".into(), 0, true), "home");
+    assert_eq!(history.visit("home".into(), -1, true), "");
+    assert_eq!(history.visit("home".into(), 1, true), "");
+}

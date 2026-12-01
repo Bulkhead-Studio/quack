@@ -340,7 +340,11 @@
             im.src = ch.image_uri;
             im.alt = ch.label;
             im.onerror = function () {
-              media.innerHTML = '<span class="q-choice-emoji">' + (ch.emoji || "✨") + "</span>";
+              media.textContent = "";
+              var em = document.createElement("span");
+              em.className = "q-choice-emoji";
+              em.textContent = ch.emoji || "✨";
+              media.appendChild(em);
             };
             media.appendChild(im);
             btn.appendChild(media);

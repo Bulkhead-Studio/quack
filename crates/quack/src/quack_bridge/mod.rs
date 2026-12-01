@@ -282,6 +282,7 @@ impl QuackApplianceController {
             None => build_runtime_config(cfg, &characters_dir)?,
         };
         let runtime = QuackRuntime::new(rt_cfg)?;
+        let initial_packs_fp = media::packs_dir_fingerprint(&packs_dir);
         discover_local_sound_packs(&packs_dir, &runtime);
         #[cfg(feature = "qa")]
         let qa_fixtures_enabled = std::env::var_os("QUACK_QA_FIXTURES").is_some()
@@ -536,6 +537,39 @@ impl QuackApplianceController {
         controller.tokio_rt.spawn_blocking(|| {
             let _ = decode_startup_chime();
         });
+        // Hot-discover packs synced asynchronously after boot (e.g., `quack-sound-packs.service`
+        // or `SameHome` peer sync) without blocking the Slint UI thread or requiring a restart.
+        {
+            let watch_dir = controller.packs_dir.clone();
+            let watch_rt = Arc::downgrade(&controller.runtime);
+            let watch_dirty = controller.ui_dirty.clone();
+            controller.tokio_rt.spawn(async move {
+                let mut last_fp = initial_packs_fp;
+                let mut tick = tokio::time::interval(Duration::from_secs(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let Some(rt) = watch_rt.upgrade() else {
+                        break;
+                    };
+                    let dir = watch_dir.clone();
+                    let prev_fp = last_fp;
+                    if let Ok((changed, next_fp)) = tokio::task::spawn_blocking(move || {
+                        let mut fp = prev_fp;
+                        let changed = media::resync_local_sound_packs_if_changed(&dir, &rt, &mut fp);
+                        (changed, fp)
+                    })
+                    .await
+                    {
+                        last_fp = next_fp;
+                        if changed {
+                            watch_dirty.mark();
+                        }
+                    }
+                }
+            });
+        }
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
         if (std::env::var_os("QUACK_QA_FIXTURES").is_some()

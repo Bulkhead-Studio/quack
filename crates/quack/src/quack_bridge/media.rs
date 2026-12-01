@@ -579,6 +579,23 @@ pub(super) fn is_sound_library_page(page: &str) -> bool {
     matches!(page, "sounds-library" | "quack-sounds")
 }
 
+pub(super) type PacksDirFingerprint = (
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    u64,
+);
+
+pub(super) fn packs_dir_fingerprint(packs_dir: &Path) -> Option<PacksDirFingerprint> {
+    let dir_mtime = std::fs::metadata(packs_dir).ok()?.modified().ok();
+    let stamp_meta = std::fs::metadata(
+        packs_dir.join(quack_agent::stock_packs::STOCK_PACKS_STAMP_FILE),
+    )
+    .ok();
+    let stamp_mtime = stamp_meta.as_ref().and_then(|m| m.modified().ok());
+    let stamp_len = stamp_meta.map_or(0, |m| m.len());
+    Some((dir_mtime, stamp_mtime, stamp_len))
+}
+
 pub(super) fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntime) {
     if let Err(err) = runtime
         .ctx
@@ -587,6 +604,23 @@ pub(super) fn discover_local_sound_packs(packs_dir: &Path, runtime: &QuackRuntim
     {
         log::warn!("quack: sync_disk_packs {}: {err}", packs_dir.display());
     }
+}
+
+/// Re-scans `packs_dir` off the UI thread only when the directory or stock-sync stamp changes.
+/// Returns `true` when the pack catalog revision increased (new/updated packs discovered).
+pub(super) fn resync_local_sound_packs_if_changed(
+    packs_dir: &Path,
+    runtime: &QuackRuntime,
+    last_fp: &mut Option<PacksDirFingerprint>,
+) -> bool {
+    let current = packs_dir_fingerprint(packs_dir);
+    if current.is_none() || current == *last_fp {
+        return false;
+    }
+    *last_fp = current;
+    let before = runtime.ctx.sounds.packs_revision();
+    discover_local_sound_packs(packs_dir, runtime);
+    runtime.ctx.sounds.packs_revision() != before
 }
 
 pub(super) fn fmt_mmss(secs: u64) -> String {
@@ -696,4 +730,84 @@ pub(super) fn decode_image_bytes(bytes: &[u8], bounds: Option<(u32, u32)>) -> Op
         height,
         pixels: rgba.into_raw(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resync_local_sound_packs_hot_discovers_background_synced_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        std::fs::create_dir_all(&packs_dir).unwrap();
+        let runtime = QuackRuntime::new(quack_agent::tools::QuackRuntimeConfig::new(
+            dir.path().join("state"),
+        ))
+        .unwrap();
+
+        let mut last_fp = packs_dir_fingerprint(&packs_dir);
+        discover_local_sound_packs(&packs_dir, &runtime);
+        assert!(!runtime
+            .ctx
+            .sounds
+            .list_packs()
+            .iter()
+            .any(|pack| pack.id == "owl_hot_sync"));
+        assert!(!resync_local_sound_packs_if_changed(
+            &packs_dir,
+            &runtime,
+            &mut last_fp
+        ));
+
+        // Simulate `quack-sound-packs.service` installing a pack and writing the sync stamp
+        // asynchronously after `quack.service` has already started.
+        let pack_dir = packs_dir.join("owl_hot_sync");
+        std::fs::create_dir_all(pack_dir.join("photos")).unwrap();
+        std::fs::create_dir_all(pack_dir.join("takes")).unwrap();
+        std::fs::write(pack_dir.join("photos/photo_1.webp"), b"RIFF0000WEBP").unwrap();
+        std::fs::write(pack_dir.join("takes/take_1.ogg"), b"OggS").unwrap();
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+canonical_id = "owl_hot_sync"
+category = "nature"
+
+[titles]
+en = "Owl Hot Sync"
+
+[[photos]]
+file = "photos/photo_1.webp"
+
+[[takes]]
+file = "takes/take_1.ogg"
+duration_ms = 1200
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            packs_dir.join(quack_agent::stock_packs::STOCK_PACKS_STAMP_FILE),
+            r#"{"version":"v2.5","sha256":"abc","pack_count":1,"synced_at":"2026-12-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+
+        assert!(resync_local_sound_packs_if_changed(
+            &packs_dir,
+            &runtime,
+            &mut last_fp
+        ));
+        assert!(runtime
+            .ctx
+            .sounds
+            .list_packs()
+            .iter()
+            .any(|pack| pack.id == "owl_hot_sync"));
+        // Subsequent poll with unchanged stamp/dir must be a zero-scan no-op.
+        assert!(!resync_local_sound_packs_if_changed(
+            &packs_dir,
+            &runtime,
+            &mut last_fp
+        ));
+    }
 }
