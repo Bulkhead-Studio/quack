@@ -75,6 +75,8 @@ address are chosen on the device's screen at first start unless given here.
   --camera              install/configure shutter-gated MediaMTX RTSP/WebRTC camera stack (default: on when /dev/media0 is present)
   --tailscale           install official Tailscale and enable tailscaled
   --no-tailscale        skip Tailscale setup (default)
+  --sound-packs-dir DIR install stock Sound Packs from DIR into /var/lib/quack/packs
+                        (default: bundled sound-packs/ or SOUND_PACKS_DIR when set)
   --keep-config         keep an existing configuration without asking (the default with --yes)
   --new-config          write a new configuration over an existing one (the old one is kept as *.prev)
   --yes, -y             do not ask whether to keep an existing configuration: keep it (also when
@@ -87,6 +89,7 @@ EOF
 }
 
 LANGUAGE='' DEVICE_NAME='' HA_URL='' AIRPLAY='' WEB='' BTPROXY='' TAILSCALE=no REFLEXES=no CONFIG_MODE='' YES='' DRY='' UNINSTALL='' PURGE=''
+SOUND_PACKS_DIR=${SOUND_PACKS_DIR:-}
 _keep=''
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -106,6 +109,8 @@ while [ $# -gt 0 ]; do
     --no-camera) CAMERA=no ;;
     --tailscale) TAILSCALE=yes ;;
     --no-tailscale) TAILSCALE=no ;;
+    --sound-packs-dir) SOUND_PACKS_DIR=${2:?--sound-packs-dir needs a value}; shift ;;
+    --sound-packs-dir=*) SOUND_PACKS_DIR=${1#*=} ;;
     --keep-config) CONFIG_MODE=keep ;;
     --new-config) CONFIG_MODE=new ;;
     --yes | -y) YES=1 ;;
@@ -456,6 +461,49 @@ if [ -d "$HERE/opt/stopwords" ]; then
 fi
 if [ ! -e /opt/home-companion ] && [ ! -L /opt/home-companion ]; then
     run ln -s "$PREFIX" /opt/home-companion
+fi
+
+_sound_packs_src=''
+if [ -n "$SOUND_PACKS_DIR" ]; then
+    [ -d "$SOUND_PACKS_DIR" ] || die "SOUND_PACKS_DIR not found: $SOUND_PACKS_DIR"
+    _sound_packs_src=$SOUND_PACKS_DIR
+elif [ -d "$HERE/sound-packs" ]; then
+    _sound_packs_src=$HERE/sound-packs
+elif [ -d "$HERE/opt/sound-packs" ]; then
+    _sound_packs_src=$HERE/opt/sound-packs
+fi
+if [ -n "$_sound_packs_src" ]; then
+    say "sound packs in /var/lib/quack/packs"
+    if [ ! -d /var/lib/quack ]; then
+        run install -d -m 0755 -o quack -g quack /var/lib/quack
+    fi
+    run install -d -m 0755 -o quack -g quack /var/lib/quack/packs
+    _sound_pack_count=0
+    for _pack in "$_sound_packs_src"/*; do
+        [ -d "$_pack" ] && [ ! -L "$_pack" ] || continue
+        [ -f "$_pack/pack.toml" ] || [ -f "$_pack/manifest.json" ] || continue
+        _pack_id=$(basename "$_pack")
+        case "$_pack_id" in
+        "" | .* | *[!A-Za-z0-9_-]*)
+            warn "skipping sound pack with unsafe directory name: $_pack_id"
+            continue
+            ;;
+        esac
+        if find "$_pack" -type l | grep -q .; then
+            warn "skipping sound pack containing symlinks: $_pack_id"
+            continue
+        fi
+        _dst="/var/lib/quack/packs/$_pack_id"
+        run rm -rf "$_dst.new" "$_dst.old"
+        run cp -R -- "$_pack" "$_dst.new"
+        run chown -R quack:quack "$_dst.new"
+        run chmod -R u+rwX,go+rX,go-w "$_dst.new"
+        [ -e "$_dst" ] && run mv "$_dst" "$_dst.old"
+        run mv "$_dst.new" "$_dst"
+        run rm -rf "$_dst.old"
+        _sound_pack_count=$((_sound_pack_count + 1))
+    done
+    note "installed $_sound_pack_count stock sound pack(s) from $_sound_packs_src"
 fi
 
 # ---------------------------------------------------------------- configuration files

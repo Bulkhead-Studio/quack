@@ -49,6 +49,11 @@ path = "/lovelace/0"
 # AirPlay receiver, music and screen mirroring (needs the system's AirPlay runtime, GStreamer); the
 # control centre switches it on and off
 enabled = @AIRPLAY@
+hls = @AIRPLAY@
+
+[audio]
+# Playback-gated 16 kHz WebRTC AEC3 for full-duplex voice barge-in
+aec = true
 
 [audio.record]
 # Keep the phrases said after the wake word (to tune the wake word and the reflexes)

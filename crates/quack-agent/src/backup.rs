@@ -76,6 +76,35 @@ pub struct BackupOptions {
     pub config_path: Option<PathBuf>,
 }
 
+/// Target semantics when restoring an encrypted `.quack-backup` archive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    /// Full disaster recovery onto the same physical unit (restores all archived files).
+    #[default]
+    SameDevice,
+    /// Household onboarding onto a second unit in another room: preserves the target unit's
+    /// `SyncScope::DeviceLocal` settings and files (`clock_face`, `accent`, `volume`,
+    /// `brightness`, `orientation`, `presence_*`, `airplay/uxplay.pem`, room config, local
+    /// timers/alarms, and unit link identity) while restoring household-shared state.
+    NewRoomUnit,
+}
+
+/// Options controlling how [`restore_encrypted_backup_with_options`] applies an archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreOptions {
+    pub mode: RestoreMode,
+    /// Preserve `SyncScope::DeviceLocal` settings and files on the target unit (default `false`
+    /// for backward compatibility; always active when `mode == RestoreMode::NewRoomUnit`).
+    pub preserve_device_local: bool,
+}
+
+impl RestoreOptions {
+    pub fn should_preserve_device_local(&self) -> bool {
+        self.preserve_device_local || self.mode == RestoreMode::NewRoomUnit
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupStatus {
     pub recovery_key_initialized: bool,
@@ -100,6 +129,8 @@ pub struct RestoreSummary {
     pub format_version: u32,
     pub created_at_unix: u64,
     pub restored_files: usize,
+    #[serde(default)]
+    pub preserved_device_local_files: usize,
     pub include_packs: bool,
     pub restart_recommended: bool,
 }
@@ -1004,7 +1035,8 @@ fn commit_path_inside_root(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
-/// Decrypt, verify, and atomically restore a `.quack-backup` archive into `state_dir`.
+/// Decrypt, verify, and atomically restore a `.quack-backup` archive into `state_dir` using
+/// [`RestoreMode::SameDevice`] semantics.
 ///
 /// Fails closed on size violations, AEAD tampering, wrong recovery key, path traversal,
 /// symlinks/hardlinks, decompression bombs, or manifest SHA-256 mismatches before touching
@@ -1014,6 +1046,25 @@ pub fn restore_encrypted_backup(
     encrypted_bytes: &[u8],
     recovery_key: &str,
     config_restore_path: Option<&Path>,
+) -> Result<RestoreSummary, String> {
+    restore_encrypted_backup_with_options(
+        state_dir,
+        encrypted_bytes,
+        recovery_key,
+        config_restore_path,
+        &RestoreOptions::default(),
+    )
+}
+
+/// Decrypt, verify, and atomically restore a `.quack-backup` archive into `state_dir` with
+/// explicit [`RestoreOptions`] (`RestoreMode::SameDevice` vs `RestoreMode::NewRoomUnit` /
+/// `preserve_device_local`).
+pub fn restore_encrypted_backup_with_options(
+    state_dir: &Path,
+    encrypted_bytes: &[u8],
+    recovery_key: &str,
+    config_restore_path: Option<&Path>,
+    options: &RestoreOptions,
 ) -> Result<RestoreSummary, String> {
     if encrypted_bytes.len() > MAX_BACKUP_ARCHIVE_BYTES {
         return Err(format!(
@@ -1153,11 +1204,17 @@ pub fn restore_encrypted_backup(
         }
     }
 
+    let preserve_local = options.should_preserve_device_local();
     let mut restored_files = 0usize;
+    let mut preserved_device_local_files = 0usize;
     for (rel, (staged_path, _, _)) in &extracted_files {
         let bytes = fs::read(staged_path)
             .map_err(|e| format!("read staged {rel}: {e}"))?;
         if rel == "config/quack.toml" || rel == "config/home-companion.toml" {
+            if preserve_local {
+                preserved_device_local_files += 1;
+                continue;
+            }
             if let Some(cfg_dst) = config_restore_path {
                 write_file_atomic_durable(cfg_dst, &bytes, 0o600)
                     .map_err(|e| format!("restore {}: {e}", cfg_dst.display()))?;
@@ -1167,6 +1224,37 @@ pub fn restore_encrypted_backup(
         }
         if let Some(state_rel) = rel.strip_prefix("state/") {
             let dst = commit_path_inside_root(state_dir, state_rel)?;
+            let mode = mode_for_archive_path(rel);
+            if preserve_local {
+                if state_rel == "settings.json" {
+                    let existing = read_existing_regular_file(&dst)?;
+                    let merged =
+                        merge_settings_json_preserving_device_local(existing.as_deref(), &bytes)?;
+                    write_file_atomic_durable(&dst, &merged, mode)
+                        .map_err(|e| format!("restore {state_rel}: {e}"))?;
+                    restored_files += 1;
+                    preserved_device_local_files += 1;
+                    continue;
+                }
+                if state_rel == "settings.toml" {
+                    let existing = read_existing_regular_file(&dst)?;
+                    if let Some(merged) =
+                        merge_settings_toml_preserving_device_local(existing.as_deref(), &bytes)?
+                    {
+                        write_file_atomic_durable(&dst, &merged, mode)
+                            .map_err(|e| format!("restore {state_rel}: {e}"))?;
+                        restored_files += 1;
+                    }
+                    preserved_device_local_files += 1;
+                    continue;
+                }
+                if crate::family_link::classify_state_file(state_rel)
+                    == crate::family_link::SyncScope::DeviceLocal
+                {
+                    preserved_device_local_files += 1;
+                    continue;
+                }
+            }
             if state_rel == "cameras.db" {
                 for suffix in ["-wal", "-shm"] {
                     if let Ok(sidecar) = append_suffix(&dst, suffix) {
@@ -1174,7 +1262,6 @@ pub fn restore_encrypted_backup(
                     }
                 }
             }
-            let mode = mode_for_archive_path(rel);
             write_file_atomic_durable(&dst, &bytes, mode)
                 .map_err(|e| format!("restore {state_rel}: {e}"))?;
             restored_files += 1;
@@ -1185,9 +1272,112 @@ pub fn restore_encrypted_backup(
         format_version: manifest.format_version,
         created_at_unix: manifest.created_at_unix,
         restored_files,
+        preserved_device_local_files,
         include_packs: manifest.include_packs,
         restart_recommended: true,
     })
+}
+
+fn read_existing_regular_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::read(path)
+            .map(Some)
+            .map_err(|e| format!("read existing {}: {e}", path.display())),
+        Ok(_) => Err(format!("refusing non-regular existing file: {}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
+}
+
+fn merge_settings_json_object(
+    existing: Option<&serde_json::Map<String, serde_json::Value>>,
+    archived: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut merged = existing.cloned().unwrap_or_default();
+    for (key, value) in archived {
+        if crate::family_link::classify_setting_key(key)
+            == crate::family_link::SyncScope::HouseholdShared
+        {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
+fn merge_settings_json_preserving_device_local(
+    existing_bytes: Option<&[u8]>,
+    archived_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let archived: serde_json::Value = serde_json::from_slice(archived_bytes)
+        .map_err(|e| format!("parse archived settings.json: {e}"))?;
+    let existing: Option<serde_json::Value> = existing_bytes
+        .and_then(|raw| serde_json::from_slice(raw).ok());
+
+    if let Some(archived_current) = archived.get("current").and_then(serde_json::Value::as_object) {
+        let base_current_val = match existing
+            .as_ref()
+            .and_then(|v| v.get("current"))
+            .and_then(serde_json::Value::as_object)
+        {
+            Some(obj) => obj.clone(),
+            None => serde_json::to_value(crate::state::DeviceSettings::default())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+        };
+        let merged_current = merge_settings_json_object(Some(&base_current_val), archived_current);
+        let undo_stack = existing
+            .as_ref()
+            .and_then(|v| v.get("undo_stack"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let out = serde_json::json!({
+            "current": serde_json::Value::Object(merged_current),
+            "undo_stack": serde_json::Value::Array(undo_stack),
+        });
+        return serde_json::to_vec_pretty(&out)
+            .map_err(|e| format!("serialize merged settings.json: {e}"));
+    }
+
+    if let Some(archived_obj) = archived.as_object() {
+        let existing_obj = existing.as_ref().and_then(serde_json::Value::as_object);
+        let merged = merge_settings_json_object(existing_obj, archived_obj);
+        return serde_json::to_vec_pretty(&serde_json::Value::Object(merged))
+            .map_err(|e| format!("serialize merged settings.json: {e}"));
+    }
+
+    Err("archived settings.json is not a JSON object".into())
+}
+
+fn merge_settings_toml_preserving_device_local(
+    existing_bytes: Option<&[u8]>,
+    archived_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    let archived_str = std::str::from_utf8(archived_bytes)
+        .map_err(|e| format!("archived settings.toml is not UTF-8: {e}"))?;
+    let archived_table: toml::Table = toml::from_str(archived_str)
+        .map_err(|e| format!("parse archived settings.toml: {e}"))?;
+    let mut merged: toml::Table = existing_bytes
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .and_then(|s| toml::from_str(s).ok())
+        .unwrap_or_default();
+
+    let mut changed = false;
+    for (key, value) in archived_table {
+        if crate::family_link::classify_setting_key(&key)
+            == crate::family_link::SyncScope::HouseholdShared
+        {
+            merged.insert(key, value);
+            changed = true;
+        }
+    }
+    if !changed && existing_bytes.is_none() {
+        return Ok(None);
+    }
+    let rendered =
+        toml::to_string_pretty(&merged).map_err(|e| format!("serialize merged settings.toml: {e}"))?;
+    Ok(Some(rendered.into_bytes()))
 }
 
 #[cfg(test)]
@@ -1664,5 +1854,233 @@ mod tests {
             "restore must reject forged archive containing state/companion-sessions.json"
         );
         assert!(!dst.path().join("companion-sessions.json").exists());
+    }
+
+    #[test]
+    fn preserve_device_local_keeps_room_settings_and_identities_while_restoring_household_state() {
+        let src_dir = tempdir().unwrap();
+        let src_state = src_dir.path();
+
+        // Source unit (Kitchen): has kitchen-specific face/comfort + household credentials/events.
+        let mut src_settings = crate::state::DeviceSettings::default();
+        src_settings.clock_face = crate::state::ClockFace::Flip;
+        src_settings.accent = crate::state::AccentPreset::Terracotta;
+        src_settings.volume = 85;
+        src_settings.brightness = 95;
+        src_settings.muted = true;
+        src_settings.orientation_mode = crate::state::OrientationMode::Landscape;
+        src_settings.presence_auto_wake = false;
+        src_settings.presence_empty_sleep_secs = 900;
+        src_settings.screensaver_style = "classic".into();
+        src_settings.screensaver_idle_seconds = 180;
+        src_settings.focus_mode = crate::state::FocusMode::DoNotDisturb;
+        src_settings.locale.spoken_languages = vec!["en".into(), "he".into(), "ru".into()];
+        src_settings.weather_location_name = Some("Example Harbor".into());
+        fs::write(
+            src_state.join("settings.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "current": src_settings,
+                "undo_stack": [src_settings],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            src_state.join("settings.toml"),
+            "language = \"he\"\nvolume = 85\nha_url = \"http://ha.example:8123\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src_state.join("ai-auth.json"),
+            br#"{"provider":"gemini","configured":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_state.join("family-events.json"),
+            br#"{"events":[{"id":"ev1","title":"Birthday"}],"notes":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_state.join("ha-setup.json"),
+            br#"{"url":"http://ha.example:8123"}"#,
+        )
+        .unwrap();
+        fs::write(src_state.join("timers.json"), br#"[{"id":"kitchen-timer"}]"#).unwrap();
+        fs::write(src_state.join("alarms.json"), br#"[{"id":"kitchen-alarm"}]"#).unwrap();
+        fs::write(
+            src_state.join("linked-units.json"),
+            br#"{"unit_id":"kitchen-id","unit_name":"Kitchen","peers":[]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(src_state.join("packs/tiny-alien")).unwrap();
+        fs::write(
+            src_state.join("packs/tiny-alien/pack.toml"),
+            b"id = \"tiny-alien\"\ngenerated = true\n",
+        )
+        .unwrap();
+        let src_cfg = src_dir.path().join("quack.toml");
+        fs::write(&src_cfg, b"[satellite]\nname = \"Kitchen\"\n").unwrap();
+
+        let key = ensure_recovery_key(src_state).unwrap();
+        let exported = export_encrypted_backup(
+            src_state,
+            &BackupOptions {
+                include_packs: true,
+                config_path: Some(src_cfg),
+            },
+        )
+        .unwrap();
+
+        // Target unit (Bedroom): already configured with bedroom-local face, comfort, AirPlay key, and name.
+        let dst_dir = tempdir().unwrap();
+        let dst_state = dst_dir.path();
+        let mut dst_settings = crate::state::DeviceSettings::default();
+        dst_settings.clock_face = crate::state::ClockFace::Analog;
+        dst_settings.accent = crate::state::AccentPreset::Sage;
+        dst_settings.volume = 25;
+        dst_settings.brightness = 20;
+        dst_settings.muted = false;
+        dst_settings.orientation_mode = crate::state::OrientationMode::Portrait;
+        dst_settings.presence_auto_wake = true;
+        dst_settings.presence_empty_sleep_secs = 120;
+        dst_settings.screensaver_style = "memories".into();
+        dst_settings.screensaver_idle_seconds = 60;
+        fs::write(
+            dst_state.join("settings.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "current": dst_settings,
+                "undo_stack": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(dst_state.join("settings.toml"), "language = \"en\"\nvolume = 25\n").unwrap();
+        fs::write(dst_state.join("timers.json"), br#"[{"id":"bedroom-timer"}]"#).unwrap();
+        fs::write(dst_state.join("alarms.json"), br#"[{"id":"bedroom-alarm"}]"#).unwrap();
+        fs::write(
+            dst_state.join("linked-units.json"),
+            br#"{"unit_id":"bedroom-id","unit_name":"Bedroom","peers":[]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dst_state.join("airplay")).unwrap();
+        fs::write(
+            dst_state.join("airplay/uxplay.pem"),
+            b"bedroom-local-airplay-key",
+        )
+        .unwrap();
+        let dst_cfg = dst_dir.path().join("quack.toml");
+        fs::write(&dst_cfg, b"[satellite]\nname = \"Bedroom\"\n").unwrap();
+
+        let summary = restore_encrypted_backup_with_options(
+            dst_state,
+            &exported.bytes,
+            &key,
+            Some(&dst_cfg),
+            &RestoreOptions {
+                mode: RestoreMode::NewRoomUnit,
+                preserve_device_local: true,
+            },
+        )
+        .unwrap();
+        assert!(summary.preserved_device_local_files >= 5);
+
+        // Household-shared files restored cleanly.
+        assert_eq!(
+            fs::read_to_string(dst_state.join("ai-auth.json")).unwrap(),
+            r#"{"provider":"gemini","configured":true}"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("family-events.json")).unwrap(),
+            r#"{"events":[{"id":"ev1","title":"Birthday"}],"notes":[]}"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("ha-setup.json")).unwrap(),
+            r#"{"url":"http://ha.example:8123"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("packs/tiny-alien/pack.toml")).unwrap(),
+            "id = \"tiny-alien\"\ngenerated = true\n"
+        );
+
+        // Device-local files & room identity stayed untouched.
+        assert_eq!(
+            fs::read_to_string(&dst_cfg).unwrap(),
+            "[satellite]\nname = \"Bedroom\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("airplay/uxplay.pem")).unwrap(),
+            "bedroom-local-airplay-key"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("timers.json")).unwrap(),
+            r#"[{"id":"bedroom-timer"}]"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("alarms.json")).unwrap(),
+            r#"[{"id":"bedroom-alarm"}]"#
+        );
+        assert_eq!(
+            fs::read_to_string(dst_state.join("linked-units.json")).unwrap(),
+            r#"{"unit_id":"bedroom-id","unit_name":"Bedroom","peers":[]}"#
+        );
+
+        // SettingsStore cleanly loads merged settings.json: local face/comfort preserved, household restored.
+        let store = crate::state::SettingsStore::open(dst_state).unwrap();
+        let merged = store.get();
+        assert_eq!(merged.clock_face, crate::state::ClockFace::Analog);
+        assert_eq!(merged.accent, crate::state::AccentPreset::Sage);
+        assert_eq!(merged.volume, 25);
+        assert_eq!(merged.brightness, 20);
+        assert!(!merged.muted);
+        assert_eq!(merged.orientation_mode, crate::state::OrientationMode::Portrait);
+        assert!(merged.presence_auto_wake);
+        assert_eq!(merged.presence_empty_sleep_secs, 120);
+        assert_eq!(merged.screensaver_style, "memories");
+        assert_eq!(merged.screensaver_idle_seconds, 60);
+        assert_eq!(merged.focus_mode, crate::state::FocusMode::DoNotDisturb);
+        assert_eq!(
+            merged.locale.spoken_languages,
+            vec!["en".to_string(), "he".to_string(), "ru".to_string()]
+        );
+        assert_eq!(
+            merged.weather_location_name.as_deref(),
+            Some("Example Harbor")
+        );
+
+        // settings.toml kept bedroom volume while adopting household language & ha_url.
+        let merged_toml: toml::Table =
+            toml::from_str(&fs::read_to_string(dst_state.join("settings.toml")).unwrap()).unwrap();
+        assert_eq!(merged_toml.get("volume").and_then(toml::Value::as_integer), Some(25));
+        assert_eq!(merged_toml.get("language").and_then(toml::Value::as_str), Some("he"));
+        assert_eq!(
+            merged_toml.get("ha_url").and_then(toml::Value::as_str),
+            Some("http://ha.example:8123")
+        );
+
+        // Brand-new room unit (no pre-existing settings.json) keeps clean defaults for device-local
+        // keys instead of cloning the source room's Flip/Terracotta/volume 85.
+        let fresh_dir = tempdir().unwrap();
+        restore_encrypted_backup_with_options(
+            fresh_dir.path(),
+            &exported.bytes,
+            &key,
+            None,
+            &RestoreOptions {
+                mode: RestoreMode::NewRoomUnit,
+                preserve_device_local: false,
+            },
+        )
+        .unwrap();
+        let fresh_store = crate::state::SettingsStore::open(fresh_dir.path()).unwrap();
+        let fresh = fresh_store.get();
+        let defaults = crate::state::DeviceSettings::default();
+        assert_eq!(fresh.clock_face, defaults.clock_face);
+        assert_eq!(fresh.accent, defaults.accent);
+        assert_eq!(fresh.volume, defaults.volume);
+        assert_eq!(fresh.brightness, defaults.brightness);
+        assert_eq!(fresh.locale.spoken_languages, vec!["en", "he", "ru"]);
+        assert_eq!(fresh.weather_location_name.as_deref(), Some("Example Harbor"));
+        assert!(!fresh_dir.path().join("linked-units.json").exists());
+        assert!(!fresh_dir.path().join("timers.json").exists());
     }
 }

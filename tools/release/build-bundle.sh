@@ -17,6 +17,8 @@
 #   SPEAKER_BUNDLE=<dir>  verified prebuilt ARM64 worker bundle from packaging/speaker/build-bundle.sh
 #                         (required when cross-building from a non-ARM64 host)
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
+#   SOUND_PACKS_DIR=<dir>  optional directory of prebuilt stock Sound Packs (<id>/pack.toml) to
+#                          stage into sound-packs/ inside the bundle (off by default)
 #   JOBS=<n>           cargo's jobs (default 6)
 set -eu
 
@@ -37,6 +39,10 @@ fi
 if [ -n "${SPEAKER_BUNDLE:-}" ]; then
     SPEAKER_BUNDLE=$(realpath -es -- "$SPEAKER_BUNDLE")
     "$ROOT/packaging/speaker/verify-bundle.sh" "$SPEAKER_BUNDLE" "$ROOT/tools/speaker/quack-speaker.c"
+fi
+if [ -n "${SOUND_PACKS_DIR:-}" ]; then
+    [ -d "$SOUND_PACKS_DIR" ] || { echo "SOUND_PACKS_DIR not found: $SOUND_PACKS_DIR" >&2; exit 1; }
+    SOUND_PACKS_DIR=$(realpath -es -- "$SOUND_PACKS_DIR")
 fi
 cd "$ROOT"
 COMMIT=$(git rev-parse --short HEAD)
@@ -109,6 +115,33 @@ for file in stop.json stop.tflite LICENSE-stop; do
         ln -s "../../../stopwords/$file" "$STAGE/opt/characters/alfred/stopword/$file"
     fi
 done
+if [ -n "${SOUND_PACKS_DIR:-}" ]; then
+    echo "== sound packs ($SOUND_PACKS_DIR)"
+    mkdir -p "$STAGE/sound-packs"
+    _bundled_packs=0
+    for _pack in "$SOUND_PACKS_DIR"/*; do
+        [ -d "$_pack" ] && [ ! -L "$_pack" ] || continue
+        [ -f "$_pack/pack.toml" ] || [ -f "$_pack/manifest.json" ] || continue
+        _pack_id=$(basename "$_pack")
+        case "$_pack_id" in
+        "" | .* | *[!A-Za-z0-9_-]*)
+            echo "SOUND_PACKS_DIR: unsafe pack directory name '$_pack_id'" >&2
+            exit 1
+            ;;
+        esac
+        if find "$_pack" -type l | grep -q .; then
+            echo "SOUND_PACKS_DIR: refusing symlink inside pack '$_pack_id'" >&2
+            exit 1
+        fi
+        cp -R -- "$_pack" "$STAGE/sound-packs/$_pack_id"
+        chmod -R u+rwX,go+rX,go-w "$STAGE/sound-packs/$_pack_id"
+        _bundled_packs=$((_bundled_packs + 1))
+    done
+    if [ "$_bundled_packs" -eq 0 ]; then
+        echo "SOUND_PACKS_DIR has no valid Sound Packs (<id>/pack.toml): $SOUND_PACKS_DIR" >&2
+        exit 1
+    fi
+fi
 cp packaging/quack.service packaging/quack-web.service \
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
