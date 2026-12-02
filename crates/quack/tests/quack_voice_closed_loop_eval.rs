@@ -2076,8 +2076,8 @@ fn start_fresh_live_session(
             "appliance failed to enter listening for live session".into(),
         ));
     }
-    // Drain wake cue before streaming speech.
-    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    // Allow the 721 ms wake cue and the 250 ms AEC cold-burst reset to finish before speech.
+    app.settle_offline(Duration::from_millis(1050), Some(&monitor));
     Ok(monitor)
 }
 
