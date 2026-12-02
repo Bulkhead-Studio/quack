@@ -155,6 +155,16 @@ impl QuackUiDriver {
             self.sync_presence_ui(screen, &settings, ctx_after);
         }
         self.companion.lock().unwrap().clear_qr_pairing();
+        if std::mem::take(&mut self.qa.mic_overridden) {
+            screen.set_mic_off(false, &self.qa_mic_off_line());
+        }
+        if std::mem::take(&mut self.qa.date_overridden) {
+            if let Some(date) = self.qa_current_date_line() {
+                screen.set_date(&date);
+            } else {
+                screen.set_clock("");
+            }
+        }
         self.prepare_sound();
         screen.clear_sounds_fullbleed();
         // Drain any in-flight touch slider writes before restoring saved settings so
@@ -1275,6 +1285,38 @@ impl QuackUiDriver {
                     }
                 }
             }
+            "qa.mic" => {
+                self.ensure_silent_qa_lease(120);
+                let muted = args["muted"].as_bool().unwrap_or(true);
+                let line = args["line"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.qa_mic_off_line());
+                screen.set_mic_off(muted, &line);
+                self.qa.mic_overridden = muted;
+                if let Some(date) = args["date"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    screen.set_date(date);
+                    self.qa.date_overridden = true;
+                } else if !muted && std::mem::take(&mut self.qa.date_overridden) {
+                    if let Some(date) = self.qa_current_date_line() {
+                        screen.set_date(&date);
+                    } else {
+                        screen.set_clock("");
+                    }
+                }
+                self.controller.mark_ui_dirty();
+                let _ = reply.send(Ok(json!({
+                    "muted": muted,
+                    "line": line,
+                    "date_overridden": self.qa.date_overridden,
+                })));
+            }
             _ => {
                 let _ = reply.send(Err("unknown QA tool".to_string()));
             }
@@ -1540,6 +1582,49 @@ impl QuackUiDriver {
         }
         Ok(json!({}))
     }
+
+    #[cfg(feature = "qa")]
+    fn qa_locale(&self) -> Option<locale::Locale> {
+        let lang = self.controller.runtime.ctx.locale().ui_language;
+        let candidates = [
+            locale::repo_locales(),
+            PathBuf::from("/work/locales"),
+            PathBuf::from("/usr/share/quack/locales"),
+        ];
+        for dir in candidates {
+            if dir.is_dir()
+                && let Ok(loc) = locale::load_or_english(&dir, &lang)
+            {
+                return Some(loc);
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "qa")]
+    fn qa_mic_off_line(&self) -> String {
+        self.qa_locale()
+            .map(|l| l.text("mic_off_line").to_string())
+            .filter(|s| !s.is_empty() && s != "mic_off_line")
+            .unwrap_or_else(|| "Microphone off".to_string())
+    }
+
+    #[cfg(feature = "qa")]
+    fn qa_current_date_line(&self) -> Option<String> {
+        let loc = self.qa_locale()?;
+        // SAFETY: time(NULL) and localtime_r write only into the zeroed stack `tm`.
+        let (wday, day, month) = unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&t, &mut tm);
+            (
+                tm.tm_wday.max(0) as usize,
+                tm.tm_mday.max(1) as u32,
+                tm.tm_mon.max(0) as usize,
+            )
+        };
+        Some(loc.date(wday, day, month))
+    }
 }
 
 #[cfg(feature = "qa")]
@@ -1559,7 +1644,7 @@ pub(super) fn qa_reply_timeout(name: &str, args: &Value) -> Duration {
         // Evdev can hold for 3 seconds and settle for 2 seconds.
         "qa.act" if args["action"] != "key" => Duration::from_secs(5) + dispatch,
         "qa.voice_turn" => Duration::from_secs(5) + dispatch,
-        "qa.weather" | "qa.events" => dispatch,
+        "qa.weather" | "qa.events" | "qa.mic" => dispatch,
         _ => dispatch,
     }
 }
@@ -1576,6 +1661,8 @@ pub(super) struct QaDriverState {
     pub(super) recording: Option<QaRecording>,
     pub(super) last_touch: Option<crate::quack_qa::TouchMark>,
     pub(super) last_ui_tick_ms: f64,
+    pub(super) mic_overridden: bool,
+    pub(super) date_overridden: bool,
 }
 
 #[cfg(feature = "qa")]

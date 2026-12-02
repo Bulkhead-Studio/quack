@@ -145,6 +145,7 @@ def run_shell_gesture_checks(client, dispatch, check, grab, record_clip):
 def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_timer):
     settings = client.call("settings.get")["settings"]
     timer_id = None
+    mic_overridden = False
     dock = {"Talk", "Apps", "Home"}
     label = "Clock test timer"
     try:
@@ -153,9 +154,6 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
         for orientation, size in (("landscape", (1280, 800)), ("portrait", (800, 1280))):
             width, height = size
             client.call("display.orientation_set", mode=orientation)
-            client.call("settings.patch", clock_face="flip")
-            client.call("app.open", app="clock")
-            client.call("qa.wait_for", page="home", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
 
             def tree():
                 return client.call("qa.ui_tree")["elements"]
@@ -172,6 +170,32 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
             def reveal():
                 client.call("qa.act", action="tap", dispatch=dispatch,
                             x=width // 2, y=height // 2, settle_ms=320)
+
+            # Bug #55 regression: muted-mic status row must clear long localized date & weather.
+            client.call("settings.patch", clock_face="minimal")
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
+            dismiss()
+            mic_overridden = True
+            client.call("qa.mic", muted=True, line="Microphone off", date="Wednesday 30 September")
+            reveal()
+            mic_elements = tree()
+            mic_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Microphone off"), None)
+            date_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Wednesday 30 September"), None)
+            mic_bottom = (mic_el["bounds"][1] + mic_el["bounds"][3]) if mic_el else 9999.0
+            date_top = date_el["bounds"][1] if date_el else -1.0
+            check(
+                f"01-clock-mic-off-{orientation}",
+                mic_el is not None and date_el is not None and mic_bottom + 8.0 <= date_top,
+                f"mic_bottom={mic_bottom:.1f} date_top={date_top:.1f}",
+            )
+            grab(f"01c-clock-mic-off-{orientation}", annotate=False, expected_size=size)
+            client.call("qa.mic", muted=False)
+            mic_overridden = False
+
+            client.call("settings.patch", clock_face="flip")
+            client.call("app.open", app="clock")
+            client.call("qa.wait_for", page="home", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
 
             dismiss()
             elements = tree()
@@ -211,6 +235,11 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
                 check("clock-controls-expire", not (dock & labels(tree())),
                       "idle face after touch timeout")
     finally:
+        if mic_overridden:
+            try:
+                client.call("qa.mic", muted=False)
+            except Exception:
+                pass
         if timer_id:
             client.call("timer.cancel", id=timer_id)
         client.call("settings.patch", clock_face=settings["clock_face"])
@@ -3058,6 +3087,83 @@ def run_workflows(
                         client.call("qa.stage_fixture", id="atlas", home=before)
                         client.call("qa.wait_for", fixture_atlas_home=before, timeout_ms=6000)
 
+            # Bug #32 regression: confirmed Restart Quack on disposable simulator preserves timer.set deadline.
+            if not unit01:
+                with collect_workflow("02-restart-timer-persists"):
+                    persisted_tid = None
+                    try:
+                        baseline_patch = {
+                            k: settings_before[k]
+                            for k in ("volume", "brightness", "focus_mode", "clock_face", "accent", "launcher", "muted")
+                            if settings_before and k in settings_before
+                        }
+                        if baseline_patch:
+                            client.call("settings.patch", **baseline_patch)
+                        if settings_before and "orientation_mode" in settings_before:
+                            client.call("display.orientation_set", mode=settings_before["orientation_mode"])
+                        created = client.call("timer.set", label="Restart Persist", duration_secs=240)["timer"]
+                        persisted_tid = created["id"]
+                        launch_from_grid("Settings", "quack-settings")
+                        settings_els = client.call("qa.ui_tree")["elements"]
+                        restart_btn = next(
+                            el for el in settings_els
+                            if el.get("role") == "Button" and el.get("label") == "Restart Quack"
+                        )
+                        client.call("qa.act", action="tap", dispatch=dispatch, ref=restart_btn["ref"], settle_ms=250)
+                        dialog_els = client.call("qa.ui_tree")["elements"]
+                        confirm_btn = next(
+                            el for el in dialog_els
+                            if el.get("role") == "Button" and el.get("label") == "Restart"
+                        )
+                        try:
+                            client.call("qa.act", action="tap", dispatch=dispatch, ref=confirm_btn["ref"],
+                                        settle_ms=100, timeout=4.0)
+                        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
+                            pass
+                        deadline = time.monotonic() + 15.0
+                        restarted = False
+                        while time.monotonic() < deadline:
+                            time.sleep(0.25)
+                            try:
+                                post_snap = client.call("qa.snapshot", timeout=2.0)
+                            except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException, RuntimeError):
+                                continue
+                            if not post_snap.get("silent_lease_active"):
+                                restarted = True
+                                break
+                        if not restarted:
+                            raise RuntimeError("disposable Restart Quack did not relaunch within 15s")
+                        client.call("qa.lease", action="acquire", audible=audible, ttl_secs=360)
+                        client.call("app.open", app="clock")
+                        glance_snap = client.call("qa.wait_for", page="home",
+                                                  active_timer_glance_visible=True, settled=True,
+                                                  timeout_ms=5000)["snapshot"]
+                        timers_after = client.call("timer.list")["timers"]
+                        persisted = next(
+                            (t for t in timers_after
+                             if t.get("id") == persisted_tid and t.get("label") == "Restart Persist"),
+                            None,
+                        )
+                        grab("06b-after-restart-timer", annotate=False, expected_size=(1280, 800))
+                        check(
+                            "02-restart-timer-persists",
+                            persisted is not None
+                            and persisted.get("fires_at") == created.get("fires_at")
+                            and "Restart Persist" in glance_snap.get("active_timer_glance_text", ""),
+                            f"restarted={restarted} persisted={persisted} glance={glance_snap.get('active_timer_glance_text')!r}",
+                        )
+                    finally:
+                        if persisted_tid:
+                            try:
+                                client.call("timer.cancel", id=persisted_tid)
+                            except Exception:
+                                pass
+                        client.call("settings.patch", clock_face="minimal", launcher="grid", accent="ivory")
+                        client.call("focus.set", mode="off")
+                        client.call("display.orientation_set", mode="landscape")
+                        client.call("app.open", app="clock")
+                        client.call("qa.wait_for", page="home", timer_count=0, settled=True, timeout_ms=4000)
+
         # ---- Shard Group 2: home-media -----------------------------------------------------
         if run_full and "home-media" in active_groups:
             if shard_total > 1:
@@ -3249,6 +3355,83 @@ def run_workflows(
                                                     capture_video, fps=12, max_frames=26)
                                     else:
                                         capture_video()
+
+                                    if variant == "h264-hls":
+                                        def find_mirror_el(label, role="Button"):
+                                            els = client.call("qa.ui_tree")["elements"]
+                                            return next(
+                                                (e for e in els if e.get("role") == role and e.get("label") == label),
+                                                None,
+                                            )
+
+                                        def ensure_mirror_chrome(size):
+                                            src = find_mirror_el("QA iPhone", "Text")
+                                            if src is None or src["bounds"][1] >= size[1]:
+                                                client.call("qa.act", action="tap", dispatch=dispatch,
+                                                            x=size[0] // 2, y=size[1] // 2, settle_ms=260)
+
+                                        try:
+                                            for m_orient, m_portrait, m_size in (
+                                                ("landscape", False, (1280, 800)),
+                                                ("portrait", True, (800, 1280)),
+                                            ):
+                                                client.call("display.orientation_set", mode=m_orient)
+                                                client.call("qa.wait_for", page="mirror", portrait=m_portrait,
+                                                            settled=True, timeout_ms=4000)
+
+                                                # Seekable HLS transport shows Play/Pause, Back/Forward 10s, and Video position.
+                                                client.call("qa.mirror", action="video-state", state="1002 34 180 0 180 1")
+                                                deadline_ctl = time.monotonic() + 2.5
+                                                pause_btn = None
+                                                while time.monotonic() < deadline_ctl:
+                                                    pause_btn = find_mirror_el("Pause video", "Button")
+                                                    if pause_btn is not None:
+                                                        break
+                                                    time.sleep(0.08)
+                                                if pause_btn is not None and pause_btn["bounds"][1] >= m_size[1]:
+                                                    client.call("qa.act", action="tap", dispatch=dispatch,
+                                                                x=m_size[0] // 2, y=m_size[1] // 2, settle_ms=260)
+                                                    pause_btn = find_mirror_el("Pause video", "Button")
+                                                back_btn = find_mirror_el("Back 10 seconds", "Button")
+                                                fwd_btn = find_mirror_el("Forward 10 seconds", "Button")
+                                                seek_slider = find_mirror_el("Video position", "Slider")
+                                                seek_els = (pause_btn, back_btn, fwd_btn, seek_slider)
+                                                seek_ok = all(
+                                                    el is not None
+                                                    and 0.0 <= el["bounds"][1]
+                                                    and el["bounds"][1] + el["bounds"][3] <= m_size[1]
+                                                    for el in seek_els
+                                                )
+                                                grab(f"13-airplay-seekable-{m_orient}", annotate=False, expected_size=m_size)
+
+                                                # Raw screen mirroring (`video-state = off`) hides playback/seek transport.
+                                                client.call("qa.mirror", action="video-state", state="off")
+                                                deadline_raw = time.monotonic() + 2.5
+                                                while time.monotonic() < deadline_raw:
+                                                    if find_mirror_el("Pause video", "Button") is None:
+                                                        break
+                                                    time.sleep(0.08)
+                                                ensure_mirror_chrome(m_size)
+                                                raw_ok = (
+                                                    find_mirror_el("Close AirPlay video", "Button") is not None
+                                                    and find_mirror_el("Pause video", "Button") is None
+                                                    and find_mirror_el("Play video", "Button") is None
+                                                    and find_mirror_el("Back 10 seconds", "Button") is None
+                                                    and find_mirror_el("Forward 10 seconds", "Button") is None
+                                                    and find_mirror_el("Video position", "Slider") is None
+                                                )
+                                                check(
+                                                    f"06-airplay-mirror-controls-{m_orient}",
+                                                    seek_ok and raw_ok,
+                                                    f"seek_ok={seek_ok} raw_ok={raw_ok} size={m_size}",
+                                                )
+                                        finally:
+                                            try:
+                                                client.call("qa.mirror", action="video-state", state="off")
+                                            except Exception:
+                                                pass
+                                            client.call("display.orientation_set", mode="landscape")
+                                            client.call("qa.wait_for", portrait=False, settled=True, timeout_ms=4000)
                                 finally:
                                     try:
                                         client.call("qa.mirror", action="disconnect")
@@ -3726,6 +3909,7 @@ def run_workflows(
                 conversation_checks["run_conversation_checks"](
                     client, dispatch, check, grab, record_clip,
                     negative_control=feature_negative_control, verify_history=not unit01,
+                    unit01=unit01,
                 )
 
                 run_volume_hud_checks(client, check, grab, record_clip, simulator=not unit01)
