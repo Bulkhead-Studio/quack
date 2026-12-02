@@ -267,9 +267,27 @@ fn read_wav_16k_mono(path: &Path) -> Result<Vec<i16>, String> {
         .map_err(|e| format!("read wav {}: {e}", path.display()))
 }
 
-/// Scales `near_end` so its active RMS matches `target_rms_dbfs` (for `SER = 0 dB` double-talk).
+// Use the original activity mask for both measurements so quieter syllables remain
+// in the comparison after scaling.
+fn active_speech_dbfs(original: &[i16], measured: &[i16]) -> Option<f32> {
+    assert_eq!(original.len(), measured.len());
+    let mut energy = 0.0;
+    let mut count = 0;
+    for (source, output) in original.chunks(FRAME_SAMPLES).zip(measured.chunks(FRAME_SAMPLES)) {
+        if rms_dbfs_i16(source) > -45.0 {
+            energy += sum_sq_i16(output);
+            count += output.len() as u64;
+        }
+    }
+    rms_dbfs_from_energy(energy, count)
+}
+
 fn scale_pcm_to_rms_dbfs(samples: &[i16], target_rms_dbfs: f32) -> Vec<i16> {
-    let cur_dbfs = rms_dbfs_i16(samples);
+    let active_dbfs = active_speech_dbfs(samples, samples).unwrap_or(-120.0);
+    scale_pcm_from_level(samples, active_dbfs, target_rms_dbfs)
+}
+
+fn scale_pcm_from_level(samples: &[i16], cur_dbfs: f32, target_rms_dbfs: f32) -> Vec<i16> {
     if cur_dbfs <= -90.0 {
         return samples.to_vec();
     }
@@ -278,6 +296,16 @@ fn scale_pcm_to_rms_dbfs(samples: &[i16], target_rms_dbfs: f32) -> Vec<i16> {
         .iter()
         .map(|&s| (s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16)
         .collect()
+}
+
+#[test]
+fn barge_in_calibration_ignores_silence_padding() {
+    let speech = vec![3200_i16; FRAME_SAMPLES];
+    let mut padded = vec![0_i16; FRAME_SAMPLES * 3];
+    padded.extend_from_slice(&speech);
+    let scaled = scale_pcm_to_rms_dbfs(&padded, -26.0);
+    let level = rms_dbfs_i16(&scaled[FRAME_SAMPLES * 3..]);
+    assert!((level + 26.0).abs() < 0.05, "active speech at {level:.2} dBFS");
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +662,7 @@ struct ClosedLoopAppliance {
     aec_resid_conv_sum_sq: f64,
     aec_resid_conv_samples: u64,
     recent_speaker_rms_dbfs: f32,
+    recent_raw_echo_energy: Option<f64>,
     _scratch: TempDir,
 }
 
@@ -795,6 +824,7 @@ impl ClosedLoopAppliance {
             aec_resid_conv_sum_sq: 0.0,
             aec_resid_conv_samples: 0,
             recent_speaker_rms_dbfs: -120.0,
+            recent_raw_echo_energy: None,
             _scratch: scratch,
         };
         if with_sample_home {
@@ -961,6 +991,7 @@ impl ClosedLoopAppliance {
                 .expect("WebRTC Aec3::process_frame");
         }
 
+        self.recent_raw_echo_energy = mic_raw_copy.as_deref().map(sum_sq_i16);
         if let Some(raw_copy) = mic_raw_copy {
             self.far_active_ticks = self.far_active_ticks.saturating_add(1);
             // Allow ~0.9 s (45 ticks) of active far-end playback for AEC3 filter convergence.
@@ -1993,6 +2024,7 @@ struct LiveScenarioMetrics {
     self_barge_in_under_echo: usize,
     echo_resid_samples: Vec<f32>,
     human_double_talk_barge_in: Option<bool>,
+    barge_calibration_dbfs: Option<(f32, f32)>,
     barge_cutoff_ms: Option<u64>,
     barge_local_flush_ms: Option<u64>,
     far_field_turns_passed: usize,
@@ -2088,7 +2120,7 @@ fn run_bargein_scenario(
     }
     // Wait until Gemini begins speaking and accumulates 500 ms (25 ticks) of active audio.
     let mut speaking_ticks = 0u32;
-    let mut echo_window = VecDeque::with_capacity(25);
+    let mut echo_energy = 0.0;
     let wait_speak = Instant::now();
     while wait_speak.elapsed() < Duration::from_secs(12) && speaking_ticks < 25 {
         let tick_t0 = Instant::now();
@@ -2101,25 +2133,32 @@ fn run_bargein_scenario(
                 redact_secret(&err, ctx.api_key)
             )));
         }
-        if app.recent_speaker_rms_dbfs > -42.0 {
+        if app.recent_speaker_rms_dbfs > -42.0
+            && let Some(energy) = app.recent_raw_echo_energy
+        {
             speaking_ticks += 1;
-            // Approximate mic echo RMS (-10 dB coupling from speaker RMS) for SER = 0 dB scaling.
-            echo_window.push_back(app.recent_speaker_rms_dbfs - 10.0);
+            echo_energy += energy;
         }
         if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
             std::thread::sleep(rem);
         }
     }
-    let echo_est_dbfs = if echo_window.is_empty() {
-        -24.0
-    } else {
-        echo_window.iter().sum::<f32>() / echo_window.len() as f32
-    };
-    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, echo_est_dbfs);
+    if speaking_ticks < 25 {
+        app.stop_voice(Some(&barge_monitor));
+        failures.push(format!("Scenario 5: only {speaking_ticks}/25 eligible raw echo frames"));
+        return Ok(());
+    }
+    let raw_echo_dbfs = rms_dbfs_from_energy(echo_energy, u64::from(speaking_ticks) * FRAME_SAMPLES as u64)
+        .expect("measured echo window is non-empty");
+    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, raw_echo_dbfs);
+    let speech_dbfs = active_speech_dbfs(&bargein_raw, &bargein_scaled).unwrap_or(-120.0);
+    metrics.barge_calibration_dbfs = Some((raw_echo_dbfs, speech_dbfs));
+    if (speech_dbfs - raw_echo_dbfs).abs() > 0.1 {
+        failures.push(format!("Scenario 5: active speech {speech_dbfs:.2} dBFS misses measured echo {raw_echo_dbfs:.2} dBFS"));
+    }
 
-    let was_speaking_before_barge =
-        speaking_ticks >= 25 && app.snap()["state"] == "speaking";
     let pre_barge_state = app.snap()["state"].clone();
+    let was_speaking_before_barge = pre_barge_state == "speaking";
     let tool_calls_before = barge_monitor.tool_calls.lock().unwrap().len();
     let interrupted_turn = app.controller.runtime().ctx.sessions.current_turn_id();
     let mut barge_onset_at: Option<Instant> = None;
@@ -2210,7 +2249,7 @@ fn run_bargein_scenario(
     let human_double_talk_barge_in = server_barge_in || local_barge_in_confirmed;
     if !human_double_talk_barge_in {
         failures.push(format!(
-            "Scenario 5: no confirmed human barge-in (active_frames={speaking_ticks}, pre_barge_state={pre_barge_state}, opener_tools={tool_calls_before}, target={echo_est_dbfs:.1} dBFS, local_flush_seen={local_barge_triggered}, followup_tool={followup_tool_ran})",
+            "Scenario 5: no confirmed human barge-in (active_frames={speaking_ticks}, pre_barge_state={pre_barge_state}, opener_tools={tool_calls_before}, measured_echo={raw_echo_dbfs:.1} dBFS, active_speech={speech_dbfs:.1} dBFS, local_flush_seen={local_barge_triggered}, followup_tool={followup_tool_ran})",
         ));
     }
     // Under `VoiceVadConfig::balanced()` (`START_SENSITIVITY_LOW` over WAN), Gemini requires
@@ -2390,7 +2429,7 @@ fn run_live_scenario_job(
                 };
                 metrics.far_field_turns_total += 1;
                 let raw_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
-                let quiet_wav = scale_pcm_to_rms_dbfs(&raw_wav, -36.0);
+                let quiet_wav = scale_pcm_from_level(&raw_wav, rms_dbfs_i16(&raw_wav), -36.0);
                 let monitor = start_fresh_live_session(
                     &mut app,
                     ctx.api_key,
@@ -2728,6 +2767,7 @@ fn live_closed_loop_voice_eval() {
     let mut self_barge_in_under_echo = 0usize;
     let mut echo_resid_samples: Vec<f32> = Vec::new();
     let mut human_double_talk_barge_in = false;
+    let mut barge_calibration_dbfs = None;
     let mut barge_cutoff_ms: Option<u64> = None;
     let mut barge_local_flush_ms: Option<u64> = None;
     let mut far_field_turns_passed = 0usize;
@@ -2743,6 +2783,7 @@ fn live_closed_loop_voice_eval() {
         echo_resid_samples.extend(res.metrics.echo_resid_samples);
         if let Some(b) = res.metrics.human_double_talk_barge_in {
             human_double_talk_barge_in = b;
+            barge_calibration_dbfs = res.metrics.barge_calibration_dbfs;
         }
         if res.metrics.barge_cutoff_ms.is_some() {
             barge_cutoff_ms = res.metrics.barge_cutoff_ms;
@@ -2779,6 +2820,8 @@ fn live_closed_loop_voice_eval() {
             "self_barge_in_under_echo": self_barge_in_under_echo,
             "echo_loopback_resid_rms_dbfs": echo_resid_samples,
             "human_double_talk_barge_in": human_double_talk_barge_in,
+            "barge_opener_raw_echo_dbfs": barge_calibration_dbfs.map(|(echo, _)| echo),
+            "barge_active_speech_dbfs": barge_calibration_dbfs.map(|(_, speech)| speech),
             "barge_in_cutoff_ms": barge_cutoff_ms,
             "barge_in_local_flush_ms": barge_local_flush_ms,
             "far_field_turns_passed": far_field_turns_passed,
