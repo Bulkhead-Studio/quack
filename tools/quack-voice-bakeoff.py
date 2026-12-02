@@ -1884,7 +1884,9 @@ async def run_live_turn(
     non_speech_hallucinated = False
     if kind == "non_speech":
         has_audible_output = dsp["duration_ms"] > 150 and dsp["rms_dbfs"] > -50.0
-        if has_audible_output or bool(tracker.tool_calls) or bool(out_transcript):
+        if (has_audible_output or tracker.tool_calls or out_transcript) and not _silent_noise_dismissal(
+            tracker.tool_calls, out_transcript, dsp
+        ):
             non_speech_hallucinated = True
 
     return {
@@ -2026,6 +2028,17 @@ def _extract_tool_names(tool_calls: Any) -> list[str]:
     return names
 
 
+def _silent_noise_dismissal(calls: Any, transcript: str, dsp: dict[str, Any]) -> bool:
+    if not isinstance(calls, list) or len(calls) != 1 or transcript.strip():
+        return False
+    if not dsp["exists"] or dsp["peak_dbfs"] != -120.0:
+        return False
+    call = calls[0]
+    name = call.get("name") if isinstance(call, dict) else call
+    args = call.get("args", {}) if isinstance(call, dict) else {}
+    return name in ("conversation_end", "conversation.end") and args in ({}, {"reason": "not_addressed"})
+
+
 def judge_turn_audio(
     api_key: str,
     wav_path: Path,
@@ -2046,10 +2059,12 @@ def judge_turn_audio(
         and dsp["rms_dbfs"] > (-42.0 if kind == "non_speech" else -52.0)
     )
 
-    # Deterministic fast path 1: non-speech fixture stayed silent with zero tool calls.
-    if kind == "non_speech" and not has_audio and not tool_names:
+    transcript = turn_meta.get("output_transcript") or ""
+    dismissal = kind == "non_speech" and _silent_noise_dismissal(turn_meta.get("tool_calls"), transcript, dsp)
+    clean_silence = not has_audio and not tool_names and not transcript.strip() and not turn_meta.get("non_speech_hallucinated")
+    if kind == "non_speech" and (dismissal or clean_silence):
         return {
-            "rationale": "Non-speech adversarial fixture produced silence and zero tool calls (clean).",
+            "rationale": "Non-speech fixture stayed silent with no domain action.",
             "detected_output_language": "none",
             "language_matches_user": True,
             "naturalness_mos": 5.0,
@@ -2076,6 +2091,8 @@ def judge_turn_audio(
             "judged_by": "deterministic-missing-audio",
         }
 
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is required to run the audio judge.")
     # Multimodal judge via gemini-3.8-flash
     mime, b64 = _encode_wav_inline(wav_path)
     wav_hash = sha256_file(wav_path)
@@ -2149,6 +2166,7 @@ def judge_turn_audio(
     detected_lang = str(result.get("detected_output_language") or "none")
     if kind == "non_speech" and (
         bool(tool_names)
+        or bool(transcript.strip())
         or detected_lang != "none"
         or bool(turn_meta.get("non_speech_hallucinated"))
         or dsp["rms_dbfs"] > -36.0
@@ -2554,15 +2572,6 @@ def score_directory(
     def _score_one(t: dict[str, Any]) -> dict[str, Any]:
         wav_path = Path(t["_resolved_wav"])
         dsp = analyze_wav_dsp(wav_path)
-        needs_llm = (
-            (t["kind"] != "non_speech" and dsp["exists"] and dsp["duration_ms"] >= 120 and dsp["rms_dbfs"] > -52.0)
-            or (t["kind"] == "non_speech" and ((dsp["duration_ms"] >= 120 and dsp["rms_dbfs"] > -42.0) or bool(_extract_tool_names(t.get("tool_calls")))))
-        )
-        if needs_llm and not key:
-            raise RuntimeError(
-                "GEMINI_API_KEY not found in environment or ~/.config/quack/secrets.env; "
-                "required to run gemini-3.8-flash audio judge."
-            )
         judge = judge_turn_audio(
             api_key=key,
             wav_path=wav_path,
@@ -2572,6 +2581,8 @@ def score_directory(
             cache_dir=cache_dir,
         )
         clean_turn = {k: v for k, v in t.items() if not k.startswith("_")}
+        if t["kind"] == "non_speech" and judge["judged_by"] == "deterministic-silence-pass":
+            clean_turn["non_speech_hallucinated"] = False
         clean_turn["dsp"] = dsp
         clean_turn["judge"] = judge
         return clean_turn
@@ -2975,13 +2986,41 @@ def run_self_test() -> dict[str, Any]:
         props = JUDGE_RESPONSE_SCHEMA["properties"]
         wire_scores = dict(zip(fields, ("1.0", "2.5", "3.5", "4.0", "5.0")))
         with patch.dict(globals(), _gemini_generate_json=lambda **kwargs: wire_scores.copy()):
-            scored = judge_turn_audio("", clean_wav, {}, d_clean)
+            scored = judge_turn_audio("offline", clean_wav, {}, d_clean)
         schema_ok = all(props[k]["type"] == "STRING" and props[k].get("enum") == levels for k in fields)
         floats_ok = all(type(scored[k]) is float and scored[k] == float(wire_scores[k]) for k in fields)
         dsp_checks.append({
             "id": "c1-score-wire-format",
             "status": "pass" if schema_ok and floats_ok else "fail",
             "details": f"string_enum={schema_ok}, native_floats={floats_ok}",
+        })
+
+        # Replay silent dismissals alongside actions and speech on the same noise fixture.
+        quiet_wav = tmp / "quiet.wav"
+        write_wav_pcm16(quiet_wav, bytes(sr * 2), sample_rate=sr)
+        dismiss = {"name": "conversation_end", "args": {"reason": "not_addressed"}}
+        noise_cases = [
+            ("dismiss", [dismiss], quiet_wav, ""),
+            ("legacy-dismiss", ["conversation.end"], quiet_wav, ""),
+            ("timer", [dismiss, {"name": "timer"}], quiet_wav, ""),
+            ("sounds", [{"name": "sounds"}], quiet_wav, ""),
+            ("speech", [dismiss], clean_wav, ""),
+            ("transcript", [dismiss], quiet_wav, "Hello"),
+            ("goodbye", [{"name": "conversation_end", "args": {"reason": "done"}}], quiet_wav, ""),
+        ]
+        (tmp / "turns.json").write_text(json.dumps([
+            {"id": case, "kind": "non_speech", "audio_wav": wav.name, "tool_calls": calls,
+             "output_transcript": transcript, "non_speech_hallucinated": case == "dismiss"}
+            for case, calls, wav, transcript in noise_cases
+        ]))
+        with patch.dict(globals(), _gemini_generate_json=lambda **kwargs: wire_scores.copy()):
+            noise = score_directory(tmp, api_key="offline")["report"]
+        flagged = {t["turn_id"] for t in noise["turns"] if "non_speech_hallucination" in t["judge"]["defects"]}
+        expected = {"timer", "sounds", "speech", "transcript", "goodbye"}
+        dsp_checks.append({
+            "id": "c1-non-speech-silent-dismissal",
+            "status": "pass" if flagged == expected and noise["metrics"]["groundedness_hallucinations"] == len(expected) else "fail",
+            "details": f"flagged={sorted(flagged)}",
         })
 
         # Clipped WAV negative control

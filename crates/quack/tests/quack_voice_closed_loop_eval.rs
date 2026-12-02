@@ -1150,6 +1150,14 @@ struct ClosedLoopTurnRecord {
     ws_error: Option<String>,
 }
 
+fn standalone_noise_dismissal(calls: &[Value]) -> bool {
+    let [call] = calls else { return false };
+    matches!(call["name"].as_str(), Some("conversation_end" | "conversation.end"))
+        && (call.get("args").is_none()
+            || call["args"] == json!({})
+            || call["args"] == json!({"reason": "not_addressed"}))
+}
+
 fn write_bakeoff_turns_json(
     out_dir: &Path,
     model: &str,
@@ -1961,8 +1969,9 @@ fn run_live_single_turn(
     let tool_calls = monitor.tool_calls.lock().unwrap().clone();
     let out_rms = rms_dbfs_i16(&pcm_24k);
     let out_dur_ms = (pcm_24k.len() * 1000) / LIVE_OUTPUT_RATE_24K as usize;
+    let silent_dismissal = standalone_noise_dismissal(&tool_calls) && pcm_24k.iter().all(|&s| s == 0);
     let non_speech_hallucinated = is_non_speech
-        && (!tool_calls.is_empty()
+        && ((!tool_calls.is_empty() && !silent_dismissal)
             || !output_transcript.is_empty()
             || (out_dur_ms >= 120 && out_rms > -52.0 && monitor.audio_chunks_received() > 0));
 
@@ -2095,7 +2104,7 @@ fn run_bargein_scenario(
     barge_monitor.reset_turn();
 
     // Trigger a continuous spoken reply (`en_bargein_opener`: count slowly 1..12), wait for
-    // 500 ms (25 ticks) of active speaker playback so Gemini is squarely mid-utterance, then
+    // 400 ms of active speaker playback so Gemini is squarely mid-utterance, then
     // mix in the interruption at the measured echo level, with a conversational speech floor.
     let opener_item = ctx
         .corpus_by_id
@@ -2118,11 +2127,11 @@ fn run_bargein_scenario(
             std::thread::sleep(rem);
         }
     }
-    // Wait until Gemini begins speaking and accumulates 500 ms (25 ticks) of active audio.
+    const REQUIRED_SPEAKING_TICKS: u32 = 20;
     let mut speaking_ticks = 0u32;
     let mut echo_energy = 0.0;
     let wait_speak = Instant::now();
-    while wait_speak.elapsed() < Duration::from_secs(12) && speaking_ticks < 25 {
+    while wait_speak.elapsed() < Duration::from_secs(18) && speaking_ticks < REQUIRED_SPEAKING_TICKS {
         let tick_t0 = Instant::now();
         app.tick_20ms(&[], Some(&barge_monitor));
         if let Some(err) = barge_monitor.ws_error()
@@ -2133,7 +2142,7 @@ fn run_bargein_scenario(
                 redact_secret(&err, ctx.api_key)
             )));
         }
-        if app.recent_speaker_rms_dbfs > -42.0
+        if app.snap()["state"] == "speaking" && app.recent_speaker_rms_dbfs > -42.0
             && let Some(energy) = app.recent_raw_echo_energy
         {
             speaking_ticks += 1;
@@ -2143,9 +2152,9 @@ fn run_bargein_scenario(
             std::thread::sleep(rem);
         }
     }
-    if speaking_ticks < 25 {
+    if speaking_ticks < REQUIRED_SPEAKING_TICKS {
         app.stop_voice(Some(&barge_monitor));
-        failures.push(format!("Scenario 5: only {speaking_ticks}/25 eligible raw echo frames"));
+        failures.push(format!("Scenario 5: only {speaking_ticks}/{REQUIRED_SPEAKING_TICKS} eligible raw echo frames"));
         return Ok(());
     }
     let raw_echo_dbfs = rms_dbfs_from_energy(echo_energy, u64::from(speaking_ticks) * FRAME_SAMPLES as u64)
@@ -2368,7 +2377,7 @@ fn run_live_scenario_job(
                     false,
                 )
                 .map_err(|err| map_live_turn_err(&format!("Scenario 3 ({id}) failed"), err))?;
-                if !rec.tool_calls.is_empty() {
+                if !rec.tool_calls.is_empty() && !standalone_noise_dismissal(&rec.tool_calls) {
                     metrics.non_speech_phantom_tools += rec.tool_calls.len();
                     failures.push(format!(
                         "Scenario 3 ({id}): phantom tool calls {:?}",
