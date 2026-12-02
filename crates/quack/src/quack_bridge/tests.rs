@@ -294,7 +294,7 @@ mod tests {
         );
         assert!(result.ok, "{}", result.output);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (driver.pending_sound.is_none() || !prepared.screen.get_sounds_fullbleed())
+        while (!driver.sound.has_pending_clip() || !prepared.screen.get_sounds_fullbleed())
             && Instant::now() < deadline
         {
             driver.poll(&prepared.screen, crate::core::Phase::Speaking);
@@ -304,19 +304,30 @@ mod tests {
             prepared.screen.get_sounds_fullbleed(),
             "duck visual is shown during voice"
         );
-        assert!(driver.pending_sound.is_some());
-        assert!(driver.active_sound_source.is_none());
+        assert!(driver.sound.has_pending_clip());
+        assert!(driver.sound.active_source().is_none());
 
         controller.voice_speaking.store(false, Ordering::Release);
         driver.poll(&prepared.screen, crate::core::Phase::Home);
         assert!(
-            driver.active_sound_source.is_none(),
+            driver.sound.active_source().is_none(),
             "breath gap starts after drain"
         );
-        driver.sound_quiet_at = Some(Instant::now() - Duration::from_millis(150));
+        if let crate::quack_bridge::media::SoundPlaybackPhase::WaitingForQuiet {
+            quiet_since, ..
+        } = &mut driver.sound.phase
+        {
+            *quiet_since = Some(Instant::now() - Duration::from_millis(150));
+        } else {
+            panic!(
+                "expected WaitingForQuiet before quiet gap elapsed, got {:?}",
+                driver.sound.phase
+            );
+        }
         driver.poll(&prepared.screen, crate::core::Phase::Home);
         let source = driver
-            .active_sound_source
+            .sound
+            .active_source()
             .expect("WAV started after the gap");
         assert!(driver.player.is_active(source));
     }
@@ -383,9 +394,13 @@ mod tests {
         assert!(!prepared.screen.get_music_paused());
         assert_eq!(prepared.screen.get_music_title().as_str(), "Sender next track");
 
+        // Single-owner arbitration: entering AirPlay audio stops local Spotify playback so it
+        // cannot resurface underneath when AirPlay later disconnects.
         controller.set_airplay_music(None);
         driver.poll(&prepared.screen, crate::core::Phase::Home);
-        assert_eq!(prepared.screen.get_music_title().as_str(), "Instant Crush");
+        assert!(!prepared.screen.get_music_playing());
+        let np = controller.runtime.ctx.music.now_playing();
+        assert!(!np.playing && !np.paused);
 
         controller.runtime.ctx.music.stop_local();
         controller.mark_ui_dirty();
@@ -538,7 +553,8 @@ path = "duck-2.wav"
                 "sounds.different cleared full-bleed overlay before alternate image decoded"
             );
             if driver
-                .sound_image
+                .sound
+                .image
                 .as_ref()
                 .is_some_and(|(p, img)| p == &next_path && img.size().width > 0)
             {
@@ -2777,7 +2793,7 @@ mod voice_canvas_tests {
         let mut done_ok = None;
         while Instant::now() < deadline {
             while let Ok(evt) = core_rx.try_recv() {
-                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = evt {
                     done_ok = Some(ok);
                 }
             }
@@ -2859,7 +2875,7 @@ mod voice_canvas_tests {
         let mut done_ok2 = None;
         while Instant::now() < deadline {
             while let Ok(evt) = core_rx2.try_recv() {
-                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = evt {
                     done_ok2 = Some(ok);
                 }
             }
@@ -2948,7 +2964,7 @@ mod voice_canvas_tests {
         let mut done_ok = None;
         while Instant::now() < deadline {
             while let Ok(evt) = core_rx.try_recv() {
-                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = evt {
                     done_ok = Some(ok);
                 }
             }
@@ -3011,7 +3027,7 @@ mod voice_canvas_tests {
         let mut done_ok = None;
         while Instant::now() < deadline {
             while let Ok(evt) = core_rx.try_recv() {
-                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = evt {
                     done_ok = Some(ok);
                 }
             }
@@ -3036,6 +3052,59 @@ mod voice_canvas_tests {
                     ..
                 }
             ))
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn media_stop_tool_during_voice_turn_still_emits_quack_voice_done_for_initial_turn_id() {
+        let dir = TestDir::new("media-stop-voice-done");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 4);
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+        let initial_turn_id = handle.turn_id();
+
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-media-stop".into(),
+            name: "media.stop".into(),
+            arguments: json!({}),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session.push(VoiceEvent::TurnComplete);
+        session.close_stream();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut emitted = None;
+        while Instant::now() < deadline {
+            while let Ok(evt) = core_rx.try_recv() {
+                if let CoreEvent::QuackVoiceDone { turn_id, ok } = evt {
+                    emitted = Some((turn_id, ok));
+                }
+            }
+            if emitted.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            emitted,
+            Some((initial_turn_id, true)),
+            "media.stop calling sessions.barge_in() must never suppress QuackVoiceDone"
         );
     }
 }
@@ -3397,6 +3466,280 @@ mod wave2_bridge_tests {
         controller.project_runtime_to_screen(&screen, None, true);
         let cards_after = screen.get_cards();
         assert_eq!(cards_before, cards_after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_presentation_state_prevents_a_b_a_stale_image_overwrite_and_resets_phase() {
+        use crate::quack_bridge::media::{SoundPlaybackPhase, SoundPresentationState};
+        use crate::ui::renderer::{Kind, prepare_fb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-sound-pres-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packs/alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("packs/beta")).unwrap();
+        let img_a_path = dir.join("packs/alpha/visual.png");
+        let img_b_path = dir.join("packs/beta/visual.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 221, 55, 255]))
+            .save(&img_a_path)
+            .unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 220, 255]))
+            .save(&img_b_path)
+            .unwrap();
+        let wav_a = dir.join("packs/alpha/alpha-take-1.wav");
+        let wav_b = dir.join("packs/beta/beta-take-1.wav");
+        audio::wav::write_mono(&wav_a, 24_000, &vec![0; 4_800]).unwrap();
+        audio::wav::write_mono(&wav_b, 24_000, &vec![0; 4_800]).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let controller = QuackApplianceController::from_config(&cfg).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        // 1. A -> B -> A while B decode is stale / mismatched ID must never overwrite A's image.
+        let path_a = img_a_path.display().to_string();
+        let path_b = img_b_path.display().to_string();
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "alpha" })).ok);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while driver.sound.image.is_none() && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(driver.sound.image_ref().map(|(p, _)| p), Some(path_a.as_str()));
+
+        // Switch to B, then back to A before completing B's decode channel.
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "beta" })).ok);
+        driver.prepare_sound();
+        assert!(driver.sound.image_rx.is_some());
+        let id_b = driver.sound.presentation_id.unwrap();
+
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "alpha" })).ok);
+        driver.prepare_sound();
+        assert!(
+            driver.sound.image_rx.is_none(),
+            "returning to A with decoded image must cancel B's in-flight decode"
+        );
+
+        // Even if a stale image result for id_b resolves later on image_rx, it must be rejected.
+        let id_a2 = driver.sound.presentation_id.unwrap();
+        let (stale_tx, stale_rx) = tokio::sync::oneshot::channel();
+        driver.sound.image_rx = Some((id_b, path_b.clone(), stale_rx));
+        let _ = stale_tx.send(Some(DecodedRgba {
+            width: 4,
+            height: 4,
+            pixels: vec![0xff; 64],
+        }));
+        driver.sound.poll_pending_assets();
+        assert_eq!(driver.sound.presentation_id, Some(id_a2));
+        assert_eq!(
+            driver.sound.image_ref().map(|(p, _)| p),
+            Some(path_a.as_str()),
+            "stale B decode with old presentation_id must never overwrite A's artwork"
+        );
+
+        // 2. clear() resets phase back to Idle cleanly.
+        let _ = SoundPresentationState::clear(&mut driver.sound, &driver.player);
+        assert!(matches!(driver.sound.phase, SoundPlaybackPhase::Idle));
+        assert!(driver.sound.image.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_owner_media_arbitration_and_youtube_music_projection() {
+        use crate::core::UiEvent;
+        use crate::ui::Screen;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::music::{ClockConfidence, MusicProviderKind, MusicTransportAction};
+        use quack_agent::youtube::YouTubeStatus;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-media-arb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packs/rain")).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 80, 255]))
+            .save(dir.join("packs/rain/visual.png"))
+            .unwrap();
+        audio::wav::write_mono(&dir.join("packs/rain/rain-take-1.wav"), 24_000, &vec![0; 4_800])
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let controller = QuackApplianceController::from_config(&cfg).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        // 1. AirPlay audio starting stops Sound Pack, YouTube, and local Music.
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "rain" })).ok);
+        controller.runtime.ctx.youtube.open(Some("lo-fi"));
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Around the World",
+            "Daft Punk",
+            None,
+            None,
+            true,
+            0,
+            Some(200_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(prepared.screen.get_music_playing());
+
+        let mut airplay = crate::airplay::NowPlaying::default();
+        airplay.source = "Phone".into();
+        airplay.title = "AirPlay Track".into();
+        airplay.set_playing(true);
+        controller.set_airplay_music(Some(airplay));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(prepared.screen.get_music_title().as_str(), "AirPlay Track");
+        assert!(controller.runtime.ctx.sounds.active().is_none());
+        assert_eq!(controller.runtime.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+
+        // 2. Entering AirPlay Mirror prevents Spotify/Plugin fallback and emits QuackMediaPlaying(true).
+        let _ = core_rx.try_iter().count();
+        Screen::set_mirror(&prepared.screen, true, "Phone", 1280, 720);
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Should Not Show Under Mirror",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(120_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(
+            !Screen::get_music_active(&prepared.screen),
+            "mirror_active must suppress music card/projection without falling through"
+        );
+        assert!(
+            core_rx
+                .try_iter()
+                .any(|e| matches!(e, CoreEvent::QuackMediaPlaying(true))),
+            "mirror_active must set QuackMediaPlaying(true)"
+        );
+        Screen::set_mirror(&prepared.screen, false, "", 0, 0);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+
+        // 3. YouTubeMusic and AppleMusic project cleanly into Now Playing UI.
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "ytmusic",
+            MusicProviderKind::YouTubeMusic,
+            "YouTube Music",
+            "YT Song",
+            "YT Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(prepared.screen.get_music_playing());
+        assert_eq!(prepared.screen.get_music_title().as_str(), "YT Song");
+        assert_eq!(
+            prepared.screen.get_music_control_target().as_str(),
+            "provider:ytmusic"
+        );
+
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "apple_plugin",
+            MusicProviderKind::AppleMusic,
+            "Apple Music",
+            "Apple Song",
+            "Apple Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(190_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(prepared.screen.get_music_playing());
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Apple Song");
+        assert_eq!(
+            prepared.screen.get_music_control_target().as_str(),
+            "provider:apple_plugin"
+        );
+
+        // 4. Local Spotify Connect starting stops Sounds, YouTube, and sends AirPlay Stop.
+        let mut ap2 = crate::airplay::NowPlaying::default();
+        ap2.source = "Tablet".into();
+        ap2.title = "AirPlay Active".into();
+        ap2.set_playing(true);
+        controller.set_airplay_music(Some(ap2));
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        let _ = core_rx.try_iter().count();
+
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "rain" })).ok);
+        controller.runtime.ctx.youtube.open(Some("ambient"));
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Spotify Takeover",
+            "Daft Punk",
+            None,
+            None,
+            true,
+            0,
+            Some(200_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(prepared.screen.get_music_title().as_str(), "Spotify Takeover");
+        assert!(controller.runtime.ctx.sounds.active().is_none());
+        assert_eq!(controller.runtime.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert!(core_rx.try_iter().any(|e| matches!(
+            e,
+            CoreEvent::Ui(UiEvent::MusicTransport {
+                ref target,
+                action: MusicTransportAction::Stop,
+            }) if target == "airplay"
+        )));
+
+        // 5. Closing WPE webview reconciles stale YouTube Playing/Browsing state back to Idle.
+        controller.runtime.ctx.youtube.open(Some("reconcile-test"));
+        driver.last_youtube_launch_revision = controller.runtime.ctx.youtube.launch_revision();
+        driver.last_youtube_webview_active = true;
+        driver.project_youtube(&prepared.screen);
+        assert_eq!(
+            controller.runtime.ctx.youtube.playback_state().status,
+            YouTubeStatus::Idle
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

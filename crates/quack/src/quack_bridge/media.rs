@@ -6,6 +6,164 @@
 
 use super::*;
 
+#[derive(Debug)]
+pub(super) enum SoundPlaybackPhase {
+    Idle,
+    Loading {
+        clip: Option<Arc<Clip>>,
+        clip_rx: Option<tokio::sync::oneshot::Receiver<Option<Arc<Clip>>>>,
+        image_loading: bool,
+    },
+    WaitingForQuiet {
+        clip: Arc<Clip>,
+        quiet_since: Option<Instant>,
+    },
+    Playing {
+        source: SourceId,
+        in_voice: bool,
+    },
+    Settled,
+}
+
+pub(super) struct SoundPresentationState {
+    pub(super) presentation_id: Option<u64>,
+    pub(super) phase: SoundPlaybackPhase,
+    pub(super) image: Option<(String, Image)>,
+    pub(super) image_rx: Option<(u64, String, tokio::sync::oneshot::Receiver<Option<DecodedRgba>>)>,
+    pub(super) idle_since: Option<Instant>,
+    pub(super) activity_seq: u64,
+}
+
+impl SoundPresentationState {
+    pub(super) fn new() -> Self {
+        Self {
+            presentation_id: None,
+            phase: SoundPlaybackPhase::Idle,
+            image: None,
+            image_rx: None,
+            idle_since: None,
+            activity_seq: crate::ui::screen::user_activity_seq(),
+        }
+    }
+
+    pub(super) fn image_ref(&self) -> Option<(&str, &Image)> {
+        self.image.as_ref().map(|(path, image)| (path.as_str(), image))
+    }
+
+    pub(super) fn active_source(&self) -> Option<SourceId> {
+        match self.phase {
+            SoundPlaybackPhase::Playing { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_playing(&self, player: &Player) -> bool {
+        self.active_source().is_some_and(|id| player.is_active(id))
+    }
+
+    pub(super) fn has_pending_clip(&self) -> bool {
+        matches!(
+            self.phase,
+            SoundPlaybackPhase::Loading { clip: Some(_), .. }
+                | SoundPlaybackPhase::WaitingForQuiet { .. }
+        )
+    }
+
+    pub(super) fn stop_active(&mut self, player: &Player) {
+        if let SoundPlaybackPhase::Playing { source, .. } =
+            std::mem::replace(&mut self.phase, SoundPlaybackPhase::Idle)
+        {
+            player.stop(source);
+        }
+    }
+
+    pub(super) fn clear(&mut self, player: &Player) -> bool {
+        self.stop_active(player);
+        self.presentation_id = None;
+        self.idle_since = None;
+        self.image_rx = None;
+        self.image.take().is_some()
+    }
+
+    pub(super) fn is_busy(&self, active_id: Option<u64>, player: &Player) -> bool {
+        active_id != self.presentation_id
+            || self.image_rx.is_some()
+            || matches!(
+                self.phase,
+                SoundPlaybackPhase::Loading { .. } | SoundPlaybackPhase::WaitingForQuiet { .. }
+            )
+            || self.is_playing(player)
+    }
+
+    pub(super) fn poll_pending_assets(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError::Empty;
+
+        let mut image_ready = false;
+        if let Some((_, _, rx)) = &mut self.image_rx
+            && let result = rx.try_recv()
+            && !matches!(result, Err(Empty))
+        {
+            let Some((rx_id, path, _)) = self.image_rx.take() else {
+                unreachable!();
+            };
+            let matches_current = self.presentation_id == Some(rx_id);
+            if matches_current && let Ok(Some(decoded)) = result {
+                self.image = Some((path, decoded.into_image()));
+            }
+            if let SoundPlaybackPhase::Loading {
+                clip,
+                clip_rx,
+                image_loading,
+            } = &mut self.phase
+            {
+                *image_loading = false;
+                if matches_current && clip_rx.is_none() {
+                    self.phase = match clip.take() {
+                        Some(c) => SoundPlaybackPhase::WaitingForQuiet {
+                            clip: c,
+                            quiet_since: None,
+                        },
+                        None => SoundPlaybackPhase::Settled,
+                    };
+                }
+            }
+            image_ready = matches_current;
+        }
+
+        let next_phase = match &mut self.phase {
+            SoundPlaybackPhase::Loading {
+                clip,
+                clip_rx,
+                image_loading,
+            } => {
+                if let Some(rx) = clip_rx
+                    && let result = rx.try_recv()
+                    && !matches!(result, Err(Empty))
+                {
+                    *clip_rx = None;
+                    *clip = result.ok().flatten();
+                }
+                if clip_rx.is_none() && !*image_loading {
+                    Some(match clip.take() {
+                        Some(c) => SoundPlaybackPhase::WaitingForQuiet {
+                            clip: c,
+                            quiet_since: None,
+                        },
+                        None => SoundPlaybackPhase::Settled,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(next) = next_phase {
+            self.phase = next;
+        }
+        image_ready
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum MusicArtwork {
     AirPlay(PathBuf, Option<Instant>),
@@ -32,6 +190,17 @@ struct MusicSnapshot {
 
 impl QuackApplianceController {
     pub(crate) fn set_airplay_music(&self, music: Option<crate::airplay::NowPlaying>) {
+        let (was_audio, was_playing) = {
+            let cur = self.airplay_music.lock().unwrap();
+            (
+                cur.as_ref().is_some_and(|s| s.is_audio_session()),
+                cur.as_ref().is_some_and(|s| s.is_audio_session() && s.playing),
+            )
+        };
+        let is_audio = music.as_ref().is_some_and(|s| s.is_audio_session());
+        let is_playing = music
+            .as_ref()
+            .is_some_and(|s| s.is_audio_session() && s.playing);
         let ext = music
             .as_ref()
             .filter(|session| session.is_audio_session())
@@ -55,6 +224,15 @@ impl QuackApplianceController {
                 position_ms: session.position_ms().unwrap_or(0),
                 duration_ms: session.duration_ms(),
             });
+        if (!was_audio && is_audio) || (!was_playing && is_playing) {
+            // Clear AirPlay's external shadow before calling `stop_local_music()` so
+            // `stop_local_for(None)` never queues a `Stop` action back to the new AirPlay session.
+            self.runtime.ctx.music.set_external_session(None);
+            self.stop_local_music();
+            let _ = self.runtime.ctx.sounds.stop();
+            let _ = self.runtime.ctx.youtube.stop();
+            crate::ui::webview::request_close_youtube();
+        }
         self.runtime.ctx.music.set_external_session(ext);
         *self.airplay_music.lock().unwrap() = music;
         self.mark_ui_dirty();
@@ -203,6 +381,21 @@ impl QuackUiDriver {
 
     pub(super) fn project_music(&mut self, screen: &impl Screen) {
         use quack_agent::music::MusicProviderKind;
+        use quack_agent::youtube::YouTubeStatus;
+
+        let mirror_active = screen.get_mirror_active();
+        if mirror_active && !self.last_mirror_active {
+            // AirPlay Mirror owns the display/audio path exclusively until torn down.
+            self.controller.stop_local_music();
+            if self.sound.clear(&self.player) {
+                trim_allocator_heap();
+            }
+            let _ = self.controller.runtime.ctx.sounds.stop();
+            let _ = self.controller.runtime.ctx.youtube.stop();
+            crate::ui::webview::request_close_youtube();
+        }
+        self.last_mirror_active = mirror_active;
+
         let pending_controls = self
             .controller
             .runtime
@@ -255,9 +448,82 @@ impl QuackUiDriver {
             }
         }
         let airplay = self.controller.airplay_music.lock().unwrap().clone();
+        let airplay_audio_active = !mirror_active
+            && airplay
+                .as_ref()
+                .is_some_and(crate::airplay::NowPlaying::is_audio_session);
+        if airplay_audio_active && !self.last_airplay_audio_active {
+            if self.sound.clear(&self.player) {
+                trim_allocator_heap();
+            }
+            let _ = self.controller.runtime.ctx.sounds.stop();
+            let _ = self.controller.runtime.ctx.youtube.stop();
+            crate::ui::webview::request_close_youtube();
+        }
+
         let provider = self.controller.runtime.ctx.music.now_playing();
-        let state = if let Some(airplay) =
-            airplay.filter(|session| session.is_audio_session() && !screen.get_mirror_active())
+        let is_airplay_shadow = provider.provider_kind == Some(MusicProviderKind::AppleMusic)
+            && provider.active_provider_id.as_deref() == Some("apple_music")
+            && (provider.source_label == "AirPlay"
+                || provider.source_label.starts_with("AirPlay · "));
+        let supported_local_kind = matches!(
+            provider.provider_kind,
+            Some(
+                MusicProviderKind::Spotify
+                    | MusicProviderKind::HttpPlugin
+                    | MusicProviderKind::YouTubeMusic
+                    | MusicProviderKind::AppleMusic
+            )
+        );
+        let local_music_active = !is_airplay_shadow
+            && (provider.playing || provider.paused)
+            && !provider.title.is_empty()
+            && supported_local_kind;
+        let local_music_playing = local_music_active && provider.playing;
+        let local_just_started = (local_music_active && !self.last_local_music_active)
+            || (local_music_playing && !self.last_local_music_playing);
+
+        let mut drop_airplay_for_local = false;
+        if local_just_started {
+            if self.sound.clear(&self.player) {
+                trim_allocator_heap();
+            }
+            let _ = self.controller.runtime.ctx.sounds.stop();
+            let yt_state = self.controller.runtime.ctx.youtube.playback_state();
+            let paired_youtube_wpe = provider.provider_kind == Some(MusicProviderKind::YouTubeMusic)
+                && provider.track_id.as_ref().is_some_and(|tid| {
+                    yt_state.status != YouTubeStatus::Idle
+                        && yt_state.video_id.as_ref() == Some(tid)
+                });
+            if !paired_youtube_wpe {
+                let _ = self.controller.runtime.ctx.youtube.stop();
+                crate::ui::webview::request_close_youtube();
+            }
+            if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
+                let _ = self.core_tx.send(CoreEvent::Ui(
+                    crate::core::UiEvent::MusicTransport {
+                        target: "airplay".into(),
+                        action: quack_agent::music::MusicTransportAction::Stop,
+                    },
+                ));
+                self.controller.runtime.ctx.music.set_external_session(None);
+                *self.controller.airplay_music.lock().unwrap() = None;
+                drop_airplay_for_local = true;
+            }
+            if mirror_active {
+                let _ = self
+                    .core_tx
+                    .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
+            }
+        }
+        self.last_airplay_audio_active = airplay_audio_active && !drop_airplay_for_local;
+        self.last_local_music_active = local_music_active;
+        self.last_local_music_playing = local_music_playing;
+
+        let state = if mirror_active {
+            None
+        } else if !drop_airplay_for_local
+            && let Some(airplay) = airplay.filter(|session| session.is_audio_session())
         {
             let position = airplay.position_ms();
             let duration_secs = airplay
@@ -299,13 +565,7 @@ impl QuackUiDriver {
                 position,
                 duration_secs,
             })
-        } else if (provider.playing || provider.paused)
-            && !provider.title.is_empty()
-            && matches!(
-                provider.provider_kind,
-                Some(MusicProviderKind::Spotify | MusicProviderKind::HttpPlugin)
-            )
-        {
+        } else if local_music_active {
             let source = match provider
                 .active_account_name
                 .as_deref()
@@ -316,7 +576,15 @@ impl QuackUiDriver {
             };
             let album = provider.album.unwrap_or_default();
             let provider_id = provider.active_provider_id.unwrap_or_default();
-            let target = if provider.provider_kind == Some(MusicProviderKind::HttpPlugin) {
+            let target = if matches!(
+                provider.provider_kind,
+                Some(
+                    MusicProviderKind::HttpPlugin
+                        | MusicProviderKind::YouTubeMusic
+                        | MusicProviderKind::AppleMusic
+                )
+            ) && !provider_id.is_empty()
+            {
                 format!("provider:{provider_id}")
             } else {
                 String::new()
@@ -540,6 +808,8 @@ impl QuackUiDriver {
     }
 
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
+        use quack_agent::music::MusicProviderKind;
+
         let youtube = &self.controller.runtime.ctx.youtube;
         let revision = youtube.stop_revision();
         if revision != self.last_youtube_stop_revision {
@@ -549,15 +819,24 @@ impl QuackUiDriver {
         let helper_online = youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
             && crate::ui::webview::youtube_available();
         let launch_rev = youtube.launch_revision();
-        if launch_rev != self.last_youtube_launch_revision {
+        let just_launched = launch_rev != self.last_youtube_launch_revision;
+        if just_launched {
             self.last_youtube_launch_revision = launch_rev;
             let state = youtube.playback_state();
             if state.status != YouTubeStatus::Idle {
-                if let Some(prev) = self.active_sound_source.take() {
-                    self.player.stop(prev);
+                if self.sound.clear(&self.player) {
+                    trim_allocator_heap();
                 }
                 let _ = self.controller.runtime.ctx.sounds.stop();
-                self.controller.stop_local_music();
+                let np = self.controller.runtime.ctx.music.now_playing();
+                let paired_youtube_music = np.provider_kind == Some(MusicProviderKind::YouTubeMusic)
+                    && (np.playing || np.paused)
+                    && np.track_id.as_ref().is_some_and(|tid| state.video_id.as_ref() == Some(tid));
+                if !paired_youtube_music {
+                    self.controller.stop_local_music();
+                    self.last_local_music_active = false;
+                    self.last_local_music_playing = false;
+                }
                 if self
                     .controller
                     .airplay_music
@@ -572,18 +851,43 @@ impl QuackUiDriver {
                             action: quack_agent::music::MusicTransportAction::Stop,
                         },
                     ));
+                    self.controller.runtime.ctx.music.set_external_session(None);
+                    *self.controller.airplay_music.lock().unwrap() = None;
+                    self.last_airplay_audio_active = false;
+                }
+                if screen.get_mirror_active() {
+                    let _ = self
+                        .core_tx
+                        .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
                 }
             }
             if helper_online && let Some(url) = state.viewer_url {
                 crate::ui::webview::request_youtube_url(url);
             }
         }
+        let webview_active = crate::ui::webview::youtube_active();
+        if self.last_youtube_webview_active && !webview_active && !just_launched {
+            let state = youtube.playback_state();
+            if state.status != YouTubeStatus::Idle {
+                let np = self.controller.runtime.ctx.music.now_playing();
+                let paired_youtube_music = np.provider_kind == Some(MusicProviderKind::YouTubeMusic)
+                    && (np.playing || np.paused)
+                    && np.track_id.as_ref().is_some_and(|tid| state.video_id.as_ref() == Some(tid));
+                let _ = youtube.stop();
+                self.controller.stop_youtube_receiver();
+                self.last_youtube_stop_revision = youtube.stop_revision();
+                if paired_youtube_music {
+                    self.controller.stop_local_music();
+                }
+            }
+        }
+        self.last_youtube_webview_active = webview_active;
         let dial = self.controller.dial.lock().unwrap();
         if let Some(server) = dial.as_ref().filter(|_| !helper_online) {
             server.mark_youtube_stopped();
         }
         screen.set_youtube_receiver_available(helper_online, dial.is_some() && helper_online);
-        screen.set_youtube_receiver_active(crate::ui::webview::youtube_active());
+        screen.set_youtube_receiver_active(webview_active);
     }
 
     pub(super) fn prepare_sound(&mut self) {
@@ -595,46 +899,49 @@ impl QuackUiDriver {
             .active()
             .filter(|sound| sound.playing);
         let presentation_id = active.as_ref().map(|sound| sound.presentation_id);
-        if presentation_id == self.last_sound_presentation_id {
+        if presentation_id == self.sound.presentation_id {
             return;
         }
-        self.last_sound_presentation_id = presentation_id;
-        self.sound_idle_since = None;
-        if let Some(prev) = self.active_sound_source.take() {
-            self.player.stop(prev);
-        }
-        self.pending_sound = None;
-        self.sound_clip_rx = None;
-        self.sound_quiet_at = None;
+        self.sound.stop_active(&self.player);
+        self.sound.presentation_id = presentation_id;
+        self.sound.idle_since = None;
 
         let Some(active) = active else {
-            let had_image = self.sound_image.take().is_some();
-            self.sound_image_pending_path = None;
-            self.sound_image_rx = None;
-            if had_image {
+            if self.sound.clear(&self.player) {
                 trim_allocator_heap();
             }
             return;
         };
         let (clip_tx, clip_rx) = tokio::sync::oneshot::channel();
-        self.sound_clip_rx = Some(clip_rx);
         let already_decoded = self
-            .sound_image
+            .sound
+            .image
             .as_ref()
             .is_some_and(|(path, img)| path == &active.visual_path && img.size().width > 0);
-        let already_pending = self
-            .sound_image_pending_path
-            .as_deref()
-            .is_some_and(|p| p == active.visual_path);
-        if !already_decoded && !already_pending {
+        let image_loading = if already_decoded {
+            // Drop any slow in-flight decode from a superseded presentation (A -> B -> A race)
+            // so B's delayed image decode can never overwrite A's restored artwork.
+            self.sound.image_rx = None;
+            false
+        } else if let Some((rx_id, pending_path, _)) = &mut self.sound.image_rx
+            && *pending_path == active.visual_path
+        {
+            *rx_id = active.presentation_id;
+            true
+        } else {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.sound_image_rx = Some(rx);
-            self.sound_image_pending_path = Some(active.visual_path.clone());
+            self.sound.image_rx = Some((active.presentation_id, active.visual_path.clone(), rx));
             let path = active.visual_path.clone();
             self.controller.tokio_handle().spawn_blocking(move || {
                 let _ = tx.send(decode_pack_image(Path::new(&path), SOUND_ARTWORK_BOUNDS));
             });
-        }
+            true
+        };
+        self.sound.phase = SoundPlaybackPhase::Loading {
+            clip: None,
+            clip_rx: Some(clip_rx),
+            image_loading,
+        };
         self.controller.tokio_handle().spawn_blocking(move || {
             let clip = Clip::from_file(Path::new(&active.audio_path))
                 .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
@@ -659,17 +966,16 @@ impl QuackUiDriver {
             .filter(|sound| sound.playing)
             .map(|sound| sound.presentation_id);
         if active.is_none() {
-            self.sound_idle_since = None;
+            self.sound.idle_since = None;
         } else {
-            let busy = active != self.last_sound_presentation_id
-                || self.sound_image_rx.is_some()
-                || self.sound_clip_rx.is_some()
-                || self.pending_sound.is_some()
-                || self.active_sound_source.is_some_and(|id| self.player.is_active(id));
+            let busy = self.sound.is_busy(active, &self.player);
             let hold = self.controller.overlay_has_activity(
-                phase, &mut self.sound_activity_seq, busy, "sounds.create",
+                phase,
+                &mut self.sound.activity_seq,
+                busy,
+                "sounds.create",
             );
-            let since = self.sound_idle_since.get_or_insert(now);
+            let since = self.sound.idle_since.get_or_insert(now);
             if hold {
                 *since = now;
             } else if now.duration_since(*since) >= super::driver::SOUND_OVERLAY_IDLE_RETURN {
@@ -686,47 +992,80 @@ impl QuackUiDriver {
     }
 
     fn play_sound_when_quiet(&mut self, active: Option<u64>) {
-        if active != self.last_sound_presentation_id {
+        if active != self.sound.presentation_id {
             return;
         }
         let boundary = self.controller.voice_sound_boundary.load(Ordering::Acquire);
         let voice_sound = boundary != 0 && Some(boundary) == active;
         if self.controller.is_voice_speaking() && !voice_sound {
-            self.sound_quiet_at = None;
-            if !self.active_sound_in_voice && let Some(source) = self.active_sound_source.take() {
-                self.player.stop(source);
+            match &mut self.sound.phase {
+                SoundPlaybackPhase::WaitingForQuiet { quiet_since, .. } => {
+                    *quiet_since = None;
+                }
+                SoundPlaybackPhase::Playing {
+                    source,
+                    in_voice: false,
+                } => {
+                    let source = *source;
+                    self.player.stop(source);
+                    self.sound.phase = SoundPlaybackPhase::Settled;
+                }
+                _ => {}
             }
-            if boundary != 0 && self.controller.voice_sound_boundary.compare_exchange(
-                boundary, 0, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
+            if boundary != 0
+                && self
+                    .controller
+                    .voice_sound_boundary
+                    .compare_exchange(boundary, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
                 let _ = self.core_tx.send(CoreEvent::QuackVoiceResumeListening);
             }
             return;
         }
-        if self.sound_image_rx.is_some() || self.sound_clip_rx.is_some() {
-            return;
-        }
-        if self.pending_sound.is_none() {
-            if boundary != 0 && self.controller.voice_sound_boundary.compare_exchange(
-                boundary, 0, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
-                let _ = self.core_tx.send(CoreEvent::QuackVoiceResumeListening);
+        match &mut self.sound.phase {
+            SoundPlaybackPhase::Idle | SoundPlaybackPhase::Loading { .. } => {}
+            SoundPlaybackPhase::Settled => {
+                if boundary != 0
+                    && self
+                        .controller
+                        .voice_sound_boundary
+                        .compare_exchange(boundary, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    let _ = self.core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                }
             }
-            return;
-        }
-        let quiet_at = self.sound_quiet_at.get_or_insert_with(Instant::now);
-        if quiet_at.elapsed() >= Duration::from_millis(150)
-            && let Some(clip) = self.pending_sound.take()
-        {
-            if voice_sound && self.controller.voice_sound_boundary.compare_exchange(
-                boundary, 0, Ordering::AcqRel, Ordering::Acquire,
-            ).is_err() {
-                return;
+            SoundPlaybackPhase::WaitingForQuiet { quiet_since, .. } => {
+                let quiet_at = quiet_since.get_or_insert_with(Instant::now);
+                if quiet_at.elapsed() >= Duration::from_millis(150) {
+                    if voice_sound
+                        && self
+                            .controller
+                            .voice_sound_boundary
+                            .compare_exchange(boundary, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        return;
+                    }
+                    let SoundPlaybackPhase::WaitingForQuiet { clip, .. } =
+                        std::mem::replace(&mut self.sound.phase, SoundPlaybackPhase::Settled)
+                    else {
+                        unreachable!();
+                    };
+                    let source = self.player.play(&clip);
+                    self.sound.phase = SoundPlaybackPhase::Playing {
+                        source,
+                        in_voice: voice_sound,
+                    };
+                    let _ = self.core_tx.send(CoreEvent::QuackSoundStarted(source));
+                }
             }
-            let source = self.player.play(&clip);
-            self.active_sound_source = Some(source);
-            self.active_sound_in_voice = voice_sound;
-            let _ = self.core_tx.send(CoreEvent::QuackSoundStarted(source));
+            SoundPlaybackPhase::Playing { source, .. } => {
+                if !self.player.is_active(*source) {
+                    self.sound.phase = SoundPlaybackPhase::Settled;
+                }
+            }
         }
     }
 }

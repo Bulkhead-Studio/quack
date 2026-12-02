@@ -168,12 +168,15 @@ pub enum CoreEvent {
         title: String,
     },
     /// Project Quack direct-voice turn finished cleanly or with an error.
-    QuackVoiceDone { ok: bool },
+    QuackVoiceDone { turn_id: u64, ok: bool },
     /// Chime-only confirmation for same-room Home / local device setting actions (`#46`):
     /// plays `cues.success` immediately and pauses mic uplink until the turn closes.
     QuackVoiceChimeAck,
-    /// Updates external media (Music / YouTube) playing status for AEC3-gated offline `"Stop"`.
+    /// Updates external media (Music / YouTube / AirPlay Mirror) playing status for AEC3-gated
+    /// offline `"Stop"`.
     QuackMediaPlaying(bool),
+    /// Updates whether the Wake Word Enrollment flow actively owns `MicMode::Enroll`.
+    QuackEnrollActive(bool),
     /// SIGTERM/SIGINT, `--exit-after`, the window closed.
     Quit,
 }
@@ -587,57 +590,68 @@ enum ListeningGateOutput {
 
 /// Studio-clean bidirectional audio gate for `Phase::Listening` in noisy rooms
 /// (`-32..-38 dBFS` kitchen/hood/TV):
-/// - **Pre-speech (`!speech_seen`):** holds a `320 ms` (`16`-frame) rolling raw pre-roll ring
-///   while sending digital silence (`0i16`) so pre-speech ambient noise (including the `60 ms`
-///   post-reset `earshot` GRU warmup) never reaches Gemini Live server VAD; immediately flushes the
-///   `320 ms` raw pre-roll + live frame on first noise-floor-gated speech onset
+/// - **Pre-speech (`PreSpeechBuffering`):** holds a `320 ms` (`16`-frame) rolling raw pre-roll
+///   ring while sending digital silence (`0i16`) so pre-speech ambient noise (including the
+///   `60 ms` post-reset `earshot` GRU warmup) never reaches Gemini Live server VAD; immediately
+///   flushes the `320 ms` raw pre-roll + live frame on first noise-floor-gated speech onset
 ///   (`update.voice_active || update.sustained_speech_ms > 0`) or `QuackVoiceUserActivity`.
-/// - **Post-speech (`post_speech_armed` at `120 ms`):** passes raw PCM during speech and for
-///   `560 ms` (`28` frames) of trailing non-speech (preserving natural mid-sentence pauses and
-///   1-word endings), then replaces steady non-speech room noise with digital silence (`0i16`)
-///   while keeping a `40 ms` (`2`-frame) raw lookback flushed if speech resumes.
-#[derive(Debug, Default)]
-struct ListeningAudioGate {
-    speech_seen: bool,
-    post_speech_armed: bool,
-    frames_seen: usize,
-    pre_speech_preroll: VecDeque<CaptureFrame>,
-    trailing_nonspeech_frames: usize,
-    post_gated: bool,
-    lookback: VecDeque<CaptureFrame>,
+/// - **Transient (`UnconfirmedTransient`):** forwards speech onset raw while checking if it
+///   sustains `>= 120 ms`; if > `200 ms` (`10` frames) of non-speech follows before confirmation,
+///   re-arms `PreSpeechBuffering` while preserving the `320 ms` raw ring without redoing warmup.
+/// - **Confirmed (`SpeechConfirmed` / `PostSpeechGated` at `120 ms`):** passes raw PCM during
+///   sustained speech (`sustained_speech_ms > 0`) and for `560 ms` (`28` frames) of trailing
+///   non-speech, then replaces steady non-speech room noise with digital silence (`0i16`) while
+///   keeping a `40 ms` (`2`-frame) raw lookback flushed if speech resumes.
+#[derive(Debug)]
+enum ListeningAudioGate {
+    PreSpeechBuffering {
+        warmup_remaining: usize,
+        preroll: VecDeque<CaptureFrame>,
+    },
+    UnconfirmedTransient {
+        trailing_nonspeech: usize,
+        rearm_preroll: VecDeque<CaptureFrame>,
+    },
+    SpeechConfirmed {
+        trailing_nonspeech: usize,
+    },
+    PostSpeechGated {
+        lookback: VecDeque<CaptureFrame>,
+    },
+}
+
+impl Default for ListeningAudioGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ListeningAudioGate {
     fn new() -> Self {
-        Self {
-            speech_seen: false,
-            post_speech_armed: false,
-            frames_seen: 0,
-            pre_speech_preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES + 1),
-            trailing_nonspeech_frames: 0,
-            post_gated: false,
-            lookback: VecDeque::with_capacity(POST_SPEECH_LOOKBACK_FRAMES + 1),
+        Self::PreSpeechBuffering {
+            warmup_remaining: PRE_SPEECH_WARMUP_FRAMES,
+            preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES),
         }
     }
 
     fn reset(&mut self) {
-        self.speech_seen = false;
-        self.post_speech_armed = false;
-        self.frames_seen = 0;
-        self.pre_speech_preroll.clear();
-        self.trailing_nonspeech_frames = 0;
-        self.post_gated = false;
-        self.lookback.clear();
+        *self = Self::new();
+    }
+
+    fn is_speech_seen(&self) -> bool {
+        !matches!(self, Self::PreSpeechBuffering { .. })
     }
 
     fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
-        self.speech_seen = true;
-        self.post_speech_armed = true;
-        self.frames_seen = self.frames_seen.max(PRE_SPEECH_WARMUP_FRAMES);
-        self.trailing_nonspeech_frames = 0;
-        self.post_gated = false;
-        self.lookback.clear();
-        self.pre_speech_preroll.drain(..).collect()
+        let flushed = match self {
+            Self::PreSpeechBuffering { preroll, .. } => preroll.drain(..).collect(),
+            Self::PostSpeechGated { lookback } => lookback.drain(..).collect(),
+            Self::UnconfirmedTransient { .. } | Self::SpeechConfirmed { .. } => Vec::new(),
+        };
+        *self = Self::SpeechConfirmed {
+            trailing_nonspeech: 0,
+        };
+        flushed
     }
 
     fn zero_frame_like(frame: &CaptureFrame) -> CaptureFrame {
@@ -656,76 +670,100 @@ impl ListeningAudioGate {
         ring.push_back(frame.clone());
     }
 
+    fn flush_or_raw(flushed: Vec<CaptureFrame>) -> ListeningGateOutput {
+        if flushed.is_empty() {
+            ListeningGateOutput::Raw
+        } else {
+            ListeningGateOutput::FlushWithPreRoll(flushed)
+        }
+    }
+
     fn process(&mut self, frame: &CaptureFrame, update: audio::VadFrameUpdate) -> ListeningGateOutput {
-        let frame_seq = self.frames_seen;
-        self.frames_seen = self.frames_seen.saturating_add(1);
-        if !self.speech_seen && frame_seq < PRE_SPEECH_WARMUP_FRAMES {
-            Self::push_ring(&mut self.pre_speech_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
-            return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
-        }
-        if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
-            self.post_speech_armed = true;
-            self.pre_speech_preroll.clear();
-        }
-        let onset_detected = update.voice_active || update.sustained_speech_ms > 0;
-        if !self.speech_seen {
-            if onset_detected {
-                self.speech_seen = true;
-                self.trailing_nonspeech_frames = 0;
-                self.post_gated = false;
-                self.lookback.clear();
-                let flushed: Vec<CaptureFrame> = self.pre_speech_preroll.drain(..).collect();
-                return if flushed.is_empty() {
-                    ListeningGateOutput::Raw
-                } else {
-                    ListeningGateOutput::FlushWithPreRoll(flushed)
+        match self {
+            Self::PreSpeechBuffering {
+                warmup_remaining,
+                preroll,
+            } => {
+                if *warmup_remaining > 0 {
+                    *warmup_remaining -= 1;
+                    Self::push_ring(preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+                    return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
+                }
+                if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
+                    let flushed: Vec<CaptureFrame> = preroll.drain(..).collect();
+                    *self = Self::SpeechConfirmed {
+                        trailing_nonspeech: 0,
+                    };
+                    return Self::flush_or_raw(flushed);
+                }
+                let onset_detected = update.voice_active || update.sustained_speech_ms > 0;
+                if onset_detected {
+                    let flushed: Vec<CaptureFrame> = preroll.drain(..).collect();
+                    *self = Self::UnconfirmedTransient {
+                        trailing_nonspeech: 0,
+                        rearm_preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES),
+                    };
+                    return Self::flush_or_raw(flushed);
+                }
+                Self::push_ring(preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+                ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
+            }
+            Self::UnconfirmedTransient {
+                trailing_nonspeech,
+                rearm_preroll,
+            } => {
+                if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
+                    *self = Self::SpeechConfirmed {
+                        trailing_nonspeech: 0,
+                    };
+                    return ListeningGateOutput::Raw;
+                }
+                let onset_detected = update.voice_active || update.sustained_speech_ms > 0;
+                if onset_detected {
+                    *trailing_nonspeech = 0;
+                    rearm_preroll.clear();
+                    return ListeningGateOutput::Raw;
+                }
+                Self::push_ring(rearm_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+                *trailing_nonspeech = trailing_nonspeech.saturating_add(1);
+                if *trailing_nonspeech <= UNCONFIRMED_TRAILING_HOLD_FRAMES {
+                    return ListeningGateOutput::Raw;
+                }
+                // Brief sub-120 ms transient ended and 200 ms of non-speech followed: re-arm
+                // pre-speech zeroing cleanly while retaining 320 ms raw pre-roll.
+                let preroll = std::mem::take(rearm_preroll);
+                *self = Self::PreSpeechBuffering {
+                    warmup_remaining: 0,
+                    preroll,
                 };
+                ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
-            Self::push_ring(&mut self.pre_speech_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
-            return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
-        }
-
-        if !self.post_speech_armed {
-            if onset_detected {
-                self.trailing_nonspeech_frames = 0;
-                self.pre_speech_preroll.clear();
-                return ListeningGateOutput::Raw;
+            Self::SpeechConfirmed { trailing_nonspeech } => {
+                if update.sustained_speech_ms > 0 {
+                    *trailing_nonspeech = 0;
+                    return ListeningGateOutput::Raw;
+                }
+                *trailing_nonspeech = trailing_nonspeech.saturating_add(1);
+                if *trailing_nonspeech <= POST_SPEECH_HOLD_FRAMES {
+                    return ListeningGateOutput::Raw;
+                }
+                let mut lookback = VecDeque::with_capacity(POST_SPEECH_LOOKBACK_FRAMES);
+                Self::push_ring(&mut lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
+                *self = Self::PostSpeechGated { lookback };
+                ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
-            Self::push_ring(&mut self.pre_speech_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
-            self.trailing_nonspeech_frames = self.trailing_nonspeech_frames.saturating_add(1);
-            if self.trailing_nonspeech_frames <= UNCONFIRMED_TRAILING_HOLD_FRAMES {
-                return ListeningGateOutput::Raw;
+            Self::PostSpeechGated { lookback } => {
+                if update.sustained_speech_ms > 0 {
+                    let flushed: Vec<CaptureFrame> = lookback.drain(..).collect();
+                    *self = Self::SpeechConfirmed {
+                        trailing_nonspeech: 0,
+                    };
+                    return Self::flush_or_raw(flushed);
+                }
+                Self::push_ring(lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
+                ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
-            // Brief sub-120 ms transient ended and 200 ms of non-speech followed: re-arm
-            // pre-speech zeroing cleanly while retaining 320 ms raw pre-roll.
-            self.speech_seen = false;
-            self.trailing_nonspeech_frames = 0;
-            return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
         }
-
-        let is_speech = update.sustained_speech_ms > 0;
-        if is_speech {
-            self.trailing_nonspeech_frames = 0;
-            if self.post_gated {
-                self.post_gated = false;
-                let flushed: Vec<CaptureFrame> = self.lookback.drain(..).collect();
-                return if flushed.is_empty() {
-                    ListeningGateOutput::Raw
-                } else {
-                    ListeningGateOutput::FlushWithPreRoll(flushed)
-                };
-            }
-            self.lookback.clear();
-            return ListeningGateOutput::Raw;
-        }
-
-        self.trailing_nonspeech_frames = self.trailing_nonspeech_frames.saturating_add(1);
-        if self.trailing_nonspeech_frames <= POST_SPEECH_HOLD_FRAMES {
-            return ListeningGateOutput::Raw;
-        }
-        self.post_gated = true;
-        Self::push_ring(&mut self.lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
-        ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
     }
 }
 
@@ -785,7 +823,13 @@ pub struct Core {
     listening_gate: ListeningAudioGate,
     /// Pending background `sounds.create` ready announcements (`(subject, title)`).
     quack_pending_ready: VecDeque<(String, String)>,
+    /// True while on-device Wake Word Enrollment owns idle microphone routing (`MicMode::Enroll`).
+    enroll_active: bool,
+    /// Timestamp when `QuackVoicePauseMic` explicitly paused uplink while waiting on a Sound Pack.
+    mic_pause_started_at: Option<Instant>,
 }
+
+const PAUSED_LISTENING_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn relative_volume(percent: u8, steps: i8) -> u8 {
     let boundary = if steps < 0 {
@@ -868,6 +912,8 @@ impl Core {
             followup_preroll: VecDeque::with_capacity(FOLLOWUP_PREROLL_FRAMES),
             listening_gate: ListeningAudioGate::new(),
             quack_pending_ready: VecDeque::new(),
+            enroll_active: false,
+            mic_pause_started_at: None,
         }
     }
 
@@ -1020,18 +1066,20 @@ impl Core {
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
             CoreEvent::QuackVoiceUserActivity => {
-                let was_unconfirmed =
-                    self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
-                self.duplex.on_user_activity(Instant::now());
-                if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
-                    self.flush_followup_preroll();
-                } else if self.phase == Phase::Listening {
-                    let pre_frames = self.listening_gate.mark_speech_seen();
-                    if !pre_frames.is_empty()
-                        && let Some(handle) = self.quack_voice.as_ref()
-                    {
-                        for pre in pre_frames {
-                            handle.push_capture_frame(&pre, true);
+                if !self.duplex.is_media_playing() {
+                    let was_unconfirmed =
+                        self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
+                    self.duplex.on_user_activity(Instant::now());
+                    if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
+                        self.flush_followup_preroll();
+                    } else if self.phase == Phase::Listening {
+                        let pre_frames = self.listening_gate.mark_speech_seen();
+                        if !pre_frames.is_empty()
+                            && let Some(handle) = self.quack_voice.as_ref()
+                        {
+                            for pre in pre_frames {
+                                handle.push_capture_frame(&pre, true);
+                            }
                         }
                     }
                 }
@@ -1042,6 +1090,7 @@ impl Core {
                 {
                     // No `mic_idle()` here: the turn is still live and the realtime session
                     // keeps receiving microphone audio until the model starts speaking.
+                    self.mic_pause_started_at = None;
                     self.vad.reset();
                     self.listening_gate.reset();
                     self.wave.clear();
@@ -1050,6 +1099,7 @@ impl Core {
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
+                    self.mic_pause_started_at = None;
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
                         self.listening_gate.reset();
@@ -1057,7 +1107,7 @@ impl Core {
                             // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
                             // streaming open so the user can talk over Quack naturally for
                             // instant local neural-VAD + server-side barge-in.
-                            self.d.mic.set(MicMode::Stream);
+                            self.set_mic_stream();
                         } else if self.duplex.is_mic_paused() {
                             // Explicit pre-Sound-Pack pause (`QuackVoicePauseMic`) stays closed
                             // through the brief lead-in until the Sound Pack starts or finishes.
@@ -1082,8 +1132,10 @@ impl Core {
                     self.vad.reset();
                     self.listening_gate.reset();
                     if self.duplex.is_media_playing() {
+                        self.mic_pause_started_at = None;
                         self.mic_idle();
                     } else {
+                        self.mic_pause_started_at = Some(Instant::now());
                         self.d.mic.set(MicMode::Off);
                     }
                     self.sync_mic_guards();
@@ -1092,23 +1144,26 @@ impl Core {
             }
             CoreEvent::QuackVoiceResumeListening => {
                 if self.quack_voice.is_some() && !self.duplex.is_media_playing() {
+                    self.mic_pause_started_at = None;
                     self.resume_quack_listening(false);
                 }
             }
             CoreEvent::QuackVoiceInterrupted => {
                 if self.quack_voice.is_some() {
+                    self.mic_pause_started_at = None;
                     if let Some(source) = self.duplex.on_interrupted(Instant::now()) {
                         self.d.player.stop(source);
                         self.quack.runtime().ctx.sounds.stop();
                     }
                     self.vad.reset();
-                    self.d.mic.set(MicMode::Stream);
+                    self.set_mic_stream();
                     self.wave.clear();
                     self.set_phase(Phase::Listening);
                     let _ = self.listening_gate.mark_speech_seen();
                 }
             }
             CoreEvent::QuackSoundStarted(source_id) => {
+                self.mic_pause_started_at = None;
                 self.duplex.on_media_started(source_id, Instant::now());
                 self.vad.reset();
                 self.listening_gate.reset();
@@ -1143,30 +1198,58 @@ impl Core {
                     self.quack_pending_ready.push_back((subject, title));
                 }
             }
-            CoreEvent::QuackVoiceDone { ok } => {
-                self.quack_voice = None;
-                self.duplex.on_voice_done();
-                self.vad.reset();
-                self.mic_idle();
-                self.d.mic.request_reset();
-                self.wave.clear();
-                if !ok {
-                    log::warn!(event = "quack_voice_error"; "Direct voice session failed");
-                    self.cue("error");
-                    self.set_phase(Phase::Error);
+            CoreEvent::QuackVoiceDone { turn_id, ok } => {
+                if !self
+                    .quack_voice
+                    .as_ref()
+                    .is_some_and(|handle| handle.turn_id() == turn_id)
+                {
+                    log::debug!(
+                        event = "quack_voice_done_stale_ignored",
+                        turn_id = turn_id,
+                        ok = ok;
+                        "Ignoring stale QuackVoiceDone for turn {turn_id}"
+                    );
                 } else {
-                    self.go_idle();
+                    self.quack_voice = None;
+                    self.mic_pause_started_at = None;
+                    self.duplex.on_voice_done();
+                    self.vad.reset();
+                    self.mic_idle();
+                    self.d.mic.request_reset();
+                    self.wave.clear();
+                    if !ok {
+                        log::warn!(event = "quack_voice_error"; "Direct voice session failed");
+                        self.cue("error");
+                        self.set_phase(Phase::Error);
+                    } else {
+                        self.go_idle();
+                    }
                 }
             }
             CoreEvent::QuackVoiceChimeAck => {
-                self.cue("success");
-                self.duplex.on_pause_mic();
-                self.vad.reset();
-                self.d.mic.set(MicMode::Off);
+                if self.quack_voice.is_some() {
+                    self.mic_pause_started_at = None;
+                    self.cue("success");
+                    self.duplex.on_pause_mic();
+                    self.vad.reset();
+                    self.listening_gate.reset();
+                    self.d.mic.set(MicMode::Off);
+                    self.sync_mic_guards();
+                }
             }
             CoreEvent::QuackMediaPlaying(playing) => {
                 self.external_media_playing = playing;
                 self.sync_mic_guards();
+            }
+            CoreEvent::QuackEnrollActive(active) => {
+                self.enroll_active = active;
+                if !self.phase.in_conversation() {
+                    self.mic_idle();
+                    if !active {
+                        self.d.mic.request_reset();
+                    }
+                }
             }
             CoreEvent::Quit => self.quit = true,
         }
@@ -1223,6 +1306,7 @@ impl Core {
 
     /// Back to waiting for the wake word.
     fn go_idle(&mut self) {
+        self.mic_pause_started_at = None;
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
@@ -1310,12 +1394,13 @@ impl Core {
         ) {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
+                self.mic_pause_started_at = None;
                 self.duplex
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
                 self.vad.reset();
                 self.listening_gate.reset();
                 self.followup_preroll.clear();
-                self.d.mic.set(MicMode::Stream);
+                self.set_mic_stream();
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
                 log::info!(
@@ -1430,10 +1515,11 @@ impl Core {
             );
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
+            self.mic_pause_started_at = None;
             self.vad.reset();
             self.listening_gate.reset();
             if self.quack_voice.is_some() {
-                self.d.mic.set(MicMode::Stream);
+                self.set_mic_stream();
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
             } else {
@@ -1480,15 +1566,25 @@ impl Core {
         );
         self.d.player.stop(sid);
         self.quack.runtime().ctx.sounds.stop();
+        self.mic_pause_started_at = None;
         self.vad.reset();
         self.listening_gate.reset();
-        self.d.mic.set(MicMode::Stream);
+        self.set_mic_stream();
         self.wave.clear();
         self.set_phase(Phase::Listening);
+        let _ = self.listening_gate.mark_speech_seen();
     }
 
     fn on_wake(&mut self, d: wakeword::Detection) {
         log::info!(event = "wake_word", name = d.name.as_str(), probability = d.probability as f64, at_s = d.at.as_secs_f64(); "wake word {} ({:.3})", d.name, d.probability);
+        if self.mic_muted || self.mic_switch_off {
+            log::debug!("wake word {} ignored while microphone muted", d.name);
+            if !self.phase.in_conversation() || self.mic_switch_off {
+                self.mic_idle();
+                self.d.mic.request_reset();
+            }
+            return;
+        }
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {
                 self.start_conversation(VoiceTrigger::Wake, None)
@@ -1500,8 +1596,14 @@ impl Core {
             _ => log::debug!("wake word ignored in {}", self.phase.name()),
         }
         // The wake thread already streams the frames after a detection: back to the detector
-        // when no conversation listens to them.
-        if self.phase != Phase::Listening {
+        // when no conversation listens to them, unless AEC3 full-duplex is actively streaming
+        // mid-turn (`Thinking` / `Speaking`).
+        let keep_aec_stream = self.quack_voice.is_some()
+            && self.cfg.aec_enabled
+            && !self.duplex.is_mic_paused()
+            && !self.duplex.is_media_playing()
+            && matches!(self.phase, Phase::Thinking | Phase::Speaking);
+        if self.phase != Phase::Listening && !keep_aec_stream {
             self.mic_idle();
             self.d.mic.request_reset();
         }
@@ -1523,6 +1625,14 @@ impl Core {
             d.score,
             d.language_hint
         );
+        if self.mic_muted || self.mic_switch_off {
+            log::debug!("wake word {} ignored while microphone muted", d.id);
+            if !self.phase.in_conversation() || self.mic_switch_off {
+                self.mic_idle();
+                self.d.mic.request_reset();
+            }
+            return;
+        }
         let spoken_languages_count = self
             .quack
             .runtime()
@@ -1547,6 +1657,7 @@ impl Core {
                         self.d.player.stop(sid);
                         self.quack.runtime().ctx.sounds.stop();
                     }
+                    self.mic_pause_started_at = None;
                     // User spoke the wake word while already in Listening/follow-up state:
                     // unpause mic, refresh dead-air/idle deadline, reset silence gate, and
                     // acknowledge quietly without dropping the warm WebSocket session.
@@ -1554,7 +1665,7 @@ impl Core {
                     self.vad.reset();
                     self.listening_gate.reset();
                     self.followup_preroll.clear();
-                    self.d.mic.set(MicMode::Stream);
+                    self.set_mic_stream();
                     self.sync_mic_guards();
                     if self.should_play_wake_chime(VoiceTrigger::Wake) {
                         self.cue("wake");
@@ -1564,12 +1675,34 @@ impl Core {
                 }
             }
             Phase::Thinking if self.quack_voice.is_some() => {
-                // Active Thinking turn is already in flight (< 1 s to reply): ignore wake word
-                // detections so stale/echo triggers never destroy the live WebSocket session.
-                log::debug!(
-                    "wake word {} ignored during active Thinking turn",
-                    d.id
-                );
+                if self.duplex.is_media_playing() {
+                    if let Some(sid) = self.duplex.on_media_barge_in(Instant::now()) {
+                        self.d.player.stop(sid);
+                    }
+                    self.quack.runtime().ctx.sounds.stop();
+                    self.mic_pause_started_at = None;
+                    self.vad.reset();
+                    self.listening_gate.reset();
+                    self.followup_preroll.clear();
+                    self.wave.clear();
+                    self.set_mic_stream();
+                    self.sync_mic_guards();
+                    self.set_phase(Phase::Listening);
+                    if self.should_play_wake_chime(VoiceTrigger::Wake) {
+                        self.cue("wake");
+                    }
+                } else {
+                    // Active Thinking turn is already in flight (< 1 s to reply): ignore wake word
+                    // detections so stale/echo triggers never destroy the live WebSocket session.
+                    log::debug!(
+                        "wake word {} ignored during active Thinking turn",
+                        d.id
+                    );
+                    if !self.cfg.aec_enabled || self.duplex.is_mic_paused() {
+                        self.mic_idle();
+                        self.d.mic.request_reset();
+                    }
+                }
                 return;
             }
             Phase::Speaking if quack_wake_barge_in_allowed(self.phase, true) => {
@@ -1598,13 +1731,14 @@ impl Core {
                         self.d.player.stop(sid);
                     }
                     self.quack.runtime().ctx.sounds.stop();
+                    self.mic_pause_started_at = None;
                     self.duplex.on_interrupted(now);
                     self.vad.reset();
                     self.listening_gate.reset();
                     self.followup_preroll.clear();
                     self.speaking_barge_in_preroll.clear();
                     self.wave.clear();
-                    self.d.mic.set(MicMode::Stream);
+                    self.set_mic_stream();
                     self.sync_mic_guards();
                     self.set_phase(Phase::Listening);
                     if self.should_play_wake_chime(VoiceTrigger::Wake) {
@@ -1616,7 +1750,12 @@ impl Core {
             }
             _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
         }
-        if self.phase != Phase::Listening {
+        let keep_aec_stream = self.quack_voice.is_some()
+            && self.cfg.aec_enabled
+            && !self.duplex.is_mic_paused()
+            && !self.duplex.is_media_playing()
+            && matches!(self.phase, Phase::Thinking | Phase::Speaking);
+        if self.phase != Phase::Listening && !keep_aec_stream {
             self.mic_idle();
             self.d.mic.request_reset();
         }
@@ -1683,7 +1822,7 @@ impl Core {
                     self.vad.reset();
                     self.followup_preroll.clear();
                     self.wave.clear();
-                    self.d.mic.set(MicMode::Stream);
+                    self.set_mic_stream();
                     self.set_phase(Phase::Listening);
                     let _ = self.listening_gate.mark_speech_seen();
                     return;
@@ -1780,7 +1919,8 @@ impl Core {
                                 source = id.0;
                                 "Quack Sound Pack finished; opening brief post-media follow-up window"
                             );
-                            self.d.mic.set(MicMode::Stream);
+                            self.mic_pause_started_at = None;
+                            self.set_mic_stream();
                             self.wave.clear();
                             self.set_phase(Phase::Listening);
                         } else {
@@ -1790,17 +1930,22 @@ impl Core {
                 }
             }
             AudioEvent::Stopped(id) => {
-                let has_voice = self.quack_voice.is_some();
-                if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
-                    self.vad.reset();
-                    self.listening_gate.reset();
-                    self.followup_preroll.clear();
-                    if has_voice {
-                        self.d.mic.set(MicMode::Stream);
-                        self.wave.clear();
-                        self.set_phase(Phase::Listening);
-                    } else {
-                        self.sync_mic_guards();
+                if self.bell == Some(id) {
+                    self.bell = None;
+                } else {
+                    let has_voice = self.quack_voice.is_some();
+                    if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
+                        self.vad.reset();
+                        self.listening_gate.reset();
+                        self.followup_preroll.clear();
+                        if has_voice {
+                            self.mic_pause_started_at = None;
+                            self.set_mic_stream();
+                            self.wave.clear();
+                            self.set_phase(Phase::Listening);
+                        } else {
+                            self.sync_mic_guards();
+                        }
                     }
                 }
                 log::debug!("source {} stopped", id.0);
@@ -1857,10 +2002,13 @@ impl Core {
         if due.is_empty() {
             return;
         }
-        // If only waiting quietly in post-turn follow-up listening, close the idle follow-up
-        // immediately so short timers (e.g. "set a 5-second timer") ring right on time and
-        // activate local "Stop" listening.
-        if self.duplex.is_followup() && self.phase == Phase::Listening {
+        // If only waiting quietly in post-turn follow-up listening (without confirmed active speech),
+        // close the idle follow-up immediately so short timers ring right on time and activate local
+        // "Stop" listening.
+        if self.duplex.is_followup()
+            && !self.duplex.is_followup_speech_confirmed()
+            && self.phase == Phase::Listening
+        {
             log::info!(
                 event = "quack_followup_preempted_by_timer";
                 "closing idle follow-up to ring due timer"
@@ -2110,11 +2258,12 @@ impl Core {
     /// Resume multi-turn Quack listening cleanly with the bounded follow-up window
     /// (`media_origin = false` -> 7 s calm conversational; `media_origin = true` -> 4.5 s brief).
     fn resume_quack_listening(&mut self, media_origin: bool) {
+        self.mic_pause_started_at = None;
         self.duplex.resume_followup(Instant::now(), media_origin);
         self.vad.reset();
         self.listening_gate.reset();
         self.followup_preroll.clear();
-        self.d.mic.set(MicMode::Stream);
+        self.set_mic_stream();
         self.wave.clear();
         self.set_phase(Phase::Listening);
     }
@@ -2129,6 +2278,7 @@ impl Core {
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
         }
+        self.mic_pause_started_at = None;
         self.duplex.reset_idle();
         self.vad.reset();
         self.listening_gate.reset();
@@ -2143,6 +2293,7 @@ impl Core {
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
         }
+        self.mic_pause_started_at = None;
         self.duplex.reset_idle();
         self.vad.reset();
         self.listening_gate.reset();
@@ -2155,28 +2306,60 @@ impl Core {
         }
         match self.phase {
             Phase::Ringing => self.stop_bell(),
+            Phase::Listening | Phase::Thinking | Phase::Speaking | Phase::Error => {
+                self.error_until = None;
+                self.go_idle();
+            }
             Phase::Home | Phase::Offline => {
-                if let Some(m) = self.d.music.as_ref().filter(|m| m.playing()) {
+                let mut stopped_airplay = false;
+                if let Some(m) = self.d.music.clone().filter(|m| m.playing()) {
                     m.mute();
+                    m.remote(crate::airplay::Remote::Pause);
+                    stopped_airplay = true;
+                }
+                if stopped_airplay || self.now_playing.is_some() {
+                    self.set_airplay_now_playing(None);
+                    self.send_control();
                 }
             }
-            _ => {}
         }
     }
 
     // ---- music and the control center ----------------------------------------------------
 
+    fn is_enroll_active(&mut self) -> bool {
+        if let Some(enroll) = self.quack.wake_enroll_controller() {
+            let snap = enroll.snapshot();
+            let active = snap.open && snap.phase != "error" && snap.phase != "idle";
+            self.enroll_active = active;
+            return active;
+        }
+        self.enroll_active
+    }
+
+    /// Switches microphone routing to `MicMode::Stream` unless the hardware mic switch is off,
+    /// in which case `MicMode::Off` is preserved cleanly.
+    fn set_mic_stream(&mut self) -> bool {
+        if self.mic_switch_off {
+            self.mic_idle();
+            return false;
+        }
+        self.d.mic.set(MicMode::Stream);
+        true
+    }
+
     /// Back to waiting for the wake word, or to nothing while the microphone is switched off.
     /// Preserves `MicMode::Enroll` while the household is actively recording a custom wake word.
-    fn mic_idle(&self) {
-        if self.d.mic.mode() == MicMode::Enroll && !self.mic_muted && !self.mic_switch_off {
+    fn mic_idle(&mut self) {
+        if self.mic_muted || self.mic_switch_off {
+            self.d.mic.set(MicMode::Off);
             return;
         }
-        self.d.mic.set(if self.mic_muted || self.mic_switch_off {
-            MicMode::Off
-        } else {
-            MicMode::Wake
-        });
+        if self.is_enroll_active() || self.d.mic.mode() == MicMode::Enroll {
+            self.d.mic.set(MicMode::Enroll);
+            return;
+        }
+        self.d.mic.set(MicMode::Wake);
     }
 
     fn send_control(&self) {
@@ -2202,10 +2385,10 @@ impl Core {
         }
         self.mic_switch_off = !on;
         log::info!(event = "mic_hw_switch", on = on, initial = initial; "microphone switch {}", if on { "on" } else { "muted" });
-        if !on && self.phase == Phase::Listening {
+        if !on && self.phase.in_conversation() {
             self.on_stop();
         }
-        if !self.phase.in_conversation() {
+        if !on || !self.phase.in_conversation() {
             self.mic_idle();
             self.d.mic.request_reset();
         }
@@ -2264,13 +2447,21 @@ impl Core {
                 && !airplay.is_mirroring()
         });
         if target == "airplay" {
-            let Some(airplay) = airplay else { return };
-            match action {
-                MusicTransportAction::Toggle => self.on_music_toggle(),
-                MusicTransportAction::Next => airplay.remote(Remote::Next),
-                MusicTransportAction::Previous => airplay.remote(Remote::Previous),
-                MusicTransportAction::Stop => airplay.drop_session(),
-                _ => (),
+            if let Some(airplay) = airplay {
+                match action {
+                    MusicTransportAction::Toggle => self.on_music_toggle(),
+                    MusicTransportAction::Next => airplay.remote(Remote::Next),
+                    MusicTransportAction::Previous => airplay.remote(Remote::Previous),
+                    MusicTransportAction::Stop => {
+                        airplay.drop_session();
+                        self.set_airplay_now_playing(None);
+                        self.send_control();
+                    }
+                    _ => (),
+                }
+            } else if action == MusicTransportAction::Stop && self.now_playing.is_some() {
+                self.set_airplay_now_playing(None);
+                self.send_control();
             }
         } else if airplay.is_none()
             && let Some(id) = target.strip_prefix("provider:")
@@ -2551,6 +2742,32 @@ impl Core {
         if self.phase == Phase::Error && self.error_until.is_some_and(|t| now >= t) {
             self.error_until = None;
             self.go_idle();
+        }
+        if self.phase == Phase::Listening
+            && self.duplex.is_mic_paused()
+            && !self.duplex.is_media_playing()
+        {
+            if self.quack_voice.is_none() {
+                self.go_idle();
+            } else if let Some(started_at) = self.mic_pause_started_at {
+                let elapsed = now.saturating_duration_since(started_at);
+                let sounds_inactive = self.quack.runtime().ctx.sounds.active().is_none();
+                if (sounds_inactive && elapsed >= PAUSED_LISTENING_RECOVERY_TIMEOUT)
+                    || elapsed >= Duration::from_secs(6)
+                {
+                    self.mic_pause_started_at = None;
+                    log::warn!(
+                        event = "quack_paused_listening_recovered",
+                        sounds_inactive = sounds_inactive;
+                        "Recovering wedged Listening + paused mic without active Sound Pack"
+                    );
+                    if self.mic_switch_off {
+                        self.finish_quack_idle();
+                    } else {
+                        self.resume_quack_listening(false);
+                    }
+                }
+            }
         }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
             if self.duplex.is_wake_no_speech_expired(now) {
@@ -5265,7 +5482,7 @@ mod tests {
         }
         let barge_idx = barge_idx.expect("real speech over Speaking must trigger LocalBargeInSpeaking");
         assert!(
-            core.listening_gate.speech_seen,
+            core.listening_gate.is_speech_seen(),
             "LocalBargeInSpeaking must mark listening_gate speech_seen immediately after set_phase"
         );
 
@@ -5314,7 +5531,7 @@ mod tests {
         core.handle(CoreEvent::QuackVoiceInterrupted);
         assert_eq!(core.phase, Phase::Listening);
         assert!(
-            core.listening_gate.speech_seen,
+            core.listening_gate.is_speech_seen(),
             "QuackVoiceInterrupted must mark listening_gate speech_seen immediately after set_phase"
         );
         for offset in 5..=8usize {
@@ -5344,5 +5561,385 @@ mod tests {
         }
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[test]
+    fn listening_audio_gate_all_state_transitions_and_immediate_confirm_preroll() {
+        let mk_frame = |index: u64, val: i16| -> CaptureFrame {
+            let samples = vec![val; 320];
+            CaptureFrame {
+                level: audio::Level::of(&samples),
+                samples: samples.into(),
+                index,
+            }
+        };
+        let mk_vad = |voice_active: bool, sustained_speech_ms: u32| audio::VadFrameUpdate {
+            peak_prob: if voice_active || sustained_speech_ms > 0 { 0.9 } else { 0.05 },
+            voice_active,
+            sustained_speech_ms,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+
+        // 1. PreSpeechBuffering warmup (3 frames) zeros output even if voice_active is true,
+        //    while buffering raw frames; immediate >= 120 ms onset drains full 320 ms preroll
+        //    BEFORE entering SpeechConfirmed (regression test for pre-roll clobber bug).
+        let mut gate = ListeningAudioGate::new();
+        assert!(!gate.is_speech_seen());
+        for idx in 0..PRE_SPEECH_WARMUP_FRAMES as u64 {
+            assert!(matches!(
+                gate.process(&mk_frame(idx, 500 + idx as i16), mk_vad(true, 40)),
+                ListeningGateOutput::Zeroed(_)
+            ));
+            assert!(!gate.is_speech_seen());
+        }
+        // Buffer past capacity so ring retains newest PRE_SPEECH_PREROLL_FRAMES (indices 4..20).
+        for idx in (PRE_SPEECH_WARMUP_FRAMES as u64)..20 {
+            assert!(matches!(
+                gate.process(&mk_frame(idx, 100 + idx as i16), mk_vad(false, 0)),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        match gate.process(&mk_frame(20, 999), mk_vad(true, POST_SPEECH_CONFIRM_MS)) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(flushed.len(), PRE_SPEECH_PREROLL_FRAMES);
+                assert_eq!(flushed.first().unwrap().index, 4);
+                assert_eq!(flushed.last().unwrap().index, 19);
+            }
+            other => panic!("expected FlushWithPreRoll preserving 320 ms ring, got {other:?}"),
+        }
+        assert!(matches!(
+            gate,
+            ListeningAudioGate::SpeechConfirmed {
+                trailing_nonspeech: 0
+            }
+        ));
+        assert!(gate.is_speech_seen());
+
+        // 2. Transient onset -> UnconfirmedTransient -> 200 ms hold -> re-arm preserves 320 ms
+        //    ring cleanly in PreSpeechBuffering with warmup_remaining == 0.
+        gate.reset();
+        for idx in 0..5u64 {
+            assert!(matches!(
+                gate.process(&mk_frame(idx, 200 + idx as i16), mk_vad(false, 0)),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        match gate.process(&mk_frame(5, 800), mk_vad(true, 20)) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => assert_eq!(flushed.len(), 5),
+            other => panic!("expected initial preroll flush, got {other:?}"),
+        }
+        assert!(matches!(
+            gate,
+            ListeningAudioGate::UnconfirmedTransient { .. }
+        ));
+        for idx in 6..=(6 + UNCONFIRMED_TRAILING_HOLD_FRAMES as u64 - 1) {
+            assert!(matches!(
+                gate.process(&mk_frame(idx, 50), mk_vad(false, 0)),
+                ListeningGateOutput::Raw
+            ));
+        }
+        assert!(matches!(
+            gate.process(&mk_frame(16, 51), mk_vad(false, 0)),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        assert!(matches!(
+            gate,
+            ListeningAudioGate::PreSpeechBuffering {
+                warmup_remaining: 0,
+                ..
+            }
+        ));
+        assert!(!gate.is_speech_seen());
+        // Next speech onset after re-arm must flush retained ring immediately (0 warmup hole).
+        match gate.process(&mk_frame(17, 900), mk_vad(true, 20)) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(flushed.len(), UNCONFIRMED_TRAILING_HOLD_FRAMES + 1);
+            }
+            other => panic!("expected immediate flush after re-arm without warmup hole, got {other:?}"),
+        }
+
+        // 3. SpeechConfirmed -> 560 ms hold (uses sustained_speech_ms > 0) -> PostSpeechGated
+        //    -> 40 ms (2-frame) lookback flush on resume.
+        assert!(matches!(
+            gate.process(&mk_frame(18, 901), mk_vad(true, POST_SPEECH_CONFIRM_MS)),
+            ListeningGateOutput::Raw
+        ));
+        assert!(matches!(
+            gate,
+            ListeningAudioGate::SpeechConfirmed { .. }
+        ));
+        // Even if voice_active is true, sustained_speech_ms == 0 must advance trailing hold.
+        for offset in 0..POST_SPEECH_HOLD_FRAMES as u64 {
+            assert!(matches!(
+                gate.process(&mk_frame(19 + offset, 20), mk_vad(true, 0)),
+                ListeningGateOutput::Raw
+            ));
+        }
+        // Entering PostSpeechGated zeros output and records 2 lookback frames (indices 47, 48).
+        for idx in 47..=49u64 {
+            assert!(matches!(
+                gate.process(&mk_frame(idx, 30 + idx as i16), mk_vad(false, 0)),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        assert!(matches!(gate, ListeningAudioGate::PostSpeechGated { .. }));
+        match gate.process(&mk_frame(50, 950), mk_vad(true, 20)) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(flushed.len(), POST_SPEECH_LOOKBACK_FRAMES);
+                assert_eq!(flushed[0].index, 48);
+                assert_eq!(flushed[1].index, 49);
+            }
+            other => panic!("expected 40 ms lookback flush on speech resume, got {other:?}"),
+        }
+        assert!(matches!(
+            gate,
+            ListeningAudioGate::SpeechConfirmed {
+                trailing_nonspeech: 0
+            }
+        ));
+
+        // 4. mark_speech_seen() immediately transitions PreSpeechBuffering past 60 ms warmup.
+        gate.reset();
+        let pre = gate.mark_speech_seen();
+        assert!(pre.is_empty());
+        assert!(gate.is_speech_seen());
+        assert!(matches!(
+            gate.process(&mk_frame(100, 777), mk_vad(false, 20)),
+            ListeningGateOutput::Raw
+        ));
+    }
+
+    fn spawn_plain_test_core() -> (tempfile::TempDir, Core, std::sync::mpsc::Receiver<UiCommand>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        config.audio.backend = "null".into();
+        let quack = crate::quack_bridge::QuackApplianceController::from_config(&config).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, ui_rx) = std::sync::mpsc::channel();
+        let core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            quack,
+            core_tx,
+        );
+        (dir, core, ui_rx)
+    }
+
+    #[test]
+    fn core_adversarial_bell_stopped_mute_wake_orphaned_stop_enroll_and_airplay() {
+        let (_dir, mut core, ui_rx) = spawn_plain_test_core();
+
+        // 1. AudioEvent::Stopped(bell_id) clears core.bell cleanly.
+        let bell_id = SourceId(4242);
+        core.bell = Some(bell_id);
+        core.handle(CoreEvent::Audio(AudioEvent::Stopped(bell_id)));
+        assert!(core.bell.is_none(), "Stopped(bell_id) must clear core.bell");
+
+        // 2. Orphaned Listening / Thinking / Speaking / Error exit to Home on UiEvent::Stop.
+        for orphan in [
+            Phase::Listening,
+            Phase::Thinking,
+            Phase::Speaking,
+            Phase::Error,
+        ] {
+            core.set_phase(orphan);
+            assert!(core.quack_voice.is_none());
+            core.handle(CoreEvent::Ui(UiEvent::Stop));
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "orphaned {orphan:?} must exit to Home on Stop"
+            );
+        }
+
+        // 3. Hardware mic switch off cancels active phases across Listening/Thinking/Speaking
+        //    and set_mic_stream() refuses MicMode::Stream while mic_switch_off is true.
+        for conv in [Phase::Listening, Phase::Thinking, Phase::Speaking] {
+            core.on_mic_switch(true, false);
+            core.set_phase(conv);
+            core.d.mic.set(MicMode::Stream);
+            core.handle(CoreEvent::MicSwitch {
+                on: false,
+                initial: false,
+            });
+            assert_eq!(core.phase, Phase::Home, "MicSwitch(off) must stop {conv:?}");
+            assert_eq!(core.d.mic.mode(), MicMode::Off);
+            assert!(!core.set_mic_stream());
+            assert_eq!(core.d.mic.mode(), MicMode::Off);
+        }
+        core.on_mic_switch(true, false);
+
+        // 4. Queued WakeWord / QuackWakeDetected while mic_muted or mic_switch_off must be ignored.
+        core.handle(CoreEvent::Ui(UiEvent::ControlTile("mic".into())));
+        assert!(core.mic_muted);
+        assert_eq!(core.d.mic.mode(), MicMode::Off);
+        core.handle(CoreEvent::WakeWord(wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 0.99,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.99,
+            threshold: 0.85,
+            language_hint: Some("en".into()),
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Home);
+        assert_eq!(core.d.mic.mode(), MicMode::Off);
+
+        // 5. Core tracks enroll_active across mute/unmute toggles to preserve MicMode::Enroll.
+        core.handle(CoreEvent::QuackEnrollActive(true));
+        assert_eq!(core.d.mic.mode(), MicMode::Off, "muted enroll stays Off");
+        core.handle(CoreEvent::Ui(UiEvent::ControlTile("mic".into())));
+        assert!(!core.mic_muted);
+        assert_eq!(
+            core.d.mic.mode(),
+            MicMode::Enroll,
+            "unmuting while enroll_active must restore MicMode::Enroll"
+        );
+        core.handle(CoreEvent::QuackEnrollActive(false));
+        assert_eq!(core.d.mic.mode(), MicMode::Wake);
+
+        // 6. Stop on Home while AirPlay now_playing is set clears now_playing + notifies UI.
+        let mut np = crate::airplay::NowPlaying::default();
+        np.source = "Phone".into();
+        np.title = "Song".into();
+        np.set_playing(true);
+        core.set_airplay_now_playing(Some(np));
+        assert!(core.now_playing.is_some());
+        let _ = ui_rx.try_iter().count();
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert!(core.now_playing.is_none());
+        assert!(ui_rx.try_iter().any(|cmd| matches!(cmd, UiCommand::Music(None))));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn core_adversarial_voice_turns_turn_id_fencing_chime_ack_wake_media_and_ring_due() {
+        let (_dir, mut core, _voice1) = spawn_pcm_tap_core();
+        assert_eq!(core.phase, Phase::Listening);
+        let turn1_id = core.quack_voice.as_ref().unwrap().turn_id();
+
+        // 1. Stale QuackVoiceDone from turn 1 must NEVER detach turn 2 or force Phase::Error.
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+        let voice2 = Arc::new(PcmTapVoice::new());
+        core.quack.inject_qa_voice(voice2.clone());
+        let _ = voice2.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
+        core.start_conversation(VoiceTrigger::Talk, None);
+        assert_eq!(core.phase, Phase::Listening);
+        let turn2_id = core.quack_voice.as_ref().unwrap().turn_id();
+        assert!(turn2_id > turn1_id);
+
+        core.handle(CoreEvent::QuackVoiceDone {
+            turn_id: turn1_id,
+            ok: false,
+        });
+        assert_eq!(core.phase, Phase::Listening);
+        assert_eq!(core.quack_voice.as_ref().unwrap().turn_id(), turn2_id);
+
+        // Matching QuackVoiceDone closes turn 2 cleanly to Home.
+        core.handle(CoreEvent::QuackVoiceDone {
+            turn_id: turn2_id,
+            ok: true,
+        });
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.quack_voice.is_none());
+        assert_eq!(core.d.mic.mode(), MicMode::Wake);
+
+        // 2. Stale QuackVoiceChimeAck after turn ended must NOT clamp MicMode::Off on Home.
+        core.handle(CoreEvent::QuackVoiceChimeAck);
+        assert_eq!(core.phase, Phase::Home);
+        assert_eq!(core.d.mic.mode(), MicMode::Wake);
+
+        // 3. QuackVoiceUserActivity ignored while media plays; wake during Thinking + MediaPlaying
+        //    acts as media barge-in (stops media, switches to Listening/Stream).
+        let voice3 = Arc::new(PcmTapVoice::new());
+        core.quack.inject_qa_voice(voice3.clone());
+        let _ = voice3.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
+        core.start_conversation(VoiceTrigger::Wake, Some("en".into()));
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+
+        core.handle(CoreEvent::QuackSoundStarted(SourceId(77)));
+        assert!(core.duplex.is_media_playing());
+        core.handle(CoreEvent::QuackVoiceUserActivity);
+        assert!(
+            !core.listening_gate.is_speech_seen(),
+            "QuackVoiceUserActivity must not arm listening_gate while media plays"
+        );
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.96,
+            threshold: 0.86,
+            language_hint: Some("en".into()),
+            at: Duration::from_secs(2),
+            at_samples: 32_000,
+        }));
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(!core.duplex.is_media_playing());
+        assert_eq!(core.d.mic.mode(), MicMode::Stream);
+
+        // 4. Legacy on_wake during Thinking preserves active AEC3 MicMode::Stream.
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+        core.d.mic.set(MicMode::Stream);
+        core.handle(CoreEvent::WakeWord(wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 0.90,
+            at: Duration::from_secs(3),
+            at_samples: 48_000,
+        }));
+        assert_eq!(core.d.mic.mode(), MicMode::Stream);
+
+        // 5. ring_due() must NOT preempt confirmed active follow-up speech.
+        core.resume_quack_listening(false);
+        assert!(core.duplex.is_followup());
+        core.handle(CoreEvent::QuackVoiceUserActivity);
+        assert!(core.duplex.is_followup_speech_confirmed());
+        core.d.timers.start_local(Some("Tea".into()), 0, now_unix());
+        core.tick();
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "ring_due must wait for active confirmed follow-up speech"
+        );
+
+        // 6. Wedged Phase::Listening + QuackVoicePauseMic (failed Sound Pack) recovers on tick().
+        let _ = core.quack.runtime().ctx.sounds.stop();
+        core.handle(CoreEvent::QuackVoicePauseMic);
+        assert_eq!(core.phase, Phase::Listening);
+        assert_eq!(core.d.mic.mode(), MicMode::Off);
+        core.mic_pause_started_at =
+            Some(Instant::now() - (PAUSED_LISTENING_RECOVERY_TIMEOUT + Duration::from_millis(50)));
+        core.tick();
+        assert_eq!(core.d.mic.mode(), MicMode::Stream);
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
     }
 }
