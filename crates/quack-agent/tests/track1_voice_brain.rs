@@ -336,3 +336,64 @@ fn asr_filter_production_hallucination_regression_suite() {
         );
     }
 }
+
+#[tokio::test]
+async fn voice_spoken_language_mutation_sets_locale_explicit_and_unions_on_owner_repair() {
+    let dir = tempdir().unwrap();
+    let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+    // Starts on stock single-English default with locale_explicit == false.
+    let initial = rt.ctx.settings.get();
+    assert!(!initial.locale_explicit);
+    assert_eq!(initial.locale.ui_language, "en");
+    assert_eq!(initial.locale.spoken_languages, vec!["en"]);
+
+    // Voice `device_control(action="add_language", value="ru")` patches settings and marks
+    // `locale_explicit = true`, persisting cleanly across a SettingsStore reload.
+    let added = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "device_control",
+            json!({ "action": "add_language", "value": "ru" }),
+        )
+        .await;
+    assert!(added.ok, "add_language failed: {:?}", added.output);
+    let after_add = rt.ctx.settings.get();
+    assert!(after_add.locale_explicit);
+    assert_eq!(after_add.locale.spoken_languages, vec!["en", "ru"]);
+
+    let reloaded = quack_agent::state::SettingsStore::open(dir.path()).unwrap();
+    assert!(reloaded.get().locale_explicit);
+    assert_eq!(reloaded.get().locale.spoken_languages, vec!["en", "ru"]);
+
+    // Subsequent Owner re-pairing unions rather than overwriting voice-configured languages.
+    let after_owner = reloaded
+        .apply_paired_device_locale(&["he-IL".into(), "fr-FR".into()], true)
+        .unwrap();
+    assert!(after_owner.locale_explicit);
+    assert_eq!(after_owner.locale.ui_language, "en");
+    assert_eq!(
+        after_owner.locale.spoken_languages,
+        vec!["en", "ru", "he", "fr"]
+    );
+
+    // Removing the added language back to ["en"] keeps `locale_explicit = true` so a later
+    // Owner pairing still unions instead of re-seeding `ui_language`.
+    let removed = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "device_control",
+            json!({ "action": "remove_language", "value": "ru" }),
+        )
+        .await;
+    assert!(removed.ok, "remove_language failed: {:?}", removed.output);
+    assert!(rt.ctx.settings.get().locale_explicit);
+    assert_eq!(rt.ctx.settings.get().locale.spoken_languages, vec!["en"]);
+    let after_second_owner = rt
+        .ctx
+        .settings
+        .apply_paired_device_locale(&["he-IL".into()], true)
+        .unwrap();
+    assert_eq!(after_second_owner.locale.ui_language, "en");
+    assert_eq!(after_second_owner.locale.spoken_languages, vec!["en", "he"]);
+}

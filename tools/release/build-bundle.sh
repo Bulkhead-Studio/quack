@@ -105,6 +105,9 @@ echo "== data, packaging, docs"
 cp -R characters "$STAGE/opt/characters"
 cp -R locales "$STAGE/opt/locales"
 mkdir -p "$STAGE/opt/wakewords"
+for file in hey_quack.json hey_quack.tflite LICENSE-hey-quack; do
+    install -m 0644 "wakewords/$file" "$STAGE/opt/wakewords/$file"
+done
 mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
@@ -161,6 +164,8 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
     echo "opt/characters/alfred/stopword/README.md: \"basta\" and \"stop_alfred\" were trained with"
     echo "synthetic voices that include Piper voices under non-commercial licences)."
     echo
+    echo "- opt/wakewords/hey_quack.tflite: Project Quack built-in multi-accent Hey Quack microWakeWord v2 model, CC0-1.0 (opt/wakewords/LICENSE-hey-quack)."
+    echo "- opt/characters/alfred/quickword/snooze.tflite: Project Quack built-in Snooze microWakeWord v2 quick-phrase model, CC0-1.0 (opt/characters/alfred/quickword/LICENSE-snooze)."
     echo "- opt/stopwords/stop.tflite: Kevin Ahrendt's Stop beta (https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop), Apache-2.0 (opt/stopwords/LICENSE-stop)."
     echo "- opt/airplay/uxplay: UxPlay 1.73.7 (https://github.com/FDH2/UxPlay, tag v1.73.7), GPL-3.0 (LICENSE), with"
     echo "  source/uxplay-1.73.7-home-companion.patch and source/uxplay-1.73.7-transport.patch, built by source/build-uxplay.sh."

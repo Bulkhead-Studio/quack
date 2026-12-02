@@ -13,6 +13,10 @@
 //!   2. `closed_loop_negative_control_detects_overlap_and_mic_leak`
 //!   3. `closed_loop_writes_bakeoff_compatible_turns_json_and_wavs`
 //!   4. `closed_loop_barge_in_records_turn_trace_counter_and_aborts_audio`
+//!   5. `quiet_duplex_and_pragmatics_eval::post_sound_baby_mumble_guard_two_layer_and_negative_control_falsification`
+//!   6. `quiet_duplex_and_pragmatics_eval::post_sound_articulated_again_flushes_preroll_without_clipping_and_replays`
+//!   7. `quiet_duplex_and_pragmatics_eval::mid_thread_per_utterance_language_switch_en_to_he_never_thread_locks`
+//!   8. `quiet_duplex_and_pragmatics_eval::silent_visual_wake_and_dead_air_retract_preserves_resume_token`
 //! - **Part B (live `0 dB` Gemini Live harness, `#[ignore]`):**
 //!   - `live_closed_loop_voice_eval`: requires `QUACK_VOICE_LIVE_EVAL=1` and `GEMINI_API_KEY`
 //!     (from env or `~/.config/quack/secrets.env`), never emits physical speaker sound, fails
@@ -21,6 +25,8 @@
 
 #![cfg(feature = "qa")]
 
+#[path = "support/appliance_harness.rs"]
+mod appliance_harness;
 #[path = "support/character_fixtures.rs"]
 mod character_fixtures;
 
@@ -2795,4 +2801,657 @@ fn live_closed_loop_voice_eval() {
         "Layer B live closed-loop voice eval failed:\n{}",
         failures.join("\n")
     );
+}
+
+mod quiet_duplex_and_pragmatics_eval {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::appliance_harness::Appliance;
+    use quack::core::{CoreEvent, UiEvent};
+    use quack_agent::state::LocaleConfig;
+    use quack_agent::trace::{ToolTraceEntry, TurnTrace};
+    use quack_agent::voice::{VoiceEvent, VoiceSession};
+    use quack_agent::voice_facade::voice_facade_tool_definitions;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    const WAIT: Duration = Duration::from_secs(4);
+
+    fn tool(call_id: &str, name: &str, arguments: Value) -> VoiceEvent {
+        VoiceEvent::ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    /// Full-duplex `0 dB` scripted voice transport that records raw uplink PCM16 bytes,
+    /// tool responses, and transport close state.
+    struct EvalVoiceSession {
+        input: mpsc::UnboundedSender<VoiceEvent>,
+        events: tokio::sync::Mutex<mpsc::UnboundedReceiver<VoiceEvent>>,
+        pcm: Mutex<Vec<u8>>,
+        responses: Mutex<Vec<(String, Value)>>,
+        closed: AtomicBool,
+    }
+
+    impl EvalVoiceSession {
+        fn new() -> Self {
+            let (input, events) = mpsc::unbounded_channel();
+            Self {
+                input,
+                events: tokio::sync::Mutex::new(events),
+                pcm: Mutex::new(Vec::new()),
+                responses: Mutex::new(Vec::new()),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn push(&self, event: VoiceEvent) {
+            let _ = self.input.send(event);
+        }
+
+        fn pcm_len(&self) -> usize {
+            self.pcm.lock().unwrap().len()
+        }
+
+        fn pcm_snapshot(&self) -> Vec<u8> {
+            self.pcm.lock().unwrap().clone()
+        }
+
+        fn clear_pcm(&self) {
+            self.pcm.lock().unwrap().clear();
+        }
+
+        fn responses(&self) -> Vec<(String, Value)> {
+            self.responses.lock().unwrap().clone()
+        }
+
+        fn closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VoiceSession for EvalVoiceSession {
+        fn backend_name(&self) -> &'static str {
+            "closed-loop-eval-qa"
+        }
+
+        async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+            self.pcm.lock().unwrap().extend_from_slice(pcm_bytes);
+            Ok(())
+        }
+
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn send_tool_response(
+            &self,
+            _call_id: &str,
+            name: &str,
+            response: Value,
+        ) -> Result<(), String> {
+            self.responses
+                .lock()
+                .unwrap()
+                .push((name.to_string(), response));
+            Ok(())
+        }
+
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+            let mut rx = self.events.lock().await;
+            match tokio::time::timeout(timeout, rx.recv()).await {
+                Ok(ev) => Ok(ev),
+                Err(_) => Ok(None),
+            }
+        }
+
+        async fn close(&self) -> Result<(), String> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    fn load_speech_frames(count: usize) -> Vec<Vec<i16>> {
+        let wav_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/e2e-okay-alfred-what-time.wav");
+        let samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let frames: Vec<Vec<i16>> = samples
+            .chunks_exact(320)
+            .skip_while(|c| audio::Level::of(c).rms_dbfs < -35.0)
+            .take(count)
+            .map(|c| c.to_vec())
+            .collect();
+        assert_eq!(
+            frames.len(),
+            count,
+            "fixture WAV did not yield {count} active 20 ms speech frames"
+        );
+        frames
+    }
+
+    fn samples_to_le_bytes(samples: &[i16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn send_mic_frames(app: &Appliance, frames: &[Vec<i16>], start_index: u64) {
+        for (i, samples) in frames.iter().enumerate() {
+            app.core_tx
+                .send(CoreEvent::MicFrame {
+                    frame: audio::CaptureFrame {
+                        samples: samples.clone().into(),
+                        index: start_index + i as u64,
+                        level: audio::Level::of(samples),
+                    },
+                    wake_preroll: false,
+                })
+                .unwrap();
+        }
+    }
+
+    fn install_multilingual_pack(app: &Appliance, id: &str, titles: &[(&str, &str)]) {
+        app.sound_fixture(id);
+        let mut entry = app
+            .controller
+            .runtime()
+            .ctx
+            .sounds
+            .get_pack(id)
+            .expect("fixture pack registered");
+        let mut map = BTreeMap::new();
+        for (lang, title) in titles {
+            map.insert((*lang).to_string(), (*title).to_string());
+        }
+        if let Some(en) = map.get("en") {
+            entry.title = en.clone();
+        }
+        entry.titles = map;
+        app.controller.runtime().ctx.sounds.register_pack(entry);
+        app.controller.mark_ui_dirty();
+    }
+
+    /// Deterministic evaluator for the post-Sound baby mumble guard contract.
+    /// Used for both positive verification and negative-control falsification.
+    fn evaluate_baby_mumble_guard(
+        trace: &TurnTrace,
+        post_sound_tap_pcm: &[i16],
+        final_state: &str,
+        resume_token: Option<&str>,
+        expected_token: &str,
+    ) -> Result<(), String> {
+        let forbidden_sound_calls: Vec<&str> = trace
+            .tools
+            .iter()
+            .map(|t| t.tool.as_str())
+            .filter(|name| matches!(*name, "sounds.replay" | "sounds.different"))
+            .collect();
+        if !forbidden_sound_calls.is_empty() {
+            return Err(format!(
+                "unexpected post-sound replay/different invocation(s): {forbidden_sound_calls:?}"
+            ));
+        }
+        if post_sound_tap_pcm.iter().any(|&s| s != 0) {
+            return Err("non-zero spoken/chime output emitted during not_addressed exit".into());
+        }
+        if final_state != "home" {
+            return Err(format!("expected Phase::Home ('home'), got '{final_state}'"));
+        }
+        if resume_token != Some(expected_token) {
+            return Err(format!(
+                "ResumeToken lost or mutated: expected Some({expected_token:?}), got {resume_token:?}"
+            ));
+        }
+        if trace.status != "not_addressed" {
+            return Err(format!(
+                "expected TurnTrace.status == 'not_addressed', got '{}'",
+                trace.status
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn post_sound_baby_mumble_guard_two_layer_and_negative_control_falsification() {
+        let mut app = Appliance::new(false);
+        app.player.set_silent_tap(true, 48_000 * 8);
+        app.sound_fixture("duck");
+
+        let voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(voice.clone());
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::SessionReady);
+        voice.push(VoiceEvent::ResumeToken("tok-keep-after-baby-coo".into()));
+        app.settle(Duration::from_millis(80));
+
+        // Turn 1: play duck Sound Pack and wait until it finishes and follow-up listening opens.
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("Play a duck".into())));
+        voice.push(tool(
+            "duck-1",
+            "sounds",
+            json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        ));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+        voice.push(VoiceEvent::TurnComplete);
+        assert!(
+            app.wait(WAIT, |a| a.snap()["sound_playing"] == true),
+            "duck sound never started"
+        );
+        assert!(
+            app.wait(WAIT, |a| a.snap()["sound_playing"] == false
+                && a.snap()["state"] == "listening"),
+            "follow-up listening never reopened after duck sound finished"
+        );
+        // Let the 420 ms post-sound acoustic reverb tail mute elapse cleanly.
+        app.settle(Duration::from_millis(480));
+        voice.clear_pcm();
+        app.player.clear_tap();
+
+        // Layer 1 (Physics): < 250 ms short vocalization / grunt frames (160 ms = 8 frames) MUST
+        // stay inside `followup_preroll` and forward 0 audio bytes to `VoiceSession`.
+        let short_grunt = load_speech_frames(8);
+        send_mic_frames(&app, &short_grunt, 100);
+        app.settle(Duration::from_millis(120));
+        assert_eq!(
+            voice.pcm_len(),
+            0,
+            "Layer 1 physics violation: < 250 ms baby grunt leaked into VoiceSession"
+        );
+
+        // Silence gap resets the short grunt streak cleanly before Layer 2.
+        let silence = vec![vec![0i16; 320]; 6];
+        send_mic_frames(&app, &silence, 120);
+        app.settle(Duration::from_millis(60));
+        assert_eq!(voice.pcm_len(), 0);
+
+        // Layer 2 (Agentic): longer infant "aga / guh" coo (>= 260 ms -> 20 frames = 400 ms)
+        // confirms VAD onset and reaches `VoiceSession`, then model emits
+        // `conversation_end(reason="not_addressed")`.
+        let longer_coo = load_speech_frames(20);
+        send_mic_frames(&app, &longer_coo, 200);
+        assert!(
+            app.wait(WAIT, |_| voice.pcm_len() >= longer_coo.len() * 640),
+            "Layer 2 precondition: longer infant coo never flushed to VoiceSession (got {} bytes)",
+            voice.pcm_len()
+        );
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("aga guh".into())));
+        voice.push(tool(
+            "quiet-exit",
+            "conversation_end",
+            json!({ "reason": "not_addressed" }),
+        ));
+
+        let exit_start = Instant::now();
+        assert!(
+            app.wait(WAIT, |a| voice.closed() && a.snap()["state"] == "home"),
+            "not_addressed exit did not close voice and return to Phase::Home rapidly"
+        );
+        assert!(
+            exit_start.elapsed() < Duration::from_secs(2),
+            "not_addressed exit took too long: {:?}",
+            exit_start.elapsed()
+        );
+        app.settle(Duration::from_millis(120));
+
+        let responses = voice.responses();
+        assert!(
+            responses.iter().any(|(name, out)| {
+                name == "conversation_end"
+                    && out["reason"] == "not_addressed"
+                    && out["preserve_resume"] == true
+            }),
+            "expected conversation_end(not_addressed) response; got {responses:?}"
+        );
+
+        let traces = app.controller.runtime().ctx.traces.recent(5);
+        let latest_trace = traces
+            .iter()
+            .find(|t| t.status == "not_addressed")
+            .unwrap_or_else(|| panic!("missing not_addressed TurnTrace; traces={traces:?}"));
+        let post_sound_tap = app.player.tap_samples(48_000 * 4);
+        let final_state = app.snap()["state"].as_str().unwrap_or("").to_string();
+        let saved_token = app.controller.runtime().ctx.sessions.resume_token();
+
+        assert!(
+            app.pcm.iter().all(|&s| s == 0),
+            "physical speaker output must remain 0 dB silent"
+        );
+
+        // Positive evaluation of the real closed-loop capture.
+        evaluate_baby_mumble_guard(
+            latest_trace,
+            &post_sound_tap,
+            &final_state,
+            saved_token.as_deref(),
+            "tok-keep-after-baby-coo",
+        )
+        .expect("real closed-loop baby mumble guard run must satisfy all invariants");
+
+        // Negative-control falsification: prove our evaluator catches every broken regression.
+        let mut bad_replay_trace = latest_trace.clone();
+        bad_replay_trace.tools.push(ToolTraceEntry {
+            tool: "sounds.replay".into(),
+            principal: "family_voice".into(),
+            action_summary: None,
+            status: Some("replaying".into()),
+            started_ms: 100,
+            duration_ms: 12,
+            ok: true,
+        });
+        let err_replay = evaluate_baby_mumble_guard(
+            &bad_replay_trace,
+            &post_sound_tap,
+            &final_state,
+            saved_token.as_deref(),
+            "tok-keep-after-baby-coo",
+        )
+        .expect_err("negative control MUST catch unexpected sounds.replay invocation");
+        assert!(err_replay.contains("sounds.replay"), "{err_replay}");
+
+        let mut bad_audio_tap = post_sound_tap.clone();
+        bad_audio_tap[0] = 6_000;
+        let err_audio = evaluate_baby_mumble_guard(
+            latest_trace,
+            &bad_audio_tap,
+            &final_state,
+            saved_token.as_deref(),
+            "tok-keep-after-baby-coo",
+        )
+        .expect_err("negative control MUST catch spoken output audio on not_addressed exit");
+        assert!(err_audio.contains("non-zero"), "{err_audio}");
+
+        let err_token = evaluate_baby_mumble_guard(
+            latest_trace,
+            &post_sound_tap,
+            &final_state,
+            None,
+            "tok-keep-after-baby-coo",
+        )
+        .expect_err("negative control MUST catch cleared ResumeToken");
+        assert!(err_token.contains("ResumeToken"), "{err_token}");
+    }
+
+    #[test]
+    fn post_sound_articulated_again_flushes_preroll_without_clipping_and_replays() {
+        let mut app = Appliance::new(false);
+        app.player.set_silent_tap(true, 48_000 * 8);
+        app.sound_fixture("duck");
+
+        let voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(voice.clone());
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::SessionReady);
+        app.settle(Duration::from_millis(60));
+
+        // Turn 1: Play duck Sound Pack and wait for follow-up listening + 420 ms tail mute.
+        voice.push(tool(
+            "duck-1",
+            "sounds",
+            json!({ "action": "play", "subject": "duck", "lang": "he" }),
+        ));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+        voice.push(VoiceEvent::TurnComplete);
+        assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
+        assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == false
+            && a.snap()["state"] == "listening"));
+        app.settle(Duration::from_millis(480));
+        voice.clear_pcm();
+        app.player.clear_tap();
+
+        // Feed articulated speech (>= 260 ms onset: 22 frames = 440 ms) and check exact t = 0 bytes.
+        let articulated = load_speech_frames(22);
+        let first_frame_bytes = samples_to_le_bytes(&articulated[0]);
+        send_mic_frames(&app, &articulated, 300);
+
+        assert!(
+            app.wait(WAIT, |_| voice.pcm_len() >= articulated.len() * 640),
+            "articulated post-sound speech did not flush pre-roll to VoiceSession (got {} bytes)",
+            voice.pcm_len()
+        );
+        let captured_pcm = voice.pcm_snapshot();
+        assert!(
+            captured_pcm.starts_with(&first_frame_bytes),
+            "followup_preroll clipped the first syllable (t = 0 frame missing from uplink start)"
+        );
+
+        // Model receives articulated "עוד פעם" and invokes `sounds(action="replay")`.
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("עוד פעם".into())));
+        voice.push(tool("replay-1", "sounds", json!({ "action": "replay" })));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
+        let (wire_name, replay_out) = &voice.responses()[1];
+        assert_eq!(wire_name, "sounds");
+        assert_eq!(replay_out["status"], "replaying");
+        voice.push(VoiceEvent::TurnComplete);
+
+        assert!(
+            app.wait(WAIT, |a| a.snap()["sound_playing"] == true),
+            "sounds(action=replay) did not restart Sound Pack playback"
+        );
+        app.settle(Duration::from_millis(350));
+        let replay_tap = app.player.tap_samples(48_000 * 4);
+        assert!(
+            replay_tap.iter().any(|&s| s != 0),
+            "expected replayed Sound Pack PCM in silent AudioTap"
+        );
+        assert!(
+            app.pcm.iter().all(|&s| s == 0),
+            "physical speaker output must remain 0 dB silent"
+        );
+    }
+
+    #[test]
+    fn mid_thread_per_utterance_language_switch_en_to_he_never_thread_locks() {
+        let mut app = Appliance::new(false);
+        app.player.set_silent_tap(true, 48_000 * 8);
+
+        // Configure dynamic household languages ["en", "he", "ru"].
+        let locale = LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+        app.controller.runtime().ctx.set_locale(locale);
+
+        // Verify dynamic `sounds` tool declaration exposes `["en", "he", "ru"]`.
+        let defs = voice_facade_tool_definitions(app.controller.runtime());
+        let sounds_def = defs.iter().find(|d| d.name == "sounds").unwrap();
+        assert_eq!(
+            sounds_def.parameters.as_ref().unwrap()["properties"]["lang"]["enum"],
+            json!(["en", "he", "ru"])
+        );
+
+        install_multilingual_pack(
+            &app,
+            "duck",
+            &[("en", "Duck"), ("he", "ברווז"), ("ru", "Утка")],
+        );
+        install_multilingual_pack(
+            &app,
+            "jet",
+            &[
+                ("en", "Jet"),
+                ("he", "מטוס סילון"),
+                ("ru", "Реактивный самолёт"),
+            ],
+        );
+
+        // Start via wake word carrying an English hint to prove `quack_bridge/voice.rs` does NOT
+        // clobber the model's explicit per-utterance `lang = "he"` in Turn 2.
+        let voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(voice.clone());
+        app.core_tx
+            .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                score: 0.96,
+                threshold: 0.5,
+                language_hint: Some("en".into()),
+                at: Duration::from_secs(1),
+                at_samples: 16_000,
+            }))
+            .unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::SessionReady);
+        voice.push(VoiceEvent::ResumeToken("tok-mid-thread-en-he".into()));
+
+        // Turn 1 (English): sounds(action="play", subject="duck", lang="en")
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("Play a duck".into())));
+        voice.push(tool(
+            "t1-duck-en",
+            "sounds",
+            json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        ));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
+        assert_eq!(voice.responses()[0].1["reply_lang"], "en");
+        assert_eq!(voice.responses()[0].1["presentation"]["title"], "Duck");
+        assert_eq!(
+            app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-mid-thread-en-he")
+        );
+        voice.push(VoiceEvent::TurnComplete);
+        assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
+        assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == false
+            && a.snap()["state"] == "listening"));
+
+        // Turn 2 (Hebrew in the SAME resumed thread): sounds(action="play", subject="jet", lang="he")
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("מטוס סילון".into())));
+        voice.push(tool(
+            "t2-jet-he",
+            "sounds",
+            json!({ "action": "play", "subject": "jet", "lang": "he" }),
+        ));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
+        let (_, turn2_out) = &voice.responses()[1];
+        assert_eq!(
+            turn2_out["reply_lang"], "he",
+            "quack_bridge/voice.rs clobbered explicit per-utterance lang='he': {turn2_out}"
+        );
+        assert_eq!(
+            turn2_out["presentation"]["title"], "מטוס סילון",
+            "expected Hebrew localized presentation title 'מטוס סילון': {turn2_out}"
+        );
+        voice.push(VoiceEvent::TurnComplete);
+        assert!(app.wait(WAIT, |a| {
+            a.snap()["sound_playing"] == true && a.snap()["sounds_title"] == "מטוס סילון"
+        }));
+        assert_eq!(
+            app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-mid-thread-en-he")
+        );
+        assert!(app.pcm.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn silent_visual_wake_and_dead_air_retract_preserves_resume_token() {
+        let mut app = Appliance::new(false);
+        app.player.set_silent_tap(true, 48_000 * 8);
+        app.player.clear_tap();
+        app.controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("tok-preserve-dead-air");
+
+        // 1. Hands-free `VoiceTrigger::Wake` plays 0 wake chime audio and retracts quietly at 5.5 s.
+        let wake_voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(wake_voice.clone());
+        let wake_at = Instant::now();
+        app.core_tx
+            .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                score: 0.95,
+                threshold: 0.5,
+                language_hint: None,
+                at: Duration::from_secs(1),
+                at_samples: 16_000,
+            }))
+            .unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        app.settle(Duration::from_millis(350));
+        assert!(
+            app.player.tap_samples(48_000 * 2).iter().all(|&s| s == 0),
+            "hands-free wake_chime=false must emit 0 wake chime PCM"
+        );
+
+        // Must still be Listening at ~1.0 s (does not retract early).
+        app.settle(Duration::from_millis(650));
+        app.tick_core();
+        app.tick();
+        assert_eq!(
+            app.snap()["state"],
+            "listening",
+            "dead-air wake retracted prematurely before 5.5 s"
+        );
+
+        // With 0 speech frames, Core::tick_timers retracts quietly to Phase::Home after 5.5 s.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut retracted = false;
+        while Instant::now() < deadline {
+            app.tick_core();
+            app.tick();
+            if app.snap()["state"] == "home" && wake_voice.closed() {
+                retracted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let elapsed = wake_at.elapsed();
+        assert!(
+            retracted,
+            "dead-air Wake did not retract quietly to Phase::Home after 5.5 s (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(5_200),
+            "dead-air Wake retracted too early at {elapsed:?}"
+        );
+        assert!(
+            app.player.tap_samples(48_000 * 4).iter().all(|&s| s == 0),
+            "silent Wake + dead-air retract must emit 0 audio cues"
+        );
+        assert_eq!(
+            app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-preserve-dead-air"),
+            "5.5 s dead-air retract must preserve ResumeToken"
+        );
+
+        // 2. Explicit `VoiceTrigger::Talk` still plays the wake chime (in 0 dB AudioTap).
+        app.player.clear_tap();
+        let _talk_voice = app.start_voice();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        app.settle(Duration::from_millis(300));
+        assert!(
+            app.player.tap_samples(48_000 * 2).iter().any(|&s| s != 0),
+            "explicit VoiceTrigger::Talk must still play wake chime"
+        );
+        assert!(
+            app.pcm.iter().all(|&s| s == 0),
+            "physical speaker output must remain 0 dB silent"
+        );
+    }
 }

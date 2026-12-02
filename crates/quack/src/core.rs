@@ -2249,6 +2249,11 @@ impl Core {
 
     // ---- clocks ---------------------------------------------------------------------------
 
+    #[cfg(feature = "qa")]
+    pub fn tick_timers(&mut self) {
+        self.tick();
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         self.ring_due();

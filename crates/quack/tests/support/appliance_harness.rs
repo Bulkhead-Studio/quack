@@ -377,6 +377,10 @@ impl Appliance {
         }
     }
 
+    pub fn tick_core(&mut self) {
+        self.core.tick_timers();
+    }
+
     pub fn settle(&mut self, duration: Duration) {
         // Materialize lazy repeaters/conditionals (e.g. FamilyMember entrance timers) on frame 0.
         let _ = self.ui.screen.window().take_snapshot();

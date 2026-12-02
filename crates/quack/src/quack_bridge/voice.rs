@@ -1131,6 +1131,9 @@ impl QuackApplianceController {
                             // A non-sound tool completed (e.g. compound request): allow confirmation/error speech.
                             suppress_post_tool_sound_audio = false;
                         }
+                        let preserve_resume_on_end =
+                            conversation_end_preserves_resume(&completed.res.output)
+                                || runtime.ctx.conversation_ended_preserves_resume(turn_id);
                         if !late {
                             tool_completed_in_turn = true;
                             let outcome = crate::duplex::ToolTurnOutcome::from_invocation(
@@ -1164,7 +1167,9 @@ impl QuackApplianceController {
                             } else {
                                 Duration::from_secs(6)
                             };
-                            pill_bridge.set_committed(pill_text, pill_ok, undo_action, pill_ttl);
+                            if !preserve_resume_on_end {
+                                pill_bridge.set_committed(pill_text, pill_ok, undo_action, pill_ttl);
+                            }
                             if chime_ack {
                                 suppress_post_tool_chime_audio = true;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceChimeAck);
@@ -1201,8 +1206,6 @@ impl QuackApplianceController {
                         if !late {
                             timer.trace.tools.push(runtime.voice_tool_trace(&completed.res, completed.started_ms));
                         }
-                        let preserve_resume_on_end =
-                            conversation_end_preserves_resume(&completed.res.output);
                         if !cancel_bg.load(Ordering::Acquire)
                             && runtime.ctx.sessions.is_turn_current(turn_id)
                         {
@@ -1225,6 +1228,7 @@ impl QuackApplianceController {
                             if preserve_resume_on_end {
                                 preserve_resume_bg.store(true, Ordering::Release);
                                 not_addressed_closed = true;
+                                abort_playback = true;
                                 pill_bridge.clear();
                             }
                             break;
