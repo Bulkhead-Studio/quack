@@ -22,7 +22,7 @@ impl QuackUiDriver {
                 .and_then(|roster| roster.entries.iter().find(|entry| entry.entity_id == "person.atlas"))
                 .map(|entry| entry.home));
         }
-        value["sound_playing"] = json!(self.active_sound_source.is_some_and(|id| self.player.is_active(id)));
+        value["sound_playing"] = json!(self.is_sound_playing());
         value["silent_lease_active"] = json!(self.qa.lease.as_ref().is_some_and(|l| !l.audible));
         value["audio_tap"] = serde_json::to_value(self.player.tap_snapshot()).unwrap_or_else(|_| json!({}));
         value["camera_wall_open"] = json!(self.camera_wall_open);
