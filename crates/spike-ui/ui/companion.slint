@@ -849,6 +849,7 @@ export component CompanionWindow inherits Window {
     in-out property <bool> voice-thread-open: false;
     in-out property <bool> voice-keep-reading: false;
     property <bool> voice-dismissed: false;
+    property <bool> voice-error-dismissed: false;
     in property <string> heard: "";
     in property <string> answer: "";
     // Bar heights 0..1, left to right (72 bars).
@@ -1111,8 +1112,10 @@ export component CompanionWindow inherits Window {
     property <bool> live-thread-visible: root.voice-thread-open && !root.ringing && !root.starting
         && !root.noticing && !root.is-night
         && (root.conversation || (root.voice-keep-reading && root.dialogue-thread.length > 0));
-    property <bool> voice-surface-active: (root.conversation && !root.voice-dismissed) || root.live-thread-visible;
-    property <bool> voice-bar-visible: root.conversation && !root.live-thread-visible && !root.voice-dismissed;
+    property <bool> voice-error-suppressed: root.state == "error" && root.voice-error-dismissed;
+    property <bool> voice-turn-suppressed: root.state != "error" && root.voice-dismissed;
+    property <bool> voice-surface-active: (root.conversation && !root.voice-error-suppressed && !root.voice-turn-suppressed) || root.live-thread-visible;
+    property <bool> voice-bar-visible: root.conversation && !root.live-thread-visible && !root.voice-error-suppressed && !root.voice-turn-suppressed;
     property <length> voice-bar-height: !root.voice-bar-visible ? 0px
         : (root.voice-tool-text != "" || root.show-false-wake ? 118px : 76px);
     animate voice-bar-height {
@@ -1129,6 +1132,7 @@ export component CompanionWindow inherits Window {
         : "";
     changed conversation => {
         root.voice-dismissed = false;
+        root.voice-error-dismissed = false;
         if (!root.conversation && !root.voice-keep-reading) {
             root.voice-thread-open = false;
         }
@@ -1136,8 +1140,10 @@ export component CompanionWindow inherits Window {
     function dismiss-voice() {
         root.voice-thread-open = false;
         root.voice-keep-reading = false;
-        root.voice-dismissed = true;
-        if (root.state != "error") {
+        if (root.state == "error") {
+            root.voice-error-dismissed = true;
+        } else {
+            root.voice-dismissed = true;
             root.stop-clicked();
         }
     }
@@ -1173,6 +1179,9 @@ export component CompanionWindow inherits Window {
     changed state => {
         if (root.state == "listening" || !root.conversation) {
             root.voice-dismissed = false;
+            root.voice-error-dismissed = false;
+        } else if (root.state != "error") {
+            root.voice-error-dismissed = false;
         }
         if (root.state == "listening") { root.reveal-clock-controls(); }
         root.dialog = "";
@@ -1289,7 +1298,7 @@ export component CompanionWindow inherits Window {
     out property <length> qa-control-height: control.height;
     out property <bool> qa-gathering-active: false;
     // Voice error text is strictly gated on `root.state == "error"` (never flashes during fade-out).
-    out property <bool> qa-voice-error-visible: root.conversation && !root.voice-dismissed
+    out property <bool> qa-voice-error-visible: root.conversation && !root.voice-error-suppressed
         && root.state == "error";
     out property <length> qa-voice-bar-height: root.voice-bar-height;
     out property <bool> qa-voice-bar-settled: !root.voice-bar-visible
