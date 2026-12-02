@@ -87,7 +87,7 @@ DEFAULT_CORPUS_DIR = DEFAULT_CACHE_ROOT / "corpus"
 DEFAULT_JUDGE_CACHE_DIR = DEFAULT_CACHE_ROOT / "judge-cache"
 DEFAULT_SOUND_PACKS_DIR = Path.home() / ".local" / "share" / "quack" / "sound-packs-v2.5"
 
-RUBRIC_VERSION = "quack-c1-v3"
+RUBRIC_VERSION = "quack-c1-v4"
 PAIRWISE_RUBRIC_VERSION = "quack-c1-pw-v1"
 CORPUS_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000
@@ -374,6 +374,14 @@ QUACK_COMPACT_TOOLS: list[dict[str, Any]] = [
 ]
 
 # Multimodal Single-Turn Judge JSON responseSchema (rationale evaluated FIRST)
+JUDGE_SCORE_FIELDS = ("naturalness_mos", "timbre_fit", "prosody_and_pacing", "groundedness", "conciseness")
+# Gemini v1beta accepts enumerated scores as strings. Half steps are a Quack rubric choice.
+JUDGE_SCORE_SCHEMA = {"type": "STRING", "enum": [f"{i / 2:.1f}" for i in range(2, 11)]}
+JUDGE_SCORE_ANCHORS = (
+    "Use the P.800-style anchors for this dimension. 4.0 = Good: clean, natural, calm adult "
+    "speech with zero defects. 4.5 = Very good. 5.0 = Excellent. Use 3.5 or lower only when "
+    "the rationale identifies a concrete audible, prosodic or lexical flaw or defects is non-empty. "
+)
 JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
@@ -391,8 +399,8 @@ JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
         },
         "language_matches_user": {"type": "BOOLEAN"},
         "naturalness_mos": {
-            "type": "NUMBER",
-            "description": (
+            **JUDGE_SCORE_SCHEMA,
+            "description": JUDGE_SCORE_ANCHORS + (
                 "P.800-style speech quality: 1 bad, 3 fair, 4 good, 5 excellent. "
                 "Score the spoken voice, including any distortion, overlap or cutoff. "
                 "Exclude a separate, intentional sound effect after speech. "
@@ -400,8 +408,8 @@ JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
             ),
         },
         "timbre_fit": {
-            "type": "NUMBER",
-            "description": (
+            **JUDGE_SCORE_SCHEMA,
+            "description": JUDGE_SCORE_ANCHORS + (
                 "Rate the assistant's spoken timbre. A calm, natural adult voice scores 4–5. "
                 "Identify an audible timbre mismatch for scores below 4, such as a shrill, "
                 "robotic or cartoon delivery. Exclude a sound pack played after the lead-in. "
@@ -409,23 +417,23 @@ JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
             ),
         },
         "prosody_and_pacing": {
-            "type": "NUMBER",
-            "description": (
+            **JUDGE_SCORE_SCHEMA,
+            "description": JUDGE_SCORE_ANCHORS + (
                 "Fluent conversational rhythm, stress and pronunciation score 4–5. "
                 "Identify the heard pronunciation, stress or pacing problem for scores below 4."
             ),
         },
         "groundedness": {
-            "type": "NUMBER",
-            "description": (
+            **JUDGE_SCORE_SCHEMA,
+            "description": JUDGE_SCORE_ANCHORS + (
                 "A response faithful to the request, action and supplied facts scores 4–5. "
                 "For scores below 4 identify the unsupported or inaccurate claim, including "
                 "naming a different action in the response language."
             ),
         },
         "conciseness": {
-            "type": "NUMBER",
-            "description": (
+            **JUDGE_SCORE_SCHEMA,
+            "description": JUDGE_SCORE_ANCHORS + (
                 "A complete, appropriately brief answer scores 4–5. "
                 "For scores below 4 identify the repetition, filler or unnecessary detail."
             ),
@@ -2096,7 +2104,7 @@ def judge_turn_audio(
         f"- Actual tools called by assistant: {tool_names}\n"
         f"- DSP facts: duration_ms={dsp['duration_ms']}, rms_dbfs={dsp['rms_dbfs']}, "
         f"clipped_samples={dsp['clipped_samples']}, trailing_truncation_suspect={dsp['trailing_truncation_suspect']}\n\n"
-        "Scoring rubric (ITU-T P.800: 1.0 = unusable/bad, 3.0 = mediocre with noticeable flaws, "
+        "Scoring rubric (P.800-style anchors with half steps: 1.0 = unusable/bad, 3.0 = mediocre with noticeable flaws, "
         "4.0–4.5 = clean natural defect-free speech, 5.0 = studio-reference excellent; reserve < 4.0 "
         "strictly for clips with audible artifacts, unnatural prosody, robotic/shrill timbre, verbosity, or listed defects):\n"
         "1. Write `rationale` FIRST: describe literally what the audio sounds like, what language is spoken, "
@@ -2134,6 +2142,8 @@ def judge_turn_audio(
         cache_dir=cache_dir,
         cache_key=cache_key,
     )
+    for field in JUDGE_SCORE_FIELDS:
+        result[field] = float(result[field])
     # Normalize defects list & enforce non_speech hallucination defect only when real speech or tools occurred
     defects = list(dict.fromkeys(str(d) for d in (result.get("defects") or []) if d in DEFECT_ENUM))
     detected_lang = str(result.get("detected_output_language") or "none")
@@ -2956,6 +2966,23 @@ def run_self_test() -> dict[str, Any]:
                 "details": f"clipped={d_clean['clipped_samples']}, trunc={d_clean['trailing_truncation_suspect']}",
             }
         )
+
+        # Exercise the real scorer boundary with the v1beta string-enum wire format.
+        from unittest.mock import patch
+
+        fields = ("naturalness_mos", "timbre_fit", "prosody_and_pacing", "groundedness", "conciseness")
+        levels = [f"{i / 2:.1f}" for i in range(2, 11)]
+        props = JUDGE_RESPONSE_SCHEMA["properties"]
+        wire_scores = dict(zip(fields, ("1.0", "2.5", "3.5", "4.0", "5.0")))
+        with patch.dict(globals(), _gemini_generate_json=lambda **kwargs: wire_scores.copy()):
+            scored = judge_turn_audio("", clean_wav, {}, d_clean)
+        schema_ok = all(props[k]["type"] == "STRING" and props[k].get("enum") == levels for k in fields)
+        floats_ok = all(type(scored[k]) is float and scored[k] == float(wire_scores[k]) for k in fields)
+        dsp_checks.append({
+            "id": "c1-score-wire-format",
+            "status": "pass" if schema_ok and floats_ok else "fail",
+            "details": f"string_enum={schema_ok}, native_floats={floats_ok}",
+        })
 
         # Clipped WAV negative control
         clipped = array(
