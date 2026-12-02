@@ -255,7 +255,7 @@ impl AecRefBus {
 
 #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 mod imp {
-    use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats};
+    use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats, TAIL_FRAMES_10MS};
     use crate::Error;
     use webrtc_audio_processing::Processor;
     use webrtc_audio_processing::config::{
@@ -351,6 +351,7 @@ mod imp {
         burst_active_frames: u32,
         burst_tonal_frames: u32,
         silent_after_burst_frames: u32,
+        direct_tail_remaining_10ms: u32,
     }
 
     impl Aec3 {
@@ -391,6 +392,7 @@ mod imp {
                 burst_active_frames: 0,
                 burst_tonal_frames: 0,
                 silent_after_burst_frames: 0,
+                direct_tail_remaining_10ms: 0,
             })
         }
 
@@ -400,6 +402,7 @@ mod imp {
             self.burst_active_frames = 0;
             self.burst_tonal_frames = 0;
             self.silent_after_burst_frames = 0;
+            self.direct_tail_remaining_10ms = 0;
             Ok(())
         }
 
@@ -542,6 +545,15 @@ mod imp {
                 .chunks_exact(AEC_FRAME_SAMPLES)
                 .zip(capture_16k.chunks_exact_mut(AEC_FRAME_SAMPLES))
             {
+                // Match the hardware bus's idle bypass after the last render and reverb tail.
+                if far_chunk.iter().any(|&s| s != 0) {
+                    self.direct_tail_remaining_10ms = TAIL_FRAMES_10MS;
+                } else if self.direct_tail_remaining_10ms > 0 {
+                    self.direct_tail_remaining_10ms -= 1;
+                } else {
+                    self.finish_cold_burst_on_silence()?;
+                    continue;
+                }
                 self.maybe_update_stream_delay(stream_delay_ms);
                 for (f, &s) in self.ref_frame.iter_mut().zip(far_chunk.iter()) {
                     *f = s as f32 / 32768.0;
@@ -1333,6 +1345,67 @@ mod tests {
             erle_db > 15.0,
             "expected WebRTC AEC3 > 15 dB ERLE after 12 prior playback bursts, got {erle_db:.2} dB"
         );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn cold_aec3_3_5s_near_end_speech_before_turn1_preserves_initial_convergence() {
+        use crate::{Agc, ChannelPick, Downmixer48To16, Level, NeuralVad, VadConfig};
+        use crate::virtual_room::{VirtualAcousticRoom, VirtualRoomProfile};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wake = crate::Clip::from_wav(&root.join("../quack/assets/system-cues/wake.wav")).unwrap();
+        let mut chime = Vec::new();
+        Downmixer48To16::new().push_interleaved(&wake.samples, 1, &mut chime);
+        let (speech, rate) = crate::wav::read_mono(&root.join("../quack/fixtures/e2e-okay-alfred-what-time.wav"), ChannelPick::Average).unwrap();
+        assert_eq!(rate, CAPTURE_RATE);
+        // The real-speech fixture starts with several seconds of room tone.
+        let speech: Vec<i16> = speech.chunks_exact(320)
+            .skip_while(|frame| Level::of(frame).rms_dbfs < -35.0)
+            .take(175).flatten().copied().collect();
+        assert_eq!(speech.len(), 175 * 320);
+        let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+        let delay = Some(room.profile().delay_ms as u16);
+        let mut aec = Aec3::new(rate).unwrap();
+        let mut agc = Agc::new(rate).unwrap();
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        for frame in chime.chunks(320) {
+            let mut far = [0; 320];
+            far[..frame.len()].copy_from_slice(frame);
+            let mut mic = room.process_frame(&far, &[]);
+            aec.process_frame(&far, &mut mic, delay).unwrap();
+            agc.process(&mut mic).unwrap();
+        }
+        let mut bypassed = true;
+        for (i, near) in speech.chunks_exact(320).cycle().take(175).enumerate() {
+            let far = [0; 320];
+            let raw = room.process_frame(&far, near);
+            let mut mic = raw.clone();
+            aec.process_frame(&far, &mut mic, delay).unwrap();
+            if i >= 23 {
+                bypassed &= mic == raw;
+            }
+            agc.process(&mut mic).unwrap();
+        }
+        let mut false_barge = false;
+        let mut residual = Vec::new();
+        // Match the roughly -16 dBFS first-reply recording in the closed-loop replay.
+        let gain = 10.0_f32.powf((-16.0 - Level::of(&speech).rms_dbfs) / 20.0);
+        let playback: Vec<_> = speech.iter().map(|&s| (f32::from(s) * gain).round() as i16).collect();
+        for (i, far) in playback.chunks_exact(320).take(100).enumerate() {
+            let mut mic = room.process_frame(far, &[]);
+            aec.process_frame(far, &mut mic, delay).unwrap();
+            if i >= 50 {
+                residual.extend_from_slice(&mic);
+            }
+            agc.process(&mut mic).unwrap();
+            let update = vad.feed(&mic);
+            false_barge |= i >= 18 && update.barge_in_triggered;
+        }
+        let dbfs = Level::of(&residual).rms_dbfs;
+        eprintln!("near end bypassed={bypassed}, false barge={false_barge}, residual={dbfs:.2} dBFS");
+        assert!(bypassed && !false_barge && dbfs < -48.0,
+            "near end bypassed={bypassed}, false barge={false_barge}, residual={dbfs:.2} dBFS");
     }
 
     #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
