@@ -1094,15 +1094,21 @@ impl<S: Screen> Ui<S> {
                 && matches!(self.view.get(), Phase::Home | Phase::Offline);
             // Select the manual or ambient level first. Quack caps both in Sleep,
             // while stock Night and DND cap automatic brightness.
-            let mut levels = self
-                .auto
-                .borrow()
-                .as_ref()
-                .and_then(Auto::levels)
-                .unwrap_or(self.opts.screen.levels);
+            let auto_levels = self.auto.borrow().as_ref().and_then(Auto::levels);
+            let mut levels = auto_levels.unwrap_or(self.opts.screen.levels);
             let manual = self.desk.borrow().brightness_manual;
             if let Some(p) = manual {
                 levels = manual_levels(self.opts.screen.levels, p);
+            }
+            // Gentle wake backlight: a passive hands-free wake into `Phase::Listening`
+            // (without recent touch/key wake) in a low-lux room respects the ambient sensor's
+            // active target instead of blasting a stale manual ceiling (e.g. 4095).
+            if self.view.get() == Phase::Listening
+                && !awake
+                && !casa
+                && let Some(ambient) = auto_levels
+            {
+                levels.active = levels.active.min(ambient.active);
             }
             let capped = if self.opts.quack_managed_character {
                 night
@@ -1797,5 +1803,87 @@ impl<S: Screen> Ui<S> {
         if bright {
             self.motion.borrow_mut().awake.wake(now);
         }
+    }
+}
+
+#[cfg(all(test, feature = "fbdev"))]
+mod wake_backlight_tests {
+    use super::*;
+
+    #[test]
+    fn passive_listening_wake_in_low_lux_uses_ambient_active_not_4095() {
+        let dir = std::env::temp_dir().join(format!(
+            "quack-gentle-wake-bl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bl_path = dir.join("brightness");
+        std::fs::write(&bl_path, "600").unwrap();
+        std::fs::write(dir.join("max_brightness"), "4095").unwrap();
+
+        let prepared = super::super::renderer::prepare_fb(
+            super::super::renderer::Kind::Headless,
+            Path::new(""),
+            0,
+        )
+        .unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let curve = Curve {
+            dark: (0.2, Levels { idle: 40, active: 400 }),
+            room: (20.0, Levels { idle: 600, active: 2200 }),
+            bright: (100.0, Levels { idle: 1200, active: 4095 }),
+        };
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: ScreenOptions {
+                backlight: dir.display().to_string(),
+                auto: Some(curve),
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: Some(dir.clone()),
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            quack_managed_character: true,
+        };
+        let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
+        // Feed a 0.2 lux dark/morning room reading -> ambient idle 40, active 400.
+        let ambient = ui
+            .auto
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .feed(0.2)
+            .expect("first lux sample updates ambient curve");
+        assert_eq!(ambient, Levels { idle: 40, active: 400 });
+
+        // Even if a stale manual 100% brightness was previously set while not awake, a passive
+        // wake into `Phase::Listening` must target ambient `active` (400), NOT blinding 4095!
+        ui.desk.borrow_mut().brightness_manual = Some(100);
+        ui.motion.borrow_mut().awake.clear_awake();
+        ui.show(Phase::Listening);
+        let fade_target = ui
+            .fade
+            .get()
+            .map(|f| f.to)
+            .or_else(|| ui.backlight_level());
+        assert_eq!(
+            fade_target,
+            Some(400),
+            "passive wake into Listening in 0.2 lux room must target 400, not 4095"
+        );
+
+        drop(ui);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -540,6 +540,9 @@ fn sound_generated_during_followup_stays_in_background() {
         .as_str()
         .unwrap()
         .to_owned();
+    voice.push(VoiceEvent::OutputTranscript(
+        "I’ll make a wooden whistle sound.".into(),
+    ));
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
     app.player.clear_tap();
@@ -813,21 +816,105 @@ fn active_sound_blocks_mic_pcm_uplink_despite_speaking_and_resume_events() {
         "mic PCM leaked into Gemini Live while Sound Pack was actively playing"
     );
 
-    // Once Sound Pack finishes, follow-up listening resumes and mic PCM flows again.
+    // Once Sound Pack finishes and the 420 ms acoustic reverb tail mute elapses:
+    // 1. A short non-speech spike / <250 ms grunt stays gated in the 360 ms follow-up pre-roll
+    //    and sends 0 bytes to Gemini Live.
+    // 2. Sustained real human speech (>= 260 ms) confirms onset and flushes the full pre-roll
+    //    from t = 0 into Gemini Live.
     app.core_tx
         .send(quack::core::CoreEvent::Audio(audio::AudioEvent::Finished(
             sound_id,
         )))
         .unwrap();
-    app.tick();
+    app.settle(Duration::from_millis(460));
     app.core_tx
         .send(quack::core::CoreEvent::MicFrame {
             frame: make_mic_frame(10),
             wake_preroll: false,
         })
         .unwrap();
+    app.settle(Duration::from_millis(80));
+    assert_eq!(
+        voice.pcm_bytes(),
+        before_sound_bytes,
+        "non-speech / <250 ms transient after Sound Pack must NOT reach Gemini Live"
+    );
+
+    let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/e2e-okay-alfred-what-time.wav");
+    let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+        .unwrap()
+        .samples::<i16>()
+        .map(Result::unwrap)
+        .collect();
+    let speech_frames: Vec<&[i16]> = speech_samples
+        .chunks_exact(320)
+        .skip_while(|c| audio::Level::of(c).rms_dbfs < -35.0)
+        .take(24)
+        .collect();
+    for (i, chunk) in speech_frames.iter().enumerate() {
+        app.core_tx
+            .send(quack::core::CoreEvent::MicFrame {
+                frame: audio::CaptureFrame {
+                    samples: chunk.to_vec().into(),
+                    index: 20 + i as u64,
+                    level: audio::Level::of(chunk),
+                },
+                wake_preroll: false,
+            })
+            .unwrap();
+    }
+    app.tick();
     assert!(
-        app.wait(WAIT, |_| voice.pcm_bytes() > before_sound_bytes),
-        "expected mic PCM to resume after AudioEvent::Finished retired the Sound Pack"
+        app.wait(WAIT, |_| voice.pcm_bytes() >= before_sound_bytes + speech_frames.len() * 640),
+        "expected sustained follow-up speech after Sound Pack to flush pre-roll and stream to Gemini"
+    );
+}
+
+#[test]
+fn silent_wake_default_emits_zero_audio_while_talk_tap_still_chimes() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 4);
+    app.player.clear_tap();
+
+    // 1. Hands-free wake word (`wake_chime = false` default) -> Listening with 0 wake chime PCM.
+    let wake_voice = std::sync::Arc::new(quack::quack_qa::ScriptedVoice::default());
+    app.controller.inject_qa_voice(wake_voice);
+    app.core_tx
+        .send(quack::core::CoreEvent::QuackWakeDetected(
+            wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                score: 0.96,
+                threshold: 0.5,
+                language_hint: Some("en".into()),
+                at: Duration::from_secs(1),
+                at_samples: 16_000,
+            },
+        ))
+        .unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(300));
+    let wake_pcm = app.player.tap_samples(48_000 * 2);
+    assert!(
+        wake_pcm.iter().all(|&s| s == 0),
+        "default hands-free wake must be 100% silent (Nest-Hub-style visual wake)"
+    );
+
+    // Stop and verify explicit Talk tap still plays the wake cue.
+    app.core_tx
+        .send(quack::core::CoreEvent::Ui(quack::core::UiEvent::Stop))
+        .unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "home"));
+    app.player.clear_tap();
+
+    let _talk_voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(300));
+    let talk_pcm = app.player.tap_samples(48_000 * 2);
+    assert!(
+        talk_pcm.iter().any(|&s| s != 0),
+        "explicit touchscreen Talk tap must still play the wake cue"
     );
 }

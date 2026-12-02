@@ -1053,6 +1053,8 @@ mod voice_canvas_tests {
         tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
         sent_texts: std::sync::Mutex<Vec<String>>,
         sent_pcm_chunks: std::sync::Mutex<Vec<Vec<u8>>>,
+        interrupt_count: std::sync::atomic::AtomicUsize,
+        commit_count: std::sync::atomic::AtomicUsize,
         closed: AtomicBool,
     }
 
@@ -1065,6 +1067,8 @@ mod voice_canvas_tests {
                 tool_responses: std::sync::Mutex::default(),
                 sent_texts: std::sync::Mutex::default(),
                 sent_pcm_chunks: std::sync::Mutex::default(),
+                interrupt_count: std::sync::atomic::AtomicUsize::new(0),
+                commit_count: std::sync::atomic::AtomicUsize::new(0),
                 closed: AtomicBool::new(false),
             }
         }
@@ -1091,6 +1095,14 @@ mod voice_canvas_tests {
             self.sent_pcm_chunks.lock().unwrap().clone()
         }
 
+        fn interrupt_count(&self) -> usize {
+            self.interrupt_count.load(Ordering::Acquire)
+        }
+
+        fn commit_count(&self) -> usize {
+            self.commit_count.load(Ordering::Acquire)
+        }
+
         fn is_closed(&self) -> bool {
             self.closed.load(Ordering::Acquire)
         }
@@ -1106,6 +1118,7 @@ mod voice_canvas_tests {
             Ok(())
         }
         async fn commit_audio(&self) -> Result<(), String> {
+            self.commit_count.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
         async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -1125,6 +1138,7 @@ mod voice_canvas_tests {
             Ok(())
         }
         async fn interrupt(&self) -> Result<(), String> {
+            self.interrupt_count.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
         async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
@@ -2402,6 +2416,315 @@ mod voice_canvas_tests {
             assert!(Instant::now() < deadline, "Clear all must remove cancelled job");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn conversation_end_preserve_resume_keeps_token_and_records_not_addressed_status() {
+        use super::voice::{
+            conversation_end_preserves_resume, live_voice_trace_status,
+            should_clear_resume_token_on_exit,
+        };
+
+        let not_addressed_out = json!({
+            "status": "ended",
+            "conversation_ended": true,
+            "reason": "not_addressed",
+            "preserve_resume": true
+        });
+        let goodbye_out = json!({
+            "status": "ended",
+            "conversation_ended": true,
+            "reason": "goodbye"
+        });
+        assert!(conversation_end_preserves_resume(&not_addressed_out));
+        assert!(!conversation_end_preserves_resume(&goodbye_out));
+
+        // With `preserve_resume: true` -> `preserve_idle = true`, resume token is preserved!
+        assert!(!should_clear_resume_token_on_exit(
+            true, false, false, false, true, true
+        ));
+        assert_eq!(
+            live_voice_trace_status(false, true, true, false, true),
+            "not_addressed"
+        );
+
+        // Normal `conversation.end` (goodbye, `preserve_idle = false`) clears resume token.
+        assert!(should_clear_resume_token_on_exit(
+            true, false, false, false, false, true
+        ));
+        assert_eq!(
+            live_voice_trace_status(false, false, false, false, true),
+            "ok"
+        );
+
+        // Errors, recognition isolation, or memory socket ALWAYS clear resume token.
+        assert!(should_clear_resume_token_on_exit(
+            false, false, false, false, true, true
+        ));
+        assert!(should_clear_resume_token_on_exit(
+            true, true, false, false, true, true
+        ));
+        assert!(should_clear_resume_token_on_exit(
+            true, false, true, false, true, true
+        ));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn local_barge_in_forces_server_turn_cut_after_550ms_of_stuck_tts() {
+        let dir = TestDir::new("local-barge-in-550ms-cut");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                saw_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_speaking, "expected initial Speaking event");
+
+        // Trigger local barge-in, then keep streaming stale TTS without `VoiceEvent::Interrupted`
+        // (Unit 01 T03 stall scenario).
+        handle.local_barge_in(&controller);
+        for _ in 0..8 {
+            session.push(VoiceEvent::AudioPcm24k(vec![77u8; 2_400]));
+            std::thread::sleep(Duration::from_millis(90));
+        }
+        assert!(
+            session.interrupt_count() >= 1 && session.commit_count() >= 1,
+            "expected 550 ms stuck-server fallback to call interrupt() and commit_audio(), got interrupt={}, commit={}",
+            session.interrupt_count(),
+            session.commit_count()
+        );
+
+        // Once the server processes the new user turn, output resumes cleanly.
+        session.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+        session.push(VoiceEvent::OutputTranscript("It is 3 PM.".into()));
+        session.push(VoiceEvent::AudioPcm24k(vec![11u8; 2_400]));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut resumed_speaking = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceSpeaking)) {
+                resumed_speaking = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(resumed_speaking, "new post-barge-in turn must speak cleanly");
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn model_supplied_sound_lang_is_preserved_and_empty_lang_filled() {
+        let dir = TestDir::new("sound-lang-priority");
+        let mut cfg = test_config(&dir.0);
+        cfg.quack.locale.spoken_languages = vec!["en".into(), "he".into()];
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let pack_dir = controller.packs_dir().join("duck");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let visual_path = pack_dir.join("visual.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([32, 64, 96, 255]))
+            .save(&visual_path)
+            .unwrap();
+        let wav_path = pack_dir.join("take1.wav");
+        let wav_bytes =
+            quack_agent::sounds_pipeline::encode_pcm16_wav(&vec![0i16; 4800], 24_000, 1);
+        std::fs::write(&wav_path, wav_bytes).unwrap();
+        controller.runtime().ctx.sounds.register_pack(
+            quack_agent::state::SoundPackEntry {
+                id: "duck".into(),
+                subject: "duck".into(),
+                title: "Duck".into(),
+                titles: [
+                    ("en".into(), "Duck".into()),
+                    ("he".into(), "ברווז".into()),
+                ]
+                .into(),
+                qualifier: None,
+                generated: false,
+                pinned: false,
+                visual_path: visual_path.display().to_string(),
+                images: Vec::new(),
+                takes: vec![quack_agent::state::SoundTake {
+                    id: "t1".into(),
+                    path: wav_path.display().to_string(),
+                    duration_ms: 200,
+                    labels: Default::default(),
+                    image_id: None,
+                    generated: false,
+                    provenance: None,
+                }],
+            },
+        );
+        controller
+            .runtime()
+            .ctx
+            .pack_index
+            .upsert(&quack_agent::pack_index::PackRecord {
+                canonical_id: "duck".into(),
+                subject: "duck".into(),
+                title: "Duck".into(),
+                aliases_en: "duck".into(),
+                aliases_he: "ברווז".into(),
+                aliases_ru: String::new(),
+                qualifier: String::new(),
+                tags: "bird".into(),
+                generated: false,
+                pinned: false,
+                size_bytes: 0,
+                last_played_at: 0,
+                local_path: Some(pack_dir.display().to_string()),
+                thumb_path: None,
+                archive_uri: None,
+                sha256: String::new(),
+                visual_format: "png".into(),
+                audio_format: "wav".into(),
+            })
+            .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(
+                audio::Player::headless(48_000),
+                core_tx,
+                ui_tx,
+                Some("en".into()),
+            )
+            .unwrap();
+
+        // 1. Model explicitly supplies `"lang": "he"` even while side-ASR heard English text
+        // and wake hint was `"en"`: model `lang` MUST NOT be overwritten!
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::InputTranscript("Play a duck".into()));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "sound-he".into(),
+            name: "sounds_play".into(),
+            arguments: json!({ "subject": "duck", "lang": "he" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first = session.tool_responses();
+        assert_eq!(first.len(), 1, "expected first sounds_play response");
+        assert_eq!(first[0].0, "sound-he");
+        assert_eq!(
+            first[0].2["presentation"]["title"], "ברווז",
+            "model-supplied lang=\"he\" must be preserved and produce Hebrew title, got {:?}",
+            first[0].2
+        );
+
+        // 2. Model supplies empty `"lang": ""` with Hebrew transcript -> cleanly filled with `"he"`.
+        session.push(VoiceEvent::InputTranscriptComplete(Some("ברווז".into())));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "sound-empty".into(),
+            name: "sounds_play".into(),
+            arguments: json!({ "subject": "duck", "lang": "" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 2, "expected both sounds_play responses: {responses:?}");
+        assert_eq!(responses[1].0, "sound-empty");
+        assert_eq!(
+            responses[1].2["presentation"]["title"], "ברווז",
+            "empty lang=\"\" must be filled from Hebrew transcript, got {:?}",
+            responses[1].2
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn chime_ack_works_with_empty_room_and_suppresses_empty_heard_history_junk() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("chime-ack-empty-room");
+        let mut cfg = test_config(&dir.0);
+        cfg.quack.room = String::new();
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::SessionReady);
+        // Local brightness patch with empty `device_room == ""` and ASR-filtered noise transcript
+        // (off-language hallucination stripped to empty by `sanitize_input_transcript`).
+        session.push(VoiceEvent::InputTranscript("こんにちは".into()));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "bright-1".into(),
+            name: "settings_patch".into(),
+            arguments: json!({ "brightness": 55 }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_chime = false;
+        while Instant::now() < deadline {
+            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceChimeAck)) {
+                saw_chime = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_chime,
+            "local brightness settings.patch must emit QuackVoiceChimeAck even when device_room is empty"
+        );
+
+        session.push(VoiceEvent::OutputTranscript("Done.".into()));
+        session.push(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(80));
+        let mut saw_saved_empty_history = false;
+        let mut saw_clear_heard = false;
+        for cmd in ui_rx.try_iter() {
+            match cmd {
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Heard(h),
+                    ..
+                } if h.is_empty() => saw_clear_heard = true,
+                UiCommand::Dialogue {
+                    update:
+                        DialogueUpdate::Complete {
+                            heard,
+                            save_shared_history,
+                            ..
+                        },
+                    ..
+                } if heard.trim().is_empty() && save_shared_history => {
+                    saw_saved_empty_history = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_clear_heard,
+            "chime_ack with empty safe_heard must emit DialogueUpdate::Heard(\"\") to clear stale caption"
+        );
+        assert!(
+            !saw_saved_empty_history,
+            "chime_ack / empty-heard turn must NOT save empty junk into conversations.json"
+        );
+        handle.cancel(&controller);
     }
 }
 

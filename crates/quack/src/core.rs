@@ -494,6 +494,9 @@ pub struct CoreConfig {
     pub stop_word_enabled: bool,
     /// True when an optional offline "Snooze" quick-phrase model is loaded for `Phase::Ringing`.
     pub snooze_word_enabled: bool,
+    /// Play an audible wake chime on hands-free `VoiceTrigger::Wake` (`false` by default for
+    /// Nest-Hub-style silent visual top-bar wake; explicit `VoiceTrigger::Talk` tap still chimes).
+    pub wake_chime: bool,
 }
 
 impl Default for CoreConfig {
@@ -509,6 +512,7 @@ impl Default for CoreConfig {
             aec_enabled: false,
             stop_word_enabled: false,
             snooze_word_enabled: false,
+            wake_chime: false,
         }
     }
 }
@@ -544,6 +548,14 @@ pub struct Deps {
 }
 
 const BARS: usize = 72;
+/// Rolling 360 ms (`18 × 20 ms`) post-tail-mute pre-roll held during unconfirmed follow-up
+/// listening so `<250 ms` ambient grunts/clinks never reach Gemini Live while real speech
+/// flushes from `t = 0` consonant onset with zero end-of-speech latency penalty.
+const FOLLOWUP_PREROLL_FRAMES: usize = 18;
+/// Digital zero-PCM prefix (`4 × 20 ms = 80 ms`) sent immediately before replayed Speaking
+/// barge-in pre-roll so Gemini Live's `START_OF_ACTIVITY_INTERRUPTS` sees a clean
+/// silence-to-speech onset edge and emits `VoiceEvent::Interrupted` reliably.
+const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 4;
 
 pub struct Core {
     cfg: CoreConfig,
@@ -574,6 +586,9 @@ pub struct Core {
     dnd_until: Option<u64>,
     focus_mode: quack_agent::state::FocusMode,
     qa_saved_speaker_mute: Option<bool>,
+    /// Initial `(brightness, settings_revision)` observed at boot so `QuackUiDriver`'s first
+    /// unchanged startup sync does not clobber ambient auto-brightness with a manual override.
+    initial_quack_brightness: Option<(u8, u64)>,
     /// Direct-voice controller and the return channel for voice events.
     quack: Arc<crate::quack_bridge::QuackApplianceController>,
     core_tx: ChanSender<CoreEvent>,
@@ -581,13 +596,17 @@ pub struct Core {
     quack_voice: Option<crate::quack_bridge::LiveVoiceTurnHandle>,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
     duplex: DuplexTurnController,
-    /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in and
-    /// sustained-speech follow-up extension.
+    /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
+    /// retract, follow-up pre-roll onset confirmation, and sustained-speech follow-up extension.
     vad: audio::NeuralVad,
     /// Rolling 300 ms (15 x 20 ms) post-AEC3 pre-roll held during `Phase::Speaking` so raw
     /// residual echo / cold-boot AEC3 burps never hit Gemini Live's server VAD directly, while a
     /// confirmed local neural-VAD barge-in replays the full interrupting utterance from onset.
     speaking_barge_in_preroll: VecDeque<CaptureFrame>,
+    /// Rolling 360 ms (`18 × 20 ms`) pre-roll held during unconfirmed follow-up listening
+    /// (`followup == true && !followup_speech_confirmed`) until neural VAD confirms `>= 260 ms`
+    /// of sustained human speech.
+    followup_preroll: VecDeque<CaptureFrame>,
     /// Pending background `sounds.create` ready announcements (`(subject, title)`).
     quack_pending_ready: VecDeque<(String, String)>,
 }
@@ -618,6 +637,12 @@ impl Core {
         core_tx: ChanSender<CoreEvent>,
     ) -> Core {
         let cues = cfg.sounds_dir.as_deref().map_or_else(Cues::new, Cues::load);
+        cfg.wake_chime |= quack.wake_chime();
+        let initial_settings = quack.runtime().ctx.settings.get();
+        let initial_quack_brightness = Some((
+            initial_settings.brightness,
+            initial_settings.revision,
+        ));
         if !cfg.snooze_word_enabled
             && let Some(snooze_mgr) = quack.build_snooze_manager()
         {
@@ -657,12 +682,14 @@ impl Core {
             dnd_until: None,
             focus_mode: Default::default(),
             qa_saved_speaker_mute: None,
+            initial_quack_brightness,
             quack,
             core_tx,
             quack_voice: None,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(15),
+            followup_preroll: VecDeque::with_capacity(FOLLOWUP_PREROLL_FRAMES),
             quack_pending_ready: VecDeque::new(),
         }
     }
@@ -749,7 +776,13 @@ impl Core {
                     let _ = reply.send(self.on_speaker_volume(action));
                 }
             }
-            CoreEvent::QuackBrightness(p) => self.ui(UiCommand::Brightness(p)),
+            CoreEvent::QuackBrightness(p) => {
+                let rev = self.quack.runtime().ctx.settings.get().revision;
+                if self.initial_quack_brightness.take() == Some((p, rev)) {
+                    return;
+                }
+                self.ui(UiCommand::Brightness(p));
+            }
             CoreEvent::QuackFocus(mode) => {
                 self.focus_mode = mode;
                 self.ui(UiCommand::QuackFocus(mode));
@@ -810,7 +843,12 @@ impl Core {
             CoreEvent::Music(e) => self.on_music(e),
             CoreEvent::MicSwitch { on, initial } => self.on_mic_switch(on, initial),
             CoreEvent::QuackVoiceUserActivity => {
+                let was_unconfirmed =
+                    self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
                 self.duplex.on_user_activity(Instant::now());
+                if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
+                    self.flush_followup_preroll();
+                }
             }
             CoreEvent::QuackVoiceThinking => {
                 if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some())
@@ -961,6 +999,7 @@ impl Core {
             log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
             self.phase = p;
             self.speaking_barge_in_preroll.clear();
+            self.followup_preroll.clear();
             self.summary.phases.push(p);
             if p.in_conversation() && self.wave.is_empty() {
                 self.wave_t0 = Instant::now();
@@ -995,10 +1034,31 @@ impl Core {
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
+        self.followup_preroll.clear();
         self.wave.clear();
         let p = self.idle_phase();
         self.set_phase(p);
         self.ring_due();
+    }
+
+    fn flush_followup_preroll(&mut self) {
+        if let Some(handle) = self.quack_voice.as_ref() {
+            for pre in self.followup_preroll.drain(..) {
+                handle.push_capture_frame(&pre, true);
+            }
+        } else {
+            self.followup_preroll.clear();
+        }
+    }
+
+    fn should_play_wake_chime(&self, trigger: VoiceTrigger) -> bool {
+        if self.dnd() || self.night() {
+            return false;
+        }
+        match trigger {
+            VoiceTrigger::Talk => true,
+            VoiceTrigger::Wake => self.cfg.wake_chime,
+        }
     }
 
     /// A cue by its name, recorded in the summary.
@@ -1045,7 +1105,9 @@ impl Core {
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
         }
-        self.cue("wake");
+        if self.should_play_wake_chime(trigger) {
+            self.cue("wake");
+        }
         match self.quack.start_live_voice_turn(
             self.d.player.clone(),
             self.core_tx.clone(),
@@ -1054,8 +1116,10 @@ impl Core {
         ) {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
-                self.duplex.start_listening(Instant::now());
+                self.duplex
+                    .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
                 self.vad.reset();
+                self.followup_preroll.clear();
                 self.d.mic.set(MicMode::Stream);
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
@@ -1261,13 +1325,23 @@ impl Core {
             d.score,
             d.language_hint
         );
+        let spoken_languages_count = self
+            .quack
+            .runtime()
+            .ctx
+            .locale()
+            .normalized()
+            .spoken_languages
+            .len();
+        let wake_language_hint =
+            effective_wake_language_hint(&d.id, d.language_hint.as_deref(), spoken_languages_count);
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {
-                self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+                self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Ringing => {
                 self.stop_bell();
-                self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+                self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             Phase::Listening => {
                 if self.quack_voice.is_some() {
@@ -1276,20 +1350,23 @@ impl Core {
                         self.quack.runtime().ctx.sounds.stop();
                     }
                     // User spoke the wake word while already in Listening/follow-up state:
-                    // unpause mic, refresh idle deadline, and acknowledge instead of ignoring.
-                    self.duplex.start_listening(Instant::now());
+                    // unpause mic, refresh dead-air/idle deadline, and acknowledge quietly.
+                    self.duplex.start_listening_for(Instant::now(), true);
                     self.vad.reset();
+                    self.followup_preroll.clear();
                     self.d.mic.set(MicMode::Stream);
                     self.sync_mic_guards();
-                    self.cue("wake");
+                    if self.should_play_wake_chime(VoiceTrigger::Wake) {
+                        self.cue("wake");
+                    }
                 } else {
-                    self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+                    self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
                 }
             }
             Phase::Speaking | Phase::Thinking if quack_wake_barge_in_allowed(self.phase, true) => {
                 // Wake-word barge-in: cut current speech/sound immediately and capture the new
                 // one-shot prompt + pre-roll with zero wait.
-                self.start_conversation(VoiceTrigger::Wake, d.language_hint.clone());
+                self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
             }
             _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
         }
@@ -1314,32 +1391,26 @@ impl Core {
         }
         const SPEAKING_BARGE_IN_PREROLL_FRAMES: usize = 15;
         let in_speaking = self.phase == Phase::Speaking;
+        let unconfirmed_followup = self.phase == Phase::Listening
+            && self.duplex.is_followup()
+            && !self.duplex.is_followup_speech_confirmed();
         if in_speaking {
             // Hold post-AEC3 frames locally during Speaking instead of streaming raw residual echo
             // directly to Gemini Live's server VAD. Once local neural VAD confirms human double-talk
-            // barge-in (~120-160 ms), flush local speaker in 0 ms and replay this 300 ms pre-roll
-            // so Gemini receives every interrupting syllable from consonant onset with zero echo false-stops.
+            // barge-in (~220 ms), flush local speaker in 0 ms, prepend 80 ms of digital silence for
+            // a clean `START_OF_ACTIVITY_INTERRUPTS` onset edge, and replay this 300 ms pre-roll so
+            // Gemini receives every interrupting syllable from consonant onset with zero echo false-stops.
             if !wake_preroll {
                 if self.speaking_barge_in_preroll.len() >= SPEAKING_BARGE_IN_PREROLL_FRAMES {
                     self.speaking_barge_in_preroll.pop_front();
                 }
                 self.speaking_barge_in_preroll.push_back(f.clone());
             }
-        } else if let Some(handle) = self.quack_voice.as_ref() {
-            // Exclude wake pre-roll, but keep Thinking frames eligible so an early ordinary tool
-            // call before InputTranscriptComplete stays inside capture.
-            handle.push_capture_frame(&f, !wake_preroll);
-        }
-        let run_vad = !wake_preroll
-            && (self.duplex.can_local_barge_in(now, self.cfg.aec_enabled)
-                || (self.phase == Phase::Listening
-                    && self.duplex.is_followup()
-                    && !self.duplex.is_media_origin_followup()));
-        if run_vad {
-            let update = self.vad.feed(&f.samples);
-            match self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled) {
-                DuplexVadAction::None | DuplexVadAction::ExtendedFollowup { .. } => {}
-                DuplexVadAction::LocalBargeInSpeaking { epoch } => {
+            if !wake_preroll && self.duplex.can_local_barge_in(now, self.cfg.aec_enabled) {
+                let update = self.vad.feed(&f.samples);
+                if let DuplexVadAction::LocalBargeInSpeaking { epoch } =
+                    self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled)
+                {
                     log::info!(
                         event = "quack_local_barge_in_speaking",
                         epoch = epoch,
@@ -1353,6 +1424,10 @@ impl Core {
                     );
                     if let Some(handle) = self.quack_voice.as_ref() {
                         handle.local_barge_in(&self.quack);
+                        let silence = [0i16; 320];
+                        for _ in 0..SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES {
+                            handle.push_pcm(&silence);
+                        }
                         for pre in self.speaking_barge_in_preroll.drain(..) {
                             handle.push_capture_frame(&pre, true);
                         }
@@ -1360,12 +1435,51 @@ impl Core {
                         self.speaking_barge_in_preroll.clear();
                     }
                     self.vad.reset();
+                    self.followup_preroll.clear();
                     self.wave.clear();
                     self.d.mic.set(MicMode::Stream);
                     self.set_phase(Phase::Listening);
                     return;
                 }
-                DuplexVadAction::LocalBargeInMedia { .. } => {}
+            }
+        } else if unconfirmed_followup {
+            // Buffer post-tail-mute follow-up frames locally in a 360 ms ring until neural VAD
+            // confirms >= 260 ms of sustained speech. Blocks <250 ms baby grunts/clinks from
+            // triggering Gemini turns while flushing real speech from t = 0 with 0 ms penalty.
+            if !wake_preroll {
+                if self.followup_preroll.len() >= FOLLOWUP_PREROLL_FRAMES {
+                    self.followup_preroll.pop_front();
+                }
+                self.followup_preroll.push_back(f.clone());
+                let update = self.vad.feed(&f.samples);
+                let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
+                if self.duplex.is_followup_speech_confirmed() {
+                    let flushed = self.followup_preroll.len();
+                    log::info!(
+                        event = "quack_followup_preroll_flushed",
+                        frames = flushed as u64,
+                        sustained_ms = update.sustained_speech_ms as u64,
+                        media_origin = self.duplex.is_media_origin_followup();
+                        "Follow-up speech confirmed (sustained={}ms); flushing {} pre-roll frames",
+                        update.sustained_speech_ms,
+                        flushed
+                    );
+                    self.flush_followup_preroll();
+                }
+            }
+        } else {
+            if let Some(handle) = self.quack_voice.as_ref() {
+                // Exclude wake pre-roll, but keep Thinking frames eligible so an early ordinary tool
+                // call before InputTranscriptComplete stays inside capture.
+                handle.push_capture_frame(&f, !wake_preroll);
+            }
+            let run_vad = !wake_preroll
+                && self.phase == Phase::Listening
+                && (self.duplex.has_no_speech_deadline()
+                    || (self.duplex.is_followup() && !self.duplex.is_media_origin_followup()));
+            if run_vad {
+                let update = self.vad.feed(&f.samples);
+                let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
             }
         }
         if !quack_bg_stream {
@@ -1399,6 +1513,7 @@ impl Core {
                     let has_voice = self.quack_voice.is_some();
                     if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
                         self.vad.reset();
+                        self.followup_preroll.clear();
                         if has_voice {
                             log::info!(
                                 event = "quack_sound_finished",
@@ -1418,6 +1533,7 @@ impl Core {
                 let has_voice = self.quack_voice.is_some();
                 if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
                     self.vad.reset();
+                    self.followup_preroll.clear();
                     if has_voice {
                         self.d.mic.set(MicMode::Stream);
                         self.wave.clear();
@@ -1735,6 +1851,7 @@ impl Core {
     fn resume_quack_listening(&mut self, media_origin: bool) {
         self.duplex.resume_followup(Instant::now(), media_origin);
         self.vad.reset();
+        self.followup_preroll.clear();
         self.d.mic.set(MicMode::Stream);
         self.wave.clear();
         self.set_phase(Phase::Listening);
@@ -1752,6 +1869,7 @@ impl Core {
         }
         self.duplex.reset_idle();
         self.vad.reset();
+        self.followup_preroll.clear();
         self.go_idle();
     }
 
@@ -1764,6 +1882,7 @@ impl Core {
         }
         self.duplex.reset_idle();
         self.vad.reset();
+        self.followup_preroll.clear();
         self.sync_mic_guards();
         if let Some(handle) = self.quack_voice.take() {
             handle.cancel(&self.quack);
@@ -2165,11 +2284,18 @@ impl Core {
             self.go_idle();
         }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
-            log::info!(
-                event = "quack_followup_idle_timeout",
-                media_origin = self.duplex.is_media_origin_followup();
-                "Quack multi-turn follow-up timed out quietly"
-            );
+            if self.duplex.is_wake_no_speech_expired(now) {
+                log::info!(
+                    event = "quack_wake_no_speech_retract";
+                    "Quack wake retracted quietly after dead-air timeout (no speech detected)"
+                );
+            } else {
+                log::info!(
+                    event = "quack_followup_idle_timeout",
+                    media_origin = self.duplex.is_media_origin_followup();
+                    "Quack multi-turn follow-up timed out quietly"
+                );
+            }
             self.finish_quack_idle();
         }
         if now.duration_since(self.last_stats) >= self.cfg.stats_every {
@@ -2331,6 +2457,25 @@ fn quack_voice_thinking_applies(phase: Phase, live_turn: bool) -> bool {
 /// playback-gated WebRTC AEC3 (`aec_enabled`) cancels speaker echo for full-duplex barge-in.
 fn quack_bg_mic_stream_allowed(phase: Phase, live_turn: bool, aec_enabled: bool) -> bool {
     live_turn && (phase == Phase::Thinking || (phase == Phase::Speaking && aec_enabled))
+}
+
+/// Normalizes wake-word language hints for multilingual households:
+/// the shared `"hey_quack"` wake word is language-agnostic across all spoken languages, so its
+/// default `"en"` metadata must not bias multilingual households away from Hebrew/Russian/etc.,
+/// whereas explicit non-`hey_quack` localized wake words preserve their language hint.
+fn effective_wake_language_hint(
+    wake_id: &str,
+    language_hint: Option<&str>,
+    spoken_languages_count: usize,
+) -> Option<String> {
+    let hint = language_hint.map(str::trim).filter(|s| !s.is_empty())?;
+    if wake_id.eq_ignore_ascii_case("hey_quack")
+        && hint.eq_ignore_ascii_case("en")
+        && spoken_languages_count > 1
+    {
+        return None;
+    }
+    Some(hint.to_string())
 }
 
 /// Whether a wake word heard during `Speaking` or `Thinking` barges into a fresh Quack turn.
@@ -3583,6 +3728,525 @@ mod tests {
             (55.0..=61.0).contains(&remaining_s),
             "expected ~60s snoozed timer, got {remaining_s}s (left={})",
             rows[0].left
+        );
+    }
+
+    #[test]
+    fn hey_quack_shared_wake_hint_is_cleared_for_multilingual_households() {
+        assert_eq!(effective_wake_language_hint("hey_quack", Some("en"), 3), None);
+        assert_eq!(effective_wake_language_hint("hey_quack", Some("EN"), 2), None);
+        assert_eq!(
+            effective_wake_language_hint("hey_quack", Some("en"), 1),
+            Some("en".into())
+        );
+        assert_eq!(
+            effective_wake_language_hint("shalom_quack", Some("he"), 3),
+            Some("he".into())
+        );
+        assert_eq!(
+            effective_wake_language_hint("okay_alfred", Some("en"), 3),
+            Some("en".into())
+        );
+        assert_eq!(effective_wake_language_hint("hey_quack", Some("  "), 1), None);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn silent_wake_default_omits_chime_while_talk_and_opt_in_wake_chime_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        assert!(
+            !config.quack.wake.wake_chime,
+            "wake_chime must default to false (Nest-Hub-style silent visual wake)"
+        );
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(voice);
+        let wake = wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.96,
+            threshold: 0.5,
+            language_hint: Some("en".into()),
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        };
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(
+            core.summary.cues.is_empty(),
+            "default VoiceTrigger::Wake must play zero wake cues, got {:?}",
+            core.summary.cues
+        );
+        // Re-wake while already Listening also stays silent when wake_chime == false.
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert!(core.summary.cues.is_empty());
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
+
+        // Explicit touchscreen Talk tap STILL plays the wake cue.
+        let voice2 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(voice2);
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert_eq!(core.phase, Phase::Listening);
+        assert_eq!(core.summary.cues, vec!["wake"]);
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+
+        // Opt-in `wake_chime = true` plays the wake cue on VoiceTrigger::Wake.
+        let mut chime_cfg = crate::config::Config::default();
+        chime_cfg.paths.state_dir = dir.path().join("chime").display().to_string();
+        chime_cfg.quack.wake.wake_chime = true;
+        let mut rt2 = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime2"));
+        rt2.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack2 = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &chime_cfg,
+            Some(rt2),
+        )
+        .unwrap();
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui2, _commands2) = std::sync::mpsc::channel();
+        let mut core2 = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui: ui2,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack2),
+            core_tx2,
+        );
+        quack2.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core2.handle(CoreEvent::QuackWakeDetected(wake));
+        assert_eq!(core2.summary.cues, vec!["wake"]);
+        core2.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wake_no_speech_retract_closes_quietly_at_5_5s_and_cancels_on_speech() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        quack.runtime().ctx.sessions.set_resume_token("keep-on-dead-air");
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // 1. Dead-air wake with 0 speech frames retracts quietly to Home while preserving ResumeToken.
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(voice);
+        core.handle(CoreEvent::WakeWord(wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 0.95,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.duplex.has_no_speech_deadline());
+        // Simulate 5.5 s elapsed with zero speech frames.
+        core.duplex
+            .set_no_speech_deadline_for_test(Some(Instant::now() - Duration::from_millis(1)));
+        core.tick();
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.summary.cues.is_empty());
+        assert_eq!(
+            quack.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("keep-on-dead-air"),
+            "dead-air wake retract must preserve ResumeToken"
+        );
+
+        // 2. Wake followed by real human speech cancels the 5.5 s retract deadline and keeps
+        // the full 45 s listening window open.
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::WakeWord(wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 0.95,
+            at: Duration::from_secs(2),
+            at_samples: 32_000,
+        }));
+        assert!(core.duplex.has_no_speech_deadline());
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: i as u64,
+                },
+                wake_preroll: false,
+            });
+            if !core.duplex.has_no_speech_deadline() {
+                break;
+            }
+        }
+        assert!(
+            !core.duplex.has_no_speech_deadline(),
+            "human speech onset must cancel the 5.5 s wake dead-air retract deadline"
+        );
+        core.tick();
+        assert_eq!(core.phase, Phase::Listening);
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn followup_preroll_blocks_short_grunt_and_flushes_real_speech_from_onset() {
+        struct PcmTapVoice {
+            tx: tokio::sync::mpsc::UnboundedSender<quack_agent::voice::VoiceEvent>,
+            rx: tokio::sync::Mutex<
+                tokio::sync::mpsc::UnboundedReceiver<quack_agent::voice::VoiceEvent>,
+            >,
+            pcm: std::sync::Mutex<Vec<u8>>,
+        }
+        impl PcmTapVoice {
+            fn new() -> Self {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Self {
+                    tx,
+                    rx: tokio::sync::Mutex::new(rx),
+                    pcm: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+            fn pcm_bytes(&self) -> Vec<u8> {
+                self.pcm.lock().unwrap().clone()
+            }
+        }
+        #[async_trait::async_trait]
+        impl quack_agent::voice::VoiceSession for PcmTapVoice {
+            fn backend_name(&self) -> &'static str {
+                "pcm-tap"
+            }
+            async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+                self.pcm.lock().unwrap().extend_from_slice(pcm_bytes);
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn send_tool_response(
+                &self,
+                _call_id: &str,
+                _name: &str,
+                _response: serde_json::Value,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn next_event(
+                &self,
+                timeout: Duration,
+            ) -> Result<Option<quack_agent::voice::VoiceEvent>, String> {
+                let mut rx = self.rx.lock().await;
+                Ok(tokio::time::timeout(timeout, rx.recv()).await.ok().flatten())
+            }
+            async fn close(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let voice = Arc::new(PcmTapVoice::new());
+        quack.inject_qa_voice(voice.clone());
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        let _ = voice.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Simulate Sound Pack finishing -> post-Sound-Pack follow-up with tail mute elapsed.
+        core.resume_quack_listening(true);
+        core.duplex.set_uplink_unmute_for_test(None);
+        assert!(core.duplex.is_media_origin_followup());
+        assert!(!core.duplex.is_followup_speech_confirmed());
+
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        // Find the first energetic speech region in the fixture.
+        let speech_frames: Vec<&[i16]> = speech_samples
+            .chunks_exact(320)
+            .skip_while(|c| audio::Level::of(c).rms_dbfs < -35.0)
+            .collect();
+        assert!(speech_frames.len() >= 25);
+
+        // 1. Short 180 ms (9 frames) grunt followed by silence must send ZERO bytes to Gemini!
+        for (i, chunk) in speech_frames.iter().take(9).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let silence = vec![0i16; 320];
+        for i in 9..20 {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&silence),
+                    samples: silence.clone().into(),
+                    index: i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !core.duplex.is_followup_speech_confirmed(),
+            "180 ms grunt must not confirm follow-up speech"
+        );
+        assert_eq!(
+            voice.pcm_bytes().len(),
+            0,
+            "180 ms baby grunt after Sound Pack must send 0 bytes to Gemini uplink"
+        );
+
+        // 2. Sustained 440 ms+ utterance flushes pre-roll from t = 0 into Gemini uplink!
+        let mut confirmed_at = None;
+        for (i, chunk) in speech_frames.iter().take(24).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 100 + i as u64,
+                },
+                wake_preroll: false,
+            });
+            if confirmed_at.is_none() && core.duplex.is_followup_speech_confirmed() {
+                confirmed_at = Some(i + 1);
+            }
+        }
+        let frames_until_confirm = confirmed_at.expect("sustained utterance must confirm speech");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < 24 * 640 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let sent = voice.pcm_bytes();
+        assert!(
+            sent.len() >= 24 * 640,
+            "expected all pre-roll + post-confirm frames (>= {} B) flushed from t=0, got {} B (confirmed at frame {})",
+            24 * 640,
+            sent.len(),
+            frames_until_confirm
+        );
+
+        // 3. Speaking local barge-in prepends 4 frames (80 ms = 2560 B) of digital silence before
+        // replaying `speaking_barge_in_preroll` so Gemini Live sees a crisp onset edge.
+        // Let any remaining step-2 frames drain out of `uplink_task` first.
+        std::thread::sleep(Duration::from_millis(80));
+        let before_barge = voice.pcm_bytes().len();
+        assert!(core
+            .duplex
+            .on_speaking(Instant::now() - Duration::from_millis(500), true));
+        core.set_phase(Phase::Speaking);
+        for (i, chunk) in speech_frames.iter().take(24).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 200 + i as u64,
+                },
+                wake_preroll: false,
+            });
+            if core.phase == Phase::Listening {
+                break;
+            }
+        }
+        assert_eq!(core.phase, Phase::Listening);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && voice.pcm_bytes().len() < before_barge + SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES * 640
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let after_barge = voice.pcm_bytes();
+        let prefix = &after_barge
+            [before_barge..before_barge + SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES * 640];
+        assert!(
+            prefix.iter().all(|&b| b == 0),
+            "Speaking local barge-in must prepend 80 ms (2560 B) of digital zero PCM before pre-roll"
+        );
+        assert!(
+            after_barge.len() > before_barge + SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES * 640,
+            "Speaking local barge-in must follow silence prefix with replayed speech pre-roll"
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn boot_quack_brightness_does_not_clobber_auto_brightness_while_patch_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let initial_b = quack.runtime().ctx.settings.get().brightness;
+        // First unchanged startup projection from QuackUiDriver must NOT emit UiCommand::Brightness.
+        core.handle(CoreEvent::QuackBrightness(initial_b));
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c, UiCommand::Brightness(_))),
+            "unchanged boot QuackBrightness must not clobber ambient auto-brightness"
+        );
+
+        // Explicit brightness change DOES emit UiCommand::Brightness.
+        let target = if initial_b == 60 { 70 } else { 60 };
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                brightness: Some(target),
+                ..Default::default()
+            })
+            .unwrap();
+        core.handle(CoreEvent::QuackBrightness(target));
+        assert!(
+            commands
+                .try_iter()
+                .any(|c| matches!(c, UiCommand::Brightness(p) if p == target)),
+            "explicit settings brightness change must forward UiCommand::Brightness"
         );
     }
 }
