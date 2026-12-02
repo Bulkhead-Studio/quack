@@ -450,6 +450,37 @@ input[type="range"] {
   gap: 2px;
 }
 
+.locale-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  font-size: 13px;
+}
+
+.locale-chip-text {
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.locale-chip-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.locale-chip-dismiss {
+  padding: 6px 9px;
+  min-width: 30px;
+  line-height: 1;
+}
+
 .alert-warn {
   background: var(--warn-bg);
   color: var(--warn);

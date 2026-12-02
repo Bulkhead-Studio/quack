@@ -76,6 +76,14 @@
     </section>
 
     <div id="app-main" class="hidden">
+      <div id="locale-suggestion-chip" class="locale-chip hidden" role="status" aria-live="polite">
+        <span id="locale-suggestion-text" class="locale-chip-text">Listening in English</span>
+        <div class="locale-chip-actions">
+          <button id="btn-locale-suggestion-add" class="btn btn-secondary btn-sm" type="button">+ Add language</button>
+          <button id="btn-locale-suggestion-dismiss" class="btn btn-ghost btn-sm locale-chip-dismiss" type="button" aria-label="Dismiss language suggestion">&times;</button>
+        </div>
+      </div>
+
       <!-- HOME TAB -->
       <section id="tab-home" class="tab-panel">
         <div class="card">

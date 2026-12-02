@@ -135,6 +135,12 @@ impl Default for LocaleConfig {
     }
 }
 
+/// Maximum number of household spoken languages derived or unioned automatically.
+pub const MAX_SPOKEN_LANGUAGES: usize = 4;
+
+/// UI language codes with supported display/toast translations in the repository.
+pub const SUPPORTED_UI_LANGUAGES: &[&str] = &["en", "he", "ru", "it"];
+
 impl LocaleConfig {
     /// Normalize language tags (trimmed, lowercase, deduplicated, non-empty fallbacks).
     pub fn normalized(&self) -> Self {
@@ -157,6 +163,52 @@ impl LocaleConfig {
         }
     }
 
+    /// True when the locale is still at the unconfigured stock single-English default.
+    pub fn is_stock_default(&self) -> bool {
+        let norm = self.normalized();
+        norm.ui_language == "en"
+            && norm.spoken_languages.len() == 1
+            && norm.spoken_languages[0] == "en"
+    }
+
+    /// Seed an unconfigured locale from the first Owner device's preferred languages.
+    ///
+    /// - `ui_language`: first normalized tag with a supported UI translation, else `"en"`.
+    /// - `spoken_languages`: normalized unique tags in preference order, capped at [`MAX_SPOKEN_LANGUAGES`]
+    ///   (falling back to `[ui_language]` when no valid tags are provided).
+    pub fn seed_from_owner_languages(&self, raw_languages: &[String]) -> Self {
+        let spoken = normalize_lang_list(raw_languages);
+        if spoken.is_empty() {
+            return self.normalized();
+        }
+        let ui_language = spoken
+            .iter()
+            .find(|code| is_supported_ui_language(code))
+            .cloned()
+            .unwrap_or_else(|| "en".to_string());
+        Self {
+            ui_language,
+            spoken_languages: spoken,
+            follow_spoken_language: self.follow_spoken_language,
+        }
+    }
+
+    /// Union normalized preferred languages from an additional paired device into `spoken_languages`
+    /// without altering `ui_language`, reordering existing entries, or removing configured languages.
+    pub fn union_spoken_languages(&self, raw_languages: &[String]) -> Self {
+        let mut out = self.normalized();
+        for raw in raw_languages {
+            if out.spoken_languages.len() >= MAX_SPOKEN_LANGUAGES {
+                break;
+            }
+            let tag = normalize_lang_tag(raw);
+            if !tag.is_empty() && !out.spoken_languages.contains(&tag) {
+                out.spoken_languages.push(tag);
+            }
+        }
+        out
+    }
+
     /// Human-readable display names for configured spoken languages (for dynamic prompt assembly).
     pub fn spoken_language_display_names(&self) -> Vec<String> {
         self.normalized()
@@ -167,15 +219,96 @@ impl LocaleConfig {
     }
 }
 
-/// Normalize a BCP-47 / ISO-639 language tag to lowercase base form (e.g. `"he-IL"` -> `"he"`).
+/// Normalize a BCP-47 / ISO-639 language tag to canonical lowercase 2–3 ASCII alpha base form
+/// (e.g. `"he-IL"` -> `"he"`, `"iw"` -> `"he"`, `"zh-Hans"` -> `"zh"`).
+/// Returns an empty string for invalid tags.
 pub fn normalize_lang_tag(lang: &str) -> String {
     let trimmed = lang.trim().to_ascii_lowercase();
-    trimmed
+    let base = trimmed
         .split(['-', '_'])
         .next()
         .unwrap_or("")
-        .trim()
-        .to_string()
+        .trim();
+    if !(2..=3).contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return String::new();
+    }
+    match base {
+        "iw" => "he".to_string(),
+        "in" => "id".to_string(),
+        "ji" => "yi".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalize, deduplicate (preserving preference order), and cap a sequence of language tags at
+/// [`MAX_SPOKEN_LANGUAGES`].
+pub fn normalize_lang_list<I, S>(langs: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for raw in langs {
+        if out.len() >= MAX_SPOKEN_LANGUAGES {
+            break;
+        }
+        let tag = normalize_lang_tag(raw.as_ref());
+        if !tag.is_empty() && !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    out
+}
+
+/// Whether `code` has a supported UI locale translation.
+pub fn is_supported_ui_language(code: &str) -> bool {
+    let norm = normalize_lang_tag(code);
+    !norm.is_empty() && SUPPORTED_UI_LANGUAGES.contains(&norm.as_str())
+}
+
+/// Suggest an unambiguous local spoken language `(iso_code, display_label)` from an IANA timezone
+/// for single-language browsers (e.g. mobile Safari reporting only `["en-US"]` in `Asia/Jerusalem`).
+pub fn suggested_region_language(time_zone: &str) -> Option<(&'static str, &'static str)> {
+    match time_zone.trim() {
+        "Asia/Jerusalem" | "Asia/Tel_Aviv" | "Israel" => Some(("he", "Hebrew")),
+        "Europe/Rome" | "Europe/Vatican" | "Europe/San_Marino" => Some(("it", "Italian")),
+        "Asia/Tokyo" | "Japan" => Some(("ja", "Japanese")),
+        "Asia/Seoul" | "ROK" => Some(("ko", "Korean")),
+        "Europe/Paris" => Some(("fr", "French")),
+        "Europe/Berlin" | "Europe/Vienna" => Some(("de", "German")),
+        "Europe/Madrid"
+        | "Atlantic/Canary"
+        | "America/Mexico_City"
+        | "America/Bogota"
+        | "America/Lima"
+        | "America/Santiago"
+        | "America/Argentina/Buenos_Aires" => Some(("es", "Spanish")),
+        "Europe/Moscow"
+        | "Europe/Samara"
+        | "Asia/Yekaterinburg"
+        | "Asia/Novosibirsk"
+        | "Asia/Vladivostok" => Some(("ru", "Russian")),
+        "Europe/Kyiv" | "Europe/Kiev" => Some(("uk", "Ukrainian")),
+        "Europe/Warsaw" => Some(("pl", "Polish")),
+        "Europe/Amsterdam" => Some(("nl", "Dutch")),
+        "Europe/Stockholm" => Some(("sv", "Swedish")),
+        "Europe/Oslo" => Some(("no", "Norwegian")),
+        "Europe/Copenhagen" => Some(("da", "Danish")),
+        "Europe/Helsinki" => Some(("fi", "Finnish")),
+        "Europe/Athens" => Some(("el", "Greek")),
+        "Europe/Lisbon" | "America/Sao_Paulo" => Some(("pt", "Portuguese")),
+        "Europe/Istanbul" | "Asia/Istanbul" => Some(("tr", "Turkish")),
+        "Europe/Prague" => Some(("cs", "Czech")),
+        "Europe/Budapest" => Some(("hu", "Hungarian")),
+        "Europe/Bucharest" => Some(("ro", "Romanian")),
+        "Asia/Shanghai" | "Asia/Taipei" | "Asia/Chongqing" => Some(("zh", "Chinese")),
+        "Asia/Bangkok" => Some(("th", "Thai")),
+        "Asia/Ho_Chi_Minh" | "Asia/Saigon" => Some(("vi", "Vietnamese")),
+        "Asia/Jakarta" => Some(("id", "Indonesian")),
+        "Asia/Riyadh" | "Asia/Dubai" | "Africa/Cairo" => Some(("ar", "Arabic")),
+        "Asia/Kolkata" | "Asia/Calcutta" => Some(("hi", "Hindi")),
+        _ => None,
+    }
 }
 
 /// Human-readable language label for standard ISO-639-1 codes.
@@ -409,6 +542,9 @@ pub struct DeviceSettings {
     pub orientation_mode: OrientationMode,
     #[serde(default)]
     pub locale: LocaleConfig,
+    /// True once `locale` has been explicitly configured via TOML sync or `settings.patch`.
+    #[serde(default)]
+    pub locale_explicit: bool,
     /// Legacy single wake word model ID or manifest path override. Kept for backward compat.
     #[serde(default)]
     pub wake_word: Option<String>,
@@ -540,6 +676,7 @@ impl Default for DeviceSettings {
             clock_scale: 1.0,
             orientation_mode: OrientationMode::Auto,
             locale: LocaleConfig::default(),
+            locale_explicit: false,
             wake_word: None,
             active_wake_words: Vec::new(),
             wake_sensitivity: default_wake_sensitivity(),
@@ -1084,6 +1221,7 @@ impl SettingsStore {
             }
             if let Some(v) = patch.locale {
                 cur.locale = v.normalized();
+                cur.locale_explicit = true;
             }
             if let Some(v) = patch.wake_word {
                 let trimmed = v.trim();
@@ -1196,6 +1334,43 @@ impl SettingsStore {
 
     pub fn app_open_seq(&self) -> u64 {
         self.app_open_seq.load(Ordering::Acquire)
+    }
+
+    /// Seed or union household languages from a newly paired companion device.
+    ///
+    /// - When `is_owner` is true, `locale` was not explicitly configured, and `locale` is still
+    ///   at the stock single-English default (`ui_language == "en" && spoken_languages == ["en"]`),
+    ///   seeds both `ui_language` (first supported UI locale, fallback `"en"`) and `spoken_languages`.
+    /// - Otherwise (additional family members or explicitly configured households), unions new
+    ///   normalized tags into `spoken_languages` up to [`MAX_SPOKEN_LANGUAGES`] while preserving
+    ///   existing `ui_language`, existing order, and all configured languages.
+    pub fn apply_paired_device_locale(
+        &self,
+        raw_languages: &[String],
+        is_owner: bool,
+    ) -> Result<DeviceSettings, String> {
+        let normalized = normalize_lang_list(raw_languages);
+        if normalized.is_empty() {
+            return Ok(self.get());
+        }
+        let _write = self.writes.lock().unwrap();
+        let mut next = self.inner.lock().unwrap().clone();
+        let cur_norm = next.current.locale.normalized();
+        let next_locale =
+            if is_owner && !next.current.locale_explicit && cur_norm.is_stock_default() {
+                cur_norm.seed_from_owner_languages(&normalized)
+            } else {
+                cur_norm.union_spoken_languages(&normalized)
+            };
+        if next_locale == cur_norm {
+            return Ok(next.current);
+        }
+        next.current.locale = next_locale;
+        next.current.revision += 1;
+        self.persist(&next)?;
+        let current = next.current.clone();
+        *self.inner.lock().unwrap() = next;
+        Ok(current)
     }
 
     pub fn set_active_app(&self, app: &str) -> Result<DeviceSettings, String> {
@@ -4293,5 +4468,153 @@ path = "take.wav"
         assert_eq!(due2.len(), 1);
         assert_eq!(due2[0].id, pasta.id);
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn normalize_lang_tag_and_list_handle_aliases_regions_invalid_and_cap() {
+        assert_eq!(normalize_lang_tag("iw"), "he");
+        assert_eq!(normalize_lang_tag("iw-IL"), "he");
+        assert_eq!(normalize_lang_tag("en-US"), "en");
+        assert_eq!(normalize_lang_tag("he_IL"), "he");
+        assert_eq!(normalize_lang_tag("zh-Hans-CN"), "zh");
+        assert_eq!(normalize_lang_tag("yue-HK"), "yue");
+        assert_eq!(normalize_lang_tag("in-ID"), "id");
+        assert_eq!(normalize_lang_tag("ji"), "yi");
+
+        // Invalid tags rejected cleanly.
+        assert_eq!(normalize_lang_tag(""), "");
+        assert_eq!(normalize_lang_tag("*"), "");
+        assert_eq!(normalize_lang_tag("x"), "");
+        assert_eq!(normalize_lang_tag("123"), "");
+        assert_eq!(normalize_lang_tag("english"), "");
+        assert_eq!(normalize_lang_tag("en1-US"), "");
+
+        // Deduplicates in preference order and caps at MAX_SPOKEN_LANGUAGES (4).
+        let list = normalize_lang_list([
+            "en-IL",
+            "iw-IL",
+            "he-IL",
+            "ru-RU",
+            "invalid!",
+            "zh-Hans",
+            "fr-FR",
+            "de-DE",
+        ]);
+        assert_eq!(list, vec!["en", "he", "ru", "zh"]);
+    }
+
+    #[test]
+    fn suggested_region_language_maps_unambiguous_zones_and_skips_ambiguous() {
+        assert_eq!(suggested_region_language("Asia/Jerusalem"), Some(("he", "Hebrew")));
+        assert_eq!(suggested_region_language("Asia/Tel_Aviv"), Some(("he", "Hebrew")));
+        assert_eq!(suggested_region_language("Europe/Rome"), Some(("it", "Italian")));
+        assert_eq!(suggested_region_language("Asia/Tokyo"), Some(("ja", "Japanese")));
+        assert_eq!(suggested_region_language("Asia/Seoul"), Some(("ko", "Korean")));
+        assert_eq!(suggested_region_language("Europe/Paris"), Some(("fr", "French")));
+        assert_eq!(suggested_region_language("Europe/Berlin"), Some(("de", "German")));
+        assert_eq!(suggested_region_language("Europe/Madrid"), Some(("es", "Spanish")));
+
+        // Negative controls: English-primary, UTC, unknown, or empty return None.
+        assert_eq!(suggested_region_language("America/New_York"), None);
+        assert_eq!(suggested_region_language("Europe/London"), None);
+        assert_eq!(suggested_region_language("UTC"), None);
+        assert_eq!(suggested_region_language(""), None);
+    }
+
+    #[test]
+    fn pairing_locale_owner_seed_and_family_union_preserve_order_ui_and_explicit_overrides() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert!(store.get().locale.is_stock_default());
+        assert!(!store.get().locale_explicit);
+
+        // 1. Owner QR pair with ["en-IL", "he-IL"] seeds spoken_languages: ["en", "he"].
+        let after_owner = store
+            .apply_paired_device_locale(&["en-IL".into(), "he-IL".into()], true)
+            .unwrap();
+        assert_eq!(after_owner.locale.ui_language, "en");
+        assert_eq!(after_owner.locale.spoken_languages, vec!["en", "he"]);
+        assert!(!after_owner.locale_explicit);
+
+        // 2. Spouse pairs with ["ru-RU", "he-IL"] -> unions into ["en", "he", "ru"], keeps ui_language.
+        let after_spouse = store
+            .apply_paired_device_locale(&["ru-RU".into(), "he-IL".into()], false)
+            .unwrap();
+        assert_eq!(after_spouse.locale.ui_language, "en");
+        assert_eq!(after_spouse.locale.spoken_languages, vec!["en", "he", "ru"]);
+
+        // 3. Re-pairing with already-present languages is idempotent and does not bump revision.
+        let rev_before = after_spouse.revision;
+        let idempotent = store
+            .apply_paired_device_locale(&["he-IL".into(), "ru-RU".into()], false)
+            .unwrap();
+        assert_eq!(idempotent.revision, rev_before);
+        assert_eq!(idempotent.locale.spoken_languages, vec!["en", "he", "ru"]);
+
+        // 4. Third device caps union at 4 total languages.
+        let after_third = store
+            .apply_paired_device_locale(&["fr-FR".into(), "de-DE".into()], false)
+            .unwrap();
+        assert_eq!(
+            after_third.locale.spoken_languages,
+            vec!["en", "he", "ru", "fr"]
+        );
+
+        // Persisted across reopen.
+        let reopened = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get().locale.spoken_languages,
+            vec!["en", "he", "ru", "fr"]
+        );
+
+        // 5. Fresh store: Owner pairing with supported non-English UI primary ("iw-IL" -> "he").
+        let dir2 = tempdir().unwrap();
+        let store2 = SettingsStore::open(dir2.path()).unwrap();
+        let seeded_he = store2
+            .apply_paired_device_locale(&["iw-IL".into(), "en-US".into()], true)
+            .unwrap();
+        assert_eq!(seeded_he.locale.ui_language, "he");
+        assert_eq!(seeded_he.locale.spoken_languages, vec!["he", "en"]);
+
+        // 6. Fresh store: Owner pairing with unsupported UI language falls back ui_language to "en".
+        let dir3 = tempdir().unwrap();
+        let store3 = SettingsStore::open(dir3.path()).unwrap();
+        let seeded_ja = store3
+            .apply_paired_device_locale(&["ja-JP".into()], true)
+            .unwrap();
+        assert_eq!(seeded_ja.locale.ui_language, "en");
+        assert_eq!(seeded_ja.locale.spoken_languages, vec!["ja"]);
+
+        // 7. Explicit override via settings.patch prevents Owner seed from clobbering ui_language.
+        let dir4 = tempdir().unwrap();
+        let store4 = SettingsStore::open(dir4.path()).unwrap();
+        let patched = store4
+            .patch(SettingsPatch {
+                locale: Some(LocaleConfig {
+                    ui_language: "en".into(),
+                    spoken_languages: vec!["en".into()],
+                    follow_spoken_language: true,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(patched.locale_explicit);
+        let after_explicit_owner = store4
+            .apply_paired_device_locale(&["he-IL".into(), "ru-RU".into()], true)
+            .unwrap();
+        assert_eq!(
+            after_explicit_owner.locale.ui_language, "en",
+            "explicitly configured ui_language must not be overwritten"
+        );
+        assert_eq!(
+            after_explicit_owner.locale.spoken_languages,
+            vec!["en", "he", "ru"]
+        );
+
+        // 8. Legacy settings.json without locale_explicit deserializes cleanly with false.
+        let mut legacy = serde_json::to_value(DeviceSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("locale_explicit");
+        let parsed: DeviceSettings = serde_json::from_value(legacy).unwrap();
+        assert!(!parsed.locale_explicit);
     }
 }

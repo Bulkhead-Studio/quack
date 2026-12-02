@@ -50,7 +50,10 @@ use crate::screensaver::{
     DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH,
     handle_qr_link, process_and_strip_photo,
 };
-use crate::state::FocusMode;
+use crate::state::{
+    FocusMode, LocaleConfig, MAX_SPOKEN_LANGUAGES, normalize_lang_list, normalize_lang_tag,
+    suggested_region_language,
+};
 use crate::tools::QuackRuntime;
 use crate::voice::ensure_rustls_crypto_provider;
 
@@ -273,6 +276,8 @@ struct PendingTapInternal {
     request_id: String,
     device_name: String,
     client_kind: String,
+    languages: Vec<String>,
+    time_zone: String,
     verification_code: String,
     poll_token: String,
     requester_ip: IpAddr,
@@ -893,6 +898,34 @@ impl CompanionState {
         }
         list.push(now);
         true
+    }
+
+    fn apply_pairing_locale_and_suggest(
+        &self,
+        languages: &[String],
+        time_zone: &str,
+        is_owner: bool,
+    ) -> Value {
+        if !languages.is_empty() {
+            match self
+                .runtime
+                .ctx
+                .settings
+                .apply_paired_device_locale(languages, is_owner)
+            {
+                Ok(updated) => {
+                    self.runtime.ctx.set_locale(updated.locale);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to apply paired device locale"
+                    );
+                }
+            }
+        }
+        let current_locale = self.runtime.ctx.locale();
+        compute_suggested_language(time_zone, &current_locale)
     }
 }
 
@@ -1907,6 +1940,103 @@ fn build_session_cookie(token: &str, secure: bool) -> String {
     }
 }
 
+fn parse_accept_language_q(raw: &str) -> Option<f32> {
+    let q = raw.trim().parse::<f32>().ok()?;
+    if !q.is_finite() || q <= 0.0 || q > 1.0 {
+        return None;
+    }
+    Some(q)
+}
+
+/// Parse HTTP `Accept-Language` header(s) into normalized ISO-639 codes sorted by q-weight
+/// descending (preserving original order on ties, ignoring `*` and `q=0`, capped at 4).
+fn parse_accept_language(headers: &[(String, String)]) -> Vec<String> {
+    let mut weighted: Vec<(f32, String)> = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("accept-language") {
+            continue;
+        }
+        for part in value.split(',') {
+            let mut segments = part.split(';');
+            let Some(raw_tag) = segments.next().map(str::trim) else {
+                continue;
+            };
+            if raw_tag.is_empty() || raw_tag == "*" {
+                continue;
+            }
+            let mut q = 1.0f32;
+            let mut valid = true;
+            for param in segments {
+                let param = param.trim();
+                if let Some((k, v)) = param.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    match parse_accept_language_q(v) {
+                        Some(parsed) => q = parsed,
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let norm = normalize_lang_tag(raw_tag);
+            if !norm.is_empty() {
+                weighted.push((q, norm));
+            }
+        }
+    }
+    weighted.sort_by(|a, b| b.0.total_cmp(&a.0));
+    normalize_lang_list(weighted.into_iter().map(|(_, tag)| tag))
+}
+
+/// Extract normalized setup-device languages from pairing JSON (`preferred_languages` / `languages`)
+/// and supplement/fallback with the HTTP `Accept-Language` header when `<= 1` normalized entry is present.
+fn extract_pairing_languages(payload: &Value, headers: &[(String, String)]) -> Vec<String> {
+    let mut raw: Vec<&str> = Vec::new();
+    for key in ["preferred_languages", "languages"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    raw.push(s);
+                }
+            }
+        }
+    }
+    let mut normalized = normalize_lang_list(raw);
+    if normalized.len() <= 1 {
+        let from_header = parse_accept_language(headers);
+        if !from_header.is_empty() {
+            normalized = normalize_lang_list(normalized.into_iter().chain(from_header));
+        }
+    }
+    normalized
+}
+
+fn extract_pairing_time_zone(payload: &Value) -> String {
+    payload
+        .get("time_zone")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s, 64).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn compute_suggested_language(time_zone: &str, locale: &LocaleConfig) -> Value {
+    let norm = locale.normalized();
+    if norm.spoken_languages.len() >= MAX_SPOKEN_LANGUAGES {
+        return Value::Null;
+    }
+    match suggested_region_language(time_zone) {
+        Some((code, label)) if !norm.spoken_languages.iter().any(|lang| lang == code) => {
+            json!({ "code": code, "label": label })
+        }
+        _ => Value::Null,
+    }
+}
+
 async fn handle_pair_claim(
     state: &Arc<CompanionState>,
     req: &ParsedRequest,
@@ -1940,6 +2070,8 @@ async fn handle_pair_claim(
             .and_then(Value::as_str)
             .unwrap_or("web")
     };
+    let languages = extract_pairing_languages(&payload, &req.headers);
+    let time_zone = extract_pairing_time_zone(&payload);
 
     let now = now_epoch_u64();
     let valid = {
@@ -1968,11 +2100,17 @@ async fn handle_pair_claim(
         Ok(res) => res,
         Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
     };
+    let suggested_language = state.apply_pairing_locale_and_suggest(
+        &languages,
+        &time_zone,
+        device.role == DeviceRole::Owner,
+    );
     state.mark_ui_dirty();
 
     let mut body = json!({
         "paired": true,
         "device": device,
+        "suggested_language": suggested_language,
     });
     if ios_native {
         body["token"] = Value::String(token.clone());
@@ -2032,6 +2170,8 @@ async fn handle_pair_request(
     } else {
         "web".to_string()
     };
+    let languages = extract_pairing_languages(&payload, &req.headers);
+    let time_zone = extract_pairing_time_zone(&payload);
 
     let now = now_epoch_u64();
     let request_id = match csprng_hex(16) {
@@ -2063,6 +2203,8 @@ async fn handle_pair_request(
             request_id: request_id.clone(),
             device_name,
             client_kind,
+            languages,
+            time_zone,
             verification_code: verification_code.clone(),
             poll_token: poll_token.clone(),
             requester_ip: peer.ip(),
@@ -2109,7 +2251,12 @@ async fn handle_pair_status(
         Expired,
         Denied,
         Pending(u64),
-        Approved { device_name: String, client_kind: String },
+        Approved {
+            device_name: String,
+            client_kind: String,
+            languages: Vec<String>,
+            time_zone: String,
+        },
     }
 
     let outcome = {
@@ -2131,6 +2278,8 @@ async fn handle_pair_status(
                     let info = PollOutcome::Approved {
                         device_name: entry.device_name.clone(),
                         client_kind: entry.client_kind.clone(),
+                        languages: entry.languages.clone(),
+                        time_zone: entry.time_zone.clone(),
                     };
                     *guard = None;
                     info
@@ -2160,6 +2309,8 @@ async fn handle_pair_status(
         PollOutcome::Approved {
             device_name,
             client_kind,
+            mut languages,
+            time_zone,
         } => {
             let ios_native = is_ios_native(&req.headers);
             let effective_kind = if ios_native { "ios" } else { client_kind.as_str() };
@@ -2167,11 +2318,23 @@ async fn handle_pair_status(
                 Ok(r) => r,
                 Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
             };
+            if languages.len() <= 1 {
+                let from_poll_header = parse_accept_language(&req.headers);
+                if !from_poll_header.is_empty() {
+                    languages = normalize_lang_list(languages.into_iter().chain(from_poll_header));
+                }
+            }
+            let suggested_language = state.apply_pairing_locale_and_suggest(
+                &languages,
+                &time_zone,
+                device.role == DeviceRole::Owner,
+            );
             state.mark_ui_dirty();
             let mut body = json!({
                 "status": "approved",
                 "paired": true,
                 "device": device,
+                "suggested_language": suggested_language,
             });
             if ios_native {
                 body["token"] = Value::String(token.clone());
@@ -7857,5 +8020,332 @@ mod tests {
         assert_eq!(blocked_claim.status().as_u16(), 429);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn parse_accept_language_and_extract_pairing_languages_respect_weights_and_fallback() {
+        let headers = vec![(
+            "accept-language".to_string(),
+            "en-US;q=0.8, he-IL, iw;q=0.95, ru;q=0.7, de;q=0, *;q=0.1, zh-Hans-CN;q=0.6".to_string(),
+        )];
+        assert_eq!(parse_accept_language(&headers), vec!["he", "en", "ru", "zh"]);
+
+        // Omitted payload languages falls back to Accept-Language.
+        assert_eq!(
+            extract_pairing_languages(&json!({}), &headers),
+            vec!["he", "en", "ru", "zh"]
+        );
+
+        // Single payload language supplements from Accept-Language while preserving payload preference first.
+        assert_eq!(
+            extract_pairing_languages(&json!({ "languages": ["en-US"] }), &headers),
+            vec!["en", "he", "ru", "zh"]
+        );
+
+        // Multi-language payload (>= 2 normalized) does not get overridden by Accept-Language.
+        assert_eq!(
+            extract_pairing_languages(
+                &json!({ "languages": ["fr-FR", "it-IT"] }),
+                &headers
+            ),
+            vec!["fr", "it"]
+        );
+
+        // Thin iOS shell preferred_languages is accepted and normalized.
+        assert_eq!(
+            extract_pairing_languages(
+                &json!({ "preferred_languages": ["iw-IL", "en-IL"] }),
+                &[]
+            ),
+            vec!["he", "en"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_owner_seeds_locale_and_spouse_unions_without_clobbering_ui() {
+        let dir = tempdir().unwrap();
+        let (rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // 1. Owner QR pair with ["en-IL", "he-IL"] seeds spoken_languages: ["en", "he"].
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let code = snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let owner_resp = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({
+                "code": code,
+                "device_name": "Owner Phone",
+                "languages": ["en-IL", "he-IL"],
+                "time_zone": "Asia/Jerusalem"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_resp.status().as_u16(), 200);
+        let owner_body: Value = owner_resp.json().await.unwrap();
+        assert_eq!(owner_body["device"]["role"], "owner");
+        assert!(
+            owner_body["suggested_language"].is_null(),
+            "he is already in spoken_languages so no suggestion chip needed"
+        );
+        assert_eq!(rt.ctx.locale().ui_language, "en");
+        assert_eq!(rt.ctx.locale().spoken_languages, vec!["en", "he"]);
+        assert_eq!(
+            rt.ctx.settings.get().locale.spoken_languages,
+            vec!["en", "he"]
+        );
+
+        // 2. Spouse device pairs via tap-to-approve with ["ru-RU", "he-IL"] -> unions into ["en", "he", "ru"].
+        let req_body: Value = client
+            .post(format!("{base}/api/pair/request"))
+            .json(&json!({
+                "device_name": "Spouse Phone",
+                "languages": ["ru-RU", "he-IL"],
+                "time_zone": "Asia/Jerusalem"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let req_id = req_body["request_id"].as_str().unwrap();
+        let poll_tok = req_body["poll_token"].as_str().unwrap();
+        assert!(handle.approve_pending(req_id).unwrap());
+
+        let approved_resp = client
+            .get(format!("{base}/api/pair/status?id={req_id}&poll={poll_tok}"))
+            .header("X-Quack-Client", "ios-native")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approved_resp.status().as_u16(), 200);
+        let approved_json: Value = approved_resp.json().await.unwrap();
+        assert_eq!(approved_json["status"], "approved");
+        assert_eq!(approved_json["device"]["role"], "member");
+        assert!(approved_json["suggested_language"].is_null());
+
+        assert_eq!(rt.ctx.locale().ui_language, "en");
+        assert_eq!(rt.ctx.locale().spoken_languages, vec!["en", "he", "ru"]);
+        assert_eq!(
+            rt.ctx.settings.get().locale.spoken_languages,
+            vec!["en", "he", "ru"]
+        );
+
+        // Authenticated /api/state exposes the unioned locale.
+        let spouse_tok = approved_json["token"].as_str().unwrap();
+        let state_json: Value = client
+            .get(format!("{base}/api/state"))
+            .header("Authorization", format!("Bearer {spouse_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            state_json["settings"]["settings"]["locale"]["spoken_languages"],
+            json!(["en", "he", "ru"])
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pairing_accept_language_header_fallback_seeds_and_unions() {
+        let dir = tempdir().unwrap();
+        let (rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Owner QR claim omits JS `languages` -> falls back to HTTP Accept-Language header.
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let code = snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let resp = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("Accept-Language", "he-IL,he;q=0.9,en-US;q=0.8,ru;q=0.7")
+            .json(&json!({
+                "code": code,
+                "device_name": "Header Only Phone"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(rt.ctx.locale().ui_language, "he");
+        assert_eq!(rt.ctx.locale().spoken_languages, vec!["he", "en", "ru"]);
+
+        // Second device via QR claim with iOS `preferred_languages` unions up to 4 without changing ui_language.
+        let snap2 = handle.start_qr_pairing("127.0.0.1");
+        let code2 = snap2
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let resp2 = client
+            .post(format!("{base}/api/pair/claim"))
+            .json(&json!({
+                "code": code2,
+                "device_name": "iOS Companion",
+                "preferred_languages": ["fr-FR", "de-DE"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status().as_u16(), 200);
+        assert_eq!(rt.ctx.locale().ui_language, "he");
+        assert_eq!(
+            rt.ctx.locale().spoken_languages,
+            vec!["he", "en", "ru", "fr"]
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn safari_single_language_timezone_suggestion_chip_and_negative_control() {
+        // Positive control: Safari ["en-US"] + Asia/Jerusalem -> suggests Hebrew, 1-tap adds "he".
+        let dir = tempdir().unwrap();
+        let (rt, handle, _dirty) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let snap = handle.start_qr_pairing("127.0.0.1");
+        let code = snap
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let resp = client
+            .post(format!("{base}/api/pair/claim"))
+            .header("X-Quack-Client", "ios-native")
+            .json(&json!({
+                "code": code,
+                "device_name": "Mobile Safari",
+                "languages": ["en-US"],
+                "time_zone": "Asia/Jerusalem"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["suggested_language"],
+            json!({ "code": "he", "label": "Hebrew" })
+        );
+        assert_eq!(rt.ctx.locale().spoken_languages, vec!["en"]);
+
+        // 1-tap add action via existing authenticated settings.patch endpoint appends "he".
+        let tok = body["token"].as_str().unwrap();
+        let add_resp = client
+            .post(format!("{base}/api/tool"))
+            .header("Authorization", format!("Bearer {tok}"))
+            .json(&json!({
+                "tool": "settings.patch",
+                "args": {
+                    "locale": {
+                        "ui_language": "en",
+                        "spoken_languages": ["en", "he"],
+                        "follow_spoken_language": true
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_resp.status().as_u16(), 200);
+        assert_eq!(rt.ctx.locale().spoken_languages, vec!["en", "he"]);
+        assert_eq!(
+            rt.ctx.settings.get().locale.spoken_languages,
+            vec!["en", "he"]
+        );
+
+        // Tap-to-approve status also returns suggested_language when approved for Europe/Rome.
+        let req_body: Value = client
+            .post(format!("{base}/api/pair/request"))
+            .json(&json!({
+                "device_name": "Guest Safari",
+                "languages": ["en-US"],
+                "time_zone": "Europe/Rome"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let req_id = req_body["request_id"].as_str().unwrap();
+        let poll_tok = req_body["poll_token"].as_str().unwrap();
+        assert!(handle.approve_pending(req_id).unwrap());
+        let approved_json: Value = client
+            .get(format!("{base}/api/pair/status?id={req_id}&poll={poll_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            approved_json["suggested_language"],
+            json!({ "code": "it", "label": "Italian" })
+        );
+        handle.shutdown();
+
+        // Negative control: America/New_York + ["en-US"] returns suggested_language: null.
+        let dir2 = tempdir().unwrap();
+        let (_rt2, handle2, _dirty2) = spawn_test_server(dir2.path()).await;
+        let base2 = format!("http://{}", handle2.local_addr());
+        let snap2 = handle2.start_qr_pairing("127.0.0.1");
+        let code2 = snap2
+            .qr_pair_url
+            .unwrap()
+            .split("pair=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let neg_body: Value = client
+            .post(format!("{base2}/api/pair/claim"))
+            .json(&json!({
+                "code": code2,
+                "device_name": "US Safari",
+                "languages": ["en-US"],
+                "time_zone": "America/New_York"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            neg_body["suggested_language"].is_null(),
+            "America/New_York + en-US must return suggested_language: null, got {}",
+            neg_body["suggested_language"]
+        );
+        handle2.shutdown();
+
+        // Embedded PWA includes pairing locale capture and 1-tap suggestion chip wiring.
+        assert!(INDEX_HTML.contains("locale-suggestion-chip"));
+        assert!(APP_JS.contains("detectDeviceLocalePayload"));
+        assert!(APP_JS.contains("acceptLocaleSuggestion"));
     }
 }
