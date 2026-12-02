@@ -100,12 +100,19 @@ KOKORO_EVAL_VOICES = [
 EDGE_TRAIN_EN_VOICES = [
     "en-US-AvaNeural", "en-US-AndrewNeural", "en-US-EmmaNeural", "en-US-BrianNeural",
     "en-US-AriaNeural", "en-US-ChristopherNeural", "en-US-EricNeural", "en-US-JennyNeural",
+    "en-US-GuyNeural", "en-US-MichelleNeural", "en-US-RogerNeural", "en-US-SteffanNeural",
+    "en-US-AndrewMultilingualNeural", "en-US-EmmaMultilingualNeural",
     "en-GB-LibbyNeural", "en-GB-RyanNeural", "en-GB-SoniaNeural",
     "en-AU-NatashaNeural", "en-AU-WilliamMultilingualNeural",
-    "en-IN-NeerjaNeural", "en-IN-PrabhatNeural",
+    "en-IN-NeerjaNeural", "en-IN-NeerjaExpressiveNeural", "en-IN-PrabhatNeural",
     "en-CA-ClaraNeural", "en-CA-LiamNeural",
     "en-IE-ConnorNeural", "en-IE-EmilyNeural",
     "en-ZA-LeahNeural", "en-ZA-LukeNeural",
+    "en-SG-LunaNeural", "en-SG-WayneNeural",
+    "en-HK-YanNeural", "en-HK-SamNeural",
+    "en-PH-JamesNeural", "en-PH-RosaNeural",
+    "en-NG-AbeoNeural", "en-NG-EzinneNeural",
+    "en-KE-AsiliaNeural", "en-KE-ChilembaNeural",
 ]
 
 EDGE_TRAIN_CHILD_VOICES = ["en-US-AnaNeural"]
@@ -429,14 +436,274 @@ def apply_room_and_eq(audio: np.ndarray, rng: np.random.Generator) -> np.ndarray
     return np.clip(out, -1.0, 1.0)
 
 
+# Exact 48 kHz -> 16 kHz 15-tap FIR from crates/audio/src/apm.rs (`FIR3_TAPS`).
+FIR3_TAPS = np.array(
+    [
+        -0.0029, -0.0091, -0.0111, 0.0046, 0.0493, 0.1235, 0.1972, 0.2286,
+        0.1972, 0.1235, 0.0493, 0.0046, -0.0111, -0.0091, -0.0029,
+    ],
+    dtype=np.float32,
+)
+
+
+def apply_agc2_pump(
+    audio: np.ndarray,
+    target_dbfs: float = -18.0,
+    max_gain_db: float = 42.0,
+    initial_gain_db: float = 15.0,
+    max_rise_db_per_s: float = 6.0,
+) -> np.ndarray:
+    """WebRTC GainController2 AdaptiveDigital-style 10 ms adaptive digital gain pumper.
+
+    Models ThinkSmart View hardware capture (`agc=true`), where quiet `-55..-40 dBFS` room
+    floors are boosted up toward `-22..-15 dBFS` and rapidly clamped on louder transients/speech.
+    """
+    n = len(audio)
+    frame = STEP_SAMPLES  # 10 ms at 16 kHz
+    n_frames = n // frame
+    if n_frames == 0:
+        return audio.copy()
+    out = audio.copy()
+    gain_db = float(initial_gain_db)
+    target_rms = 10.0 ** (target_dbfs / 20.0)
+    rise_step = max_rise_db_per_s / 100.0  # per 10 ms frame
+    env_rms = max(1e-4, math.sqrt(float(np.mean(audio[: min(n, 1600)] ** 2)) + 1e-10))
+    for fi in range(n_frames):
+        s0 = fi * frame
+        s1 = s0 + frame
+        seg = audio[s0:s1]
+        rms = math.sqrt(float(np.mean(seg ** 2)) + 1e-10)
+        alpha = 0.28 if rms > env_rms else 0.03
+        env_rms = (1.0 - alpha) * env_rms + alpha * rms
+        desired_db = 20.0 * math.log10(target_rms / max(env_rms, 1e-5))
+        desired_db = max(0.0, min(max_gain_db, desired_db))
+        delta = desired_db - gain_db
+        if delta > rise_step:
+            delta = rise_step
+        elif delta < -0.35:
+            delta = -0.35
+        gain_db += delta
+        y = seg * (10.0 ** (gain_db / 20.0))
+        out[s0:s1] = np.tanh(y * 1.1) / 1.1
+    return np.clip(out, -0.98, 0.98).astype(np.float32)
+
+
+def synth_ultrasonic_aliasing(n_16k: int, rng: np.random.Generator) -> np.ndarray:
+    """Simulate 48 kHz 19–20 kHz ultrasonic presence carrier + room Doppler decimated through FIR3_TAPS."""
+    n_48k = n_16k * 3
+    t48 = np.arange(n_48k, dtype=np.float32) / 48_000.0
+    f1 = float(rng.uniform(18_800.0, 19_600.0))
+    f2 = float(rng.uniform(19_600.0, 20_400.0))
+    am = 1.0 + float(rng.uniform(0.15, 0.45)) * np.sin(2 * np.pi * float(rng.uniform(0.5, 4.0)) * t48)
+    fm = float(rng.uniform(15.0, 65.0)) * np.sin(2 * np.pi * float(rng.uniform(0.3, 2.2)) * t48)
+    ph1 = np.cumsum(2 * np.pi * (f1 + fm) / 48_000.0)
+    ph2 = np.cumsum(2 * np.pi * (f2 - 0.6 * fm) / 48_000.0)
+    sig48 = 0.09 * am * np.sin(ph1) + 0.06 * np.sin(ph2)
+    sig48 = np.tanh(sig48 * float(rng.uniform(1.2, 2.2))) / 1.5
+    filt = np.convolve(sig48.astype(np.float32), FIR3_TAPS, mode="same")
+    return filt[::3][:n_16k].astype(np.float32)
+
+
 def synth_noise_clip(kind: str, duration_s: float, rng: np.random.Generator) -> np.ndarray:
-    """Generate realistic kitchen/home/alarm-bell background & hard-negative clips."""
+    """Generate realistic room/office/kitchen/ultrasonic/alarm-bell background & hard-negative clips."""
     from scipy.signal import butter, lfilter
 
     n = int(SAMPLE_RATE * duration_s)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     white = rng.standard_normal(n).astype(np.float32)
 
+    if kind == "room_pink":
+        b1, a1 = butter(1, 350 / 8000, btype="low")
+        b2, a2 = butter(1, 1800 / 8000, btype="low")
+        x = 0.55 * lfilter(b1, a1, white) + 0.35 * lfilter(b2, a2, white) + 0.10 * white
+        x /= math.sqrt(float(np.mean(x ** 2)) + 1e-9)
+        target = 10.0 ** (float(rng.uniform(-45.0, -14.0)) / 20.0)
+        mod = 0.75 + 0.25 * np.sin(2 * np.pi * float(rng.uniform(0.15, 1.4)) * t)
+        return np.clip(x * target * mod, -0.95, 0.95).astype(np.float32)
+    if kind == "room_brown":
+        b, a = butter(2, float(rng.uniform(180.0, 420.0)) / 8000, btype="low")
+        x = lfilter(b, a, white)
+        x /= math.sqrt(float(np.mean(x ** 2)) + 1e-9)
+        target = 10.0 ** (float(rng.uniform(-45.0, -14.0)) / 20.0)
+        return np.clip(x * target, -0.95, 0.95).astype(np.float32)
+    if kind == "room_white":
+        target = 10.0 ** (float(rng.uniform(-45.0, -16.0)) / 20.0)
+        return np.clip(white * target, -0.95, 0.95).astype(np.float32)
+    if kind == "hvac_fridge":
+        b, a = butter(2, float(rng.uniform(320.0, 950.0)) / 8000, btype="low")
+        x = lfilter(b, a, white)
+        x /= math.sqrt(float(np.mean(x ** 2)) + 1e-9)
+        f0 = float(rng.choice([50.0, 60.0, 100.0, 120.0]))
+        hum = 0.45 * np.sin(2 * np.pi * f0 * t) + 0.25 * np.sin(2 * np.pi * 2 * f0 * t) + 0.12 * np.sin(2 * np.pi * 3 * f0 * t)
+        y = 0.65 * x + 0.35 * hum
+        # Occasional compressor relay click
+        if rng.random() < 0.45 and n > 1200:
+            p = int(rng.integers(200, n - 400))
+            tt = np.arange(240, dtype=np.float32) / SAMPLE_RATE
+            y[p : p + 240] += np.exp(-tt / 0.003) * rng.standard_normal(240).astype(np.float32) * 2.5
+        target = 10.0 ** (float(rng.uniform(-42.0, -14.0)) / 20.0)
+        return np.clip(y * target, -0.95, 0.95).astype(np.float32)
+    if kind == "ultrasonic_alias":
+        b, a = butter(1, 700 / 8000, btype="low")
+        room = lfilter(b, a, white) * float(rng.uniform(0.005, 0.06))
+        us = synth_ultrasonic_aliasing(n, rng) * float(rng.uniform(0.15, 2.5))
+        return np.clip(room + us, -0.95, 0.95).astype(np.float32)
+    if kind == "keyboard_mouse":
+        b, a = butter(1, 800 / 8000, btype="low")
+        x = lfilter(b, a, white) * float(rng.uniform(0.01, 0.08))
+        t_s = float(rng.uniform(0.05, 0.35))
+        while t_s < duration_s - 0.08:
+            n_keys = int(rng.integers(3, 12))
+            for _ in range(n_keys):
+                pos = int(t_s * SAMPLE_RATE)
+                if pos + 520 >= n:
+                    break
+                dur = int(rng.integers(100, 480))
+                tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+                env = np.exp(-tt / float(rng.uniform(0.0018, 0.012)))
+                click = (
+                    0.7 * rng.standard_normal(dur).astype(np.float32)
+                    + 0.4 * np.sin(2 * np.pi * float(rng.uniform(1100, 5200)) * tt)
+                ) * env
+                x[pos : pos + dur] += click * float(rng.uniform(0.08, 0.45))
+                t_s += float(rng.uniform(0.055, 0.22))
+            t_s += float(rng.uniform(0.20, 1.1))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
+    if kind == "chair_creak":
+        b, a = butter(1, 700 / 8000, btype="low")
+        x = lfilter(b, a, white) * float(rng.uniform(0.01, 0.07))
+        for _ in range(max(1, int(duration_s * rng.uniform(0.4, 1.4)))):
+            dur = min(n - 100, int(rng.integers(1400, 5200)))
+            if dur <= 200:
+                break
+            pos = int(rng.integers(0, max(1, n - dur)))
+            tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+            f0 = float(rng.uniform(140.0, 520.0))
+            f_curve = f0 * (1.0 + float(rng.uniform(0.15, 0.45)) * np.sin(2 * np.pi * float(rng.uniform(2.0, 10.0)) * tt))
+            ph = np.cumsum(2 * np.pi * f_curve / SAMPLE_RATE)
+            env = np.sin(np.pi * tt / (dur / SAMPLE_RATE)) ** 0.7
+            creak = (0.5 * np.sin(ph) + 0.3 * np.sin(2.04 * ph) + 0.2 * np.sin(3.15 * ph)) * env
+            x[pos : pos + dur] += creak * float(rng.uniform(0.10, 0.45))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
+    if kind == "cough_throat":
+        b0, a0 = butter(1, 800 / 8000, btype="low")
+        x = lfilter(b0, a0, white) * float(rng.uniform(0.01, 0.07))
+        for _ in range(max(1, int(duration_s * rng.uniform(0.4, 1.3)))):
+            dur = min(n - 100, int(rng.integers(2000, 6800)))
+            if dur <= 200:
+                break
+            pos = int(rng.integers(0, max(1, n - dur)))
+            tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+            w = rng.standard_normal(dur).astype(np.float32)
+            b, a = butter(2, [float(rng.uniform(180, 420)) / 8000, float(rng.uniform(1800, 3800)) / 8000], btype="band")
+            y = lfilter(b, a, w)
+            env = (np.sin(np.pi * tt / (dur / SAMPLE_RATE)) ** 1.1) * (
+                0.55 + 0.45 * np.sin(2 * np.pi * float(rng.uniform(5.0, 16.0)) * tt)
+            )
+            x[pos : pos + dur] += (y * env) * float(rng.uniform(0.18, 0.65))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
+    if kind == "footsteps_thuds":
+        b0, a0 = butter(1, 700 / 8000, btype="low")
+        x = lfilter(b0, a0, white) * float(rng.uniform(0.01, 0.07))
+        t_s = float(rng.uniform(0.1, 0.45))
+        while t_s < duration_s - 0.15:
+            pos = int(t_s * SAMPLE_RATE)
+            dur = min(n - pos, int(rng.integers(700, 2400)))
+            if dur <= 100:
+                break
+            tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+            env = np.exp(-tt / float(rng.uniform(0.012, 0.048)))
+            f0 = float(rng.uniform(50.0, 180.0))
+            thump = (np.sin(2 * np.pi * f0 * tt) + 0.35 * rng.standard_normal(dur).astype(np.float32)) * env
+            x[pos : pos + dur] += thump * float(rng.uniform(0.12, 0.55))
+            t_s += float(rng.uniform(0.32, 0.95))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
+    if kind == "cloth_rustle":
+        b0, a0 = butter(1, 800 / 8000, btype="low")
+        x = lfilter(b0, a0, white) * float(rng.uniform(0.01, 0.06))
+        for _ in range(max(1, int(duration_s * rng.uniform(0.5, 1.5)))):
+            dur = min(n - 100, int(rng.integers(2000, 8000)))
+            if dur <= 200:
+                break
+            pos = int(rng.integers(0, max(1, n - dur)))
+            tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+            b, a = butter(2, [float(rng.uniform(600, 1500)) / 8000, float(rng.uniform(4200, 7200)) / 8000], btype="band")
+            y = lfilter(b, a, rng.standard_normal(dur).astype(np.float32))
+            env = np.sin(np.pi * tt / (dur / SAMPLE_RATE)) ** 0.75
+            x[pos : pos + dur] += (y * env) * float(rng.uniform(0.10, 0.42))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
+    if kind == "modulated_hiss":
+        b1, a1 = butter(1, float(rng.uniform(400.0, 2600.0)) / 8000, btype="low")
+        x = 0.65 * lfilter(b1, a1, white) + 0.35 * white
+        x /= math.sqrt(float(np.mean(x ** 2)) + 1e-9)
+        f_mod = float(rng.uniform(0.6, 5.5))
+        mod = 0.25 + 0.75 * np.maximum(0.0, np.sin(2 * np.pi * f_mod * t + float(rng.uniform(0, 6.28))))
+        target = 10.0 ** (float(rng.uniform(-38.0, -12.0)) / 20.0)
+        return np.clip(x * mod * target, -0.95, 0.95).astype(np.float32)
+    if kind == "broadband_bursts":
+        b0, a0 = butter(1, 900 / 8000, btype="low")
+        x = lfilter(b0, a0, white) * float(rng.uniform(0.015, 0.09))
+        t_s = float(rng.uniform(0.15, 0.6))
+        while t_s < duration_s - 0.2:
+            pos = int(t_s * SAMPLE_RATE)
+            dur = min(n - pos, int(rng.integers(int(0.08 * SAMPLE_RATE), int(0.60 * SAMPLE_RATE))))
+            if dur <= 200:
+                break
+            tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+            f_lo = float(rng.uniform(160.0, 1400.0))
+            f_hi = min(7400.0, f_lo + float(rng.uniform(700.0, 4800.0)))
+            b, a = butter(2, [f_lo / 8000, f_hi / 8000], btype="band")
+            burst = lfilter(b, a, rng.standard_normal(dur).astype(np.float32))
+            burst /= math.sqrt(float(np.mean(burst ** 2)) + 1e-9)
+            env = np.sin(np.pi * tt / (dur / SAMPLE_RATE)) ** float(rng.uniform(0.5, 1.4))
+            target = 10.0 ** (float(rng.uniform(-30.0, -12.0)) / 20.0)
+            x[pos : pos + dur] += burst * env * target
+            t_s += dur / SAMPLE_RATE + float(rng.uniform(0.18, 0.9))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
+    if kind == "swept_hiss_and_bursts":
+        # Combined swept-AM pink+white hiss (0.5..55 Hz breathing, syllabic flutter, & motor/fan buzz)
+        # + single & 2/3-pulse broadband (1-pole LP, pink, white, & bandpass) bursts on a quiet floor.
+        # Directly teaches the network that non-harmonic broadband burst trains are NEVER speech/wakewords!
+        b1, a1 = butter(1, 500 / 8000, btype="low")
+        b2, a2 = butter(1, 2000 / 8000, btype="low")
+        x = 0.50 * lfilter(b1, a1, white) + 0.30 * lfilter(b2, a2, white) + 0.20 * white
+        x /= math.sqrt(float(np.mean(x ** 2)) + 1e-9)
+        f_base = float(10.0 ** rng.uniform(math.log10(0.5), math.log10(45.0)))
+        f_inst = f_base * (1.0 + float(rng.uniform(0.2, 0.7)) * np.sin(2 * np.pi * float(rng.uniform(0.08, 0.45)) * t))
+        am_ph = np.cumsum(2 * np.pi * f_inst / SAMPLE_RATE)
+        mod = 0.25 + 0.75 * np.maximum(0.0, np.sin(am_ph))
+        x = (x * mod * float(rng.uniform(0.002, 0.025))).astype(np.float32)
+        t_s = float(rng.uniform(0.1, 0.5))
+        while t_s < duration_s - 0.2:
+            # Emit 1..3 syllable-like broadband bursts separated by 60..320 ms
+            n_pulses = int(rng.choice([1, 1, 2, 2, 3]))
+            for _ in range(n_pulses):
+                pos = int(t_s * SAMPLE_RATE)
+                dur = min(n - pos, int(rng.integers(int(0.08 * SAMPLE_RATE), int(0.60 * SAMPLE_RATE))))
+                if dur <= 200:
+                    break
+                tt = np.arange(dur, dtype=np.float32) / SAMPLE_RATE
+                w_b = rng.standard_normal(dur).astype(np.float32)
+                spec_mode = rng.random()
+                if spec_mode < 0.40:
+                    # 1-pole broadband lowpass burst (rich full-band energy 125..7500 Hz)
+                    alpha_lp = float(rng.uniform(0.25, 0.80))
+                    burst = lfilter([alpha_lp], [1.0, -(1.0 - alpha_lp)], w_b).astype(np.float32)
+                elif spec_mode < 0.75:
+                    # 2-pole bandpass burst
+                    f_lo = float(rng.uniform(160.0, 1800.0))
+                    f_hi = min(7500.0, f_lo + float(rng.uniform(700.0, 5200.0)))
+                    b, a = butter(2, [f_lo / 8000, f_hi / 8000], btype="band")
+                    burst = lfilter(b, a, w_b).astype(np.float32)
+                else:
+                    # Pure white/pink unvoiced noise burst
+                    burst = w_b
+                burst /= math.sqrt(float(np.mean(burst ** 2)) + 1e-9)
+                env = np.sin(np.pi * tt / (dur / SAMPLE_RATE)) ** float(rng.uniform(0.6, 1.5))
+                x[pos : pos + dur] += burst * env * float(rng.uniform(0.02, 0.20))
+                t_s += dur / SAMPLE_RATE + float(rng.uniform(0.06, 0.32))
+            t_s += float(rng.uniform(0.35, 1.6))
+        return np.clip(x, -0.95, 0.95).astype(np.float32)
     if kind == "water":
         b, a = butter(2, [350 / 8000, 5200 / 8000], btype="band")
         x = lfilter(b, a, white)
@@ -561,33 +828,45 @@ def generate_raw_tts_corpus(corpus_dir: Path, kokoro_url: str) -> None:
     wav_root = corpus_dir / "wavs"
     wav_root.mkdir(parents=True, exist_ok=True)
 
-    # 1. Kokoro GPU synthesis (fast, parallel threads!)
+    # 1. Kokoro GPU synthesis (optional — probed once with 1.5s timeout; falls back cleanly to Edge TTS)
+    kokoro_up = False
+    if kokoro_url:
+        try:
+            probe_url = kokoro_url.rsplit("/", 1)[0] + "/voices"
+            with urllib.request.urlopen(probe_url, timeout=1.5) as resp:
+                kokoro_up = resp.status == 200
+        except Exception:
+            kokoro_up = False
+        if not kokoro_up:
+            print(f"[corpus] Kokoro not reachable at {kokoro_url}; continuing with full Edge TTS voice grid.", flush=True)
+
     kokoro_jobs: list[tuple[Path, str, str, float]] = []
-    for target in ("hey_quack", "snooze"):
-        for split, voices, speeds in [
-            ("train", KOKORO_TRAIN_VOICES, [0.88, 1.0, 1.14]),
-            ("eval", KOKORO_EVAL_VOICES, [0.92, 1.0, 1.10]),
+    if kokoro_up:
+        for target in ("hey_quack", "snooze"):
+            for split, voices, speeds in [
+                ("train", KOKORO_TRAIN_VOICES, [0.88, 1.0, 1.14]),
+                ("eval", KOKORO_EVAL_VOICES, [0.92, 1.0, 1.10]),
+            ]:
+                phrases = POS_PHRASES[target]["en"]
+                for vi, voice in enumerate(voices):
+                    for si, spd in enumerate(speeds):
+                        phrase = phrases[(vi + si) % len(phrases)]
+                        out_p = wav_root / "pos" / target / split / f"kokoro_{voice}_s{si}.wav"
+                        if not out_p.is_file():
+                            kokoro_jobs.append((out_p, phrase, voice, spd))
+
+        # Kokoro hard negatives (train & eval — cover ALL 42 train voices!)
+        for split, voices, phrases in [
+            ("train", KOKORO_TRAIN_VOICES, NEG_PHRASES_EN_TRAIN),
+            ("eval", KOKORO_EVAL_VOICES, NEG_PHRASES_EN_EVAL),
         ]:
-            phrases = POS_PHRASES[target]["en"]
-            for vi, voice in enumerate(voices):
-                for si, spd in enumerate(speeds):
-                    phrase = phrases[(vi + si) % len(phrases)]
-                    out_p = wav_root / "pos" / target / split / f"kokoro_{voice}_s{si}.wav"
+            for pi, phrase in enumerate(phrases):
+                for k in range(3 if split == "train" else 2):
+                    voice = voices[(pi * 3 + k * 11) % len(voices)]
+                    spd = [0.92, 1.0, 1.10][k % 3]
+                    out_p = wav_root / "neg_en" / split / f"kokoro_{pi:03d}_{k}_{voice}.wav"
                     if not out_p.is_file():
                         kokoro_jobs.append((out_p, phrase, voice, spd))
-
-    # Kokoro hard negatives (train & eval — cover ALL 42 train voices!)
-    for split, voices, phrases in [
-        ("train", KOKORO_TRAIN_VOICES, NEG_PHRASES_EN_TRAIN),
-        ("eval", KOKORO_EVAL_VOICES, NEG_PHRASES_EN_EVAL),
-    ]:
-        for pi, phrase in enumerate(phrases):
-            for k in range(3 if split == "train" else 2):
-                voice = voices[(pi * 3 + k * 11) % len(voices)]
-                spd = [0.92, 1.0, 1.10][k % 3]
-                out_p = wav_root / "neg_en" / split / f"kokoro_{pi:03d}_{k}_{voice}.wav"
-                if not out_p.is_file():
-                    kokoro_jobs.append((out_p, phrase, voice, spd))
 
     if kokoro_jobs:
         print(f"[corpus] Synthesizing {len(kokoro_jobs)} clips via Kokoro GPU ({kokoro_url})...", flush=True)
@@ -628,11 +907,17 @@ def generate_raw_tts_corpus(corpus_dir: Path, kokoro_url: str) -> None:
                     edge_jobs.append((out_p, phrase, voice, rate, pitch))
         for lang, voices in [("he", EDGE_TRAIN_HE_VOICES), ("ru", EDGE_TRAIN_RU_VOICES)]:
             for vi, voice in enumerate(voices):
-                # Native voice gets full rate/pitch grid; multilingual male/female voices get 3 rates
+                # Native voice gets full rate/pitch grid (including fast/normal/slow deep male pitch
+                # via native SSML pitch so speaking speed is preserved without resampling slowdown!);
+                # multilingual male/female voices get 5 rates covering slow..fast natural delivery.
                 grid = (
-                    [("-10%", "+0Hz"), ("+0%", "+0Hz"), ("+12%", "+0Hz"), ("-5%", "-35Hz"), ("+0%", "-55Hz"), ("+8%", "-45Hz"), ("+0%", "+30Hz")]
+                    [
+                        ("-10%", "+0Hz"), ("+0%", "+0Hz"), ("+12%", "+0Hz"),
+                        ("-5%", "-35Hz"), ("+0%", "-55Hz"), ("+8%", "-45Hz"), ("+0%", "+30Hz"),
+                        ("-5%", "-70Hz"), ("+0%", "-75Hz"), ("+12%", "-65Hz"), ("+18%", "-55Hz"),
+                    ]
                     if vi == 0
-                    else [("-8%", "+0Hz"), ("+0%", "+0Hz"), ("+10%", "+0Hz")]
+                    else [("-8%", "+0Hz"), ("+0%", "+0Hz"), ("+10%", "+0Hz"), ("+16%", "+0Hz"), ("+0%", "-20Hz")]
                 )
                 for pi, phrase in enumerate(POS_PHRASES[target][lang][:4]):
                     for ri, (rate, pitch) in enumerate(grid):
@@ -689,22 +974,25 @@ def generate_raw_tts_corpus(corpus_dir: Path, kokoro_url: str) -> None:
                 if not out_p.is_file():
                     edge_jobs.append((out_p, phrase, ch_v[0], "+0%", pitch))
 
-    # Extra Edge EN accented negatives (train & eval)
+    # Full Edge EN accented negatives (3 distinct voices for the top 85 phonetic near-neighbors!)
     for split, voices, phrases in [
-        ("train", EDGE_TRAIN_EN_VOICES, NEG_PHRASES_EN_TRAIN[:48]),
+        ("train", EDGE_TRAIN_EN_VOICES, NEG_PHRASES_EN_TRAIN),
         ("eval", EDGE_EVAL_EN_VOICES, NEG_PHRASES_EN_EVAL),
     ]:
         for pi, phrase in enumerate(phrases):
-            voice = voices[pi % len(voices)]
-            out_p = wav_root / "neg_en" / split / f"edge_{pi:03d}_{voice}.wav"
-            if not out_p.is_file():
-                edge_jobs.append((out_p, phrase, voice, "+0%", "+0Hz"))
+            reps = 3 if (split == "train" and pi < 85) else 1
+            for k in range(reps):
+                voice = voices[(pi + k * 11) % len(voices)]
+                suffix = f"edge_{pi:03d}_{voice}.wav" if k == 0 else f"edge_{pi:03d}_v{k}_{voice}.wav"
+                out_p = wav_root / "neg_en" / split / suffix
+                if not out_p.is_file():
+                    edge_jobs.append((out_p, phrase, voice, "+0%", "+0Hz"))
 
     if edge_jobs:
         print(f"[corpus] Synthesizing {len(edge_jobs)} clips via Edge TTS...", flush=True)
 
         async def _run_all_edge() -> tuple[int, int]:
-            sem = asyncio.Semaphore(10)
+            sem = asyncio.Semaphore(5)
             ok_cnt = 0
             fail_cnt = 0
 
@@ -712,18 +1000,18 @@ def generate_raw_tts_corpus(corpus_dir: Path, kokoro_url: str) -> None:
                 nonlocal ok_cnt, fail_cnt
                 out_p, text, voice, rate, pitch = job
                 async with sem:
-                    for attempt in range(3):
+                    for attempt in range(5):
                         try:
                             audio = await edge_tts_async(text, voice, rate=rate, pitch=pitch)
                             _save_wav(out_p, audio)
                             ok_cnt += 1
                             return
                         except Exception as exc:
-                            if attempt == 2:
+                            if attempt == 4:
                                 fail_cnt += 1
                                 print(f"  [warn] edge {voice} {text!r}: {exc}", file=sys.stderr)
                             else:
-                                await asyncio.sleep(0.5 * (attempt + 1))
+                                await asyncio.sleep(0.8 * (attempt + 1))
 
             await asyncio.gather(*(_one(j) for j in edge_jobs))
             return ok_cnt, fail_cnt
@@ -797,16 +1085,26 @@ def build_feature_dataset(
         + load_dir_wavs(wav_root / "pos" / other_target / "eval")
     )
 
-    clip_frames = 240  # 2.40 s = 80 strides of 30 ms
+    clip_frames = 270  # 2.70 s = 90 strides of 30 ms (supports window=8..10 with ample post-phrase plateau!)
     clip_samples = clip_frames * STEP_SAMPLES + 320  # extra 20 ms for 30 ms frontend window
-    n_steps = clip_frames // STRIDE  # 80
-    noise_kinds = ["water", "fan", "dishes", "alarm_bell", "music", "baby_coo", "room"]
+    preroll_frames = 120  # 1.20 s PCAN settling pre-roll so training features match continuous live streaming!
+    preroll_samples = preroll_frames * STEP_SAMPLES
+    n_steps = clip_frames // STRIDE  # 90
+    room_floor_kinds = ["room_pink", "room_brown", "room_white", "hvac_fridge", "ultrasonic_alias", "fan", "room"]
+    torture_noise_kinds = [
+        "room_pink", "room_brown", "room_white", "hvac_fridge", "ultrasonic_alias",
+        "keyboard_mouse", "chair_creak", "cough_throat", "footsteps_thuds", "cloth_rustle",
+        "modulated_hiss", "broadband_bursts", "swept_hiss_and_bursts", "swept_hiss_and_bursts",
+        "swept_hiss_and_bursts", "water", "fan", "dishes", "alarm_bell", "music", "baby_coo", "room",
+    ]
 
-    def make_bg(duration_s: float, local_rng: np.random.Generator, prefer_bell: bool = False) -> np.ndarray:
-        if prefer_bell and local_rng.random() < 0.45:
+    def make_bg(duration_s: float, local_rng: np.random.Generator, prefer_bell: bool = False, room_only: bool = False) -> np.ndarray:
+        if prefer_bell and local_rng.random() < 0.42:
             kind = "alarm_bell"
+        elif room_only:
+            kind = str(local_rng.choice(room_floor_kinds))
         else:
-            kind = str(local_rng.choice(noise_kinds))
+            kind = str(local_rng.choice(torture_noise_kinds))
         return synth_noise_clip(kind, duration_s, local_rng)
 
     def mix_at_snr(fg: np.ndarray, bg: np.ndarray, snr_db: float) -> np.ndarray:
@@ -817,10 +1115,21 @@ def build_feature_dataset(
         target_bg_rms = fg_rms / (10.0 ** (snr_db / 20.0))
         return np.clip(fg + bg * (target_bg_rms / bg_rms), -0.98, 0.98).astype(np.float32)
 
+    def maybe_agc2(buf: np.ndarray, local_rng: np.random.Generator, prob: float) -> np.ndarray:
+        if local_rng.random() >= prob:
+            return buf
+        return apply_agc2_pump(
+            buf,
+            target_dbfs=float(local_rng.uniform(-24.0, -14.0)),
+            max_gain_db=float(local_rng.uniform(24.0, 46.0)),
+            initial_gain_db=float(local_rng.uniform(6.0, 28.0)),
+            max_rise_db_per_s=float(local_rng.uniform(4.0, 12.0)),
+        )
+
     def synthesize_positive(strata: dict[str, list[np.ndarray]], neg_pool: list[np.ndarray], local_rng: np.random.Generator, is_train: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        # Balanced multi-accent & child strata: 52% EN/intl, 18% HE, 16% RU, 14% Child
+        # Balanced multi-accent & child strata: 48% EN/intl, 22% HE, 16% RU, 14% Child
         u = local_rng.random()
-        if u < 0.52:
+        if u < 0.48:
             bucket = "en"
         elif u < 0.70 and strata["he"]:
             bucket = "he"
@@ -834,42 +1143,41 @@ def build_feature_dataset(
         src = pool[int(local_rng.integers(0, len(pool)))]
 
         if is_train:
-            # Cover deep male (-6.5..-3.0 st) on female HE/RU voices + child (+3..+5.5 st) + adult (±2.5 st)!
+            # Keep resample pitch shift moderate (±3.5 st; native Edge SSML -75Hz handles deep male
+            # HE/RU voices at full natural speaking speed without stretching duration!)
             p_mode = local_rng.random()
-            if bucket in ("he", "ru") and p_mode < 0.42:
-                src = pitch_shift_resample(src, float(local_rng.uniform(-6.5, -2.5)))
-            elif p_mode < 0.22:
-                src = pitch_shift_resample(src, float(local_rng.uniform(2.5, 5.5)))
-            elif p_mode < 0.50:
-                src = pitch_shift_resample(src, float(local_rng.uniform(-3.0, 2.5)))
+            if p_mode < 0.18:
+                src = pitch_shift_resample(src, float(local_rng.uniform(2.0, 4.5)))
+            elif p_mode < 0.45:
+                src = pitch_shift_resample(src, float(local_rng.uniform(-3.5, 2.0)))
             if local_rng.random() < 0.55:
-                src = speed_warp(src, float(local_rng.uniform(0.86, 1.16)))
+                src = speed_warp(src, float(local_rng.uniform(0.86, 1.18)))
         else:
             if local_rng.random() < 0.25:
                 src = speed_warp(src, float(local_rng.uniform(0.92, 1.08)))
 
         trimmed, speech_end = trim_silence(src, pad_samples=480)
-        # Keep phrase <= 1.55 s so leading + trailing context fits in 2.4 s
-        max_len = int(SAMPLE_RATE * 1.55)
+        # Keep phrase <= 1.48 s so leading + trailing 14-step plateau fits cleanly in 2.70 s
+        max_len = int(SAMPLE_RATE * 1.48)
         if len(trimmed) > max_len:
             trimmed = trimmed[:max_len]
             speech_end = min(speech_end, max_len)
 
         trimmed = apply_room_and_eq(trimmed, local_rng)
-        # Normalize phrase RMS to realistic distance (-24 dBFS .. -6 dBFS)
+        # Normalize phrase RMS to realistic mic distance (-28 dBFS .. -7 dBFS before AGC2)
         rms = math.sqrt(float(np.mean(trimmed ** 2)) + 1e-9)
-        target_rms = 10.0 ** (float(local_rng.uniform(-24.0, -7.0)) / 20.0)
+        target_rms = 10.0 ** (float(local_rng.uniform(-28.0, -7.0)) / 20.0)
         trimmed = np.clip(trimmed * (target_rms / rms), -0.95, 0.95)
 
-        # Embed inside 2.4s buffer with random offset (0.35s .. 1.35s)
+        # Embed inside 2.7s buffer with random offset leaving >= 0.55s trailing plateau
         min_off = int(SAMPLE_RATE * 0.35)
-        max_off = max(min_off + 160, clip_samples - len(trimmed) - int(SAMPLE_RATE * 0.35))
+        max_off = max(min_off + 160, clip_samples - len(trimmed) - int(SAMPLE_RATE * 0.55))
         offset = int(local_rng.integers(min_off, max_off))
         buf = np.zeros(clip_samples, dtype=np.float32)
         buf[offset : offset + len(trimmed)] = trimmed
 
         # Optionally prepend distant unrelated speech well BEFORE the wake phrase (models mid-conversation wake!)
-        if local_rng.random() < 0.25 and offset > int(SAMPLE_RATE * 0.55):
+        if local_rng.random() < 0.22 and offset > int(SAMPLE_RATE * 0.55):
             pre = neg_pool[int(local_rng.integers(0, len(neg_pool)))]
             pre_len = min(len(pre), offset - int(SAMPLE_RATE * 0.15))
             if pre_len > 1600:
@@ -879,25 +1187,43 @@ def build_feature_dataset(
                     pre_seg * (target_rms * float(local_rng.uniform(0.3, 0.8)) / p_rms)
                 )
 
-        # Background noise / alarm bell mixing (for Snooze, mix alarm bell heavily at 0..+18 dB SNR!)
-        if local_rng.random() < 0.85:
-            prefer_bell = target == "snooze"
-            bg = make_bg(clip_samples / SAMPLE_RATE, local_rng, prefer_bell=prefer_bell)
-            snr = float(local_rng.uniform(2.0, 26.0)) if not prefer_bell else float(local_rng.uniform(0.0, 22.0))
-            buf = mix_at_snr(buf, bg[:clip_samples], snr)
+        # Mix realistic ambient/room/kitchen/ultrasonic floor (82% noisy/AGC2 with 1.2s PCAN-settled
+        # pre-roll, 18% true digital-silence clean with 1.2s zero pre-roll) so BOTH clean studio/sim
+        # clips AND continuous PCAN-settled AGC2-pumped hardware streams hit >=95% recall!
+        prefer_bell = target == "snooze"
+        u_bg = local_rng.random()
+        full_len = preroll_samples + clip_samples
+        full_buf = np.zeros(full_len, dtype=np.float32)
+        full_buf[preroll_samples:] = buf
+        if u_bg < 0.82:
+            bg = make_bg(full_len / SAMPLE_RATE, local_rng, prefer_bell=prefer_bell, room_only=(local_rng.random() < 0.45))[:full_len]
+            snr = float(local_rng.uniform(3.0, 26.0)) if not prefer_bell else float(local_rng.uniform(0.0, 22.0))
+            fg_rms = math.sqrt(float(np.mean(buf ** 2)) + 1e-9)
+            bg_rms = math.sqrt(float(np.mean(bg ** 2)) + 1e-9)
+            if bg_rms >= 1e-6 and fg_rms >= 1e-6:
+                target_bg_rms = fg_rms / (10.0 ** (snr / 20.0))
+                full_buf = np.clip(full_buf + bg * (target_bg_rms / bg_rms), -0.98, 0.98).astype(np.float32)
+            full_buf = maybe_agc2(full_buf, local_rng, prob=0.65)
+            use_preroll = local_rng.random() < 0.75
+        else:
+            # True digital-silence clean utterance (matches clean near-field & simulator fixtures!)
+            use_preroll = True
 
-        feats = extract_mww_features(buf)[:clip_frames]
+        if use_preroll:
+            feats = extract_mww_features(full_buf)[preroll_frames : preroll_frames + clip_frames]
+        else:
+            feats = extract_mww_features(full_buf[preroll_samples:])[:clip_frames]
         if len(feats) < clip_frames:
             feats = np.pad(feats, ((0, clip_frames - len(feats)), (0, 0)))
 
         # Compute exact step index of acoustic end of phrase
         end_frame = (offset + speech_end) // STEP_SAMPLES
-        end_step = int(np.clip(end_frame // STRIDE, 6, n_steps - 6))
+        end_step = int(np.clip(end_frame // STRIDE, 8, n_steps - 14))
         labels = np.zeros(n_steps, dtype=np.float32)
         mask = np.ones(n_steps, dtype=np.float32)
-        # Positive window: 8 consecutive steps (~240 ms) right after phrase completion -> satisfies window=5 cleanly!
+        # Positive window: 14 consecutive steps (~420 ms) right after phrase completion -> satisfies window=10 cleanly!
         p_lo = max(0, end_step - 2)
-        p_hi = min(n_steps, end_step + 6)
+        p_hi = min(n_steps, end_step + 12)
         labels[p_lo:p_hi] = 1.0
         # Transition don't-care zones so boundaries stay sharp without confusing gradients
         mask[max(0, p_lo - 6) : p_lo] = 0.0
@@ -907,9 +1233,8 @@ def build_feature_dataset(
     def synthesize_negative(neg_pool: list[np.ndarray], local_rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         mode = local_rng.random()
         buf = np.zeros(clip_samples, dtype=np.float32)
-        if mode < 0.42:
-            # Isolated negative utterance embedded at the EXACT same `[0.35s..1.35s]` silence-speech-silence
-            # envelope as positives (50% dead-clean, 50% noisy) to prevent silence->onset shortcuts!
+        if mode < 0.28:
+            # Isolated negative utterance embedded in realistic AGC2-pumped room floor
             src = neg_pool[int(local_rng.integers(0, len(neg_pool)))]
             if local_rng.random() < 0.35:
                 src = pitch_shift_resample(src, float(local_rng.uniform(-5.5, 5.5)))
@@ -920,17 +1245,18 @@ def build_feature_dataset(
             src = src[:max_len]
             src = apply_room_and_eq(src, local_rng)
             rms = math.sqrt(float(np.mean(src ** 2)) + 1e-9)
-            t_rms = 10.0 ** (float(local_rng.uniform(-24.0, -6.0)) / 20.0)
+            t_rms = 10.0 ** (float(local_rng.uniform(-28.0, -6.0)) / 20.0)
             src = np.clip(src * (t_rms / rms), -0.95, 0.95)
             min_off = int(SAMPLE_RATE * 0.35)
             max_off = max(min_off + 160, clip_samples - len(src) - int(SAMPLE_RATE * 0.25))
             offset = int(local_rng.integers(min_off, max_off))
             buf[offset : offset + len(src)] = src
-            if local_rng.random() < 0.50:
+            if local_rng.random() < 0.80:
                 bg = make_bg(clip_samples / SAMPLE_RATE, local_rng, prefer_bell=(target == "snooze"))
-                buf = mix_at_snr(buf, bg[:clip_samples], float(local_rng.uniform(2.0, 26.0)))
-        elif mode < 0.78:
-            # Continuous 2-utterance hard-negative speech / phonetic-neighbor / babble stream
+                buf = mix_at_snr(buf, bg[:clip_samples], float(local_rng.uniform(2.0, 28.0)))
+            buf = maybe_agc2(buf, local_rng, prob=0.65)
+        elif mode < 0.52:
+            # Continuous 2-3 utterance hard-negative speech / phonetic-neighbor / babble stream + AGC2
             cursor = int(local_rng.integers(0, int(SAMPLE_RATE * 0.40)))
             for _ in range(int(local_rng.integers(2, 4))):
                 src = neg_pool[int(local_rng.integers(0, len(neg_pool)))]
@@ -941,7 +1267,7 @@ def build_feature_dataset(
                 src, _ = trim_silence(src, pad_samples=320)
                 src = apply_room_and_eq(src, local_rng)
                 rms = math.sqrt(float(np.mean(src ** 2)) + 1e-9)
-                t_rms = 10.0 ** (float(local_rng.uniform(-26.0, -6.0)) / 20.0)
+                t_rms = 10.0 ** (float(local_rng.uniform(-28.0, -6.0)) / 20.0)
                 src = np.clip(src * (t_rms / rms), -0.95, 0.95)
                 avail = clip_samples - cursor
                 if avail < 1600:
@@ -949,20 +1275,52 @@ def build_feature_dataset(
                 seg = src[:avail]
                 buf[cursor : cursor + len(seg)] += seg
                 cursor += len(seg) + int(local_rng.integers(800, 4800))
-            if local_rng.random() < 0.55:
+            if local_rng.random() < 0.75:
                 bg = make_bg(clip_samples / SAMPLE_RATE, local_rng, prefer_bell=(target == "snooze"))
-                buf = mix_at_snr(buf, bg[:clip_samples], float(local_rng.uniform(0.0, 24.0)))
-        elif mode < 0.96:
-            # Pure kitchen noise / alarm bell / baby coo / music
+                buf = mix_at_snr(buf, bg[:clip_samples], float(local_rng.uniform(0.0, 26.0)))
+            buf = maybe_agc2(buf, local_rng, prob=0.65)
+        elif mode < 0.86:
+            # Heavy AGC2-pumped room/office/kitchen/ultrasonic/transient/modulated-hiss torture clips (-45..-12 dBFS)!
             prefer_bell = target == "snooze"
             buf = make_bg(clip_samples / SAMPLE_RATE, local_rng, prefer_bell=prefer_bell)[:clip_samples]
-            gain = float(local_rng.uniform(0.15, 1.0))
-            buf = np.clip(buf * gain, -0.95, 0.95)
+            # Mix a second layer 45% of the time (e.g. HVAC hum + keyboard clicks or ultrasonic + chair creak)
+            if local_rng.random() < 0.45:
+                bg2 = make_bg(clip_samples / SAMPLE_RATE, local_rng, room_only=True)[:clip_samples]
+                buf = np.clip(buf + bg2 * float(local_rng.uniform(0.2, 0.8)), -0.95, 0.95)
+            rms = math.sqrt(float(np.mean(buf ** 2)) + 1e-9)
+            t_rms = 10.0 ** (float(local_rng.uniform(-45.0, -12.0)) / 20.0)
+            buf = np.clip(buf * (t_rms / rms), -0.95, 0.95).astype(np.float32)
+            buf = maybe_agc2(buf, local_rng, prob=0.75)
+        elif mode < 0.96:
+            # Settled room floor followed by sudden transient burst (keyboard/creak/cough/dishes/burst) + AGC2!
+            floor = make_bg(clip_samples / SAMPLE_RATE, local_rng, room_only=True)[:clip_samples]
+            f_rms = math.sqrt(float(np.mean(floor ** 2)) + 1e-9)
+            floor_target = 10.0 ** (float(local_rng.uniform(-52.0, -34.0)) / 20.0)
+            buf = (floor * (floor_target / f_rms)).astype(np.float32)
+            burst_kind = str(local_rng.choice(["keyboard_mouse", "chair_creak", "cough_throat", "footsteps_thuds", "cloth_rustle", "dishes", "broadband_bursts"]))
+            burst = synth_noise_clip(burst_kind, float(local_rng.uniform(0.4, 1.2)), local_rng)
+            pos = int(local_rng.integers(int(SAMPLE_RATE * 0.7), max(int(SAMPLE_RATE * 0.8), clip_samples - len(burst))))
+            seg = burst[: clip_samples - pos]
+            buf[pos : pos + len(seg)] += seg * float(local_rng.uniform(0.15, 0.85))
+            buf = np.clip(buf, -0.95, 0.95).astype(np.float32)
+            buf = maybe_agc2(buf, local_rng, prob=0.85)
         else:
-            # Near silence / mic self-noise
-            buf = (local_rng.standard_normal(clip_samples).astype(np.float32)) * float(local_rng.uniform(1e-5, 3e-3))
+            # Near silence / mic self-noise (+ occasional AGC2 boost on ultra-low hiss)
+            buf = (local_rng.standard_normal(clip_samples).astype(np.float32)) * float(local_rng.uniform(1e-5, 4e-3))
+            buf = maybe_agc2(buf, local_rng, prob=0.50)
 
-        feats = extract_mww_features(buf)[:clip_frames]
+        # Extract features with 1.2s PCAN-settling pre-roll 75% of the time (symmetric with positives!)
+        if local_rng.random() < 0.75:
+            lead_n = preroll_samples
+            if mode < 0.28 and local_rng.random() < 0.30:
+                # Digital-silence pre-roll matching clean isolated positives
+                lead_sig = np.zeros(lead_n, dtype=np.float32)
+            else:
+                # Continuity pre-roll from the tail of the noise/room buffer
+                lead_sig = np.resize(buf[: min(len(buf), lead_n)], lead_n).astype(np.float32)
+            feats = extract_mww_features(np.concatenate([lead_sig, buf]))[preroll_frames : preroll_frames + clip_frames]
+        else:
+            feats = extract_mww_features(buf)[:clip_frames]
         if len(feats) < clip_frames:
             feats = np.pad(feats, ((0, clip_frames - len(feats)), (0, 0)))
         labels = np.zeros(n_steps, dtype=np.float32)
@@ -1019,52 +1377,75 @@ def build_feature_dataset(
     neg_out_dir.mkdir(parents=True, exist_ok=True)
     eval_rng = np.random.default_rng(seed + 999_999)
 
-    # Emit every unseen eval voice at 3 conditions: clean (0.5m), room RIR +16 dB (2m), room RIR +9 dB (3m / alarm bell for Snooze)
+    # Emit every unseen eval voice at 4 conditions: clean (0.5m), room RIR +16 dB (2m),
+    # room RIR +9 dB (3m / alarm bell for Snooze), and AGC2-pumped room (2m RIR + quiet room hiss -> AGC2).
     eval_files = sorted((wav_root / "pos" / target / "eval").glob("*.wav"))
     pos_count = 0
     for ef in eval_files:
         raw = _load_wav(ef)
         trimmed, _ = trim_silence(raw, pad_samples=640)
-        for cond, do_rir, snr in [("clean", False, None), ("room16db", True, 16.0), ("far9db", True, 9.0)]:
+        for cond, do_rir, snr, do_agc2 in [
+            ("clean", False, None, False),
+            ("room16db", True, 16.0, False),
+            ("far9db", True, 9.0, False),
+            ("agc2room", True, 18.0, True),
+        ]:
             sig = trimmed.copy()
             if do_rir:
                 sig = apply_room_and_eq(sig, eval_rng)
             rms = math.sqrt(float(np.mean(sig ** 2)) + 1e-9)
-            t_rms = 10.0 ** ((-12.0 if not do_rir else -17.0) / 20.0)
+            t_rms = 10.0 ** ((-12.0 if not do_rir else -20.0) / 20.0)
             sig = np.clip(sig * (t_rms / rms), -0.95, 0.95)
-            # Pad with 1.2s leading silence (clears 1.0s startup cooloff!) + 0.8s trailing silence
+            # Pad with 1.2s leading silence (clears 1.0s startup cooloff!) + 0.9s trailing context
             lead = np.zeros(int(SAMPLE_RATE * 1.2), dtype=np.float32)
-            trail = np.zeros(int(SAMPLE_RATE * 0.8), dtype=np.float32)
+            trail = np.zeros(int(SAMPLE_RATE * 0.9), dtype=np.float32)
             clip = np.concatenate([lead, sig, trail])
             if snr is not None:
-                bg = make_bg(len(clip) / SAMPLE_RATE, eval_rng, prefer_bell=(target == "snooze"))
+                bg = make_bg(len(clip) / SAMPLE_RATE, eval_rng, prefer_bell=(target == "snooze"), room_only=do_agc2)
                 clip = mix_at_snr(clip, bg[: len(clip)], snr)
+            if do_agc2:
+                clip = apply_agc2_pump(clip, target_dbfs=-18.0, max_gain_db=40.0)
             _save_wav(pos_out_dir / f"{ef.stem}_{cond}.wav", clip)
             pos_count += 1
 
-    # Build multi-minute continuous held-out hard-negative WAVs (EN, HE, RU, babble, kitchen, alarm bells)
-    neg_streams: dict[str, list[np.ndarray]] = {
-        "en_neighbors_and_chatter": load_dir_wavs(wav_root / "neg_en" / "eval"),
-        "he_chatter_and_neighbors": load_dir_wavs(wav_root / "neg_he" / "eval"),
-        "ru_chatter_and_neighbors": load_dir_wavs(wav_root / "neg_ru" / "eval"),
-        "baby_coos_and_babbles": load_dir_wavs(wav_root / "neg_babble" / "eval")
-        + [synth_noise_clip("baby_coo", 2.5, eval_rng) for _ in range(8)],
-        "cross_phrase": load_dir_wavs(wav_root / "pos" / other_target / "eval"),
-        "kitchen_water_dishes_music_bells": [
-            synth_noise_clip(k, 8.0, eval_rng)
-            for k in ("water", "fan", "dishes", "alarm_bell", "alarm_bell", "music", "room")
-        ],
+    # Build multi-minute continuous held-out hard-negative WAVs (EN, HE, RU, babble, kitchen, AGC2 room torture)
+    neg_streams: dict[str, tuple[list[np.ndarray], bool]] = {
+        "en_neighbors_and_chatter": (load_dir_wavs(wav_root / "neg_en" / "eval"), True),
+        "he_chatter_and_neighbors": (load_dir_wavs(wav_root / "neg_he" / "eval"), True),
+        "ru_chatter_and_neighbors": (load_dir_wavs(wav_root / "neg_ru" / "eval"), True),
+        "baby_coos_and_babbles": (
+            load_dir_wavs(wav_root / "neg_babble" / "eval")
+            + [synth_noise_clip("baby_coo", 2.5, eval_rng) for _ in range(8)],
+            True,
+        ),
+        "cross_phrase": (load_dir_wavs(wav_root / "pos" / other_target / "eval"), True),
+        "kitchen_water_dishes_music_bells": (
+            [synth_noise_clip(k, 10.0, eval_rng) for k in ("water", "fan", "dishes", "alarm_bell", "alarm_bell", "music", "hvac_fridge")],
+            False,
+        ),
+        "agc2_office_room_torture": (
+            [
+                synth_noise_clip(k, 15.0, eval_rng)
+                for k in (
+                    "room_pink", "room_brown", "hvac_fridge", "ultrasonic_alias",
+                    "keyboard_mouse", "chair_creak", "cough_throat", "footsteps_thuds",
+                    "cloth_rustle", "modulated_hiss", "broadband_bursts",
+                )
+            ],
+            False,
+        ),
     }
     neg_total_s = 0.0
-    for name, segs in neg_streams.items():
+    for name, (segs, is_speech) in neg_streams.items():
         if not segs:
             continue
-        parts = [np.zeros(int(SAMPLE_RATE * 1.2), dtype=np.float32)]
+        parts = [synth_noise_clip("room_pink", 1.2, eval_rng) * 0.1]
         for seg in segs:
-            s = apply_room_and_eq(seg, eval_rng) if name != "kitchen_water_dishes_music_bells" else seg
+            s = apply_room_and_eq(seg, eval_rng) if is_speech else seg
             parts.append(s)
-            parts.append(np.zeros(int(SAMPLE_RATE * 0.25), dtype=np.float32))
+            parts.append(synth_noise_clip("room_pink", 0.35, eval_rng) * 0.1)
         stream = np.concatenate(parts)
+        stream = apply_agc2_pump(stream, target_dbfs=-18.0, max_gain_db=40.0)
         _save_wav(neg_out_dir / f"neg_{name}.wav", stream)
         neg_total_s += len(stream) / SAMPLE_RATE
     print(f"[corpus:{target}] Held-out Rust eval WAVs: {pos_count} positives, {neg_total_s:.1f}s hard negatives in {eval_wav_dir}", flush=True)
@@ -1077,8 +1458,9 @@ def build_feature_dataset(
 
 
 def build_training_only_continuous_negative_features(corpus_dir: Path, target: str, seed: int) -> list[np.ndarray]:
-    """Build long continuous PCAN-settled negative feature streams strictly from TRAIN-only audio
-    (zero overlap with eval voices/phrases) for online hard-negative mining."""
+    """Build ~25 minutes of long continuous PCAN-settled AGC2-pumped negative feature streams
+    strictly from TRAIN-only audio (zero overlap with eval voices/phrases) for multi-round
+    online hard-negative peak mining."""
     rng = np.random.default_rng(seed + 77_777)
     wav_root = corpus_dir / "wavs"
     other_target = "snooze" if target == "hey_quack" else "hey_quack"
@@ -1086,40 +1468,103 @@ def build_training_only_continuous_negative_features(corpus_dir: Path, target: s
     def load_wavs(p: Path) -> list[np.ndarray]:
         return [_load_wav(f) for f in sorted(p.glob("*.wav"))] if p.is_dir() else []
 
-    groups: list[tuple[str, list[np.ndarray], bool]] = [
-        ("en_train", load_wavs(wav_root / "neg_en" / "train"), True),
-        ("he_train", load_wavs(wav_root / "neg_he" / "train"), True),
-        ("ru_train", load_wavs(wav_root / "neg_ru" / "train"), True),
-        ("babble_train", load_wavs(wav_root / "neg_babble" / "train") + [synth_noise_clip("baby_coo", 2.5, rng) for _ in range(12)], True),
-        ("cross_train", load_wavs(wav_root / "pos" / other_target / "train"), True),
-        ("kitchen_train", [
-            synth_noise_clip(k, 10.0, rng)
-            for k in ("water", "fan", "dishes", "alarm_bell", "alarm_bell", "music", "music", "room", "dishes", "water")
-        ], False),
+    speech_groups: list[tuple[str, list[np.ndarray]]] = [
+        ("en_train", load_wavs(wav_root / "neg_en" / "train")),
+        ("he_train", load_wavs(wav_root / "neg_he" / "train")),
+        ("ru_train", load_wavs(wav_root / "neg_ru" / "train")),
+        ("babble_train", load_wavs(wav_root / "neg_babble" / "train") + [synth_noise_clip("baby_coo", 2.5, rng) for _ in range(12)]),
+        ("cross_train", load_wavs(wav_root / "pos" / other_target / "train")),
     ]
     streams: list[np.ndarray] = []
-    for _name, segs, is_speech in groups:
+    for _name, segs in speech_groups:
         if not segs:
             continue
         order = rng.permutation(len(segs))
-        parts = [np.zeros(int(SAMPLE_RATE * 1.2), dtype=np.float32)]
+        # Chunk ALL train speech clips into ~140s continuous AGC2 streams so no phonetic
+        # near-neighbor is truncated out of Stage-B hard-negative peak mining!
+        chunks: list[list[np.ndarray]] = []
+        parts: list[np.ndarray] = [synth_noise_clip("room_pink", 1.8, rng) * 0.05]
         total_s = 0.0
         for idx in order:
             s = segs[int(idx)]
-            if is_speech:
-                if rng.random() < 0.30:
-                    s = pitch_shift_resample(s, float(rng.uniform(-4.0, 4.0)))
-                if rng.random() < 0.65:
-                    s = apply_room_and_eq(s, rng)
+            if rng.random() < 0.30:
+                s = pitch_shift_resample(s, float(rng.uniform(-3.5, 4.0)))
+            if rng.random() < 0.65:
+                s = apply_room_and_eq(s, rng)
+            rms = math.sqrt(float(np.mean(s ** 2)) + 1e-9)
+            s = s * (10.0 ** (float(rng.uniform(-28.0, -14.0)) / 20.0) / rms)
             parts.append(s)
-            parts.append(np.zeros(int(SAMPLE_RATE * float(rng.uniform(0.15, 0.55))), dtype=np.float32))
-            total_s += len(s) / SAMPLE_RATE + 0.3
-            if total_s >= 95.0:
+            # Realistic 0.8..2.6s quiet-room pause so AGC2 pumps up between phonetic neighbors!
+            gap_s = float(rng.uniform(0.80, 2.60))
+            parts.append(synth_noise_clip("room_pink", gap_s, rng) * 0.04)
+            total_s += len(s) / SAMPLE_RATE + gap_s
+            if total_s >= 140.0:
+                chunks.append(parts)
+                parts = [synth_noise_clip("room_pink", 1.8, rng) * 0.05]
+                total_s = 0.0
+        if total_s > 4.0:
+            chunks.append(parts)
+        for ci, chunk_parts in enumerate(chunks):
+            audio = np.concatenate(chunk_parts)
+            target_db = -18.0 if (ci % 2 == 0) else -24.0
+            pumped = apply_agc2_pump(audio, target_dbfs=target_db, max_gain_db=44.0)
+            feats = extract_mww_features(pumped)
+            if len(feats) >= 270:
+                streams.append(np.clip(np.round(feats * (255.0 / FEATURE_SCALE_MAX)), 0, 255).astype(np.uint8))
+
+    # Dedicated continuous PCAN-settled AGC2-pumped non-speech room/office/kitchen/ultrasonic torture streams
+    # balanced ~50/50 against speech streams so Stage-B mining never starves acoustic room patterns!
+    acoustic_recipes = [
+        ("quiet_room_hvac_ultrasonic", ["room_pink", "room_brown", "room_white", "hvac_fridge", "ultrasonic_alias"]),
+        ("office_keyboard_creaks_a", ["keyboard_mouse", "chair_creak", "room_pink", "cloth_rustle", "keyboard_mouse"]),
+        ("office_keyboard_creaks_b", ["chair_creak", "keyboard_mouse", "ultrasonic_alias", "keyboard_mouse", "room_brown"]),
+        ("kitchen_dishes_water_bells", ["hvac_fridge", "dishes", "water", "alarm_bell", "fan", "dishes"]),
+        ("coughs_footsteps_rustles_a", ["cough_throat", "footsteps_thuds", "cloth_rustle", "music", "cough_throat"]),
+        ("coughs_footsteps_rustles_b", ["footsteps_thuds", "cough_throat", "chair_creak", "cloth_rustle", "cough_throat"]),
+        ("modulated_hiss_bursts_a", ["swept_hiss_and_bursts", "swept_hiss_and_bursts", "broadband_bursts", "swept_hiss_and_bursts", "modulated_hiss"]),
+        ("modulated_hiss_bursts_b", ["swept_hiss_and_bursts", "modulated_hiss", "swept_hiss_and_bursts", "broadband_bursts", "swept_hiss_and_bursts"]),
+        ("modulated_hiss_bursts_c", ["modulated_hiss", "broadband_bursts", "swept_hiss_and_bursts", "modulated_hiss", "broadband_bursts"]),
+        ("modulated_hiss_bursts_d", ["swept_hiss_and_bursts", "cough_throat", "broadband_bursts", "keyboard_mouse", "swept_hiss_and_bursts"]),
+    ]
+    for _rname, kinds in acoustic_recipes:
+        segs = []
+        for _rep in range(3):
+            for k in kinds:
+                segs.append(synth_noise_clip(k, 10.0, rng))
+        raw = np.concatenate(segs)
+        # Realistic quiet-room floor (-55..-36 dBFS) + bursts so AGC2 pumps hard between events!
+        for target_db, max_g, init_g in [(-28.0, 14.0, 8.0), (-22.0, 38.0, 15.0), (-16.0, 46.0, 18.0)]:
+            scaled = raw * (0.25 if target_db <= -26.0 else 0.35)
+            pumped = apply_agc2_pump(scaled, target_dbfs=target_db, max_gain_db=max_g, initial_gain_db=init_g)
+            feats = extract_mww_features(pumped)
+            if len(feats) >= 270:
+                streams.append(np.clip(np.round(feats * (255.0 / FEATURE_SCALE_MAX)), 0, 255).astype(np.uint8))
+
+    # Dedicated high-density quiet-floor (-52 dBFS) phonetic-neighbor AGC2 pumping stream (single short
+    # near-neighbor words spaced 1.5..3.5s apart so AGC2 pumps to max gain right before each word!)
+    short_negs = [s for s in load_wavs(wav_root / "neg_en" / "train") if len(s) <= int(SAMPLE_RATE * 1.4)]
+    short_negs += [s for s in load_wavs(wav_root / "neg_he" / "train") if len(s) <= int(SAMPLE_RATE * 1.6)]
+    short_negs += [s for s in load_wavs(wav_root / "neg_ru" / "train") if len(s) <= int(SAMPLE_RATE * 1.6)]
+    if short_negs:
+        order = rng.permutation(len(short_negs))
+        parts = [synth_noise_clip("room_pink", 2.0, rng) * 0.03]
+        total_s = 0.0
+        for idx in order:
+            s = short_negs[int(idx)]
+            rms = math.sqrt(float(np.mean(s ** 2)) + 1e-9)
+            s = s * (10.0 ** (float(rng.uniform(-28.0, -14.0)) / 20.0) / rms)
+            parts.append(s)
+            gap_s = float(rng.uniform(1.2, 3.2))
+            parts.append(synth_noise_clip("room_pink", gap_s, rng) * 0.03)
+            total_s += len(s) / SAMPLE_RATE + gap_s
+            if total_s >= 220.0:
                 break
         audio = np.concatenate(parts)
-        feats = extract_mww_features(audio)
-        if len(feats) >= 240:
-            streams.append(np.clip(np.round(feats * (255.0 / FEATURE_SCALE_MAX)), 0, 255).astype(np.uint8))
+        for target_db, max_g in [(-26.0, 14.0), (-18.0, 44.0)]:
+            pumped = apply_agc2_pump(audio, target_dbfs=target_db, max_gain_db=max_g, initial_gain_db=15.0)
+            feats = extract_mww_features(pumped)
+            if len(feats) >= 270:
+                streams.append(np.clip(np.round(feats * (255.0 / FEATURE_SCALE_MAX)), 0, 255).astype(np.uint8))
     return streams
 
 
@@ -1131,6 +1576,8 @@ def train_pytorch(
     lr: float,
     seed: int,
     mine_streams_npz: Path | None = None,
+    window_size: int = 10,
+    pos_weight: float = 5.4,
 ) -> None:
     import torch
     import torch.nn as nn
@@ -1140,7 +1587,7 @@ def train_pytorch(
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[train] PyTorch {torch.__version__} on {device} (dataset={dataset_npz.name}, epochs={epochs})", flush=True)
+    print(f"[train] PyTorch {torch.__version__} on {device} (dataset={dataset_npz.name}, epochs={epochs}, window={window_size})", flush=True)
 
     data = np.load(dataset_npz)
     tr_x = torch.from_numpy(data["tr_x"])  # [N, 240, 40] uint8
@@ -1178,9 +1625,9 @@ def train_pytorch(
             self.pw3 = nn.Conv1d(c2, c3, kernel_size=1, bias=True)
             self.bn_pw3 = nn.BatchNorm1d(c3)
 
-            self.drop2 = nn.Dropout1d(0.08)
-            self.drop3 = nn.Dropout1d(0.08)
-            self.drop = nn.Dropout(0.20)
+            self.drop2 = nn.Dropout1d(0.05)
+            self.drop3 = nn.Dropout1d(0.05)
+            self.drop = nn.Dropout(0.15)
             # Temporal head conv1d(kernel=head_steps) is algebraically identical to ring-buffer concat + Flatten + FC!
             self.head = nn.Conv1d(c3, 1, kernel_size=hs, bias=True)
 
@@ -1241,38 +1688,39 @@ def train_pytorch(
         bce = F.binary_cross_entropy_with_logits(logits, y_smooth, reduction="none")
         pt = torch.where(y > 0.5, probs, 1.0 - probs)
         focal = ((1.0 - pt).clamp(min=1e-4) ** 2.0) * bce
-        pos_w = torch.where(y > 0.5, 6.5, 1.0)
+        pos_w = torch.where(y > 0.5, float(pos_weight), 1.0)
         base_loss = (focal * pos_w * m).sum() / m.sum().clamp(min=1.0)
 
-        # Online Hard-Negative Peak Mining (top-4 negative frames) + exact 5-step sliding-window
-        # suppression on pure-negative clips!
+        # Online Hard-Negative Peak Mining (top-6 negative frames) + exact `window_size`-step
+        # sliding-window suppression on pure-negative clips!
         neg_mask = (y < 0.5) & (m > 0.5)
         neg_logits = logits.masked_fill(~neg_mask, -20.0)
-        topk_neg, _ = torch.topk(neg_logits, k=4, dim=1)
+        topk_neg, _ = torch.topk(neg_logits, k=6, dim=1)
         hard_neg_loss = F.binary_cross_entropy_with_logits(topk_neg, torch.zeros_like(topk_neg))
 
-        # Direct 5-step sliding-window losses (symmetric for positives & negatives — matches ESPHome SlidingWindow!)
-        win5_all = F.avg_pool1d(probs.unsqueeze(1), kernel_size=5, stride=1).squeeze(1)  # [B, S-4]
+        # Direct `window_size`-step sliding-window losses (symmetric for positives & negatives — matches ESPHome SlidingWindow!)
+        win_all = F.avg_pool1d(probs.unsqueeze(1), kernel_size=window_size, stride=1).squeeze(1)
         is_pure_neg = (y.max(dim=1).values < 0.5)
         if is_pure_neg.any():
-            win_neg = win5_all[is_pure_neg]
-            win_neg_pen = ((win_neg - 0.04).clamp(min=0.0) ** 2).max(dim=1).values.mean()
+            win_neg = win_all[is_pure_neg]
+            win_neg_pen = ((win_neg - 0.015).clamp(min=0.0) ** 2).max(dim=1).values.mean()
+            win_neg_topk = torch.topk(win_neg, k=min(6, win_neg.shape[1]), dim=1).values
+            win_neg_pen = win_neg_pen + 0.65 * ((win_neg_topk - 0.015).clamp(min=0.0) ** 2).mean()
         else:
             win_neg_pen = torch.tensor(0.0, device=logits.device)
 
         is_pos_clip = ~is_pure_neg
         if is_pos_clip.any():
-            # Reward peak 5-step sliding window on every positive clip to reach >= 0.96!
-            # Restrict to neighborhood around labeled positive region (where mask==0 or y==1)
+            # Reward peak `window_size`-step sliding window on every positive clip to reach >= 0.97!
             pos_region = (y[is_pos_clip] > 0.5) | (m[is_pos_clip] < 0.5)
-            pos_reg_w = F.max_pool1d(pos_region.float().unsqueeze(1), kernel_size=5, stride=1).squeeze(1) > 0.5
-            win_pos = win5_all[is_pos_clip].masked_fill(~pos_reg_w, 0.0)
+            pos_reg_w = F.max_pool1d(pos_region.float().unsqueeze(1), kernel_size=window_size, stride=1).squeeze(1) > 0.5
+            win_pos = win_all[is_pos_clip].masked_fill(~pos_reg_w, 0.0)
             peak_pos_win = win_pos.max(dim=1).values.clamp(min=1e-4, max=0.9999)
             win_pos_loss = F.binary_cross_entropy(peak_pos_win, torch.full_like(peak_pos_win, 0.985))
         else:
             win_pos_loss = torch.tensor(0.0, device=logits.device)
 
-        return base_loss + 0.65 * hard_neg_loss + 1.5 * win_neg_pen + 0.85 * win_pos_loss
+        return base_loss + 1.35 * hard_neg_loss + 6.2 * win_neg_pen + 1.35 * win_pos_loss
 
     def eval_window_metrics() -> tuple[float, float, float, float]:
         model.eval()
@@ -1281,16 +1729,15 @@ def train_pytorch(
             for i in range(0, len(va_x), 256):
                 xb = va_x[i : i + 256].to(device)
                 all_probs.append(torch.sigmoid(model(xb)).cpu().numpy())
-            probs = np.concatenate(all_probs, axis=0)  # [N_val, 80]
-        # 5-step sliding window mean (exact runtime window=5!)
-        kernel = np.ones(5, dtype=np.float32) / 5.0
+            probs = np.concatenate(all_probs, axis=0)
+        # Exact runtime `window_size`-step sliding window mean!
+        kernel = np.ones(window_size, dtype=np.float32) / float(window_size)
         win_max = np.array([np.convolve(p, kernel, mode="valid").max() for p in probs])
         pos_scores = win_max[va_p == 1]
         neg_scores = win_max[va_p == 0]
         max_neg = float(neg_scores.max())
-        p99_neg = float(np.percentile(neg_scores, 99.0))
-        # Recall at cutoff strictly above max_neg (zero val FPs!)
-        safe_cut = min(0.96, max(0.65, max_neg + 0.05))
+        # Recall at cutoff strictly above max_neg + 0.12 (zero val FPs with strong margin!)
+        safe_cut = min(0.96, max(0.88, max_neg + 0.12))
         recall_zero_fp = float(np.mean(pos_scores > safe_cut))
         recall_at_90 = float(np.mean(pos_scores > 0.90))
         fp_at_90 = int(np.sum(neg_scores > 0.90))
@@ -1348,9 +1795,11 @@ def train_pytorch(
         clip_frames = tr_x.shape[1]
         n_steps = tr_y.shape[1]
 
-        def mine_windows(max_windows: int = 2400, score_floor: float = 0.12) -> torch.Tensor:
+        def mine_windows(max_windows: int = 3200, score_floor: float = 0.05) -> torch.Tensor:
             model.eval()
-            mined: list[tuple[float, np.ndarray]] = []
+            peaks: list[tuple[float, np.ndarray]] = []
+            bg_samples: list[np.ndarray] = []
+            win_kernel = np.ones(window_size, dtype=np.float32) / float(window_size)
             with torch.no_grad():
                 for st in cont_streams:
                     # Run full continuous stream through causal Conv1d in one GPU pass!
@@ -1358,41 +1807,59 @@ def train_pytorch(
                     if seq_len < clip_frames:
                         continue
                     x_f = torch.from_numpy(st[:seq_len]).to(device).float().unsqueeze(0) * (FEATURE_SCALE_MAX / 255.0)
-                    probs = torch.sigmoid(model(x_f))[0].cpu().numpy()  # [seq_len // 3]
-                    win5 = np.convolve(probs, np.ones(5, dtype=np.float32) / 5.0, mode="valid")
-                    # Harvest every peak above score_floor + uniform background samples
+                    probs = torch.sigmoid(model(x_f))[0].cpu().numpy()
+                    win_s = np.convolve(probs, win_kernel, mode="valid")
                     step_idx = 10
-                    while step_idx < len(win5):
-                        if win5[step_idx] >= score_floor:
-                            end_step = step_idx + 4
+                    while step_idx < len(win_s):
+                        if win_s[step_idx] >= score_floor:
+                            end_step = step_idx + window_size - 1
                             end_frame = min(seq_len, (end_step + 12) * STRIDE)
                             start_frame = max(0, end_frame - clip_frames)
                             if end_frame - start_frame == clip_frames:
-                                mined.append((float(win5[step_idx]), st[start_frame:end_frame].copy()))
+                                peaks.append((float(win_s[step_idx]), st[start_frame:end_frame].copy()))
                             step_idx += 12  # 360 ms stride between mined peaks
                         else:
                             step_idx += 1
-                    # Also sample settled background windows uniformly so PCAN-settled streams are always represented
-                    for start_f in range(0, seq_len - clip_frames, clip_frames):
-                        mined.append((0.0, st[start_f : start_f + clip_frames].copy()))
-            mined.sort(key=lambda t: t[0], reverse=True)
-            chosen = [arr for _, arr in mined[:max_windows]]
+                    # Sample settled background windows uniformly (capped so they never drown mined peaks!)
+                    for start_f in range(0, seq_len - clip_frames, clip_frames * 4):
+                        bg_samples.append(st[start_f : start_f + clip_frames].copy())
+            peaks.sort(key=lambda t: t[0], reverse=True)
+            chosen: list[np.ndarray] = []
+            # Oversample true hard peaks (3x for >=0.15, 2x for >=0.05) so mining focuses tightly on failure modes!
+            for sc, arr in peaks[:max_windows]:
+                reps = 3 if sc >= 0.15 else 2
+                for _ in range(reps):
+                    chosen.append(arr)
+            # Keep a compact settled-background anchor (<= 450 windows across speech + acoustic)
+            if bg_samples:
+                step_bg = max(1, len(bg_samples) // 450)
+                chosen.extend(bg_samples[::step_bg][:450])
+            chosen = chosen[:max_windows]
+            peak_s = peaks[0][0] if peaks else 0.0
             print(
-                f"  mined {len(chosen)} continuous TRAIN-only negative windows "
-                f"(peak_score={mined[0][0]:.3f}, >0.50={sum(s > 0.50 for s, _ in mined)})",
+                f"  mined {len(chosen)} windows ({len(peaks)} peaks, peak_win{window_size}={peak_s:.3f}, "
+                f">0.50={sum(s > 0.50 for s, _ in peaks)}, >0.20={sum(s > 0.20 for s, _ in peaks)})",
                 flush=True,
             )
             return torch.from_numpy(np.stack(chosen, axis=0)) if chosen else torch.empty((0, clip_frames, N_FEATURES), dtype=torch.uint8)
 
-        for m_round in range(2):
-            mined_x = mine_windows(max_windows=2600, score_floor=0.10)
+        # 3-round cumulative hard-negative peak mining so earlier hard negatives are never forgotten!
+        accum_mined: list[torch.Tensor] = []
+        round_lrs = [lr * 0.35, lr * 0.20, lr * 0.12]
+        round_epochs = [28, 25, 22]
+        for m_round in range(3):
+            mined_x = mine_windows(max_windows=3200, score_floor=0.05)
             if len(mined_x) == 0:
                 break
-            aug_x = torch.cat([tr_x, mined_x], dim=0)
-            aug_y = torch.cat([tr_y, torch.zeros((len(mined_x), n_steps), dtype=torch.float32)], dim=0)
-            aug_m = torch.cat([tr_m, torch.ones((len(mined_x), n_steps), dtype=torch.float32)], dim=0)
-            ft_epochs = 30
-            ft_opt = torch.optim.AdamW(model.parameters(), lr=lr * (0.35 if m_round == 0 else 0.18), weight_decay=1e-3)
+            accum_mined.append(mined_x)
+            all_mined = torch.cat(accum_mined, dim=0)
+            if len(all_mined) > 6400:
+                all_mined = all_mined[-6400:]
+            aug_x = torch.cat([tr_x, all_mined], dim=0)
+            aug_y = torch.cat([tr_y, torch.zeros((len(all_mined), n_steps), dtype=torch.float32)], dim=0)
+            aug_m = torch.cat([tr_m, torch.ones((len(all_mined), n_steps), dtype=torch.float32)], dim=0)
+            ft_epochs = round_epochs[m_round]
+            ft_opt = torch.optim.AdamW(model.parameters(), lr=round_lrs[m_round], weight_decay=1e-3)
             ft_sched = torch.optim.lr_scheduler.CosineAnnealingLR(ft_opt, T_max=ft_epochs, eta_min=lr * 0.02)
             round_best_score = -1.0
             round_best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1418,7 +1885,7 @@ def train_pytorch(
                 ft_sched.step()
                 if ep % 5 == 0 or ep == ft_epochs:
                     rec_z, rec90, max_neg, fp90 = eval_window_metrics()
-                    score = rec_z + 0.35 * (1.0 - max_neg) - 0.05 * fp90
+                    score = rec_z + 0.60 * (1.0 - max_neg) - 0.15 * fp90
                     if score > round_best_score:
                         round_best_score = score
                         round_best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1487,7 +1954,9 @@ def export_streaming_tflite(
     manifest_out: Path,
     wake_word_phrase: str,
     trained_languages: list[str],
-    sliding_window_size: int = 5,
+    sliding_window_size: int = 10,
+    min_cutoff: float = 0.90,
+    cutoff_override: float | None = None,
 ) -> None:
     import tensorflow as tf
 
@@ -1599,17 +2068,21 @@ def export_streaming_tflite(
 
     tr_x_u8 = data["tr_x"]
     tr_p = data["tr_p"]
-    pos_indices = np.where(tr_p == 1)[0][:18]
-    neg_indices = np.where(tr_p == 0)[0][:18]
+    pos_indices = np.where(tr_p == 1)[0][:24]
+    neg_indices = np.where(tr_p == 0)[0][:24]
     rep_indices = np.concatenate([pos_indices, neg_indices])
 
     def rep_dataset():
-        # Include real positive & negative streams + a single quiet/loud range-covering frame
-        # from actual audio so TFLite quantizes input to scale≈26/255, zp=-128 without out-of-dist spikes!
+        # Include real positive & AGC2-pumped negative streams + exact [0.0, 26.0] range endpoints
+        # so TFLite always quantizes input to scale=26/255, zp=-128 cleanly!
         for idx in rep_indices:
             seq = tr_x_u8[idx].astype(np.float32) * (FEATURE_SCALE_MAX / 255.0)
             for step in range(seq.shape[0] // STRIDE):
                 yield [seq[step * STRIDE : (step + 1) * STRIDE, :][None, :, :]]
+        bounds = np.zeros((1, STRIDE, N_FEATURES), dtype=np.float32)
+        bounds[0, 0, :] = 0.0
+        bounds[0, 1, :] = FEATURE_SCALE_MAX
+        yield [bounds]
 
     conv.representative_dataset = rep_dataset
     tflite_bytes = conv.convert()
@@ -1659,15 +2132,16 @@ def export_streaming_tflite(
     neg_scores = val_win_max[va_p == 0]
     max_neg = float(neg_scores.max())
     p05_pos = float(np.percentile(pos_scores, 5.0))
-    # Pick cutoff strictly above max_neg with strong safety margin, prioritizing >=95% recall with 0 FPs.
-    cutoff = round(float(np.clip(max(max_neg + 0.14, 0.75), 0.72, 0.94)), 2)
-    if cutoff > p05_pos - 0.02 and max_neg + 0.08 < p05_pos:
-        cutoff = round(float(np.clip(0.5 * (max_neg + p05_pos), 0.68, 0.92)), 2)
+    # Enforce strict floor (`min_cutoff`, e.g. 0.90 for hey_quack, 0.88 for snooze) AND >=0.12 margin over max_neg!
+    if cutoff_override is not None:
+        cutoff = round(float(cutoff_override), 2)
+    else:
+        cutoff = round(float(np.clip(max(max_neg + 0.14, min_cutoff), min_cutoff, 0.96)), 2)
     rec = float(np.mean(pos_scores > cutoff))
     fps = int(np.sum(neg_scores > cutoff))
     print(
         f"[export] INT8 val calibration (window={sliding_window_size}): "
-        f"pos_p05={p05_pos:.3f}, max_neg={max_neg:.3f} -> cutoff={cutoff:.2f} "
+        f"pos_p05={p05_pos:.3f}, max_neg={max_neg:.3f}, margin={cutoff - max_neg:+.3f} -> cutoff={cutoff:.2f} "
         f"(val_recall={rec*100:.1f}%, val_fps={fps}/{len(neg_scores)})",
         flush=True,
     )
@@ -1702,10 +2176,10 @@ def main() -> None:
     p_corp.add_argument("--corpus-dir", type=Path, required=True)
     p_corp.add_argument("--target", choices=["hey_quack", "snooze", "all"], default="all")
     p_corp.add_argument("--kokoro-url", default="http://127.0.0.1:8880/v1/audio/speech")
-    p_corp.add_argument("--train-pos", type=int, default=2600)
-    p_corp.add_argument("--train-neg", type=int, default=4200)
-    p_corp.add_argument("--val-pos", type=int, default=240)
-    p_corp.add_argument("--val-neg", type=int, default=360)
+    p_corp.add_argument("--train-pos", type=int, default=3600)
+    p_corp.add_argument("--train-neg", type=int, default=7200)
+    p_corp.add_argument("--val-pos", type=int, default=360)
+    p_corp.add_argument("--val-neg", type=int, default=720)
     p_corp.add_argument("--seed", type=int, default=2026)
 
     p_ms = sub.add_parser("mine-streams", help="Pre-extract continuous TRAIN-only negative streams for Stage-B mining")
@@ -1722,6 +2196,8 @@ def main() -> None:
     p_tr.add_argument("--lr", type=float, default=2.5e-3)
     p_tr.add_argument("--seed", type=int, default=2026)
     p_tr.add_argument("--mine-streams", type=Path, default=None)
+    p_tr.add_argument("--window", type=int, default=10)
+    p_tr.add_argument("--pos-weight", type=float, default=5.4)
 
     p_ex = sub.add_parser("export", help="Export folded weights to streaming INT8 TFLite + v2 manifest")
     p_ex.add_argument("--weights", type=Path, required=True)
@@ -1730,7 +2206,9 @@ def main() -> None:
     p_ex.add_argument("--manifest-out", type=Path, required=True)
     p_ex.add_argument("--phrase", required=True)
     p_ex.add_argument("--languages", nargs="+", default=["en", "he", "ru"])
-    p_ex.add_argument("--window", type=int, default=5)
+    p_ex.add_argument("--window", type=int, default=10)
+    p_ex.add_argument("--min-cutoff", type=float, default=0.90)
+    p_ex.add_argument("--cutoff", type=float, default=None)
 
     args = parser.parse_args()
     repo_root = Path(__file__).resolve().parent.parent
@@ -1752,11 +2230,13 @@ def main() -> None:
         train_pytorch(
             args.dataset, args.weights_out, args.epochs, args.batch_size, args.lr, args.seed,
             mine_streams_npz=args.mine_streams,
+            window_size=args.window,
+            pos_weight=args.pos_weight,
         )
     elif args.cmd == "export":
         export_streaming_tflite(
             args.weights, args.dataset, args.tflite_out, args.manifest_out,
-            args.phrase, args.languages, args.window,
+            args.phrase, args.languages, args.window, args.min_cutoff, args.cutoff,
         )
 
 

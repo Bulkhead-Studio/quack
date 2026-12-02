@@ -11,10 +11,10 @@
   ],
   "version": 2,
   "micro": {
-    "probability_cutoff": 0.76,
+    "probability_cutoff": 0.92,
     "feature_step_size": 10,
-    "sliding_window_size": 5,
-    "tensor_arena_size": 20480,
+    "sliding_window_size": 10,
+    "tensor_arena_size": 24576,
     "minimum_esphome_version": "2024.7.0"
   }
 }

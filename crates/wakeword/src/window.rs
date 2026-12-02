@@ -23,6 +23,8 @@ pub(crate) struct SlidingWindow {
     /// handed out once it falls back without a detection (to tune the cutoff on real speech).
     near_floor: u32,
     peak: u32,
+    /// Highest post-cooloff sliding-window sum observed since creation or `reset()`.
+    peak_sum: u32,
     near: Option<f32>,
 }
 
@@ -41,6 +43,7 @@ impl SlidingWindow {
             ignore: cooloff,
             near_floor: cutoff_u8 * size as u32 * 7 / 10,
             peak: 0,
+            peak_sum: 0,
             near: None,
         }
     }
@@ -66,6 +69,16 @@ impl SlidingWindow {
         (seconds * 1000.0 / (step_ms.max(1) as f64 * stride.max(1) as f64)).floor() as usize
     }
 
+    /// Highest post-cooloff sliding-window mean probability (0..1) since creation or `reset()`.
+    pub fn peak_window_mean(&self) -> f32 {
+        self.peak_sum as f32 / (self.probs.len() as f32 * 255.0)
+    }
+
+    /// Sliding window length in model invocations.
+    pub fn size(&self) -> usize {
+        self.probs.len()
+    }
+
     /// Adds one probability; returns true on a detection.
     pub fn push(&mut self, p: u8) -> bool {
         // As ESPHome: the probability is always stored, the rule is only checked out of cool-off.
@@ -76,6 +89,7 @@ impl SlidingWindow {
             return false;
         }
         let sum: u32 = self.probs.iter().map(|&x| x as u32).sum();
+        self.peak_sum = self.peak_sum.max(sum);
         if sum > self.threshold {
             self.probs.fill(0);
             self.ignore = self.cooloff;
@@ -97,6 +111,7 @@ impl SlidingWindow {
         self.next = 0;
         self.ignore = self.cooloff;
         self.peak = 0;
+        self.peak_sum = 0;
         self.near = None;
     }
 }
