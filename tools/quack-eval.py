@@ -762,7 +762,10 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
     )
     report_path = out_dir / "layer-b-report.json"
     turns_path = out_dir / "turns.json"
-    layer_b_artifacts = [str(p) for p in (report_path, turns_path) if p.is_file()]
+    noisy_kitchen_path = out_dir / "noisy-kitchen-eos.json"
+    layer_b_artifacts = [
+        str(p) for p in (report_path, turns_path, noisy_kitchen_path) if p.is_file()
+    ]
     layer_b_details = _tail_line(combined_b, f"exit {layer_b_res.returncode}")
     if report_path.is_file():
         try:
@@ -779,11 +782,25 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         except (OSError, json.JSONDecodeError):
             pass
 
+    noisy_kitchen_ok = True
+    if noisy_kitchen_path.is_file():
+        try:
+            nk = json.loads(noisy_kitchen_path.read_text(encoding="utf-8"))
+            max_eos = nk.get("max_end_of_speech_ms")
+            nk_pass = bool(nk.get("pass"))
+            if max_eos is not None:
+                layer_b_details = f"{layer_b_details}, noisy_kitchen_eos_ms={max_eos}"
+            if not nk_pass:
+                noisy_kitchen_ok = False
+        except (OSError, json.JSONDecodeError):
+            noisy_kitchen_ok = False
+
+    layer_b_passed = layer_b_res.returncode == 0 and noisy_kitchen_ok
     layer_b_gate = GateResult(
         id="voice-live-closed-loop",
-        status="pass" if layer_b_res.returncode == 0 else "fail",
+        status="pass" if layer_b_passed else "fail",
         duration_ms=layer_b_ms,
-        details=layer_b_details if layer_b_res.returncode == 0 else f"rc={layer_b_res.returncode}: {layer_b_details}",
+        details=layer_b_details if layer_b_passed else f"rc={layer_b_res.returncode}: {layer_b_details}",
         repro_cmd=VOICE_LIVE_REPRO,
         artifacts=layer_b_artifacts,
     )
