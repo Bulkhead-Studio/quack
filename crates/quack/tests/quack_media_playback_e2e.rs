@@ -291,7 +291,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn base_source(id: &str, kind: MusicProviderKind, name: &str, priority: u32) -> MusicSourceConfig {
+fn base_source(id: &str, kind: MusicProviderKind, name: &str, priority: u8) -> MusicSourceConfig {
     MusicSourceConfig {
         id: id.into(),
         kind,
@@ -971,6 +971,37 @@ async fn media_playback_e2e_lrclib_strict_lrc_and_clean_empty_state() {
 fn media_playback_e2e_zero_db_mixbus_audiotap_and_airplay_video_state() {
     // Sync #[test]: Appliance -> QuackApplianceController owns its own Tokio Runtime.
     let mut app = appliance_harness::Appliance::new(false);
+    let mcp_addr = app.controller.start_mcp_http("127.0.0.1:0").unwrap();
+    let mcp = |app: &mut appliance_harness::Appliance, name: &'static str, args: Value| -> Value {
+        use std::io::{Read, Write};
+        let response = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(mcp_addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })
+            .to_string();
+            write!(
+                socket,
+                "POST /mcp HTTP/1.1\r\nHost: {mcp_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).unwrap();
+            serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        });
+        assert!(app.wait(Duration::from_secs(4), |_| response.is_finished()));
+        let res = response.join().unwrap()["result"].clone();
+        assert_eq!(res["isError"], false, "{name}: {res}");
+        res["structuredContent"].clone()
+    };
+
     let focus_res = app.controller.invoke_sync(
         CallerPrincipal::TouchUi,
         "focus.set",
@@ -985,14 +1016,15 @@ fn media_playback_e2e_zero_db_mixbus_audiotap_and_airplay_video_state() {
     assert!(vol_res.ok, "settings.patch failed: {:?}", vol_res.output);
     assert!(app.controller.runtime().ctx.settings.get().volume >= 60);
 
-    app.call(
+    mcp(
+        &mut app,
         "qa.lease",
         json!({ "action": "acquire", "audible": false, "ttl_secs": 120 }),
     );
     for _ in 0..3 {
         app.tick();
     }
-    app.call("qa.audio_tap", json!({ "action": "clear" }));
+    mcp(&mut app, "qa.audio_tap", json!({ "action": "clear" }));
     app.pcm.clear();
 
     let airplay_tmp = TempDir::new().unwrap();
@@ -1073,7 +1105,7 @@ fn media_playback_e2e_zero_db_mixbus_audiotap_and_airplay_video_state() {
     assert!(off_seen, "expected MirrorTransport(None) on video-state=off");
 
     // Assert MixBus rendered real audio frames internally inside AudioTap while hardware output is 0 dB silent.
-    let tap_json = app.call("qa.audio_tap", json!({ "action": "status" }));
+    let tap_json = mcp(&mut app, "qa.audio_tap", json!({ "action": "status" }));
     let tap: TapStats = serde_json::from_value(tap_json.clone())
         .unwrap_or_else(|e| panic!("decode TapStats from {tap_json}: {e}"));
     assert!(tap.silent_gate_active, "qa.lease audible=false must engage silent gate");
@@ -1113,13 +1145,15 @@ fn media_playback_e2e_zero_db_mixbus_audiotap_and_airplay_video_state() {
     assert_eq!(parse_video_state("off"), Some(AirplayEvent::MirrorTransport(None)));
     assert_eq!(parse_video_state("  off  "), Some(AirplayEvent::MirrorTransport(None)));
 
-    let qa_seekable = app.call(
+    let qa_seekable = mcp(
+        &mut app,
         "qa.mirror",
         json!({ "action": "video-state", "state": "1001 34.0 180.0 0.0 180.0 1" }),
     );
     assert_eq!(qa_seekable["seekable"], true);
 
-    let qa_raw = app.call(
+    let qa_raw = mcp(
+        &mut app,
         "qa.mirror",
         json!({ "action": "video-state", "state": "off" }),
     );
@@ -1127,5 +1161,5 @@ fn media_playback_e2e_zero_db_mixbus_audiotap_and_airplay_video_state() {
 
     airplay_music.qa_close_stream();
     airplay_music.shutdown();
-    app.call("qa.lease", json!({ "action": "release" }));
+    mcp(&mut app, "qa.lease", json!({ "action": "release" }));
 }
