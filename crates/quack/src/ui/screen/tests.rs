@@ -1048,7 +1048,7 @@ fn coupled_overlay_and_voice_state_guards() {
     };
 
     // 1. Error -> swipe-up dismiss -> direct Listening transition must clear voice_dismissed.
-    w.set_state("error".into());
+    Screen::set_state(&w, "error");
     assert!(w.get_qa_voice_error_visible());
     let (tree_err, _) = w.qa_ui_tree();
     assert!(find_el(&tree_err, "Voice bar", "Button").is_some());
@@ -1069,7 +1069,7 @@ fn coupled_overlay_and_voice_state_guards() {
     assert!(find_el(&tree_dismissed, "Voice bar", "Button").is_none());
     assert!(!w.get_qa_voice_error_visible());
 
-    w.set_state("listening".into());
+    Screen::set_state(&w, "listening");
     let (tree_listening, _) = w.qa_ui_tree();
     assert!(
         find_el(&tree_listening, "Voice bar", "Button").is_some(),
@@ -1084,14 +1084,14 @@ fn coupled_overlay_and_voice_state_guards() {
     assert_eq!(w.get_dialog(), "new-timer");
     assert!(w.get_voice_thread_open());
 
-    w.set_state("ringing".into());
+    Screen::set_state(&w, "ringing");
     assert!(!w.get_control_open(), "ringing must close control tray");
     assert!(w.get_dialog().is_empty(), "ringing must dismiss open dialog");
     assert!(!w.get_voice_thread_open(), "ringing must close live voice thread");
     assert!(!w.get_qa_control_visible(), "ringing must hide control tray");
 
     // 3. Night mode unmounts Canvas Stage and Sounds Overlay cleanly.
-    w.set_state("home".into());
+    Screen::set_state(&w, "home");
     w.set_night(false);
     w.set_clock_face("minimal".into());
     w.set_quack_canvas_title("Canvas Night Test".into());
