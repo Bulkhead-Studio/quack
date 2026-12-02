@@ -315,6 +315,16 @@ impl Detector {
         self.last_prob as f32 / 255.0
     }
 
+    /// 0..1, the highest post-cooloff sliding-window mean observed since creation or `reset()`.
+    pub fn peak_window_mean(&self) -> f32 {
+        self.rules.window.peak_window_mean()
+    }
+
+    /// Sliding window length in model invocations.
+    pub fn window_size(&self) -> usize {
+        self.rules.window.size()
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
