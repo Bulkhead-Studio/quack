@@ -313,7 +313,7 @@ def run_music_player_checks(client, dispatch, grab, check):
         client.call("qa.wait_for", portrait=False, timeout_ms=4000)
 
 
-def run_volume_hud_checks(client, check, grab, record_clip):
+def run_volume_hud_checks(client, check, grab, record_clip, *, simulator):
     saved = client.call("speaker.volume", action="status")
 
     def volume_turn(utterance, arguments, percent, muted):
@@ -324,6 +324,11 @@ def run_volume_hud_checks(client, check, grab, record_clip):
         )
         response = dict(turn["tool_responses"]).get("device_control")
         expected = {"percent": percent, "level": (percent + 9) // 10, "muted": muted}
+        if simulator:
+            expected["reply_lang"] = "en"
+        elif response and "reply_lang" in response:
+            # A physical device uses its owner's configured spoken languages.
+            response = {k: v for k, v in response.items() if k != "reply_lang"}
         if response != expected:
             raise AssertionError(f"{utterance!r}: expected {expected}, got {response}")
         return client.call("qa.wait_for", volume_shown=True, speaker_volume_percent=percent,
@@ -3713,7 +3718,7 @@ def run_workflows(
                     negative_control=feature_negative_control, verify_history=not unit01,
                 )
 
-                run_volume_hud_checks(client, check, grab, record_clip)
+                run_volume_hud_checks(client, check, grab, record_clip, simulator=not unit01)
 
                 def _portrait_flip_and_tray():
                     client.call("display.orientation_set", mode="portrait")

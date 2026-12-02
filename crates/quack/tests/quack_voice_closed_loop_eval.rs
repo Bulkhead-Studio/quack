@@ -30,7 +30,7 @@ mod appliance_harness;
 #[path = "support/character_fixtures.rs"]
 mod character_fixtures;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -362,12 +362,25 @@ fn verify_closed_loop_structural_metrics(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
+struct ReplyProgress {
+    pending_tools: HashSet<String>,
+    pcm_bytes: usize,
+    completed: bool,
+}
+
+impl ReplyProgress {
+    fn provider_pcm_ms(&self) -> u64 {
+        self.pcm_bytes as u64 * 1000 / (u64::from(LIVE_OUTPUT_RATE_24K) * 2)
+    }
+}
+
+#[derive(Debug, Default)]
 struct SessionMonitor {
     sound_active: AtomicBool,
     pcm_bytes_total: AtomicUsize,
     pcm_bytes_during_sound: AtomicUsize,
     interrupted_count: AtomicUsize,
-    turn_complete_count: AtomicUsize,
+    reply: Mutex<ReplyProgress>,
     audio_chunks_received: AtomicUsize,
     first_audio_at: Mutex<Option<Instant>>,
     last_audio_at: Mutex<Option<Instant>>,
@@ -382,7 +395,7 @@ impl SessionMonitor {
     fn reset_turn(&self) {
         self.pcm_bytes_during_sound.store(0, Ordering::Release);
         self.interrupted_count.store(0, Ordering::Release);
-        self.turn_complete_count.store(0, Ordering::Release);
+        *self.reply.lock().unwrap() = ReplyProgress::default();
         self.audio_chunks_received.store(0, Ordering::Release);
         *self.first_audio_at.lock().unwrap() = None;
         *self.last_audio_at.lock().unwrap() = None;
@@ -417,6 +430,9 @@ impl SessionMonitor {
                 self.output_transcript.lock().unwrap().push_str(delta);
             }
             VoiceEvent::AudioPcm24k(bytes) if !bytes.is_empty() => {
+                let mut reply = self.reply.lock().unwrap();
+                reply.pcm_bytes += bytes.len();
+                reply.completed = false;
                 let now = Instant::now();
                 let mut first = self.first_audio_at.lock().unwrap();
                 if first.is_none() {
@@ -430,6 +446,9 @@ impl SessionMonitor {
                 name,
                 arguments,
             } => {
+                let mut reply = self.reply.lock().unwrap();
+                reply.pending_tools.insert(call_id.clone());
+                reply.completed = false;
                 self.tool_calls.lock().unwrap().push(json!({
                     "id": call_id,
                     "name": name,
@@ -443,8 +462,12 @@ impl SessionMonitor {
                 }
                 self.interrupted_count.fetch_add(1, Ordering::AcqRel);
             }
+            VoiceEvent::ToolCallCancelled(ids) => {
+                self.reply.lock().unwrap().pending_tools.retain(|id| !ids.contains(id));
+            }
             VoiceEvent::TurnComplete => {
-                self.turn_complete_count.fetch_add(1, Ordering::AcqRel);
+                let mut reply = self.reply.lock().unwrap();
+                reply.completed = reply.pcm_bytes > 0 && reply.pending_tools.is_empty();
             }
             VoiceEvent::Error(err) => {
                 self.ws_errors.lock().unwrap().push(err.clone());
@@ -467,10 +490,6 @@ impl SessionMonitor {
 
     fn interrupted_count(&self) -> usize {
         self.interrupted_count.load(Ordering::Acquire)
-    }
-
-    fn turn_complete_count(&self) -> usize {
-        self.turn_complete_count.load(Ordering::Acquire)
     }
 
     fn audio_chunks_received(&self) -> usize {
@@ -546,6 +565,7 @@ impl VoiceSession for ScriptedClosedLoopVoice {
             .lock()
             .unwrap()
             .push((call_id.to_string(), name.to_string(), response));
+        self.monitor.reply.lock().unwrap().pending_tools.remove(call_id);
         Ok(())
     }
 
@@ -569,6 +589,24 @@ impl VoiceSession for ScriptedClosedLoopVoice {
         self.closed.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn capture_waits_for_completion_after_tool_response_and_audio() {
+    let monitor = Arc::new(SessionMonitor::default());
+    let voice = ScriptedClosedLoopVoice::new(Arc::clone(&monitor));
+    monitor.note_event(&VoiceEvent::ToolCall {
+        call_id: "clock".into(), name: "clock_now".into(), arguments: json!({}),
+    });
+    monitor.note_event(&VoiceEvent::TurnComplete);
+    voice.send_tool_response("clock", "clock_now", json!({})).await.unwrap();
+    assert!(!monitor.reply.lock().unwrap().completed);
+    monitor.note_event(&VoiceEvent::AudioPcm24k(vec![0; 960]));
+    assert!(!monitor.reply.lock().unwrap().completed);
+    monitor.note_event(&VoiceEvent::TurnComplete);
+    let reply = monitor.reply.lock().unwrap();
+    assert!(reply.completed);
+    assert_eq!(reply.provider_pcm_ms(), 20);
 }
 
 /// Transparent observer around a real `TungsteniteGeminiLiveSession` for Part B live eval.
@@ -602,7 +640,9 @@ impl VoiceSession for ObservingLiveVoice {
         name: &str,
         response: Value,
     ) -> Result<(), String> {
-        self.inner.send_tool_response(call_id, name, response).await
+        self.inner.send_tool_response(call_id, name, response).await?;
+        self.monitor.reply.lock().unwrap().pending_tools.remove(call_id);
+        Ok(())
     }
 
     async fn interrupt(&self) -> Result<(), String> {
@@ -1140,6 +1180,8 @@ struct ClosedLoopTurnRecord {
     input_transcript: String,
     output_transcript: String,
     ttfa_ms: Option<u64>,
+    #[serde(default)]
+    provider_pcm_ms: Option<u64>,
     premature_turn_complete_before_tool_done: bool,
     non_speech_hallucinated: bool,
     voice_sound_overlap_ms: u32,
@@ -1504,6 +1546,7 @@ fn closed_loop_writes_bakeoff_compatible_turns_json_and_wavs() {
             input_transcript: monitor.input_transcript.lock().unwrap().clone(),
             output_transcript: monitor.output_transcript.lock().unwrap().clone(),
             ttfa_ms: Some(180),
+            provider_pcm_ms: None,
             premature_turn_complete_before_tool_done: false,
             non_speech_hallucinated: false,
             voice_sound_overlap_ms: metrics.voice_sound_overlap_ms,
@@ -1526,6 +1569,7 @@ fn closed_loop_writes_bakeoff_compatible_turns_json_and_wavs() {
             input_transcript: String::new(),
             output_transcript: String::new(),
             ttfa_ms: None,
+            provider_pcm_ms: None,
             premature_turn_complete_before_tool_done: false,
             non_speech_hallucinated: false,
             voice_sound_overlap_ms: 0,
@@ -1891,6 +1935,7 @@ fn run_live_single_turn(
     };
     let wait_start = Instant::now();
     let mut sound_seen = false;
+    let mut quiet_ticks = 0;
     while wait_start.elapsed() < max_wait {
         let tick_t0 = Instant::now();
         app.tick_20ms(&[], Some(monitor));
@@ -1901,16 +1946,18 @@ fn run_live_single_turn(
             sound_seen = true;
         }
         if !is_non_speech {
-            let turn_done = monitor.turn_complete_count() > 0
+            let turn_done = monitor.reply.lock().unwrap().completed
                 && app.snap()["state"] == "listening"
-                && app.active_sound_source.is_none();
+                && app.active_sound_source.is_none()
+                && app.player.tap_snapshot().active_sources == 0
+                && app.recent_speaker_rms_dbfs < -55.0;
             if turn_done && (!expect_sound_pack || sound_seen || wait_start.elapsed() > Duration::from_secs(10)) {
-                // Capture 200 ms quiet tail after completion.
-                for _ in 0..10 {
-                    app.tick_20ms(&[], Some(monitor));
-                    std::thread::sleep(Duration::from_millis(FRAME_MS as u64));
+                quiet_ticks += 1;
+                if quiet_ticks == 10 {
+                    break;
                 }
-                break;
+            } else {
+                quiet_ticks = 0;
             }
         }
         if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
@@ -1918,6 +1965,13 @@ fn run_live_single_turn(
         }
     }
 
+    if !is_non_speech && quiet_ticks < 10 {
+        let reply = monitor.reply.lock().unwrap();
+        return Err(format!(
+            "reply did not settle: provider_pcm_ms={}, turn_complete={}, active_sources={}, quiet_ticks={quiet_ticks}",
+            reply.provider_pcm_ms(), reply.completed, app.player.tap_snapshot().active_sources
+        ));
+    }
     let wav_name = wav_name.to_string();
     let tap_slice = if !is_non_speech && reply_tap_start < app.tap_48k.len() {
         &app.tap_48k[reply_tap_start..]
@@ -1988,6 +2042,7 @@ fn run_live_single_turn(
         input_transcript: monitor.input_transcript.lock().unwrap().trim().to_string(),
         output_transcript,
         ttfa_ms,
+        provider_pcm_ms: Some(monitor.reply.lock().unwrap().provider_pcm_ms()),
         premature_turn_complete_before_tool_done: latest_trace
             .is_some_and(|t| t.premature_turn_complete_count > 0),
         non_speech_hallucinated,
