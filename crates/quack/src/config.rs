@@ -155,8 +155,9 @@ pub struct QuackCfg {
     /// Declarative multi-source Weather providers (`[quack.weather]` + `[[quack.weather.sources]]`).
     #[serde(default)]
     pub weather: quack_agent::WeatherConfig,
-    /// Optional room / Home Assistant area name for this unit (`""` = always speak confirmations;
-    /// non-empty enables chime-only ack for same-room lights/switches/fans/media_players and local volume/brightness/focus).
+    /// Optional room / Home Assistant area name for this unit (`""` = local device volume/brightness/focus
+    /// mutations still chime-only ack; non-empty also enables chime-only ack for same-room
+    /// lights/switches/fans/media_players).
     #[serde(default)]
     pub room: String,
 }
@@ -171,6 +172,10 @@ pub struct QuackWakeCfg {
     pub active: Vec<String>,
     /// Default wake sensitivity: `"less"` | `"normal"` | `"more"`.
     pub sensitivity: String,
+    /// Play an audible wake chime on hands-free wake-word detection (`false` by default for
+    /// Nest-Hub-style silent visual top-bar wake with zero cold-AEC3 overlap on continuous speech).
+    #[serde(default)]
+    pub wake_chime: bool,
     /// Optional per-model declarative sources/overrides (`[[quack.wake.models]]`).
     pub models: Vec<QuackWakeModelCfg>,
 }
@@ -181,6 +186,7 @@ impl Default for QuackWakeCfg {
             max_active: wakeword::MAX_ACTIVE_WAKE_WORDS,
             active: Vec::new(),
             sensitivity: "normal".into(),
+            wake_chime: false,
             models: Vec::new(),
         }
     }

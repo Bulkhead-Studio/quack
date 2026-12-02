@@ -149,22 +149,22 @@ fn is_chime_eligible_home_entity(canonical_tool: &str, entity_id: &str) -> bool 
     }
 }
 
-/// Returns `true` only when `device_room` is configured (non-empty) AND every tool in the turn
-/// succeeded without confirmation/error/sound and is either:
+/// Returns `true` when every tool in the turn succeeded without confirmation/error/sound and is
+/// either:
 /// - a local device setting (`settings.patch` for `volume`/`brightness`/`focus_mode`/`night_mode`,
-///   `speaker.volume` mutation, or `focus.set`), or
-/// - a same-room `home.set` / `home.scene` targeting `light.*`, `switch.*`, `fan.*`,
-///   `media_player.*` (or `scene.*` for `home.scene`) whose cached HA `area_name` matches
-///   `device_room` case-insensitively.
+///   `speaker.volume` mutation, or `focus.set`) — eligible even when `device_room` is empty, or
+/// - when `device_room` is non-empty, a same-room `home.set` / `home.scene` targeting `light.*`,
+///   `switch.*`, `fan.*`, `media_player.*` (or `scene.*` for `home.scene`) whose cached HA
+///   `area_name` matches `device_room` case-insensitively.
 pub fn should_chime_only_ack(
     device_room: &str,
     tool_outcomes: &[ToolTurnOutcome],
     home_cache: &[HomeEntity],
 ) -> bool {
-    let room = device_room.trim();
-    if room.is_empty() || tool_outcomes.is_empty() {
+    if tool_outcomes.is_empty() {
         return false;
     }
+    let room = device_room.trim();
     tool_outcomes.iter().all(|o| {
         if !o.ok || o.needs_confirmation || o.cache_miss || o.sound_started || o.read_only_action
         {
@@ -182,6 +182,9 @@ pub fn should_chime_only_ack(
             }
             "speaker.volume" | "focus.set" => true,
             "home.set" | "home.scene" => {
+                if room.is_empty() {
+                    return false;
+                }
                 let Some(eid) = o.target_entity_id.as_deref() else {
                     return false;
                 };
@@ -204,6 +207,18 @@ pub fn should_chime_only_ack(
 
 /// Initial interactive listening deadline right after wake-word or Talk button activation.
 pub const INITIAL_LISTEN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Quiet dead-air retract window after an initial hands-free `VoiceTrigger::Wake` when zero
+/// human speech frames arrive (cancels immediately on first confirmed speech onset or transcript).
+pub const WAKE_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(5_500);
+
+/// Sustained neural-VAD speech streak (ms) that clears [`WAKE_NO_SPEECH_TIMEOUT`] during initial
+/// wake-triggered `Listening`, promoting the session to the full [`INITIAL_LISTEN_TIMEOUT`].
+pub const WAKE_SPEECH_CONFIRM_MS: u32 = 120;
+
+/// Sustained neural-VAD speech streak (ms) required to confirm a follow-up utterance and flush
+/// the `360 ms` pre-roll ring to Gemini Live, blocking `<250 ms` baby grunts / kitchen clinks.
+pub const FOLLOWUP_SPEECH_CONFIRM_MS: u32 = 260;
 
 /// Timing and grace-window policy for follow-up listening and local neural-VAD barge-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +273,9 @@ pub enum DuplexState {
         followup: bool,
         started_at: Instant,
         deadline: Instant,
+        no_speech_deadline: Option<Instant>,
         media_origin: bool,
+        followup_speech_confirmed: bool,
     },
     Thinking {
         epoch: u64,
@@ -380,6 +397,46 @@ impl DuplexTurnController {
         }
     }
 
+    /// Optional pure dead-air retract deadline active on an initial hands-free `VoiceTrigger::Wake`
+    /// until the first confirmed human speech burst or transcript arrives.
+    pub fn no_speech_deadline(&self) -> Option<Instant> {
+        match self.state {
+            DuplexState::Listening {
+                no_speech_deadline, ..
+            } => no_speech_deadline,
+            _ => None,
+        }
+    }
+
+    pub fn has_no_speech_deadline(&self) -> bool {
+        self.no_speech_deadline().is_some()
+    }
+
+    /// True when the active `Listening` window timed out specifically because zero human speech
+    /// arrived after an initial hands-free wake trigger (`WAKE_NO_SPEECH_TIMEOUT`).
+    pub fn is_wake_no_speech_expired(&self, now: Instant) -> bool {
+        matches!(
+            self.state,
+            DuplexState::Listening {
+                no_speech_deadline: Some(nsd),
+                ..
+            } if now >= nsd
+        )
+    }
+
+    /// True once a follow-up `Listening` window has confirmed human speech onset (or when not in
+    /// follow-up mode), authorizing direct PCM uplink streaming.
+    pub fn is_followup_speech_confirmed(&self) -> bool {
+        match self.state {
+            DuplexState::Listening {
+                followup: true,
+                followup_speech_confirmed,
+                ..
+            } => followup_speech_confirmed,
+            _ => true,
+        }
+    }
+
     pub fn is_mic_paused(&self) -> bool {
         self.mic_uplink_paused || self.is_media_playing()
     }
@@ -404,9 +461,16 @@ impl DuplexTurnController {
         self.uplink_unmute_at.is_none_or(|until| now >= until)
     }
 
-    /// True when the active `Listening` deadline has elapsed.
+    /// True when the active `Listening` deadline (or wake dead-air retract deadline) has elapsed.
     pub fn is_listen_expired(&self, now: Instant) -> bool {
-        matches!(self.state, DuplexState::Listening { deadline, .. } if now >= deadline)
+        match self.state {
+            DuplexState::Listening {
+                deadline,
+                no_speech_deadline,
+                ..
+            } => now >= deadline || no_speech_deadline.is_some_and(|nsd| now >= nsd),
+            _ => false,
+        }
     }
 
     /// True when local neural-VAD barge-in is armed for the current state (requires `aec_enabled`
@@ -439,8 +503,15 @@ impl DuplexTurnController {
         self.epoch
     }
 
-    /// Enters initial interactive `Listening` after wake word or Talk button.
+    /// Enters initial interactive `Listening` (touch/default: full `INITIAL_LISTEN_TIMEOUT`
+    /// without the hands-free wake dead-air retract timer).
     pub fn start_listening(&mut self, now: Instant) -> u64 {
+        self.start_listening_for(now, false)
+    }
+
+    /// Enters initial interactive `Listening`, arming the `5.5 s` pure dead-air retract deadline
+    /// when `trigger_is_wake` is `true` while streaming PCM immediately with zero added latency.
+    pub fn start_listening_for(&mut self, now: Instant, trigger_is_wake: bool) -> u64 {
         let epoch = self.next_epoch();
         self.mic_uplink_paused = false;
         self.explicit_mic_pause = false;
@@ -450,14 +521,28 @@ impl DuplexTurnController {
             followup: false,
             started_at: now,
             deadline: now + INITIAL_LISTEN_TIMEOUT,
+            no_speech_deadline: trigger_is_wake.then(|| now + WAKE_NO_SPEECH_TIMEOUT),
             media_origin: false,
+            followup_speech_confirmed: true,
         };
         epoch
     }
 
     /// Opens a bounded follow-up `Listening` window after a reply (`media_origin = false`)
-    /// or after a completed Sound Pack (`media_origin = true`).
+    /// or after a completed Sound Pack (`media_origin = true`), arming the follow-up pre-roll
+    /// speech-onset gate (`followup_speech_confirmed = false`).
     pub fn resume_followup(&mut self, now: Instant, media_origin: bool) -> u64 {
+        self.resume_followup_with_confirmation(now, media_origin, false)
+    }
+
+    /// Opens a bounded follow-up `Listening` window with explicit initial `speech_confirmed`
+    /// (`true` for mid-utterance barge-in transitions where the user is already speaking).
+    pub fn resume_followup_with_confirmation(
+        &mut self,
+        now: Instant,
+        media_origin: bool,
+        speech_confirmed: bool,
+    ) -> u64 {
         let epoch = self.next_epoch();
         let base = if media_origin {
             self.policy.media_base
@@ -472,7 +557,9 @@ impl DuplexTurnController {
             followup: true,
             started_at: now,
             deadline: now + base,
+            no_speech_deadline: None,
             media_origin,
+            followup_speech_confirmed: speech_confirmed,
         };
         epoch
     }
@@ -570,48 +657,59 @@ impl DuplexTurnController {
     }
 
     /// Stops active `MediaPlaying` due to local post-AEC3 neural-VAD speech barge-in and
-    /// transitions directly into conversational `Listening` (`MicMode::Stream`).
+    /// transitions directly into conversational `Listening` (`MicMode::Stream`, already confirmed).
     pub fn on_media_barge_in(&mut self, now: Instant) -> Option<SourceId> {
         let sid = self.active_sound()?;
-        self.resume_followup(now, false);
+        self.resume_followup_with_confirmation(now, false, true);
         Some(sid)
     }
 
     /// Handles provider-side `VoiceEvent::Interrupted`, retiring any active Sound Pack and
-    /// resuming conversational `Listening`.
+    /// resuming conversational `Listening` (already speech-confirmed for active barge-in).
     pub fn on_interrupted(&mut self, now: Instant) -> Option<SourceId> {
         let sid = self.active_sound();
-        self.resume_followup(now, false);
+        self.resume_followup_with_confirmation(now, false, true);
         sid
     }
 
-    /// Extends an active follow-up deadline on confirmed live provider `InputTranscript` activity.
-    ///
-    /// - Conversational follow-up (`media_origin = false`): `+5 s`, capped at `20 s` total.
-    /// - Post-Sound-Pack follow-up (`media_origin = true`): `+3.5 s`, tightly capped at `8 s` total.
+    /// Handles confirmed live provider `InputTranscript` activity:
+    /// - Initial wake `Listening`: clears the `5.5 s` dead-air retract deadline so full `45 s` applies.
+    /// - Conversational follow-up (`media_origin = false`): marks speech confirmed and extends `+5 s` (cap `20 s`).
+    /// - Post-Sound-Pack follow-up (`media_origin = true`): marks speech confirmed and extends `+3.5 s` (cap `8 s`).
     pub fn on_user_activity(&mut self, now: Instant) -> Option<Instant> {
-        let DuplexState::Listening {
-            followup: true,
-            started_at,
-            ref mut deadline,
-            media_origin,
-            ..
-        } = self.state
-        else {
-            return None;
-        };
-        let (extend, max) = if media_origin {
-            (self.policy.media_extend, self.policy.media_max)
-        } else {
-            (self.policy.conversation_extend, self.policy.conversation_max)
-        };
-        let cap = started_at + max;
-        let target = (now + extend).min(cap);
-        if target > *deadline {
-            *deadline = target;
-            Some(target)
-        } else {
-            None
+        match self.state {
+            DuplexState::Listening {
+                followup: false,
+                ref mut no_speech_deadline,
+                ..
+            } => {
+                *no_speech_deadline = None;
+                None
+            }
+            DuplexState::Listening {
+                followup: true,
+                started_at,
+                ref mut deadline,
+                media_origin,
+                ref mut followup_speech_confirmed,
+                ..
+            } => {
+                *followup_speech_confirmed = true;
+                let (extend, max) = if media_origin {
+                    (self.policy.media_extend, self.policy.media_max)
+                } else {
+                    (self.policy.conversation_extend, self.policy.conversation_max)
+                };
+                let cap = started_at + max;
+                let target = (now + extend).min(cap);
+                if target > *deadline {
+                    *deadline = target;
+                    Some(target)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -624,12 +722,31 @@ impl DuplexTurnController {
     ) -> DuplexVadAction {
         match self.state {
             DuplexState::Listening {
+                followup: false,
+                ref mut no_speech_deadline,
+                ..
+            } => {
+                if no_speech_deadline.is_some()
+                    && update.sustained_speech_ms >= WAKE_SPEECH_CONFIRM_MS
+                {
+                    *no_speech_deadline = None;
+                }
+                DuplexVadAction::None
+            }
+            DuplexState::Listening {
                 epoch,
                 followup: true,
                 started_at,
                 ref mut deadline,
                 media_origin,
+                ref mut followup_speech_confirmed,
+                ..
             } => {
+                if !*followup_speech_confirmed
+                    && update.sustained_speech_ms >= FOLLOWUP_SPEECH_CONFIRM_MS
+                {
+                    *followup_speech_confirmed = true;
+                }
                 // Post-Sound-Pack follow-ups NEVER extend on local VAD / ambient chatter.
                 if media_origin || !update.followup_speech_triggered {
                     return DuplexVadAction::None;
@@ -655,7 +772,7 @@ impl DuplexTurnController {
                 {
                     return DuplexVadAction::None;
                 }
-                self.resume_followup(now, false);
+                self.resume_followup_with_confirmation(now, false, true);
                 DuplexVadAction::LocalBargeInSpeaking { epoch }
             }
             DuplexState::MediaPlaying {
@@ -669,7 +786,7 @@ impl DuplexTurnController {
                 {
                     return DuplexVadAction::None;
                 }
-                self.resume_followup(now, false);
+                self.resume_followup_with_confirmation(now, false, true);
                 DuplexVadAction::LocalBargeInMedia { epoch, source_id }
             }
             _ => DuplexVadAction::None,
@@ -706,6 +823,22 @@ impl DuplexTurnController {
             *s = started_at;
             *d = deadline;
         }
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn set_no_speech_deadline_for_test(&mut self, no_speech_deadline: Option<Instant>) {
+        if let DuplexState::Listening {
+            no_speech_deadline: ref mut nsd,
+            ..
+        } = self.state
+        {
+            *nsd = no_speech_deadline;
+        }
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn set_uplink_unmute_for_test(&mut self, until: Option<Instant>) {
+        self.uplink_unmute_at = until;
     }
 }
 
@@ -1113,10 +1246,25 @@ mod tests {
 
         let mut vol_patch = outcome("settings.patch", true);
         vol_patch.settings_keys = vec!["volume".into()];
+        let mut brightness_patch = outcome("settings.patch", true);
+        brightness_patch.settings_keys = vec!["brightness".into()];
 
-        // Default empty room MUST NEVER suppress TTS (C1 compatibility invariant).
+        // Empty room STILL refuses `home.set` / `home.scene` (room-dependent HA mutations),
+        // while local device mutations (`speaker.volume`, `focus.set`, `settings.patch` for
+        // volume/brightness/focus_mode/night_mode) chime-only ack even when `device_room == ""`.
         assert!(!should_chime_only_ack("", &[same_room_lamp.clone()], &home_cache));
-        assert!(!should_chime_only_ack("   ", &[vol_patch.clone()], &home_cache));
+        assert!(should_chime_only_ack("", &[vol_patch.clone()], &home_cache));
+        assert!(should_chime_only_ack("   ", &[brightness_patch], &home_cache));
+        assert!(should_chime_only_ack(
+            "",
+            &[outcome("speaker.volume", true)],
+            &home_cache
+        ));
+        assert!(should_chime_only_ack(
+            "",
+            &[outcome("focus.set", true)],
+            &home_cache
+        ));
 
         // Same-room light matches case-insensitively -> true.
         assert!(should_chime_only_ack(
@@ -1167,5 +1315,109 @@ mod tests {
             &[outcome("timer.set", true)],
             &home_cache
         ));
+    }
+
+    #[test]
+    fn wake_no_speech_retract_expires_at_5_5s_and_cancels_on_speech_or_activity() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+
+        // 1. Pure dead-air wake retracts at 5.5 s while PCM streams immediately (0 ms delay).
+        ctrl.start_listening_for(t0, true);
+        assert!(ctrl.has_no_speech_deadline());
+        assert!(ctrl.can_stream_mic_at(t0, true));
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_millis(5_499)));
+        assert!(!ctrl.is_wake_no_speech_expired(t0 + Duration::from_millis(5_499)));
+        assert!(ctrl.is_listen_expired(t0 + Duration::from_millis(5_500)));
+        assert!(ctrl.is_wake_no_speech_expired(t0 + Duration::from_millis(5_500)));
+
+        // 2. Touch Talk (`trigger_is_wake = false`) has no 5.5 s retract deadline.
+        ctrl.start_listening_for(t0, false);
+        assert!(!ctrl.has_no_speech_deadline());
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(10)));
+        assert!(ctrl.is_listen_expired(t0 + INITIAL_LISTEN_TIMEOUT));
+
+        // 3. A brief 80 ms transient does NOT clear `no_speech_deadline`, while a 120 ms
+        // speech burst at t0 + 2.0 s clears it and unlocks the full 45 s window.
+        ctrl.start_listening_for(t0, true);
+        let transient = VadFrameUpdate {
+            peak_prob: 0.70,
+            voice_active: true,
+            sustained_speech_ms: 80,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        ctrl.on_vad_frame(t0 + Duration::from_secs(1), transient, true);
+        assert!(ctrl.has_no_speech_deadline());
+
+        let speech_onset = VadFrameUpdate {
+            peak_prob: 0.90,
+            voice_active: true,
+            sustained_speech_ms: WAKE_SPEECH_CONFIRM_MS,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        ctrl.on_vad_frame(t0 + Duration::from_secs(2), speech_onset, true);
+        assert!(!ctrl.has_no_speech_deadline());
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(10)));
+        assert!(ctrl.is_listen_expired(t0 + INITIAL_LISTEN_TIMEOUT));
+
+        // 4. Live InputTranscript (`on_user_activity`) also clears `no_speech_deadline`.
+        ctrl.start_listening_for(t0, true);
+        assert!(ctrl.has_no_speech_deadline());
+        ctrl.on_user_activity(t0 + Duration::from_secs(2));
+        assert!(!ctrl.has_no_speech_deadline());
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn followup_preroll_confirms_at_260ms_without_extending_media_origin_deadline() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+        ctrl.resume_followup(t0, true);
+        assert!(ctrl.is_followup());
+        assert!(ctrl.is_media_origin_followup());
+        assert!(!ctrl.is_followup_speech_confirmed());
+        let initial_deadline = ctrl.listen_deadline().unwrap();
+
+        // 180 ms baby grunt does NOT confirm follow-up speech.
+        let grunt = VadFrameUpdate {
+            peak_prob: 0.85,
+            voice_active: true,
+            sustained_speech_ms: 180,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        ctrl.on_vad_frame(t0 + Duration::from_secs(1), grunt, true);
+        assert!(!ctrl.is_followup_speech_confirmed());
+        assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
+
+        // 260 ms speech onset confirms follow-up speech (releasing pre-roll), without extending
+        // the strict `media_origin` deadline.
+        let onset = VadFrameUpdate {
+            peak_prob: 0.92,
+            voice_active: true,
+            sustained_speech_ms: FOLLOWUP_SPEECH_CONFIRM_MS,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        ctrl.on_vad_frame(t0 + Duration::from_secs(2), onset, true);
+        assert!(ctrl.is_followup_speech_confirmed());
+        assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
+
+        // Mid-utterance barge-in transitions start already confirmed so active speech streams
+        // continuously with zero re-gating delay.
+        ctrl.on_speaking(t0 + Duration::from_secs(3), true);
+        assert_eq!(
+            ctrl.on_vad_frame(
+                t0 + Duration::from_secs(4),
+                vad_speech(true, false),
+                true
+            ),
+            DuplexVadAction::LocalBargeInSpeaking {
+                epoch: ctrl.epoch() - 1
+            }
+        );
+        assert!(ctrl.is_followup_speech_confirmed());
     }
 }
