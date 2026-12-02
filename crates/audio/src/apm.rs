@@ -255,7 +255,7 @@ impl AecRefBus {
 
 #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 mod imp {
-    use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats, TAIL_FRAMES_10MS};
+    use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats, CAPTURE_RATE, TAIL_FRAMES_10MS};
     use crate::Error;
     use webrtc_audio_processing::Processor;
     use webrtc_audio_processing::config::{
@@ -332,6 +332,18 @@ mod imp {
     /// periodic/tonal frame (system chimes like 721 ms `wake.wav` score ~0.85–0.90 on ~100% of
     /// frames, whereas real English/Hebrew/Russian speech scores <=0.64 on <=38% of frames).
     const TONAL_AUTOCORR_THRESH: f32 = 0.72;
+    /// Far-end history window (200 ms at 16 kHz) kept ONLY while AEC3 is still cold-converging so
+    /// we can catch WebRTC AEC3's initial-phase `DominantNearendDetection` false-triggers that
+    /// dump un-cancelled raw echo on Turn 1 without harming converged AEC3 or double-talk barge-in.
+    const COLD_FAR_HIST_SAMPLES: usize = (CAPTURE_RATE as usize * 200) / 1000;
+    /// Minimum post-AEC3 20 ms RMS (~ -36.5 dBFS) before checking cold echo-leak correlation.
+    const COLD_LEAK_RMS_THRESH: f32 = 0.015;
+    /// Peak delay-aligned normalized cross-correlation above which a loud cold post-AEC3 frame is
+    /// dominated by un-cancelled direct speaker echo (pure echo scores 0.56..0.96 vs 0.12..0.39
+    /// for 0 dB double-talk human speech).
+    const COLD_LEAK_CORR_THRESH: f32 = 0.52;
+    /// Attenuation factor (-26 dB) applied to cold-phase frames flagged as un-cancelled echo leaks.
+    const COLD_LEAK_ATTENUATION: f32 = 0.05;
 
     fn is_periodic_tonal_frame(frame: &[f32; AEC_FRAME_SAMPLES], energy: f32) -> bool {
         if energy <= 1e-9 {
@@ -367,6 +379,9 @@ mod imp {
         burst_tonal_frames: u32,
         silent_after_burst_frames: u32,
         direct_tail_remaining_10ms: u32,
+        cold_far_hist: Vec<f32>,
+        cold_cap_prev: [f32; AEC_FRAME_SAMPLES],
+        cold_leak_hold_10ms: u8,
     }
 
     impl Aec3 {
@@ -408,6 +423,9 @@ mod imp {
                 burst_tonal_frames: 0,
                 silent_after_burst_frames: 0,
                 direct_tail_remaining_10ms: 0,
+                cold_far_hist: vec![0.0; COLD_FAR_HIST_SAMPLES],
+                cold_cap_prev: [0.0; AEC_FRAME_SAMPLES],
+                cold_leak_hold_10ms: 0,
             })
         }
 
@@ -418,7 +436,97 @@ mod imp {
             self.burst_tonal_frames = 0;
             self.silent_after_burst_frames = 0;
             self.direct_tail_remaining_10ms = 0;
+            self.cold_far_hist.fill(0.0);
+            self.cold_cap_prev.fill(0.0);
+            self.cold_leak_hold_10ms = 0;
             Ok(())
+        }
+
+        fn mark_converged(&mut self) {
+            self.converged = true;
+            // Free cold-phase far-end ring buffer once AEC3 is permanently converged.
+            self.cold_far_hist = Vec::new();
+            self.cold_cap_prev.fill(0.0);
+            self.cold_leak_hold_10ms = 0;
+        }
+
+        fn push_cold_far_hist(&mut self) {
+            if self.converged || self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
+                return;
+            }
+            let keep = COLD_FAR_HIST_SAMPLES - AEC_FRAME_SAMPLES;
+            self.cold_far_hist.copy_within(AEC_FRAME_SAMPLES.., 0);
+            self.cold_far_hist[keep..].copy_from_slice(&self.ref_frame);
+        }
+
+        /// Suppresses Turn-1 un-cancelled speaker echo bursts when WebRTC AEC3's default
+        /// `DominantNearendDetection` (`use_during_initial_phase = true`) false-triggers before
+        /// the linear adaptive filter has converged. Bypassed completely once `self.converged`.
+        fn suppress_cold_unconverged_echo_leak(&mut self) {
+            if self.converged || self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
+                return;
+            }
+            let raw_post = self.cap_frame;
+            let mut cap_win = [0.0f32; AEC_FRAME_SAMPLES * 2];
+            cap_win[..AEC_FRAME_SAMPLES].copy_from_slice(&self.cold_cap_prev);
+            cap_win[AEC_FRAME_SAMPLES..].copy_from_slice(&raw_post);
+            self.cold_cap_prev = raw_post;
+
+            let y_sq: f32 = cap_win.iter().map(|&s| s * s).sum();
+            let y_rms = (y_sq / cap_win.len() as f32).sqrt();
+            if y_rms >= COLD_LEAK_RMS_THRESH {
+                let win = cap_win.len();
+                let max_lag = self.cold_far_hist.len().saturating_sub(win);
+                let (lo, hi, step) = if let Some(d_ms) = self.last_delay_ms {
+                    let center = (d_ms as usize) * 16;
+                    let radius = 24 * 16; // +/- 24 ms around known room/ALSA delay
+                    (
+                        center.saturating_sub(radius).min(max_lag),
+                        (center + radius).min(max_lag),
+                        2usize,
+                    )
+                } else {
+                    (0usize, max_lag, 4usize)
+                };
+                // Subsample dot product by 2 (160 taps per lag) for ~0.02 ms overhead.
+                let y_sub_sq: f32 = cap_win.iter().step_by(2).map(|&s| s * s).sum();
+                let mut best_corr = 0.0f32;
+                if y_sub_sq > 1e-8 {
+                    let y_norm = y_sub_sq.sqrt();
+                    let end = self.cold_far_hist.len();
+                    let mut lag = lo;
+                    while lag <= hi {
+                        let start = end - win - lag;
+                        let x = &self.cold_far_hist[start..start + win];
+                        let mut x_sq = 0.0f32;
+                        let mut dot = 0.0f32;
+                        let mut k = 0usize;
+                        while k < win {
+                            let xv = x[k];
+                            let yv = cap_win[k];
+                            x_sq += xv * xv;
+                            dot += xv * yv;
+                            k += 2;
+                        }
+                        if x_sq > 1e-6 {
+                            let c = (dot / (x_sq.sqrt() * y_norm)).abs();
+                            if c > best_corr {
+                                best_corr = c;
+                            }
+                        }
+                        lag += step;
+                    }
+                }
+                if best_corr >= COLD_LEAK_CORR_THRESH {
+                    self.cold_leak_hold_10ms = 2;
+                }
+            }
+            if self.cold_leak_hold_10ms > 0 {
+                self.cold_leak_hold_10ms -= 1;
+                for s in &mut self.cap_frame {
+                    *s *= COLD_LEAK_ATTENUATION;
+                }
+            }
         }
 
         fn finish_cold_burst_on_silence(&mut self) -> Result<(), Error> {
@@ -444,7 +552,7 @@ mod imp {
                 self.burst_tonal_frames = 0;
                 self.silent_after_burst_frames = 0;
                 if self.total_broadband_frames >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS {
-                    self.converged = true;
+                    self.mark_converged();
                 }
             }
             Ok(())
@@ -468,7 +576,7 @@ mod imp {
                 if self.total_broadband_frames.saturating_add(burst_broadband)
                     >= COLD_CONVERGENCE_TOTAL_FRAMES_10MS
                 {
-                    self.converged = true;
+                    self.mark_converged();
                 }
             } else if self.burst_active_frames > 0 {
                 self.silent_after_burst_frames = self.silent_after_burst_frames.saturating_add(1);
@@ -520,6 +628,7 @@ mod imp {
                 let delay_ms = bus.pop_render_frame(&mut self.ref_frame);
                 self.maybe_update_stream_delay(Some(delay_ms));
                 self.gate_cold_leading_render_noise();
+                self.push_cold_far_hist();
                 self.p
                     .analyze_render_frame([self.ref_frame.as_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
@@ -529,6 +638,7 @@ mod imp {
                 self.p
                     .process_capture_frame([self.cap_frame.as_mut_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
+                self.suppress_cold_unconverged_echo_leak();
                 for (s, &f) in chunk.iter_mut().zip(self.cap_frame.iter()) {
                     *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                 }
@@ -574,6 +684,7 @@ mod imp {
                     *f = s as f32 / 32768.0;
                 }
                 self.gate_cold_leading_render_noise();
+                self.push_cold_far_hist();
                 self.p
                     .analyze_render_frame([self.ref_frame.as_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
@@ -583,6 +694,7 @@ mod imp {
                 self.p
                     .process_capture_frame([self.cap_frame.as_mut_slice()])
                     .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
+                self.suppress_cold_unconverged_echo_leak();
                 for (s, &f) in cap_chunk.iter_mut().zip(self.cap_frame.iter()) {
                     *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                 }
@@ -1875,6 +1987,126 @@ mod tests {
         assert!(
             post_noise_db <= -33.0 && post_confirm_hits == 0,
             "post-speech -40 dBFS pink room noise must stay <= -33 dBFS with 0 false VAD confirmations, got {post_noise_db:.2} dBFS (hits={post_confirm_hits})"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn cold_turn1_dominant_nearend_echo_leak_is_suppressed_without_blocking_double_talk() {
+        use crate::virtual_room::{VirtualAcousticRoom, VirtualRoomProfile};
+        use crate::{ChannelPick, Level, NeuralVad, VadConfig};
+
+        // Construct a Turn-1-shaped real-speech playback clip with a brief inter-word dip
+        // (`140 ms` loud speech -> `60 ms` pause -> `750 ms` loud speech at `-13 dBFS`), matching
+        // the exact prosody that triggers WebRTC AEC3's initial-phase DominantNearendDetector
+        // false-positive around `t = 660 ms` on a dead-cold filter.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (raw_speech, rate) = crate::wav::read_mono(
+            &root.join("../quack/fixtures/e2e-okay-alfred-what-time.wav"),
+            ChannelPick::Average,
+        )
+        .unwrap();
+        assert_eq!(rate, CAPTURE_RATE);
+        let active: Vec<i16> = raw_speech
+            .chunks_exact(320)
+            .skip_while(|f| Level::of(f).rms_dbfs < -35.0)
+            .take(80)
+            .flatten()
+            .copied()
+            .collect();
+        let active_db = Level::of(&active).rms_dbfs;
+        let scale = 10.0f32.powf((-13.0 - active_db) / 20.0);
+        let scaled: Vec<i16> = active
+            .iter()
+            .map(|&s| (f32::from(s) * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+
+        let mut turn1_far = vec![0i16; 100 * 16]; // 100 ms lead-in
+        turn1_far.extend_from_slice(&scaled[..140 * 16]);
+        turn1_far.extend_from_slice(&vec![0i16; 60 * 16]);
+        turn1_far.extend_from_slice(&scaled[200 * 16..950 * 16]);
+        turn1_far.extend_from_slice(&vec![0i16; 150 * 16]);
+
+        // 1. Pure cold Turn-1 echo must NOT trigger local speaking barge-in.
+        let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+        let delay = Some(room.profile().delay_ms as u16);
+        let mut aec = Aec3::new(CAPTURE_RATE).unwrap();
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let mut false_barge_hits = 0usize;
+        for (i, chunk) in turn1_far.chunks_exact(320).enumerate() {
+            let mut mic = room.process_frame(chunk, &[]);
+            aec.process_frame(chunk, &mut mic, delay).unwrap();
+            agc.process(&mut mic).unwrap();
+            if i * 20 >= 350 && vad.feed(&mic).barge_in_triggered {
+                false_barge_hits += 1;
+            }
+        }
+        assert_eq!(
+            false_barge_hits, 0,
+            "cold Turn-1 echo leak triggered {false_barge_hits} false speaking barge-ins"
+        );
+
+        // 2. Uncorrelated human double-talk speech at -20 dBFS during active playback must still
+        //    pass cleanly through cold AEC3 + AGC2 and trigger local speaking barge-in.
+        let mut room_dt = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+        let mut aec_dt = Aec3::new(CAPTURE_RATE).unwrap();
+        let mut agc_dt = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad_dt = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        // Extract active speech frames (> -32 dBFS) in reverse order so they are completely
+        // uncorrelated with `turn1_far` and span >= 600 ms of continuous human voice.
+        let active_near_frames: Vec<[i16; 320]> = raw_speech
+            .chunks_exact(320)
+            .filter(|f| Level::of(f).rms_dbfs > -32.0)
+            .map(|f| {
+                let mut arr = [0i16; 320];
+                arr.copy_from_slice(f);
+                arr
+            })
+            .collect();
+        let near_raw: Vec<i16> = active_near_frames
+            .iter()
+            .rev()
+            .cycle()
+            .take(50) // 1.0 s continuous active human voice
+            .flatten()
+            .copied()
+            .collect();
+        let near_scale = 10.0f32.powf((-18.0 - Level::of(&near_raw).rms_dbfs) / 20.0);
+        let near_speech: Vec<i16> = near_raw
+            .iter()
+            .map(|&s| (f32::from(s) * near_scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let mut long_far = turn1_far.clone();
+        long_far.extend_from_slice(&scaled[..600 * 16]);
+        let mut dt_barge_triggered = false;
+        let mut dt_max_sustained = 0u32;
+        for (i, chunk) in long_far.chunks_exact(320).enumerate() {
+            let t_ms = i * 20;
+            let near_slice = if t_ms >= 500 {
+                let off = (t_ms - 500) * 16;
+                if off + 320 <= near_speech.len() {
+                    &near_speech[off..off + 320]
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            let mut mic = room_dt.process_frame(chunk, near_slice);
+            aec_dt.process_frame(chunk, &mut mic, delay).unwrap();
+            agc_dt.process(&mut mic).unwrap();
+            if t_ms >= 350 {
+                let u = vad_dt.feed(&mic);
+                dt_max_sustained = dt_max_sustained.max(u.sustained_speech_ms);
+                if u.barge_in_triggered {
+                    dt_barge_triggered = true;
+                }
+            }
+        }
+        assert!(
+            dt_barge_triggered,
+            "cold-phase echo-leak guard must preserve genuine human double-talk barge-in (max_sustained={dt_max_sustained}ms)"
         );
     }
 }

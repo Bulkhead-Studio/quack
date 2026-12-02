@@ -4172,7 +4172,7 @@ mod tests {
         assert_eq!(core.phase, Phase::Listening);
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline
-            && voice.pcm_bytes().len() < before_barge + SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES * 640
+            && voice.pcm_bytes().len() <= before_barge + SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES * 640
         {
             std::thread::sleep(Duration::from_millis(15));
         }
