@@ -64,6 +64,19 @@ pub(crate) fn live_voice_trace_status(
 // Keep live transcript snapshots small even when a provider sends a very long reply.
 const LIVE_CAPTION_BYTES: usize = 16 * 1024;
 
+fn set_tool_reply_language(output: &mut Value, args: &Value, heard: &str, spoken: &[String]) {
+    let Some(result) = output.as_object_mut() else { return };
+    if result.contains_key("reply_lang") {
+        return;
+    }
+    let lang = args["lang"].as_str().map(str::trim)
+        .filter(|tag| spoken.iter().any(|s| s == tag))
+        .or_else(|| quack_agent::asr_filter::transcript_reply_language(heard, spoken));
+    if let Some(lang) = lang {
+        result.insert("reply_lang".into(), Value::from(lang));
+    }
+}
+
 fn append_live_caption(caption: &mut String, delta: &str) {
     let mut end = delta.len().min(LIVE_CAPTION_BYTES.saturating_sub(caption.len()));
     while !delta.is_char_boundary(end) {
@@ -1029,7 +1042,7 @@ impl QuackApplianceController {
                             pill_bridge.set_pending(label);
                         }
                     }
-                    LoopAction::ToolDone(completed) => {
+                    LoopAction::ToolDone(mut completed) => {
                         let tracked = in_flight_tools.remove(&completed.call_id).is_some();
                         let late = completed.provider_turn != provider_turn;
                         let presentation_id = completed.res.output["presentation"]["presentation_id"]
@@ -1177,6 +1190,13 @@ impl QuackApplianceController {
                             {
                                 restart_confirmation_requested = true;
                                 let _ = ui_tx.send(UiCommand::QuackRestartRequested);
+                            }
+                            let locale = runtime.ctx.locale();
+                            if locale.follow_spoken_language {
+                                set_tool_reply_language(
+                                    &mut completed.res.output, &completed.arguments, &heard,
+                                    &locale.spoken_languages,
+                                );
                             }
                             let _ = session
                                 .send_tool_response(
@@ -2694,6 +2714,31 @@ fn build_committed_tool_pill(
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn tool_reply_language_uses_only_unambiguous_current_turn_evidence() {
+        let spoken = vec!["en".into(), "he".into(), "ru".into()];
+        for (heard, expected) in [
+            ("Поставь таймер на три минуты", Some("ru")),
+            ("הפעל טיימר לשלוש דקות", Some("he")),
+            ("Set a timer", Some("en")),
+            ("Esos celos se mató a", None),
+            ("ما شاء الله", None),
+            ("123", None),
+        ] {
+            let mut output = json!({"timer": {"duration_secs": 180}});
+            set_tool_reply_language(&mut output, &json!({}), heard, &spoken);
+            assert_eq!(output["reply_lang"].as_str(), expected, "{heard}");
+        }
+        let mut output = json!({});
+        set_tool_reply_language(&mut output, &json!({"lang": "he"}), "Set a timer", &spoken);
+        assert_eq!(output["reply_lang"], "he");
+        set_tool_reply_language(&mut output, &json!({"lang": "ru"}), "", &spoken);
+        assert_eq!(output["reply_lang"], "he");
+        let mut ambiguous = json!({});
+        set_tool_reply_language(&mut ambiguous, &json!({"lang": "fr"}), "Tre minuti", &["it".into(), "en".into()]);
+        assert!(ambiguous.get("reply_lang").is_none());
+    }
 
     fn write_consent_0600(dir: &std::path::Path, bytes: &[u8]) {
         use std::io::Write;

@@ -674,6 +674,21 @@ pub fn sanitize_input_transcript(raw: &str, spoken_languages: &[String]) -> Opti
     }
 }
 
+/// A script can identify a reply language only when it singles out one household language.
+pub fn transcript_reply_language<'a>(raw: &str, spoken: &'a [String]) -> Option<&'a str> {
+    let clean = sanitize_input_transcript(raw, spoken)?;
+    let mut letters = clean.chars().filter(|c| c.is_alphabetic()).filter_map(classify_char_script);
+    let script = letters.next()?;
+    if letters.next()? != script || letters.any(|other| other != script) {
+        return None;
+    }
+    let mut candidates = spoken.iter().filter(|lang| {
+        AllowedScripts::from_languages(std::slice::from_ref(*lang)).allows_script(script)
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate.as_str())
+}
+
 /// Classifies a live `inputAudioTranscription` string with an explicit suppression reason.
 pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrFilterOutcome {
     if raw.trim().is_empty() {
