@@ -779,7 +779,7 @@ def _run_quack_cargo_test(
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(f"GEMINI_API_KEY={api_key}\n")
 
-        build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("6" if rt == "container" else "8")
+        build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("2" if rt == "container" else "8")
         if rt == "container":
             _ensure_apple_volumes()
             cmd = [
@@ -789,9 +789,9 @@ def _run_quack_cargo_test(
                 "--platform",
                 "linux/arm64",
                 "-c",
-                os.environ.get("QUACK_CONTAINER_CPUS") or "8",
+                os.environ.get("QUACK_CONTAINER_CPUS") or "6",
                 "-m",
-                os.environ.get("QUACK_CONTAINER_MEM") or "6G",
+                os.environ.get("QUACK_CONTAINER_MEM") or "8G",
             ]
             if tmp_env_path is not None:
                 cmd.extend(["--env-file", str(tmp_env_path)])

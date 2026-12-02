@@ -158,8 +158,8 @@ if [[ "$CONTAINER_RT" == "container" ]]; then
     webrtc_vol=${QUACK_WEBRTC_VOL:-quack-webrtc}
     rt_common=(
         run --rm -i --platform linux/arm64
-        -c "${QUACK_CONTAINER_CPUS:-8}"
-        -m "${QUACK_CONTAINER_MEM:-6G}"
+        -c "${QUACK_CONTAINER_CPUS:-6}"
+        -m "${QUACK_CONTAINER_MEM:-8G}"
         -v "$PWD:/work:ro"
         -v "$cargo_vol:/cargo"
         -v "$target_vol:/target"

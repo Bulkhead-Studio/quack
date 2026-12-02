@@ -2355,7 +2355,7 @@ impl Core {
             self.d.mic.set(MicMode::Off);
             return;
         }
-        if self.is_enroll_active() || self.d.mic.mode() == MicMode::Enroll {
+        if self.is_enroll_active() {
             self.d.mic.set(MicMode::Enroll);
             return;
         }
@@ -5939,6 +5939,10 @@ mod tests {
         core.tick();
         assert_eq!(core.d.mic.mode(), MicMode::Stream);
 
+        // First Stop closes the conversation cleanly; go_idle() immediately rings the
+        // deferred `"Tea"` timer from step 5, and a second Stop silences the bell back to Home.
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Ringing);
         core.handle(CoreEvent::Ui(UiEvent::Stop));
         assert_eq!(core.phase, Phase::Home);
     }

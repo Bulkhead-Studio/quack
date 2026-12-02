@@ -23,7 +23,7 @@ IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}
 if [[ "$CONTAINER_RT" == "container" ]]; then
-    BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 else
     BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
 fi
@@ -137,8 +137,8 @@ build_sim() {
         mkdir -p "$BIN_CACHE"
         rt_args=(
             run --rm -i --platform linux/arm64
-            -c "${QUACK_CONTAINER_CPUS:-8}"
-            -m "${QUACK_CONTAINER_MEM:-6G}"
+            -c "${QUACK_CONTAINER_CPUS:-6}"
+            -m "${QUACK_CONTAINER_MEM:-8G}"
             -v "$PWD:/work:ro"
             -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
             -v "${QUACK_TARGET_VOL:-quack-target}:/target"

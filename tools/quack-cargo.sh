@@ -28,7 +28,7 @@ SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
-    BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 else
     BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
 fi
@@ -52,7 +52,7 @@ Environment:
   QUACK_SCCACHE_CACHE     Docker sccache dir (default: ~/.cache/quack-sccache)
   QUACK_WEBRTC_CACHE      Docker WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
   QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
-  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 6 on Apple container)
+  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 2 on Apple container)
   QUACK_NO_SCCACHE=1      Disable sccache wrapper
   QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
 EOF
@@ -105,8 +105,8 @@ run_in_builder() {
     if [[ "$CONTAINER_RT" == "container" ]]; then
         rt_args=(
             run --rm -i --platform linux/arm64
-            -c "${QUACK_CONTAINER_CPUS:-8}"
-            -m "${QUACK_CONTAINER_MEM:-6G}"
+            -c "${QUACK_CONTAINER_CPUS:-6}"
+            -m "${QUACK_CONTAINER_MEM:-8G}"
             -v "$WORK_MOUNT"
             -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
             -v "${QUACK_TARGET_VOL:-quack-target}:/target"

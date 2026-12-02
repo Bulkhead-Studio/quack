@@ -35,7 +35,7 @@ target_cache=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
 sccache_cache=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 webrtc_cache=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
-    build_jobs=${CARGO_BUILD_JOBS:-6}
+    build_jobs=${CARGO_BUILD_JOBS:-2}
     quack_ensure_apple_cache_volumes
 else
     build_jobs=${CARGO_BUILD_JOBS:-8}
@@ -63,8 +63,8 @@ extra_env=()
 if [[ "$CONTAINER_RT" == "container" ]]; then
     rt_args=(
         run --rm -i --platform linux/arm64
-        -c "${QUACK_CONTAINER_CPUS:-8}"
-        -m "${QUACK_CONTAINER_MEM:-6G}"
+        -c "${QUACK_CONTAINER_CPUS:-6}"
+        -m "${QUACK_CONTAINER_MEM:-8G}"
         -v "$PWD:/work:ro"
         -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
         -v "$git_dir:/quack-git:ro"
