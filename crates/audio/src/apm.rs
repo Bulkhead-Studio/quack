@@ -260,6 +260,7 @@ mod imp {
     use webrtc_audio_processing::Processor;
     use webrtc_audio_processing::config::{
         AdaptiveDigital, Config, EchoCanceller, GainController, GainController2,
+        NoiseSuppression, NoiseSuppressionLevel,
     };
 
     pub struct Agc {
@@ -277,9 +278,21 @@ mod imp {
         ///   `-40 dBFS` room hiss into speech-VAD range.
         /// - `max_output_noise_level_dbfs = -38.0` guarantees stationary `-40 dBFS` room noise
         ///   stays well below `-33 dBFS` (`<= -38 dBFS` steady state) with zero false VAD triggers.
+        /// - Keeps WebRTC `noise_suppression = None`: empirical A/B testing showed
+        ///   `NoiseSuppressionLevel::Low` (which force-enables WebRTC HPF) attenuates speech
+        ///   (`-0.77 dB`), drops `layer_a2_double_talk` correlation (`0.716 -> 0.626 < 0.65`), and
+        ///   degrades `hey_quack.tflite` recall (`97.7% -> 94.3%`).
         pub fn new(rate: u32) -> Result<Self, Error> {
+            Self::new_with_noise_suppression(rate, false)
+        }
+
+        pub(super) fn new_with_noise_suppression(rate: u32, low_ns: bool) -> Result<Self, Error> {
             let p = Processor::new(rate).map_err(|e| Error::Device(format!("webrtc: {e}")))?;
             p.set_config(Config {
+                noise_suppression: low_ns.then_some(NoiseSuppression {
+                    level: NoiseSuppressionLevel::Low,
+                    analyze_linear_aec_output: false,
+                }),
                 gain_controller: Some(GainController::GainController2(GainController2 {
                     adaptive_digital: Some(AdaptiveDigital {
                         headroom_db: 6.0,
@@ -2107,6 +2120,267 @@ mod tests {
         assert!(
             dt_barge_triggered,
             "cold-phase echo-leak guard must preserve genuine human double-talk barge-in (max_sustained={dt_max_sustained}ms)"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn ab_benchmark_noise_suppression_low_vs_none() {
+        use crate::virtual_room::{
+            VirtualAcousticRoom, VirtualRoomProfile, double_talk_correlation_and_retention,
+            erle_db, synth_speech_band_16k,
+        };
+        use crate::{ChannelPick, Level, NeuralVad, VadConfig};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (raw_speech, rate) = crate::wav::read_mono(
+            &root.join("../quack/fixtures/e2e-okay-alfred-what-time.wav"),
+            ChannelPick::Average,
+        )
+        .unwrap();
+        assert_eq!(rate, CAPTURE_RATE);
+
+        let scale_to = |pcm: &[i16], target_db: f32| -> Vec<i16> {
+            let cur = Level::of(pcm).rms_dbfs;
+            let gain = 10.0f32.powf((target_db - cur) / 20.0);
+            pcm.iter()
+                .map(|&s| (f32::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        // Warm-up noise + active real human speech at close (-12 dBFS) and far (-26 dBFS).
+        let active_speech = load_active_speech_fixture(-26.0, 125); // 2.5 s active speech
+        let close_speech = scale_to(&active_speech, -12.0);
+        let far_speech = scale_to(&active_speech, -26.0);
+        let quiet_lead = synth_pink_noise_16k(CAPTURE_RATE as usize, 0xAB01_0001, -52.0);
+        let kitchen_bed_34 = synth_pink_noise_16k(far_speech.len(), 0xAB01_0002, -34.0);
+        let kitchen_lead_34 = synth_pink_noise_16k(CAPTURE_RATE as usize * 3, 0xAB01_0003, -34.0);
+
+        let mut none_dt_corr = 0.0f32;
+        let mut none_close_corr = 0.0f32;
+        let mut low_dt_corr = 0.0f32;
+        let mut low_close_corr = 0.0f32;
+
+        for (label, low_ns) in [("NS=None", false), ("NS=Low", true)] {
+            // Metric 1a: Close real human speech (-12 dBFS after 1.0 s quiet room lead-in).
+            let mut agc_close = Agc::new_with_noise_suppression(CAPTURE_RATE, low_ns).unwrap();
+            let mut vad_close = NeuralVad::new(VadConfig::default());
+            let mut lead = quiet_lead.clone();
+            for c in lead.chunks_exact_mut(320) {
+                agc_close.process(c).unwrap();
+                vad_close.feed(c);
+            }
+            let mut out_close = close_speech.clone();
+            let mut close_confirmed_ms = None;
+            for (i, c) in out_close.chunks_exact_mut(320).enumerate() {
+                agc_close.process(c).unwrap();
+                let u = vad_close.feed(c);
+                if close_confirmed_ms.is_none() && u.followup_speech_triggered {
+                    close_confirmed_ms = Some((i + 1) * 20);
+                }
+            }
+            let close_in_db = Level::of(&close_speech).rms_dbfs;
+            let close_out_db = Level::of(&out_close).rms_dbfs;
+            let (close_corr, close_ret) =
+                double_talk_correlation_and_retention(&close_speech, &out_close);
+
+            // Metric 1b: Far real human speech (-26 dBFS after 1.0 s quiet room lead-in).
+            let mut agc_far = Agc::new_with_noise_suppression(CAPTURE_RATE, low_ns).unwrap();
+            let mut vad_far = NeuralVad::new(VadConfig::default());
+            let mut lead_f = quiet_lead.clone();
+            for c in lead_f.chunks_exact_mut(320) {
+                agc_far.process(c).unwrap();
+                vad_far.feed(c);
+            }
+            let mut out_far = far_speech.clone();
+            let mut far_confirmed_ms = None;
+            for (i, c) in out_far.chunks_exact_mut(320).enumerate() {
+                agc_far.process(c).unwrap();
+                let u = vad_far.feed(c);
+                if far_confirmed_ms.is_none() && u.followup_speech_triggered {
+                    far_confirmed_ms = Some((i + 1) * 20);
+                }
+            }
+            let tail = out_far.len() - CAPTURE_RATE as usize;
+            let far_tail_in_db = Level::of(&far_speech[tail..]).rms_dbfs;
+            let far_tail_out_db = Level::of(&out_far[tail..]).rms_dbfs;
+            let (far_corr, far_ret) =
+                double_talk_correlation_and_retention(&far_speech, &out_far);
+
+            // Metric 2: -34 dBFS kitchen noise alone (3.0 s) + -24 dBFS speech in -34 dBFS kitchen noise.
+            let mut agc_noise = Agc::new_with_noise_suppression(CAPTURE_RATE, low_ns).unwrap();
+            let mut vad_noise = NeuralVad::new(VadConfig::for_speaking_barge_in());
+            let mut noise_out = kitchen_lead_34.clone();
+            let mut noise_hits = 0usize;
+            let mut noise_max_sust = 0u32;
+            for c in noise_out.chunks_exact_mut(320) {
+                agc_noise.process(c).unwrap();
+                let u = vad_noise.feed(c);
+                noise_max_sust = noise_max_sust.max(u.sustained_speech_ms);
+                if u.barge_in_triggered || u.followup_speech_triggered {
+                    noise_hits += 1;
+                }
+            }
+            let noise_steady_db = Level::of(&noise_out[CAPTURE_RATE as usize..]).rms_dbfs;
+
+            let speech_24 = scale_to(&active_speech, -24.0);
+            let mut noisy_speech: Vec<i16> = speech_24
+                .iter()
+                .zip(kitchen_bed_34.iter())
+                .map(|(&s, &n)| (s as i32 + n as i32).clamp(-32768, 32767) as i16)
+                .collect();
+            let mut sin_confirmed_ms = None;
+            let mut sin_barge_ms = None;
+            for (i, c) in noisy_speech.chunks_exact_mut(320).enumerate() {
+                agc_noise.process(c).unwrap();
+                let u = vad_noise.feed(c);
+                if sin_barge_ms.is_none() && u.barge_in_triggered {
+                    sin_barge_ms = Some((i + 1) * 20);
+                }
+                if sin_confirmed_ms.is_none() && u.followup_speech_triggered {
+                    sin_confirmed_ms = Some((i + 1) * 20);
+                }
+            }
+            let (sin_corr, sin_ret) =
+                double_talk_correlation_and_retention(&speech_24, &noisy_speech);
+            let sin_tail_db = Level::of(&noisy_speech[tail..]).rms_dbfs;
+
+            // Metric 3a: layer_a2_double_talk (Aec3 -> Agc(NS))
+            let total = CAPTURE_RATE as usize * 4 + CAPTURE_RATE as usize / 2;
+            let dt_start = (CAPTURE_RATE as usize * 5) / 2;
+            let erle_start = (CAPTURE_RATE as usize * 3) / 2;
+            let dt_len = total - dt_start;
+            let far = synth_speech_band_16k(total, 0xA210, 0.75);
+            let profile = VirtualRoomProfile::thinksmart_75pct();
+            let echo_only = VirtualAcousticRoom::new(profile.clone()).process_frame(&far, &[]);
+            let echo_rms = (echo_only[dt_start..]
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / dt_len as f64)
+                .sqrt();
+            let near_unit = synth_speech_band_16k(dt_len, 0xBEEF_9901, 0.75);
+            let near_unit_rms = (near_unit
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / dt_len as f64)
+                .sqrt()
+                .max(1.0);
+            let near_scale = echo_rms / near_unit_rms;
+            let mut near_all = vec![0i16; total];
+            for (dst, &s) in near_all[dt_start..].iter_mut().zip(near_unit.iter()) {
+                *dst = (f64::from(s) * near_scale).round().clamp(-32768.0, 32767.0) as i16;
+            }
+            let mut room = VirtualAcousticRoom::new(profile);
+            let mut aec = Aec3::new(CAPTURE_RATE).unwrap();
+            let mut agc_dt = Agc::new_with_noise_suppression(CAPTURE_RATE, low_ns).unwrap();
+            let mut mic_raw_all = Vec::with_capacity(total);
+            let mut post_all = Vec::with_capacity(total);
+            for (far_f, near_f) in far.chunks_exact(320).zip(near_all.chunks_exact(320)) {
+                let mut mic = room.process_frame(far_f, near_f);
+                mic_raw_all.extend_from_slice(&mic);
+                aec.process_frame(far_f, &mut mic, Some(40)).unwrap();
+                agc_dt.process(&mut mic).unwrap();
+                post_all.extend_from_slice(&mic);
+            }
+            let pre_dt_erle = erle_db(&mic_raw_all[erle_start..dt_start], &post_all[erle_start..dt_start]);
+            let (dt_near_corr, dt_near_ret) =
+                double_talk_correlation_and_retention(&near_all[dt_start..], &post_all[dt_start..]);
+            let (_, dt_echo_ret) =
+                double_talk_correlation_and_retention(&echo_only[dt_start..], &post_all[dt_start..]);
+            let dt_ser_db = 20.0 * (dt_near_ret.max(1e-5) / dt_echo_ret.abs().max(1e-5)).log10();
+
+            // Metric 3b: real-speech cold Turn-1 double-talk barge-in latency
+            let active_turn1: Vec<i16> = raw_speech
+                .chunks_exact(320)
+                .skip_while(|f| Level::of(f).rms_dbfs < -35.0)
+                .take(80)
+                .flatten()
+                .copied()
+                .collect();
+            let scaled_t1 = scale_to(&active_turn1, -13.0);
+            let mut turn1_far = vec![0i16; 100 * 16];
+            turn1_far.extend_from_slice(&scaled_t1[..140 * 16]);
+            turn1_far.extend_from_slice(&vec![0i16; 60 * 16]);
+            turn1_far.extend_from_slice(&scaled_t1[200 * 16..950 * 16]);
+            turn1_far.extend_from_slice(&vec![0i16; 150 * 16]);
+            turn1_far.extend_from_slice(&scaled_t1[..600 * 16]);
+            let active_near_frames: Vec<[i16; 320]> = raw_speech
+                .chunks_exact(320)
+                .filter(|f| Level::of(f).rms_dbfs > -32.0)
+                .map(|f| {
+                    let mut arr = [0i16; 320];
+                    arr.copy_from_slice(f);
+                    arr
+                })
+                .collect();
+            let near_raw: Vec<i16> = active_near_frames
+                .iter()
+                .rev()
+                .cycle()
+                .take(50)
+                .flatten()
+                .copied()
+                .collect();
+            let near_speech_dt = scale_to(&near_raw, -18.0);
+            let mut room_t1 = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+            let mut aec_t1 = Aec3::new(CAPTURE_RATE).unwrap();
+            let mut agc_t1 = Agc::new_with_noise_suppression(CAPTURE_RATE, low_ns).unwrap();
+            let mut vad_t1 = NeuralVad::new(VadConfig::for_speaking_barge_in());
+            let mut t1_barge_at = None;
+            let mut t1_max_sust = 0u32;
+            for (i, chunk) in turn1_far.chunks_exact(320).enumerate() {
+                let t_ms = i * 20;
+                let near_slice = if t_ms >= 500 {
+                    let off = (t_ms - 500) * 16;
+                    if off + 320 <= near_speech_dt.len() {
+                        &near_speech_dt[off..off + 320]
+                    } else {
+                        &[]
+                    }
+                } else {
+                    &[]
+                };
+                let mut mic = room_t1.process_frame(chunk, near_slice);
+                aec_t1.process_frame(chunk, &mut mic, Some(40)).unwrap();
+                agc_t1.process(&mut mic).unwrap();
+                if t_ms >= 350 {
+                    let u = vad_t1.feed(&mic);
+                    t1_max_sust = t1_max_sust.max(u.sustained_speech_ms);
+                    if u.barge_in_triggered && t1_barge_at.is_none() {
+                        t1_barge_at = Some(t_ms - 500);
+                    }
+                }
+            }
+
+            if low_ns {
+                low_dt_corr = dt_near_corr;
+                low_close_corr = close_corr;
+            } else {
+                none_dt_corr = dt_near_corr;
+                none_close_corr = close_corr;
+            }
+
+            eprintln!(
+                "AB [{label}] | close({close_in_db:.1}->{close_out_db:.1} dBFS, corr={close_corr:.3}, ret={close_ret:.3}, vad={close_confirmed_ms:?}ms) \
+                 | far({far_tail_in_db:.1}->{far_tail_out_db:.1} dBFS, corr={far_corr:.3}, ret={far_ret:.3}, vad={far_confirmed_ms:?}ms) \
+                 | noise34(out={noise_steady_db:.2} dBFS, hits={noise_hits}, max_sust={noise_max_sust}ms) \
+                 | sin24_in_34(tail={sin_tail_db:.2} dBFS, corr={sin_corr:.3}, ret={sin_ret:.3}, barge={sin_barge_ms:?}ms, vad={sin_confirmed_ms:?}ms) \
+                 | dt_a2(pre_erle={pre_dt_erle:.2}, near_corr={dt_near_corr:.3}, near_ret={dt_near_ret:.3}, echo_ret={dt_echo_ret:.3}, ser={dt_ser_db:.2}dB) \
+                 | cold_t1_dt(barge_after_onset={t1_barge_at:?}ms, max_sust={t1_max_sust}ms)"
+            );
+        }
+
+        // Empirical gate: NS=None preserves double-talk correlation >= 0.65 and avoids speech
+        // waveform degradation compared to NS=Low (which force-enables WebRTC HPF).
+        assert!(
+            none_dt_corr >= 0.65 && none_dt_corr > low_dt_corr,
+            "NS=None must pass double-talk corr >= 0.65 and beat NS=Low ({none_dt_corr:.3} vs {low_dt_corr:.3})"
+        );
+        assert!(
+            none_close_corr > 0.99 && none_close_corr > low_close_corr,
+            "NS=None must preserve clean speech waveform without attenuation ({none_close_corr:.3} vs {low_close_corr:.3})"
         );
     }
 }

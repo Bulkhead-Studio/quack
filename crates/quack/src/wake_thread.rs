@@ -25,6 +25,81 @@ const MEDIA_BARGE_IN_GRACE_MS: u32 = 450;
 /// Pre-roll frames buffered during `MediaPlaying` VAD confirmation (16 x 20 ms = 320 ms) so
 /// the user's interrupting opening words reach Gemini Live cleanly once `LocalBargeIn` fires.
 const MEDIA_BARGE_IN_PREROLL_FRAMES: usize = 16;
+/// Minimum raw `earshot` speech probability (or `voice_active`) required by [`WakeVadGate`]
+/// before a `microWakeWord` detection can wake the device or re-wake in `MicMode::Stream`.
+const WAKE_VAD_MIN_PROB: f32 = 0.55;
+/// Hangover window (ms) keeping [`WakeVadGate`] open after observed human speech so a
+/// `microWakeWord` sliding window completing at phrase end still clears the gate.
+const WAKE_VAD_HANGOVER_MS: u32 = 450;
+/// Cold-start warmup frames (3 x 20 ms = 60 ms) skipped after `new()`/`reset()` so `earshot`'s
+/// RNN hidden state settles on ambient room noise without opening the gate on step onset.
+const WAKE_VAD_WARMUP_FRAMES: u32 = 3;
+/// Consecutive voiced / high-prob frames (`2 x 20 ms = 40 ms`) required to open [`WakeVadGate`],
+/// rejecting isolated 16 ms broadband spikes while opening within the first vowel of speech.
+const WAKE_VAD_MIN_STREAK_FRAMES: u32 = 2;
+/// Grace period (in audio ms) after entering `MicMode::Stream` before re-wake detections can
+/// fire, ensuring the triggering wake utterance tail never double-fires while allowing a user
+/// to say "Hey Quack" again during a stale `Listening` or follow-up window.
+const STREAM_REWAKE_GRACE_MS: u64 = 2_000;
+
+/// ESPHome-style dual-stage neural VAD gate: requires `earshot` to observe voiced human speech
+/// (`voice_active` or `peak_prob >= 0.55`) within the last `450 ms` before a `microWakeWord`
+/// detection fires, blocking non-speech room transients even under AGC2 pumping.
+struct WakeVadGate {
+    vad: audio::NeuralVad,
+    warmup_frames_left: u32,
+    speech_streak_frames: u32,
+    hangover_remaining_ms: u32,
+}
+
+impl WakeVadGate {
+    fn new() -> Self {
+        Self {
+            // Inner VAD keeps hangover_ms = 0 so WakeVadGate owns the exact 450 ms hangover.
+            vad: audio::NeuralVad::new(audio::VadConfig {
+                hangover_ms: 0,
+                ..audio::VadConfig::default()
+            }),
+            warmup_frames_left: WAKE_VAD_WARMUP_FRAMES,
+            speech_streak_frames: 0,
+            hangover_remaining_ms: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.vad.reset();
+        self.warmup_frames_left = WAKE_VAD_WARMUP_FRAMES;
+        self.speech_streak_frames = 0;
+        self.hangover_remaining_ms = 0;
+    }
+
+    fn feed(&mut self, samples: &[i16]) -> bool {
+        let frame_ms = ((samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64) as u32;
+        let update = self.vad.feed(samples);
+        if self.warmup_frames_left > 0 {
+            self.warmup_frames_left -= 1;
+            self.speech_streak_frames = 0;
+            self.hangover_remaining_ms = 0;
+            return false;
+        }
+        if update.voice_active || update.peak_prob >= WAKE_VAD_MIN_PROB {
+            self.speech_streak_frames = self.speech_streak_frames.saturating_add(1);
+            if self.speech_streak_frames >= WAKE_VAD_MIN_STREAK_FRAMES {
+                self.hangover_remaining_ms = WAKE_VAD_HANGOVER_MS;
+            } else {
+                self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
+            }
+        } else {
+            self.speech_streak_frames = 0;
+            self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
+        }
+        self.is_open()
+    }
+
+    fn is_open(&self) -> bool {
+        self.hangover_remaining_ms > 0
+    }
+}
 
 struct MediaBargeInGuard {
     vad: audio::NeuralVad,
@@ -102,7 +177,9 @@ pub fn spawn(
             let mut last_stats = Instant::now();
             let mut stop_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
+            let mut wake_vad = WakeVadGate::new();
             let mut last_sensitivity: Option<crate::settings::WakeSensitivity> = None;
+            let mut stream_audio_ms: Option<u64> = None;
             // The last frames heard by the detector: sent after a detection, so the phrase keeps
             // a first word said without a pause (the detector fires a little after "Alfred").
             let mut recent: VecDeque<CaptureFrame> = VecDeque::with_capacity(PRE_ROLL_FRAMES + 1);
@@ -131,6 +208,7 @@ pub fn spawn(
                                 m.phrase()
                             );
                             detector = Some(new_det);
+                            wake_vad.reset();
                             recent.clear();
                         }
                         Err(e) => {
@@ -146,6 +224,7 @@ pub fn spawn(
                     if let Some(d) = &mut detector {
                         d.reset();
                     }
+                    wake_vad.reset();
                 }
                 // Settings → the wake word's sensitivity: a step around the detector's own cutoff.
                 if let Some(s) = mic.take_wake_sensitivity() {
@@ -187,6 +266,7 @@ pub fn spawn(
                 stop_was_on = stop_on;
                 if stop_fired {
                     barge_in.disarm();
+                    wake_vad.reset();
                 } else if mic.local_barge_in_enabled() && mic.mode() == MicMode::Wake {
                     if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
                         mic.set_local_barge_in(false);
@@ -194,6 +274,7 @@ pub fn spawn(
                         if let Some(d) = &mut detector {
                             d.reset();
                         }
+                        wake_vad.reset();
                         recent.clear();
                         if core
                             .send(CoreEvent::LocalBargeIn {
@@ -226,15 +307,32 @@ pub fn spawn(
                 }
                 match mic.mode() {
                     MicMode::Wake => {
+                        stream_audio_ms = None;
                         let Some(d) = &mut detector else { continue };
+                        let wake_vad_open = wake_vad.feed(&frame.samples);
                         let result = d.feed(&frame.samples);
                         recent.push_back(frame);
                         if recent.len() > PRE_ROLL_FRAMES {
                             recent.pop_front();
                         }
                         match result {
+                            Ok(Some(det)) if !wake_vad_open => {
+                                log::debug!(
+                                    event = "wake_vad_suppressed",
+                                    id = det.name.as_str(),
+                                    score = det.probability as f64,
+                                    mode = "wake";
+                                    "wake word {} suppressed by WakeVadGate (no voiced speech in last {} ms)",
+                                    det.name,
+                                    WAKE_VAD_HANGOVER_MS
+                                );
+                                d.reset();
+                                recent.clear();
+                            }
                             Ok(Some(det)) => {
                                 mic.set(MicMode::Stream);
+                                d.reset();
+                                wake_vad.reset();
                                 if core.send(CoreEvent::WakeWord(det)).is_err() {
                                     break;
                                 }
@@ -255,11 +353,61 @@ pub fn spawn(
                     }
                     MicMode::Stream => {
                         recent.clear();
+                        if stream_audio_ms.is_none() {
+                            if let Some(d) = &mut detector {
+                                d.reset();
+                            }
+                            wake_vad.reset();
+                            stream_audio_ms = Some(0);
+                        }
+                        let frame_ms =
+                            (frame.samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64;
+                        let elapsed_ms = stream_audio_ms.unwrap_or(0).saturating_add(frame_ms);
+                        stream_audio_ms = Some(elapsed_ms);
+                        let wake_vad_open = wake_vad.feed(&frame.samples);
+                        let mut rewake = None;
+                        if let Some(d) = &mut detector {
+                            match d.feed(&frame.samples) {
+                                Ok(Some(_det)) if elapsed_ms < STREAM_REWAKE_GRACE_MS => {
+                                    d.reset();
+                                }
+                                Ok(Some(det)) if !wake_vad_open => {
+                                    log::debug!(
+                                        event = "wake_vad_suppressed",
+                                        id = det.name.as_str(),
+                                        score = det.probability as f64,
+                                        mode = "stream";
+                                        "stream re-wake {} suppressed by WakeVadGate",
+                                        det.name
+                                    );
+                                    d.reset();
+                                }
+                                Ok(Some(det)) => {
+                                    rewake = Some(det);
+                                }
+                                Ok(None) => {}
+                                Err(e) => log::warn!("wake word (stream): {e}"),
+                            }
+                        }
                         if core.send(CoreEvent::MicFrame { frame, wake_preroll: false }).is_err() {
                             break;
                         }
+                        if let Some(det) = rewake {
+                            if let Some(d) = &mut detector {
+                                d.reset();
+                            }
+                            wake_vad.reset();
+                            stream_audio_ms = Some(0);
+                            if core.send(CoreEvent::WakeWord(det)).is_err() {
+                                break;
+                            }
+                        }
                     }
-                    MicMode::Enroll | MicMode::Off => recent.clear(),
+                    MicMode::Enroll | MicMode::Off => {
+                        stream_audio_ms = None;
+                        wake_vad.reset();
+                        recent.clear();
+                    }
                 }
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     last_stats = Instant::now();
@@ -325,6 +473,8 @@ pub fn spawn_manager_with_snooze(
             let mut stop_was_on = false;
             let mut snooze_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
+            let mut wake_vad = WakeVadGate::new();
+            let mut stream_audio_ms: Option<u64> = None;
             let mut pre_roll_limit = manager
                 .as_ref()
                 .map_or(PRE_ROLL_FRAMES, wakeword::WakeManager::recommended_pre_roll_frames);
@@ -359,6 +509,7 @@ pub fn spawn_manager_with_snooze(
                                 pre_roll_limit
                             );
                             manager = Some(new_mgr);
+                            wake_vad.reset();
                             recent.clear();
                         }
                         Err(e) => {
@@ -383,6 +534,7 @@ pub fn spawn_manager_with_snooze(
                             Ok(new_mgr) => {
                                 pre_roll_limit = new_mgr.recommended_pre_roll_frames();
                                 manager = Some(new_mgr);
+                                wake_vad.reset();
                                 recent.clear();
                             }
                             Err(e) => log::warn!("single wake swap failed: {e}"),
@@ -393,6 +545,7 @@ pub fn spawn_manager_with_snooze(
                     if let Some(m) = &mut manager {
                         m.reset();
                     }
+                    wake_vad.reset();
                 }
                 if let Some(level) = mic.take_wake_sensitivity_level() {
                     if let Some(m) = &mut manager {
@@ -480,6 +633,7 @@ pub fn spawn_manager_with_snooze(
 
                 if stop_fired || snooze_fired {
                     barge_in.disarm();
+                    wake_vad.reset();
                     if let Some(m) = &mut manager {
                         m.reset();
                     }
@@ -492,6 +646,7 @@ pub fn spawn_manager_with_snooze(
                             if let Some(m) = &mut manager {
                                 m.reset();
                             }
+                            wake_vad.reset();
                             recent.clear();
                             if core
                                 .send(CoreEvent::LocalBargeIn {
@@ -524,15 +679,37 @@ pub fn spawn_manager_with_snooze(
                     }
                     match mic.mode() {
                         MicMode::Wake => {
+                            stream_audio_ms = None;
                             let Some(m) = &mut manager else { continue };
+                            let wake_vad_open = wake_vad.feed(&frame.samples);
                             let result = m.feed(&frame.samples);
                             recent.push_back(frame);
                             while recent.len() > pre_roll_limit {
                                 recent.pop_front();
                             }
                             match result {
+                                Ok(Some(det))
+                                    if det.engine == wakeword::WakeEngineKind::MicroWakeWord
+                                        && !wake_vad_open =>
+                                {
+                                    log::debug!(
+                                        event = "wake_vad_suppressed",
+                                        id = det.id.as_str(),
+                                        engine = det.engine.as_str(),
+                                        score = det.score as f64,
+                                        threshold = det.threshold as f64,
+                                        mode = "wake";
+                                        "wake word {} suppressed by WakeVadGate (no voiced speech in last {} ms)",
+                                        det.id,
+                                        WAKE_VAD_HANGOVER_MS
+                                    );
+                                    m.reset();
+                                    recent.clear();
+                                }
                                 Ok(Some(det)) => {
                                     mic.set(MicMode::Stream);
+                                    m.reset();
+                                    wake_vad.reset();
                                     if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                         break;
                                     }
@@ -553,18 +730,75 @@ pub fn spawn_manager_with_snooze(
                         }
                         MicMode::Stream => {
                             recent.clear();
+                            if stream_audio_ms.is_none() {
+                                if let Some(m) = &mut manager {
+                                    m.reset();
+                                }
+                                wake_vad.reset();
+                                stream_audio_ms = Some(0);
+                            }
+                            let frame_ms =
+                                (frame.samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64;
+                            let elapsed_ms = stream_audio_ms.unwrap_or(0).saturating_add(frame_ms);
+                            stream_audio_ms = Some(elapsed_ms);
+                            let wake_vad_open = wake_vad.feed(&frame.samples);
+                            let mut rewake = None;
+                            if let Some(m) = &mut manager {
+                                match m.feed(&frame.samples) {
+                                    Ok(Some(_det)) if elapsed_ms < STREAM_REWAKE_GRACE_MS => {
+                                        m.reset();
+                                    }
+                                    Ok(Some(det))
+                                        if det.engine == wakeword::WakeEngineKind::MicroWakeWord
+                                            && !wake_vad_open =>
+                                    {
+                                        log::debug!(
+                                            event = "wake_vad_suppressed",
+                                            id = det.id.as_str(),
+                                            engine = det.engine.as_str(),
+                                            score = det.score as f64,
+                                            threshold = det.threshold as f64,
+                                            mode = "stream";
+                                            "stream re-wake {} suppressed by WakeVadGate",
+                                            det.id
+                                        );
+                                        m.reset();
+                                    }
+                                    Ok(Some(det)) => {
+                                        rewake = Some(det);
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => log::warn!("wake manager (stream): {e}"),
+                                }
+                            }
                             if core.send(CoreEvent::MicFrame { frame, wake_preroll: false }).is_err() {
                                 break;
                             }
+                            if let Some(det) = rewake {
+                                if let Some(m) = &mut manager {
+                                    m.reset();
+                                }
+                                wake_vad.reset();
+                                stream_audio_ms = Some(0);
+                                if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
+                                    break;
+                                }
+                            }
                         }
                         MicMode::Enroll => {
+                            stream_audio_ms = None;
+                            wake_vad.reset();
                             recent.clear();
                             if let Some(tx) = &enroll_tx {
                                 // Never block capture thread during enrollment.
                                 let _ = tx.try_send(frame);
                             }
                         }
-                        MicMode::Off => recent.clear(),
+                        MicMode::Off => {
+                            stream_audio_ms = None;
+                            wake_vad.reset();
+                            recent.clear();
+                        }
                     }
                 }
 
@@ -751,6 +985,361 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, CoreEvent::SnoozeWord(_))),
             "expected SnoozeWord when snooze_listening is true and MicMode::Wake"
+        );
+    }
+
+    fn synth_pink_noise_pcm(duration_ms: usize, seed: u32, target_rms_dbfs: f32) -> Vec<i16> {
+        let len = (audio::CAPTURE_RATE as usize * duration_ms) / 1000;
+        let mut lcg = seed;
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) =
+            (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            let white = (((lcg >> 16) as i16) as f64) / 32768.0;
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+            b6 = white * 0.115926;
+            raw.push(pink);
+        }
+        let rms = (raw.iter().map(|&x| x * x).sum::<f64>() / raw.len().max(1) as f64).sqrt();
+        let target_lin = 10.0f64.powf(target_rms_dbfs as f64 / 20.0) * 32768.0;
+        let scale = if rms > 1e-9 { target_lin / rms } else { 0.0 };
+        raw.into_iter()
+            .map(|x| (x * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    fn send_pcm_frames(tx: &mpsc::SyncSender<CaptureFrame>, pcm: &[i16]) {
+        for (i, chunk) in pcm.chunks_exact(audio::FRAME_SAMPLES).enumerate() {
+            tx.send(CaptureFrame {
+                samples: chunk.to_vec().into(),
+                index: i as u64,
+                level: audio::Level::of(chunk),
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn wake_vad_gate_tracks_450ms_speech_hangover_and_rejects_room_noise() {
+        let mut gate = WakeVadGate::new();
+
+        // 2.0 s of -34 dBFS pink room noise must keep WakeVadGate strictly closed.
+        let noise = synth_pink_noise_pcm(2000, 0xA010_0001, -34.0);
+        for chunk in noise.chunks_exact(audio::FRAME_SAMPLES) {
+            assert!(
+                !gate.feed(chunk),
+                "WakeVadGate must stay closed on -34 dBFS room noise"
+            );
+        }
+
+        // Real speech opens the gate and holds for 450 ms of trailing silence before closing.
+        let speech = load_speech_fixture();
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .expect("voiced region in speech fixture");
+        let active_slice = &speech[active_start..(active_start + 8_000).min(speech.len())];
+        let mut opened = false;
+        for chunk in active_slice.chunks_exact(audio::FRAME_SAMPLES) {
+            opened |= gate.feed(chunk);
+        }
+        assert!(opened && gate.is_open(), "WakeVadGate must open on active human speech");
+
+        // Silence frames drain earshot's 1-2 frame GRU decay plus the 450 ms hangover cleanly.
+        let silence = [0i16; audio::FRAME_SAMPLES];
+        let mut closed_at_ms = None;
+        for step in 1..=35 {
+            if !gate.feed(&silence) && closed_at_ms.is_none() {
+                closed_at_ms = Some(step * 20);
+            }
+        }
+        assert!(
+            closed_at_ms.is_some_and(|ms| (440..=520).contains(&ms)),
+            "expected WakeVadGate hangover near 450 ms, closed at {closed_at_ms:?} ms"
+        );
+        assert!(!gate.is_open(), "WakeVadGate must remain closed after hangover drains");
+    }
+
+    #[test]
+    fn room_noise_wake_is_suppressed_by_wake_vad_gate_while_real_speech_wakes() {
+        let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../characters/alfred/wakeword/okay_alfred.json");
+        // Ultra-low cutoff (0.01) forces microWakeWord to emit detections on -34 dBFS pink noise,
+        // proving WakeVadGate actively suppresses non-speech false wakes in both spawn() and
+        // spawn_manager_with_snooze().
+        let mut forced_fp_cfg = wakeword::DetectorConfig::default();
+        forced_fp_cfg.cutoff = Some(0.01);
+        let noise = synth_pink_noise_pcm(2200, 0xA020_0002, -34.0);
+        let silence_pad = vec![0i16; audio::CAPTURE_RATE as usize];
+
+        // 1a. Legacy spawn(): room noise suppressed.
+        let det_noise = wakeword::Detector::new(
+            &wakeword::Model::load(&alfred_manifest).unwrap(),
+            &forced_fp_cfg,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::sync_channel(noise.len() / audio::FRAME_SAMPLES + 2);
+        send_pcm_frames(&tx, &noise);
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn(rx, Some(det_noise), Vec::new(), Arc::clone(&mic), core_tx, Arc::new(Mutex::new(None)))
+            .unwrap()
+            .join()
+            .unwrap();
+        let events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(
+            events.iter().all(|e| !matches!(e, CoreEvent::WakeWord(_))),
+            "spawn() must suppress room-noise wake detections via WakeVadGate"
+        );
+        assert_eq!(mic.mode(), MicMode::Wake);
+
+        // 1b. spawn_manager_with_snooze(): room noise suppressed.
+        let forced_spec = wakeword::WakeSlotSpec {
+            meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+            detector_cfg: forced_fp_cfg,
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        };
+        let mgr_noise = wakeword::WakeManager::from_slots(&[forced_spec], Duration::from_secs(2))
+            .unwrap();
+        let (tx, rx) = mpsc::sync_channel(noise.len() / audio::FRAME_SAMPLES + 2);
+        send_pcm_frames(&tx, &noise);
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn_manager_with_snooze(
+            rx,
+            Some(mgr_noise),
+            None,
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&mic),
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        let events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, CoreEvent::QuackWakeDetected(_))),
+            "spawn_manager_with_snooze() must suppress room-noise wake detections via WakeVadGate"
+        );
+        assert_eq!(mic.mode(), MicMode::Wake);
+
+        // 2. Real human speech wakes cleanly through WakeVadGate in both spawn() and
+        //    spawn_manager_with_snooze() at default production cutoff.
+        let speech = load_speech_fixture();
+        let mut speech_stream = silence_pad;
+        speech_stream.extend_from_slice(&speech);
+
+        let det_real = wakeword::Detector::new(
+            &wakeword::Model::load(&alfred_manifest).unwrap(),
+            &wakeword::DetectorConfig::default(),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::sync_channel(speech_stream.len() / audio::FRAME_SAMPLES + 2);
+        send_pcm_frames(&tx, &speech_stream);
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn(rx, Some(det_real), Vec::new(), Arc::clone(&mic), core_tx, Arc::new(Mutex::new(None)))
+            .unwrap()
+            .join()
+            .unwrap();
+        let ev_spawn: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(
+            ev_spawn.iter().any(|e| matches!(e, CoreEvent::WakeWord(_))),
+            "spawn() must emit WakeWord on real speech through WakeVadGate"
+        );
+
+        let real_spec = wakeword::WakeSlotSpec {
+            meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        };
+        let mgr_real =
+            wakeword::WakeManager::from_slots(&[real_spec], Duration::from_secs(2)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(speech_stream.len() / audio::FRAME_SAMPLES + 2);
+        send_pcm_frames(&tx, &speech_stream);
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn_manager_with_snooze(
+            rx,
+            Some(mgr_real),
+            None,
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&mic),
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        let ev_mgr: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(
+            ev_mgr
+                .iter()
+                .any(|e| matches!(e, CoreEvent::QuackWakeDetected(_))),
+            "spawn_manager_with_snooze() must emit QuackWakeDetected on real speech through WakeVadGate"
+        );
+    }
+
+    #[test]
+    fn stream_mode_rewake_fires_after_grace_without_interrupting_mic_frames() {
+        let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../characters/alfred/wakeword/okay_alfred.json");
+        let spec = wakeword::WakeSlotSpec {
+            meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        };
+        let speech = load_speech_fixture();
+
+        let run_stream = |pcm: &[i16], spec: &wakeword::WakeSlotSpec| -> Vec<CoreEvent> {
+            let mgr = wakeword::WakeManager::from_slots(&[spec.clone()], Duration::from_secs(2))
+                .unwrap();
+            let (tx, rx) = mpsc::sync_channel(pcm.len() / audio::FRAME_SAMPLES + 2);
+            send_pcm_frames(&tx, pcm);
+            drop(tx);
+            let mic = Arc::new(MicControl::default());
+            mic.set(MicMode::Stream);
+            let (core_tx, core_rx) = mpsc::channel();
+            let h = spawn_manager(
+                rx,
+                Some(mgr),
+                None,
+                Duration::from_secs(2),
+                mic,
+                core_tx,
+                None,
+                Arc::new(Mutex::new(None)),
+            )
+            .unwrap();
+            h.join().unwrap();
+            core_rx.try_iter().collect()
+        };
+
+        // 1. Wake phrase spoken strictly inside the 2.0 s Stream entry grace window must be
+        //    suppressed while every MicFrame streams uninterrupted.
+        let mut inside_grace =
+            speech[..speech.len().min(audio::CAPTURE_RATE as usize * 18 / 10)].to_vec();
+        inside_grace.truncate((inside_grace.len() / audio::FRAME_SAMPLES) * audio::FRAME_SAMPLES);
+        let expected_inside_frames = inside_grace.len() / audio::FRAME_SAMPLES;
+        let early_events = run_stream(&inside_grace, &spec);
+        assert_eq!(
+            early_events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::MicFrame { wake_preroll: false, .. }))
+                .count(),
+            expected_inside_frames,
+            "every MicFrame must stream uninterrupted during Stream grace"
+        );
+        assert!(
+            early_events
+                .iter()
+                .all(|e| !matches!(e, CoreEvent::QuackWakeDetected(_))),
+            "re-wake inside 2.0 s Stream entry grace must be suppressed"
+        );
+
+        // 2. Wake phrase spoken > 2.0 s into MicMode::Stream emits QuackWakeDetected while
+        //    every single MicFrame still streams uninterrupted.
+        let mut after_grace = vec![0i16; audio::CAPTURE_RATE as usize * 22 / 10]; // 2.2 s
+        after_grace.extend_from_slice(&speech);
+        let expected_after_frames = after_grace.len() / audio::FRAME_SAMPLES;
+        let late_events = run_stream(&after_grace, &spec);
+        assert_eq!(
+            late_events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::MicFrame { wake_preroll: false, .. }))
+                .count(),
+            expected_after_frames,
+            "every MicFrame must stream uninterrupted even when Stream re-wake fires"
+        );
+        assert_eq!(
+            late_events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::QuackWakeDetected(_)))
+                .count(),
+            1,
+            "expected QuackWakeDetected once wake word is spoken > 2.0 s into MicMode::Stream"
+        );
+
+        // 3. Room noise past the 2.0 s Stream entry grace is still suppressed by WakeVadGate even
+        //    with an ultra-low 0.01 cutoff, while every MicFrame streams uninterrupted.
+        let mut forced_fp_cfg = wakeword::DetectorConfig::default();
+        forced_fp_cfg.cutoff = Some(0.01);
+        let noise_spec = wakeword::WakeSlotSpec {
+            meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+            detector_cfg: forced_fp_cfg,
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        };
+        let noise_after_grace = synth_pink_noise_pcm(4_000, 0xA030_0003, -34.0);
+        let expected_noise_frames = noise_after_grace.len() / audio::FRAME_SAMPLES;
+        let noise_events = run_stream(&noise_after_grace, &noise_spec);
+        assert_eq!(
+            noise_events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::MicFrame { wake_preroll: false, .. }))
+                .count(),
+            expected_noise_frames
+        );
+        assert!(
+            noise_events
+                .iter()
+                .all(|e| !matches!(e, CoreEvent::QuackWakeDetected(_))),
+            "room noise past 2.0 s Stream grace must be suppressed by WakeVadGate"
+        );
+
+        // 4. Legacy spawn() also emits CoreEvent::WakeWord after 2.0 s Stream grace without
+        //    dropping any MicFrame.
+        let det = wakeword::Detector::new(
+            &wakeword::Model::load(&alfred_manifest).unwrap(),
+            &wakeword::DetectorConfig::default(),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::sync_channel(after_grace.len() / audio::FRAME_SAMPLES + 2);
+        send_pcm_frames(&tx, &after_grace);
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Stream);
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn(rx, Some(det), Vec::new(), mic, core_tx, Arc::new(Mutex::new(None)))
+            .unwrap()
+            .join()
+            .unwrap();
+        let legacy_events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert_eq!(
+            legacy_events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::MicFrame { wake_preroll: false, .. }))
+                .count(),
+            expected_after_frames
+        );
+        assert_eq!(
+            legacy_events
+                .iter()
+                .filter(|e| matches!(e, CoreEvent::WakeWord(_)))
+                .count(),
+            1,
+            "legacy spawn() must emit WakeWord after 2.0 s Stream grace"
         );
     }
 }

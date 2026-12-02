@@ -30,6 +30,23 @@ pub const VAD_FRAME_MS: u32 = 16;
 /// floors cannot accumulate speech streaks even if spectral shape resembles voice.
 const DEFAULT_VOICE_FLOOR_DBFS: f32 = -42.0;
 
+/// Adaptive ambient noise floor bounds (dBFS) for quiet bedrooms vs noisy `-35 dBFS` kitchens.
+const NOISE_FLOOR_MIN_DBFS: f32 = -65.0;
+const NOISE_FLOOR_MAX_DBFS: f32 = -30.0;
+/// Cold-start noise floor (dBFS) before any non-speech frames arrive, keeping initial voiced
+/// gating at `-42.0 dBFS` until a louder room floor is observed.
+const NOISE_FLOOR_INITIAL_DBFS: f32 = -55.0;
+/// Maximum raw neural speech probability (`prob < 0.25`) eligible to update the ambient noise
+/// floor estimator so human speech never pulls the floor upward.
+const NOISE_FLOOR_UPDATE_MAX_PROB: f32 = 0.25;
+/// Slow upward EMA factor per 16 ms chunk so brief non-speech transients never spike the floor.
+const NOISE_FLOOR_ALPHA_UP: f32 = 0.03;
+/// Fast downward EMA factor per 16 ms chunk so the floor recovers rapidly when room noise stops.
+const NOISE_FLOOR_ALPHA_DOWN: f32 = 0.15;
+/// Required SNR margin above the adaptive ambient noise floor for voiced speech and barge-in.
+const ADAPTIVE_VOICED_MARGIN_DB: f32 = 4.5;
+const ADAPTIVE_BARGE_IN_MARGIN_DB: f32 = 6.0;
+
 /// Brief unvoiced gap bridged across plosive / stop-consonant closures (3 chunks = 48 ms)
 /// inside continuous human speech without merging separate transient clinks or baby coos.
 const CONSONANT_BRIDGE_MS: u32 = 48;
@@ -112,6 +129,7 @@ pub struct NeuralVad {
     unvoiced_gap_ms: u32,
     barge_in_speech_ms: u32,
     barge_in_gap_ms: u32,
+    noise_floor_dbfs: f32,
 }
 
 impl fmt::Debug for NeuralVad {
@@ -123,6 +141,7 @@ impl fmt::Debug for NeuralVad {
             .field("hangover_remaining_ms", &self.hangover_remaining_ms)
             .field("sustained_speech_ms", &self.sustained_speech_ms)
             .field("barge_in_speech_ms", &self.barge_in_speech_ms)
+            .field("noise_floor_dbfs", &self.noise_floor_dbfs)
             .finish()
     }
 }
@@ -147,6 +166,7 @@ impl NeuralVad {
             unvoiced_gap_ms: 0,
             barge_in_speech_ms: 0,
             barge_in_gap_ms: 0,
+            noise_floor_dbfs: NOISE_FLOOR_INITIAL_DBFS,
         }
     }
 
@@ -165,7 +185,13 @@ impl NeuralVad {
         self.barge_in_speech_ms
     }
 
-    /// Resets detector state, staging buffer, and all speech/hangover counters cleanly.
+    /// Current adaptive ambient noise floor estimate in dBFS (`[-65.0, -30.0]`).
+    pub fn noise_floor_dbfs(&self) -> f32 {
+        self.noise_floor_dbfs
+    }
+
+    /// Resets detector state, staging buffer, and all speech/hangover counters cleanly while
+    /// preserving the learned ambient room noise floor estimate.
     pub fn reset(&mut self) {
         self.detector.reset();
         self.pending_len = 0;
@@ -227,11 +253,27 @@ impl NeuralVad {
         let score = self.detector.predict(chunk);
         let prob = score.as_f32();
         let rms_dbfs = Level::of(chunk).rms_dbfs;
+        if prob < NOISE_FLOOR_UPDATE_MAX_PROB && rms_dbfs.is_finite() {
+            let target = rms_dbfs.clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
+            let alpha = if target < self.noise_floor_dbfs {
+                NOISE_FLOOR_ALPHA_DOWN
+            } else {
+                NOISE_FLOOR_ALPHA_UP
+            };
+            self.noise_floor_dbfs = (self.noise_floor_dbfs
+                + alpha * (target - self.noise_floor_dbfs))
+                .clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
+        }
         let threshold = self.cfg.speech_threshold.clamp(0.0, 1.0);
-        let voice_floor = self.cfg.barge_in_min_rms_dbfs.min(DEFAULT_VOICE_FLOOR_DBFS);
+        let base_voice_floor = self.cfg.barge_in_min_rms_dbfs.min(DEFAULT_VOICE_FLOOR_DBFS);
+        let voiced_floor = base_voice_floor.max(self.noise_floor_dbfs + ADAPTIVE_VOICED_MARGIN_DB);
+        let barge_in_floor = self
+            .cfg
+            .barge_in_min_rms_dbfs
+            .max(self.noise_floor_dbfs + ADAPTIVE_BARGE_IN_MARGIN_DB);
 
-        let chunk_voiced = prob >= threshold && rms_dbfs.is_finite() && rms_dbfs >= voice_floor;
-        let chunk_barge_in = chunk_voiced && rms_dbfs >= self.cfg.barge_in_min_rms_dbfs;
+        let chunk_voiced = prob >= threshold && rms_dbfs.is_finite() && rms_dbfs >= voiced_floor;
+        let chunk_barge_in = chunk_voiced && rms_dbfs >= barge_in_floor;
 
         if chunk_voiced {
             self.voice_active = true;
@@ -495,5 +537,160 @@ mod tests {
         assert_eq!(vad.barge_in_speech_ms(), 0);
         assert!(!after.barge_in_triggered);
         assert!(!after.followup_speech_triggered);
+    }
+
+    fn synth_pink_noise(duration_ms: usize, seed: u32, target_rms_dbfs: f32) -> Vec<i16> {
+        let len = (VAD_SAMPLE_RATE as usize * duration_ms) / 1000;
+        let mut lcg = seed;
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) =
+            (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            let white = (((lcg >> 16) as i16) as f64) / 32768.0;
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+            b6 = white * 0.115926;
+            raw.push(pink);
+        }
+        let rms = (raw.iter().map(|&x| x * x).sum::<f64>() / raw.len().max(1) as f64).sqrt();
+        let target_lin = 10.0f64.powf(target_rms_dbfs as f64 / 20.0) * 32768.0;
+        let scale = if rms > 1e-9 { target_lin / rms } else { 0.0 };
+        raw.into_iter()
+            .map(|x| (x * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    fn active_real_speech_slice(duration_ms: usize, target_rms_dbfs: f32) -> Vec<i16> {
+        let speech = load_real_speech_fixture();
+        let active: Vec<i16> = speech
+            .chunks_exact(FRAME_SAMPLES)
+            .filter(|f| Level::of(f).rms_dbfs >= -35.0)
+            .flatten()
+            .copied()
+            .collect();
+        let want = (VAD_SAMPLE_RATE as usize * duration_ms) / 1000;
+        let repeated: Vec<i16> = active.into_iter().cycle().take(want).collect();
+        scale_to_dbfs(&repeated, target_rms_dbfs)
+    }
+
+    #[test]
+    fn speaking_barge_in_config_preserves_220ms_invariant() {
+        let cfg = VadConfig::for_speaking_barge_in();
+        assert_eq!(cfg.barge_in_min_speech_ms, 220);
+        assert_eq!(cfg.barge_in_min_rms_dbfs, -32.0);
+    }
+
+    #[test]
+    fn quiet_bedroom_far_field_confirms_without_raising_noise_floor() {
+        let mut vad = NeuralVad::default();
+
+        // 1.5 s of quiet -56 dBFS bedroom pink noise pulls floor down cleanly.
+        let bedroom = synth_pink_noise(1500, 0xBED0_0001, -56.0);
+        for chunk in bedroom.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            assert!(!upd.voice_active);
+            assert!(!upd.followup_speech_triggered);
+            assert!(!upd.barge_in_triggered);
+        }
+        assert!(
+            vad.noise_floor_dbfs() <= -53.0 && vad.noise_floor_dbfs() >= -65.0,
+            "expected quiet bedroom noise floor near -56 dBFS, got {:.2}",
+            vad.noise_floor_dbfs()
+        );
+
+        // Quiet far-field speech at -34 dBFS (+8 dB above -42 dBFS floor) confirms cleanly and
+        // never pulls the adaptive noise floor upward.
+        let far_speech = active_real_speech_slice(1600, -34.0);
+        let floor_before = vad.noise_floor_dbfs();
+        let mut saw_followup = false;
+        for chunk in far_speech.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            saw_followup |= upd.followup_speech_triggered;
+        }
+        assert!(
+            saw_followup,
+            "quiet bedroom far-field speech at -34 dBFS must confirm follow-up"
+        );
+        assert!(
+            vad.noise_floor_dbfs() <= floor_before + 1.5,
+            "speech must never pull noise floor up ({:.2} -> {:.2})",
+            floor_before,
+            vad.noise_floor_dbfs()
+        );
+    }
+
+    #[test]
+    fn noisy_minus_35_dbfs_kitchen_floor_rejects_noise_and_detects_speech_in_noise() {
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+
+        // 1. Feed 2.0 s of -35 dBFS noisy kitchen floor -> floor adapts slowly upward near -35 dBFS.
+        let kitchen = synth_pink_noise(2000, 0x417C_0002, -35.0);
+        for chunk in kitchen.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            assert!(!upd.barge_in_triggered, "-35 dBFS kitchen noise must never trigger barge-in");
+            assert!(!upd.followup_speech_triggered, "-35 dBFS kitchen noise must never trigger follow-up");
+        }
+        assert!(
+            vad.noise_floor_dbfs() >= -38.0 && vad.noise_floor_dbfs() <= -30.0,
+            "expected adaptive noise floor near -35 dBFS, got {:.2}",
+            vad.noise_floor_dbfs()
+        );
+
+        // Even a voice-shaped signal sitting at the -35 dBFS ambient floor is rejected because
+        // chunk_voiced requires >= max(-42.0, noise_floor_dbfs + 4.5 dB) (~ -30.5 dBFS).
+        let floor_voice = synth_voice_burst(500, -35.0);
+        for chunk in floor_voice.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            assert!(
+                !upd.voice_active && !upd.barge_in_triggered && !upd.followup_speech_triggered,
+                "signal at -35 dBFS kitchen floor must be rejected (floor={:.2}, active={}, sust={}ms)",
+                vad.noise_floor_dbfs(),
+                upd.voice_active,
+                upd.sustained_speech_ms
+            );
+        }
+
+        // 2. Real human speech in -35 dBFS kitchen noise (-21 dBFS speech + -35 dBFS noise)
+        //    passes both adaptive voiced and barge-in SNR gates without pulling floor up.
+        let speech = active_real_speech_slice(1600, -21.0);
+        let noise_bed = synth_pink_noise(1600, 0x417C_0003, -35.0);
+        let mixed: Vec<i16> = speech
+            .iter()
+            .zip(noise_bed.iter())
+            .map(|(&s, &n)| (s as i32 + n as i32).clamp(-32768, 32767) as i16)
+            .collect();
+        let floor_before_speech = vad.noise_floor_dbfs();
+        let mut saw_barge = false;
+        let mut saw_followup = false;
+        for chunk in mixed.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            saw_barge |= upd.barge_in_triggered;
+            saw_followup |= upd.followup_speech_triggered;
+        }
+        assert!(saw_barge, "speech in -35 dBFS kitchen noise must trigger barge-in");
+        assert!(saw_followup, "speech in -35 dBFS kitchen noise must confirm follow-up");
+        assert!(
+            vad.noise_floor_dbfs() <= floor_before_speech + 1.0,
+            "speech in noise must not pull noise floor up ({:.2} -> {:.2})",
+            floor_before_speech,
+            vad.noise_floor_dbfs()
+        );
+
+        // 3. Returning to quiet room (-58 dBFS) drops the floor rapidly (fast downward EMA).
+        let quiet = synth_pink_noise(800, 0x417C_0004, -58.0);
+        for chunk in quiet.chunks_exact(FRAME_SAMPLES) {
+            let _ = vad.feed(chunk);
+        }
+        assert!(
+            vad.noise_floor_dbfs() <= -52.0,
+            "expected fast downward recovery toward -58 dBFS, got {:.2}",
+            vad.noise_floor_dbfs()
+        );
     }
 }
