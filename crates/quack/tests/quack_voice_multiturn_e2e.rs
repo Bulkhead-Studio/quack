@@ -75,14 +75,17 @@ fn test_voice_no_text_delta_leak_and_no_stop_error_flash() {
     let answer = app.ui.screen.get_answer();
     app.settle(Duration::from_millis(300));
     let tree = app.ui.screen.qa_ui_tree().0;
-    let stop = tree["elements"]
+    let voice_bar = tree["elements"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["role"] == "Button" && e["label"] == "Stop")
-        .expect("compact Stop button");
-    let center: [f32; 2] = serde_json::from_value(stop["center"].clone()).unwrap();
-    app.gesture(&[center]);
+        .find(|e| e["role"] == "Button" && e["label"] == "Voice bar")
+        .expect("Voice bar dismiss target");
+    let center: [f32; 2] = serde_json::from_value(voice_bar["center"].clone()).unwrap();
+    let bounds: [f32; 4] = serde_json::from_value(voice_bar["bounds"].clone()).unwrap();
+    let start_y = (bounds[1] + bounds[3] - 12.0).min(bounds[1] + 64.0);
+    let end_y = bounds[1] + 10.0;
+    app.gesture(&[[center[0], start_y], [center[0], end_y]]);
     let mut errors = Vec::new();
     app.wait(Duration::from_millis(520), |a| {
         let snapshot = a.snap();
@@ -917,4 +920,82 @@ fn silent_wake_default_emits_zero_audio_while_talk_tap_still_chimes() {
         talk_pcm.iter().any(|&s| s != 0),
         "explicit touchscreen Talk tap must still play the wake cue"
     );
+}
+
+#[test]
+fn rapid_double_interruption_clears_stale_audio_and_executes_followup() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 10);
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(300));
+
+    // Epoch 1: start speaking at 200 Hz (period 240.0 @ 48 kHz), then interrupt.
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Tell me a long story.".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript(
+        "Epoch one story starts here.".into(),
+    ));
+    voice.push(tone(120.0, 500));
+    assert!(app.wait(WAIT, |a| {
+        a.snap()["state"] == "speaking" && tone_level(&a.player.tap_samples(480), 240.0) > 4000.0
+    }));
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+
+    // Epoch 2: immediately speak a second interrupted turn at 400 Hz (period 120.0 @ 48 kHz).
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Actually check the weather.".into(),
+    )));
+    voice.push(VoiceEvent::OutputTranscript(
+        "Epoch two weather forecast starts.".into(),
+    ));
+    voice.push(tone(60.0, 500));
+    assert!(app.wait(WAIT, |a| {
+        a.snap()["state"] == "speaking" && tone_level(&a.player.tap_samples(480), 120.0) > 4000.0
+    }));
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+
+    // Epoch 3: clean follow-up tool + 600 Hz response (period 80.0 @ 48 kHz) after double interrupt.
+    app.settle(Duration::from_millis(80));
+    app.player.clear_tap();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "No, what time is it?".into(),
+    )));
+    voice.push(tool("t-follow", "clock_now", json!({})));
+    assert!(app.wait(WAIT, |_| {
+        voice
+            .responses()
+            .iter()
+            .any(|(name, res)| name == "clock_now" && res.get("error").is_none())
+    }));
+    voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+    voice.push(tone(40.0, 220));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| {
+        a.ui.screen.get_answer().as_str() == "It is 2:30 PM." && a.snap()["state"] == "listening"
+    }));
+    app.settle(Duration::from_millis(120));
+
+    let epoch3_pcm = app.player.tap_samples(48_000 * 3);
+    let epoch3_lvl = tone_level(&epoch3_pcm, 80.0);
+    let epoch1_bleed = tone_level(&epoch3_pcm, 240.0);
+    let epoch2_bleed = tone_level(&epoch3_pcm, 120.0);
+    assert!(
+        epoch3_lvl > 4000.0 && epoch1_bleed < 1000.0 && epoch2_bleed < 1000.0,
+        "expected clean Epoch 3 audio without stale Epoch 1/2 bleed: epoch3={epoch3_lvl}, bleed1={epoch1_bleed}, bleed2={epoch2_bleed}"
+    );
+    let answer = app.ui.screen.get_answer();
+    assert!(
+        answer.as_str() == "It is 2:30 PM."
+            && !answer.contains("Epoch one")
+            && !answer.contains("Epoch two"),
+        "stale transcript leaked into Epoch 3 UI: answer={answer:?}"
+    );
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+    assert!(!voice.closed());
 }

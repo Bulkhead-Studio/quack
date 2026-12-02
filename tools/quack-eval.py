@@ -24,7 +24,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SIM_OUT = Path("/tmp/quack-sim-e2e")
 DEFAULT_VOICE_LIVE_OUT = Path("/tmp/quack-voice-live-eval")
+DEFAULT_VOICE_OFFLINE_OUT = Path("/tmp/quack-voice-eval")
 DEFAULT_VOICE_CORPUS_DIR = Path.home() / ".cache" / "quack-voice-eval" / "corpus"
+BUILDER_IMAGE_DEFAULT = "quack-gate2-builder:trixie"
+MEDIA_E2E_REPRO = (
+    "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_media_playback_e2e "
+    "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture"
+)
+DUPLEX_SCORECARD_REPRO = (
+    "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
+    "closed_loop_offline_duplex_scorecard_export --no-default-features "
+    "--features fbdev,gpu,qa,webrtc-system -- --exact --nocapture"
+)
 DOCKER_VOICE_REPRO = (
     'CONTAINER_RT=$(command -v container || command -v docker); '
     '"$CONTAINER_RT" run --rm --platform linux/arm64 -v "$PWD:/work:ro" '
@@ -433,19 +444,18 @@ def run_voice_bakeoff_selftest_gate() -> GateResult:
     )
 
 
-def run_voice_gate(require_runnable: bool = False) -> GateResult:
-    t0 = time.perf_counter()
-    unavailable_status = "fail" if require_runnable else "skip"
+def _run_quackctl(
+    quackctl_args: list[str],
+    fallback_repro: str,
+) -> tuple[subprocess.CompletedProcess[str] | None, str, str | None]:
+    """Run quackctl locally on matching Linux host or inside builder container."""
     rt = _container_runtime()
     quackctl = _locate_quackctl()
-    if quackctl is None and not (rt == "container" and _container_image_present("quack-gate2-builder:trixie")):
-        return GateResult(
-            id="voice-eval",
-            status=unavailable_status,
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details="quackctl not found on PATH or in release target cache",
-            repro_cmd=DOCKER_VOICE_REPRO,
-        )
+    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
+    has_builder = bool(rt and _container_image_present(builder_image))
+
+    if quackctl is None and not has_builder:
+        return None, fallback_repro, "quackctl not found on PATH or in release target cache"
 
     use_container = False
     if quackctl is None:
@@ -456,44 +466,62 @@ def run_voice_gate(require_runnable: bool = False) -> GateResult:
         if (platform.system() != "Linux") or (
             bin_machine is not None and host_machine is not None and bin_machine != host_machine
         ):
-            if rt and _container_image_present("quack-gate2-builder:trixie"):
+            if has_builder:
                 use_container = True
             else:
-                return GateResult(
-                    id="voice-eval",
-                    status=unavailable_status,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    details=(
-                        f"quackctl at {quackctl} is ELF machine {bin_machine}, "
-                        f"incompatible with host arch {platform.machine()}"
-                    ),
-                    repro_cmd=DOCKER_VOICE_REPRO,
+                return (
+                    None,
+                    fallback_repro,
+                    f"quackctl at {quackctl} is ELF machine {bin_machine}, "
+                    f"incompatible with host arch {platform.machine()}",
                 )
 
+    args_shell = " ".join(shlex.quote(arg) for arg in quackctl_args)
     try:
         if use_container:
             assert rt is not None
-            builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or "quack-gate2-builder:trixie"
-            run_cmd = [rt, "run", "--rm", "--platform", "linux/arm64", "-v", f"{REPO_ROOT}:/work:ro", "-w", "/work"]
+            run_cmd = [
+                rt,
+                "run",
+                "--rm",
+                "--platform",
+                "linux/arm64",
+                "-v",
+                f"{REPO_ROOT}:/work:ro",
+                "-w",
+                "/work",
+            ]
             if rt == "container":
                 _ensure_apple_volumes()
-                run_cmd.extend([
-                    "-c", "4", "-m", "2G",
-                    "-v", f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target:ro",
-                    "-v", f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
-                ])
-                q_path = "/target/release-canary/quackctl"
-                inner = f"LD_LIBRARY_PATH=/webrtc-cache/prefix/lib {q_path} eval"
-                run_cmd.extend([builder_image, "bash", "-c", inner])
+                run_cmd.extend(
+                    [
+                        "-c",
+                        "4",
+                        "-m",
+                        "2G",
+                        "-v",
+                        f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target:ro",
+                        "-v",
+                        f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
+                    ]
+                )
             else:
-                target_cache = Path(os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target"))
-                webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
+                target_cache = Path(
+                    os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target")
+                )
+                webrtc_cache = Path(
+                    os.environ.get("QUACK_WEBRTC_CACHE")
+                    or (Path.home() / ".cache" / "quack-webrtc-aarch64")
+                )
                 run_cmd.extend(["-v", f"{target_cache}:/target:ro"])
                 if webrtc_cache.is_dir():
                     run_cmd.extend(["-v", f"{webrtc_cache}:/webrtc-cache:ro"])
-                assert quackctl is not None
-                rel_q = "/target/release-canary/quackctl" if (target_cache / "release-canary" / "quackctl").is_file() else "/target/release/quackctl"
-                run_cmd.extend([builder_image, "bash", "-c", f"LD_LIBRARY_PATH=/webrtc-cache/prefix/lib {rel_q} eval"])
+            inner = (
+                "QBIN=/target/release-canary/quackctl; "
+                '[ -x "$QBIN" ] || QBIN=/target/release/quackctl; '
+                f'LD_LIBRARY_PATH=/webrtc-cache/prefix/lib "$QBIN" {args_shell}'
+            )
+            run_cmd.extend([builder_image, "bash", "-c", inner])
             res = subprocess.run(
                 run_cmd,
                 cwd=REPO_ROOT,
@@ -501,40 +529,48 @@ def run_voice_gate(require_runnable: bool = False) -> GateResult:
                 text=True,
                 check=False,
             )
-            repro_cmd = f"./tools/quack-cargo.sh exec '/target/release-canary/quackctl eval'"
+            repro_cmd = f"./tools/quack-cargo.sh exec '/target/release-canary/quackctl {args_shell}'"
         else:
             assert quackctl is not None
             res = subprocess.run(
-                [str(quackctl), "eval"],
+                [str(quackctl), *quackctl_args],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            repro_cmd = f"{quackctl} eval"
+            repro_cmd = f"{quackctl} {args_shell}"
     except OSError as exc:
-        return GateResult(
-            id="voice-eval",
-            status=unavailable_status,
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details=f"quackctl not runnable on host ({exc})",
-            repro_cmd=DOCKER_VOICE_REPRO,
-        )
+        return None, fallback_repro, f"quackctl not runnable on host ({exc})"
 
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
     if res.returncode != 0 and any(
         marker in combined
         for marker in ("Exec format error", "cannot execute binary file", "version 'GLIBC_")
     ):
+        return (
+            None,
+            fallback_repro,
+            f"quackctl incompatible with host runtime: {_tail_line(combined)}",
+        )
+    return res, repro_cmd, None
+
+
+def run_voice_gate(require_runnable: bool = False) -> GateResult:
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    res, repro_cmd, skip_reason = _run_quackctl(["eval"], DOCKER_VOICE_REPRO)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
         return GateResult(
             id="voice-eval",
             status=unavailable_status,
             duration_ms=elapsed_ms,
-            details=f"quackctl incompatible with host runtime: {_tail_line(combined)}",
-            repro_cmd=DOCKER_VOICE_REPRO,
+            details=skip_reason or "quackctl unavailable",
+            repro_cmd=repro_cmd,
         )
 
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
     details = _tail_line(combined, f"exit {res.returncode}")
     try:
         voice_data = json.loads(res.stdout)
@@ -561,6 +597,78 @@ def run_voice_gate(require_runnable: bool = False) -> GateResult:
         duration_ms=elapsed_ms,
         details=f"rc={res.returncode}: {details}",
         repro_cmd=repro_cmd,
+    )
+
+
+def run_voice_facade_ab_gate(require_runnable: bool = False) -> GateResult:
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    fallback = "./tools/quack-cargo.sh exec '/target/release-canary/quackctl eval --compare-facade'"
+    res, repro_cmd, skip_reason = _run_quackctl(["eval", "--compare-facade"], fallback)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return GateResult(
+            id="voice-facade-ab",
+            status=unavailable_status,
+            duration_ms=elapsed_ms,
+            details=skip_reason or "quackctl unavailable",
+            repro_cmd=repro_cmd,
+        )
+
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        return GateResult(
+            id="voice-facade-ab",
+            status="fail",
+            duration_ms=elapsed_ms,
+            details=f"rc={res.returncode}: invalid JSON from quackctl eval --compare-facade ({exc}): {_tail_line(combined)}",
+            repro_cmd=repro_cmd,
+        )
+
+    facade_metrics = data.get("facade_metrics") if isinstance(data, dict) else None
+    schema_bytes = facade_metrics.get("schema_bytes") if isinstance(facade_metrics, dict) else None
+    schema_ok = isinstance(schema_bytes, int) and schema_bytes <= 6800
+    parity_ok = data.get("policy_parity_ok") is True
+    failed_cnt = int(data.get("failed", 0))
+    total_cnt = int(data.get("total", 0))
+    granular_passed = int(data.get("granular_passed", 0))
+    facade_passed = int(data.get("facade_passed", 0))
+    saved_bytes = data.get("schema_bytes_saved", 0)
+    reduction_pct = data.get("schema_reduction_pct", 0.0)
+    p95_ms = data.get("p95_latency_ms")
+
+    subchecks = [
+        {
+            "id": "facade-schema-budget",
+            "status": "pass" if schema_ok else "fail",
+            "details": f"facade_metrics.schema_bytes={schema_bytes} (limit <= 6800, saved={saved_bytes}, {reduction_pct}%)",
+        },
+        {
+            "id": "facade-policy-parity",
+            "status": "pass" if parity_ok else "fail",
+            "details": f"policy_parity_ok={data.get('policy_parity_ok')}",
+        },
+        {
+            "id": "facade-eval-cases",
+            "status": "pass" if res.returncode == 0 and failed_cnt == 0 else "fail",
+            "details": f"facade={facade_passed}/{total_cnt}, granular={granular_passed}/{total_cnt}, failed={failed_cnt}",
+        },
+    ]
+    passed = res.returncode == 0 and failed_cnt == 0 and schema_ok and parity_ok
+    p95_part = f", p95={p95_ms}ms" if p95_ms is not None else ""
+    details = (
+        f"facade={facade_passed}/{total_cnt}, granular={granular_passed}/{total_cnt}, "
+        f"schema_bytes={schema_bytes}/6800, policy_parity_ok={parity_ok}{p95_part}"
+    )
+    return GateResult(
+        id="voice-facade-ab",
+        status="pass" if passed else "fail",
+        duration_ms=elapsed_ms,
+        details=details if passed else f"rc={res.returncode}: {details}",
+        repro_cmd=repro_cmd,
+        subchecks=subchecks,
     )
 
 
@@ -621,10 +729,543 @@ def _redact_secret(text: str, secret: str | None) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+def _use_host_cargo() -> bool:
+    return bool(shutil.which("cargo")) and (
+        platform.system() == "Linux"
+        or os.environ.get("QUACK_FORCE_HOST_CARGO", "").strip() == "1"
+    )
+
+
+def _run_quack_cargo_test(
+    cargo_test_args: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+    out_mount: tuple[Path, str] | None = None,
+    corpus_dir: Path | None = None,
+    api_key: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    """Run a Linux `cargo test` invocation via host cargo or quack-gate2-builder container, 0 dB."""
+    env_vars = dict(extra_env or {})
+    env_vars.setdefault("QUACK_0DB_QA", "1")
+    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
+    tmp_env_path: Path | None = None
+    tmp_target_dir: Path | None = None
+
+    try:
+        if _use_host_cargo():
+            env = os.environ.copy()
+            env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+            env.update(env_vars)
+            if api_key:
+                env["GEMINI_API_KEY"] = api_key
+            res = subprocess.run(
+                cargo_test_args,
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return res, None
+
+        rt = _container_runtime()
+        if not rt or not _container_image_present(builder_image):
+            return None, f"neither Linux host cargo nor container image {builder_image} is available"
+
+        if api_key:
+            fd, env_file = tempfile.mkstemp(prefix="quack-eval-", suffix=".env")
+            tmp_env_path = Path(env_file)
+            os.chmod(tmp_env_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"GEMINI_API_KEY={api_key}\n")
+
+        build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("6" if rt == "container" else "8")
+        if rt == "container":
+            _ensure_apple_volumes()
+            cmd = [
+                "container",
+                "run",
+                "--rm",
+                "--platform",
+                "linux/arm64",
+                "-c",
+                os.environ.get("QUACK_CONTAINER_CPUS") or "8",
+                "-m",
+                os.environ.get("QUACK_CONTAINER_MEM") or "6G",
+            ]
+            if tmp_env_path is not None:
+                cmd.extend(["--env-file", str(tmp_env_path)])
+            cmd.extend(
+                [
+                    "-v",
+                    f"{REPO_ROOT}:/work:ro",
+                    "-v",
+                    f"{os.environ.get('QUACK_CARGO_VOL') or 'quack-cargo'}:/cargo",
+                    "-v",
+                    f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target",
+                    "-v",
+                    f"{os.environ.get('QUACK_SCCACHE_VOL') or 'quack-sccache'}:/sccache",
+                    "-v",
+                    f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
+                    "-w",
+                    "/work",
+                    "-e",
+                    "CARGO_HOME=/cargo",
+                    "-e",
+                    "CARGO_TARGET_DIR=/target",
+                    "-e",
+                    "SCCACHE_DIR=/sccache",
+                    "-e",
+                    f"CARGO_BUILD_JOBS={build_jobs}",
+                    "-e",
+                    f"CARGO_INCREMENTAL={os.environ.get('CARGO_INCREMENTAL', '0')}",
+                    "-e",
+                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
+                    "-e",
+                    "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
+                    "-e",
+                    "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
+                    "-e",
+                    "CXXFLAGS=-I/webrtc-cache/prefix/include",
+                    "-e",
+                    "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
+                ]
+            )
+            cleanup_cmd = ""
+        else:
+            custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR") or os.environ.get("QUACK_TARGET_CACHE")
+            default_target = Path.home() / ".cache" / "quack-target"
+            if custom_target:
+                target_dir = Path(custom_target).resolve()
+                target_dir.mkdir(parents=True, exist_ok=True)
+                cleanup_cmd = ""
+            elif default_target.is_dir():
+                target_dir = default_target
+                cleanup_cmd = ""
+            else:
+                tmp_target_dir = Path(tempfile.mkdtemp(prefix="quack-target-eval-"))
+                target_dir = tmp_target_dir
+                cleanup_cmd = "; rc=$?; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; exit $rc"
+
+            cargo_cache = Path(os.environ.get("QUACK_CARGO_CACHE") or (Path.home() / ".cache" / "quack-cargo"))
+            sccache_cache = Path(os.environ.get("QUACK_SCCACHE_CACHE") or (Path.home() / ".cache" / "quack-sccache"))
+            sccache_cache.mkdir(parents=True, exist_ok=True)
+            webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
+            cmd = [
+                "docker",
+                "run",
+                "--rm",
+                "--platform",
+                "linux/arm64",
+            ]
+            if tmp_env_path is not None:
+                cmd.extend(["--env-file", str(tmp_env_path)])
+            cmd.extend(
+                [
+                    "-v",
+                    f"{REPO_ROOT}:/work:ro",
+                    "-v",
+                    f"{cargo_cache}:/cargo",
+                    "-v",
+                    f"{target_dir}:/target",
+                    "-v",
+                    f"{sccache_cache}:/sccache",
+                    "-w",
+                    "/work",
+                    "-e",
+                    "CARGO_HOME=/cargo",
+                    "-e",
+                    "CARGO_TARGET_DIR=/target",
+                    "-e",
+                    "SCCACHE_DIR=/sccache",
+                    "-e",
+                    f"CARGO_BUILD_JOBS={build_jobs}",
+                    "-e",
+                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
+                ]
+            )
+            if webrtc_cache.is_dir():
+                cmd.extend(
+                    [
+                        "-v",
+                        f"{webrtc_cache}:/webrtc-cache:ro",
+                        "-e",
+                        "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
+                        "-e",
+                        "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
+                        "-e",
+                        "CXXFLAGS=-I/webrtc-cache/prefix/include",
+                        "-e",
+                        "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
+                    ]
+                )
+
+        if out_mount is not None:
+            host_dir, guest_dir = out_mount
+            cmd.extend(["-v", f"{host_dir}:{guest_dir}"])
+        if corpus_dir is not None and corpus_dir.is_dir():
+            cmd.extend(["-v", f"{corpus_dir}:/corpus:ro"])
+        for k, v in env_vars.items():
+            cmd.extend(["-e", f"{k}={v}"])
+        for passthrough in ("QUACK_VOICE_LIVE_CONCURRENCY", "QUACK_VOICE_LIVE_MODEL"):
+            if os.environ.get(passthrough):
+                cmd.extend(["-e", f"{passthrough}={os.environ[passthrough]}"])
+        shared_wake_tp = _locate_wakeword_third_party()
+        if shared_wake_tp is not None:
+            local_tp = REPO_ROOT / "crates" / "wakeword" / "third_party"
+            local_tp.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["-v", f"{shared_wake_tp}:/work/crates/wakeword/third_party:ro"])
+
+        inner_env = (
+            'if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi; '
+            'if command -v mold >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"; '
+            'elif command -v ld.lld >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"; fi; '
+        )
+        cmd.extend(
+            [
+                builder_image,
+                "bash",
+                "-c",
+                f"{inner_env}{' '.join(shlex.quote(a) for a in cargo_test_args)}{cleanup_cmd}",
+            ]
+        )
+        res = subprocess.run(
+            cmd,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res, None
+    finally:
+        if tmp_env_path is not None:
+            try:
+                tmp_env_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if tmp_target_dir is not None:
+            shutil.rmtree(tmp_target_dir, ignore_errors=True)
+
+
+def _fmt_percentile_summary(summary: object) -> str:
+    if not isinstance(summary, dict):
+        return "n=0"
+    cnt = int(summary.get("count", 0))
+    p50 = summary.get("p50_ms")
+    p95 = summary.get("p95_ms")
+    mx = summary.get("max_ms")
+    if cnt == 0 or p50 is None or p95 is None:
+        return f"n={cnt}"
+    mx_s = f"{float(mx):.1f}" if mx is not None else "n/a"
+    return f"p50={float(p50):.1f}/p95={float(p95):.1f}/max={mx_s}ms (n={cnt})"
+
+
+def _parse_duplex_scorecard_gate(
+    gate_id: str,
+    scorecard_path: Path,
+    *,
+    run_rc: int,
+    duration_ms: float,
+    run_tail: str,
+    repro_cmd: str,
+) -> GateResult:
+    if not scorecard_path.is_file():
+        return GateResult(
+            id=gate_id,
+            status="fail",
+            duration_ms=duration_ms,
+            details=f"rc={run_rc}: missing duplex-scorecard.json at {scorecard_path} ({run_tail})",
+            repro_cmd=repro_cmd,
+        )
+    try:
+        sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return GateResult(
+            id=gate_id,
+            status="fail",
+            duration_ms=duration_ms,
+            details=f"invalid duplex-scorecard.json at {scorecard_path}: {exc}",
+            repro_cmd=repro_cmd,
+            artifacts=[str(scorecard_path)],
+        )
+
+    mode = str(sc.get("mode") or "unknown")
+    hw_nonzero = int(sc.get("hw_nonzero_samples", -1))
+    self_barge = int(sc.get("self_barge_in_count", -1))
+    gates_passed = bool(sc.get("gates_passed"))
+    failed_gates = list(sc.get("failed_gates") or [])
+    scenarios = list(sc.get("scenarios") or [])
+
+    metric_fields = (
+        "wake_to_connect_ms",
+        "eos_to_first_tool_ms",
+        "eos_to_first_audio_ms",
+        "barge_in_cutoff_ms",
+        "barge_in_local_flush_ms",
+        "false_interrupt_retract_ms",
+        "overlap_ms",
+    )
+    subchecks: list[dict] = []
+    for field_name in metric_fields:
+        val = sc.get(field_name)
+        if isinstance(val, dict):
+            subchecks.append(
+                {
+                    "id": f"metric:{field_name}",
+                    "status": "pass",
+                    "details": _fmt_percentile_summary(val),
+                    "p50_ms": val.get("p50_ms"),
+                    "p95_ms": val.get("p95_ms"),
+                    "max_ms": val.get("max_ms"),
+                    "count": val.get("count", 0),
+                }
+            )
+
+    cutoff = sc.get("barge_in_cutoff_ms") or {}
+    local_flush = sc.get("barge_in_local_flush_ms") or {}
+    retract = sc.get("false_interrupt_retract_ms") or {}
+    overlap = sc.get("overlap_ms") or {}
+
+    barge_p95 = cutoff.get("p95_ms")
+    flush_p95 = local_flush.get("p95_ms") if isinstance(local_flush, dict) else None
+    retract_p95 = retract.get("p95_ms")
+    overlap_max = overlap.get("max_ms")
+
+    cutoff_ok = (barge_p95 is not None and float(barge_p95) <= 250.0) if mode == "offline" else (
+        (flush_p95 is not None and float(flush_p95) <= 250.0)
+        or (barge_p95 is not None and float(barge_p95) <= 250.0)
+    )
+    retract_ok = retract_p95 is not None and float(retract_p95) <= 200.0
+    overlap_ok = overlap_max is not None and float(overlap_max) == 0.0
+    all_scenarios_ok = bool(scenarios) and all(bool(s.get("passed")) for s in scenarios)
+
+    subchecks.extend(
+        [
+            {
+                "id": "invariant:zero-db-silence",
+                "status": "pass" if hw_nonzero == 0 else "fail",
+                "details": f"hw_nonzero_samples={hw_nonzero}",
+            },
+            {
+                "id": "invariant:barge-in-cutoff-under-250ms",
+                "status": "pass" if cutoff_ok else "fail",
+                "details": f"cutoff={_fmt_percentile_summary(cutoff)}, local_flush={_fmt_percentile_summary(local_flush)}",
+            },
+            {
+                "id": "invariant:false-interrupt-retract-under-200ms",
+                "status": "pass" if retract_ok else "fail",
+                "details": _fmt_percentile_summary(retract),
+            },
+            {
+                "id": "invariant:zero-overlap-and-self-barge-in",
+                "status": "pass" if overlap_ok and self_barge == 0 else "fail",
+                "details": f"overlap={_fmt_percentile_summary(overlap)}, self_barge_in_count={self_barge}",
+            },
+        ]
+    )
+    for s in scenarios:
+        s_name = str(s.get("name") or "unnamed")
+        s_ok = bool(s.get("passed"))
+        subchecks.append(
+            {
+                "id": f"scenario:{s_name}",
+                "status": "pass" if s_ok else "fail",
+                "details": str(s.get("details") or ("pass" if s_ok else "fail")),
+            }
+        )
+
+    passed = (
+        run_rc == 0
+        and gates_passed
+        and not failed_gates
+        and hw_nonzero == 0
+        and self_barge == 0
+        and cutoff_ok
+        and retract_ok
+        and overlap_ok
+        and all_scenarios_ok
+    )
+    scen_pass = sum(1 for s in scenarios if s.get("passed"))
+    summary_parts = [
+        f"mode={mode}",
+        f"hw_nonzero={hw_nonzero}",
+        f"barge_cutoff({_fmt_percentile_summary(cutoff)})",
+        f"retract({_fmt_percentile_summary(retract)})",
+        f"eos_audio({_fmt_percentile_summary(sc.get('eos_to_first_audio_ms'))})",
+        f"scenarios={scen_pass}/{len(scenarios)}",
+    ]
+    if failed_gates:
+        summary_parts.append(f"failed_gates={failed_gates}")
+    details = ", ".join(summary_parts)
+    if not passed and run_rc != 0:
+        details = f"rc={run_rc}: {details} ({run_tail})"
+    return GateResult(
+        id=gate_id,
+        status="pass" if passed else "fail",
+        duration_ms=duration_ms,
+        details=details,
+        repro_cmd=repro_cmd,
+        artifacts=[str(scorecard_path)],
+        subchecks=subchecks,
+    )
+
+
+def run_voice_duplex_scorecard_gate(require_runnable: bool = False) -> GateResult:
+    """Run offline duplex scorecard harness and ingest duplex-scorecard.json."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    raw_out = os.environ.get("QUACK_DUPLEX_SCORECARD_OUT", "").strip()
+    if raw_out:
+        candidate = Path(raw_out).resolve()
+        scorecard_path = candidate if candidate.suffix == ".json" else candidate / "duplex-scorecard.json"
+    else:
+        scorecard_path = (DEFAULT_VOICE_OFFLINE_OUT / "duplex-scorecard.json").resolve()
+    scorecard_path.parent.mkdir(parents=True, exist_ok=True)
+    if scorecard_path.exists():
+        scorecard_path.unlink()
+
+    cargo_args = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "quack",
+        "--test",
+        "quack_voice_closed_loop_eval",
+        "closed_loop_offline_duplex_scorecard_export",
+        "--no-default-features",
+        "--features",
+        "fbdev,gpu,qa,webrtc-system",
+        "--",
+        "--exact",
+        "--nocapture",
+    ]
+    container_out = f"/duplex-out/{scorecard_path.name}"
+    host_out = str(scorecard_path)
+    res, unavailable_reason = _run_quack_cargo_test(
+        cargo_args,
+        extra_env={
+            "QUACK_DUPLEX_SCORECARD_OUT": host_out if _use_host_cargo() else container_out,
+        },
+        out_mount=(scorecard_path.parent, "/duplex-out"),
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return GateResult(
+            id="voice-duplex-scorecard",
+            status=unavailable_status,
+            duration_ms=elapsed_ms,
+            details=unavailable_reason or "builder runtime unavailable",
+            repro_cmd=DUPLEX_SCORECARD_REPRO,
+        )
+
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    return _parse_duplex_scorecard_gate(
+        "voice-duplex-scorecard",
+        scorecard_path,
+        run_rc=res.returncode,
+        duration_ms=elapsed_ms,
+        run_tail=_tail_line(combined, f"exit {res.returncode}"),
+        repro_cmd=DUPLEX_SCORECARD_REPRO,
+    )
+
+
+def run_media_gate(require_runnable: bool = False) -> GateResult:
+    """Run quack_media_playback_e2e strictly at 0 dB via host cargo or quack-cargo.sh/container."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    cargo_args = [
+        "test",
+        "--locked",
+        "-p",
+        "quack",
+        "--test",
+        "quack_media_playback_e2e",
+        "--no-default-features",
+        "--features",
+        "fbdev,gpu,qa,webrtc-system",
+        "--",
+        "--nocapture",
+    ]
+    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or BUILDER_IMAGE_DEFAULT
+    quack_cargo_sh = REPO_ROOT / "tools" / "quack-cargo.sh"
+
+    if _use_host_cargo():
+        env = os.environ.copy()
+        env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+        env["QUACK_0DB_QA"] = "1"
+        res = subprocess.run(
+            ["cargo", *cargo_args],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    elif quack_cargo_sh.is_file() and _container_image_present(builder_image):
+        env = os.environ.copy()
+        env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+        env["QUACK_0DB_QA"] = "1"
+        res = subprocess.run(
+            ["./tools/quack-cargo.sh", "cargo", *cargo_args],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        res, unavailable_reason = _run_quack_cargo_test(["cargo", *cargo_args])
+        if res is None:
+            return GateResult(
+                id="media-playback-e2e",
+                status=unavailable_status,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=unavailable_reason or "builder runtime unavailable",
+                repro_cmd=MEDIA_E2E_REPRO,
+            )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    summary_line = next(
+        (line.strip() for line in reversed(combined.splitlines()) if "test result:" in line),
+        _tail_line(combined, f"exit {res.returncode}"),
+    )
+    if res.returncode == 0:
+        return GateResult(
+            id="media-playback-e2e",
+            status="pass",
+            duration_ms=elapsed_ms,
+            details=summary_line,
+            repro_cmd=MEDIA_E2E_REPRO,
+        )
+    return GateResult(
+        id="media-playback-e2e",
+        status="fail",
+        duration_ms=elapsed_ms,
+        details=f"rc={res.returncode}: {summary_line}",
+        repro_cmd=MEDIA_E2E_REPRO,
+    )
+
+
 def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult]:
-    """Run live Layer B closed-loop harness and pipe turns.json into Layer C1 --score-dir."""
+    """Run live Layer B closed-loop harness + duplex scorecard + Layer C1 --score-dir (opt-in)."""
+    if os.environ.get("QUACK_VOICE_LIVE_EVAL", "").strip() != "1":
+        return [
+            GateResult(
+                id="voice-live-closed-loop",
+                status="skip",
+                duration_ms=0.0,
+                details="QUACK_VOICE_LIVE_EVAL=1 not set; skipping paid live Gemini API eval",
+                repro_cmd=VOICE_LIVE_REPRO,
+            )
+        ]
+
     out_dir = Path(
-        out_dir_override or os.environ.get("QUACK_VOICE_LIVE_OUT") or DEFAULT_VOICE_LIVE_OUT
+        out_dir_override
+        or os.environ.get("QUACK_VOICE_LIVE_OUT")
+        or os.environ.get("QUACK_VOICE_LIVE_EVAL_OUT")
+        or DEFAULT_VOICE_LIVE_OUT
     ).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     corpus_dir = Path(
@@ -669,225 +1310,40 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         "--nocapture",
         "--test-threads=1",
     ]
-    layer_b_res: subprocess.CompletedProcess[str] | None = None
-    tmp_env_path: Path | None = None
-    tmp_target_dir: Path | None = None
-    builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or "quack-gate2-builder:trixie"
-    try:
-        if shutil.which("cargo"):
-            env = os.environ.copy()
-            env["GEMINI_API_KEY"] = api_key
-            env["QUACK_VOICE_LIVE_EVAL"] = "1"
-            env["QUACK_VOICE_LIVE_OUT"] = str(out_dir)
-            env["QUACK_VOICE_CORPUS_DIR"] = str(corpus_dir)
-            layer_b_res = subprocess.run(
-                cargo_test_args,
-                cwd=REPO_ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        elif _container_image_present(builder_image):
-            fd, env_file = tempfile.mkstemp(prefix="quack-voice-live-", suffix=".env")
-            tmp_env_path = Path(env_file)
-            os.chmod(tmp_env_path, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(f"GEMINI_API_KEY={api_key}\n")
-
-            rt = _container_runtime()
-            assert rt is not None
-            build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("6" if rt == "container" else "8")
-            if rt == "container":
-                _ensure_apple_volumes()
-                docker_cmd = [
-                    "container",
-                    "run",
-                    "--rm",
-                    "--platform",
-                    "linux/arm64",
-                    "-c",
-                    os.environ.get("QUACK_CONTAINER_CPUS") or "8",
-                    "-m",
-                    os.environ.get("QUACK_CONTAINER_MEM") or "6G",
-                    "--env-file",
-                    str(tmp_env_path),
-                    "-v",
-                    f"{REPO_ROOT}:/work:ro",
-                    "-v",
-                    f"{os.environ.get('QUACK_CARGO_VOL') or 'quack-cargo'}:/cargo",
-                    "-v",
-                    f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target",
-                    "-v",
-                    f"{os.environ.get('QUACK_SCCACHE_VOL') or 'quack-sccache'}:/sccache",
-                    "-v",
-                    f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
-                    "-v",
-                    f"{out_dir}:/live-out",
-                    "-w",
-                    "/work",
-                    "-e",
-                    "CARGO_HOME=/cargo",
-                    "-e",
-                    "CARGO_TARGET_DIR=/target",
-                    "-e",
-                    "SCCACHE_DIR=/sccache",
-                    "-e",
-                    f"CARGO_BUILD_JOBS={build_jobs}",
-                    "-e",
-                    f"CARGO_INCREMENTAL={os.environ.get('CARGO_INCREMENTAL', '0')}",
-                    "-e",
-                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
-                    "-e",
-                    "QUACK_VOICE_LIVE_EVAL=1",
-                    "-e",
-                    "QUACK_VOICE_LIVE_OUT=/live-out",
-                    "-e",
-                    "QUACK_VOICE_CORPUS_DIR=/corpus",
-                    "-e",
-                    "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
-                    "-e",
-                    "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
-                    "-e",
-                    "CXXFLAGS=-I/webrtc-cache/prefix/include",
-                    "-e",
-                    "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
-                ]
-                cleanup_cmd = ""
-            else:
-                custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR") or os.environ.get("QUACK_TARGET_CACHE")
-                default_target = Path.home() / ".cache" / "quack-target"
-                if custom_target:
-                    target_dir = Path(custom_target).resolve()
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    cleanup_cmd = ""
-                elif default_target.is_dir():
-                    target_dir = default_target
-                    cleanup_cmd = ""
-                else:
-                    tmp_target_dir = Path(tempfile.mkdtemp(prefix="quack-target-voice-live-"))
-                    target_dir = tmp_target_dir
-                    cleanup_cmd = "; rc=$?; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; exit $rc"
-
-                cargo_cache = Path(os.environ.get("QUACK_CARGO_CACHE") or (Path.home() / ".cache" / "quack-cargo"))
-                sccache_cache = Path(os.environ.get("QUACK_SCCACHE_CACHE") or (Path.home() / ".cache" / "quack-sccache"))
-                sccache_cache.mkdir(parents=True, exist_ok=True)
-                webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
-                docker_cmd = [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--platform",
-                    "linux/arm64",
-                    "--env-file",
-                    str(tmp_env_path),
-                    "-v",
-                    f"{REPO_ROOT}:/work:ro",
-                    "-v",
-                    f"{cargo_cache}:/cargo",
-                    "-v",
-                    f"{target_dir}:/target",
-                    "-v",
-                    f"{sccache_cache}:/sccache",
-                    "-v",
-                    f"{out_dir}:/live-out",
-                    "-w",
-                    "/work",
-                    "-e",
-                    "CARGO_HOME=/cargo",
-                    "-e",
-                    "CARGO_TARGET_DIR=/target",
-                    "-e",
-                    "SCCACHE_DIR=/sccache",
-                    "-e",
-                    f"CARGO_BUILD_JOBS={build_jobs}",
-                    "-e",
-                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
-                    "-e",
-                    "QUACK_VOICE_LIVE_EVAL=1",
-                    "-e",
-                    "QUACK_VOICE_LIVE_OUT=/live-out",
-                    "-e",
-                    "QUACK_VOICE_CORPUS_DIR=/corpus",
-                ]
-                if webrtc_cache.is_dir():
-                    docker_cmd.extend(
-                        [
-                            "-v",
-                            f"{webrtc_cache}:/webrtc-cache:ro",
-                            "-e",
-                            "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
-                            "-e",
-                            "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
-                            "-e",
-                            "CXXFLAGS=-I/webrtc-cache/prefix/include",
-                            "-e",
-                            "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
-                        ]
-                    )
-            if os.environ.get("QUACK_VOICE_LIVE_CONCURRENCY"):
-                docker_cmd.extend(
-                    ["-e", f"QUACK_VOICE_LIVE_CONCURRENCY={os.environ['QUACK_VOICE_LIVE_CONCURRENCY']}"]
-                )
-            shared_wake_tp = _locate_wakeword_third_party()
-            if shared_wake_tp is not None:
-                local_tp = REPO_ROOT / "crates" / "wakeword" / "third_party"
-                local_tp.mkdir(parents=True, exist_ok=True)
-                docker_cmd.extend(
-                    ["-v", f"{shared_wake_tp}:/work/crates/wakeword/third_party:ro"]
-                )
-            if corpus_dir.is_dir():
-                docker_cmd.extend(["-v", f"{corpus_dir}:/corpus:ro"])
-            if os.environ.get("QUACK_VOICE_LIVE_MODEL"):
-                docker_cmd.extend(
-                    ["-e", f"QUACK_VOICE_LIVE_MODEL={os.environ['QUACK_VOICE_LIVE_MODEL']}"]
-                )
-            inner_env = (
-                'if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi; '
-                'if command -v mold >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"; '
-                'elif command -v ld.lld >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"; fi; '
-            )
-            docker_cmd.extend(
-                [
-                    builder_image,
-                    "bash",
-                    "-c",
-                    f"{inner_env}{' '.join(shlex.quote(a) for a in cargo_test_args)}{cleanup_cmd}",
-                ]
-            )
-            layer_b_res = subprocess.run(
-                docker_cmd,
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        else:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return [
-                GateResult(
-                    id="voice-live-closed-loop",
-                    status="fail",
-                    duration_ms=elapsed_ms,
-                    details="neither host cargo nor docker image quack-gate2-builder:trixie is available",
-                    repro_cmd=VOICE_LIVE_REPRO,
-                ),
-                GateResult(
-                    id="voice-live-c1-score",
-                    status="fail",
-                    duration_ms=0.0,
-                    details="blocked: Layer B closed-loop harness could not start",
-                    repro_cmd=score_repro,
-                ),
-            ]
-    finally:
-        if tmp_env_path is not None:
-            try:
-                tmp_env_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if tmp_target_dir is not None:
-            shutil.rmtree(tmp_target_dir, ignore_errors=True)
+    use_host = _use_host_cargo()
+    layer_b_res, unavailable_reason = _run_quack_cargo_test(
+        cargo_test_args,
+        extra_env={
+            "QUACK_VOICE_LIVE_EVAL": "1",
+            "QUACK_VOICE_LIVE_OUT": str(out_dir) if use_host else "/live-out",
+            "QUACK_VOICE_LIVE_EVAL_OUT": str(out_dir) if use_host else "/live-out",
+            "QUACK_DUPLEX_SCORECARD_OUT": (
+                str(out_dir / "duplex-scorecard.json") if use_host else "/live-out/duplex-scorecard.json"
+            ),
+            "QUACK_VOICE_CORPUS_DIR": str(corpus_dir) if use_host else "/corpus",
+        },
+        out_mount=(out_dir, "/live-out"),
+        corpus_dir=corpus_dir,
+        api_key=api_key,
+    )
+    if layer_b_res is None:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return [
+            GateResult(
+                id="voice-live-closed-loop",
+                status="fail",
+                duration_ms=elapsed_ms,
+                details=unavailable_reason or "builder runtime unavailable",
+                repro_cmd=VOICE_LIVE_REPRO,
+            ),
+            GateResult(
+                id="voice-live-c1-score",
+                status="fail",
+                duration_ms=0.0,
+                details="blocked: Layer B closed-loop harness could not start",
+                repro_cmd=score_repro,
+            ),
+        ]
 
     layer_b_ms = (time.perf_counter() - t0) * 1000.0
     combined_b = _redact_secret(
@@ -895,10 +1351,13 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         api_key,
     )
     report_path = out_dir / "layer-b-report.json"
+    scorecard_path = out_dir / "duplex-scorecard.json"
     turns_path = out_dir / "turns.json"
     noisy_kitchen_path = out_dir / "noisy-kitchen-eos.json"
     layer_b_artifacts = [
-        str(p) for p in (report_path, turns_path, noisy_kitchen_path) if p.is_file()
+        str(p)
+        for p in (report_path, scorecard_path, turns_path, noisy_kitchen_path)
+        if p.is_file()
     ]
     tail_b = _tail_line(combined_b, f"exit {layer_b_res.returncode}")
     layer_b_details = tail_b
@@ -943,10 +1402,19 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         repro_cmd=VOICE_LIVE_REPRO,
         artifacts=layer_b_artifacts,
     )
+    duplex_gate = _parse_duplex_scorecard_gate(
+        "voice-live-duplex-scorecard",
+        scorecard_path,
+        run_rc=layer_b_res.returncode,
+        duration_ms=layer_b_ms,
+        run_tail=tail_b,
+        repro_cmd=VOICE_LIVE_REPRO,
+    )
 
     if not turns_path.is_file():
         return [
             layer_b_gate,
+            duplex_gate,
             GateResult(
                 id="voice-live-c1-score",
                 status="fail",
@@ -959,6 +1427,8 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
 
     t1 = time.perf_counter()
     c1_env = os.environ.copy()
+    c1_env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+    c1_env["QUACK_0DB_QA"] = "1"
     c1_env["GEMINI_API_KEY"] = api_key
     c1_res = subprocess.run(
         [sys.executable, "tools/quack-voice-bakeoff.py", "--score-dir", str(out_dir), "--json"],
@@ -969,22 +1439,29 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         check=False,
     )
     c1_ms = (time.perf_counter() - t1) * 1000.0
-    c1_artifacts = [str(p) for p in (out_dir / "c1-scores.json", turns_path) if p.is_file()]
+    c1_scores_path = out_dir / "c1-scores.json"
+    c1_artifacts = [str(p) for p in (c1_scores_path, turns_path) if p.is_file()]
     try:
-        c1_scorecard = json.loads(c1_res.stdout)
+        c1_payload = (
+            c1_scores_path.read_text(encoding="utf-8")
+            if c1_scores_path.is_file()
+            else c1_res.stdout
+        )
+        c1_scorecard = json.loads(c1_payload)
         c1_passed = int(c1_scorecard.get("passed", 0))
         c1_skipped = int(c1_scorecard.get("skipped", 0))
         c1_failed = int(c1_scorecard.get("failed", 0))
+        c1_ok = c1_res.returncode == 0 and c1_failed == 0 and c1_scores_path.is_file()
         c1_gate = GateResult(
             id="voice-live-c1-score",
-            status="pass" if c1_res.returncode == 0 and c1_failed == 0 else "fail",
+            status="pass" if c1_ok else "fail",
             duration_ms=c1_ms,
             details=f"{c1_passed} passed, {c1_skipped} skipped, {c1_failed} failed",
             repro_cmd=score_repro,
             artifacts=c1_artifacts,
             subchecks=c1_scorecard.get("gates", []),
         )
-    except json.JSONDecodeError as exc:
+    except (OSError, json.JSONDecodeError) as exc:
         err_detail = _redact_secret(_tail_line(c1_res.stderr or c1_res.stdout, str(exc)), api_key)
         c1_gate = GateResult(
             id="voice-live-c1-score",
@@ -996,7 +1473,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             subchecks=[],
         )
 
-    return [layer_b_gate, c1_gate]
+    return [layer_b_gate, duplex_gate, c1_gate]
 
 
 def run_ui_gate() -> GateResult:
@@ -1045,7 +1522,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "ui", "all"],
+        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "media", "ui", "all"],
         default="os",
         help="Evaluation scope to execute (default: os; voice-live runs Layer B + C1 live 0 dB voice pipeline)",
     )
@@ -1091,6 +1568,11 @@ def main() -> int:
     if args.scope in ("voice", "all"):
         gates.append(run_voice_bakeoff_selftest_gate())
         gates.append(run_voice_gate(require_runnable=args.scope == "voice"))
+        gates.append(run_voice_facade_ab_gate(require_runnable=args.scope == "voice"))
+        gates.append(run_voice_duplex_scorecard_gate(require_runnable=args.scope == "voice"))
+
+    if args.scope in ("media", "all"):
+        gates.append(run_media_gate(require_runnable=args.scope == "media"))
 
     if args.scope == "voice-live":
         gates.extend(run_voice_live_gates(args.out))

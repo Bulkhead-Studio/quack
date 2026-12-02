@@ -286,6 +286,7 @@ QUACK_SYSTEM_INSTRUCTION = (
     "- When asked to control a smart-home light or switch, call `home_control` (`action: \"set\"`) "
     "with the matching `entity_id`.\n"
     "- When asked to adjust volume or device settings, call `device_control`.\n"
+    "- For current facts, news, weather, or general web questions, call `web_search` with `query` and summarize concisely.\n"
     "- If the input contains only background noise, jet roar, kitchen sounds, or silence with no "
     "human speech, stay completely silent and do not speak or call any tool.\n\n"
     "# Home Devices\n"
@@ -373,6 +374,24 @@ QUACK_COMPACT_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": "Search the web for current facts, general knowledge, or news.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Concise search query in English or the user's language.",
+                },
+                "lang": {
+                    "type": "string",
+                    "description": "Optional BCP-47/ISO-639-1 language tag (e.g. en, he, ru).",
+                },
+            },
+            "required": ["query"],
         },
     },
 ]
@@ -1500,6 +1519,22 @@ def build_mock_tool_response(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "volume_level": 6,
             "message": "Volume is now at level 6 out of 10.",
         }
+    if name in ("web_search", "web.search"):
+        query = str(args.get("query") or "Mount Everest height")
+        lang = str(args.get("lang") or "").strip()
+        resp: dict[str, Any] = {
+            "status": "ok",
+            "retryable": False,
+            "query": query,
+            "answer": f"Grounded result for {query}: Mount Everest is 8,849 meters tall.",
+            "sources": [
+                {"title": "Reference Atlas", "url": "https://example.org/everest"}
+            ],
+            "model": "gemini-grounded-fixture",
+        }
+        if lang:
+            resp["reply_lang"] = lang
+        return resp
     return {
         "status": "ok",
         "retryable": False,
@@ -3604,6 +3639,24 @@ def run_self_test() -> dict[str, Any]:
             "id": "loopback-ws-live-turn-and-score-dir-e2e",
             "status": "pass" if loop_ok else "fail",
             "details": loop_detail,
+        }
+    )
+
+    ws_decl = next((t for t in QUACK_COMPACT_TOOLS if t.get("name") == "web_search"), None)
+    ws_mock = build_mock_tool_response("web_search", {"query": "Mount Everest height", "lang": "en"})
+    ws_tool_ok = (
+        isinstance(ws_decl, dict)
+        and "query" in ws_decl.get("parameters", {}).get("required", [])
+        and ws_mock.get("status") == "ok"
+        and bool(ws_mock.get("answer"))
+        and bool(ws_mock.get("sources"))
+        and ws_mock.get("reply_lang") == "en"
+    )
+    proto_sub.append(
+        {
+            "id": "web-search-compact-tool-and-mock-response",
+            "status": "pass" if ws_tool_ok else "fail",
+            "details": f"tools={len(QUACK_COMPACT_TOOLS)}, status={ws_mock.get('status')}",
         }
     )
 

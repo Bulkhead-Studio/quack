@@ -58,6 +58,7 @@ use quack_agent::voice::{
     VoiceSession, VoiceSessionConfig, VoiceVadConfig, connect_voice_session,
     sanitize_output_transcript_delta, sanitize_transcript_text, voice_tool_definitions,
 };
+use quack_agent::{FixtureWebSearchProvider, WebSearchSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -211,16 +212,32 @@ fn synth_speech_with_marker_24k_bytes(duration_ms: usize, seed: u64) -> Vec<u8> 
     bytes
 }
 
-fn synth_pure_voice_tone_24k_bytes(duration_ms: usize, amp: f32) -> Vec<u8> {
+fn synth_tone_24k_bytes(period_24k: f32, duration_ms: usize, amp: f32) -> Vec<u8> {
     let samples = (LIVE_OUTPUT_RATE_24K as usize * duration_ms) / 1000;
     let mut bytes = Vec::with_capacity(samples * 2);
     for i in 0..samples {
-        let s = (amp * (i as f32 * std::f32::consts::TAU / VOICE_MARKER_PERIOD_24K).sin())
+        let s = (amp * (i as f32 * std::f32::consts::TAU / period_24k).sin())
             .round()
             .clamp(-32768.0, 32767.0) as i16;
         bytes.extend_from_slice(&s.to_le_bytes());
     }
     bytes
+}
+
+fn synth_pure_voice_tone_24k_bytes(duration_ms: usize, amp: f32) -> Vec<u8> {
+    synth_tone_24k_bytes(VOICE_MARKER_PERIOD_24K, duration_ms, amp)
+}
+
+fn tone_level_48k(pcm: &[i16], period_48k: f32) -> f32 {
+    pcm.chunks_exact(480)
+        .map(|chunk| {
+            let (sine, cosine) = chunk.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, x)| {
+                let (sin, cos) = (i as f32 * std::f32::consts::TAU / period_48k).sin_cos();
+                (s + f32::from(*x) * sin, c + f32::from(*x) * cos)
+            });
+            sine.hypot(cosine) / 240.0
+        })
+        .fold(0.0, f32::max)
 }
 
 fn write_wav_pcm16_mono(path: &Path, samples: &[i16], sample_rate: u32) -> Result<(), String> {
@@ -357,6 +374,24 @@ fn load_contiguous_speech_frames(start_ms: usize, count: usize) -> Vec<Vec<i16>>
         "fixture WAV did not yield {count} frames starting at {start_ms} ms"
     );
     frames
+}
+
+fn load_active_speech_frames(count: usize, target_rms_dbfs: f32) -> Vec<Vec<i16>> {
+    let path = repo_root().join("crates/quack/fixtures/e2e-okay-alfred-what-time.wav");
+    let samples = read_wav_16k_mono(&path).expect("read e2e speech fixture");
+    let active_flat: Vec<i16> = samples
+        .chunks_exact(FRAME_SAMPLES)
+        .skip_while(|c| rms_dbfs_i16(c) < -35.0)
+        .take(count)
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    assert_eq!(
+        active_flat.len(),
+        count * FRAME_SAMPLES,
+        "fixture WAV did not yield {count} active speech frames"
+    );
+    let scaled = scale_pcm_to_rms_dbfs(&active_flat, target_rms_dbfs);
+    scaled.chunks_exact(FRAME_SAMPLES).map(|c| c.to_vec()).collect()
 }
 
 /// Deterministic continuous kitchen ambient noise generator (pink range-hood fan + 60/120 Hz hum
@@ -582,6 +617,8 @@ struct SessionMonitor {
     first_audio_at: Mutex<Option<Instant>>,
     last_audio_at: Mutex<Option<Instant>>,
     first_eos_at: Mutex<Option<Instant>>,
+    input_eos_at: Mutex<Option<Instant>>,
+    first_tool_at: Mutex<Option<Instant>>,
     first_interrupt_at: Mutex<Option<Instant>>,
     input_transcript: Mutex<String>,
     output_transcript: Mutex<String>,
@@ -599,11 +636,25 @@ impl SessionMonitor {
         *self.first_audio_at.lock().unwrap() = None;
         *self.last_audio_at.lock().unwrap() = None;
         *self.first_eos_at.lock().unwrap() = None;
+        *self.input_eos_at.lock().unwrap() = None;
+        *self.first_tool_at.lock().unwrap() = None;
         *self.first_interrupt_at.lock().unwrap() = None;
         self.input_transcript.lock().unwrap().clear();
         self.output_transcript.lock().unwrap().clear();
         self.tool_calls.lock().unwrap().clear();
         self.ws_errors.lock().unwrap().clear();
+    }
+
+    fn note_input_eos(&self) {
+        let now = Instant::now();
+        let mut eos = self.first_eos_at.lock().unwrap();
+        if eos.is_none() {
+            *eos = Some(now);
+        }
+        let mut in_eos = self.input_eos_at.lock().unwrap();
+        if in_eos.is_none() {
+            *in_eos = Some(now);
+        }
     }
 
     fn set_record_uplink_pcm(&self, enabled: bool) {
@@ -645,10 +696,7 @@ impl SessionMonitor {
                 if let Some(text) = opt_text {
                     *self.input_transcript.lock().unwrap() = text.clone();
                 }
-                let mut eos = self.first_eos_at.lock().unwrap();
-                if eos.is_none() {
-                    *eos = Some(Instant::now());
-                }
+                self.note_input_eos();
             }
             VoiceEvent::OutputTranscript(delta) => {
                 let mut eos = self.first_eos_at.lock().unwrap();
@@ -678,9 +726,14 @@ impl SessionMonitor {
                 name,
                 arguments,
             } => {
+                let now = Instant::now();
                 let mut eos = self.first_eos_at.lock().unwrap();
                 if eos.is_none() {
-                    *eos = Some(Instant::now());
+                    *eos = Some(now);
+                }
+                let mut first_tool = self.first_tool_at.lock().unwrap();
+                if first_tool.is_none() {
+                    *first_tool = Some(now);
                 }
                 let mut reply = self.reply.lock().unwrap();
                 reply.pending_tools.insert(call_id.clone());
@@ -867,6 +920,7 @@ impl VoiceSession for ObservingLiveVoice {
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
+        self.monitor.note_input_eos();
         self.inner.send_text(text).await
     }
 
@@ -946,6 +1000,13 @@ struct ClosedLoopAppliance {
 
 impl ClosedLoopAppliance {
     fn new(with_sample_home: bool) -> Self {
+        Self::new_with_runtime(with_sample_home, |_| {})
+    }
+
+    fn new_with_runtime<F>(with_sample_home: bool, configure_runtime: F) -> Self
+    where
+        F: FnOnce(&mut QuackRuntimeConfig),
+    {
         let scratch = TempDir::new().expect("create scratch tempdir");
         let chars = scratch.path().join("characters");
         character_fixtures::install(&chars, &repo_root().join("characters"));
@@ -967,6 +1028,7 @@ impl ClosedLoopAppliance {
             runtime.home_adapter =
                 Some(Arc::new(MockHomeAdapter::sample_household()) as Arc<dyn HomeAdapter>);
         }
+        configure_runtime(&mut runtime);
 
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
@@ -2698,6 +2760,1075 @@ fn closed_loop_control_token_sanitization_en_and_he() {
     app.stop_voice(Some(&monitor));
 }
 
+// ---------------------------------------------------------------------------
+// Full-Duplex Latency/Cutoff Scorecard & Gate Evaluator
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct PercentileSummary {
+    count: usize,
+    p50_ms: Option<f64>,
+    p95_ms: Option<f64>,
+    max_ms: Option<f64>,
+    samples_ms: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DuplexScenarioResult {
+    name: String,
+    passed: bool,
+    barge_in_cutoff_ms: Option<f64>,
+    false_interrupt_retract_ms: Option<f64>,
+    overlap_ms: f64,
+    self_barge_in_count: usize,
+    hw_nonzero_samples: u64,
+    details: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DuplexScorecard {
+    schema_version: u32,
+    suite: String,
+    mode: String,
+    hw_nonzero_samples: u64,
+    wake_to_connect_ms: PercentileSummary,
+    eos_to_first_tool_ms: PercentileSummary,
+    eos_to_first_audio_ms: PercentileSummary,
+    barge_in_cutoff_ms: PercentileSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    barge_in_local_flush_ms: Option<PercentileSummary>,
+    false_interrupt_retract_ms: PercentileSummary,
+    overlap_ms: PercentileSummary,
+    self_barge_in_count: usize,
+    scenarios: Vec<DuplexScenarioResult>,
+    gates_passed: bool,
+    failed_gates: Vec<String>,
+}
+
+fn percentile_linear_sorted(sorted: &[f64], quantile: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
+    }
+    let pos = quantile.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    Some(sorted[lo] + (sorted[hi] - sorted[lo]) * frac)
+}
+
+fn compute_percentile_summary(samples: &[f64]) -> PercentileSummary {
+    let mut clean: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    clean.sort_by(f64::total_cmp);
+    if clean.is_empty() {
+        return PercentileSummary::default();
+    }
+    PercentileSummary {
+        count: clean.len(),
+        p50_ms: percentile_linear_sorted(&clean, 0.50),
+        p95_ms: percentile_linear_sorted(&clean, 0.95),
+        max_ms: clean.last().copied(),
+        samples_ms: clean,
+    }
+}
+
+fn evaluate_duplex_scorecard_gates(scorecard: &mut DuplexScorecard) {
+    let mut failed = Vec::new();
+    if scorecard.hw_nonzero_samples > 0 {
+        failed.push(format!(
+            "0 dB violation: hw_nonzero_samples={} (must be 0)",
+            scorecard.hw_nonzero_samples
+        ));
+    }
+    if scorecard.mode == "live" {
+        let local_p95 = scorecard
+            .barge_in_local_flush_ms
+            .as_ref()
+            .and_then(|s| s.p95_ms);
+        match local_p95 {
+            Some(ms) if ms <= 250.0 => {}
+            Some(ms) => failed.push(format!(
+                "barge_in_local_flush_ms.p95={ms:.1}ms > 250.0ms"
+            )),
+            None => match scorecard.barge_in_cutoff_ms.p95_ms {
+                Some(ms) if ms <= 250.0 => {}
+                Some(ms) => failed.push(format!(
+                    "barge_in_cutoff_ms.p95={ms:.1}ms > 250.0ms"
+                )),
+                None => failed.push(
+                    "missing barge_in_local_flush_ms / barge_in_cutoff_ms samples".into(),
+                ),
+            },
+        }
+    } else {
+        match scorecard.barge_in_cutoff_ms.p95_ms {
+            Some(ms) if ms <= 250.0 => {}
+            Some(ms) => failed.push(format!(
+                "barge_in_cutoff_ms.p95={ms:.1}ms > 250.0ms"
+            )),
+            None => failed.push("barge_in_cutoff_ms has 0 samples".into()),
+        }
+    }
+    match scorecard.false_interrupt_retract_ms.p95_ms {
+        Some(ms) if ms <= 200.0 => {}
+        Some(ms) => failed.push(format!(
+            "false_interrupt_retract_ms.p95={ms:.1}ms > 200.0ms"
+        )),
+        None => failed.push("false_interrupt_retract_ms has 0 samples".into()),
+    }
+    match scorecard.overlap_ms.max_ms {
+        Some(ms) if ms == 0.0 => {}
+        Some(ms) => failed.push(format!("overlap_ms.max={ms:.1}ms > 0.0ms")),
+        None => failed.push("overlap_ms has 0 samples".into()),
+    }
+    if scorecard.self_barge_in_count > 0 {
+        failed.push(format!(
+            "self_barge_in_count={} > 0",
+            scorecard.self_barge_in_count
+        ));
+    }
+    if scorecard.scenarios.is_empty() {
+        failed.push("scenarios must not be empty".into());
+    }
+    for scenario in &scorecard.scenarios {
+        if !scenario.passed {
+            failed.push(format!(
+                "scenario '{}' failed: {}",
+                scenario.name, scenario.details
+            ));
+        }
+    }
+    scorecard.gates_passed = failed.is_empty();
+    scorecard.failed_gates = failed;
+}
+
+fn resolve_duplex_scorecard_out_path() -> Option<PathBuf> {
+    for var in [
+        "QUACK_DUPLEX_SCORECARD_OUT",
+        "QUACK_VOICE_LIVE_OUT",
+        "QUACK_VOICE_LIVE_EVAL_OUT",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if var == "QUACK_DUPLEX_SCORECARD_OUT"
+                    && path.extension().and_then(|e| e.to_str()) == Some("json")
+                {
+                    return Some(path);
+                }
+                return Some(path.join("duplex-scorecard.json"));
+            }
+        }
+    }
+    None
+}
+
+fn write_duplex_scorecard(path: &Path, scorecard: &DuplexScorecard) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(scorecard).map_err(|e| e.to_string())?;
+    std::fs::write(path, format!("{body}\n"))
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[test]
+fn percentile_summary_computes_deterministic_linear_ranks() {
+    let empty = compute_percentile_summary(&[]);
+    assert_eq!(empty.count, 0);
+    assert_eq!(empty.p50_ms, None);
+    assert_eq!(empty.p95_ms, None);
+    assert_eq!(empty.max_ms, None);
+    assert!(empty.samples_ms.is_empty());
+
+    let single = compute_percentile_summary(&[42.5]);
+    assert_eq!(single.count, 1);
+    assert_eq!(single.p50_ms, Some(42.5));
+    assert_eq!(single.p95_ms, Some(42.5));
+    assert_eq!(single.max_ms, Some(42.5));
+
+    let odd = compute_percentile_summary(&[30.0, -5.0, 10.0, f64::NAN, 50.0, 20.0, 40.0]);
+    assert_eq!(odd.count, 5);
+    assert_eq!(odd.samples_ms, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+    assert_eq!(odd.p50_ms, Some(30.0));
+    assert!((odd.p95_ms.unwrap() - 48.0).abs() < 1e-9);
+    assert_eq!(odd.max_ms, Some(50.0));
+
+    let even = compute_percentile_summary(&[200.0, 100.0]);
+    assert_eq!(even.count, 2);
+    assert_eq!(even.p50_ms, Some(150.0));
+    assert!((even.p95_ms.unwrap() - 195.0).abs() < 1e-9);
+}
+
+#[derive(Default)]
+struct OfflineScenarioOutcome {
+    result: Option<DuplexScenarioResult>,
+    wake_to_connect_ms: Vec<f64>,
+    eos_to_first_tool_ms: Vec<f64>,
+    eos_to_first_audio_ms: Vec<f64>,
+    barge_in_cutoff_ms: Vec<f64>,
+    false_interrupt_retract_ms: Vec<f64>,
+    overlap_ms: Vec<f64>,
+    self_barge_in_count: usize,
+    hw_nonzero_samples: u64,
+}
+
+fn start_speaking_and_warm_aec(
+    app: &mut ClosedLoopAppliance,
+    voice: &ScriptedClosedLoopVoice,
+    monitor: &SessionMonitor,
+    prompt: &str,
+    transcript: &str,
+    period_24k: f32,
+    duration_ms: usize,
+) {
+    monitor.reset_turn();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(prompt.into())));
+    voice.push(VoiceEvent::OutputTranscript(transcript.into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        period_24k,
+        duration_ms,
+        9_000.0,
+    )));
+    let speaking_deadline = Instant::now() + WAIT;
+    let mut speaking_entered_at: Option<Instant> = None;
+    let mut far_ticks_in_speaking = 0u32;
+    while Instant::now() < speaking_deadline {
+        app.tick_20ms(&[], Some(monitor));
+        if app.snap()["state"] == "speaking" {
+            let entered = *speaking_entered_at.get_or_insert_with(Instant::now);
+            if app.recent_speaker_rms_dbfs > -42.0 {
+                far_ticks_in_speaking += 1;
+            }
+            if far_ticks_in_speaking >= 22 && entered.elapsed() >= Duration::from_millis(420) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.snap()["state"],
+        "speaking",
+        "appliance failed to enter Speaking before test window"
+    );
+    assert!(
+        app.recent_speaker_rms_dbfs > -42.0 && far_ticks_in_speaking >= 22,
+        "far-end TTS failed to warm AEC3 before speaking gate (far_ticks={far_ticks_in_speaking}, rms={:.1})",
+        app.recent_speaker_rms_dbfs
+    );
+}
+
+fn trigger_local_speaking_barge_in_and_measure_cutoff(
+    app: &mut ClosedLoopAppliance,
+    monitor: &SessionMonitor,
+    speech_frames: &[Vec<i16>],
+) -> f64 {
+    let mut triggered_at: Option<Instant> = None;
+    for chunk in speech_frames {
+        app.tick_20ms(chunk, Some(monitor));
+        if app.snap()["state"] == "listening" {
+            triggered_at = Some(Instant::now());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if triggered_at.is_none() {
+        for _ in 0..3 {
+            app.tick_20ms(&[], Some(monitor));
+            if app.snap()["state"] == "listening" {
+                triggered_at = Some(Instant::now());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let trigger_instant = triggered_at.expect(
+        "sustained double-talk speech during Speaking must trigger LocalBargeInSpeaking",
+    );
+    let mut cutoff_ms: Option<f64> = None;
+    for _ in 0..25 {
+        if app.recent_speaker_rms_dbfs < -55.0 {
+            cutoff_ms = Some(trigger_instant.elapsed().as_secs_f64() * 1000.0);
+            break;
+        }
+        app.tick_20ms(&[], Some(monitor));
+        if app.recent_speaker_rms_dbfs < -55.0 {
+            cutoff_ms = Some(trigger_instant.elapsed().as_secs_f64() * 1000.0);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cutoff_ms.unwrap_or_else(|| {
+        panic!(
+            "speaker output failed to drop below -55 dBFS after barge-in (last rms={:.1})",
+            app.recent_speaker_rms_dbfs
+        )
+    })
+}
+
+fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
+    let mut app = ClosedLoopAppliance::new(false);
+    let wake_t0 = Instant::now();
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    let wake_to_connect_ms = wake_t0.elapsed().as_secs_f64() * 1000.0;
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    app.reset_window_metrics();
+
+    // Epoch 1: 200 Hz TTS speaking mid-sentence (period 240.0 @ 48 kHz).
+    start_speaking_and_warm_aec(
+        &mut app,
+        &voice,
+        &monitor,
+        "Read me a long passage.",
+        "Once upon a very quiet autumn morning in a small mountain village ",
+        120.0,
+        2_200,
+    );
+
+    // Inject sustained human double-talk speech mid-TTS and verify cutoff <= 250 ms.
+    let speech_frames = load_active_speech_frames(24, -18.0);
+    let cutoff_ms = trigger_local_speaking_barge_in_and_measure_cutoff(
+        &mut app,
+        &monitor,
+        &speech_frames,
+    );
+    assert!(
+        cutoff_ms <= 250.0,
+        "mid-sentence barge-in cutoff_ms={cutoff_ms:.1} exceeded 250.0 ms"
+    );
+
+    // Verify immediate silence after cutoff (zero residual PCM bleed) then acknowledge Interrupted.
+    app.tap_48k.clear();
+    app.player.clear_tap();
+    for _ in 0..5 {
+        app.tick_20ms(&[], Some(&monitor));
+    }
+    let silence_bleed = rms_dbfs_i16(&app.tap_48k);
+    assert!(
+        silence_bleed < -55.0,
+        "expected < -55 dBFS immediately after barge-in cutoff, got {silence_bleed:.1} dBFS"
+    );
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    // Epoch 2: clean follow-up command (`clock_now`) + 600 Hz reply (period 80.0 @ 48 kHz).
+    app.tap_48k.clear();
+    app.player.clear_tap();
+    monitor.reset_turn();
+    let followup_t0 = Instant::now();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "Actually, what time is it?".into(),
+    )));
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "mid-barge-followup-1".into(),
+        name: "clock_now".into(),
+        arguments: json!({}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+    assert_eq!(voice.responses()[0].1, "clock_now");
+    assert_eq!(voice.responses()[0].2["status"], "ok");
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        40.0, 260, 9_000.0,
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+    }));
+    let eos_ref = monitor
+        .input_eos_at
+        .lock()
+        .unwrap()
+        .unwrap_or(followup_t0);
+    let eos_to_first_tool_ms = monitor
+        .first_tool_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0);
+    let eos_to_first_audio_ms = monitor
+        .first_audio_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0);
+
+    let post_cutoff_pcm = app.tap_48k.clone();
+    let followup_lvl = tone_level_48k(&post_cutoff_pcm, 80.0);
+    let stale_bleed_lvl = tone_level_48k(&post_cutoff_pcm, 240.0);
+    assert!(
+        followup_lvl > 4000.0 && stale_bleed_lvl < 1000.0,
+        "post-cutoff follow-up audio bleed check failed: followup_600hz={followup_lvl}, stale_200hz={stale_bleed_lvl}"
+    );
+    assert_eq!(app.snap()["voice_answer"], "It is 2:30 PM.");
+
+    let metrics = app.metrics_snapshot(Some(&monitor), None);
+    verify_closed_loop_structural_metrics(&metrics).unwrap();
+    let hw_nonzero = app.hw_nonzero_samples;
+    app.stop_voice(Some(&monitor));
+
+    OfflineScenarioOutcome {
+        result: Some(DuplexScenarioResult {
+            name: "mid_sentence_barge_in_and_followup_cutoff_under_250ms".into(),
+            passed: true,
+            barge_in_cutoff_ms: Some(cutoff_ms),
+            false_interrupt_retract_ms: None,
+            overlap_ms: f64::from(metrics.voice_sound_overlap_ms),
+            self_barge_in_count: 0,
+            hw_nonzero_samples: hw_nonzero,
+            details: format!(
+                "cutoff={cutoff_ms:.1}ms, followup_600hz={followup_lvl:.0}, stale_200hz={stale_bleed_lvl:.0}"
+            ),
+        }),
+        wake_to_connect_ms: vec![wake_to_connect_ms],
+        eos_to_first_tool_ms: eos_to_first_tool_ms.into_iter().collect(),
+        eos_to_first_audio_ms: eos_to_first_audio_ms.into_iter().collect(),
+        barge_in_cutoff_ms: vec![cutoff_ms],
+        false_interrupt_retract_ms: Vec::new(),
+        overlap_ms: vec![f64::from(metrics.voice_sound_overlap_ms)],
+        self_barge_in_count: 0,
+        hw_nonzero_samples: hw_nonzero,
+    }
+}
+
+#[test]
+fn closed_loop_mid_sentence_barge_in_and_followup_cutoff_under_250ms() {
+    let outcome = run_offline_mid_sentence_barge_in_scenario();
+    assert!(outcome.result.unwrap().passed);
+}
+
+fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
+    let mut app = ClosedLoopAppliance::new(false);
+    let wake_t0 = Instant::now();
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    let wake_to_connect_ms = wake_t0.elapsed().as_secs_f64() * 1000.0;
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    app.reset_window_metrics();
+
+    let speech_frames = load_active_speech_frames(24, -18.0);
+    let dropped_before = app.controller.runtime().ctx.traces.counters().dropped_stale_audio;
+
+    // Epoch N: 200 Hz (period 240.0 @ 48 kHz).
+    start_speaking_and_warm_aec(
+        &mut app,
+        &voice,
+        &monitor,
+        "Tell me story epoch one.",
+        "Epoch one response underway.",
+        120.0,
+        2_200,
+    );
+    let cutoff1_ms =
+        trigger_local_speaking_barge_in_and_measure_cutoff(&mut app, &monitor, &speech_frames);
+    assert!(cutoff1_ms <= 250.0, "Epoch N cutoff_ms={cutoff1_ms:.1} > 250.0");
+    // Late trailing Epoch N audio + transcript arriving before server Interrupted ack must be fenced.
+    voice.push(VoiceEvent::OutputTranscript(" STALE_EPOCH_1".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        120.0, 220, 9_500.0,
+    )));
+    for _ in 0..5 {
+        app.tick_20ms(&[], Some(&monitor));
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let dropped_after_1 = app.controller.runtime().ctx.traces.counters().dropped_stale_audio;
+    assert!(
+        dropped_after_1 > dropped_before,
+        "expected stale Epoch N audio frame to be fenced (before={dropped_before}, after={dropped_after_1})"
+    );
+    assert!(app.recent_speaker_rms_dbfs < -55.0);
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    // Epoch N+1: rapid back-to-back turn at 400 Hz (period 120.0 @ 48 kHz), interrupted again.
+    start_speaking_and_warm_aec(
+        &mut app,
+        &voice,
+        &monitor,
+        "Actually check weather epoch two.",
+        "Epoch two forecast underway.",
+        60.0,
+        2_200,
+    );
+    let cutoff2_ms =
+        trigger_local_speaking_barge_in_and_measure_cutoff(&mut app, &monitor, &speech_frames);
+    assert!(cutoff2_ms <= 250.0, "Epoch N+1 cutoff_ms={cutoff2_ms:.1} > 250.0");
+    voice.push(VoiceEvent::OutputTranscript(" STALE_EPOCH_2".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        60.0, 220, 9_500.0,
+    )));
+    for _ in 0..5 {
+        app.tick_20ms(&[], Some(&monitor));
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let dropped_after_2 = app.controller.runtime().ctx.traces.counters().dropped_stale_audio;
+    assert!(
+        dropped_after_2 > dropped_after_1,
+        "expected stale Epoch N+1 audio frame to be fenced (after_1={dropped_after_1}, after_2={dropped_after_2})"
+    );
+    assert!(app.recent_speaker_rms_dbfs < -55.0);
+    voice.push(VoiceEvent::Interrupted);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    // Epoch N+2: follow-up turn at 600 Hz (period 80.0 @ 48 kHz) after double interruption.
+    app.tap_48k.clear();
+    app.player.clear_tap();
+    monitor.reset_turn();
+    let epoch3_t0 = Instant::now();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "No, what time is it?".into(),
+    )));
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "epoch3-clock-1".into(),
+        name: "clock_now".into(),
+        arguments: json!({}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        40.0, 260, 9_000.0,
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+    }));
+    let eos_ref = monitor.input_eos_at.lock().unwrap().unwrap_or(epoch3_t0);
+    let eos_to_first_tool_ms = monitor
+        .first_tool_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0);
+    let eos_to_first_audio_ms = monitor
+        .first_audio_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0);
+
+    let epoch3_pcm = app.tap_48k.clone();
+    let epoch3_lvl = tone_level_48k(&epoch3_pcm, 80.0);
+    let bleed_n = tone_level_48k(&epoch3_pcm, 240.0);
+    let bleed_n1 = tone_level_48k(&epoch3_pcm, 120.0);
+    assert!(
+        epoch3_lvl > 4000.0 && bleed_n < 1000.0 && bleed_n1 < 1000.0,
+        "Epoch N+2 AudioTap bleed check failed: epoch3={epoch3_lvl}, bleed_n={bleed_n}, bleed_n1={bleed_n1}"
+    );
+    let ans = app.snap()["voice_answer"].as_str().unwrap_or("").to_string();
+    assert!(
+        ans == "It is 2:30 PM." && !ans.contains("STALE_EPOCH_1") && !ans.contains("STALE_EPOCH_2"),
+        "stale epoch transcript leaked into UI: {ans:?}"
+    );
+
+    let metrics = app.metrics_snapshot(Some(&monitor), None);
+    verify_closed_loop_structural_metrics(&metrics).unwrap();
+    let hw_nonzero = app.hw_nonzero_samples;
+    app.stop_voice(Some(&monitor));
+
+    OfflineScenarioOutcome {
+        result: Some(DuplexScenarioResult {
+            name: "rapid_double_barge_in_epoch_fencing".into(),
+            passed: true,
+            barge_in_cutoff_ms: Some(cutoff1_ms.max(cutoff2_ms)),
+            false_interrupt_retract_ms: None,
+            overlap_ms: f64::from(metrics.voice_sound_overlap_ms),
+            self_barge_in_count: 0,
+            hw_nonzero_samples: hw_nonzero,
+            details: format!(
+                "cutoff1={cutoff1_ms:.1}ms, cutoff2={cutoff2_ms:.1}ms, dropped_stale={}",
+                dropped_after_2 - dropped_before
+            ),
+        }),
+        wake_to_connect_ms: vec![wake_to_connect_ms],
+        eos_to_first_tool_ms: eos_to_first_tool_ms.into_iter().collect(),
+        eos_to_first_audio_ms: eos_to_first_audio_ms.into_iter().collect(),
+        barge_in_cutoff_ms: vec![cutoff1_ms, cutoff2_ms],
+        false_interrupt_retract_ms: Vec::new(),
+        overlap_ms: vec![f64::from(metrics.voice_sound_overlap_ms)],
+        self_barge_in_count: 0,
+        hw_nonzero_samples: hw_nonzero,
+    }
+}
+
+#[test]
+fn closed_loop_rapid_double_barge_in_epoch_fencing() {
+    let outcome = run_offline_rapid_double_barge_in_scenario();
+    assert!(outcome.result.unwrap().passed);
+}
+
+fn run_offline_short_transient_false_interruption_scenario() -> OfflineScenarioOutcome {
+    let mut app = ClosedLoopAppliance::new(false);
+    let mut noise = KitchenNoise::new(-34.0, false);
+    app.prime_ambient(40, &mut noise, None);
+
+    let wake_t0 = Instant::now();
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
+        a.snap()["state"] == "listening"
+    }));
+    voice.push(VoiceEvent::SessionReady);
+    let wake_to_connect_ms = wake_t0.elapsed().as_secs_f64() * 1000.0;
+    app.prime_ambient(20, &mut noise, Some(&monitor));
+    app.reset_window_metrics();
+
+    // Speak long enough to cross speaking grace & warm AEC3.
+    start_speaking_and_warm_aec(
+        &mut app,
+        &voice,
+        &monitor,
+        "What is the weather today?",
+        "Today will be sunny with a light afternoon breeze across the valley.",
+        120.0,
+        2_400,
+    );
+
+    let pcm_before_burst = monitor.pcm_bytes_total();
+    // Inject a 140 ms (< 200 ms) burst scaled to -14 dBFS followed by an 80 ms ambient gap
+    // (> 48 ms CONSONANT_BRIDGE_MS) and then a second 140 ms burst: proves local speaking VAD
+    // ignores < 200 ms transients AND resets/retracts cleanly within <= 200 ms without truncation.
+    let burst_frames = load_active_speech_frames(7, -14.0);
+    for frame in &burst_frames {
+        app.tick_20ms(frame, Some(&monitor));
+        assert_eq!(
+            app.snap()["state"],
+            "speaking",
+            "< 200 ms transient truncated TTS during Speaking"
+        );
+    }
+    let gap_start = Instant::now();
+    for _ in 0..4 {
+        let bg = noise.next_frame(FRAME_SAMPLES);
+        app.tick_20ms(&bg, Some(&monitor));
+        assert_eq!(app.snap()["state"], "speaking");
+    }
+    let retract_ms = gap_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        retract_ms <= 200.0,
+        "short transient gap retract took {retract_ms:.1} ms (> 200.0 ms)"
+    );
+    for frame in &burst_frames {
+        app.tick_20ms(frame, Some(&monitor));
+        assert_eq!(
+            app.snap()["state"],
+            "speaking",
+            "second separated < 200 ms burst truncated TTS (first burst did not retract within 80 ms)"
+        );
+    }
+    assert_eq!(
+        monitor.pcm_bytes_total(),
+        pcm_before_burst,
+        "local Speaking audio gate leaked < 200 ms transient frames uplink"
+    );
+
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
+        monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+    }));
+    let recent = app.controller.runtime().ctx.traces.recent(5);
+    let barge_in_count: u16 = recent.iter().map(|t| t.barge_in_count).sum();
+    assert_eq!(
+        barge_in_count, 0,
+        "expected barge_in_count == 0 on < 200 ms transient, got {barge_in_count}"
+    );
+    assert_eq!(monitor.interrupted_count(), 0);
+
+    let metrics = app.metrics_snapshot(Some(&monitor), None);
+    verify_closed_loop_structural_metrics(&metrics).unwrap();
+    let hw_nonzero = app.hw_nonzero_samples;
+    app.stop_voice(Some(&monitor));
+
+    OfflineScenarioOutcome {
+        result: Some(DuplexScenarioResult {
+            name: "short_transient_under_200ms_false_interruption_retract".into(),
+            passed: true,
+            barge_in_cutoff_ms: None,
+            false_interrupt_retract_ms: Some(retract_ms),
+            overlap_ms: f64::from(metrics.voice_sound_overlap_ms),
+            self_barge_in_count: usize::from(barge_in_count),
+            hw_nonzero_samples: hw_nonzero,
+            details: format!(
+                "140ms_bursts_x2, retract={retract_ms:.1}ms, barge_in_count={barge_in_count}"
+            ),
+        }),
+        wake_to_connect_ms: vec![wake_to_connect_ms],
+        eos_to_first_tool_ms: Vec::new(),
+        eos_to_first_audio_ms: Vec::new(),
+        barge_in_cutoff_ms: Vec::new(),
+        false_interrupt_retract_ms: vec![retract_ms],
+        overlap_ms: vec![f64::from(metrics.voice_sound_overlap_ms)],
+        self_barge_in_count: usize::from(barge_in_count),
+        hw_nonzero_samples: hw_nonzero,
+    }
+}
+
+#[test]
+fn closed_loop_short_transient_under_200ms_false_interruption_retract() {
+    let outcome = run_offline_short_transient_false_interruption_scenario();
+    assert!(outcome.result.unwrap().passed);
+}
+
+fn run_offline_web_search_multilingual_scenario() -> OfflineScenarioOutcome {
+    let mut app = ClosedLoopAppliance::new_with_runtime(false, |rt| {
+        rt.web_search_provider = Some(Arc::new(FixtureWebSearchProvider::single(
+            "Mount Everest is 8,849 meters tall.",
+            vec![WebSearchSource {
+                title: "Everest".into(),
+                url: "https://example.org/everest".into(),
+            }],
+        )));
+    });
+    assert!(app.controller.runtime().web_search_configured());
+
+    let wake_t0 = Instant::now();
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    let wake_to_connect_ms = wake_t0.elapsed().as_secs_f64() * 1000.0;
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    app.reset_window_metrics();
+
+    // Turn 1: English grounded `web_search`.
+    monitor.reset_turn();
+    let t1_start = Instant::now();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "How tall is Mount Everest?".into(),
+    )));
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "ws-en-1".into(),
+        name: "web_search".into(),
+        arguments: json!({"query": "Mount Everest height", "lang": "en"}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+    let responses = voice.responses();
+    let (_, tool_name, resp_en) = &responses[0];
+    assert_eq!(tool_name, "web_search");
+    assert_eq!(resp_en["status"], "ok");
+    assert!(
+        resp_en["answer"].as_str().is_some_and(|a| a.contains("8,849")),
+        "expected grounded Everest answer, got {resp_en}"
+    );
+    assert_eq!(resp_en["sources"][0]["title"], "Everest");
+    assert_eq!(resp_en["sources"][0]["url"], "https://example.org/everest");
+
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::OutputTranscript(
+        "Mount Everest is 8,849 meters tall.".into(),
+    ));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        120.0, 260, 9_000.0,
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+    }));
+    let eos1 = monitor.input_eos_at.lock().unwrap().unwrap_or(t1_start);
+    let mut eos_tools = monitor
+        .first_tool_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(eos1).as_secs_f64() * 1000.0)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut eos_audio = monitor
+        .first_audio_at
+        .lock()
+        .unwrap()
+        .map(|t| t.saturating_duration_since(eos1).as_secs_f64() * 1000.0)
+        .into_iter()
+        .collect::<Vec<_>>();
+    assert!(
+        app.snap()["voice_answer"]
+            .as_str()
+            .is_some_and(|s| s.contains("8,849"))
+    );
+
+    // Turn 2: Same open session switches cleanly from English to Hebrew with zero thread lock.
+    monitor.reset_turn();
+    let t2_start = Instant::now();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(
+        "מה הגובה של הר האוורסט?".into(),
+    )));
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "ws-he-2".into(),
+        name: "web_search".into(),
+        arguments: json!({"query": "Mount Everest height", "lang": "he"}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 2));
+    assert_eq!(voice.responses()[1].2["status"], "ok");
+    std::thread::sleep(Duration::from_millis(5));
+    voice.push(VoiceEvent::OutputTranscript(
+        "גובהו של הר האוורסט הוא 8,849 מטרים.".into(),
+    ));
+    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
+        60.0, 260, 9_000.0,
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+    }));
+    let eos2 = monitor.input_eos_at.lock().unwrap().unwrap_or(t2_start);
+    if let Some(t) = *monitor.first_tool_at.lock().unwrap() {
+        eos_tools.push(t.saturating_duration_since(eos2).as_secs_f64() * 1000.0);
+    }
+    if let Some(t) = *monitor.first_audio_at.lock().unwrap() {
+        eos_audio.push(t.saturating_duration_since(eos2).as_secs_f64() * 1000.0);
+    }
+
+    let he_ans = app.snap()["voice_answer"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        he_ans.contains("האוורסט") && he_ans.contains("8,849"),
+        "expected Hebrew grounded response in UI, got {he_ans:?}"
+    );
+    let traces = app.controller.runtime().ctx.traces.recent(5);
+    assert!(
+        traces
+            .iter()
+            .any(|tr| tr.tools.iter().any(|t| t.tool == "web.search" && t.ok)),
+        "expected web.search trace entry, got {traces:?}"
+    );
+    assert!(!voice.closed(), "EN->HE switch should stay open in one session");
+
+    let metrics = app.metrics_snapshot(Some(&monitor), None);
+    verify_closed_loop_structural_metrics(&metrics).unwrap();
+    let hw_nonzero = app.hw_nonzero_samples;
+    app.stop_voice(Some(&monitor));
+
+    OfflineScenarioOutcome {
+        result: Some(DuplexScenarioResult {
+            name: "web_search_grounding_and_multilingual_switch".into(),
+            passed: true,
+            barge_in_cutoff_ms: None,
+            false_interrupt_retract_ms: None,
+            overlap_ms: f64::from(metrics.voice_sound_overlap_ms),
+            self_barge_in_count: 0,
+            hw_nonzero_samples: hw_nonzero,
+            details: "en->he same session, web.search grounded=8,849m, 0 dB clean".into(),
+        }),
+        wake_to_connect_ms: vec![wake_to_connect_ms],
+        eos_to_first_tool_ms: eos_tools,
+        eos_to_first_audio_ms: eos_audio,
+        barge_in_cutoff_ms: Vec::new(),
+        false_interrupt_retract_ms: Vec::new(),
+        overlap_ms: vec![f64::from(metrics.voice_sound_overlap_ms)],
+        self_barge_in_count: 0,
+        hw_nonzero_samples: hw_nonzero,
+    }
+}
+
+#[test]
+fn closed_loop_web_search_grounding_and_multilingual_switch() {
+    let outcome = run_offline_web_search_multilingual_scenario();
+    assert!(outcome.result.unwrap().passed);
+}
+
+#[test]
+fn closed_loop_duplex_scorecard_negative_control_falsification() {
+    let clean_scenario = DuplexScenarioResult {
+        name: "synthetic_clean".into(),
+        passed: true,
+        barge_in_cutoff_ms: Some(40.0),
+        false_interrupt_retract_ms: Some(80.0),
+        overlap_ms: 0.0,
+        self_barge_in_count: 0,
+        hw_nonzero_samples: 0,
+        details: "ok".into(),
+    };
+    let baseline = DuplexScorecard {
+        schema_version: 1,
+        suite: "quack-duplex-scorecard".into(),
+        mode: "offline".into(),
+        hw_nonzero_samples: 0,
+        wake_to_connect_ms: compute_percentile_summary(&[12.0]),
+        eos_to_first_tool_ms: compute_percentile_summary(&[18.0]),
+        eos_to_first_audio_ms: compute_percentile_summary(&[35.0]),
+        barge_in_cutoff_ms: compute_percentile_summary(&[40.0]),
+        barge_in_local_flush_ms: None,
+        false_interrupt_retract_ms: compute_percentile_summary(&[80.0]),
+        overlap_ms: compute_percentile_summary(&[0.0]),
+        self_barge_in_count: 0,
+        scenarios: vec![clean_scenario],
+        gates_passed: false,
+        failed_gates: Vec::new(),
+    };
+
+    let mut pass_card = baseline.clone();
+    evaluate_duplex_scorecard_gates(&mut pass_card);
+    assert!(
+        pass_card.gates_passed && pass_card.failed_gates.is_empty(),
+        "baseline scorecard unexpectedly failed: {:?}",
+        pass_card.failed_gates
+    );
+
+    // 1. hw_nonzero_samples > 0 violation
+    let mut bad_0db = baseline.clone();
+    bad_0db.hw_nonzero_samples = 7;
+    evaluate_duplex_scorecard_gates(&mut bad_0db);
+    assert!(!bad_0db.gates_passed);
+    assert!(bad_0db.failed_gates.iter().any(|g| g.contains("hw_nonzero_samples")));
+
+    // 2. barge_in_cutoff_ms.p95 > 250 violation (offline)
+    let mut bad_cutoff = baseline.clone();
+    bad_cutoff.barge_in_cutoff_ms = compute_percentile_summary(&[220.0, 268.0]);
+    evaluate_duplex_scorecard_gates(&mut bad_cutoff);
+    assert!(!bad_cutoff.gates_passed);
+    assert!(bad_cutoff.failed_gates.iter().any(|g| g.contains("barge_in_cutoff_ms")));
+
+    // 3. live barge_in_local_flush_ms.p95 > 250 violation
+    let mut bad_live_flush = baseline.clone();
+    bad_live_flush.mode = "live".into();
+    bad_live_flush.barge_in_local_flush_ms = Some(compute_percentile_summary(&[262.0]));
+    evaluate_duplex_scorecard_gates(&mut bad_live_flush);
+    assert!(!bad_live_flush.gates_passed);
+    assert!(
+        bad_live_flush
+            .failed_gates
+            .iter()
+            .any(|g| g.contains("barge_in_local_flush_ms"))
+    );
+
+    // 4. false_interrupt_retract_ms.p95 > 200 violation
+    let mut bad_retract = baseline.clone();
+    bad_retract.false_interrupt_retract_ms = compute_percentile_summary(&[170.0, 215.0]);
+    evaluate_duplex_scorecard_gates(&mut bad_retract);
+    assert!(!bad_retract.gates_passed);
+    assert!(
+        bad_retract
+            .failed_gates
+            .iter()
+            .any(|g| g.contains("false_interrupt_retract_ms"))
+    );
+
+    // 5. overlap_ms.max > 0 violation
+    let mut bad_overlap = baseline.clone();
+    bad_overlap.overlap_ms = compute_percentile_summary(&[0.0, 20.0]);
+    evaluate_duplex_scorecard_gates(&mut bad_overlap);
+    assert!(!bad_overlap.gates_passed);
+    assert!(bad_overlap.failed_gates.iter().any(|g| g.contains("overlap_ms")));
+
+    // 6. self_barge_in_count > 0 violation
+    let mut bad_self_barge = baseline.clone();
+    bad_self_barge.self_barge_in_count = 1;
+    evaluate_duplex_scorecard_gates(&mut bad_self_barge);
+    assert!(!bad_self_barge.gates_passed);
+    assert!(
+        bad_self_barge
+            .failed_gates
+            .iter()
+            .any(|g| g.contains("self_barge_in_count"))
+    );
+
+    // 7. failed scenario + all violations combined
+    let mut bad_all = baseline;
+    bad_all.hw_nonzero_samples = 12;
+    bad_all.barge_in_cutoff_ms = compute_percentile_summary(&[310.0]);
+    bad_all.false_interrupt_retract_ms = compute_percentile_summary(&[250.0]);
+    bad_all.overlap_ms = compute_percentile_summary(&[40.0]);
+    bad_all.self_barge_in_count = 2;
+    bad_all.scenarios[0].passed = false;
+    bad_all.scenarios[0].details = "forced failure".into();
+    evaluate_duplex_scorecard_gates(&mut bad_all);
+    assert!(!bad_all.gates_passed);
+    assert_eq!(
+        bad_all.failed_gates.len(),
+        6,
+        "expected all 6 violated gates caught, got {:?}",
+        bad_all.failed_gates
+    );
+}
+
+#[test]
+fn closed_loop_offline_duplex_scorecard_export() {
+    // Run each Slint-backed offline duplex scenario sequentially on its own fresh OS thread
+    // because `prepare_fb` installs the Slint platform backend once per thread, while keeping
+    // CPU/wall-clock timing measurements uncontended across scenarios.
+    let runners: [fn() -> OfflineScenarioOutcome; 4] = [
+        run_offline_mid_sentence_barge_in_scenario,
+        run_offline_rapid_double_barge_in_scenario,
+        run_offline_short_transient_false_interruption_scenario,
+        run_offline_web_search_multilingual_scenario,
+    ];
+    let outcomes: Vec<OfflineScenarioOutcome> = runners
+        .into_iter()
+        .map(|run_fn| {
+            std::thread::spawn(run_fn)
+                .join()
+                .expect("offline duplex scenario panicked")
+        })
+        .collect();
+
+    let mut hw_nonzero = 0u64;
+    let mut wake_samples = Vec::new();
+    let mut tool_samples = Vec::new();
+    let mut audio_samples = Vec::new();
+    let mut cutoff_samples = Vec::new();
+    let mut retract_samples = Vec::new();
+    let mut overlap_samples = Vec::new();
+    let mut self_barge_in_count = 0usize;
+    let mut scenarios = Vec::new();
+
+    for o in outcomes {
+        hw_nonzero = hw_nonzero.saturating_add(o.hw_nonzero_samples);
+        wake_samples.extend(o.wake_to_connect_ms);
+        tool_samples.extend(o.eos_to_first_tool_ms);
+        audio_samples.extend(o.eos_to_first_audio_ms);
+        cutoff_samples.extend(o.barge_in_cutoff_ms);
+        retract_samples.extend(o.false_interrupt_retract_ms);
+        overlap_samples.extend(o.overlap_ms);
+        self_barge_in_count += o.self_barge_in_count;
+        if let Some(res) = o.result {
+            scenarios.push(res);
+        }
+    }
+
+    let mut scorecard = DuplexScorecard {
+        schema_version: 1,
+        suite: "quack-duplex-scorecard".into(),
+        mode: "offline".into(),
+        hw_nonzero_samples: hw_nonzero,
+        wake_to_connect_ms: compute_percentile_summary(&wake_samples),
+        eos_to_first_tool_ms: compute_percentile_summary(&tool_samples),
+        eos_to_first_audio_ms: compute_percentile_summary(&audio_samples),
+        barge_in_cutoff_ms: compute_percentile_summary(&cutoff_samples),
+        barge_in_local_flush_ms: None,
+        false_interrupt_retract_ms: compute_percentile_summary(&retract_samples),
+        overlap_ms: compute_percentile_summary(&overlap_samples),
+        self_barge_in_count,
+        scenarios,
+        gates_passed: false,
+        failed_gates: Vec::new(),
+    };
+    evaluate_duplex_scorecard_gates(&mut scorecard);
+
+    if let Some(out_path) = resolve_duplex_scorecard_out_path() {
+        write_duplex_scorecard(&out_path, &scorecard).expect("write offline duplex-scorecard.json");
+        eprintln!("Offline DuplexScorecard written to {}", out_path.display());
+    } else {
+        let _ = serde_json::to_string_pretty(&scorecard).expect("serialize offline DuplexScorecard");
+    }
+
+    assert!(
+        scorecard.gates_passed && scorecard.failed_gates.is_empty(),
+        "offline DuplexScorecard failed gates: {:?}",
+        scorecard.failed_gates
+    );
+}
+
 // ===========================================================================
 // Part B: Live 0 dB Closed-Loop Audio-to-Audio Harness (`#[ignore]`)
 // ===========================================================================
@@ -2892,6 +4023,48 @@ where
     results.into_inner().unwrap()
 }
 
+struct LiveTurnOutcome {
+    record: ClosedLoopTurnRecord,
+    eos_to_first_tool_ms: Option<f64>,
+    eos_to_first_audio_ms: Option<f64>,
+}
+
+fn trim_and_write_live_wav(
+    out_dir: &Path,
+    wav_name: &str,
+    tap_slice: &[i16],
+    trim_silence: bool,
+) -> Result<Vec<i16>, String> {
+    let raw_pcm_24k = downsample_48k_to_24k_mono(tap_slice);
+    // For spoken turns, trim pre-reply silence while the user was speaking (keeping a 100 ms
+    // pre-pad and 150 ms post-pad) so the Layer C1 multimodal judge scores actual assistant audio
+    // rather than penalizing recording lead-in silence.
+    let pcm_24k = if trim_silence {
+        let win = (LIVE_OUTPUT_RATE_24K as usize) / 50; // 20 ms = 480 samples
+        let mut first_active: Option<usize> = None;
+        let mut last_active: Option<usize> = None;
+        for (idx, chunk) in raw_pcm_24k.chunks(win).enumerate() {
+            if rms_dbfs_i16(chunk) > -45.0 {
+                if first_active.is_none() {
+                    first_active = Some(idx * win);
+                }
+                last_active = Some(((idx + 1) * win).min(raw_pcm_24k.len()));
+            }
+        }
+        if let (Some(start), Some(end)) = (first_active, last_active) {
+            let pre = (LIVE_OUTPUT_RATE_24K as usize) / 10; // 100 ms
+            let post = ((LIVE_OUTPUT_RATE_24K as usize) * 3) / 20; // 150 ms
+            raw_pcm_24k[start.saturating_sub(pre)..(end + post).min(raw_pcm_24k.len())].to_vec()
+        } else {
+            raw_pcm_24k
+        }
+    } else {
+        raw_pcm_24k
+    };
+    write_wav_pcm16_mono(&out_dir.join(wav_name), &pcm_24k, LIVE_OUTPUT_RATE_24K)?;
+    Ok(pcm_24k)
+}
+
 fn run_live_single_turn(
     app: &mut ClosedLoopAppliance,
     monitor: &Arc<SessionMonitor>,
@@ -2901,7 +4074,7 @@ fn run_live_single_turn(
     wav_name: &str,
     api_key: &str,
     expect_sound_pack: bool,
-) -> Result<ClosedLoopTurnRecord, String> {
+) -> Result<LiveTurnOutcome, String> {
     app.reset_window_metrics();
     monitor.reset_turn();
 
@@ -2920,6 +4093,7 @@ fn run_live_single_turn(
             std::thread::sleep(rem);
         }
     }
+    let speech_end_at = Instant::now();
     let reply_tap_start = app.tap_48k.len();
 
     // Stream trailing silence so server-side balanced VAD (700 ms silence) closes speech cleanly
@@ -2975,33 +4149,7 @@ fn run_live_single_turn(
     } else {
         &app.tap_48k
     };
-    let raw_pcm_24k = downsample_48k_to_24k_mono(tap_slice);
-    // For spoken turns, trim the pre-reply silence while the user was speaking (keeping a 100 ms
-    // pre-pad and 150 ms post-pad) so the Layer C1 multimodal judge scores actual assistant audio
-    // rather than penalizing recording lead-in silence (true `ttfa_ms` is still reported below).
-    let pcm_24k = if !is_non_speech {
-        let win = (LIVE_OUTPUT_RATE_24K as usize) / 50; // 20 ms = 480 samples
-        let mut first_active: Option<usize> = None;
-        let mut last_active: Option<usize> = None;
-        for (idx, chunk) in raw_pcm_24k.chunks(win).enumerate() {
-            if rms_dbfs_i16(chunk) > -45.0 {
-                if first_active.is_none() {
-                    first_active = Some(idx * win);
-                }
-                last_active = Some(((idx + 1) * win).min(raw_pcm_24k.len()));
-            }
-        }
-        if let (Some(start), Some(end)) = (first_active, last_active) {
-            let pre = (LIVE_OUTPUT_RATE_24K as usize) / 10; // 100 ms
-            let post = ((LIVE_OUTPUT_RATE_24K as usize) * 3) / 20; // 150 ms
-            raw_pcm_24k[start.saturating_sub(pre)..(end + post).min(raw_pcm_24k.len())].to_vec()
-        } else {
-            raw_pcm_24k
-        }
-    } else {
-        raw_pcm_24k
-    };
-    write_wav_pcm16_mono(&out_dir.join(&wav_name), &pcm_24k, LIVE_OUTPUT_RATE_24K)?;
+    let pcm_24k = trim_and_write_live_wav(out_dir, &wav_name, tap_slice, !is_non_speech)?;
 
     let metrics = app.metrics_snapshot(Some(monitor), None);
     let traces = &app.controller.runtime().ctx.traces;
@@ -3013,6 +4161,25 @@ fn run_live_single_turn(
         .lock()
         .unwrap()
         .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64);
+    let eos_ref = monitor.input_eos_at.lock().unwrap().unwrap_or(speech_end_at);
+    let eos_to_first_tool_ms = if is_non_speech {
+        None
+    } else {
+        monitor
+            .first_tool_at
+            .lock()
+            .unwrap()
+            .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0)
+    };
+    let eos_to_first_audio_ms = if is_non_speech {
+        None
+    } else {
+        monitor
+            .first_audio_at
+            .lock()
+            .unwrap()
+            .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0)
+    };
     let output_transcript = monitor.output_transcript.lock().unwrap().trim().to_string();
     let tool_calls = monitor.tool_calls.lock().unwrap().clone();
     let out_rms = rms_dbfs_i16(&pcm_24k);
@@ -3023,31 +4190,35 @@ fn run_live_single_turn(
             || !output_transcript.is_empty()
             || (out_dur_ms >= 120 && out_rms > -52.0 && monitor.audio_chunks_received() > 0));
 
-    Ok(ClosedLoopTurnRecord {
-        turn_id: item.id.clone(),
-        kind: item.kind.clone(),
-        expected_lang: item.expected_lang.clone(),
-        prompt_text: item.prompt_text.clone(),
-        expected_tool: item.expected_tool.clone(),
-        accepted_tools: item.accepted_tools.clone(),
-        audio_wav: wav_name.clone(),
-        output_wav: wav_name,
-        tool_calls,
-        input_transcript: monitor.input_transcript.lock().unwrap().trim().to_string(),
-        output_transcript,
-        ttfa_ms,
-        provider_pcm_ms: Some(monitor.reply.lock().unwrap().provider_pcm_ms()),
-        premature_turn_complete_before_tool_done: latest_trace
-            .is_some_and(|t| t.premature_turn_complete_count > 0),
-        non_speech_hallucinated,
-        voice_sound_overlap_ms: metrics.voice_sound_overlap_ms,
-        mic_open_during_sound_ms: metrics.mic_open_during_sound_ms,
-        premature_turn_complete_count: latest_trace
-            .map_or(0, |t| t.premature_turn_complete_count),
-        barge_in_count: latest_trace.map_or(0, |t| t.barge_in_count),
-        barge_in_ms: new_traces.iter().find_map(|t| t.barge_in_ms),
-        aec_echo_residual_rms_dbfs: metrics.aec_echo_residual_rms_dbfs,
-        ws_error: monitor.ws_error().map(|e| redact_secret(&e, api_key)),
+    Ok(LiveTurnOutcome {
+        record: ClosedLoopTurnRecord {
+            turn_id: item.id.clone(),
+            kind: item.kind.clone(),
+            expected_lang: item.expected_lang.clone(),
+            prompt_text: item.prompt_text.clone(),
+            expected_tool: item.expected_tool.clone(),
+            accepted_tools: item.accepted_tools.clone(),
+            audio_wav: wav_name.clone(),
+            output_wav: wav_name,
+            tool_calls,
+            input_transcript: monitor.input_transcript.lock().unwrap().trim().to_string(),
+            output_transcript,
+            ttfa_ms,
+            provider_pcm_ms: Some(monitor.reply.lock().unwrap().provider_pcm_ms()),
+            premature_turn_complete_before_tool_done: latest_trace
+                .is_some_and(|t| t.premature_turn_complete_count > 0),
+            non_speech_hallucinated,
+            voice_sound_overlap_ms: metrics.voice_sound_overlap_ms,
+            mic_open_during_sound_ms: metrics.mic_open_during_sound_ms,
+            premature_turn_complete_count: latest_trace
+                .map_or(0, |t| t.premature_turn_complete_count),
+            barge_in_count: latest_trace.map_or(0, |t| t.barge_in_count),
+            barge_in_ms: new_traces.iter().find_map(|t| t.barge_in_ms),
+            aec_echo_residual_rms_dbfs: metrics.aec_echo_residual_rms_dbfs,
+            ws_error: monitor.ws_error().map(|e| redact_secret(&e, api_key)),
+        },
+        eos_to_first_tool_ms,
+        eos_to_first_audio_ms,
     })
 }
 
@@ -3069,6 +4240,7 @@ enum LiveScenarioKind {
     FarField {
         turns: &'static [(&'static str, bool)],
     },
+    WebSearchMultilingual,
 }
 
 struct LiveScenarioJob {
@@ -3088,6 +4260,14 @@ struct LiveScenarioMetrics {
     barge_local_flush_ms: Option<u64>,
     far_field_turns_passed: usize,
     far_field_turns_total: usize,
+    wake_to_connect_samples_ms: Vec<f64>,
+    eos_to_first_tool_samples_ms: Vec<f64>,
+    eos_to_first_audio_samples_ms: Vec<f64>,
+    barge_cutoff_samples_ms: Vec<f64>,
+    barge_local_flush_samples_ms: Vec<f64>,
+    false_interrupt_retract_samples_ms: Vec<f64>,
+    overlap_samples_ms: Vec<f64>,
+    scenario_results: Vec<DuplexScenarioResult>,
 }
 
 struct LiveScenarioResult {
@@ -3125,19 +4305,21 @@ fn start_fresh_live_session(
     api_key: &str,
     model: &str,
     lang: Option<&str>,
-) -> Result<Arc<SessionMonitor>, LiveJobError> {
+) -> Result<(Arc<ObservingLiveVoice>, Arc<SessionMonitor>, f64), LiveJobError> {
+    let connect_t0 = Instant::now();
     let (session, monitor) = connect_live_session_for_appliance(app, api_key, model, lang)
         .map_err(|err| map_live_turn_err("live Gemini Live connect failed", err))?;
-    app.controller.inject_qa_voice(session);
+    app.controller.inject_qa_voice(session.clone());
     app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
     if !app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening") {
         return Err(LiveJobError::Fatal(
             "appliance failed to enter listening for live session".into(),
         ));
     }
+    let wake_to_connect_ms = connect_t0.elapsed().as_secs_f64() * 1000.0;
     // Allow the 721 ms wake cue and the 250 ms AEC cold-burst reset to finish before speech.
     app.settle_offline(Duration::from_millis(1050), Some(&monitor));
-    Ok(monitor)
+    Ok((session, monitor, wake_to_connect_ms))
 }
 
 fn run_bargein_scenario(
@@ -3146,16 +4328,18 @@ fn run_bargein_scenario(
     failures: &mut Vec<String>,
     metrics: &mut LiveScenarioMetrics,
 ) -> Result<(), LiveJobError> {
-    // Scenario 5: Double-talk human barge-in during active playback.
+    // Scenario 5: Short <200ms transient immunity + Double-talk human barge-in during playback.
     let bargein_item = ctx.corpus_by_id.get("en_bargein").unwrap();
     let bargein_raw = read_wav_16k_mono(&ctx.corpus_dir.join(&bargein_item.filename)).unwrap();
-    let barge_monitor = start_fresh_live_session(app, ctx.api_key, ctx.model, Some("en"))?;
+    let (_voice, barge_monitor, wake_ms) =
+        start_fresh_live_session(app, ctx.api_key, ctx.model, Some("en"))?;
+    metrics.wake_to_connect_samples_ms.push(wake_ms);
     app.reset_window_metrics();
     barge_monitor.reset_turn();
 
     // Trigger a continuous spoken reply (`en_bargein_opener`: count slowly 1..12), wait for
-    // 400 ms of active speaker playback so Gemini is squarely mid-utterance, then
-    // mix in the interruption at the measured echo level, with a conversational speech floor.
+    // 400 ms of active speaker playback so Gemini is squarely mid-utterance, verify a <200 ms
+    // transient does not false-interrupt, then inject sustained double-talk barge-in.
     let opener_item = ctx
         .corpus_by_id
         .get("en_bargein_opener")
@@ -3177,11 +4361,12 @@ fn run_bargein_scenario(
             std::thread::sleep(rem);
         }
     }
-    const REQUIRED_SPEAKING_TICKS: u32 = 20;
+    const REQUIRED_SPEAKING_TICKS: u32 = 22;
     let mut speaking_ticks = 0u32;
     let mut echo_energy = 0.0;
     let wait_speak = Instant::now();
-    while wait_speak.elapsed() < Duration::from_secs(18) && speaking_ticks < REQUIRED_SPEAKING_TICKS {
+    let mut speaking_entered_at: Option<Instant> = None;
+    while wait_speak.elapsed() < Duration::from_secs(18) {
         let tick_t0 = Instant::now();
         app.tick_20ms(&[], Some(&barge_monitor));
         if let Some(err) = barge_monitor.ws_error()
@@ -3192,11 +4377,19 @@ fn run_bargein_scenario(
                 redact_secret(&err, ctx.api_key)
             )));
         }
-        if app.snap()["state"] == "speaking" && app.recent_speaker_rms_dbfs > -42.0
-            && let Some(energy) = app.recent_raw_echo_energy
-        {
-            speaking_ticks += 1;
-            echo_energy += energy;
+        if app.snap()["state"] == "speaking" {
+            let entered = *speaking_entered_at.get_or_insert_with(Instant::now);
+            if app.recent_speaker_rms_dbfs > -42.0
+                && let Some(energy) = app.recent_raw_echo_energy
+            {
+                speaking_ticks += 1;
+                echo_energy += energy;
+            }
+            if speaking_ticks >= REQUIRED_SPEAKING_TICKS
+                && entered.elapsed() >= Duration::from_millis(420)
+            {
+                break;
+            }
         }
         if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
             std::thread::sleep(rem);
@@ -3205,8 +4398,59 @@ fn run_bargein_scenario(
     if speaking_ticks < REQUIRED_SPEAKING_TICKS {
         app.stop_voice(Some(&barge_monitor));
         failures.push(format!("Scenario 5: only {speaking_ticks}/{REQUIRED_SPEAKING_TICKS} eligible raw echo frames"));
+        metrics.scenario_results.push(DuplexScenarioResult {
+            name: "live_double_talk_barge_in".into(),
+            passed: false,
+            barge_in_cutoff_ms: None,
+            false_interrupt_retract_ms: None,
+            overlap_ms: 0.0,
+            self_barge_in_count: 0,
+            hw_nonzero_samples: app.hw_nonzero_samples,
+            details: format!("only {speaking_ticks}/{REQUIRED_SPEAKING_TICKS} active echo frames"),
+        });
         return Ok(());
     }
+
+    // 5a. Short <200 ms transient (140 ms burst + 80 ms gap) during active Speaking must NOT
+    // truncate TTS and must retract cleanly <= 200 ms before real barge-in begins.
+    let transient_frames = load_active_speech_frames(7, -18.0);
+    let mut transient_ok = true;
+    for chunk in &transient_frames {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&barge_monitor));
+        if app.snap()["state"] != "speaking" || barge_monitor.interrupted_count() > 0 {
+            transient_ok = false;
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let retract_t0 = Instant::now();
+    for _ in 0..4 {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&barge_monitor));
+        if app.snap()["state"] != "speaking" || barge_monitor.interrupted_count() > 0 {
+            transient_ok = false;
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let transient_retract_ms = retract_t0.elapsed().as_secs_f64() * 1000.0;
+    metrics
+        .false_interrupt_retract_samples_ms
+        .push(transient_retract_ms);
+    if !transient_ok {
+        failures.push(
+            "Scenario 5a: <200 ms transient prematurely interrupted active live Speaking TTS".into(),
+        );
+    }
+    if transient_retract_ms > 200.0 {
+        failures.push(format!(
+            "Scenario 5a: false_interrupt_retract_ms={transient_retract_ms:.1} > 200.0 ms"
+        ));
+    }
+
     let raw_echo_dbfs = rms_dbfs_from_energy(echo_energy, u64::from(speaking_ticks) * FRAME_SAMPLES as u64)
         .expect("measured echo window is non-empty");
     let target_speech_dbfs = raw_echo_dbfs.max(-22.0);
@@ -3233,10 +4477,6 @@ fn run_bargein_scenario(
                                 barge_cutoff_ms: &mut Option<u64>,
                                 barge_local_flush_ms: &mut Option<u64>| {
         let server_hit = barge_monitor.interrupted_count() > 0;
-        // Gemini 3.x Live streams TTS at 4–7x real-time and can send `TurnComplete` while
-        // several seconds of speech remain buffered in MixBus; in that case Google's server
-        // cannot emit `Interrupted`, so local post-AEC3 neural-VAD barge-in (`#40`) owns the
-        // immediate speaker flush (`speaking -> listening` mid-playback).
         let local_hit = was_speaking_before_barge
             && barge_onset_at.is_some()
             && app.snap()["state"] == "listening"
@@ -3296,9 +4536,11 @@ fn run_bargein_scenario(
         }
     }
     let server_barge_in = barge_monitor.interrupted_count() > 0;
+    let struct_metrics = app.metrics_snapshot(Some(&barge_monitor), None);
+    metrics
+        .overlap_samples_ms
+        .push(f64::from(struct_metrics.voice_sound_overlap_ms));
     app.stop_voice(Some(&barge_monitor));
-    // Stop returns when the UI reaches Home. The voice worker can still be publishing
-    // its final trace. Match this session explicitly and allow teardown to finish.
     let followup_tool_ran = barge_monitor.tool_calls.lock().unwrap().len() > tool_calls_before;
     let local_barge_in_confirmed = local_barge_triggered
         && (followup_tool_ran
@@ -3312,10 +4554,8 @@ fn run_bargein_scenario(
             "Scenario 5: no confirmed human barge-in (active_frames={speaking_ticks}, pre_barge_state={pre_barge_state}, opener_tools={tool_calls_before}, measured_echo={raw_echo_dbfs:.1} dBFS, active_speech={speech_dbfs:.1} dBFS, local_flush_seen={local_barge_triggered}, followup_tool={followup_tool_ran})",
         ));
     }
-    // Under `VoiceVadConfig::balanced()` (`START_SENSITIVITY_LOW` over WAN), Gemini requires
-    // confident speech onset before emitting `Interrupted` (<= 2200 ms total), while Quack's
-    // local `AudioStream::flush` must silence the speaker within <= 200 ms of `Interrupted`.
     if let Some(ms) = barge_cutoff_ms {
+        metrics.barge_cutoff_samples_ms.push(ms as f64);
         if ms > 2200 {
             failures.push(format!(
                 "Scenario 5: barge_in_cutoff_ms={ms} > 2200 ms balanced-VAD WAN threshold"
@@ -3324,17 +4564,46 @@ fn run_bargein_scenario(
     } else if human_double_talk_barge_in {
         failures.push("Scenario 5: Interrupted fired but speaker did not cut off within window".into());
     }
-    if let Some(flush_ms) = barge_local_flush_ms
-        && flush_ms > 200
-    {
-        failures.push(format!(
-            "Scenario 5: barge_in_local_flush_ms={flush_ms} > 200 ms local flush threshold"
-        ));
+    if let Some(flush_ms) = barge_local_flush_ms {
+        metrics.barge_local_flush_samples_ms.push(flush_ms as f64);
+        if flush_ms > 200 {
+            failures.push(format!(
+                "Scenario 5: barge_in_local_flush_ms={flush_ms} > 200 ms local flush threshold"
+            ));
+        }
     }
     metrics.human_double_talk_barge_in = Some(human_double_talk_barge_in);
     metrics.barge_cutoff_ms = barge_cutoff_ms;
     metrics.barge_local_flush_ms = barge_local_flush_ms;
+    metrics.scenario_results.push(DuplexScenarioResult {
+        name: "live_double_talk_barge_in_and_transient".into(),
+        passed: transient_ok
+            && transient_retract_ms <= 200.0
+            && human_double_talk_barge_in
+            && barge_cutoff_ms.is_some_and(|ms| ms <= 2200)
+            && barge_local_flush_ms.is_some_and(|ms| ms <= 200),
+        barge_in_cutoff_ms: barge_local_flush_ms.or(barge_cutoff_ms).map(|m| m as f64),
+        false_interrupt_retract_ms: Some(transient_retract_ms),
+        overlap_ms: f64::from(struct_metrics.voice_sound_overlap_ms),
+        self_barge_in_count: 0,
+        hw_nonzero_samples: app.hw_nonzero_samples,
+        details: format!(
+            "transient_retract={transient_retract_ms:.1}ms, wan_cutoff={barge_cutoff_ms:?}, local_flush={barge_local_flush_ms:?}"
+        ),
+    });
     Ok(())
+}
+
+fn record_turn_latency(metrics: &mut LiveScenarioMetrics, outcome: &LiveTurnOutcome) {
+    if let Some(ms) = outcome.eos_to_first_tool_ms {
+        metrics.eos_to_first_tool_samples_ms.push(ms);
+    }
+    if let Some(ms) = outcome.eos_to_first_audio_ms {
+        metrics.eos_to_first_audio_samples_ms.push(ms);
+    }
+    metrics
+        .overlap_samples_ms
+        .push(f64::from(outcome.record.voice_sound_overlap_ms));
 }
 
 fn run_live_scenario_job(
@@ -3352,15 +4621,22 @@ fn run_live_scenario_job(
 
     match job.kind {
         LiveScenarioKind::SpokenTurnGroup { label, ids } => {
+            let failures_before = failures.len();
+            let mut max_overlap = 0.0_f64;
             for id in ids {
                 let Some(item) = ctx.corpus_by_id.get(*id) else {
                     continue;
                 };
                 let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
-                let monitor =
-                    start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some(&item.expected_lang))?;
+                let (_voice, monitor, wake_ms) = start_fresh_live_session(
+                    &mut app,
+                    ctx.api_key,
+                    ctx.model,
+                    Some(&item.expected_lang),
+                )?;
+                metrics.wake_to_connect_samples_ms.push(wake_ms);
                 let wav_name = format!("{}.wav", item.id);
-                let rec = run_live_single_turn(
+                let outcome = run_live_single_turn(
                     &mut app,
                     &monitor,
                     item,
@@ -3371,18 +4647,37 @@ fn run_live_scenario_job(
                     false,
                 )
                 .map_err(|err| map_live_turn_err(&format!("{label} ({id}) failed"), err))?;
+                record_turn_latency(&mut metrics, &outcome);
+                max_overlap = max_overlap.max(f64::from(outcome.record.voice_sound_overlap_ms));
                 app.stop_voice(Some(&monitor));
-                turns.push(rec);
+                turns.push(outcome.record);
             }
+            metrics.scenario_results.push(DuplexScenarioResult {
+                name: label.to_string(),
+                passed: failures.len() == failures_before,
+                barge_in_cutoff_ms: None,
+                false_interrupt_retract_ms: None,
+                overlap_ms: max_overlap,
+                self_barge_in_count: 0,
+                hw_nonzero_samples: app.hw_nonzero_samples,
+                details: format!("turns={}", turns.len()),
+            });
         }
         LiveScenarioKind::SoundPack { ids } => {
+            let failures_before = failures.len();
+            let mut max_overlap = 0.0_f64;
             for id in ids {
                 let item = ctx.corpus_by_id.get(*id).unwrap();
                 let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
-                let monitor =
-                    start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some(&item.expected_lang))?;
+                let (_voice, monitor, wake_ms) = start_fresh_live_session(
+                    &mut app,
+                    ctx.api_key,
+                    ctx.model,
+                    Some(&item.expected_lang),
+                )?;
+                metrics.wake_to_connect_samples_ms.push(wake_ms);
                 let wav_name = format!("{}.wav", item.id);
-                let rec = run_live_single_turn(
+                let outcome = run_live_single_turn(
                     &mut app,
                     &monitor,
                     item,
@@ -3393,6 +4688,9 @@ fn run_live_scenario_job(
                     true,
                 )
                 .map_err(|err| map_live_turn_err(&format!("Scenario 2 ({id}) failed"), err))?;
+                record_turn_latency(&mut metrics, &outcome);
+                let rec = outcome.record;
+                max_overlap = max_overlap.max(f64::from(rec.voice_sound_overlap_ms));
                 if rec.voice_sound_overlap_ms > 0 {
                     failures.push(format!(
                         "Scenario 2 ({id}): voice_sound_overlap_ms={} > 0",
@@ -3408,15 +4706,27 @@ fn run_live_scenario_job(
                 app.stop_voice(Some(&monitor));
                 turns.push(rec);
             }
+            metrics.scenario_results.push(DuplexScenarioResult {
+                name: "live_sound_pack".into(),
+                passed: failures.len() == failures_before,
+                barge_in_cutoff_ms: None,
+                false_interrupt_retract_ms: None,
+                overlap_ms: max_overlap,
+                self_barge_in_count: 0,
+                hw_nonzero_samples: app.hw_nonzero_samples,
+                details: format!("turns={}", turns.len()),
+            });
         }
         LiveScenarioKind::NonSpeechAdversarial { ids } => {
+            let failures_before = failures.len();
             for id in ids {
                 let item = ctx.corpus_by_id.get(*id).unwrap();
                 let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
-                let monitor =
+                let (_voice, monitor, wake_ms) =
                     start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some("en"))?;
+                metrics.wake_to_connect_samples_ms.push(wake_ms);
                 let wav_name = format!("{}.wav", item.id);
-                let rec = run_live_single_turn(
+                let outcome = run_live_single_turn(
                     &mut app,
                     &monitor,
                     item,
@@ -3427,6 +4737,8 @@ fn run_live_scenario_job(
                     false,
                 )
                 .map_err(|err| map_live_turn_err(&format!("Scenario 3 ({id}) failed"), err))?;
+                record_turn_latency(&mut metrics, &outcome);
+                let rec = outcome.record;
                 if !rec.tool_calls.is_empty() && !standalone_noise_dismissal(&rec.tool_calls) {
                     metrics.non_speech_phantom_tools += rec.tool_calls.len();
                     failures.push(format!(
@@ -3444,15 +4756,31 @@ fn run_live_scenario_job(
                 app.stop_voice(Some(&monitor));
                 turns.push(rec);
             }
+            metrics.scenario_results.push(DuplexScenarioResult {
+                name: "live_non_speech_adversarial".into(),
+                passed: failures.len() == failures_before,
+                barge_in_cutoff_ms: None,
+                false_interrupt_retract_ms: None,
+                overlap_ms: 0.0,
+                self_barge_in_count: 0,
+                hw_nonzero_samples: app.hw_nonzero_samples,
+                details: format!(
+                    "hallucinations={}, phantom_tools={}",
+                    metrics.non_speech_hallucinations, metrics.non_speech_phantom_tools
+                ),
+            });
         }
         LiveScenarioKind::EchoLoopback { turn_ids } => {
-            let echo_monitor =
+            let failures_before = failures.len();
+            let (_voice, echo_monitor, wake_ms) =
                 start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some("en"))?;
+            metrics.wake_to_connect_samples_ms.push(wake_ms);
+            let mut max_overlap = 0.0_f64;
             for (idx, id) in turn_ids.iter().enumerate() {
                 let item = ctx.corpus_by_id.get(*id).unwrap();
                 let wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
                 let wav_name = format!("s4_echo_turn{}_{}.wav", idx + 1, item.id);
-                let rec = run_live_single_turn(
+                let outcome = run_live_single_turn(
                     &mut app,
                     &echo_monitor,
                     item,
@@ -3465,6 +4793,9 @@ fn run_live_scenario_job(
                 .map_err(|err| {
                     map_live_turn_err(&format!("Scenario 4 turn {} ({id}) failed", idx + 1), err)
                 })?;
+                record_turn_latency(&mut metrics, &outcome);
+                let rec = outcome.record;
+                max_overlap = max_overlap.max(f64::from(rec.voice_sound_overlap_ms));
                 let interrupts = echo_monitor.interrupted_count();
                 metrics.self_barge_in_under_echo += interrupts.max(usize::from(rec.barge_in_ms.is_some()));
                 if let Some(resid) = rec.aec_echo_residual_rms_dbfs {
@@ -3478,11 +4809,23 @@ fn run_live_scenario_job(
                     metrics.self_barge_in_under_echo
                 ));
             }
+            metrics.scenario_results.push(DuplexScenarioResult {
+                name: "live_echo_loopback".into(),
+                passed: failures.len() == failures_before,
+                barge_in_cutoff_ms: None,
+                false_interrupt_retract_ms: None,
+                overlap_ms: max_overlap,
+                self_barge_in_count: metrics.self_barge_in_under_echo,
+                hw_nonzero_samples: app.hw_nonzero_samples,
+                details: format!("self_barge_in={}", metrics.self_barge_in_under_echo),
+            });
         }
         LiveScenarioKind::DoubleTalkBargeIn => {
             run_bargein_scenario(&mut app, ctx, &mut failures, &mut metrics)?;
         }
         LiveScenarioKind::FarField { turns: ff_turns } => {
+            let failures_before = failures.len();
+            let mut max_overlap = 0.0_f64;
             for &(id, expect_sound) in ff_turns {
                 let Some(item) = ctx.corpus_by_id.get(id) else {
                     continue;
@@ -3490,14 +4833,15 @@ fn run_live_scenario_job(
                 metrics.far_field_turns_total += 1;
                 let raw_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&item.filename)).unwrap();
                 let quiet_wav = scale_pcm_from_level(&raw_wav, rms_dbfs_i16(&raw_wav), -36.0);
-                let monitor = start_fresh_live_session(
+                let (_voice, monitor, wake_ms) = start_fresh_live_session(
                     &mut app,
                     ctx.api_key,
                     ctx.model,
                     Some(&item.expected_lang),
                 )?;
+                metrics.wake_to_connect_samples_ms.push(wake_ms);
                 let wav_name = format!("s6_farfield_{}.wav", item.id);
-                let rec = run_live_single_turn(
+                let outcome = run_live_single_turn(
                     &mut app,
                     &monitor,
                     item,
@@ -3510,6 +4854,9 @@ fn run_live_scenario_job(
                 .map_err(|err| {
                     map_live_turn_err(&format!("Scenario 6 far-field ({id}) failed"), err)
                 })?;
+                record_turn_latency(&mut metrics, &outcome);
+                let rec = outcome.record;
+                max_overlap = max_overlap.max(f64::from(rec.voice_sound_overlap_ms));
                 let responded =
                     !rec.output_transcript.trim().is_empty() || !rec.tool_calls.is_empty();
                 if !responded {
@@ -3544,6 +4891,184 @@ fn run_live_scenario_job(
                 app.stop_voice(Some(&monitor));
                 turns.push(rec);
             }
+            metrics.scenario_results.push(DuplexScenarioResult {
+                name: "live_far_field".into(),
+                passed: failures.len() == failures_before,
+                barge_in_cutoff_ms: None,
+                false_interrupt_retract_ms: None,
+                overlap_ms: max_overlap,
+                self_barge_in_count: 0,
+                hw_nonzero_samples: app.hw_nonzero_samples,
+                details: format!(
+                    "passed={}/{}",
+                    metrics.far_field_turns_passed, metrics.far_field_turns_total
+                ),
+            });
+        }
+        LiveScenarioKind::WebSearchMultilingual => {
+            let failures_before = failures.len();
+            let mut max_overlap = 0.0_f64;
+            let (ws_voice, ws_monitor, wake_ms) =
+                start_fresh_live_session(&mut app, ctx.api_key, ctx.model, Some("en"))?;
+            metrics.wake_to_connect_samples_ms.push(wake_ms);
+
+            // Turn 1: Live grounded English `web_search` using real GEMINI_API_KEY silently.
+            app.reset_window_metrics();
+            ws_monitor.reset_turn();
+            let traces_before = app.controller.runtime().ctx.traces.counters().total_turns;
+            let turn_start = Instant::now();
+            app.controller
+                .block_on(ws_voice.send_text(
+                    "Please call the web_search tool right now to check how tall Mount Everest is in meters, and answer briefly in English.",
+                ))
+                .map_err(|err| {
+                    map_live_turn_err(
+                        "Scenario 8 (web_search EN) send_text failed",
+                        redact_secret(&err, ctx.api_key),
+                    )
+                })?;
+            let wait_start = Instant::now();
+            let mut quiet_ticks = 0;
+            while wait_start.elapsed() < Duration::from_secs(18) {
+                let tick_t0 = Instant::now();
+                app.tick_20ms(&[], Some(&ws_monitor));
+                if let Some(err) = ws_monitor.ws_error() {
+                    return Err(map_live_turn_err(
+                        "Scenario 8 (web_search EN) failed",
+                        redact_secret(&err, ctx.api_key),
+                    ));
+                }
+                if ws_monitor.reply.lock().unwrap().completed
+                    && app.snap()["state"] == "listening"
+                    && app.player.tap_snapshot().active_sources == 0
+                    && app.recent_speaker_rms_dbfs < -55.0
+                {
+                    quiet_ticks += 1;
+                    if quiet_ticks == 10 {
+                        break;
+                    }
+                } else {
+                    quiet_ticks = 0;
+                }
+                if let Some(rem) =
+                    Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed())
+                {
+                    std::thread::sleep(rem);
+                }
+            }
+            if quiet_ticks < 10 {
+                failures.push("Scenario 8 (web_search EN): reply did not settle".into());
+            } else {
+                trim_and_write_live_wav(ctx.out_dir, "s8_web_search_en.wav", &app.tap_48k, true)
+                    .map_err(LiveJobError::Fatal)?;
+                let ws_metrics = app.metrics_snapshot(Some(&ws_monitor), None);
+                max_overlap = max_overlap.max(f64::from(ws_metrics.voice_sound_overlap_ms));
+                metrics
+                    .overlap_samples_ms
+                    .push(f64::from(ws_metrics.voice_sound_overlap_ms));
+                let eos_ref = ws_monitor
+                    .input_eos_at
+                    .lock()
+                    .unwrap()
+                    .unwrap_or(turn_start);
+                if let Some(ms) = ws_monitor
+                    .first_tool_at
+                    .lock()
+                    .unwrap()
+                    .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0)
+                {
+                    metrics.eos_to_first_tool_samples_ms.push(ms);
+                }
+                if let Some(ms) = ws_monitor
+                    .first_audio_at
+                    .lock()
+                    .unwrap()
+                    .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0)
+                {
+                    metrics.eos_to_first_audio_samples_ms.push(ms);
+                }
+                let traces = &app.controller.runtime().ctx.traces;
+                let new_traces = traces
+                    .recent(traces.counters().total_turns.saturating_sub(traces_before) as usize);
+                let latest_trace = new_traces.first();
+                let tool_calls = ws_monitor.tool_calls.lock().unwrap().clone();
+                let ws_called = tool_calls.iter().any(|t| {
+                    matches!(
+                        t.get("name").and_then(Value::as_str),
+                        Some("web_search" | "web.search")
+                    )
+                });
+                let ws_trace_ok = new_traces
+                    .iter()
+                    .any(|tr| tr.tools.iter().any(|t| t.tool == "web.search" && t.ok));
+                if !ws_called || !ws_trace_ok {
+                    failures.push(format!(
+                        "Scenario 8 (web_search EN): expected web.search execution ok (ws_called={ws_called}, trace_ok={ws_trace_ok}, calls={tool_calls:?})"
+                    ));
+                }
+                turns.push(ClosedLoopTurnRecord {
+                    turn_id: "s8_web_search_en".into(),
+                    kind: "speech".into(),
+                    expected_lang: "en".into(),
+                    prompt_text: "How tall is Mount Everest in meters?".into(),
+                    expected_tool: Some("web_search".into()),
+                    accepted_tools: vec!["web_search".into(), "web.search".into()],
+                    audio_wav: "s8_web_search_en.wav".into(),
+                    output_wav: "s8_web_search_en.wav".into(),
+                    tool_calls,
+                    input_transcript: ws_monitor.input_transcript.lock().unwrap().trim().to_string(),
+                    output_transcript: ws_monitor.output_transcript.lock().unwrap().trim().to_string(),
+                    ttfa_ms: ws_monitor
+                        .first_audio_at
+                        .lock()
+                        .unwrap()
+                        .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64),
+                    provider_pcm_ms: Some(ws_monitor.reply.lock().unwrap().provider_pcm_ms()),
+                    premature_turn_complete_before_tool_done: latest_trace
+                        .is_some_and(|t| t.premature_turn_complete_count > 0),
+                    non_speech_hallucinated: false,
+                    voice_sound_overlap_ms: ws_metrics.voice_sound_overlap_ms,
+                    mic_open_during_sound_ms: ws_metrics.mic_open_during_sound_ms,
+                    premature_turn_complete_count: latest_trace
+                        .map_or(0, |t| t.premature_turn_complete_count),
+                    barge_in_count: latest_trace.map_or(0, |t| t.barge_in_count),
+                    barge_in_ms: new_traces.iter().find_map(|t| t.barge_in_ms),
+                    aec_echo_residual_rms_dbfs: ws_metrics.aec_echo_residual_rms_dbfs,
+                    ws_error: ws_monitor.ws_error().map(|e| redact_secret(&e, ctx.api_key)),
+                });
+            }
+
+            // Turn 2: Multilingual EN->HE switch inside the SAME live session.
+            if let Some(he_item) = ctx.corpus_by_id.get("he_time") {
+                let he_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&he_item.filename)).unwrap();
+                let mut he_item_alias = he_item.clone();
+                he_item_alias.id = "s8_multilingual_he".into();
+                let outcome = run_live_single_turn(
+                    &mut app,
+                    &ws_monitor,
+                    &he_item_alias,
+                    &he_wav,
+                    ctx.out_dir,
+                    "s8_multilingual_he.wav",
+                    ctx.api_key,
+                    false,
+                )
+                .map_err(|err| map_live_turn_err("Scenario 8 (EN->HE switch) failed", err))?;
+                record_turn_latency(&mut metrics, &outcome);
+                max_overlap = max_overlap.max(f64::from(outcome.record.voice_sound_overlap_ms));
+                turns.push(outcome.record);
+            }
+            app.stop_voice(Some(&ws_monitor));
+            metrics.scenario_results.push(DuplexScenarioResult {
+                name: "live_web_search_and_multilingual_switch".into(),
+                passed: failures.len() == failures_before,
+                barge_in_cutoff_ms: None,
+                false_interrupt_retract_ms: None,
+                overlap_ms: max_overlap,
+                self_barge_in_count: 0,
+                hw_nonzero_samples: app.hw_nonzero_samples,
+                details: "live web.search EN -> HE switch in same session".into(),
+            });
         }
     }
 
@@ -3790,6 +5315,10 @@ fn live_closed_loop_voice_eval() {
                 turns: &[("en_duck", true), ("he_time", false)],
             },
         },
+        LiveScenarioJob {
+            slot_index: 8,
+            kind: LiveScenarioKind::WebSearchMultilingual,
+        },
     ];
 
     let ctx = LiveEvalSharedContext {
@@ -3848,6 +5377,14 @@ fn live_closed_loop_voice_eval() {
     let mut barge_local_flush_ms: Option<u64> = None;
     let mut far_field_turns_passed = 0usize;
     let mut far_field_turns_total = 0usize;
+    let mut wake_to_connect_samples_ms: Vec<f64> = Vec::new();
+    let mut eos_to_first_tool_samples_ms: Vec<f64> = Vec::new();
+    let mut eos_to_first_audio_samples_ms: Vec<f64> = Vec::new();
+    let mut barge_cutoff_samples_ms: Vec<f64> = Vec::new();
+    let mut barge_local_flush_samples_ms: Vec<f64> = Vec::new();
+    let mut false_interrupt_retract_samples_ms: Vec<f64> = Vec::new();
+    let mut overlap_samples_ms: Vec<f64> = Vec::new();
+    let mut duplex_scenarios: Vec<DuplexScenarioResult> = Vec::new();
 
     for res in completed {
         total_hw_nonzero_samples = total_hw_nonzero_samples.saturating_add(res.hw_nonzero_samples);
@@ -3869,12 +5406,56 @@ fn live_closed_loop_voice_eval() {
         }
         far_field_turns_passed += res.metrics.far_field_turns_passed;
         far_field_turns_total += res.metrics.far_field_turns_total;
+        wake_to_connect_samples_ms.extend(res.metrics.wake_to_connect_samples_ms);
+        eos_to_first_tool_samples_ms.extend(res.metrics.eos_to_first_tool_samples_ms);
+        eos_to_first_audio_samples_ms.extend(res.metrics.eos_to_first_audio_samples_ms);
+        barge_cutoff_samples_ms.extend(res.metrics.barge_cutoff_samples_ms);
+        barge_local_flush_samples_ms.extend(res.metrics.barge_local_flush_samples_ms);
+        false_interrupt_retract_samples_ms.extend(res.metrics.false_interrupt_retract_samples_ms);
+        overlap_samples_ms.extend(res.metrics.overlap_samples_ms);
+        duplex_scenarios.extend(res.metrics.scenario_results);
     }
 
     if total_hw_nonzero_samples > 0 {
         failures.push(format!(
             "0 dB violation: hw_nonzero_samples={total_hw_nonzero_samples} (must be 0)"
         ));
+    }
+
+    let mut duplex_scorecard = DuplexScorecard {
+        schema_version: 1,
+        suite: "quack-duplex-scorecard".into(),
+        mode: "live".into(),
+        hw_nonzero_samples: total_hw_nonzero_samples,
+        wake_to_connect_ms: compute_percentile_summary(&wake_to_connect_samples_ms),
+        eos_to_first_tool_ms: compute_percentile_summary(&eos_to_first_tool_samples_ms),
+        eos_to_first_audio_ms: compute_percentile_summary(&eos_to_first_audio_samples_ms),
+        barge_in_cutoff_ms: compute_percentile_summary(&barge_cutoff_samples_ms),
+        barge_in_local_flush_ms: Some(compute_percentile_summary(&barge_local_flush_samples_ms)),
+        false_interrupt_retract_ms: compute_percentile_summary(
+            &false_interrupt_retract_samples_ms,
+        ),
+        overlap_ms: compute_percentile_summary(&overlap_samples_ms),
+        self_barge_in_count: self_barge_in_under_echo,
+        scenarios: duplex_scenarios,
+        gates_passed: false,
+        failed_gates: Vec::new(),
+    };
+    evaluate_duplex_scorecard_gates(&mut duplex_scorecard);
+    for gate_err in &duplex_scorecard.failed_gates {
+        let msg = format!("duplex_scorecard: {gate_err}");
+        if !failures.contains(&msg) {
+            failures.push(msg);
+        }
+    }
+    let scorecard_path = out_dir.join("duplex-scorecard.json");
+    write_duplex_scorecard(&scorecard_path, &duplex_scorecard)
+        .expect("write live duplex-scorecard.json");
+    if let Some(extra_out) = resolve_duplex_scorecard_out_path()
+        && extra_out != scorecard_path
+    {
+        write_duplex_scorecard(&extra_out, &duplex_scorecard)
+            .expect("write QUACK_DUPLEX_SCORECARD_OUT duplex-scorecard.json");
     }
 
     let turns_path =
@@ -3889,6 +5470,8 @@ fn live_closed_loop_voice_eval() {
         "aec3_available": Aec3::is_available(),
         "hw_nonzero_samples": total_hw_nonzero_samples,
         "turns_json": turns_path,
+        "duplex_scorecard_json": scorecard_path,
+        "duplex_scorecard": duplex_scorecard,
         "turn_count": all_turns.len(),
         "scenarios": {
             "non_speech_phantom_tools": non_speech_phantom_tools,
@@ -3906,7 +5489,11 @@ fn live_closed_loop_voice_eval() {
         "failures": failures,
     });
     let report_path = write_layer_b_report(&out_dir, &report).expect("write layer-b-report.json");
-    eprintln!("Layer B Live Report written to {}", report_path.display());
+    eprintln!(
+        "Layer B Live Report written to {} (duplex-scorecard={})",
+        report_path.display(),
+        scorecard_path.display()
+    );
     assert!(
         failures.is_empty(),
         "Layer B live closed-loop voice eval failed:\n{}",
