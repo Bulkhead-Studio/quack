@@ -27,6 +27,39 @@
     confirmRemoveAlbumId: null,
     albumAssetsCache: new Map(), // slug -> assets[]
     uploadTargetAlbum: null,     // { slug, label } for "Add More Photos"
+    suggestedLanguage: null,     // { code, label } from pairing response
+  };
+
+  const LANGUAGE_LABELS = {
+    en: "English",
+    he: "Hebrew",
+    iw: "Hebrew",
+    ru: "Russian",
+    it: "Italian",
+    fr: "French",
+    de: "German",
+    es: "Spanish",
+    ja: "Japanese",
+    ko: "Korean",
+    zh: "Chinese",
+    ar: "Arabic",
+    pt: "Portuguese",
+    nl: "Dutch",
+    pl: "Polish",
+    uk: "Ukrainian",
+    tr: "Turkish",
+    sv: "Swedish",
+    no: "Norwegian",
+    da: "Danish",
+    fi: "Finnish",
+    el: "Greek",
+    cs: "Czech",
+    hu: "Hungarian",
+    ro: "Romanian",
+    th: "Thai",
+    vi: "Vietnamese",
+    id: "Indonesian",
+    hi: "Hindi",
   };
 
   const ACCENT_PRESETS = {
@@ -96,6 +129,7 @@
     clearTimeout(state.voiceMemoryTimer);
     state.voiceMemoryTimer = null;
     state.voiceConsentDeadline = 0;
+    state.suggestedLanguage = null;
     setPairedUi(false);
     const banner = $("session-expired-banner");
     const msgEl = $("session-expired-message");
@@ -215,6 +249,100 @@
     }
   }
 
+  function detectDeviceLocalePayload() {
+    const languages = [];
+    if (Array.isArray(navigator.languages) && navigator.languages.length) {
+      for (const tag of navigator.languages) {
+        if (typeof tag === "string" && tag.trim()) languages.push(tag.trim());
+      }
+    } else if (typeof navigator.language === "string" && navigator.language.trim()) {
+      languages.push(navigator.language.trim());
+    }
+    let timeZone = "";
+    try {
+      timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch (_) {
+      timeZone = "";
+    }
+    const payload = { languages, time_zone: timeZone };
+    if (
+      window.QuackNative &&
+      Array.isArray(window.QuackNative.preferredLanguages) &&
+      window.QuackNative.preferredLanguages.length
+    ) {
+      payload.preferred_languages = window.QuackNative.preferredLanguages
+        .filter((t) => typeof t === "string" && t.trim())
+        .map((t) => t.trim());
+    }
+    return payload;
+  }
+
+  function formatSpokenLanguages(spoken) {
+    const list = Array.isArray(spoken) && spoken.length ? spoken : ["en"];
+    return list
+      .map((code) => {
+        const base = String(code || "").trim().toLowerCase().split(/[-_]/)[0];
+        return LANGUAGE_LABELS[base] || (base ? base.toUpperCase() : "English");
+      })
+      .join(", ");
+  }
+
+  function renderLocaleSuggestionChip(locale) {
+    const chip = $("locale-suggestion-chip");
+    if (!chip) return;
+    const suggestion = state.suggestedLanguage;
+    const spoken = Array.isArray(locale && locale.spoken_languages) && locale.spoken_languages.length
+      ? locale.spoken_languages.map((c) => String(c || "").trim().toLowerCase())
+      : ["en"];
+    const sugCode = suggestion && suggestion.code ? String(suggestion.code).trim().toLowerCase() : "";
+    if (!sugCode || spoken.length >= 4 || spoken.includes(sugCode)) {
+      chip.classList.add("hidden");
+      return;
+    }
+    const label = suggestion.label || LANGUAGE_LABELS[sugCode] || sugCode.toUpperCase();
+    const textEl = $("locale-suggestion-text");
+    const addBtn = $("btn-locale-suggestion-add");
+    if (textEl) {
+      textEl.textContent = "Listening in " + formatSpokenLanguages(spoken);
+    }
+    if (addBtn) {
+      addBtn.textContent = "+ Add " + label;
+    }
+    chip.classList.remove("hidden");
+  }
+
+  async function acceptLocaleSuggestion() {
+    const suggestion = state.suggestedLanguage;
+    if (!suggestion || !suggestion.code) return;
+    const btn = $("btn-locale-suggestion-add");
+    await runAction(btn, async () => {
+      const currentSettings = (state.snapshot && state.snapshot.settings && state.snapshot.settings.settings) || {};
+      const currentLocale = currentSettings.locale || {
+        ui_language: "en",
+        spoken_languages: ["en"],
+        follow_spoken_language: true,
+      };
+      const code = String(suggestion.code).trim().toLowerCase();
+      const spoken = Array.isArray(currentLocale.spoken_languages) && currentLocale.spoken_languages.length
+        ? currentLocale.spoken_languages.slice()
+        : ["en"];
+      if (!spoken.includes(code) && spoken.length < 4) {
+        spoken.push(code);
+      }
+      await invokeTool("settings.patch", {
+        locale: {
+          ui_language: currentLocale.ui_language || "en",
+          spoken_languages: spoken,
+          follow_spoken_language: currentLocale.follow_spoken_language !== false,
+        },
+      });
+      const label = suggestion.label || LANGUAGE_LABELS[code] || code.toUpperCase();
+      state.suggestedLanguage = null;
+      await loadAppState();
+      showToast("Added " + label + " to spoken languages", "ok");
+    }, { errorPrefix: "Language update failed" });
+  }
+
   async function claimQrCode(code, triggerBtn) {
     const clean = (code || "").trim();
     if (!clean) {
@@ -232,15 +360,18 @@
         method: "POST",
         headers,
         _skipAuthReset: true,
-        body: JSON.stringify({
+        body: JSON.stringify(Object.assign({
           code: clean,
           device_name: $("pair-device-name").value.trim() || defaultDeviceName(),
           client_kind: window.QuackNative ? "ios" : "web",
-        }),
+        }, detectDeviceLocalePayload())),
       });
       if (res && res.token && window.QuackNative) {
         await window.QuackNative.storeBearerToken?.(res.token);
       }
+      state.suggestedLanguage = (res && res.suggested_language && res.suggested_language.code)
+        ? res.suggested_language
+        : null;
       clearSessionExpiredBanner();
       await loadAppState();
       showToast("Paired with " + ((state.info && state.info.name) || "Quack"), "ok");
@@ -260,10 +391,10 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         _skipAuthReset: true,
-        body: JSON.stringify({
+        body: JSON.stringify(Object.assign({
           device_name: $("pair-device-name").value.trim() || defaultDeviceName(),
           client_kind: window.QuackNative ? "ios" : "web",
-        }),
+        }, detectDeviceLocalePayload())),
       });
       $("pair-idle").classList.add("hidden");
       $("pair-pending").classList.remove("hidden");
@@ -303,6 +434,9 @@
           if (res.token && window.QuackNative) {
             await window.QuackNative.storeBearerToken?.(res.token);
           }
+          state.suggestedLanguage = (res && res.suggested_language && res.suggested_language.code)
+            ? res.suggested_language
+            : null;
           $("pair-pending").classList.add("hidden");
           $("pair-idle").classList.remove("hidden");
           clearSessionExpiredBanner();
@@ -371,6 +505,7 @@
     renderMusicWake(data.music || {}, data.wake || {});
     renderPairedDevices(data.paired_devices || [], data.current_device || null);
     renderVoiceMemory(data.voice_memory);
+    renderLocaleSuggestionChip(settings.locale || null);
   }
 
   function renderTimers(timers) {
@@ -2131,6 +2266,15 @@
     $("btn-manual-claim").addEventListener("click", () => {
       claimQrCode($("manual-pair-code").value, $("btn-manual-claim"));
     });
+    if ($("btn-locale-suggestion-add")) {
+      $("btn-locale-suggestion-add").addEventListener("click", acceptLocaleSuggestion);
+    }
+    if ($("btn-locale-suggestion-dismiss")) {
+      $("btn-locale-suggestion-dismiss").addEventListener("click", () => {
+        state.suggestedLanguage = null;
+        renderLocaleSuggestionChip(null);
+      });
+    }
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
