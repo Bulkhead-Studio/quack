@@ -229,7 +229,7 @@ impl QuackApplianceController {
             // `stop_local_for(None)` never queues a `Stop` action back to the new AirPlay session.
             self.runtime.ctx.music.set_external_session(None);
             self.stop_local_music();
-            let _ = self.runtime.ctx.sounds.stop();
+            self.runtime.ctx.sounds.close();
             let _ = self.runtime.ctx.youtube.stop();
             crate::ui::webview::request_close_youtube();
         }
@@ -390,7 +390,7 @@ impl QuackUiDriver {
             if self.sound.clear(&self.player) {
                 trim_allocator_heap();
             }
-            let _ = self.controller.runtime.ctx.sounds.stop();
+            self.controller.runtime.ctx.sounds.close();
             let _ = self.controller.runtime.ctx.youtube.stop();
             crate::ui::webview::request_close_youtube();
         }
@@ -456,7 +456,7 @@ impl QuackUiDriver {
             if self.sound.clear(&self.player) {
                 trim_allocator_heap();
             }
-            let _ = self.controller.runtime.ctx.sounds.stop();
+            self.controller.runtime.ctx.sounds.close();
             let _ = self.controller.runtime.ctx.youtube.stop();
             crate::ui::webview::request_close_youtube();
         }
@@ -488,7 +488,7 @@ impl QuackUiDriver {
             if self.sound.clear(&self.player) {
                 trim_allocator_heap();
             }
-            let _ = self.controller.runtime.ctx.sounds.stop();
+            self.controller.runtime.ctx.sounds.close();
             let yt_state = self.controller.runtime.ctx.youtube.playback_state();
             let paired_youtube_wpe = provider.provider_kind == Some(MusicProviderKind::YouTubeMusic)
                 && provider.track_id.as_ref().is_some_and(|tid| {
@@ -827,7 +827,7 @@ impl QuackUiDriver {
                 if self.sound.clear(&self.player) {
                     trim_allocator_heap();
                 }
-                let _ = self.controller.runtime.ctx.sounds.stop();
+                self.controller.runtime.ctx.sounds.close();
                 let np = self.controller.runtime.ctx.music.now_playing();
                 let paired_youtube_music = np.provider_kind == Some(MusicProviderKind::YouTubeMusic)
                     && (np.playing || np.paused)
