@@ -2722,6 +2722,322 @@ mod voice_canvas_tests {
         );
         handle.cancel(&controller);
     }
+
+    #[cfg(feature = "qa")]
+    fn synth_24k_pcm_bytes(duration_ms: usize, amplitude: i16) -> Vec<u8> {
+        let samples = (24_000 * duration_ms) / 1_000;
+        let mut out = Vec::with_capacity(samples * 2);
+        for i in 0..samples {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 24_000.0);
+            let sample = (phase.sin() * amplitude as f32) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn replay_1612_failed_canvas_interact_and_not_addressed_emits_zero_audio_and_preserves_resume() {
+        let dir = TestDir::new("replay-1612-nospeech");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 4);
+        player.clear_tap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        // Exact 16:12:00 forensic replay: empty/noise wake turn, no active canvas,
+        // [canvas_interact, conversation_end("not_addressed")] + "No speech" PCM.
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("tok-1612-keep".into()));
+        session.push(VoiceEvent::InputTranscript("   ".into()));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-canvas".into(),
+            name: "canvas_interact".into(),
+            arguments: json!({ "command": "next_round" }),
+        });
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-end".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        session.push(VoiceEvent::OutputTranscript("No speech".into()));
+        session.push(VoiceEvent::AudioPcm24k(synth_24k_pcm_bytes(250, 8_000)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok = None;
+        while Instant::now() < deadline {
+            while let Ok(evt) = core_rx.try_recv() {
+                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                    done_ok = Some(ok);
+                }
+            }
+            if session.is_closed() && done_ok.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.is_closed(), "failed canvas_interact + not_addressed must close silently");
+        assert_eq!(done_ok, Some(true));
+        std::thread::sleep(Duration::from_millis(40));
+
+        let tap = player.tap_snapshot();
+        assert_eq!(
+            tap.nonzero_frames, 0,
+            "0 nonzero PCM frames may reach AudioTap on failed-only + not_addressed turn"
+        );
+        let responses = session.tool_responses();
+        assert!(
+            !responses
+                .iter()
+                .any(|(_, _, out)| out["status"] == "deferred_until_reply_spoken"),
+            "deferred_until_reply_spoken must NOT be sent when no domain tool succeeded: {responses:?}"
+        );
+        assert!(
+            responses.iter().any(|(_, name, out)| {
+                name == "conversation_end"
+                    && out["status"] == "ended"
+                    && out["reason"] == "not_addressed"
+                    && out["preserve_resume"] == true
+            }),
+            "expected silent conversation_end(not_addressed) tool response; got {responses:?}"
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-1612-keep"),
+            "ResumeToken must be preserved on silent not_addressed exit"
+        );
+        let traces = controller.runtime().ctx.traces.recent(5);
+        assert!(
+            traces.iter().any(|t| t.status == "not_addressed"),
+            "expected not_addressed trace status; got {traces:?}"
+        );
+        assert!(
+            !ui_rx.try_iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::Dialogue {
+                    update: crate::core::DialogueUpdate::Complete { .. },
+                    ..
+                }
+            )),
+            "silent not_addressed exit must not emit DialogueUpdate::Complete / pollute conversations.json"
+        );
+        assert!(!dir.0.join("conversations.json").exists());
+
+        // Rule A also covers non-canvas failed tools (e.g. sounds.replay when no sound ever played).
+        player.clear_tap();
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session2.clone());
+        let _handle2 = controller
+            .start_live_voice_turn(player.clone(), core_tx2, ui_tx2, None)
+            .unwrap();
+        session2.push(VoiceEvent::SessionReady);
+        session2.push(VoiceEvent::ToolCall {
+            call_id: "c-replay".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "replay" }),
+        });
+        session2.push(VoiceEvent::ToolCall {
+            call_id: "c-end-2".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        session2.push(VoiceEvent::AudioPcm24k(synth_24k_pcm_bytes(200, 8_000)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok2 = None;
+        while Instant::now() < deadline {
+            while let Ok(evt) = core_rx2.try_recv() {
+                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                    done_ok2 = Some(ok);
+                }
+            }
+            if session2.is_closed() && done_ok2.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session2.is_closed());
+        assert_eq!(done_ok2, Some(true));
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(player.tap_snapshot().nonzero_frames, 0);
+        assert!(
+            !session2
+                .tool_responses()
+                .iter()
+                .any(|(_, _, out)| out["status"] == "deferred_until_reply_spoken")
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-1612-keep")
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn compound_clock_now_and_not_addressed_defers_speaks_answer_and_preserves_resume() {
+        let dir = TestDir::new("compound-clock-not-addressed");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 4);
+        player.clear_tap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("tok-clock-keep".into()));
+        session.push(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-clock".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-end".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 2, "expected clock_now + deferred conversation_end: {responses:?}");
+        assert!(
+            responses.iter().any(|(_, name, _)| name == "clock_now"),
+            "missing clock_now response: {responses:?}"
+        );
+        assert!(
+            responses.iter().any(|(_, name, out)| {
+                name == "conversation_end"
+                    && out["status"] == "deferred_until_reply_spoken"
+                    && out["speak_answer_now"] == true
+            }),
+            "expected deferred_until_reply_spoken after clock_now succeeded: {responses:?}"
+        );
+        assert!(!session.is_closed(), "turn must stay open until spoken clock answer drains");
+
+        session.push(VoiceEvent::OutputTranscript("It is four twelve.".into()));
+        session.push(VoiceEvent::AudioPcm24k(synth_24k_pcm_bytes(200, 8_000)));
+        session.push(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done_ok = None;
+        while Instant::now() < deadline {
+            while let Ok(evt) = core_rx.try_recv() {
+                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                    done_ok = Some(ok);
+                }
+            }
+            if session.is_closed() && done_ok.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.is_closed(), "mic must close cleanly after clock reply drains");
+        assert_eq!(done_ok, Some(true));
+        let tap = player.tap_snapshot();
+        assert!(
+            tap.nonzero_frames > 1_000,
+            "spoken clock answer must reach AudioTap; got {} nonzero frames",
+            tap.nonzero_frames
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-clock-keep"),
+            "ResumeToken must be preserved after deferred close"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn inactive_canvas_misfire_without_conversation_end_closes_silently_without_audio() {
+        let dir = TestDir::new("inactive-canvas-misfire");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 4);
+        player.clear_tap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("tok-canvas-misfire".into()));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-canvas-alone".into(),
+            name: "canvas_interact".into(),
+            arguments: json!({ "command": "next_round" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session.push(VoiceEvent::OutputTranscript("No speech".into()));
+        session.push(VoiceEvent::AudioPcm24k(synth_24k_pcm_bytes(200, 8_000)));
+        session.push(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok = None;
+        while Instant::now() < deadline {
+            while let Ok(evt) = core_rx.try_recv() {
+                if let CoreEvent::QuackVoiceDone { ok } = evt {
+                    done_ok = Some(ok);
+                }
+            }
+            if session.is_closed() && done_ok.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.is_closed(), "standalone inactive-canvas misfire must close silently");
+        assert_eq!(done_ok, Some(true));
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(player.tap_snapshot().nonzero_frames, 0);
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("tok-canvas-misfire")
+        );
+        assert!(
+            !ui_rx.try_iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::Dialogue {
+                    update: crate::core::DialogueUpdate::Complete { .. },
+                    ..
+                }
+            ))
+        );
+    }
 }
 
 #[cfg(test)]

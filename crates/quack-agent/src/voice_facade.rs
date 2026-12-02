@@ -313,7 +313,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Steer active Play canvas.")
+            .with_description("Steer active Play canvas (only if active_canvas is set).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -333,7 +333,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_close")
-            .with_description("Close the active Play canvas.")
+            .with_description("Close active Play canvas (only if active_canvas is set).")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
