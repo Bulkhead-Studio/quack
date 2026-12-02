@@ -214,9 +214,15 @@ impl RuntimeContext {
             .filter(|tok| !tok.trim().is_empty())
     }
 
-    /// Record that `conversation.end` closed the current conversation turn.
+    /// Record that `conversation.end` closed the current conversation turn (clearing resume token).
     pub fn mark_conversation_ended(&self) -> u64 {
-        let tid = self.sessions.current_turn_id();
+        self.mark_conversation_ended_with_options(false)
+    }
+
+    /// Record that `conversation.end` closed the current conversation turn, optionally preserving
+    /// the saved session `resume_token` (used for silent `not_addressed` step-back).
+    pub fn mark_conversation_ended_with_options(&self, preserve_resume: bool) -> u64 {
+        let tid = self.sessions.end_conversation(preserve_resume);
         self.conversation_ended_turn_id
             .store(tid.max(1), Ordering::Release);
         tid
@@ -225,7 +231,12 @@ impl RuntimeContext {
     /// True if `conversation.end` was called for `turn_id` (or a newer turn).
     pub fn is_conversation_ended(&self, turn_id: u64) -> bool {
         let ended = self.conversation_ended_turn_id.load(Ordering::Acquire);
-        ended != 0 && ended >= turn_id
+        (ended != 0 && ended >= turn_id) || self.sessions.is_conversation_ended(turn_id)
+    }
+
+    /// True if `conversation.end` closed `turn_id` with `preserve_resume = true` (`not_addressed`).
+    pub fn conversation_ended_preserves_resume(&self, turn_id: u64) -> bool {
+        self.sessions.conversation_ended_preserves_resume(turn_id)
     }
 
     /// Reconcile SQLite `pack_index` and in-memory `sounds` catalog against real files in
@@ -1370,6 +1381,13 @@ impl QuackRuntime {
         } else {
             None
         };
+        let locale = self.ctx.locale().normalized();
+        // Suppress generic English ("Hey Quack") wake bias in multilingual households so
+        // non-English utterances aren't nudged toward English.
+        let effective_wake_hint = wake_language_hint
+            .map(normalize_lang_tag)
+            .filter(|h| !h.is_empty())
+            .filter(|h| !(locale.follow_spoken_language && locale.spoken_languages.len() > 1 && h == "en"));
         let snap = PromptContextSnapshot {
             local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
@@ -1385,8 +1403,8 @@ impl QuackRuntime {
             photos_summary,
             family_summary,
             active_canvas,
-            locale: self.ctx.locale(),
-            wake_language_hint: wake_language_hint.map(String::from),
+            locale,
+            wake_language_hint: effective_wake_hint,
             voice_memory_mode,
         };
         self.ctx
@@ -1837,6 +1855,59 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             Ok((id.to_string(), included))
                         })
                         .transpose()?;
+                    let mut locale_patch = args
+                        .get("locale")
+                        .map(|v| serde_json::from_value::<LocaleConfig>(v.clone()))
+                        .transpose()
+                        .map_err(|_| tool_err("invalid locale object"))?;
+                    let add_spoken_language = args
+                        .get("add_spoken_language")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty());
+                    let remove_spoken_language = args
+                        .get("remove_spoken_language")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty());
+                    if add_spoken_language.is_some() || remove_spoken_language.is_some() {
+                        let mut loc = locale_patch
+                            .unwrap_or_else(|| c.settings.get().locale.normalized())
+                            .normalized();
+                        if let Some(code) = add_spoken_language {
+                            if code.len() < 2
+                                || code.len() > 3
+                                || !code.chars().all(|ch| ch.is_ascii_alphabetic())
+                            {
+                                return Err(tool_err(format!(
+                                    "invalid ISO-639-1 language code '{code}'"
+                                )));
+                            }
+                            if !loc.spoken_languages.contains(&code) {
+                                loc.spoken_languages.push(code);
+                            }
+                        }
+                        if let Some(code) = remove_spoken_language {
+                            if code.len() < 2
+                                || code.len() > 3
+                                || !code.chars().all(|ch| ch.is_ascii_alphabetic())
+                            {
+                                return Err(tool_err(format!(
+                                    "invalid ISO-639-1 language code '{code}'"
+                                )));
+                            }
+                            if loc.spoken_languages.len() <= 1
+                                && loc.spoken_languages.contains(&code)
+                            {
+                                return Err(tool_err(
+                                    "cannot remove the last configured spoken language",
+                                ));
+                            }
+                            loc.spoken_languages.retain(|l| l != &code);
+                        }
+                        locale_patch = Some(loc.normalized());
+                    }
+                    let locale_dirty = locale_patch.is_some();
                     let patch = SettingsPatch {
                         expected_revision: args.get("expected_revision").and_then(Value::as_u64),
                         volume: args
@@ -1911,11 +1982,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("orientation_mode")
                             .map(parse_orientation_mode)
                             .transpose()?,
-                        locale: args
-                            .get("locale")
-                            .map(|v| serde_json::from_value::<LocaleConfig>(v.clone()))
-                            .transpose()
-                            .map_err(|_| tool_err("invalid locale object"))?,
+                        locale: locale_patch,
                         wake_word: args
                             .get("wake_word")
                             .and_then(Value::as_str)
@@ -2054,7 +2121,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             "failed rebuilding screensaver scheduler after settings.patch"
                         );
                     }
-                    if args.get("locale").is_some() {
+                    if locale_dirty {
                         c.set_locale(updated.locale.clone());
                     }
                     Ok(json!({
@@ -2108,6 +2175,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 props.insert("weather_longitude".into(), json!({ "type": "number", "description": "Persistent pinned Home weather longitude (-180..180)." }));
                 props.insert("weather_fahrenheit".into(), json!({ "type": "boolean", "description": "Override weather temperature unit (true = °F, false = °C)." }));
                 props.insert("weather_location_clear".into(), json!({ "type": "boolean", "description": "When true, clear the pinned Home weather location back to automatic discovery." }));
+                props.insert("add_spoken_language".into(), json!({ "type": "string", "description": "Add an ISO-639-1 language tag to household spoken_languages." }));
+                props.insert("remove_spoken_language".into(), json!({ "type": "string", "description": "Remove an ISO-639-1 language tag from household spoken_languages (at least one must remain)." }));
             }
             schema
         }));
@@ -2690,6 +2759,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             "cache_hit": true,
                                             "rehydrated": false,
                                             "regenerated": false,
+                                            "reply_lang": lang,
                                             "presentation": pres,
                                         }));
                                     }
@@ -2732,6 +2802,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             "cache_hit": false,
                                             "rehydrated": true,
                                             "regenerated": false,
+                                            "reply_lang": lang,
                                             "presentation": pres,
                                         }));
                                     }
@@ -2744,6 +2815,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         "canonical_id": hit.canonical_id,
                                         "subject": subject,
                                         "qualifier": qualifier,
+                                        "reply_lang": lang,
                                         "presentation_id": presentation_id,
                                         "hint": "Call sounds.create to regenerate this Pack asynchronously."
                                     }));
@@ -2758,6 +2830,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         "canonical_id": hit.canonical_id,
                                         "subject": subject,
                                         "qualifier": qualifier,
+                                        "reply_lang": lang,
                                         "presentation_id": presentation_id,
                                         "reason": err,
                                         "hint": "Call sounds.create to regenerate this Pack asynchronously."
@@ -2775,6 +2848,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 "canonical_id": hit.canonical_id,
                                 "subject": subject,
                                 "qualifier": qualifier,
+                                "reply_lang": lang,
                                 "presentation_id": presentation_id,
                                 "hint": "Pack was evicted from hot cache with no archive available; call sounds.create to regenerate."
                             }));
@@ -2797,6 +2871,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 "cache_hit": true,
                                 "rehydrated": false,
                                 "regenerated": false,
+                                "reply_lang": lang,
                                 "presentation": pres,
                             }));
                         } else {
@@ -2812,7 +2887,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 qualifier,
                                 false,
                                 CreatePackMetadata {
-                                    lang: Some(lang),
+                                    lang: Some(lang.clone()),
                                     spoken_languages: c.locale().spoken_languages,
                                     ..Default::default()
                                 },
@@ -2846,6 +2921,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "rehydrate_unavailable": false,
                         "subject": subject,
                         "qualifier": qualifier,
+                        "reply_lang": lang,
                         "presentation_id": presentation_id,
                         "create_job": create_job,
                         "available_packs": available_packs,
@@ -3293,7 +3369,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         let qualifier = pack_meta.as_ref().and_then(|p| p.qualifier.as_deref());
                         let pinned = pack_meta.as_ref().is_some_and(|p| p.pinned);
                         c.sounds_pipeline
-                            .enqueue_create_new_take(&pres.subject, qualifier, pinned, Some(lang))
+                            .enqueue_create_new_take(&pres.subject, qualifier, pinned, Some(lang.clone()))
                             .ok()
                             .map(|(rec, coalesced)| json!({ "job": rec, "coalesced": coalesced }))
                     } else {
@@ -3313,6 +3389,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "needs_create": needs_create,
                         "creating_new_take": create_job.is_some(),
                         "create_job": create_job,
+                        "reply_lang": lang,
                         "presentation": pres,
                     }))
                 }
@@ -3463,6 +3540,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             _ => return Err(tool_err("ready_preference must be quiet or when_convenient")),
                         },
                     };
+                    let reply_lang = lang
+                        .clone()
+                        .unwrap_or_else(|| c.locale().ui_language);
                     let metadata = CreatePackMetadata {
                         titles,
                         aliases,
@@ -3478,13 +3558,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .create_and_wait_with_metadata(subject, qualifier, pinned, metadata)
                             .await
                             .map_err(tool_err)?;
-                        Ok(json!({ "job": rec, "coalesced": false }))
+                        Ok(json!({ "job": rec, "coalesced": false, "reply_lang": reply_lang }))
                     } else {
                         let (rec, coalesced) = c
                             .sounds_pipeline
                             .enqueue_create_with_metadata(subject, qualifier, pinned, metadata)
                             .map_err(tool_err)?;
-                        Ok(json!({ "job": rec, "coalesced": coalesced }))
+                        Ok(json!({ "job": rec, "coalesced": coalesced, "reply_lang": reply_lang }))
                     }
                 }
             },
@@ -3537,23 +3617,28 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "conversation.end",
-            "End the active multi-turn voice conversation cleanly when the user says goodbye or is clearly done, clearing any saved session resumption token so the next wake starts fresh.",
+            "End the active voice turn: 'done' on goodbye (clears saved resume token), or 'not_addressed' to exit silently without clearing the resume token on side-talk, baby coos, or false wakes.",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let reason = args
+                    let raw_reason = args
                         .get("reason")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("user_finished")
-                        .to_string();
-                    c.clear_resume_token();
-                    let turn_id = c.mark_conversation_ended();
+                        .filter(|s| !s.is_empty());
+                    let preserve_resume =
+                        raw_reason.is_some_and(|r| r.eq_ignore_ascii_case("not_addressed"));
+                    let reason = if preserve_resume {
+                        "not_addressed"
+                    } else {
+                        "done"
+                    };
+                    let turn_id = c.mark_conversation_ended_with_options(preserve_resume);
                     Ok(json!({
                         "status": "ended",
                         "conversation_ended": true,
-                        "resume_token_cleared": true,
+                        "preserve_resume": preserve_resume,
+                        "resume_token_cleared": !preserve_resume,
                         "turn_id": turn_id,
                         "reason": reason,
                     }))
@@ -3563,7 +3648,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "reason": { "type": "string", "description": "Optional brief reason (e.g. goodbye, user_done)." }
+                "reason": {
+                    "type": "string",
+                    "enum": ["done", "not_addressed"],
+                    "description": "Use 'done' on goodbye/finish, or 'not_addressed' to exit silently on side-talk, baby coos, or false wakes."
+                }
             }
         })));
     }

@@ -103,6 +103,7 @@ pub fn measure_tool_definitions(defs: &[ToolDefinition]) -> VoiceToolMetrics {
 /// All parameter schemas strictly conform to Gemini Live's JSON Schema subset (no `oneOf`,
 /// `anyOf`, `allOf`, `additionalProperties`, `$schema`, or `default`; `enum` only on strings).
 pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
+    let spoken_langs = runtime.ctx.locale().normalized().spoken_languages;
     let mut defs = Vec::with_capacity(20);
 
     defs.push(
@@ -114,7 +115,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "action": { "type": "string", "enum": ["play", "replay", "different", "close", "create"] },
                     "subject": { "type": "string", "description": "Subject in English, e.g. duck." },
                     "qualifier": { "type": "string" },
-                    "lang": { "type": "string" }
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "Language spoken in THIS utterance." }
                 },
                 "required": ["action"]
             })),
@@ -122,9 +123,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     if runtime.music_configured() {
         let desc = if runtime.youtube_configured() {
-            "Control Spotify/Apple Music/AirPlay (pause, resume, next, previous, stop, lyrics) or play via linked catalog. Use youtube for YouTube songs/videos."
+            "Control Spotify/Apple Music/AirPlay or play via linked catalog. Use youtube for YouTube."
         } else {
-            "Use discover for general music requests; play for a named song, artist or playlist; control/lyrics for active AirPlay or Spotify Connect."
+            "Discover general music; play a named song/artist/playlist; control/lyrics for active playback."
         };
         defs.push(
             ToolDefinition::new("music")
@@ -144,7 +145,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("Search, play, or control songs and videos on YouTube TV.")
+                .with_description("Play/search/control YouTube TV.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -187,13 +188,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.home_configured() {
         defs.push(
             ToolDefinition::new("home_control")
-                .with_description("Read or control smart-home devices and scenes.")
+                .with_description("Control smart-home devices/scenes.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["set", "scene", "list", "get"] },
                         "entity_id": { "type": "string" },
-                        "command": { "type": "string", "description": "on, off, toggle, set_temperature, set_percentage, set_position, set_hvac_mode." },
+                        "command": { "type": "string", "description": "on/off/toggle/set_temperature/set_percentage/set_position/set_hvac_mode." },
                         "value": { "type": "string" },
                         "scene": { "type": "string" }
                     },
@@ -219,13 +220,14 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("device_control")
-            .with_description("Device settings. For an explicit restart request, show a touch confirmation.")
+            .with_description("Device settings; request_restart asks touch confirmation.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "request_restart"] },
-                    "level": { "type": "integer", "description": "Volume 1..10 or explicit percent; brightness 0..100." },
-                    "mode": { "type": "string", "description": "Focus: off/do_not_disturb/sleep. Volume: percent/min/max/up/down/mute/unmute/status." },
+                    "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "add_language", "remove_language", "request_restart"] },
+                    "level": { "type": "integer", "description": "Vol 1..10/percent; brightness 0..100." },
+                    "mode": { "type": "string", "description": "Focus: off/do_not_disturb/sleep. Vol: percent/min/max/up/down/mute/unmute/status." },
+                    "value": { "type": "string", "description": "ISO-639-1 code (e.g. he, fr)." },
                     "count": { "type": "integer" }
                 },
                 "required": ["action"]
@@ -254,7 +256,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "show", "set_location"] },
-                    "location": { "type": "string", "description": "City/place for any world weather, or 'auto' with set_location." }
+                    "location": { "type": "string", "description": "City/place, or 'auto' for set_location." }
                 }
             })),
     );
@@ -279,7 +281,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("jobs")
-            .with_description("List, cancel, dismiss, or clear background tasks.")
+            .with_description("Manage background tasks.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -300,8 +302,8 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
                     "pack_id": { "type": "string" },
-                    "cameo_character_id": { "type": "string", "description": "Invited character ID or exact display name. Set pack_id to builtin-duck-story." },
-                    "lang": { "type": "string" },
+                    "cameo_character_id": { "type": "string", "description": "Character ID/name (use pack_id=builtin-duck-story)." },
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "Language spoken in THIS utterance." },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }
                 },
@@ -311,11 +313,11 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Send a command/answer to active Play canvas.")
+            .with_description("Steer active Play canvas.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "e.g. answer, next, flip, hint" },
+                    "command": { "type": "string", "description": "answer/next/flip/hint" },
                     "args": {
                         "type": "object",
                         "properties": {
@@ -359,8 +361,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End conversation on goodbye.")
-            .with_parameters(json!({ "type": "object", "properties": {} })),
+            .with_description("End turn: 'done' on goodbye, or 'not_addressed' to stay silent on side-talk/baby coos/false wake.")
+            .with_parameters(json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "enum": ["done", "not_addressed"] }
+                }
+            })),
     );
 
     if runtime.ctx.voice_memory.enabled() {
@@ -797,6 +804,28 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                 }
                 "status" => Ok(("device.status".into(), json!({}))),
                 "undo" => Ok(("settings.undo".into(), json!({}))),
+                "add_language" | "remove_language" => {
+                    let raw = non_empty_str(&obj, "value")
+                        .or_else(|| non_empty_str(&obj, "language"))
+                        .or_else(|| non_empty_str(&obj, "lang"))
+                        .or_else(|| non_empty_str(&obj, "mode"))
+                        .ok_or_else(|| {
+                            format!("device_control {action} requires an ISO-639-1 language value")
+                        })?;
+                    let code = crate::state::normalize_lang_tag(raw);
+                    if code.len() < 2
+                        || code.len() > 3
+                        || !code.chars().all(|c| c.is_ascii_alphabetic())
+                    {
+                        return Err(format!("invalid ISO-639-1 language code '{raw}'"));
+                    }
+                    let key = if action == "add_language" {
+                        "add_spoken_language"
+                    } else {
+                        "remove_spoken_language"
+                    };
+                    Ok(("settings.patch".into(), json!({ key: code })))
+                }
                 "request_restart" => Ok((REQUEST_RESTART_TOOL.into(), json!({}))),
                 other => Err(format!("unsupported device_control action '{other}'")),
             }
@@ -875,7 +904,14 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
         "canvas_close" => Ok(("canvas.close".into(), json!({}))),
         "family" => Ok(("family".into(), strip_confirmed(args))),
         "memory" => Ok(("memory".into(), strip_confirmed(args))),
-        "conversation_end" => Ok(("conversation.end".into(), strip_confirmed(args))),
+        "conversation_end" => {
+            let obj = as_object_clean(args)?;
+            let mut out = Map::new();
+            if let Some(reason) = non_empty_str(&obj, "reason") {
+                out.insert("reason".into(), json!(reason.to_ascii_lowercase()));
+            }
+            Ok(("conversation.end".into(), Value::Object(out)))
+        }
         other => Ok((other.to_string(), strip_smuggled_confirmed(args))),
     }
 }
@@ -1115,12 +1151,20 @@ mod tests {
         )
         .unwrap();
         let rt = build_full_test_runtime(dir.path());
+        rt.ctx.set_locale(crate::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        });
         let defs = voice_facade_tool_definitions(&rt);
         assert!(defs.iter().any(|d| d.name == "memory"));
         let bytes = measure_tool_definitions(&defs).schema_bytes;
         assert!(
             bytes <= MAX_FACADE_SCHEMA_BYTES,
-            "consented household sent {bytes} schema bytes"
+            "consented multilingual household sent {bytes} schema bytes"
+        );
+        eprintln!(
+            "VoiceFacade schema_bytes (full HA+media+voice_memory+3 langs): {bytes} / {MAX_FACADE_SCHEMA_BYTES}"
         );
     }
 

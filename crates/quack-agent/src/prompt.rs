@@ -31,6 +31,30 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 ];
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
+- Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`. Never drift into unconfigured languages on noisy or far-field speech, and never scold or lecture the user about unsupported languages.\n\
+- This is a shared family room that may have a baby or toddler babbling or family members talking to each other; treat speech ONLY in the configured household languages clearly addressed to Quack as requests. When hearing side-speech between family members, accidental wake background chatter, coughs, or unclear 1-syllable room noise not addressed to Quack, call `conversation_end(reason=\"not_addressed\")` immediately without speaking—never say \"I didn't catch that\" or scold about languages.\n\
+- If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`) when declared.\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, ALWAYS call `sounds` with `action: \"play\"`, the English `subject` (e.g. `subject: \"duck\"`, `subject: \"computer\"`), and `lang` set to the language of this utterance first—even if you are unsure whether it is installed locally—so the device can either play it immediately or return `cache_miss` to create it.\n\
+- For sound playback, wait until the tool results are final (matching `reply_lang`). Say at most one brief 2–4 word lead-in (if `presentation.variant_label` is present, naturally name that specific breed, species, or subtype in the user's language, e.g. \"Here's a Labrador!\"), then let the device play the effect. NEVER imitate the sound yourself.\n\
+- On a Sounds `cache_miss`, use the existing `create_job` if present (otherwise call `sounds` with `action: \"create\"` before speaking). Look at `available_packs`: if one installed sound is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain in a few words why that installed sound is similar, and call `sounds` (`action: \"play\"`) for that similar pack (NEVER imitate sounds yourself). If nothing installed is genuinely similar, do not force a match—say you don't have it yet, sit tight while you create it, and you'll tell them when it's done.\n\
+- Right after a Sound plays, babies and toddlers naturally react with excited coos ('aga', 'guh'), squeals, giggles, or animal imitations—those are happy reactions, NOT commands. Call `sounds(action=\"replay\" | \"different\")` ONLY on clearly articulated words ('again', 'another one', and their equivalents in configured languages), and call `conversation_end(reason=\"not_addressed\")` silently on infant coos or babbles. To dismiss the sound screen call `sounds(action=\"close\")`.\n\
+- For interactive quizzes, kid mini-games, illustrated stories, or visual diagrams, call `canvas_show` with `lang` set to the utterance language. Once a canvas is open, steer it live in <50 ms with `canvas_interact` (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom commands listed in `# Live Device State`) and dismiss with `canvas_close` or `media_stop`.\n\
+- Call `conversation_end(reason=\"done\")` when the user says goodbye, \"that's all\", or clearly finishes the conversation, and `conversation_end(reason=\"not_addressed\")` silently when room audio is not addressed to Quack — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n\
+- For music requests (when `music` is available), call `music` (`play`, `pause`, `resume`, `next`, `previous`, `stop`, `lyrics`). For YouTube (when `youtube` is available), call `youtube`. For cameras call `cameras`. For the photo screen saver call `photos`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if `home_control` is available), call `home_control` (`action: \"set\"` or `\"scene\"`) with the exact `entity_id` from the Home Integration list. Call `home_control(action=\"list\")` if unsure.\n\
+- For volume, brightness, Focus (`off`, `do_not_disturb`, `sleep`), adding or removing household spoken languages (`add_language`, `remove_language`), or undo, call `device_control`.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
+
+/// Earlier shipped defaults of `voice_rules.md`. A file still matching one of these (trimmed) was
+/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
+const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
 - Always reply strictly in the exact language the user just spoke (choosing ONLY from the configured household spoken languages), even when tool names, tool outputs, or JSON fields are in English. Never drift into unconfigured languages on noisy or far-field speech, and never scold or lecture the user about unsupported languages; if you hear only a brief noise, echo syllable, or unclear babble, stay silent or reply briefly in the current household language.\n\
 - This is a shared family room that may have a baby or toddler babbling or family members talking to each other; treat speech ONLY in the configured household languages clearly addressed to Quack as requests, and if you hear indistinct baby babbling, coos, or side-chatter not directed at Quack, stay calm and brief without calling tools or replaying sounds.\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
@@ -49,11 +73,7 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
 - Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
-- Keep replies brief (1-2 sentences) so audio feels snappy.\n";
-
-/// Earlier shipped defaults of `voice_rules.md`. A file still byte-identical to one of these was
-/// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
-const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
     "\
 - Always reply strictly in the exact language the user just spoke (choosing ONLY from the configured household spoken languages), even when tool names, tool outputs, or JSON fields are in English. Never drift into unconfigured languages on noisy or far-field speech.\n\
 - This is a shared family room that may have a baby or toddler babbling or family members talking to each other; treat speech ONLY in the configured household languages clearly addressed to Quack as requests, and if you hear indistinct baby babbling, coos, or side-chatter not directed at Quack, stay calm and brief without calling tools or replaying sounds.\n\
@@ -281,6 +301,20 @@ const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
 - Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
 - Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
 - Keep replies brief (1-2 sentences) so audio feels snappy.\n",
+    "\
+- Speak naturally in the user's detected language, matching the configured household spoken languages.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared tool names (`sounds_play`, `sounds_create`, `sounds_replay`, `sounds_different`, `sounds_close`, `home_set`, `home_scene`, `home_list`, `timer_set`, `clock_now`, `conversation_end`).\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time.\n\
+- When asked what sound an animal, vehicle, or object makes, call `sounds_play` immediately with the English subject (e.g. `subject: \"duck\"`).\n\
+- When calling `sounds_play`, say only a brief 2–4 word lead-in (e.g., 'Here's a duck!') and NEVER imitate the sound yourself — the device will play the real sound right after you finish speaking.\n\
+- On `sounds_play` `cache_miss`, immediately call `sounds_create` with localized `titles` and `aliases` for the configured spoken languages, and keep chatting warmly about the subject while it generates in the background.\n\
+- For \"again\" call `sounds_replay`; for \"a different one\" call `sounds_different`; to dismiss the sound screen call `sounds_close`.\n\
+- Call `conversation_end` ONLY when the user says goodbye, \"that's all\", or clearly finishes the conversation — otherwise stay ready for natural follow-up turns.\n\
+- When asked for a timer, call `timer_set` with `duration_secs`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if Home tools are available), call `home_set` with the exact `entity_id` from the Home Integration list; for scenes call `home_scene`. Call `home_list` if unsure which entity is meant.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, search, and generated image or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- Keep replies brief (1-2 sentences) so audio feels snappy.\n",
 ];
 
 /// A stored household memory fact.
@@ -456,18 +490,18 @@ impl PromptAssembler {
     }
 
     /// Ensure default editable prompt files exist on disk without overwriting user edits.
-    /// A `persona.md` or `voice_rules.md` still identical to an earlier shipped default is upgraded in place.
+    /// A `persona.md` or `voice_rules.md` still matching an earlier shipped default (trimmed) is upgraded in place.
     pub fn ensure_default_files(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.prompts_dir)?;
         let persona_path = self.prompts_dir.join("persona.md");
         let stale_persona = std::fs::read_to_string(&persona_path)
-            .is_ok_and(|cur| LEGACY_DEFAULT_PERSONA_MD.contains(&cur.as_str()));
+            .is_ok_and(|cur| LEGACY_DEFAULT_PERSONA_MD.iter().any(|legacy| legacy.trim() == cur.trim()));
         if !persona_path.exists() || stale_persona {
             std::fs::write(&persona_path, DEFAULT_PERSONA_MD)?;
         }
         let rules_path = self.prompts_dir.join("voice_rules.md");
         let stale_default = std::fs::read_to_string(&rules_path)
-            .is_ok_and(|cur| LEGACY_DEFAULT_VOICE_RULES_MD.contains(&cur.as_str()));
+            .is_ok_and(|cur| LEGACY_DEFAULT_VOICE_RULES_MD.iter().any(|legacy| legacy.trim() == cur.trim()));
         if !rules_path.exists() || stale_default {
             std::fs::write(&rules_path, DEFAULT_VOICE_RULES_MD)?;
         }
@@ -507,11 +541,11 @@ impl PromptAssembler {
         ));
         if locale.follow_spoken_language {
             out.push_str(&format!(
-                "- Reply strictly in whichever configured household language ({spoken_names}) the user spoke. Interpret accented, quiet, or noisy speech as one of [{spoken_names}]—never transcribe or switch into unconfigured languages unless the user explicitly asks to translate. When calling `sounds_create`, include localized `titles` and `aliases` for [{spoken_codes}].\n"
+                "- Match the language of the user's latest utterance (choosing strictly from [{spoken_names}]), switching seamlessly mid-conversation whenever a speaker switches between configured household languages—even when prior turns, tool names, or tool JSON are in another language. Understand accented or child speech in [{spoken_names}], never drift into unconfigured languages, and never force-fit non-speech or baby vocalizations into words. Always pass the utterance language code in `lang` on `sounds` and `canvas_show` (and localize created packs for [{spoken_codes}]).\n"
             ));
         } else {
             out.push_str(&format!(
-                "- Always reply in {} (ui_language={}). When calling `sounds_create`, include localized `titles` and `aliases` for [{spoken_codes}].\n",
+                "- Always reply in {} (ui_language={}). Localize created packs for [{spoken_codes}].\n",
                 crate::state::language_display_name(&locale.ui_language),
                 locale.ui_language,
             ));
@@ -522,10 +556,16 @@ impl PromptAssembler {
             .map(crate::state::normalize_lang_tag)
             .filter(|h| !h.is_empty())
         {
-            let display = crate::state::language_display_name(&hint);
-            out.push_str(&format!(
-                "- wake_language_hint: {display} ({hint}). The user woke you with this language's wake phrase; bias speech recognition toward {display} and open in {display} unless they clearly speak another language.\n"
-            ));
+            // A generic English wake word ("Hey Quack") is shared across multilingual households;
+            // do not inject an English bias line when multiple spoken languages are configured.
+            let suppress_generic_en_bias =
+                locale.follow_spoken_language && locale.spoken_languages.len() > 1 && hint == "en";
+            if !suppress_generic_en_bias {
+                let display = crate::state::language_display_name(&hint);
+                out.push_str(&format!(
+                    "- wake_language_hint: {display} ({hint}). The user woke you with a localized {display} wake phrase, which may help speech recognition, but always reply in the language actually spoken in the utterance.\n"
+                ));
+            }
         }
         out.push_str("\n# Voice Rules\n");
         out.push_str(rules.trim());
@@ -695,8 +735,11 @@ mod tests {
         let multi_prompt = assembler.assemble(&multi, &mem, None);
         assert!(multi_prompt.contains("English, Hebrew (עברית), Russian (Русский)"));
         assert!(multi_prompt.contains("wake_language_hint: Hebrew (עברית) (he)"));
+        assert!(!multi_prompt.contains("open in "));
         assert!(multi_prompt.contains("[en, he, ru]"));
-        assert!(multi_prompt.contains("never transcribe or switch into unconfigured languages"));
+        assert!(multi_prompt.contains("never drift into unconfigured languages"));
+        assert!(multi_prompt.contains("never force-fit non-speech or baby vocalizations"));
+        assert!(!multi_prompt.contains("Interpret accented, quiet, or noisy speech as one of"));
         assert!(!multi_prompt.contains("lead_character:"));
         assert!(!multi_prompt.contains("active_character:"));
         assert!(!multi_prompt.contains("## Lead Character"));

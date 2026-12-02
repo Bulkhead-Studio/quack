@@ -167,9 +167,12 @@ fn is_voice_safe_settings_patch(clean_args: &Value) -> bool {
         return false;
     };
     !obj.is_empty()
-        && obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "brightness" | "night_mode"))
+        && obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "brightness" | "night_mode" | "add_spoken_language" | "remove_spoken_language"
+            )
+        })
 }
 
 /// Enforce non-maintainer restrictions on `screensaver.add_album` (blocks local dir reads & loopback SSRF).

@@ -77,6 +77,8 @@ struct InnerState {
     resume_token: Option<String>,
     resume_token_saved_at: Option<Instant>,
     reconnect_count: u64,
+    conversation_ended_turn_id: u64,
+    conversation_ended_preserve_resume: bool,
 }
 
 /// Coordinates monotonic turn/presentation fencing and warm reconnect state.
@@ -100,6 +102,8 @@ impl SessionManager {
                 resume_token: None,
                 resume_token_saved_at: None,
                 reconnect_count: 0,
+                conversation_ended_turn_id: 0,
+                conversation_ended_preserve_resume: false,
             }),
         }
     }
@@ -207,6 +211,37 @@ impl SessionManager {
         state.resume_token = None;
         state.resume_token_saved_at = None;
         state.connected = false;
+    }
+
+    /// End the active conversation turn. When `preserve_resume` is `true` (e.g.
+    /// `conversation_end(reason="not_addressed")` silent step-back), the turn is marked ended
+    /// and the connection closed WITHOUT clearing `resume_token`. When `false` (`"done"`),
+    /// `resume_token` is cleared so the next wake starts fresh.
+    pub fn end_conversation(&self, preserve_resume: bool) -> u64 {
+        let tid = self.current_turn_id();
+        let mut state = self.inner.lock().unwrap();
+        state.connected = false;
+        if !preserve_resume {
+            state.resume_token = None;
+            state.resume_token_saved_at = None;
+        }
+        state.conversation_ended_turn_id = tid.max(1);
+        state.conversation_ended_preserve_resume = preserve_resume;
+        tid
+    }
+
+    /// True if `conversation.end` was called for `turn_id` (or a newer turn).
+    pub fn is_conversation_ended(&self, turn_id: u64) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.conversation_ended_turn_id != 0 && state.conversation_ended_turn_id >= turn_id
+    }
+
+    /// True if `conversation.end` ended `turn_id` with `preserve_resume = true` (`not_addressed`).
+    pub fn conversation_ended_preserves_resume(&self, turn_id: u64) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.conversation_ended_turn_id != 0
+            && state.conversation_ended_turn_id >= turn_id
+            && state.conversation_ended_preserve_resume
     }
 
     /// Retrieve current resumption token if present and within `resume_token_max_age_secs`.
@@ -350,5 +385,26 @@ mod tests {
         assert!(!sm.status().has_resume_token);
         sm.record_reconnect();
         assert_eq!(sm.status().reconnect_count, 1);
+    }
+
+    #[test]
+    fn end_conversation_preserves_resume_token_only_when_requested() {
+        let sm = SessionManager::default();
+        let t1 = sm.begin_turn();
+        sm.mark_connected();
+        sm.set_resume_token("tok_keep_on_not_addressed");
+
+        assert_eq!(sm.end_conversation(true), t1);
+        assert!(sm.is_conversation_ended(t1));
+        assert!(sm.conversation_ended_preserves_resume(t1));
+        assert_eq!(sm.resume_token().as_deref(), Some("tok_keep_on_not_addressed"));
+        assert!(!sm.status().connected);
+
+        let t2 = sm.begin_turn();
+        assert!(!sm.is_conversation_ended(t2));
+        assert_eq!(sm.end_conversation(false), t2);
+        assert!(sm.is_conversation_ended(t2));
+        assert!(!sm.conversation_ended_preserves_resume(t2));
+        assert!(sm.resume_token().is_none());
     }
 }

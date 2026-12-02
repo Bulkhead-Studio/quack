@@ -40,6 +40,7 @@ enum ScriptKind {
 #[derive(Debug, Default)]
 struct AllowedScripts {
     latin: bool,
+    accented_latin: bool,
     hebrew: bool,
     cyrillic: bool,
     arabic: bool,
@@ -50,7 +51,10 @@ struct AllowedScripts {
     greek: bool,
     thai: bool,
     spanish: bool,
+    italian: bool,
+    french: bool,
     other_romance: bool,
+    germanic_ja: bool,
 }
 
 impl AllowedScripts {
@@ -80,13 +84,37 @@ impl AllowedScripts {
                 "th" => allowed.thai = true,
                 "es" => {
                     allowed.latin = true;
+                    allowed.accented_latin = true;
                     allowed.spanish = true;
                 }
-                "fr" | "pt" | "it" | "ca" | "gl" | "ro" => {
+                "it" => {
                     allowed.latin = true;
+                    allowed.accented_latin = true;
+                    allowed.italian = true;
                     allowed.other_romance = true;
                 }
-                // Default ISO-639-1 codes (`en`, `de`, `nl`, etc.) use Latin script.
+                "fr" => {
+                    allowed.latin = true;
+                    allowed.accented_latin = true;
+                    allowed.french = true;
+                    allowed.other_romance = true;
+                }
+                "pt" | "ca" | "gl" | "ro" => {
+                    allowed.latin = true;
+                    allowed.accented_latin = true;
+                    allowed.other_romance = true;
+                }
+                "de" | "nl" | "sv" | "no" | "da" | "pl" | "cs" | "sk" | "hr" | "sl" | "af" => {
+                    allowed.latin = true;
+                    allowed.accented_latin = true;
+                    allowed.germanic_ja = true;
+                }
+                "hu" | "fi" | "tr" | "vi" | "id" | "ms" | "et" | "lv" | "lt" | "is" | "ga"
+                | "cy" | "mt" | "sq" | "az" | "uz" => {
+                    allowed.latin = true;
+                    allowed.accented_latin = true;
+                }
+                // ASCII-Latin default (`en`) and unknown ISO-639-1 codes allow Basic Latin.
                 _ => allowed.latin = true,
             }
         }
@@ -263,39 +291,105 @@ fn strip_noise_artifacts(raw: &str) -> String {
     normalized
 }
 
-fn is_spanish_stopword(word: &str) -> bool {
+fn is_non_ascii_latin_letter(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00C0..=0x00D6 | 0x00D8..=0x00F6 | 0x00F8..=0x024F | 0x1E00..=0x1EFF
+    )
+}
+
+/// Common English loanwords that legitimately carry Latin diacritics when only ASCII-Latin (`en`)
+/// is configured.
+fn is_english_diacritic_loanword(word: &str) -> bool {
     matches!(
         word,
-        "el" | "la"
-            | "los"
-            | "las"
-            | "un"
-            | "una"
-            | "unos"
-            | "unas"
-            | "que"
-            | "qué"
-            | "es"
-            | "son"
-            | "de"
-            | "del"
-            | "en"
-            | "con"
-            | "por"
-            | "para"
-            | "como"
-            | "cómo"
-            | "pero"
-            | "más"
+        "piñata"
+            | "piñatas"
+            | "café"
+            | "cafés"
+            | "résumé"
+            | "résumés"
+            | "naïve"
+            | "fiancé"
+            | "fiancée"
+            | "jalapeño"
+            | "jalapeños"
+            | "cliché"
+            | "clichés"
+            | "touché"
+            | "façade"
+            | "entrée"
+            | "entrées"
+            | "soufflé"
+            | "crème"
+            | "déjà"
+            | "pokémon"
+            | "über"
+            | "sauté"
+            | "sautéed"
+            | "purée"
+            | "soirée"
+            | "matinée"
+            | "protégé"
+            | "attaché"
+            | "garçon"
+            | "beyoncé"
+            | "chloé"
+            | "zoë"
+            | "noël"
+    )
+}
+
+fn extract_lowercase_alpha_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars().chain(std::iter::once(' ')) {
+        if ch.is_alphabetic() {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    words
+}
+
+fn has_unconfigured_accented_latin(words: &[String], allowed: &AllowedScripts) -> bool {
+    if allowed.accented_latin {
+        return false;
+    }
+    words.iter().any(|w| {
+        w.chars().any(is_non_ascii_latin_letter) && !is_english_diacritic_loanword(w)
+    })
+}
+
+fn is_strict_spanish_word(word: &str) -> bool {
+    matches!(
+        word,
+        "dejar"
+            | "luz"
+            | "esos"
+            | "esas"
+            | "celos"
+            | "mató"
+            | "mato"
             | "quieres"
             | "quiere"
+            | "quiero"
             | "tienes"
             | "tiene"
+            | "tengo"
             | "simios"
             | "nadie"
             | "perro"
+            | "perros"
             | "dónde"
+            | "donde"
             | "cuándo"
+            | "cuando"
+            | "cómo"
+            | "como"
             | "sí"
             | "hola"
             | "gracias"
@@ -303,12 +397,83 @@ fn is_spanish_stopword(word: &str) -> bool {
             | "buenas"
             | "está"
             | "estás"
+            | "estoy"
+            | "eres"
             | "niño"
             | "niña"
+            | "porque"
+            | "entonces"
+            | "siempre"
+            | "nunca"
+            | "ahora"
+            | "hacer"
+            | "decir"
+            | "vamos"
+            | "puedo"
+            | "puedes"
+            | "puede"
+            | "amigo"
+            | "amiga"
+            | "noche"
+            | "agua"
+            | "casa"
+            | "tiempo"
+            | "mundo"
+            | "corazón"
+            | "corazon"
+            | "mira"
+            | "oye"
+            | "quién"
+            | "quien"
+            | "también"
+            | "tambien"
+            | "aquí"
+            | "aqui"
     )
 }
 
-fn has_unconfigured_spanish_markers(text: &str, allowed: &AllowedScripts) -> bool {
+fn is_spanish_stopword(word: &str) -> bool {
+    is_strict_spanish_word(word)
+        || matches!(
+            word,
+            "el" | "la"
+                | "los"
+                | "las"
+                | "un"
+                | "una"
+                | "unos"
+                | "unas"
+                | "que"
+                | "qué"
+                | "es"
+                | "son"
+                | "de"
+                | "del"
+                | "en"
+                | "con"
+                | "por"
+                | "para"
+                | "pero"
+                | "más"
+                | "tu"
+                | "su"
+                | "se"
+                | "te"
+                | "mi"
+                | "mis"
+                | "tus"
+                | "sus"
+                | "esto"
+                | "esta"
+                | "este"
+        )
+}
+
+fn has_unconfigured_spanish_markers(
+    text: &str,
+    words: &[String],
+    allowed: &AllowedScripts,
+) -> bool {
     if allowed.spanish {
         return false;
     }
@@ -321,19 +486,14 @@ fn has_unconfigured_spanish_markers(text: &str, allowed: &AllowedScripts) -> boo
         .chars()
         .any(|c| matches!(c, 'á' | 'é' | 'í' | 'ó' | 'ú' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú'));
 
-    let mut stopword_hits: HashSet<String> = HashSet::new();
-    let mut current = String::new();
-    for ch in text.chars().chain(std::iter::once(' ')) {
-        if ch.is_alphabetic() {
-            for lc in ch.to_lowercase() {
-                current.push(lc);
-            }
-        } else if !current.is_empty() {
-            if is_spanish_stopword(&current) {
-                stopword_hits.insert(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
+    let mut stopword_hits: HashSet<&str> = HashSet::new();
+    let mut strict_hits: HashSet<&str> = HashSet::new();
+    for word in words {
+        if is_spanish_stopword(word) {
+            stopword_hits.insert(word.as_str());
+        }
+        if is_strict_spanish_word(word) {
+            strict_hits.insert(word.as_str());
         }
     }
 
@@ -343,7 +503,165 @@ fn has_unconfigured_spanish_markers(text: &str, allowed: &AllowedScripts) -> boo
     if !allowed.other_romance && has_spanish_accent && !stopword_hits.is_empty() {
         return true;
     }
-    stopword_hits.len() >= 3
+    strict_hits.len() >= 2
+        || (!strict_hits.is_empty() && stopword_hits.len() >= 2)
+        || stopword_hits.len() >= 3
+}
+
+fn is_strict_italian_word(word: &str) -> bool {
+    matches!(
+        word,
+        "andavo"
+            | "vedere"
+            | "andare"
+            | "voglio"
+            | "posso"
+            | "faccio"
+            | "dico"
+            | "sono"
+            | "siamo"
+            | "siete"
+            | "essere"
+            | "avere"
+            | "questo"
+            | "questa"
+            | "questi"
+            | "queste"
+            | "quello"
+            | "quella"
+            | "perche"
+            | "perché"
+            | "quando"
+            | "dove"
+            | "cosa"
+            | "tutto"
+            | "tutti"
+            | "sempre"
+            | "ancora"
+            | "adesso"
+            | "subito"
+            | "grazie"
+            | "prego"
+            | "buongiorno"
+            | "buonasera"
+            | "ragazzo"
+            | "ragazza"
+            | "bambino"
+            | "bambina"
+            | "gatto"
+            | "giorno"
+            | "notte"
+            | "molto"
+            | "poco"
+            | "bene"
+            | "meglio"
+            | "allora"
+            | "anche"
+            | "proprio"
+            | "davvero"
+            | "niente"
+            | "qualcosa"
+            | "guarda"
+            | "senti"
+            | "aspetta"
+            | "capito"
+            | "vabbe"
+            | "vabbè"
+            | "ecco"
+            | "forse"
+            | "dopo"
+            | "prima"
+            | "senza"
+            | "sopra"
+            | "sotto"
+            | "dentro"
+            | "fuori"
+    )
+}
+
+fn is_italian_function_word(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "di"
+            | "da"
+            | "in"
+            | "il"
+            | "lo"
+            | "la"
+            | "gli"
+            | "le"
+            | "un"
+            | "una"
+            | "uno"
+            | "che"
+            | "non"
+            | "per"
+            | "con"
+            | "del"
+            | "della"
+            | "dei"
+            | "delle"
+            | "nel"
+            | "nella"
+            | "sul"
+            | "sulla"
+            | "al"
+            | "alla"
+            | "mi"
+            | "ti"
+            | "si"
+            | "ci"
+            | "vi"
+            | "ne"
+            | "ma"
+            | "se"
+            | "e"
+            | "o"
+    )
+}
+
+fn has_unconfigured_italian_markers(words: &[String], allowed: &AllowedScripts) -> bool {
+    if allowed.italian {
+        return false;
+    }
+    let mut strict_hits: HashSet<&str> = HashSet::new();
+    let mut total_hits: usize = 0;
+    for word in words {
+        if is_strict_italian_word(word) {
+            strict_hits.insert(word.as_str());
+            total_hits += 1;
+        } else if is_italian_function_word(word) {
+            total_hits += 1;
+        }
+    }
+    strict_hits.len() >= 2 || (!strict_hits.is_empty() && total_hits >= 2)
+}
+
+/// Suppress 1-character alphabetic fragments (`"A"`, `"g"`) and common 2–3 char non-English noise
+/// tokens (`"Ja."`, `"Oui."`, `"Si."`) when their source locale is not configured, while preserving
+/// real short English words (`"no"`, `"yes"`, `"ok"`, `"go"`, `"on"`, `"up"`, `"hi"`, `"stop"`).
+fn is_short_noise_fragment(cleaned: &str, words: &[String], allowed: &AllowedScripts) -> bool {
+    let has_digit = cleaned.chars().any(|c| c.is_ascii_digit());
+    if has_digit {
+        return false;
+    }
+    let alpha_count = cleaned.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count == 1 {
+        return true;
+    }
+    if words.len() == 1 {
+        let w = words[0].as_str();
+        if !allowed.germanic_ja && matches!(w, "ja" | "tja" | "nja" | "ach" | "nee") {
+            return true;
+        }
+        if !allowed.french && matches!(w, "oui" | "non") {
+            return true;
+        }
+        if !allowed.spanish && !allowed.italian && !allowed.other_romance && w == "si" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Filters a live `inputAudioTranscription` string against configured `spoken_languages`
@@ -382,9 +700,20 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
         }
     }
 
-    if has_unconfigured_spanish_markers(&cleaned, &allowed) {
+    let words = extract_lowercase_alpha_words(&cleaned);
+
+    if has_unconfigured_accented_latin(&words, &allowed)
+        || has_unconfigured_spanish_markers(&cleaned, &words, &allowed)
+        || has_unconfigured_italian_markers(&words, &allowed)
+    {
         return AsrFilterOutcome::Suppressed {
             reason: "unconfigured_latin_locale",
+        };
+    }
+
+    if is_short_noise_fragment(&cleaned, &words, &allowed) {
+        return AsrFilterOutcome::Suppressed {
+            reason: "short_fragment",
         };
     }
 
@@ -529,5 +858,71 @@ mod tests {
                 reason: "disallowed_script"
             }
         );
+    }
+
+    #[test]
+    fn suppresses_unconfigured_accented_latin_romance_phrases_and_short_fragments() {
+        let langs = en_he_ru();
+
+        // Accented Latin (Hungarian / Spanish) & pure-ASCII Spanish / Italian hallucinations.
+        for sample in [
+            "Édes kis lovacskám.",
+            "Esos celos se mató a",
+            "dejar tu luz",
+            "andavo a vedere",
+        ] {
+            assert_eq!(
+                classify_input_transcript(sample, &langs),
+                AsrFilterOutcome::Suppressed {
+                    reason: "unconfigured_latin_locale"
+                },
+                "expected unconfigured_latin_locale for {sample:?}"
+            );
+            assert_eq!(sanitize_input_transcript(sample, &langs), None);
+        }
+
+        // Same phrases are accepted once their language is configured.
+        assert_eq!(
+            classify_input_transcript("Édes kis lovacskám.", &["en".into(), "hu".into()]),
+            AsrFilterOutcome::Accepted("Édes kis lovacskám.".into())
+        );
+        assert_eq!(
+            classify_input_transcript("Esos celos se mató a", &["en".into(), "es".into()]),
+            AsrFilterOutcome::Accepted("Esos celos se mató a".into())
+        );
+        assert_eq!(
+            classify_input_transcript("dejar tu luz", &["en".into(), "es".into()]),
+            AsrFilterOutcome::Accepted("dejar tu luz".into())
+        );
+        assert_eq!(
+            classify_input_transcript("andavo a vedere", &["en".into(), "it".into()]),
+            AsrFilterOutcome::Accepted("andavo a vedere".into())
+        );
+
+        // 1-char alphabetic fragments & unconfigured 2-3 char non-English noise tokens.
+        for fragment in ["A", "g", "Ja."] {
+            assert_eq!(
+                classify_input_transcript(fragment, &langs),
+                AsrFilterOutcome::Suppressed {
+                    reason: "short_fragment"
+                },
+                "expected short_fragment for {fragment:?}"
+            );
+        }
+        assert_eq!(
+            classify_input_transcript("Ja.", &["en".into(), "de".into()]),
+            AsrFilterOutcome::Accepted("Ja.".into())
+        );
+
+        // Preserve real short English, Hebrew, and Russian words.
+        for valid_short in [
+            "no", "yes", "ok", "go", "on", "up", "hi", "stop", "כן", "לא", "да", "нет",
+        ] {
+            assert_eq!(
+                classify_input_transcript(valid_short, &langs),
+                AsrFilterOutcome::Accepted(valid_short.into()),
+                "expected acceptance for short word {valid_short:?}"
+            );
+        }
     }
 }
