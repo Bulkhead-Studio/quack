@@ -286,6 +286,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     } else {
         "Quack".to_string()
     });
+    rt_cfg.room = (!cfg.quack.room.trim().is_empty()).then(|| cfg.quack.room.trim().to_string());
     rt_cfg.allow_loopback_link_http = cfg!(feature = "qa") || qa_fixtures_env;
 
     // Optional read-only iCal Calendar service (hidden cleanly when URL is empty).
@@ -415,5 +416,32 @@ mod tests {
         cfg_mpv.quack.youtube_viewer = "mpv_ytdlp".into();
         let rt_mpv = build_runtime_config(&cfg_mpv, &chars_dir).unwrap();
         assert!(rt_mpv.youtube_service.unwrap().is_configured());
+    }
+
+    #[test]
+    fn build_runtime_config_wires_room_into_live_device_state_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars_dir = dir.path().join("characters");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().join("state-office").display().to_string();
+        cfg.quack.room = " Office ".into();
+        let rt_cfg = build_runtime_config(&cfg, &chars_dir).unwrap();
+        assert_eq!(rt_cfg.room.as_deref(), Some("Office"));
+        let runtime = quack_agent::tools::QuackRuntime::new(rt_cfg).unwrap();
+        let prompt = runtime.prompt_preview_cached(None);
+        assert!(
+            prompt.contains("# Live Device State\n- room: Office\n"),
+            "expected `- room: Office` in prompt:\n{prompt}"
+        );
+
+        let mut cfg_empty = Config::default();
+        cfg_empty.paths.state_dir = dir.path().join("state-empty").display().to_string();
+        cfg_empty.quack.room = "   ".into();
+        let rt_cfg_empty = build_runtime_config(&cfg_empty, &chars_dir).unwrap();
+        assert!(rt_cfg_empty.room.is_none());
+        let runtime_empty = quack_agent::tools::QuackRuntime::new(rt_cfg_empty).unwrap();
+        assert!(!runtime_empty.prompt_preview_cached(None).contains("- room:"));
     }
 }

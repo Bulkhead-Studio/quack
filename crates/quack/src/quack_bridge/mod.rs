@@ -303,10 +303,16 @@ impl QuackApplianceController {
         let characters_dir = resolve_characters_dir(cfg);
         let packs_dir = resolve_packs_dir(cfg);
         let production = override_rt_cfg.is_none();
-        let rt_cfg = match override_rt_cfg {
+        let mut rt_cfg = match override_rt_cfg {
             Some(c) => c,
             None => build_runtime_config(cfg, &characters_dir)?,
         };
+        if rt_cfg.room.is_none() {
+            let trimmed = cfg.quack.room.trim();
+            if !trimmed.is_empty() {
+                rt_cfg.room = Some(trimmed.to_string());
+            }
+        }
         let runtime = QuackRuntime::new(rt_cfg)?;
         let initial_packs_fp = media::packs_dir_fingerprint(&packs_dir);
         discover_local_sound_packs(&packs_dir, &runtime);

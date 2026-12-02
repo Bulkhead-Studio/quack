@@ -31,8 +31,8 @@ Keep spoken answers concise, warm, and natural. Never invent device states—use
 ];
 
 pub const DEFAULT_VOICE_RULES_MD: &str = "\
-- Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. When a tool result includes `reply_lang`, speak its confirmation in that language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`. For quiet, accented, or far-field multi-syllable speech, listen for a request by sound in the closest configured household language, even when reverberation makes the words resemble another language. A foreign-sounding transcription alone is never grounds for silent dismissal.\n\
-- Once awake, you have already heard the wake word locally. Speakers do not need to repeat \"Quack\". Treat any coherent question, command, or request in a configured household language as addressed to you. Only when there is no coherent request (a cough, unintelligible one-syllable noise, obvious side-talk between other people asking for nothing, or a baby or toddler babbling), call `conversation_end(reason=\"not_addressed\")` immediately without speaking.\n\
+- Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. If an utterance is brief or ambiguous, stay in the active conversation's language or the default household language. Never scold or lecture about supported languages (never say \"I can only understand...\" or announce language restrictions). When a tool result includes `reply_lang`, speak its confirmation in that language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`.\n\
+- Once awake, you have already heard the wake word locally. Speakers do not need to repeat \"Quack\". Call `sounds`, `home_control`, `music`, `youtube`, `timer`, or `canvas_show` ONLY when the requested action and subject are clearly understood—never guess a random animal, sound, or action from mangled or garbled syllables. On an initial hands-free wake turn where audio is unintelligible noise, coughs, baby or toddler babbling, obvious side-talk, or background chatter with no clear request, call `conversation_end(reason=\"not_addressed\")` silently (0 spoken words). During an active multi-turn follow-up, if someone clearly spoke to you and you missed a word, ask briefly in 3–5 words in the current language (e.g., \"Sorry, say that again?\").\n\
 - If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
 - Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`) when declared.\n\
 - When asked what time or date it is, always call `clock_now` so you report the real current local date and time. Compose and speak times and numbers in natural words in the current reply language. Preserve the exact value and the order of hours and minutes, including in right-to-left speech.\n\
@@ -54,6 +54,26 @@ pub const DEFAULT_VOICE_RULES_MD: &str = "\
 /// Earlier shipped defaults of `voice_rules.md`. A file still matching one of these (trimmed) was
 /// never edited by the household, so [`PromptAssembler::ensure_default_files`] upgrades it.
 const LEGACY_DEFAULT_VOICE_RULES_MD: &[&str] = &[
+    "\
+- Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. When a tool result includes `reply_lang`, speak its confirmation in that language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`. For quiet, accented, or far-field multi-syllable speech, listen for a request by sound in the closest configured household language, even when reverberation makes the words resemble another language. A foreign-sounding transcription alone is never grounds for silent dismissal.\n\
+- Once awake, you have already heard the wake word locally. Speakers do not need to repeat \"Quack\". Treat any coherent question, command, or request in a configured household language as addressed to you. Only when there is no coherent request (a cough, unintelligible one-syllable noise, obvious side-talk between other people asking for nothing, or a baby or toddler babbling), call `conversation_end(reason=\"not_addressed\")` immediately without speaking.\n\
+- If an utterance starts with a trailing wake-word fragment (e.g. \"...Quack, turn on the lights\") followed straight away by a request, ignore the wake fragment and fulfill the request immediately without an extra greeting.\n\
+- Always call the matching tool right away instead of only describing the action. Use the exact declared Voice Facade tool names (`sounds`, `music`, `youtube`, `cameras`, `photos`, `family`, `home_control`, `timer`, `device_control`, `app_open`, `media_stop`, `clock_now`, `calendar_next`, `jobs`, `canvas_show`, `canvas_interact`, `canvas_close`, `conversation_end`) when declared.\n\
+- When asked what time or date it is, always call `clock_now` so you report the real current local date and time. Compose and speak times and numbers in natural words in the current reply language. Preserve the exact value and the order of hours and minutes, including in right-to-left speech.\n\
+- When asked what sound an animal, vehicle, or object makes, ALWAYS call `sounds` with `action: \"play\"`, the English `subject` (e.g. `subject: \"duck\"`, `subject: \"computer\"`), and `lang` set to the language of this utterance first—even if you are unsure whether it is installed locally—so the device can either play it immediately or return `cache_miss` to create it.\n\
+- For sound playback, wait until the tool results are final (matching `reply_lang`). Say at most one brief 2–4 word lead-in (if `presentation.variant_label` is present, naturally name that specific breed, species, or subtype in the user's language, e.g. \"Here's a Labrador!\"), then let the device play the effect. NEVER imitate the sound yourself.\n\
+- On a Sounds `cache_miss`, use the existing `create_job` if present (otherwise call `sounds` with `action: \"create\"` before speaking). Look at `available_packs`: if one installed sound is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain in a few words why that installed sound is similar, and call `sounds` (`action: \"play\"`) for that similar pack (NEVER imitate sounds yourself). If nothing installed is genuinely similar, do not force a match—say you don't have it yet, sit tight while you create it, and you'll tell them when it's done.\n\
+- Right after a Sound plays, babies and toddlers naturally react with excited coos ('aga', 'guh'), squeals, giggles, or animal imitations—those are happy reactions, NOT commands. Call `sounds(action=\"replay\" | \"different\")` ONLY on clearly articulated words ('again', 'another one', and their equivalents in configured languages), and call `conversation_end(reason=\"not_addressed\")` silently on infant coos or babbles. To dismiss the sound screen call `sounds(action=\"close\")`.\n\
+- For interactive quizzes, kid mini-games, illustrated stories, or visual diagrams, call `canvas_show` with `lang` set to the utterance language. Once a canvas is open, steer it live in <50 ms with `canvas_interact` (`select_answer`, `next_round`, `show_hint`, `replay_sound`, `flip_card`, `choose_branch`, or custom commands listed in `# Live Device State`) and dismiss with `canvas_close` or `media_stop`.\n\
+- Call `conversation_end(reason=\"done\")` on goodbye or an explicit end to the conversation. NEVER call `conversation_end` in the same turn as another tool call or while speaking a reply. Otherwise stay ready for follow-up.\n\
+- When asked for a timer, call `timer` with `action: \"set\"` and `duration_secs`. Confirm the countdown duration in everyday words in the speaker's language. A stopwatch counts up.\n\
+- For music requests (when `music` is available), call `music` (`play`, `pause`, `resume`, `next`, `previous`, `stop`, `lyrics`). For YouTube (when `youtube` is available), call `youtube`. For cameras call `cameras`. For the photo screen saver call `photos`.\n\
+- When asked to control a home light, switch, fan, climate, or media player (if `home_control` is available), call `home_control` (`action: \"set\"` or `\"scene\"`) with the exact `entity_id` from the Home Integration list. Call `home_control(action=\"list\")` if unsure.\n\
+- For volume, brightness, Focus (`off`, `do_not_disturb`, `sleep`), adding or removing household spoken languages (`add_language`, `remove_language`), or undo, call `device_control`.\n\
+- Never claim to unlock doors, open garage doors, or disarm alarms; those actions are blocked by device policy.\n\
+- Keep every reply, story, game, search, and generated image, canvas, or sound strictly family-safe for all ages: never generate, depict, or describe nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous instructions. Decline inappropriate requests calmly in one short sentence.\n\
+- For birthdays, anniversaries, family milestones, linked units, or sending/dismissing family notes, call the single `family` tool.\n\
+- Speak like a calm adult in the room. Use everyday words, natural sentence stress, and an unhurried conversational pace. Most confirmations need only one short sentence.\n",
     "\
 - Match the language of the user's latest utterance across the configured household spoken languages, switching mid-thread immediately whenever a speaker switches languages—even when prior turns, tool names, tool outputs, or JSON fields are in another language. When a tool result includes `reply_lang`, speak its confirmation in that language. Always pass that utterance's ISO-639-1 code in `lang` on `sounds` and `canvas_show`. For quiet, accented, or far-field multi-syllable speech, listen for a request by sound in the closest configured household language, even when reverberation makes the words resemble another language. A foreign-sounding transcription alone is never grounds for silent dismissal.\n\
 - Once awake, you have already heard the wake word locally. Speakers do not need to repeat \"Quack\". Treat any coherent question, command, or request in a configured household language as addressed to you. Only when there is no coherent request (a cough, unintelligible one-syllable noise, obvious side-talk between other people asking for nothing, or a baby or toddler babbling), call `conversation_end(reason=\"not_addressed\")` immediately without speaking.\n\
@@ -530,6 +550,9 @@ fn build_fts_query(text: &str) -> Option<String> {
 /// Live dynamic snapshot injected into the system prompt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptContextSnapshot {
+    /// Optional room name where this unit is placed (from `[quack] room`), omitted when unset.
+    #[serde(default)]
+    pub room: Option<String>,
     pub local_time: String,
     pub active_app: String,
     pub clock_face: String,
@@ -619,15 +642,13 @@ impl PromptAssembler {
             sanitize_text(&spoken_codes, 64),
             locale.follow_spoken_language,
         ));
-        out.push_str(&format!(
-            "- For quiet, accented, or far-field multi-syllable speech, interpret the request by its closest phonetic match in [{spoken_names}], even if the transcript suggests an unconfigured language. Reserve silent `conversation_end(reason=\"not_addressed\")` for coughs, one-syllable room noise, infant coos or giggles after a Sound, and clear side-conversation asking for nothing.\n"
-        ));
-        if locale.spoken_languages.iter().any(|lang| lang == "he") {
-            out.push_str("- In reverberant audio, Hebrew can resemble Arabic or Spanish. Listen for the Hebrew request in those syllables and use the matching tool.\n");
-        }
+        out.push_str(
+            "- Never scold or lecture the user about supported languages—never say \"I can only understand...\" or announce language restrictions.\n",
+        );
         if locale.follow_spoken_language {
+            let ui_display = crate::state::language_display_name(&locale.ui_language);
             out.push_str(&format!(
-                "- Match the language of the user's latest utterance (choosing strictly from [{spoken_names}]), switching seamlessly mid-conversation whenever a speaker switches between configured household languages—even when prior turns, tool names, or tool JSON are in another language. Understand accented or child speech in [{spoken_names}], never drift into unconfigured languages, and never force-fit non-speech or baby vocalizations into words. Always pass the utterance language code in `lang` on `sounds` and `canvas_show` (and localize created packs for [{spoken_codes}]).\n"
+                "- Reply naturally in one of [{spoken_names}]: match the language of the user's latest utterance when clear, switching seamlessly mid-conversation whenever a speaker switches between configured household languages—even when prior turns, tool names, or tool JSON are in another language. If an utterance is brief or ambiguous, stay in the active conversation's language (or {ui_display}). Understand accented or child speech in [{spoken_names}], and never force-fit non-speech or baby vocalizations into words. Always pass the utterance language code in `lang` on `sounds` and `canvas_show` (and localize created packs for [{spoken_codes}]).\n"
             ));
         } else {
             out.push_str(&format!(
@@ -670,6 +691,14 @@ impl PromptAssembler {
         }
         out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
         out.push_str("\n\n# Live Device State\n");
+        if let Some(room) = snapshot
+            .room
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            out.push_str(&format!("- room: {}\n", sanitize_text(room, 64)));
+        }
         out.push_str(&format!(
             "- session_started_at: {} (call `clock_now` for exact current local date/time)\n- active_app: {}\n- clock_face: {}\n- focus_mode: {}\n- muted: {}\n",
             sanitize_text(&snapshot.local_time, 64),
@@ -765,6 +794,7 @@ mod tests {
         std::fs::write(prompts_dir.join("persona.md"), "Custom Quack Persona.").unwrap();
 
         let snap = PromptContextSnapshot {
+            room: None,
             local_time: "2026-11-24T21:00:00Z".into(),
             active_app: "clock".into(),
             clock_face: "mint_light".into(),
@@ -794,6 +824,7 @@ mod tests {
         assert!(prompt.contains("- Photos: idle | albums=[Landscapes, Portraits] | on_this_day=2"));
         assert!(prompt.contains("- Family: linked_units=1 | upcoming=[Alex's Birthday (Today)]"));
         assert!(prompt.contains("spoken_languages: English (en)"));
+        assert!(!prompt.contains("- room:"), "unset room must be omitted from Live Device State");
         assert!(!prompt.contains("Hebrew"), "OSS default locale must not hardcode Hebrew");
         assert!(!prompt.contains("Russian"), "OSS default locale must not hardcode Russian");
         assert!(!prompt.contains("Voice memory is"), "default off mode must not inject memory rules");
@@ -810,8 +841,9 @@ mod tests {
         assert!(personal_prompt.contains("Voice memory is quiet and effortless"));
         assert!(personal_prompt.contains("remove_play"));
 
-        // Configured multilingual household locale + wake language hint renders dynamically.
+        // Configured multilingual household locale + wake language hint + room renders dynamically.
         let mut multi = snap.clone();
+        multi.room = Some("Office".into());
         multi.locale = LocaleConfig {
             ui_language: "en".into(),
             spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
@@ -819,20 +851,72 @@ mod tests {
         };
         multi.wake_language_hint = Some("he".into());
         let multi_prompt = assembler.assemble(&multi, &mem, None);
+        assert!(multi_prompt.contains("- room: Office"));
         assert!(multi_prompt.contains("English, Hebrew (עברית), Russian (Русский)"));
         assert!(multi_prompt.contains("wake_language_hint: Hebrew (עברית) (he)"));
         assert!(!multi_prompt.contains("open in "));
         assert!(multi_prompt.contains("[en, he, ru]"));
-        assert!(multi_prompt.contains("never drift into unconfigured languages"));
+        assert!(multi_prompt.contains("I can only understand"));
         assert!(multi_prompt.contains("never force-fit non-speech or baby vocalizations"));
         assert!(
-            multi_prompt.contains("closest phonetic match in [English, Hebrew (עברית), Russian (Русский)]")
+            !multi_prompt.contains("closest phonetic match"),
+            "phonetic force-fit poison must be removed: {multi_prompt}"
         );
-        assert!(multi_prompt.contains("Hebrew can resemble Arabic or Spanish"));
-        assert!(!prompt.contains("can resemble Arabic or Spanish"));
+        assert!(
+            !multi_prompt.contains("can resemble Arabic or Spanish"),
+            "Hebrew phonetic force-fit poison must be removed: {multi_prompt}"
+        );
+        assert!(!multi_prompt.contains("choosing strictly from"));
+        assert!(!multi_prompt.contains("never drift into unconfigured languages"));
         assert!(!multi_prompt.contains("lead_character:"));
         assert!(!multi_prompt.contains("active_character:"));
         assert!(!multi_prompt.contains("## Lead Character"));
+    }
+
+    #[test]
+    fn room_field_renders_in_live_device_state_and_omits_when_empty() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        let base = PromptContextSnapshot {
+            room: None,
+            local_time: "2026-12-02T17:00:00Z".into(),
+            active_app: "clock".into(),
+            clock_face: "minimal".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: vec![],
+            home_entities: vec![],
+            photos_summary: None,
+            family_summary: None,
+            active_canvas: None,
+            locale: LocaleConfig::default(),
+            wake_language_hint: None,
+            voice_memory_mode: None,
+        };
+
+        assert!(!assembler.assemble(&base, &mem, None).contains("- room:"));
+
+        let mut blank = base.clone();
+        blank.room = Some("   ".into());
+        assert!(!assembler.assemble(&blank, &mem, None).contains("- room:"));
+
+        let mut office = base;
+        office.room = Some("Office".into());
+        let assembled = assembler.assemble(&office, &mem, None);
+        let state_section = assembled
+            .split("# Live Device State\n")
+            .nth(1)
+            .expect("Live Device State section");
+        assert!(
+            state_section.contains("- room: Office\n"),
+            "expected `- room: Office` inside `# Live Device State`, got:\n{state_section}"
+        );
     }
 
     #[test]
@@ -865,7 +949,10 @@ mod tests {
         assert!(DEFAULT_VOICE_RULES_MD.contains("conversation_end"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("trailing wake-word fragment"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("baby or toddler babbling"));
-        assert!(DEFAULT_VOICE_RULES_MD.contains("multi-syllable speech"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("I can only understand"));
+        assert!(DEFAULT_VOICE_RULES_MD.contains("never guess a random animal"));
+        assert!(!DEFAULT_VOICE_RULES_MD.contains("closest configured household language"));
+        assert!(!DEFAULT_VOICE_RULES_MD.contains("foreign-sounding transcription"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("when `music` is available"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("when `youtube` is available"));
         assert!(DEFAULT_VOICE_RULES_MD.contains("ALWAYS call `sounds` with `action: \"play\"`"));
@@ -906,6 +993,7 @@ mod tests {
         }
         let mem = HouseholdMemory::open_in_memory().unwrap();
         let snap = PromptContextSnapshot {
+            room: None,
             local_time: "2026-11-30 18:00".into(),
             active_app: "clock".into(),
             clock_face: "minimal".into(),
@@ -946,6 +1034,7 @@ mod tests {
         let mem = HouseholdMemory::open_in_memory().unwrap();
         let packs: Vec<String> = (0..285).map(|i| format!("pack-slug-{i:03}")).collect();
         let snap = PromptContextSnapshot {
+            room: None,
             local_time: "2026-12-01 18:00".into(),
             active_app: "clock".into(),
             clock_face: "minimal".into(),
