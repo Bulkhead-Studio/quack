@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::cpu::thread_cpu_seconds;
 use crate::ffi;
 use crate::rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, RustpotterSpotter, RustpotterSpotterConfig, WakewordRef,
+    RPW_DEFAULT_MFCC_SIZE, RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR, RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
+    RustpotterSpotter, RustpotterSpotterConfig, WakewordRef,
 };
 use crate::window::{Rules, SlidingWindow};
 use crate::{DetectorConfig, Error, FEATURES, Model, SAMPLE_RATE, Stats};
@@ -505,7 +506,7 @@ impl RustpotterGroup {
         let mut by_dim: BTreeMap<u16, Vec<(WakeModelMeta, Vec<WakewordRef>, WakeSensitivityLevel)>> =
             BTreeMap::new();
         for spec in slots {
-            let legacy_sidecar_version = spec
+            let sidecar = spec
                 .meta
                 .path
                 .file_name()
@@ -517,10 +518,20 @@ impl RustpotterGroup {
                         .and_then(|raw| {
                             serde_json::from_str::<crate::enroll::QuackWakeSidecar>(&raw).ok()
                         })
-                        .map(|sc| sc.version)
                 })
-                .flatten()
+                .flatten();
+            let legacy_sidecar_version = sidecar
+                .as_ref()
+                .map(|sc| sc.version)
                 .filter(|&v| v < crate::enroll::QUACK_WAKE_SIDECAR_VERSION);
+            let sidecar_th = sidecar
+                .as_ref()
+                .map(|sc| sc.calibrated_threshold)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let sidecar_avg_th = sidecar
+                .as_ref()
+                .map(|sc| sc.calibrated_avg_threshold)
+                .filter(|v| v.is_finite() && *v > 0.0);
             let paths = if spec.meta.cluster_paths.is_empty() {
                 vec![spec.meta.path.clone()]
             } else {
@@ -536,13 +547,49 @@ impl RustpotterGroup {
                         } else if let Some(legacy_ver) = legacy_sidecar_version {
                             let neg = neg_pcm
                                 .get_or_insert_with(crate::enroll::synthetic_kitchen_negative_pcm);
-                            let (th, avg_th, pos_med, peak_neg) =
+                            let (cal_th, cal_avg, pos_med, peak_neg) =
                                 crate::rustpotter_ref::calibrate_cluster_thresholds(&rpw, neg);
+                            // Never auto-downgrade a sidecar's existing threshold below the
+                            // speech-safe floor (`0.52`), and preserve sane existing sidecar
+                            // thresholds (`0.52..=0.62`) instead of pulling them down with
+                            // synthetic negatives.
+                            let existing_th = sidecar_th.or(rpw.threshold);
+                            let th = match existing_th {
+                                Some(ex) if (RPW_SPEECH_SAFE_THRESHOLD_FLOOR..=0.62).contains(&ex) => {
+                                    ex.max(cal_th)
+                                }
+                                _ => cal_th.max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR),
+                            };
+                            let existing_avg = sidecar_avg_th.or(rpw.avg_threshold);
+                            let avg_th = match existing_avg {
+                                Some(ex)
+                                    if (RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR..=0.48)
+                                        .contains(&ex) =>
+                                {
+                                    ex.max(cal_avg)
+                                }
+                                _ => cal_avg.max(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR),
+                            };
                             log::info!(
-                                "wake_slot_recalibrated: {} ({}) legacy v{legacy_ver} -> th={th:.3} avg_th={avg_th:.3} (pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
+                                "wake_slot_recalibrated: {} ({}) legacy v{legacy_ver} -> th={th:.3} avg_th={avg_th:.3} (existing={existing_th:?}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})",
                                 spec.meta.id,
                                 p.display()
                             );
+                            rpw.threshold = Some(th);
+                            rpw.avg_threshold = Some(avg_th);
+                        } else {
+                            // Harden any previously saved v3 or bare `.rpw` cluster whose
+                            // calibrated threshold fell below the speech-safe floor (`0.52`).
+                            let th = rpw
+                                .threshold
+                                .or(sidecar_th)
+                                .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR)
+                                .max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR);
+                            let avg_th = rpw
+                                .avg_threshold
+                                .or(sidecar_avg_th)
+                                .unwrap_or(0.42)
+                                .max(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR);
                             rpw.threshold = Some(th);
                             rpw.avg_threshold = Some(avg_th);
                         }
@@ -579,8 +626,11 @@ impl RustpotterGroup {
             for (meta, clusters, s) in entries {
                 sens = s;
                 let n_clusters = clusters.len();
-                let first_th = clusters.first().and_then(|c| c.threshold).unwrap_or(0.46);
-                let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.36);
+                let first_th = clusters
+                    .first()
+                    .and_then(|c| c.threshold)
+                    .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR);
+                let first_avg = clusters.first().and_then(|c| c.avg_threshold).unwrap_or(0.42);
                 if let Err(e) = spotter.add_slot(clusters) {
                     log::warn!(
                         "wake_slot_load_error: skipping rustpotter slot {}: {e}",
@@ -925,17 +975,21 @@ pub fn inspect_mww_manifest(path: &Path, read_only: bool) -> Option<WakeModelMet
         .unwrap_or(&id)
         .trim()
         .to_string();
-    let language_hint = v
-        .get("trained_languages")
-        .and_then(|l| l.as_array())
-        .and_then(|arr| {
-            if arr.len() == 1 {
-                arr[0].as_str().map(|s| s.trim().to_ascii_lowercase())
-            } else {
-                None
-            }
-        })
-        .filter(|s| !s.is_empty());
+    let language_hint = if id == "hey_quack" {
+        // `"Hey Quack"` is a universal multilingual proper brand wake phrase.
+        None
+    } else {
+        v.get("trained_languages")
+            .and_then(|l| l.as_array())
+            .and_then(|arr| {
+                if arr.len() == 1 {
+                    arr[0].as_str().map(|s| s.trim().to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty())
+    };
     Some(WakeModelMeta {
         id,
         phrase,
@@ -1115,8 +1169,8 @@ mod tests {
         let mut group = RustpotterGroup::new(&[spec]).unwrap();
         assert_eq!(group.slot_count(), 1);
 
-        // Replay the phrase and verify the emitted detection carries the recalibrated threshold
-        // (<= 0.48 instead of legacy 0.538).
+        // Replay the phrase and verify the emitted detection NEVER downgrades the legacy
+        // v2 `0.538` sidecar below `0.52` (in fact preserves `>= 0.538`).
         let mut stream = vec![0i16; 16_000];
         stream.extend_from_slice(&make_take(241.0, 922.0, 825));
         stream.extend(std::iter::repeat_n(0i16, 24_000));
@@ -1129,11 +1183,61 @@ mod tests {
             }
             at += chunk.len() as u64;
         }
-        let det = hit.expect("legacy v2 sidecar must detect after auto-recalibration");
+        let det = hit.expect("legacy v2 sidecar must detect without downgrading below 0.52");
         assert!(
-            det.threshold <= 0.48,
-            "legacy v2 sidecar must auto-recalibrate below 0.48 on load (got {:.3})",
+            det.threshold >= 0.538 - 1e-4,
+            "legacy v2 sidecar (0.538) must NEVER auto-downgrade below 0.538/0.52 (got {:.3})",
             det.threshold
+        );
+
+        // Also verify an under-calibrated v3 sidecar (`0.458`, which caused kitchen chatter FPs)
+        // is automatically hardened to `>= 0.52` on load.
+        let low_sidecar = QuackWakeSidecar {
+            version: crate::enroll::QUACK_WAKE_SIDECAR_VERSION,
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: WakeEngineKind::Rustpotter,
+            language_hint: Some("en".into()),
+            clusters: vec!["hey_quack.rpw".into()],
+            calibrated_threshold: 0.458,
+            calibrated_avg_threshold: 0.35,
+            created_unix: 1_700_000_000,
+        };
+        let low_rpw = WakewordRef::build_from_pcm_takes(
+            "hey_quack".into(),
+            &[&t1, &t2, &t3, &t4],
+            Some(0.458),
+            Some(0.35),
+            RPW_DEFAULT_MFCC_SIZE,
+        )
+        .unwrap();
+        low_rpw.save_to_file(&rpw_path).unwrap();
+        std::fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&low_sidecar).unwrap(),
+        )
+        .unwrap();
+        let low_meta = inspect_rustpotter_entry(&sidecar_path, true, false).unwrap();
+        assert_eq!(low_meta.language_hint, None, "hey_quack must be multilingual (language_hint=None)");
+        let mut low_group = RustpotterGroup::new(&[WakeSlotSpec {
+            meta: low_meta,
+            detector_cfg: DetectorConfig::default(),
+            sensitivity: WakeSensitivityLevel::Normal,
+        }])
+        .unwrap();
+        let mut low_at = 0u64;
+        let low_det = stream
+            .chunks(320)
+            .find_map(|c| {
+                let d = low_group.feed(c, low_at).unwrap();
+                low_at += c.len() as u64;
+                d
+            })
+            .expect("hardened v3 sidecar must still detect clean wake");
+        assert!(
+            low_det.threshold >= RPW_SPEECH_SAFE_THRESHOLD_FLOOR - 1e-4,
+            "under-calibrated 0.458 sidecar must be hardened to >= 0.52 (got {:.3})",
+            low_det.threshold
         );
 
         // Zero false positives on synthetic kitchen negative clip.
@@ -1262,5 +1366,190 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_hey_quack_and_snooze_mww_models_load_within_arena_and_pass_eval() {
+        use crate::enroll::synthetic_kitchen_negative_pcm;
+
+        let root = fixture_root();
+        let hey_quack_manifest = root.join("../../wakewords/hey_quack.json");
+        let snooze_manifest = root.join("../../characters/alfred/quickword/snooze.json");
+        assert!(
+            hey_quack_manifest.is_file(),
+            "missing built-in hey_quack manifest: {}",
+            hey_quack_manifest.display()
+        );
+        assert!(
+            snooze_manifest.is_file(),
+            "missing built-in snooze manifest: {}",
+            snooze_manifest.display()
+        );
+
+        let hq_model = Model::load(&hey_quack_manifest).expect("load hey_quack.tflite");
+        let sn_model = Model::load(&snooze_manifest).expect("load snooze.tflite");
+        assert!(
+            hq_model.bytes.len() <= 61_440,
+            "hey_quack.tflite exceeds 60 KiB: {} B",
+            hq_model.bytes.len()
+        );
+        assert!(
+            sn_model.bytes.len() <= 61_440,
+            "snooze.tflite exceeds 60 KiB: {} B",
+            sn_model.bytes.len()
+        );
+
+        let hq_meta = inspect_mww_manifest(&hey_quack_manifest, true).expect("inspect hey_quack");
+        let sn_meta = inspect_mww_manifest(&snooze_manifest, true).expect("inspect snooze");
+        assert_eq!(hq_meta.id, "hey_quack");
+        assert_eq!(hq_meta.language_hint, None, "hey_quack must be multilingual (language_hint=None)");
+        assert_eq!(sn_meta.id, "snooze");
+
+        let specs = vec![
+            WakeSlotSpec {
+                meta: hq_meta.clone(),
+                detector_cfg: DetectorConfig::default(),
+                sensitivity: WakeSensitivityLevel::Normal,
+            },
+            WakeSlotSpec {
+                meta: sn_meta.clone(),
+                detector_cfg: DetectorConfig::default(),
+                sensitivity: WakeSensitivityLevel::Normal,
+            },
+        ];
+        let mut group = MicroWakeWordGroup::new(&specs).expect("build MicroWakeWordGroup");
+        assert_eq!(group.slot_count(), 2);
+        for (id, arena_used, arena_size, stride) in group.slot_arenas() {
+            eprintln!(
+                "builtin MWW slot {id}: arena_used={arena_used} B (alloc={arena_size} B), stride={stride}"
+            );
+            assert!(
+                arena_used <= 32_768,
+                "slot {id} exceeded 32 KiB TFLM tensor arena budget: {arena_used} B"
+            );
+        }
+
+        // Zero false triggers on 10s silence, 10s synthetic kitchen negatives, and repo fixtures.
+        let silence = vec![0i16; SAMPLE_RATE as usize * 10];
+        let mut at = 0u64;
+        for c in silence.chunks(320) {
+            let det = group.feed(c, at).unwrap();
+            assert!(det.is_none(), "false detection on silence: {det:?}");
+            at += c.len() as u64;
+        }
+        group.reset();
+        let kitchen = synthetic_kitchen_negative_pcm();
+        at = 0;
+        for c in kitchen.chunks(320) {
+            let det = group.feed(c, at).unwrap();
+            assert!(det.is_none(), "false detection on synthetic kitchen audio: {det:?}");
+            at += c.len() as u64;
+        }
+        for neg_name in ["fuori1.wav", "fuori2.wav", "fuori3.wav", "ora.wav"] {
+            let p = root.join("fixtures/negatives").join(neg_name);
+            if !p.is_file() {
+                continue;
+            }
+            group.reset();
+            let mut stream = vec![0i16; SAMPLE_RATE as usize];
+            stream.extend_from_slice(&wav::read_16k(&p, Some(0)).unwrap());
+            stream.extend(std::iter::repeat_n(0i16, SAMPLE_RATE as usize));
+            at = 0;
+            for c in stream.chunks(320) {
+                let det = group.feed(c, at).unwrap();
+                assert!(det.is_none(), "false detection on fixture {neg_name}: {det:?}");
+                at += c.len() as u64;
+            }
+        }
+
+        // Optional full held-out multi-accent + multi-minute negative suite via QUACK_MWW_EVAL_DIR
+        // (contains `heldout_eval_hey_quack/{positives,negatives}` and `heldout_eval_snooze/...`).
+        if let Ok(eval_root) = std::env::var("QUACK_MWW_EVAL_DIR") {
+            let eval_base = PathBuf::from(eval_root);
+            for (target, meta) in [("hey_quack", hq_meta), ("snooze", sn_meta)] {
+                let target_dir = eval_base.join(format!("heldout_eval_{target}"));
+                let pos_dir = target_dir.join("positives");
+                let neg_dir = target_dir.join("negatives");
+                if !pos_dir.is_dir() || !neg_dir.is_dir() {
+                    continue;
+                }
+                let mut slot_group = MicroWakeWordGroup::new(&[WakeSlotSpec {
+                    meta,
+                    detector_cfg: DetectorConfig::default(),
+                    sensitivity: WakeSensitivityLevel::Normal,
+                }])
+                .unwrap();
+
+                let mut pos_files: Vec<PathBuf> = std::fs::read_dir(&pos_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wav"))
+                    .collect();
+                pos_files.sort();
+                let mut hits = 0usize;
+                let mut misses = Vec::new();
+                for pf in &pos_files {
+                    slot_group.reset();
+                    let samples = wav::read_16k(pf, Some(0)).unwrap();
+                    let mut offset = 0u64;
+                    let mut detected = false;
+                    for c in samples.chunks(320) {
+                        if slot_group.feed(c, offset).unwrap().is_some() {
+                            detected = true;
+                            break;
+                        }
+                        offset += c.len() as u64;
+                    }
+                    if detected {
+                        hits += 1;
+                    } else {
+                        misses.push(pf.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+                let recall_pct = (hits as f64) * 100.0 / (pos_files.len().max(1) as f64);
+
+                let mut neg_files: Vec<PathBuf> = std::fs::read_dir(&neg_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wav"))
+                    .collect();
+                neg_files.sort();
+                let mut false_accepts = 0usize;
+                let mut neg_total_s = 0.0f64;
+                for nf in &neg_files {
+                    slot_group.reset();
+                    let samples = wav::read_16k(nf, Some(0)).unwrap();
+                    neg_total_s += samples.len() as f64 / SAMPLE_RATE as f64;
+                    let mut offset = 0u64;
+                    for c in samples.chunks(320) {
+                        if let Some(fp) = slot_group.feed(c, offset).unwrap() {
+                            false_accepts += 1;
+                            eprintln!(
+                                "FALSE ACCEPT [{target}] in {} at {:.2}s (score={:.3} >= {:.3})",
+                                nf.file_name().unwrap().to_string_lossy(),
+                                fp.at.as_secs_f64(),
+                                fp.score,
+                                fp.threshold
+                            );
+                        }
+                        offset += c.len() as u64;
+                    }
+                }
+                eprintln!(
+                    "MWW C++ TFLM EVAL [{target}]: held-out recall = {hits}/{} ({recall_pct:.1}%), \
+                     hard-negative false accepts = {false_accepts} across {neg_total_s:.1}s ({} streams), misses={misses:?}",
+                    pos_files.len(),
+                    neg_files.len()
+                );
+                assert!(
+                    recall_pct >= 95.0,
+                    "[{target}] held-out multi-accent recall {recall_pct:.1}% < 95.0% (misses={misses:?})"
+                );
+                assert_eq!(
+                    false_accepts, 0,
+                    "[{target}] expected 0 false accepts across {neg_total_s:.1}s hard-negative suite, got {false_accepts}"
+                );
+            }
+        }
     }
 }

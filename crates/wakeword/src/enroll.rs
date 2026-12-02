@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::SAMPLE_RATE;
 use crate::engine::{WakeEngineKind, WakeModelMeta};
 use crate::rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, WakewordRef, calibrate_cluster_thresholds, score_take_consistency,
+    RPW_DEFAULT_MFCC_SIZE, RPW_SPEECH_SAFE_THRESHOLD_FLOOR, WakewordRef,
+    calibrate_cluster_thresholds, score_take_consistency,
 };
 
 /// Required takes per speaker voice cluster (sweet spot of Rustpotter's 3..=8 range).
@@ -466,8 +467,11 @@ pub fn save_enrolled_wakeword(
                 .map(|l| normalize_iso_lang(&l))
                 .filter(|l| !l.is_empty()),
             clusters: Vec::new(),
-            calibrated_threshold: cluster.threshold.unwrap_or(0.46),
-            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.36),
+            calibrated_threshold: cluster
+                .threshold
+                .unwrap_or(RPW_SPEECH_SAFE_THRESHOLD_FLOOR)
+                .max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR),
+            calibrated_avg_threshold: cluster.avg_threshold.unwrap_or(0.42).max(0.38),
             created_unix: now_unix,
         };
         (sc, format!("{id}.rpw"))
@@ -525,14 +529,21 @@ pub fn inspect_rustpotter_entry(path: &Path, user_recorded: bool, read_only: boo
         if cluster_paths.is_empty() {
             return None;
         }
+        let id = sc.id.to_ascii_lowercase();
+        // `"Hey Quack"` is a universal multilingual brand wake phrase; never lock it to one language.
+        let language_hint = if id == "hey_quack" {
+            None
+        } else {
+            sc.language_hint
+        };
         return Some(WakeModelMeta {
-            id: sc.id.to_ascii_lowercase(),
+            id,
             phrase: sc.phrase,
             engine: WakeEngineKind::Rustpotter,
             path: path.to_path_buf(),
             voice_clusters: cluster_paths.len() as u8,
             cluster_paths,
-            language_hint: sc.language_hint,
+            language_hint,
             user_recorded,
             read_only,
         });
@@ -561,6 +572,18 @@ pub fn inspect_rustpotter_entry(path: &Path, user_recorded: bool, read_only: boo
         });
     }
     None
+}
+
+/// Returns the managed sidecar schema version when `path` is a `.quack-wake.json` sidecar, or
+/// `None` for bare `.rpw` drop-ins or unreadable files.
+pub fn rustpotter_sidecar_version(path: &Path) -> Option<u32> {
+    let fname = path.file_name()?.to_str()?;
+    if !fname.ends_with(".quack-wake.json") {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let sc: QuackWakeSidecar = serde_json::from_str(&raw).ok()?;
+    Some(sc.version)
 }
 
 /// Deletes a user-recorded wake word (`.quack-wake.json` + all cluster `.rpw` files) inside

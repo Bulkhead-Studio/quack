@@ -29,6 +29,11 @@ const PRE_EMPHASIS: f32 = 0.97;
 pub const RPW_DEFAULT_BAND_SIZE: u16 = 5;
 /// Default cosine-DTW sigmoid midpoint matching Rustpotter v3.
 pub const RPW_DEFAULT_SCORE_REF: f32 = 0.22;
+/// Minimum speech-safe DTW similarity threshold floor: live kitchen chatter scores up to
+/// `0.464..0.515`, whereas real household wakes score `>= 0.532`.
+pub const RPW_SPEECH_SAFE_THRESHOLD_FLOOR: f32 = 0.52;
+/// Minimum speech-safe centroid average-template threshold floor.
+pub const RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR: f32 = 0.38;
 /// Noise floor below which gain normalizer will not boost (-50 dBFS ≈ 0.00316).
 const GAIN_SILENCE_FLOOR_RMS: f32 = 0.00316;
 
@@ -759,12 +764,16 @@ impl CompiledCluster {
             return ClusterScoreDetail::Below;
         }
         let unified = aggregate_scores(score_buf, score_mode);
+        // Tightened centroid blend: allow at most 18% centroid weight (down from 55%) and enforce
+        // a strict `unified_floor >= 0.495` (within 0.025 of `th`) so strong far-field centroid
+        // agreement (`avg_score > 0.60`, `unified ~ 0.50..0.52`) still detects while weak `0.42..0.49`
+        // conversational DTW matches can never be inflated over threshold.
         let effective = if self.avg.is_some() && avg_th > 0.0 && avg_score >= avg_th {
-            unified.max(0.55 * avg_score + 0.45 * unified)
+            unified.max(0.18 * avg_score + 0.82 * unified)
         } else {
             unified
         };
-        let unified_floor = (th - 0.035).max(0.38).min(th);
+        let unified_floor = (th - 0.025).max(0.495).min(th);
         if avg_score >= avg_th && effective >= th && unified >= unified_floor {
             ClusterScoreDetail::Hit {
                 score: effective,
@@ -849,8 +858,8 @@ impl Default for RustpotterSpotterConfig {
     fn default() -> Self {
         Self {
             mfcc_size: RPW_DEFAULT_MFCC_SIZE,
-            threshold: 0.46,
-            avg_threshold: 0.36,
+            threshold: RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
+            avg_threshold: 0.42,
             min_scores: 5,
             eager: false,
             score_mode: ScoreMode::P75,
@@ -1518,7 +1527,7 @@ pub fn calibrate_against_negatives(
                     &mut score_buf,
                 ) {
                     let effective = if cluster.avg.is_some() {
-                        unified.max(0.55 * avg_score + 0.45 * unified)
+                        unified.max(0.18 * avg_score + 0.82 * unified)
                     } else {
                         unified
                     };
@@ -1528,13 +1537,19 @@ pub fn calibrate_against_negatives(
             }
         }
     }
-    let calibrated_th = base_threshold.max((peak_neg + 0.11).min(0.58));
-    let calibrated_avg = base_avg_threshold.max((peak_neg + 0.07).clamp(0.32, 0.43));
+    let calibrated_th = base_threshold
+        .max((peak_neg + 0.11).clamp(RPW_SPEECH_SAFE_THRESHOLD_FLOOR, 0.62))
+        .max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR);
+    let calibrated_avg = base_avg_threshold
+        .max((peak_neg + 0.07).clamp(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR, 0.48))
+        .max(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR);
     (calibrated_th, calibrated_avg, peak_neg)
 }
 
 /// Calibrates `(threshold, avg_threshold, pos_median, peak_neg)` jointly from negative
-/// separation and far-field attenuation margin (never over-tightening clean close-mic takes).
+/// separation and far-field attenuation margin while enforcing [`RPW_SPEECH_SAFE_THRESHOLD_FLOOR`]
+/// (`>= 0.52`) so synthetic negatives can never drop a cluster into conversational false-accept
+/// territory (`0.464..0.515`).
 pub fn calibrate_cluster_thresholds(
     rpw: &WakewordRef,
     negative_pcm: &[i16],
@@ -1547,20 +1562,23 @@ pub fn calibrate_cluster_thresholds(
     let (_, _, peak_neg) = calibrate_against_negatives(rpw, negative_pcm, 0.0, 0.0);
     let mut pos_scores = leave_one_out_positive_scores(rpw, score_mode);
     let (pos_med, pos_min) = if pos_scores.is_empty() {
-        (0.55, 0.52)
+        (0.58, 0.54)
     } else {
         pos_scores.sort_by(|a, b| a.total_cmp(b));
         let med = percentile_sorted(&pos_scores, 50.0);
         let min = pos_scores[0];
         (med, min)
     };
-    let safe_floor = (peak_neg + 0.11).clamp(0.41, 0.52);
-    let pos_farfield_target = (pos_min * 0.74).min(pos_med * 0.74).clamp(0.42, 0.465);
-    let base_threshold = safe_floor.max(pos_farfield_target).min(0.50);
-    // Clean close-mic takes never push threshold above 0.50; only genuinely high negative
-    // similarity (`peak_neg + 0.11 > 0.50`) raises threshold further, capped at 0.58.
-    let threshold = base_threshold.max((peak_neg + 0.11).min(0.58));
-    let avg_threshold = (threshold - 0.08).max(peak_neg + 0.07).clamp(0.32, 0.43);
+    let safe_floor = (peak_neg + 0.11).clamp(RPW_SPEECH_SAFE_THRESHOLD_FLOOR, 0.62);
+    let pos_farfield_target = (pos_min * 0.78)
+        .min(pos_med * 0.78)
+        .clamp(RPW_SPEECH_SAFE_THRESHOLD_FLOOR, 0.55);
+    let threshold = safe_floor
+        .max(pos_farfield_target)
+        .clamp(RPW_SPEECH_SAFE_THRESHOLD_FLOOR, 0.62);
+    let avg_threshold = (threshold - 0.08)
+        .max(peak_neg + 0.07)
+        .clamp(RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR, 0.48);
     (threshold, avg_threshold, pos_med, peak_neg)
 }
 
@@ -1709,10 +1727,14 @@ mod tests {
             "LOO positive median must reflect real take agreement (got {pos_med})"
         );
         assert!(
-            th >= (peak_neg + 0.08).clamp(0.42, 0.68) - 1e-5,
+            th >= RPW_SPEECH_SAFE_THRESHOLD_FLOOR - 1e-5,
+            "threshold {th} must enforce speech-safe floor >= 0.52 (peak_neg={peak_neg})"
+        );
+        assert!(
+            th >= (peak_neg + 0.08).clamp(RPW_SPEECH_SAFE_THRESHOLD_FLOOR, 0.68) - 1e-5,
             "threshold {th} must stay >= peak_neg+0.08 (peak_neg={peak_neg})"
         );
-        assert!(avg_th >= 0.28 && avg_th <= 0.45, "avg_th={avg_th}");
+        assert!(avg_th >= 0.38 && avg_th <= 0.48, "avg_th={avg_th}");
 
         // Default config (min_scores=4, right-aligned window, RMS+Easy VAD) must detect
         // even with mixed take durations (720 ms vs 880 ms).
@@ -1847,12 +1869,12 @@ mod tests {
         let (th, avg_th, pos_med, peak_neg) = calibrate_cluster_thresholds(&rpw, &neg);
         assert!(pos_med > 0.62, "expected clean close-mic pos_med > 0.62, got {pos_med}");
         assert!(
-            th <= 0.48,
-            "clean close-mic takes must NOT over-tighten threshold above 0.48 (got th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})"
+            (RPW_SPEECH_SAFE_THRESHOLD_FLOOR..=0.56).contains(&th),
+            "clean close-mic takes must stay within speech-safe 0.52..=0.56 (got th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})"
         );
         assert!(
-            (0.32..=0.43).contains(&avg_th),
-            "expected calibrated avg_th in 0.32..=0.43, got {avg_th:.3}"
+            (RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR..=0.48).contains(&avg_th),
+            "expected calibrated avg_th in 0.38..=0.48, got {avg_th:.3}"
         );
 
         rpw.threshold = Some(th);
@@ -1907,8 +1929,8 @@ mod tests {
         let (rpw, th, pos_med, peak_neg) =
             crate::enroll::build_calibrated_cluster("okay_nabu", &slices).unwrap();
         assert!(
-            th <= 0.50,
-            "real speech calibration should stay far-field friendly (th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})"
+            (RPW_SPEECH_SAFE_THRESHOLD_FLOOR..=0.56).contains(&th),
+            "real speech calibration must enforce speech-safe 0.52..=0.56 (th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3})"
         );
 
         let mut spotter = RustpotterSpotter::new(RustpotterSpotterConfig::default());
@@ -1922,8 +1944,13 @@ mod tests {
         stream.extend(std::iter::repeat_n(0i16, 24_000));
         let hit = stream
             .chunks(320)
-            .find_map(|c| spotter.feed_i16(c))
-            .expect("held-out far-field real speech utterance must detect");
+            .find_map(|c| spotter.feed_i16(c));
+        let near = spotter.take_near();
+        let hit = hit.unwrap_or_else(|| {
+            panic!(
+                "held-out far-field real speech utterance must detect (th={th:.3}, pos_med={pos_med:.3}, peak_neg={peak_neg:.3}, near={near:?})"
+            )
+        });
         assert!(hit.score >= hit.threshold);
 
         // Zero false positives across synthetic kitchen negative clip and real speech negatives.
@@ -1948,10 +1975,10 @@ mod tests {
     }
 
     #[test]
-    fn centroid_boost_promotes_far_field_agreement_but_enforces_unified_floor() {
-        // Construct a minimal synthetic cluster where `avg` matches the probe cleanly (high
-        // `avg_score`) while individual takes sit slightly below `th` (mirroring real kitchen
-        // telemetry: unified=0.472, avg=0.489 vs th=0.48).
+    fn centroid_does_not_inflate_weak_unified_matches_over_threshold() {
+        // Construct a synthetic cluster where smoothed `avg` scores high (`> 0.70`) while
+        // individual takes (`unified`) sit below `th` — mirroring kitchen chatter where
+        // `0.55*avg + 0.45*unified` previously boosted weak `0.42..0.48` matches over threshold.
         let dim = 16usize;
         let frames = 24usize;
         let make_pattern = |phase_shift: f32| -> Vec<Vec<f32>> {
@@ -1967,8 +1994,6 @@ mod tests {
         };
         let avg = make_pattern(0.0);
         let probe = make_pattern(0.08);
-        // Mix `avg` with an orthogonal feature pattern so individual takes score near ~0.45..0.55
-        // while `avg` stays strongly aligned with `probe` (> 0.70).
         let mut shifted_take: Vec<Vec<f32>> = (0..frames)
             .map(|t| {
                 (0..dim)
@@ -1991,7 +2016,7 @@ mod tests {
             avg_features: Some(avg),
             samples_features,
             threshold: None,
-            avg_threshold: Some(0.36),
+            avg_threshold: Some(0.42),
             rms_level: 0.1,
             mfcc_size: dim as u16,
         };
@@ -2014,18 +2039,36 @@ mod tests {
             avg_score > unified + 0.05,
             "expected centroid avg_score ({avg_score:.3}) > unified ({unified:.3})"
         );
-        let blended = 0.55 * avg_score + 0.45 * unified;
 
-        // Case 1: `th` sits above `unified` by 0.02 (< 0.035) and below `blended` -> Hit!
-        let th_hit = (unified + 0.02).min(blended - 0.005);
-        assert!(th_hit > unified && th_hit < blended);
-        let mut c_hit = cluster;
-        c_hit.threshold = Some(th_hit);
-        match c_hit.score_detail(
+        // Case 1: `th` sits > 0.025 above `unified` (or `unified < 0.495`) -> MUST NOT hit even
+        // when `avg_score` is high!
+        let mut c = cluster;
+        c.threshold = Some((unified + 0.03).max(RPW_SPEECH_SAFE_THRESHOLD_FLOOR).min(0.90));
+        let detail = c.score_detail(
             &ring,
             dim,
-            0.36,
-            0.46,
+            0.42,
+            RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
+            0.0,
+            RPW_DEFAULT_BAND_SIZE,
+            RPW_DEFAULT_SCORE_REF,
+            ScoreMode::P75,
+            &mut scratch,
+            &mut buf,
+        );
+        assert!(
+            !matches!(detail, ClusterScoreDetail::Hit { .. }),
+            "high avg_score ({avg_score:.3}) must NEVER boost weak unified ({unified:.3}) > 0.025 below th into a Hit"
+        );
+
+        // Case 2: `unified >= th` and `avg_score >= avg_th` -> clean Hit reporting tightened effective score.
+        let expected_effective = unified.max(0.18 * avg_score + 0.82 * unified);
+        c.threshold = Some((unified - 0.01).max(0.25));
+        match c.score_detail(
+            &ring,
+            dim,
+            0.42,
+            RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
             0.0,
             RPW_DEFAULT_BAND_SIZE,
             RPW_DEFAULT_SCORE_REF,
@@ -2034,31 +2077,12 @@ mod tests {
             &mut buf,
         ) {
             ClusterScoreDetail::Hit { score, .. } => {
-                assert!((score - blended).abs() < 1e-4, "score={score} blended={blended}");
+                assert!(
+                    (score - expected_effective).abs() < 1e-5,
+                    "score={score} expected={expected_effective}"
+                );
             }
-            _ => panic!("expected centroid-boosted Hit when unified within 0.035 of th"),
-        }
-
-        // Case 2: `th` sits > 0.035 above `unified` -> MUST NOT hit even when blended >= th!
-        let th_reject = (unified + 0.05).min(blended - 0.002);
-        if th_reject > unified + 0.036 && th_reject < blended {
-            c_hit.threshold = Some(th_reject);
-            let detail = c_hit.score_detail(
-                &ring,
-                dim,
-                0.36,
-                0.46,
-                0.0,
-                RPW_DEFAULT_BAND_SIZE,
-                RPW_DEFAULT_SCORE_REF,
-                ScoreMode::P75,
-                &mut scratch,
-                &mut buf,
-            );
-            assert!(
-                !matches!(detail, ClusterScoreDetail::Hit { .. }),
-                "unified below th - 0.035 must not be boosted into a Hit"
-            );
+            _ => panic!("expected Hit when unified >= th and avg_score >= avg_th"),
         }
     }
 }

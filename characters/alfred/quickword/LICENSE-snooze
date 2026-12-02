@@ -1,0 +1,10 @@
+SPDX-License-Identifier: CC0-1.0
+SPDX-FileCopyrightText: 2026 Guy Dahan
+
+The built-in `snooze.tflite` neural microWakeWord v2 quick-phrase model and
+its `snooze.json` manifest are dedicated to the public domain under CC0-1.0
+(https://creativecommons.org/publicdomain/zero/1.0/).
+
+Trained from synthetic multi-accent speech and synthetic room/alarm-bell
+augmentations via `tools/train_mww_wakeword.py` with zero personal or
+household audio recordings.
