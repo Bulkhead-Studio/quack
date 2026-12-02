@@ -361,7 +361,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End turn: 'done' on goodbye, or 'not_addressed' to stay silent on side-talk/baby coos/false wake.")
+            .with_description("End turn: 'done' on goodbye, or 'not_addressed' ALONE (never with other tools/speech) to stay silent on baby coos/noise/side-talk.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -1153,7 +1153,7 @@ mod tests {
         let rt = build_full_test_runtime(dir.path());
         rt.ctx.set_locale(crate::state::LocaleConfig {
             ui_language: "en".into(),
-            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into(), "ar".into()],
             follow_spoken_language: true,
         });
         let defs = voice_facade_tool_definitions(&rt);
@@ -1164,7 +1164,7 @@ mod tests {
             "consented multilingual household sent {bytes} schema bytes"
         );
         eprintln!(
-            "VoiceFacade schema_bytes (full HA+media+voice_memory+3 langs): {bytes} / {MAX_FACADE_SCHEMA_BYTES}"
+            "VoiceFacade schema_bytes (full HA+media+voice_memory+4 langs): {bytes} / {MAX_FACADE_SCHEMA_BYTES}"
         );
     }
 

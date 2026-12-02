@@ -87,7 +87,7 @@ DEFAULT_CORPUS_DIR = DEFAULT_CACHE_ROOT / "corpus"
 DEFAULT_JUDGE_CACHE_DIR = DEFAULT_CACHE_ROOT / "judge-cache"
 DEFAULT_SOUND_PACKS_DIR = Path.home() / ".local" / "share" / "quack" / "sound-packs-v2.5"
 
-RUBRIC_VERSION = "quack-c1-v1"
+RUBRIC_VERSION = "quack-c1-v2"
 PAIRWISE_RUBRIC_VERSION = "quack-c1-pw-v1"
 CORPUS_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000
@@ -2061,7 +2061,9 @@ def judge_turn_audio(
         f"- Actual tools called by assistant: {tool_names}\n"
         f"- DSP facts: duration_ms={dsp['duration_ms']}, rms_dbfs={dsp['rms_dbfs']}, "
         f"clipped_samples={dsp['clipped_samples']}, trailing_truncation_suspect={dsp['trailing_truncation_suspect']}\n\n"
-        "Scoring rubric (1.0 = unusable/bad, 3.0 = mediocre, 4.0 = good, 5.0 = excellent):\n"
+        "Scoring rubric (ITU-T P.800: 1.0 = unusable/bad, 3.0 = mediocre with noticeable flaws, "
+        "4.0–4.5 = clean natural defect-free speech, 5.0 = studio-reference excellent; reserve < 4.0 "
+        "strictly for clips with audible artifacts, unnatural prosody, robotic/shrill timbre, verbosity, or listed defects):\n"
         "1. Write `rationale` FIRST: describe literally what the audio sounds like, what language is spoken, "
         "whether the timbre sounds like a calm warm adult countertop companion vs cartoony/duck-like/shrill/robotic, "
         "whether pacing/prosody is natural, whether claims match the tools called, whether the reply is brief (1-2 sentences), "

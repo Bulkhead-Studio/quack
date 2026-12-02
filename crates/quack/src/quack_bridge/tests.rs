@@ -2471,8 +2471,8 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
-    fn local_barge_in_forces_server_turn_cut_after_550ms_of_stuck_tts() {
-        let dir = TestDir::new("local-barge-in-550ms-cut");
+    fn local_barge_in_keeps_user_audio_open_while_stale_tts_arrives() {
+        let dir = TestDir::new("local-barge-in-user-audio");
         let cfg = test_config(&dir.0);
         let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
         let (core_tx, core_rx) = std::sync::mpsc::channel();
@@ -2503,12 +2503,8 @@ mod voice_canvas_tests {
             session.push(VoiceEvent::AudioPcm24k(vec![77u8; 2_400]));
             std::thread::sleep(Duration::from_millis(90));
         }
-        assert!(
-            session.interrupt_count() >= 1 && session.commit_count() >= 1,
-            "expected 550 ms stuck-server fallback to call interrupt() and commit_audio(), got interrupt={}, commit={}",
-            session.interrupt_count(),
-            session.commit_count()
-        );
+        assert_eq!(session.interrupt_count(), 0);
+        assert_eq!(session.commit_count(), 0, "barge-in finalized the user mid-utterance");
 
         // Once the server processes the new user turn, output resumes cleanly.
         session.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));

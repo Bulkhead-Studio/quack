@@ -2120,15 +2120,7 @@ fn run_bargein_scenario(
     let was_speaking_before_barge =
         speaking_ticks >= 25 && app.snap()["state"] == "speaking";
     let tool_calls_before = barge_monitor.tool_calls.lock().unwrap().len();
-    let barge_traces_before = app
-        .controller
-        .runtime()
-        .ctx
-        .traces
-        .recent(10)
-        .iter()
-        .filter(|t| t.barge_in_ms.is_some())
-        .count();
+    let interrupted_turn = app.controller.runtime().ctx.sessions.current_turn_id();
     let mut barge_onset_at: Option<Instant> = None;
     let mut barge_triggered_at: Option<Instant> = None;
     let mut local_barge_triggered = false;
@@ -2204,18 +2196,16 @@ fn run_bargein_scenario(
         }
     }
     let server_barge_in = barge_monitor.interrupted_count() > 0;
-    let barge_traces_after = app
-        .controller
-        .runtime()
-        .ctx
-        .traces
-        .recent(10)
-        .iter()
-        .filter(|t| t.barge_in_ms.is_some())
-        .count();
+    app.stop_voice(Some(&barge_monitor));
+    // Stop returns when the UI reaches Home. The voice worker can still be publishing
+    // its final trace. Match this session explicitly and allow teardown to finish.
+    let followup_tool_ran = barge_monitor.tool_calls.lock().unwrap().len() > tool_calls_before;
     let local_barge_in_confirmed = local_barge_triggered
-        && (barge_traces_after > barge_traces_before
-            || barge_monitor.tool_calls.lock().unwrap().len() > tool_calls_before);
+        && (followup_tool_ran
+            || app.wait_offline(Duration::from_secs(1), Some(&barge_monitor), |app| {
+                app.controller.runtime().ctx.traces.recent(10).iter()
+                    .any(|trace| trace.turn_id == interrupted_turn && trace.barge_in_ms.is_some())
+            }));
     let human_double_talk_barge_in = server_barge_in || local_barge_in_confirmed;
     if !human_double_talk_barge_in {
         failures.push("Scenario 5: human_double_talk_barge_in=false (expected true)".into());
@@ -2239,7 +2229,6 @@ fn run_bargein_scenario(
             "Scenario 5: barge_in_local_flush_ms={flush_ms} > 200 ms local flush threshold"
         ));
     }
-    app.stop_voice(Some(&barge_monitor));
     metrics.human_double_talk_barge_in = Some(human_double_talk_barge_in);
     metrics.barge_cutoff_ms = barge_cutoff_ms;
     metrics.barge_local_flush_ms = barge_local_flush_ms;
@@ -3033,6 +3022,53 @@ mod quiet_duplex_and_pragmatics_eval {
     }
 
     #[test]
+    fn trailing_not_addressed_drains_domain_reply_and_preserves_session() {
+        let mut app = Appliance::new(false);
+        app.player.set_silent_tap(true, 48_000 * 4);
+        app.controller.set_qa_close_on_terminal_turn(true);
+        let voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(voice.clone());
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::SessionReady);
+        voice.push(VoiceEvent::ResumeToken("domain-reply".into()));
+        voice.push(tool(
+            "missing-sound",
+            "sounds",
+            json!({ "action": "play", "subject": "whale", "lang": "en" }),
+        ));
+        assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
+        assert_eq!(voice.responses()[0].1["status"], "cache_miss");
+
+        app.player.clear_tap();
+        let tone = super::synth_pure_voice_tone_24k_bytes(300, 8000.0);
+        voice.push(VoiceEvent::AudioPcm24k(tone.clone()));
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "speaking"));
+        voice.push(tool(
+            "stray-end",
+            "conversation_end",
+            json!({ "reason": "not_addressed" }),
+        ));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
+        assert!(!voice.closed(), "trailing end cut the response short");
+        voice.push(VoiceEvent::AudioPcm24k(tone));
+        voice.push(VoiceEvent::TurnComplete);
+        assert!(app.wait(WAIT, |a| voice.closed() && a.snap()["state"] == "home"));
+        // Every 10 ms of the two 300 ms chunks must reach the pre-mute tap.
+        let tap = app.player.tap_samples(0);
+        let voiced = tap
+            .chunks(480)
+            .filter(|frame| frame.iter().any(|s| s.unsigned_abs() > 100))
+            .count();
+        assert!(voiced >= 60, "rendered only {voiced} voice frames of 60");
+        assert!(app.pcm.iter().all(|&s| s == 0));
+        assert_eq!(
+            app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("domain-reply"),
+        );
+    }
+
+    #[test]
     fn post_sound_baby_mumble_guard_two_layer_and_negative_control_falsification() {
         let mut app = Appliance::new(false);
         app.player.set_silent_tap(true, 48_000 * 8);
@@ -3097,22 +3133,21 @@ mod quiet_duplex_and_pragmatics_eval {
             voice.pcm_len()
         );
         voice.push(VoiceEvent::InputTranscriptComplete(Some("aga guh".into())));
+        let exit_start = Instant::now();
         voice.push(tool(
             "quiet-exit",
             "conversation_end",
             json!({ "reason": "not_addressed" }),
         ));
 
-        let exit_start = Instant::now();
+        while !voice.closed() && exit_start.elapsed() < Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_micros(100));
+        }
         assert!(
-            app.wait(WAIT, |a| voice.closed() && a.snap()["state"] == "home"),
-            "not_addressed exit did not close voice and return to Phase::Home rapidly"
+            voice.closed() && exit_start.elapsed() < Duration::from_millis(20),
+            "standalone not_addressed did not close silently within 20 ms"
         );
-        assert!(
-            exit_start.elapsed() < Duration::from_secs(2),
-            "not_addressed exit took too long: {:?}",
-            exit_start.elapsed()
-        );
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "home"));
         app.settle(Duration::from_millis(120));
 
         let responses = voice.responses();

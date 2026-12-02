@@ -17,11 +17,6 @@ pub(super) const VOICE_PCM16_CHUNK_BYTES: usize = 640;
 /// Default timeout while awaiting the next `VoiceEvent` during a direct voice turn.
 pub(super) const DIRECT_VOICE_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum wait after `LoopAction::LocalBargeIn` before forcing a server turn cut if Gemini Live
-/// keeps streaming suppressed TTS without emitting `Interrupted`, `InputTranscript`, `ToolCall`,
-/// or `TurnComplete`.
-const LOCAL_BARGE_IN_STUCK_CUT: Duration = Duration::from_millis(550);
-
 /// Returns `true` when `conversation.end` tool output explicitly requests preserving the session
 /// resumption token (e.g. `reason = "not_addressed"` ambient dismissal).
 pub(crate) fn conversation_end_preserves_resume(output: &Value) -> bool {
@@ -675,7 +670,6 @@ impl QuackApplianceController {
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
                 InboxWake,
                 LocalBargeIn,
-                LocalBargeInStuckCut,
                 Cancelled,
             }
 
@@ -828,8 +822,6 @@ impl QuackApplianceController {
             let mut pending_turn_closure: Option<crate::duplex::TurnClosurePolicy> = None;
             let mut closed_for_terminal_action = false;
             let mut local_barge_in_suppress_output = false;
-            let mut local_barge_in_at: Option<Instant> = None;
-            let mut local_barge_in_cut_sent = false;
             let mut not_addressed_closed = false;
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
@@ -863,16 +855,6 @@ impl QuackApplianceController {
                         _ = barge_in_wake_bg.notified() => LoopAction::LocalBargeIn,
                         Some(started) = tool_start_rx.recv() => LoopAction::ToolStarted(started),
                         Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
-                        _ = async {
-                            if let Some(at) = local_barge_in_at {
-                                tokio::time::sleep_until(tokio::time::Instant::from_std(
-                                    at + LOCAL_BARGE_IN_STUCK_CUT,
-                                ))
-                                .await;
-                            }
-                        }, if local_barge_in_suppress_output
-                            && !local_barge_in_cut_sent
-                            && local_barge_in_at.is_some() => LoopAction::LocalBargeInStuckCut,
                         event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
                         _ = async {
                             if let Some(rx) = audio_drain_rx.as_mut() {
@@ -933,9 +915,9 @@ impl QuackApplianceController {
                         }
                         sound_boundary.store(0, Ordering::Release);
                         speaking_notified = false;
-                        local_barge_in_suppress_output = true;
-                        local_barge_in_at = Some(Instant::now());
-                        local_barge_in_cut_sent = false;
+                        // After TurnComplete only local playback remained. The next provider
+                        // output already belongs to the interrupting speaker.
+                        local_barge_in_suppress_output = !was_draining;
                         suppress_post_tool_chime_audio = false;
                         post_tool_output_suppressed = false;
                         pending_turn_closure = None;
@@ -944,30 +926,6 @@ impl QuackApplianceController {
                         capture_bg.lock().unwrap().cancel();
                         timer.mark_barge_in();
                         ui_dirty.mark();
-                    }
-                    LoopAction::LocalBargeInStuckCut => {
-                        local_barge_in_cut_sent = true;
-                        let elapsed_ms = local_barge_in_at
-                            .map(|at| at.elapsed().as_millis() as u64)
-                            .unwrap_or(LOCAL_BARGE_IN_STUCK_CUT.as_millis() as u64);
-                        local_barge_in_at = None;
-                        provider_turn = provider_turn.wrapping_add(1);
-                        for (_, handle) in in_flight_tools.drain() {
-                            handle.abort();
-                        }
-                        pending_sound = None;
-                        draining_sound = None;
-                        heard.clear();
-                        answer.clear();
-                        dialogue(DialogueUpdate::Clear);
-                        log::warn!(
-                            event = "quack_local_barge_in_server_cut",
-                            turn_id = turn_id,
-                            elapsed_ms = elapsed_ms;
-                            "Gemini Live did not emit Interrupted within {elapsed_ms}ms after LocalBargeIn; forcing server turn cut"
-                        );
-                        let _ = session.interrupt().await;
-                        let _ = session.commit_audio().await;
                     }
                     LoopAction::AudioDrained => {
                         audio_drain_rx = None;
@@ -1225,13 +1183,22 @@ impl QuackApplianceController {
                                 .await;
                         }
                         if runtime.ctx.is_conversation_ended(turn_id) {
+                            let domain_tool_ran = turn_tool_outcomes.iter()
+                                .any(|outcome| outcome.canonical_tool != "conversation.end");
                             if preserve_resume_on_end {
                                 preserve_resume_bg.store(true, Ordering::Release);
-                                not_addressed_closed = true;
-                                abort_playback = true;
-                                pill_bridge.clear();
+                                if domain_tool_ran {
+                                    // A trailing quiet exit must let a real tool's reply drain.
+                                    pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
+                                } else {
+                                    not_addressed_closed = true;
+                                    abort_playback = true;
+                                    pill_bridge.clear();
+                                    break;
+                                }
+                            } else {
+                                break;
                             }
-                            break;
                         }
                     }
                     LoopAction::Voice(event) => match event {
@@ -1250,8 +1217,6 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
                             if !delta.trim().is_empty() {
-                                local_barge_in_at = None;
-                                local_barge_in_cut_sent = false;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
                             }
                             if memory_socket_used && finalized_input {
@@ -1279,8 +1244,6 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
                             local_barge_in_suppress_output = false;
-                            local_barge_in_at = None;
-                            local_barge_in_cut_sent = false;
                             if memory_socket_used && finalized_input {
                                 abort_playback = true;
                                 break;
@@ -1435,8 +1398,6 @@ impl QuackApplianceController {
                         })) => {
                             mark_setup_ready();
                             local_barge_in_suppress_output = false;
-                            local_barge_in_at = None;
-                            local_barge_in_cut_sent = false;
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
                             {
@@ -1637,8 +1598,6 @@ impl QuackApplianceController {
                             turn_tool_outcomes.clear();
                             pill_bridge.clear();
                             local_barge_in_suppress_output = false;
-                            local_barge_in_at = None;
-                            local_barge_in_cut_sent = false;
                             sound_boundary.store(0, Ordering::Release);
                             if let Some(id) = voice_sound.take() {
                                 runtime.ctx.sounds.stop_presentation(id);
@@ -1667,8 +1626,6 @@ impl QuackApplianceController {
                         Ok(Some(VoiceEvent::TurnComplete)) => {
                             mark_setup_ready();
                             local_barge_in_suppress_output = false;
-                            local_barge_in_at = None;
-                            local_barge_in_cut_sent = false;
                             memory_socket_used |= memory_request.used_memory();
                             if memory_socket_used {
                                 capture_bg.lock().unwrap().seal_and_block_input(
@@ -1735,9 +1692,11 @@ impl QuackApplianceController {
                                 std::mem::take(&mut post_tool_output_suppressed);
                             let turn_had_sound =
                                 pending_sound.is_some() || draining_sound.is_some();
-                            pending_turn_closure = Some(crate::duplex::classify_turn_closure(
-                                &turn_tool_outcomes,
-                            ));
+                            if !runtime.ctx.conversation_ended_preserves_resume(turn_id) {
+                                pending_turn_closure = Some(crate::duplex::classify_turn_closure(
+                                    &turn_tool_outcomes,
+                                ));
+                            }
                             turn_tool_outcomes.clear();
                             pill_bridge.tighten_expiry(Duration::from_millis(2200));
                             let (heard, answer) =
