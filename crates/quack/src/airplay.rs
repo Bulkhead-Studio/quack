@@ -34,11 +34,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The PCM of UxPlay's audio sink (see `audio_sink`): 44.1 kHz, 16 bit, two channels.
-const PCM: StreamFormat = StreamFormat {
+pub const AIRPLAY_PCM: StreamFormat = StreamFormat {
     rate: 44100,
     width: 2,
     channels: 2,
 };
+const PCM: StreamFormat = AIRPLAY_PCM;
 /// The music page's spectrum (crate::spectrum), measured from the audio: off, the page shows a
 /// larger picture instead (its `music-spectrum-shown`). Both switch on together.
 const SPECTRUM: bool = false;
@@ -281,7 +282,7 @@ pub enum VideoAction {
 }
 
 impl VideoTransport {
-    fn parse(input: &str) -> Option<Self> {
+    pub fn parse(input: &str) -> Option<Self> {
         let [session, position, duration, start, span, playing] =
             input.split_whitespace().collect::<Vec<_>>().try_into().ok()?;
         let session = session.parse().ok()?;
@@ -501,6 +502,68 @@ impl Music {
         open_debug_log();
         log::info!(event = "airplay", name = name.as_str(); "AirPlay: \"{name}\"");
         Ok(m)
+    }
+
+    /// Headless QA constructor bound directly to a `Player` / `MixBus` without spawning `uxplay`.
+    #[cfg(feature = "qa")]
+    pub fn new_headless_qa(
+        name: &str,
+        state_dir: &Path,
+        player: Player,
+        events: impl Fn(MusicEvent) + Send + Sync + 'static,
+    ) -> Result<(Music, String), String> {
+        let dir = state_dir.join("airplay");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let transport_key = "qa-airplay-key".to_string();
+        let mut cfg = AirplayCfg::default();
+        cfg.enabled = true;
+        let m = Music(Arc::new(Inner {
+            player,
+            cfg,
+            name: name.to_string(),
+            dir,
+            state: Mutex::new(State {
+                stream: None,
+                last_data: None,
+                ducked: false,
+                muted: false,
+                dropped: 0,
+                opened: None,
+                now: NowPlaying::default(),
+                session: false,
+                mirroring: false,
+                video_transport: None,
+                pending_video_seek: None,
+                dacp: None,
+                spectrum: crate::spectrum::Spectrum::new(PCM.rate),
+            }),
+            child: Mutex::new(None),
+            transport_key: Mutex::new(Some(transport_key.clone())),
+            drop_ack: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            quick: AtomicBool::new(false),
+            enabled: AtomicBool::new(true),
+            events: Arc::new(events),
+        }));
+        Ok((m, transport_key))
+    }
+
+    /// Feed raw 44.1 kHz S16LE stereo PCM directly into `MixBus` in QA tests.
+    #[cfg(feature = "qa")]
+    pub fn qa_push_pcm(&self, data: &[u8]) {
+        self.on_pcm(data);
+    }
+
+    /// Feed one `@hc` stdout line directly in QA tests.
+    #[cfg(feature = "qa")]
+    pub fn qa_push_line(&self, line: &str, transport_key: &str) {
+        self.on_line(line, transport_key);
+    }
+
+    /// Close the active QA PCM stream cleanly.
+    #[cfg(feature = "qa")]
+    pub fn qa_close_stream(&self) {
+        self.close_stream();
     }
 
     /// Lower the music under the character (or bring it back).
@@ -888,6 +951,9 @@ impl Music {
     }
 
     fn on_pcm(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let mut st = lock(&self.0.state);
         let gap = st.last_data.map(|t| now.duration_since(t));
@@ -1326,11 +1392,12 @@ fn parse_video_record(line: &str, key: &str) -> Option<Event> {
     parse_video_state(record)
 }
 
-pub(crate) fn parse_video_state(record: &str) -> Option<Event> {
-    if record == "off" {
+pub fn parse_video_state(record: &str) -> Option<Event> {
+    let trimmed = record.trim();
+    if trimmed == "off" {
         Some(Event::MirrorTransport(None))
     } else {
-        Some(Event::MirrorTransport(Some(VideoTransport::parse(record)?)))
+        Some(Event::MirrorTransport(Some(VideoTransport::parse(trimmed)?)))
     }
 }
 
@@ -2043,5 +2110,23 @@ mod tests {
         assert!(is_safe_subprocess_env_key("QUACK_WEB_AUDIO_SOCKET", &[]));
         assert!(!is_safe_subprocess_env_key("UXPLAY_HLS_KEY", &[]));
         assert!(is_safe_subprocess_env_key("UXPLAY_HLS_KEY", &["UXPLAY_"]));
+    }
+
+    #[test]
+    fn parse_video_state_handles_trimmed_off_and_seekable_hls() {
+        assert_eq!(
+            parse_video_state(" off \r\n"),
+            Some(Event::MirrorTransport(None))
+        );
+        let Some(Event::MirrorTransport(Some(vt))) =
+            parse_video_state(" 1001 12.5 240.0 0.0 240.0 1 ")
+        else {
+            panic!("expected seekable HLS VideoTransport");
+        };
+        assert_eq!(vt.session, 1001);
+        assert_eq!(vt.position, 12.5);
+        assert_eq!(vt.duration, 240.0);
+        assert!(vt.seekable);
+        assert!(vt.playing);
     }
 }
