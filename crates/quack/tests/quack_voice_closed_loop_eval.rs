@@ -1027,7 +1027,8 @@ impl ClosedLoopAppliance {
         };
 
         if let Some(aec) = self.aec.as_mut() {
-            aec.process_frame(&far_16k, &mut mic_16k, Some(40))
+            let delay_ms = u16::try_from(self.room.profile().delay_ms).expect("bounded room delay");
+            aec.process_frame(&far_16k, &mut mic_16k, Some(delay_ms))
                 .expect("WebRTC Aec3::process_frame");
         }
 
@@ -1188,6 +1189,8 @@ struct ClosedLoopTurnRecord {
     mic_open_during_sound_ms: u32,
     premature_turn_complete_count: u16,
     barge_in_count: u16,
+    #[serde(default)]
+    barge_in_ms: Option<u64>,
     aec_echo_residual_rms_dbfs: Option<f32>,
     ws_error: Option<String>,
 }
@@ -1553,6 +1556,7 @@ fn closed_loop_writes_bakeoff_compatible_turns_json_and_wavs() {
             mic_open_during_sound_ms: metrics.mic_open_during_sound_ms,
             premature_turn_complete_count: 0,
             barge_in_count: 0,
+            barge_in_ms: None,
             aec_echo_residual_rms_dbfs: metrics.aec_echo_residual_rms_dbfs,
             ws_error: None,
         },
@@ -1576,6 +1580,7 @@ fn closed_loop_writes_bakeoff_compatible_turns_json_and_wavs() {
             mic_open_during_sound_ms: 0,
             premature_turn_complete_count: 0,
             barge_in_count: 0,
+            barge_in_ms: None,
             aec_echo_residual_rms_dbfs: None,
             ws_error: None,
         },
@@ -2007,12 +2012,9 @@ fn run_live_single_turn(
     write_wav_pcm16_mono(&out_dir.join(&wav_name), &pcm_24k, LIVE_OUTPUT_RATE_24K)?;
 
     let metrics = app.metrics_snapshot(Some(monitor), None);
-    let new_traces = app.controller.runtime().ctx.traces.recent(5);
-    let latest_trace = if app.controller.runtime().ctx.traces.counters().total_turns > traces_before {
-        new_traces.first()
-    } else {
-        None
-    };
+    let traces = &app.controller.runtime().ctx.traces;
+    let new_traces = traces.recent(traces.counters().total_turns.saturating_sub(traces_before) as usize);
+    let latest_trace = new_traces.first();
 
     let ttfa_ms = monitor
         .first_audio_at
@@ -2051,6 +2053,7 @@ fn run_live_single_turn(
         premature_turn_complete_count: latest_trace
             .map_or(0, |t| t.premature_turn_complete_count),
         barge_in_count: latest_trace.map_or(0, |t| t.barge_in_count),
+        barge_in_ms: new_traces.iter().find_map(|t| t.barge_in_ms),
         aec_echo_residual_rms_dbfs: metrics.aec_echo_residual_rms_dbfs,
         ws_error: monitor.ws_error().map(|e| redact_secret(&e, api_key)),
     })
@@ -2471,7 +2474,7 @@ fn run_live_scenario_job(
                     map_live_turn_err(&format!("Scenario 4 turn {} ({id}) failed", idx + 1), err)
                 })?;
                 let interrupts = echo_monitor.interrupted_count();
-                metrics.self_barge_in_under_echo += interrupts;
+                metrics.self_barge_in_under_echo += interrupts.max(usize::from(rec.barge_in_ms.is_some()));
                 if let Some(resid) = rec.aec_echo_residual_rms_dbfs {
                     metrics.echo_resid_samples.push(resid);
                 }
@@ -2552,6 +2555,12 @@ fn run_live_scenario_job(
         }
     }
 
+    for rec in &turns {
+        if let Some(ms) = rec.barge_in_ms {
+            metrics.self_barge_in_under_echo += 1;
+            failures.push(format!("{}: unsolicited interruption at {ms} ms", rec.turn_id));
+        }
+    }
     Ok(LiveScenarioResult {
         slot_index: job.slot_index,
         turns,

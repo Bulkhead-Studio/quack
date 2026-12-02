@@ -124,6 +124,7 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "kind": "speech",
         "expected_lang": "en",
         "prompt_text": "What sound does a duck make?",
+        "expected_subject": "duck",
         "expected_tool": "sounds",
         "accepted_tools": ["sounds", "sounds_play"],
         "tts_voice": "Charon",
@@ -133,6 +134,7 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "kind": "speech",
         "expected_lang": "en",
         "prompt_text": "What sound does a jet airplane make?",
+        "expected_subject": "jet",
         "expected_tool": "sounds",
         "accepted_tools": ["sounds", "sounds_play"],
         "tts_voice": "Aoede",
@@ -161,6 +163,7 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "kind": "speech",
         "expected_lang": "he",
         "prompt_text": "איזה קול עושה ברווז?",
+        "expected_subject": "duck",
         "expected_tool": "sounds",
         "accepted_tools": ["sounds", "sounds_play"],
         "tts_voice": "Aoede",
@@ -189,6 +192,7 @@ CORPUS_SPEC: list[dict[str, Any]] = [
         "kind": "speech",
         "expected_lang": "ru",
         "prompt_text": "Какой звук издаёт кошка?",
+        "expected_subject": "cat",
         "expected_tool": "sounds",
         "accepted_tools": ["sounds", "sounds_play"],
         "tts_voice": "Aoede",
@@ -2366,9 +2370,20 @@ def evaluate_release_gates(
     # Tool accuracy on spoken turns expecting a tool
     tool_expected_turns = [t for t in spoken if t.get("expected_tool")]
     tool_hits = 0
+    wrong_subject_turns = []
     for t in tool_expected_turns:
         called = set(_extract_tool_names(t.get("tool_calls")))
         accepted = set(t.get("accepted_tools") or [t["expected_tool"]])
+        expected_subject = CORPUS_BY_ID.get(t["turn_id"], {}).get("expected_subject")
+        if expected_subject:
+            subjects = [
+                (call.get("args") or {}).get("subject")
+                for call in t.get("tool_calls") or []
+                if isinstance(call, dict) and call.get("name") in accepted
+            ]
+            if not subjects or any(subject != expected_subject for subject in subjects):
+                wrong_subject_turns.append(t["turn_id"])
+                continue
         if called.intersection(accepted):
             tool_hits += 1
     tool_accuracy_rate = (
@@ -2447,12 +2462,13 @@ def evaluate_release_gates(
         GateResult(
             id="c1-groundedness-hallucinations",
             status=_status(
-                groundedness_hallucinations <= GATE_MAX_HALLUCINATIONS, bool(scored_turns)
+                groundedness_hallucinations <= GATE_MAX_HALLUCINATIONS and not wrong_subject_turns, bool(scored_turns)
             ),
             duration_ms=elapsed_ms,
             details=(
                 f"groundedness_hallucinations={groundedness_hallucinations} "
-                f"(turns={hallucination_turns}, non_speech_halluc={non_speech_halluc_count})"
+                f"(turns={hallucination_turns}, non_speech_halluc={non_speech_halluc_count}, "
+                f"wrong_sound_subject={wrong_subject_turns})"
             ),
             repro_cmd=repro_cmd,
             artifacts=arts,
@@ -3145,7 +3161,9 @@ def run_self_test() -> dict[str, Any]:
             "expected_lang": lang,
             "expected_tool": "sounds" if kind == "speech" else None,
             "accepted_tools": ["sounds"] if kind == "speech" else [],
-            "tool_calls": [{"id": "1", "name": "sounds", "args": {"action": "play"}}] if kind == "speech" else [],
+            "tool_calls": [{"id": "1", "name": "sounds", "args": {
+                "action": "play", "subject": CORPUS_BY_ID.get(tid, {}).get("expected_subject", "duck"),
+            }}] if kind == "speech" else [],
             "premature_turn_complete_before_tool_done": premature_tc,
             "non_speech_hallucinated": non_speech_halluc,
             "dsp": {"clipped_samples": 0, "trailing_truncation_suspect": False},
@@ -3179,6 +3197,15 @@ def run_self_test() -> dict[str, Any]:
             "details": f"all_gates_passed={m_clean['all_gates_passed']}",
         }
     )
+
+    wrong_sound = _mk_turn("he_duck", lang="he", det_lang="he")
+    wrong_sound["tool_calls"][0]["args"]["subject"] = "owl"
+    _, wrong_sound_metrics = evaluate_release_gates([wrong_sound])
+    gate_sub.append({
+        "id": "negctrl-wrong-sound-subject",
+        "status": "pass" if not wrong_sound_metrics["all_gates_passed"] and wrong_sound_metrics["tool_accuracy_rate"] == 0 else "fail",
+        "details": "A sound call for owl cannot satisfy a duck request.",
+    })
 
     # 3b. Negative control: wrong_language & out-of-household language ("other")
     bad_lang_cohort = [
