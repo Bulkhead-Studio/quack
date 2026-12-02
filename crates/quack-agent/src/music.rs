@@ -35,7 +35,10 @@ use uuid::Uuid;
 
 use crate::policy::sanitize_text;
 use crate::voice::ensure_rustls_crypto_provider;
-use crate::youtube::{DEFAULT_GOOGLE_DEVICE_CODE_URL, DEFAULT_GOOGLE_TOKEN_URL};
+use crate::youtube::{
+    DEFAULT_GOOGLE_DEVICE_CODE_URL, DEFAULT_GOOGLE_TOKEN_URL, DEFAULT_YOUTUBE_INNERTUBE_BASE_URL,
+    MAX_YOUTUBE_JSON_BYTES, is_valid_youtube_video_id, query_innertube_search, read_bounded_json,
+};
 
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
 pub const DEFAULT_SPOTIFY_AUTH_URL: &str = "https://accounts.spotify.com/authorize";
@@ -102,19 +105,22 @@ impl MusicProviderKind {
 
     /// Match household voice/CLI aliases across EN / HE / RU.
     pub fn from_alias(raw: &str) -> Option<Self> {
-        let norm = raw.trim().to_ascii_lowercase();
+        let norm = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
         match norm.as_str() {
-            "spotify" | "spotify connect" | "ספוטיפיי" | "спотифай" => Some(Self::Spotify),
-            "youtube_music" | "youtube music" | "yt music" | "ytm" | "ytmusic"
-            | "יוטיוב מיוזיק" | "יוטיוב מוזיקה" | "ютуб мьюзик" | "ютуб музыка" => {
-                Some(Self::YouTubeMusic)
-            }
+            "spotify" | "spotify connect" | "spotify_connect" | "spotify-connect" | "ספוטיפיי"
+            | "спотифай" => Some(Self::Spotify),
+            "youtube_music" | "youtube music" | "youtube-music" | "yt music" | "yt-music"
+            | "yt_music" | "ytm" | "ytmusic" | "יוטיוב מיוזיק" | "יוטיוב מוזיקה"
+            | "ютуб мьюзик" | "ютуб музыка" => Some(Self::YouTubeMusic),
             "youtube" | "yt" | "יוטיוב" | "ютуб" => Some(Self::YouTube),
-            "apple_music" | "apple music" | "apple" | "airplay" | "אפל מיוזיק"
+            "apple_music" | "apple music" | "apple-music" | "apple" | "airplay" | "אפל מיוזיק"
             | "אפל מוזיקה" | "эппл мьюзик" | "эппл музыка" => Some(Self::AppleMusic),
-            "http_plugin" | "plugin" | "music_assistant" | "music assistant" => {
-                Some(Self::HttpPlugin)
-            }
+            "http_plugin" | "http-plugin" | "plugin" | "music_assistant" | "music assistant"
+            | "music-assistant" => Some(Self::HttpPlugin),
             _ => None,
         }
     }
@@ -177,8 +183,17 @@ pub struct MusicSourceConfig {
     pub zeroconf_port: u16,
     /// Optional `librespot` binary path override (empty = search `PATH`).
     pub librespot_bin: String,
-    /// Base URL for `http_plugin` (or optional plugin delegation URL for `apple_music`).
+    /// Base URL for `http_plugin` (or optional plugin delegation URL for `apple_music` / `youtube_music`).
     pub plugin_url: Option<String>,
+    /// Optional YouTube Innertube base URL override (defaults to `https://www.youtube.com`).
+    #[serde(default)]
+    pub innertube_base_url: Option<String>,
+    /// Optional Spotify Web API base URL override (defaults to `https://api.spotify.com/v1`).
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    /// Optional iTunes Search API URL override (defaults to `https://itunes.apple.com/search`).
+    #[serde(default)]
+    pub itunes_search_url: Option<String>,
     /// Env var holding optional Bearer token for `http_plugin`.
     pub bearer_env: Option<String>,
     /// OAuth configuration (env var references only).
@@ -198,6 +213,9 @@ impl Default for MusicSourceConfig {
             zeroconf_port: DEFAULT_SPOTIFY_ZEROCONF_PORT,
             librespot_bin: String::new(),
             plugin_url: None,
+            innertube_base_url: None,
+            api_base_url: None,
+            itunes_search_url: None,
             bearer_env: None,
             auth: MusicAuthConfig::default(),
         }
@@ -214,6 +232,9 @@ impl fmt::Debug for MusicSourceConfig {
             .field("priority", &self.priority)
             .field("discovery", &self.discovery)
             .field("has_plugin_url", &self.plugin_url.is_some())
+            .field("has_innertube_base_url", &self.innertube_base_url.is_some())
+            .field("has_api_base_url", &self.api_base_url.is_some())
+            .field("has_itunes_search_url", &self.itunes_search_url.is_some())
             .field("has_bearer_env", &self.bearer_env.is_some())
             .field("auth", &self.auth)
             .finish()
@@ -232,6 +253,11 @@ pub struct MusicConfig {
     pub idle_revert_minutes: u32,
     /// Declarative list of active music providers (`[[quack.music.sources]]`).
     pub sources: Vec<MusicSourceConfig>,
+    /// Enable zero-config YouTube / YouTube Music Innertube catalog search & WPE TV launch.
+    /// Enabled by runtime configuration when web/viewer support is active; defaults to `false`
+    /// so unconfigured test runtimes stay strictly offline.
+    #[serde(default)]
+    pub innertube_enabled: bool,
     /// Test/eval-only fallback to deterministic fixture tracks when no real music account or
     /// HTTP plugin backend is connected. Must remain `false` in production.
     #[serde(default)]
@@ -245,6 +271,7 @@ impl Default for MusicConfig {
             default_account: None,
             idle_revert_minutes: 45,
             sources: Vec::new(),
+            innertube_enabled: false,
             allow_fixture_fallback: false,
         }
     }
@@ -738,6 +765,114 @@ pub trait MusicProvider: Send + Sync {
 // Built-in Providers
 // ---------------------------------------------------------------------------
 
+fn build_music_http_client() -> reqwest::Client {
+    ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+        .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn normalized_http_base(override_url: Option<&str>, default_url: &str) -> String {
+    override_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| default_url.to_string())
+}
+
+fn validate_http_endpoint(url: &str, label: &str) -> Result<(), MusicError> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(MusicError::InvalidConfig(format!(
+            "{label} must start with http:// or https://"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_bearer_env(bearer_env: Option<&str>) -> Option<String> {
+    bearer_env
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+async fn post_plugin_play(
+    client: &reqwest::Client,
+    plugin_url: &str,
+    bearer_env: Option<&str>,
+    provider_label: &str,
+    mode: &str,
+    message: String,
+    track: &MusicTrack,
+    account: Option<&MusicAccount>,
+) -> Result<PlaybackDispatch, MusicError> {
+    let base = plugin_url.trim().trim_end_matches('/');
+    validate_http_endpoint(base, "music plugin_url")?;
+    let mut req = client
+        .post(format!("{base}/v1/music/play"))
+        .json(&json!({
+            "provider": provider_label,
+            "track_id": track.track_id,
+            "play_uri": track.play_uri,
+            "uri": track.play_uri,
+            "title": track.title,
+            "artist": track.artist,
+            "account_id": account.map(|a| &a.account_id),
+        }));
+    if let Some(token) = resolve_bearer_env(bearer_env) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| MusicError::Backend(format!("plugin play: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        return Err(MusicError::Backend(format!(
+            "plugin play HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(PlaybackDispatch {
+        started: true,
+        mode: mode.into(),
+        message,
+        handoff_url: None,
+    })
+}
+
+async fn post_plugin_control(
+    client: &reqwest::Client,
+    plugin_url: &str,
+    bearer_env: Option<&str>,
+    action: MusicTransportAction,
+    account: Option<&MusicAccount>,
+) -> Result<(), MusicError> {
+    let base = plugin_url.trim().trim_end_matches('/');
+    validate_http_endpoint(base, "music plugin_url")?;
+    let mut req = client
+        .post(format!("{base}/v1/music/control"))
+        .json(&json!({
+            "action": action,
+            "account_id": account.map(|a| &a.account_id),
+        }));
+    if let Some(token) = resolve_bearer_env(bearer_env) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| MusicError::Backend(format!("plugin control: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        return Err(MusicError::Backend(format!(
+            "plugin control HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(())
+}
+
 /// Spotify provider: native Spotify Connect Zeroconf (`librespot`) + optional Web API PKCE.
 pub struct SpotifyProvider {
     cfg: MusicSourceConfig,
@@ -753,11 +888,17 @@ impl SpotifyProvider {
     }
 
     pub fn with_fixture_fallback(cfg: MusicSourceConfig, allow_fixture_fallback: bool) -> Self {
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let api_base = normalized_http_base(cfg.api_base_url.as_deref(), DEFAULT_SPOTIFY_API_BASE);
+        Self::with_api_base(cfg, allow_fixture_fallback, api_base)
+    }
+
+    pub fn with_api_base(
+        cfg: MusicSourceConfig,
+        allow_fixture_fallback: bool,
+        api_base: impl Into<String>,
+    ) -> Self {
+        let client = build_music_http_client();
+        let api_base = normalized_http_base(Some(&api_base.into()), DEFAULT_SPOTIFY_API_BASE);
         let id = if cfg.id.is_empty() {
             "spotify".to_string()
         } else {
@@ -790,7 +931,7 @@ impl SpotifyProvider {
         Self {
             cfg,
             client,
-            api_base: DEFAULT_SPOTIFY_API_BASE.into(),
+            api_base,
             allow_fixture_fallback,
             fixture_tracks,
         }
@@ -880,6 +1021,7 @@ impl MusicProvider for SpotifyProvider {
             .and_then(|a| a.access_token.as_deref())
             .filter(|t| !t.trim().is_empty())
         {
+            validate_http_endpoint(&self.api_base, "spotify api_base_url")?;
             let url = format!("{}/search", self.api_base);
             let resp = self
                 .client
@@ -892,12 +1034,11 @@ impl MusicProvider for SpotifyProvider {
                 ])
                 .send()
                 .await
-                .map_err(|e| MusicError::Backend(format!("spotify search: {e}")))?;
+                .map_err(|e| MusicError::Backend(format!("spotify search: {}", e.without_url())))?;
             if resp.status().is_success() {
-                let body: Value = resp
-                    .json()
+                let body = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "spotify search")
                     .await
-                    .map_err(|e| MusicError::Backend(format!("spotify search json: {e}")))?;
+                    .map_err(MusicError::Backend)?;
                 return Ok(parse_spotify_tracks(&body, self.id(), limit));
             }
             if !self.allow_fixture_fallback {
@@ -925,6 +1066,7 @@ impl MusicProvider for SpotifyProvider {
             .and_then(|a| a.access_token.as_deref())
             .filter(|t| !t.trim().is_empty())
         {
+            validate_http_endpoint(&self.api_base, "spotify api_base_url")?;
             let url = format!("{}/me/player/play", self.api_base);
             let resp = self
                 .client
@@ -933,7 +1075,7 @@ impl MusicProvider for SpotifyProvider {
                 .json(&json!({ "uris": [track.play_uri] }))
                 .send()
                 .await
-                .map_err(|e| MusicError::Backend(format!("spotify play: {e}")))?;
+                .map_err(|e| MusicError::Backend(format!("spotify play: {}", e.without_url())))?;
             if resp.status().is_success() || resp.status().as_u16() == 204 {
                 return Ok(PlaybackDispatch {
                     started: true,
@@ -967,28 +1109,46 @@ impl MusicProvider for SpotifyProvider {
         action: MusicTransportAction,
         account: Option<&MusicAccount>,
     ) -> Result<(), MusicError> {
-        if let Some(token) = account.and_then(|a| a.access_token.as_deref()) {
-            let (method, path) = match action {
-                MusicTransportAction::Play | MusicTransportAction::Toggle => {
-                    (reqwest::Method::PUT, "/me/player/play")
-                }
-                MusicTransportAction::Pause | MusicTransportAction::Stop => {
-                    (reqwest::Method::PUT, "/me/player/pause")
-                }
-                MusicTransportAction::Next => (reqwest::Method::POST, "/me/player/next"),
-                MusicTransportAction::Previous => (reqwest::Method::POST, "/me/player/previous"),
-                MusicTransportAction::Seek { position_ms } => {
-                    let url = format!("{}/me/player/seek?position_ms={position_ms}", self.api_base);
-                    let _ = self.client.put(&url).bearer_auth(token).send().await;
-                    return Ok(());
-                }
+        if let Some(token) = account
+            .and_then(|a| a.access_token.as_deref())
+            .filter(|t| !t.trim().is_empty())
+        {
+            validate_http_endpoint(&self.api_base, "spotify api_base_url")?;
+            let (method, url) = match action {
+                MusicTransportAction::Play | MusicTransportAction::Toggle => (
+                    reqwest::Method::PUT,
+                    format!("{}/me/player/play", self.api_base),
+                ),
+                MusicTransportAction::Pause | MusicTransportAction::Stop => (
+                    reqwest::Method::PUT,
+                    format!("{}/me/player/pause", self.api_base),
+                ),
+                MusicTransportAction::Next => (
+                    reqwest::Method::POST,
+                    format!("{}/me/player/next", self.api_base),
+                ),
+                MusicTransportAction::Previous => (
+                    reqwest::Method::POST,
+                    format!("{}/me/player/previous", self.api_base),
+                ),
+                MusicTransportAction::Seek { position_ms } => (
+                    reqwest::Method::PUT,
+                    format!("{}/me/player/seek?position_ms={position_ms}", self.api_base),
+                ),
             };
-            let _ = self
+            let resp = self
                 .client
-                .request(method, format!("{}{path}", self.api_base))
+                .request(method, url)
                 .bearer_auth(token)
                 .send()
-                .await;
+                .await
+                .map_err(|e| MusicError::Backend(format!("spotify control: {}", e.without_url())))?;
+            if !resp.status().is_success() && resp.status().as_u16() != 204 {
+                return Err(MusicError::Backend(format!(
+                    "spotify control HTTP {}",
+                    resp.status()
+                )));
+            }
         }
         Ok(())
     }
@@ -1045,25 +1205,40 @@ impl MusicProvider for SpotifyProvider {
     }
 }
 
-/// YouTube Music & regular YouTube provider: native DIAL (`theme=m` / `theme=cl`) + RFC 8628 Device Flow QR.
+/// YouTube Music & regular YouTube provider: native DIAL (`theme=m` / `theme=cl`), zero-config
+/// Innertube catalog search + WPE YouTube TV launch, and RFC 8628 Device Flow QR.
 pub struct YouTubeMusicProvider {
     cfg: MusicSourceConfig,
     client: reqwest::Client,
+    innertube_base_url: String,
+    innertube_enabled: bool,
     allow_fixture_fallback: bool,
     fixture_tracks: Vec<MusicTrack>,
 }
 
 impl YouTubeMusicProvider {
     pub fn new(cfg: MusicSourceConfig) -> Self {
-        Self::with_fixture_fallback(cfg, false)
+        Self::with_options(cfg, false, false)
     }
 
     pub fn with_fixture_fallback(cfg: MusicSourceConfig, allow_fixture_fallback: bool) -> Self {
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_options(cfg, allow_fixture_fallback, false)
+    }
+
+    pub fn with_options(
+        cfg: MusicSourceConfig,
+        allow_fixture_fallback: bool,
+        innertube_enabled: bool,
+    ) -> Self {
+        let client = build_music_http_client();
+        let has_explicit_innertube = cfg
+            .innertube_base_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let innertube_base_url = normalized_http_base(
+            cfg.innertube_base_url.as_deref(),
+            DEFAULT_YOUTUBE_INNERTUBE_BASE_URL,
+        );
         let kind = if cfg.kind == MusicProviderKind::YouTube {
             MusicProviderKind::YouTube
         } else {
@@ -1109,9 +1284,20 @@ impl YouTubeMusicProvider {
         Self {
             cfg,
             client,
+            innertube_base_url,
+            innertube_enabled: innertube_enabled || has_explicit_innertube,
             allow_fixture_fallback,
             fixture_tracks,
         }
+    }
+
+    pub fn with_innertube_base_url(
+        mut cfg: MusicSourceConfig,
+        innertube_base_url: impl Into<String>,
+        allow_fixture_fallback: bool,
+    ) -> Self {
+        cfg.innertube_base_url = Some(innertube_base_url.into());
+        Self::with_options(cfg, allow_fixture_fallback, true)
     }
 
     fn client_id(&self) -> Option<String> {
@@ -1186,59 +1372,138 @@ impl MusicProvider for YouTubeMusicProvider {
     }
 
     fn has_usable_backend(&self, account: Option<&MusicAccount>) -> bool {
-        self.allow_fixture_fallback
-            || account
-                .and_then(|a| a.access_token.as_deref())
-                .is_some_and(|t| !t.trim().is_empty())
+        self.cfg.enabled
+            && (self.innertube_enabled
+                || self
+                    .cfg
+                    .innertube_base_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                || self
+                    .cfg
+                    .plugin_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                || self.allow_fixture_fallback
+                || account
+                    .and_then(|a| a.access_token.as_deref())
+                    .is_some_and(|t| !t.trim().is_empty()))
     }
 
     async fn search(
         &self,
         query: &str,
         limit: usize,
-        _account: Option<&MusicAccount>,
+        account: Option<&MusicAccount>,
     ) -> Result<Vec<MusicTrack>, MusicError> {
-        if self.allow_fixture_fallback {
-            Ok(filter_fixture_tracks(
-                &self.fixture_tracks,
-                query,
-                limit.clamp(1, 20),
-            ))
-        } else {
-            Err(MusicError::Unavailable(
+        if !self.has_usable_backend(account) {
+            return Err(MusicError::Unavailable(
                 "No music service is connected on this device".into(),
-            ))
+            ));
         }
+        let limit = limit.clamp(1, 20);
+        let explicit_innertube = self
+            .cfg
+            .innertube_base_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        if self.allow_fixture_fallback && !self.innertube_enabled && !explicit_innertube {
+            return Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit));
+        }
+        validate_http_endpoint(&self.innertube_base_url, "youtube innertube_base_url")?;
+        let videos = query_innertube_search(&self.client, &self.innertube_base_url, query, limit)
+            .await
+            .map_err(MusicError::Backend)?;
+        let kind = self.kind();
+        let provider_id = self.id().to_string();
+        Ok(videos
+            .into_iter()
+            .map(|v| {
+                let play_uri = if kind == MusicProviderKind::YouTubeMusic {
+                    format!("https://music.youtube.com/watch?v={}", v.video_id)
+                } else {
+                    format!("https://www.youtube.com/watch?v={}", v.video_id)
+                };
+                MusicTrack {
+                    track_id: v.video_id,
+                    provider_id: provider_id.clone(),
+                    provider_kind: kind,
+                    title: v.title,
+                    artist: v.channel,
+                    album: None,
+                    duration_ms: (v.duration_secs > 0)
+                        .then(|| v.duration_secs.saturating_mul(1000)),
+                    cover_url: Some(v.thumb_url),
+                    play_uri,
+                }
+            })
+            .collect())
     }
 
     async fn play(
         &self,
         track: &MusicTrack,
-        _account: Option<&MusicAccount>,
+        account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
-        if !self.allow_fixture_fallback {
+        if !self.has_usable_backend(account) {
             return Err(MusicError::Unavailable(
                 "No music service is connected on this device".into(),
             ));
         }
-        let mode = if self.kind() == MusicProviderKind::YouTubeMusic {
-            "youtube_music_audio"
-        } else {
-            "youtube_tv"
-        };
+        if let Some(plugin_url) = self
+            .cfg
+            .plugin_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return post_plugin_play(
+                &self.client,
+                plugin_url,
+                self.cfg.bearer_env.as_deref(),
+                self.kind().as_str(),
+                "youtube_music_plugin",
+                format!("Playing {} on {}", track.title, self.display_name()),
+                track,
+                account,
+            )
+            .await;
+        }
+        let vid = track.track_id.trim();
+        if !self.allow_fixture_fallback && !is_valid_youtube_video_id(vid) {
+            return Err(MusicError::Backend(format!(
+                "invalid YouTube video_id '{vid}'"
+            )));
+        }
         Ok(PlaybackDispatch {
             started: true,
-            mode: mode.into(),
+            mode: "youtube_wpe".into(),
             message: format!("Playing {} on {}", track.title, self.display_name()),
-            handoff_url: Some(track.play_uri.clone()),
+            handoff_url: Some(format!("https://www.youtube.com/tv?v={vid}")),
         })
     }
 
     async fn control(
         &self,
-        _action: MusicTransportAction,
-        _account: Option<&MusicAccount>,
+        action: MusicTransportAction,
+        account: Option<&MusicAccount>,
     ) -> Result<(), MusicError> {
+        if let Some(plugin_url) = self
+            .cfg
+            .plugin_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return post_plugin_control(
+                &self.client,
+                plugin_url,
+                self.cfg.bearer_env.as_deref(),
+                action,
+                account,
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -1414,11 +1679,18 @@ impl AppleMusicProvider {
     }
 
     pub fn with_fixture_fallback(cfg: MusicSourceConfig, allow_fixture_fallback: bool) -> Self {
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let itunes_url =
+            normalized_http_base(cfg.itunes_search_url.as_deref(), DEFAULT_ITUNES_SEARCH_URL);
+        Self::with_itunes_url(cfg, allow_fixture_fallback, itunes_url)
+    }
+
+    pub fn with_itunes_url(
+        cfg: MusicSourceConfig,
+        allow_fixture_fallback: bool,
+        itunes_url: impl Into<String>,
+    ) -> Self {
+        let client = build_music_http_client();
+        let itunes_url = normalized_http_base(Some(&itunes_url.into()), DEFAULT_ITUNES_SEARCH_URL);
         let id = if cfg.id.is_empty() {
             "apple_music".to_string()
         } else {
@@ -1438,7 +1710,7 @@ impl AppleMusicProvider {
         Self {
             cfg,
             client,
-            itunes_url: DEFAULT_ITUNES_SEARCH_URL.into(),
+            itunes_url,
             allow_fixture_fallback,
             fixture_tracks,
         }
@@ -1501,12 +1773,13 @@ impl MusicProvider for AppleMusicProvider {
     }
 
     fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
-        self.allow_fixture_fallback
-            || self
-                .cfg
-                .plugin_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty())
+        self.cfg.enabled
+            && (self.allow_fixture_fallback
+                || self
+                    .cfg
+                    .plugin_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty()))
     }
 
     async fn search(
@@ -1515,18 +1788,27 @@ impl MusicProvider for AppleMusicProvider {
         limit: usize,
         _account: Option<&MusicAccount>,
     ) -> Result<Vec<MusicTrack>, MusicError> {
-        if !self.allow_fixture_fallback
-            && self
+        let has_plugin = self
+            .cfg
+            .plugin_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let has_custom_itunes = self.itunes_url != DEFAULT_ITUNES_SEARCH_URL
+            || self
                 .cfg
-                .plugin_url
+                .itunes_search_url
                 .as_deref()
-                .is_none_or(|u| u.trim().is_empty())
-        {
+                .is_some_and(|u| !u.trim().is_empty());
+        if !self.allow_fixture_fallback && !has_plugin && !has_custom_itunes {
             return Err(MusicError::Unavailable(
-                "No music service is connected on this device".into(),
+                "Apple Music works via AirPlay from your iPhone, iPad, or Mac on the same Wi-Fi, or attach a music plugin for autonomous voice playback.".into(),
             ));
         }
         let limit = limit.clamp(1, 20);
+        if self.allow_fixture_fallback && !has_plugin && !has_custom_itunes {
+            return Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit));
+        }
+        validate_http_endpoint(&self.itunes_url, "apple_music itunes_search_url")?;
         if let Ok(resp) = self
             .client
             .get(&self.itunes_url)
@@ -1539,14 +1821,14 @@ impl MusicProvider for AppleMusicProvider {
             .send()
             .await
             && resp.status().is_success()
-            && let Ok(body) = resp.json::<Value>().await
+            && let Ok(body) = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "itunes search").await
         {
             let tracks = parse_itunes_tracks(&body, self.id(), limit);
             if !tracks.is_empty() {
                 return Ok(tracks);
             }
         }
-        if self.allow_fixture_fallback {
+        if self.allow_fixture_fallback && !has_custom_itunes {
             Ok(filter_fixture_tracks(&self.fixture_tracks, query, limit))
         } else {
             Err(MusicError::Unavailable(
@@ -1560,38 +1842,24 @@ impl MusicProvider for AppleMusicProvider {
         track: &MusicTrack,
         _account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
-        if let Some(plugin_url) = self.cfg.plugin_url.as_deref() {
-            let mut req = self
-                .client
-                .post(format!("{}/v1/music/play", plugin_url.trim_end_matches('/')))
-                .json(&json!({
-                    "provider": "apple_music",
-                    "track_id": track.track_id,
-                    "uri": track.play_uri,
-                    "title": track.title,
-                    "artist": track.artist,
-                }));
-            if let Some(bearer) = self
-                .cfg
-                .bearer_env
-                .as_deref()
-                .and_then(|e| std::env::var(e).ok())
-                .filter(|v| !v.trim().is_empty())
-            {
-                req = req.bearer_auth(bearer);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| MusicError::Backend(format!("apple music plugin play: {e}")))?;
-            if resp.status().is_success() {
-                return Ok(PlaybackDispatch {
-                    started: true,
-                    mode: "apple_music_plugin".into(),
-                    message: format!("Playing {} by {} on Apple Music", track.title, track.artist),
-                    handoff_url: None,
-                });
-            }
+        if let Some(plugin_url) = self
+            .cfg
+            .plugin_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return post_plugin_play(
+                &self.client,
+                plugin_url,
+                self.cfg.bearer_env.as_deref(),
+                "apple_music",
+                "apple_music_plugin",
+                format!("Playing {} by {} on Apple Music", track.title, track.artist),
+                track,
+                None,
+            )
+            .await;
         }
         Ok(PlaybackDispatch {
             started: false,
@@ -1606,9 +1874,25 @@ impl MusicProvider for AppleMusicProvider {
 
     async fn control(
         &self,
-        _action: MusicTransportAction,
-        _account: Option<&MusicAccount>,
+        action: MusicTransportAction,
+        account: Option<&MusicAccount>,
     ) -> Result<(), MusicError> {
+        if let Some(plugin_url) = self
+            .cfg
+            .plugin_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return post_plugin_control(
+                &self.client,
+                plugin_url,
+                self.cfg.bearer_env.as_deref(),
+                action,
+                account,
+            )
+            .await;
+        }
         // Live DACP control is executed by the home-companion AirPlay bridge.
         Ok(())
     }
@@ -1657,11 +1941,7 @@ impl HttpPluginMusicProvider {
             })?
             .trim_end_matches('/')
             .to_string();
-        ensure_rustls_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(DEFAULT_MUSIC_HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| MusicError::Backend(e.to_string()))?;
+        let client = build_music_http_client();
         Ok(Self {
             cfg,
             base_url,
@@ -1670,12 +1950,7 @@ impl HttpPluginMusicProvider {
     }
 
     fn bearer(&self) -> Option<String> {
-        self.cfg
-            .bearer_env
-            .as_deref()
-            .and_then(|env_name| std::env::var(env_name).ok())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+        resolve_bearer_env(self.cfg.bearer_env.as_deref())
     }
 }
 
@@ -1753,10 +2028,9 @@ impl MusicProvider for HttpPluginMusicProvider {
                 resp.status()
             )));
         }
-        let body: Value = resp
-            .json()
+        let body = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "plugin search")
             .await
-            .map_err(|e| MusicError::Backend(format!("plugin search json: {e}")))?;
+            .map_err(MusicError::Backend)?;
         let items = body
             .get("tracks")
             .and_then(Value::as_array)
@@ -1803,35 +2077,17 @@ impl MusicProvider for HttpPluginMusicProvider {
         track: &MusicTrack,
         account: Option<&MusicAccount>,
     ) -> Result<PlaybackDispatch, MusicError> {
-        let mut req = self
-            .client
-            .post(format!("{}/v1/music/play", self.base_url))
-            .json(&json!({
-                "track_id": track.track_id,
-                "play_uri": track.play_uri,
-                "title": track.title,
-                "artist": track.artist,
-                "account_id": account.map(|a| &a.account_id),
-            }));
-        if let Some(token) = self.bearer() {
-            req = req.bearer_auth(token);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MusicError::Backend(format!("plugin play: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(MusicError::Backend(format!(
-                "plugin play HTTP {}",
-                resp.status()
-            )));
-        }
-        Ok(PlaybackDispatch {
-            started: true,
-            mode: "http_plugin".into(),
-            message: format!("Playing {} via {}", track.title, self.display_name()),
-            handoff_url: None,
-        })
+        post_plugin_play(
+            &self.client,
+            &self.base_url,
+            self.cfg.bearer_env.as_deref(),
+            "http_plugin",
+            "http_plugin",
+            format!("Playing {} via {}", track.title, self.display_name()),
+            track,
+            account,
+        )
+        .await
     }
 
     async fn control(
@@ -1839,27 +2095,14 @@ impl MusicProvider for HttpPluginMusicProvider {
         action: MusicTransportAction,
         account: Option<&MusicAccount>,
     ) -> Result<(), MusicError> {
-        let mut req = self
-            .client
-            .post(format!("{}/v1/music/control", self.base_url))
-            .json(&json!({
-                "action": action,
-                "account_id": account.map(|a| &a.account_id),
-            }));
-        if let Some(token) = self.bearer() {
-            req = req.bearer_auth(token);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MusicError::Backend(format!("plugin control: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(MusicError::Backend(format!(
-                "plugin control HTTP {}",
-                resp.status()
-            )));
-        }
-        Ok(())
+        post_plugin_control(
+            &self.client,
+            &self.base_url,
+            self.cfg.bearer_env.as_deref(),
+            action,
+            account,
+        )
+        .await
     }
 
     async fn start_account_link(
@@ -2000,7 +2243,11 @@ impl MusicService {
                     Arc::new(SpotifyProvider::with_fixture_fallback(src, config.allow_fixture_fallback))
                 }
                 MusicProviderKind::YouTubeMusic | MusicProviderKind::YouTube => Arc::new(
-                    YouTubeMusicProvider::with_fixture_fallback(src, config.allow_fixture_fallback),
+                    YouTubeMusicProvider::with_options(
+                        src,
+                        config.allow_fixture_fallback,
+                        config.innertube_enabled,
+                    ),
                 ),
                 MusicProviderKind::AppleMusic => Arc::new(
                     AppleMusicProvider::with_fixture_fallback(src, config.allow_fixture_fallback),
@@ -2294,27 +2541,47 @@ impl MusicService {
         let dispatch = provider.play(&track, account.as_ref()).await?;
         let np = {
             let mut state = self.now_playing.lock().unwrap();
-            state.active_provider_id = Some(provider.id().to_string());
-            state.provider_kind = Some(provider.kind());
-            state.source_label = provider.display_name().to_string();
-            state.active_account_name = account.as_ref().map(|a| a.display_name.clone());
-            state.title = track.title.clone();
-            state.artist = track.artist.clone();
-            state.album = track.album.clone();
-            state.cover_url = track.cover_url.clone();
-            state.track_id = Some(track.track_id.clone());
-            state.playing = dispatch.started;
-            state.paused = !dispatch.started;
-            state.position_ms = 0;
-            state.duration_ms = track.duration_ms;
-            state.clock_confidence = if provider.capabilities().exact_lyrics_clock {
-                ClockConfidence::Exact
+            if dispatch.started {
+                state.active_provider_id = Some(provider.id().to_string());
+                state.provider_kind = Some(provider.kind());
+                state.source_label = provider.display_name().to_string();
+                state.active_account_name = account.as_ref().map(|a| a.display_name.clone());
+                state.title = track.title.clone();
+                state.artist = track.artist.clone();
+                state.album = track.album.clone();
+                state.cover_url = track.cover_url.clone();
+                state.track_id = Some(track.track_id.clone());
+                state.playing = true;
+                state.paused = false;
+                state.position_ms = 0;
+                state.duration_ms = track.duration_ms;
+                state.clock_confidence = if provider.capabilities().exact_lyrics_clock {
+                    ClockConfidence::Exact
+                } else {
+                    ClockConfidence::Estimated
+                };
+                *self.clock.lock().unwrap() =
+                    PlaybackClock::anchored(0, true, 100, state.clock_confidence);
+                state.clone()
             } else {
-                ClockConfidence::Estimated
-            };
-            *self.clock.lock().unwrap() =
-                PlaybackClock::anchored(0, dispatch.started, 100, state.clock_confidence);
-            state.clone()
+                NowPlayingState {
+                    active_provider_id: Some(provider.id().to_string()),
+                    provider_kind: Some(provider.kind()),
+                    source_label: provider.display_name().to_string(),
+                    active_account_name: account.as_ref().map(|a| a.display_name.clone()),
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    cover_url: track.cover_url.clone(),
+                    track_id: Some(track.track_id.clone()),
+                    playing: false,
+                    paused: false,
+                    position_ms: 0,
+                    duration_ms: track.duration_ms,
+                    lyrics_visible: state.lyrics_visible,
+                    clock_confidence: ClockConfidence::Unsynced,
+                }
+            }
         };
         Ok((track, dispatch, np))
     }
@@ -3329,5 +3596,259 @@ mod tests {
         assert!(sp_resumed.playing);
         assert!(svc.stop_local());
         assert!(!svc.now_playing().playing);
+    }
+
+    #[tokio::test]
+    async fn youtube_music_innertube_search_play_and_alias_routing_without_fixtures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("POST /youtubei/v1/search") {
+                        (
+                            "200 OK",
+                            json!({
+                                "contents": {
+                                    "twoColumnSearchResultsRenderer": {
+                                        "primaryContents": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "bad",
+                                                                    "title": { "runs": [{ "text": "Bad ID" }] },
+                                                                    "lengthText": { "simpleText": "2:00" }
+                                                                }
+                                                            },
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "liveYtm1234",
+                                                                    "title": { "runs": [{ "text": "Live Radio" }] },
+                                                                    "badges": [{ "metadataBadgeRenderer": { "label": "LIVE" } }]
+                                                                }
+                                                            },
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "ytmSong1234",
+                                                                    "title": { "runs": [{ "text": "Midnight Jazz" }] },
+                                                                    "ownerText": { "runs": [{ "text": "Blue Note Trio" }] },
+                                                                    "lengthText": { "simpleText": "4:05" }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = MusicConfig::default_sources();
+        sources
+            .iter_mut()
+            .find(|s| s.kind == MusicProviderKind::YouTubeMusic)
+            .unwrap()
+            .innertube_base_url = Some(format!("http://{addr}"));
+        let cfg = MusicConfig {
+            sources,
+            allow_fixture_fallback: false,
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        assert!(svc.is_voice_configured());
+
+        // Alias routing resolves deterministically across YouTube Music, YouTube, Apple Music, Spotify.
+        for (alias, expected_kind) in [
+            ("youtube music", MusicProviderKind::YouTubeMusic),
+            ("yt music", MusicProviderKind::YouTubeMusic),
+            ("ytm", MusicProviderKind::YouTubeMusic),
+            ("youtube", MusicProviderKind::YouTube),
+            ("apple music", MusicProviderKind::AppleMusic),
+            ("spotify", MusicProviderKind::Spotify),
+        ] {
+            let (prov, _) = svc.resolve_target(Some(alias), None).unwrap();
+            assert_eq!(prov.kind(), expected_kind, "alias={alias}");
+        }
+
+        let (track, dispatch, np) = svc
+            .play("midnight jazz", Some("ytm"), None)
+            .await
+            .unwrap();
+        assert_eq!(track.track_id, "ytmSong1234");
+        assert_eq!(track.provider_id, "youtube_music");
+        assert_eq!(track.title, "Midnight Jazz");
+        assert_eq!(track.artist, "Blue Note Trio");
+        assert_eq!(track.duration_ms, Some(245_000));
+        assert_eq!(track.play_uri, "https://music.youtube.com/watch?v=ytmSong1234");
+        assert!(dispatch.started);
+        assert_eq!(dispatch.mode, "youtube_wpe");
+        assert_eq!(
+            dispatch.handoff_url.as_deref(),
+            Some("https://www.youtube.com/tv?v=ytmSong1234")
+        );
+        assert!(np.playing);
+        assert_eq!(np.provider_kind, Some(MusicProviderKind::YouTubeMusic));
+        assert_eq!(np.title, "Midnight Jazz");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn spotify_and_apple_stay_honest_when_unlinked_and_dispatch_against_mock_apis() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /spotify/search") {
+                        (
+                            "200 OK",
+                            json!({
+                                "tracks": {
+                                    "items": [{
+                                        "id": "spTrack99",
+                                        "name": "Clair de Lune",
+                                        "artists": [{ "name": "Debussy" }],
+                                        "album": { "name": "Suite bergamasque", "images": [{ "url": "https://img.example/debussy.jpg" }] },
+                                        "duration_ms": 302000,
+                                        "uri": "spotify:track:spTrack99"
+                                    }]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("PUT /spotify/me/player/play") {
+                        ("204 No Content", String::new())
+                    } else if first.starts_with("GET /itunes?") {
+                        (
+                            "200 OK",
+                            json!({
+                                "results": [{
+                                    "trackId": 987654,
+                                    "trackName": "Instant Crush",
+                                    "artistName": "Daft Punk",
+                                    "collectionName": "Random Access Memories",
+                                    "trackTimeMillis": 337000,
+                                    "artworkUrl100": "https://img.example/100x100bb.jpg",
+                                    "trackViewUrl": "https://music.apple.com/us/album/instant-crush/617154241?i=987654"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("POST /plugin/v1/music/play") {
+                        ("200 OK", r#"{"ok":true}"#.to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig {
+            sources: vec![
+                MusicSourceConfig {
+                    id: "spotify".into(),
+                    kind: MusicProviderKind::Spotify,
+                    api_base_url: Some(format!("http://{addr}/spotify")),
+                    ..Default::default()
+                },
+                MusicSourceConfig {
+                    id: "apple_music".into(),
+                    kind: MusicProviderKind::AppleMusic,
+                    itunes_search_url: Some(format!("http://{addr}/itunes")),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+
+        // Unlinked Spotify returns AuthRequired honestly.
+        let sp_err = svc.play("clair de lune", Some("spotify"), None).await.unwrap_err();
+        assert!(matches!(sp_err, MusicError::AuthRequired(_)), "got {sp_err:?}");
+
+        // Apple Music without plugin searches mock iTunes and returns honest airplay_handoff (not started).
+        let (am_track, am_disp, am_np) = svc.play("instant crush", Some("apple music"), None).await.unwrap();
+        assert_eq!(am_track.title, "Instant Crush");
+        assert!(!am_disp.started);
+        assert_eq!(am_disp.mode, "airplay_handoff");
+        assert!(!am_np.playing && !am_np.paused);
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+
+        // Linked Spotify executes GET /search + PUT /me/player/play against mock API.
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "sp-acc".into(),
+                provider_id: "spotify".into(),
+                provider_kind: MusicProviderKind::Spotify,
+                display_name: "Alice".into(),
+                handle: None,
+                auth_method: AuthMethod::PkceBounceQr,
+                active: true,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("test-token".into()),
+                refresh_token: None,
+                expires_at_epoch: None,
+            })
+            .unwrap();
+        let (sp_track, sp_disp, sp_np) = svc.play("clair de lune", Some("spotify"), None).await.unwrap();
+        assert_eq!(sp_track.track_id, "spTrack99");
+        assert!(sp_disp.started);
+        assert_eq!(sp_disp.mode, "spotify_connect_api");
+        assert!(sp_np.playing);
+
+        // Apple Music WITH plugin_url dispatches POST /v1/music/play cleanly.
+        let apple_plugin = AppleMusicProvider::new(MusicSourceConfig {
+            id: "apple_music".into(),
+            kind: MusicProviderKind::AppleMusic,
+            itunes_search_url: Some(format!("http://{addr}/itunes")),
+            plugin_url: Some(format!("http://{addr}/plugin")),
+            ..Default::default()
+        });
+        let hits = apple_plugin.search("instant crush", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let disp = apple_plugin.play(&hits[0], None).await.unwrap();
+        assert!(disp.started);
+        assert_eq!(disp.mode, "apple_music_plugin");
+
+        server.abort();
     }
 }

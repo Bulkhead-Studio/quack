@@ -42,6 +42,7 @@ component ScreensaverSlotView inherits Rectangle {
     in property <float> open-progress: 0.0;
     in property <bool> portrait: false;
     in property <string> style: "memories";
+    in property <length> top-inset: 0px;
 
     property <float> s0: root.slot.start-scale > 0.1 ? root.slot.start-scale : 1.0;
     property <float> s1: root.slot.end-scale > 0.1
@@ -67,10 +68,11 @@ component ScreensaverSlotView inherits Rectangle {
 
     // Single full-bleed photo with 12% oversize so ±28px Ken Burns pan never reveals black edges.
     if !root.slot.diptych && root.slot.image.width > 0: Image {
+        property <length> full-h: parent.height + root.top-inset;
         width: parent.width * 1.12;
-        height: parent.height * 1.12;
+        height: self.full-h * 1.12;
         x: (parent.width - self.width) / 2 + root.pan-x;
-        y: (parent.height - self.height) / 2 + root.pan-y;
+        y: (self.full-h - self.height) / 2 + root.pan-y;
         transform-scale: root.cur-scale;
         source: root.slot.image;
         image-fit: cover;
@@ -136,6 +138,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
     in property <ScreensaverSlideSlot> slot-b;
     in property <string> toast-message: "";
     in property <bool> toast-undoable: false;
+    in property <length> top-inset: 0px;
     out property <float> open-progress: root.active ? 1.0 : 0.0;
 
     callback exit-clicked();
@@ -151,7 +154,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         easing: root.active ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in-out;
     }
 
-    property <bool> portrait: root.width < root.height;
+    property <bool> portrait: root.width < (root.height + root.top-inset);
     property <bool> hud-visible: false;
     property <bool> swiping: false;
     property <float> slot-a-t: 0.0;
@@ -263,6 +266,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             open-progress: root.open-progress;
             portrait: root.portrait;
             style: root.style;
+            top-inset: root.top-inset;
         }
 
         ScreensaverSlotView {
@@ -273,6 +277,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
             open-progress: root.open-progress;
             portrait: root.portrait;
             style: root.style;
+            top-inset: root.top-inset;
         }
 
         // Fallback if no photo image is loaded yet.

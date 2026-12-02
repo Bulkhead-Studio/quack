@@ -1646,6 +1646,7 @@ impl<S: Screen> Ui<S> {
                 if !was {
                     self.desk.borrow_mut().mirror_back = super::mirror::back_page(&page);
                     self.screen.set_control_open(false);
+                    super::webview::request_close_youtube();
                     if super::webview::visible() {
                         super::webview::request_home();
                     }

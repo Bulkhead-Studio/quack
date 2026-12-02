@@ -478,6 +478,11 @@ impl LiveVoiceTurnHandle {
         self.memory_capture.lock().unwrap().last_frame
     }
 
+    /// Monotonic turn identifier matching the initial turn on this live voice handle.
+    pub fn turn_id(&self) -> u64 {
+        self.turn_id
+    }
+
     /// Number of capture frames dropped due to uplink channel saturation.
     pub fn dropped_pcm_frames(&self) -> u64 {
         self.dropped_pcm_frames.load(Ordering::Relaxed)
@@ -794,8 +799,11 @@ impl QuackApplianceController {
                     timer.trace.error_kind = Some(classify_voice_error(&err));
                     runtime.ctx.traces.push(timer.finish("connection_error"));
                     drop(activity);
-                    if runtime.ctx.sessions.is_turn_current(turn_id) {
-                        let _ = core_tx.send(CoreEvent::QuackVoiceDone { ok: false });
+                    if !cancel_bg.load(Ordering::Acquire) {
+                        let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                            turn_id: initial_turn_id,
+                            ok: false,
+                        });
                     }
                     return;
                 }
@@ -2325,8 +2333,11 @@ impl QuackApplianceController {
             }
             ui_dirty.mark();
             drop(activity);
-            if !cancel_bg.load(Ordering::Acquire) && runtime.ctx.sessions.is_turn_current(turn_id) {
-                let _ = core_tx.send(CoreEvent::QuackVoiceDone { ok: outcome_ok });
+            if !cancel_bg.load(Ordering::Acquire) {
+                let _ = core_tx.send(CoreEvent::QuackVoiceDone {
+                    turn_id: initial_turn_id,
+                    ok: outcome_ok,
+                });
             }
         });
 
@@ -2826,6 +2837,7 @@ fn format_pending_tool_pill(
             format!("Opening {app}…")
         }
         "media.stop" => "Stopping…".to_string(),
+        "web.search" => "Searching the web…".into(),
         other => format!("{}…", humanize_identifier(other)),
     };
     clamp_pill_text(&label, 42)
@@ -2854,6 +2866,7 @@ fn build_committed_tool_pill(
             }
             "timer.set" | "timer.cancel" => "Timer".to_string(),
             "speaker.volume" => "Volume".to_string(),
+            "web.search" => "Web search".to_string(),
             _ => humanize_identifier(tool),
         };
         return (clamp_pill_text(&format!("{base} · Failed"), 42), false, None);
@@ -3045,6 +3058,20 @@ fn build_committed_tool_pill(
                 .map(capitalize_word)
                 .unwrap_or_else(|| "Updated".to_string());
             (clamp_pill_text(&format!("YouTube · {act}"), 42), true, None)
+        }
+        "web.search" => {
+            let n = res
+                .output
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let label = if n > 0 {
+                format!("Web · {n} source{}", if n == 1 { "" } else { "s" })
+            } else {
+                "Web · Found".into()
+            };
+            (clamp_pill_text(&label, 42), true, None)
         }
         other => (clamp_pill_text(&format!("{} · Done", humanize_identifier(other)), 42), true, None),
     }
@@ -3515,7 +3542,7 @@ mod capture_tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut done = None;
         while Instant::now() < deadline {
-            if let Ok(CoreEvent::QuackVoiceDone { ok }) = core_rx.try_recv() {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) = core_rx.try_recv() {
                 done = Some(ok);
                 break;
             }
@@ -3568,7 +3595,7 @@ mod capture_tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut done = None;
         while Instant::now() < deadline {
-            if let Ok(CoreEvent::QuackVoiceDone { ok }) = core_rx.try_recv() {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) = core_rx.try_recv() {
                 done = Some(ok);
                 break;
             }
@@ -3975,7 +4002,7 @@ mod capture_tests {
             match core_rx.try_recv() {
                 Ok(CoreEvent::QuackVoiceSpeaking) => saw_speaking = true,
                 Ok(CoreEvent::QuackVoiceResumeListening) => saw_resume = true,
-                Ok(CoreEvent::QuackVoiceDone { ok: true }) => {
+                Ok(CoreEvent::QuackVoiceDone { ok: true, .. }) => {
                     saw_done = true;
                     break;
                 }
@@ -3999,6 +4026,71 @@ mod capture_tests {
         assert!(
             controller.voice_tool_pill_snapshot().0.contains("Living Room Light"),
             "committed tool pill must remain visible for 2.2s hold"
+        );
+    }
+
+    #[test]
+    fn web_search_tool_pill_formats_pending_and_committed_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = quack_agent::tools::QuackRuntime::new(
+            quack_agent::tools::QuackRuntimeConfig::new(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let args = serde_json::json!({ "query": "weather example" });
+        assert_eq!(
+            format_pending_tool_pill("web.search", &args, &[]),
+            "Searching the web…"
+        );
+
+        let ok_many = ToolInvocationResult {
+            tool: "web.search".to_string(),
+            ok: true,
+            duration_ms: 12,
+            output: serde_json::json!({
+                "sources": [
+                    { "title": "A", "url": "https://example.com/a" },
+                    { "title": "B", "url": "https://example.com/b" }
+                ]
+            }),
+        };
+        assert_eq!(
+            build_committed_tool_pill(&ok_many, &args, None, &[], &runtime),
+            ("Web · 2 sources".to_string(), true, None)
+        );
+
+        let ok_one = ToolInvocationResult {
+            tool: "web.search".to_string(),
+            ok: true,
+            duration_ms: 8,
+            output: serde_json::json!({
+                "sources": [{ "title": "A", "url": "https://example.com/a" }]
+            }),
+        };
+        assert_eq!(
+            build_committed_tool_pill(&ok_one, &args, None, &[], &runtime),
+            ("Web · 1 source".to_string(), true, None)
+        );
+
+        let ok_none = ToolInvocationResult {
+            tool: "web.search".to_string(),
+            ok: true,
+            duration_ms: 8,
+            output: serde_json::json!({ "sources": [] }),
+        };
+        assert_eq!(
+            build_committed_tool_pill(&ok_none, &args, None, &[], &runtime),
+            ("Web · Found".to_string(), true, None)
+        );
+
+        let failed = ToolInvocationResult {
+            tool: "web.search".to_string(),
+            ok: false,
+            duration_ms: 5,
+            output: serde_json::json!({ "error": "timeout" }),
+        };
+        assert_eq!(
+            build_committed_tool_pill(&failed, &args, None, &[], &runtime),
+            ("Web search · Failed".to_string(), false, None)
         );
     }
 }

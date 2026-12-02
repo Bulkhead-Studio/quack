@@ -40,15 +40,7 @@ pub struct QuackUiDriver {
     pub(super) sound_library_projection: Option<(u64, LocaleConfig)>,
     pub(super) sound_assets_revision: Option<u64>,
     pub(super) last_sync: Instant,
-    pub(super) last_sound_presentation_id: Option<u64>,
-    pub(super) sound_idle_since: Option<Instant>,
-    pub(super) sound_activity_seq: u64,
-    pub(super) sound_image: Option<(String, Image)>,
-    pub(super) sound_image_pending_path: Option<String>,
-    pub(super) sound_image_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
-    pub(super) sound_clip_rx: Option<tokio::sync::oneshot::Receiver<Option<Arc<Clip>>>>,
-    pub(super) pending_sound: Option<Arc<Clip>>,
-    pub(super) sound_quiet_at: Option<Instant>,
+    pub(super) sound: super::media::SoundPresentationState,
     pub(super) asset_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<(String, DecodedRgba)>>>,
     pub(super) last_library_page: String,
     pub(super) home_projection: Option<HomeProjection>,
@@ -57,7 +49,13 @@ pub struct QuackUiDriver {
     pub(super) camera_wall: Option<crate::cameras::CameraWallFeed>,
     pub(super) last_youtube_launch_revision: u64,
     pub(super) last_youtube_stop_revision: u64,
+    pub(super) last_youtube_webview_active: bool,
     pub(super) last_external_media_playing: bool,
+    pub(super) last_mirror_active: bool,
+    pub(super) last_airplay_audio_active: bool,
+    pub(super) last_local_music_active: bool,
+    pub(super) last_local_music_playing: bool,
+    pub(super) last_enroll_active: bool,
     pub(super) quack_music_active: bool,
     pub(super) last_music_key: Option<(MusicView, bool, String)>,
     pub(super) last_music_artwork: Option<super::media::MusicArtwork>,
@@ -67,8 +65,6 @@ pub struct QuackUiDriver {
     pub(super) last_lyrics_track: Option<super::media::LyricsTrack>,
     pub(super) last_lyrics_duration_secs: Option<u64>,
     pub(super) music_lyrics_rx: Option<tokio::sync::oneshot::Receiver<Option<SyncedLyrics>>>,
-    pub(super) active_sound_source: Option<SourceId>,
-    pub(super) active_sound_in_voice: bool,
     pub(super) ready_events: tokio::sync::broadcast::Receiver<quack_agent::sounds_pipeline::PackReadyEvent>,
     pub(super) pack_ready_pending: bool,
     pub(super) projected_focus: Option<FocusMode>,
@@ -165,15 +161,7 @@ impl QuackUiDriver {
             sound_library_projection: None,
             sound_assets_revision: None,
             last_sync: Instant::now() - Duration::from_secs(10),
-            last_sound_presentation_id: None,
-            sound_idle_since: None,
-            sound_activity_seq: crate::ui::screen::user_activity_seq(),
-            sound_image: None,
-            sound_image_pending_path: None,
-            sound_image_rx: None,
-            sound_clip_rx: None,
-            pending_sound: None,
-            sound_quiet_at: None,
+            sound: super::media::SoundPresentationState::new(),
             asset_rx: None,
             last_library_page: String::new(),
             home_projection: None,
@@ -182,7 +170,13 @@ impl QuackUiDriver {
             camera_wall: None,
             last_youtube_launch_revision: 0,
             last_youtube_stop_revision: 0,
+            last_youtube_webview_active: false,
             last_external_media_playing: false,
+            last_mirror_active: false,
+            last_airplay_audio_active: false,
+            last_local_music_active: false,
+            last_local_music_playing: false,
+            last_enroll_active: false,
             quack_music_active: false,
             last_music_key: None,
             last_music_artwork: None,
@@ -192,8 +186,6 @@ impl QuackUiDriver {
             last_lyrics_track: None,
             last_lyrics_duration_secs: None,
             music_lyrics_rx: None,
-            active_sound_source: None,
-            active_sound_in_voice: false,
             ready_events,
             pack_ready_pending: true,
             projected_focus: None,
@@ -244,6 +236,10 @@ impl QuackUiDriver {
 
     pub(crate) fn controller(&self) -> &Arc<QuackApplianceController> {
         &self.controller
+    }
+
+    pub(super) fn is_sound_playing(&self) -> bool {
+        self.sound.is_playing(&self.player)
     }
 
     /// Attach or replace live VCNL4200 Active Force and 48 kHz ultrasonic sonar hardware handles.
@@ -392,25 +388,8 @@ impl QuackUiDriver {
             self.evict_sound_library_assets(screen);
         }
         // A disconnected decode worker has no pending asset and must release the idle hold.
-        use tokio::sync::oneshot::error::TryRecvError::Empty;
-        if let Some(rx) = &mut self.sound_image_rx
-            && let result = rx.try_recv()
-            && !matches!(result, Err(Empty))
-        {
-            self.sound_image_rx = None;
-            if let Some(path) = self.sound_image_pending_path.take()
-                && let Ok(Some(decoded)) = result
-            {
-                self.sound_image = Some((path, decoded.into_image()));
-            }
+        if self.sound.poll_pending_assets() {
             ready = true;
-        }
-        if let Some(rx) = &mut self.sound_clip_rx
-            && let result = rx.try_recv()
-            && !matches!(result, Err(Empty))
-        {
-            self.sound_clip_rx = None;
-            self.pending_sound = result.ok().flatten();
         }
         if let Some(rx) = &mut self.music_cover_rx
             && let Ok(cover) = rx.try_recv()
@@ -420,10 +399,20 @@ impl QuackUiDriver {
             self.music_cover_dirty = true;
             ready = true;
         }
-        let enroll_active = self
+        let enroll_snap = self
             .controller
             .wake_enroll_controller()
-            .is_some_and(|e| e.snapshot().open);
+            .map(|e| e.snapshot());
+        let enroll_active = enroll_snap.as_ref().is_some_and(|s| s.open);
+        let enroll_mic_active = enroll_snap
+            .as_ref()
+            .is_some_and(|s| s.open && s.phase != "error" && s.phase != "idle");
+        if enroll_mic_active != self.last_enroll_active {
+            self.last_enroll_active = enroll_mic_active;
+            let _ = self
+                .core_tx
+                .send(CoreEvent::QuackEnrollActive(enroll_mic_active));
+        }
         let dirty = self.controller.take_ui_dirty();
         let app_open_changed =
             self.controller.runtime.ctx.settings.app_open_seq() != self.last_app_open_seq
@@ -506,7 +495,7 @@ impl QuackUiDriver {
             self.pack_ready_pending = true;
         }
         if self.pack_ready_pending && !self.controller.is_voice_speaking() && !phase.in_conversation()
-            && self.active_sound_source.is_none_or(|source| !self.player.is_active(source))
+            && !self.is_sound_playing()
         {
             let mut seen_subjects = std::collections::HashSet::new();
             while let Some(ready) = self.controller.runtime.ctx.sounds_pipeline.pop_ready_event() {
@@ -570,7 +559,8 @@ impl QuackUiDriver {
         self.project_music(screen);
         self.project_youtube(screen);
         let external_media_playing = (self.quack_music_active && !screen.get_music_paused())
-            || crate::ui::webview::youtube_active();
+            || crate::ui::webview::youtube_active()
+            || screen.get_mirror_active();
         if external_media_playing != self.last_external_media_playing {
             self.last_external_media_playing = external_media_playing;
             let _ = self
@@ -579,9 +569,7 @@ impl QuackUiDriver {
         }
         self.controller.project_runtime_to_screen(
             screen,
-            self.sound_image
-                .as_ref()
-                .map(|(path, image)| (path.as_str(), image)),
+            self.sound.image_ref(),
             true,
         );
         self.project_home_if_changed(screen);

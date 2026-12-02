@@ -29,24 +29,32 @@ export component QuackSoundsOverlay inherits Rectangle {
     in property <bool> presence-near: false;
     in-out property <bool> controls-visible: false;
     in property <bool> still: false;
+    in property <length> top-inset: 0px;
     callback again();
     callback different();
     callback pin-toggled();
     callback stop();
     callback back();
 
-    property <bool> is-portrait: root.width < root.height;
+    property <bool> is-portrait: root.width < (root.height + root.top-inset);
     property <bool> use-matte: root.is-portrait && root.portrait-mode == "matte";
     property <float> img-aspect: root.image.width > 0 && root.image.height > 0
         ? (root.image.width / root.image.height) : 1.6;
-    property <length> cover-w: max(root.width, root.height * root.img-aspect);
+    property <length> full-h: root.height + root.top-inset;
+    property <length> cover-w: max(root.width, root.full-h * root.img-aspect);
+    property <length> cover-h: root.cover-w / max(root.img-aspect, 0.1);
     property <length> focal-cover-x: clamp(
         root.width / 2 - root.cover-w * clamp(root.focal-x, 0.0, 1.0),
-        root.width - root.cover-w,
+        min(root.width - root.cover-w, 0px),
+        0px
+    );
+    property <length> focal-cover-y: clamp(
+        root.full-h / 2 - root.cover-h * clamp(root.focal-y, 0.0, 1.0),
+        min(root.full-h - root.cover-h, 0px),
         0px
     );
     property <length> matte-hero-h: min(root.height * 0.52, root.width / max(root.img-aspect, 0.6));
-    property <length> matte-hero-y: (root.height - root.matte-hero-h) / 2 - 42px;
+    property <length> matte-hero-y: max(24px, (root.height - root.matte-hero-h) / 2 - 42px);
     property <bool> actions-shown: root.controls-visible || root.presence-near;
     property <bool> show-subtitle: root.subtitle != ""
         && root.subtitle != "take-1"
@@ -75,12 +83,12 @@ export component QuackSoundsOverlay inherits Rectangle {
 
     // Landscape OR portrait focal-point cover (zero extra GPU passes, zero offscreen FBOs).
     if !root.use-matte: Image {
-        x: root.is-portrait ? root.focal-cover-x : 0px;
-        y: 0px;
-        width: root.is-portrait ? root.cover-w : parent.width;
-        height: parent.height;
+        x: root.focal-cover-x;
+        y: root.focal-cover-y;
+        width: root.cover-w;
+        height: root.cover-h;
         source: root.image;
-        image-fit: cover;
+        image-fit: fill;
     }
 
     // Portrait ambient-matte mode for wide panoramic subjects (e.g. piano, airplane, train, whale):
@@ -94,11 +102,11 @@ export component QuackSoundsOverlay inherits Rectangle {
 
         Image {
             x: root.focal-cover-x;
-            y: 0px;
+            y: root.focal-cover-y;
             width: root.cover-w;
-            height: parent.height;
+            height: root.cover-h;
             source: root.image;
-            image-fit: cover;
+            image-fit: fill;
             opacity: 0.24;
         }
 

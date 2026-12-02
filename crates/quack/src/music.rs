@@ -24,7 +24,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use audio::{Player, StreamFormat};
-use quack_agent::music::{ClockConfidence, MusicProviderKind, MusicService, MusicSourceConfig};
+use quack_agent::music::{
+    ClockConfidence, MusicProviderKind, MusicService, MusicSourceConfig, NowPlayingState,
+};
 use serde::Deserialize;
 
 /// PCM format emitted by `librespot --backend pipe --format S16`: 44.1 kHz, 16-bit LE, stereo.
@@ -132,6 +134,16 @@ pub fn apply_librespot_event(
         }
         _ => {}
     }
+}
+
+/// Single-owner audio arbitration gate for `librespot` PCM draining: audible ONLY while the
+/// matching Spotify Connect provider owns `active_provider_id` and `np.playing` is `true`
+/// (`None` -> silenced immediately so `stop_local()` / `media.stop` cuts speaker output at once).
+pub(crate) fn spotify_pcm_audible(np: &NowPlayingState, pcm_provider_id: &str) -> bool {
+    matches!(
+        np.active_provider_id.as_deref(),
+        Some(id) if id == pcm_provider_id && np.playing
+    )
 }
 
 /// Build the exact `librespot` v0.8.0 CLI argument vector for pipe + Avahi Zeroconf mode.
@@ -324,11 +336,7 @@ impl SpotifyConnectSupervisor {
                                     player.open_stream(SPOTIFY_PCM)
                                 });
                                 let np = music_pcm.now_playing();
-                                let audible = match np.active_provider_id.as_deref() {
-                                    Some(id) if id == pcm_provider_id => np.playing,
-                                    Some(_) => !(np.playing || np.paused),
-                                    None => true,
-                                };
+                                let audible = spotify_pcm_audible(&np, &pcm_provider_id);
                                 if audible != last_audible {
                                     stream.set_gain(if audible { 1.0 } else { 0.0 });
                                     last_audible = audible;
@@ -833,5 +841,30 @@ mod tests {
         assert_eq!(ev.duration_ms, Some(248_000));
         assert_eq!(ev.position_ms, Some(1_200));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spotify_pcm_audible_silences_when_provider_cleared_or_paused() {
+        let mut np = NowPlayingState {
+            active_provider_id: Some("spotify_connect".to_string()),
+            playing: true,
+            ..NowPlayingState::default()
+        };
+        assert!(spotify_pcm_audible(&np, "spotify_connect"));
+
+        np.playing = false;
+        np.paused = true;
+        assert!(!spotify_pcm_audible(&np, "spotify_connect"));
+
+        // stop_local() / media.stop clears active_provider_id to None: PCM MUST silence cleanly.
+        np.active_provider_id = None;
+        np.playing = true;
+        np.paused = false;
+        assert!(!spotify_pcm_audible(&np, "spotify_connect"));
+
+        // Different active provider also silences this pipe stream.
+        np.active_provider_id = Some("other_spotify".to_string());
+        np.playing = false;
+        assert!(!spotify_pcm_audible(&np, "spotify_connect"));
     }
 }

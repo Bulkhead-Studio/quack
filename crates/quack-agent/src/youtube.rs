@@ -33,8 +33,9 @@ pub const DEFAULT_YOUTUBE_INNERTUBE_BASE_URL: &str = "https://www.youtube.com";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_INNERTUBE_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INNERTUBE_JSON_DEPTH: usize = 48;
 
-fn is_valid_youtube_video_id(id: &str) -> bool {
+pub(crate) fn is_valid_youtube_video_id(id: &str) -> bool {
     id.len() == 11
         && id
             .bytes()
@@ -53,7 +54,7 @@ fn sanitize_youtube_thumb_url(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-async fn read_bounded_json(
+pub(crate) async fn read_bounded_json(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
@@ -400,39 +401,54 @@ impl HttpYouTubeInnertubeProvider {
     }
 }
 
+pub(crate) async fn query_innertube_search(
+    client: &reqwest::Client,
+    base_url: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<YouTubeVideo>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = limit.clamp(1, 20);
+    let clean_base = base_url.trim().trim_end_matches('/');
+    if !clean_base.starts_with("http://") && !clean_base.starts_with("https://") {
+        return Err("YouTube Innertube base_url must start with http:// or https://".into());
+    }
+    let url = format!("{clean_base}/youtubei/v1/search?prettyPrint=false");
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250501.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": q
+    });
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("youtube innertube search error: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!("youtube innertube search HTTP {}", resp.status()));
+    }
+    let val = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube search").await?;
+    let mut out = Vec::with_capacity(limit);
+    let mut seen = HashSet::new();
+    collect_innertube_videos_depth(&val, limit, 0, &mut seen, &mut out);
+    Ok(out)
+}
+
 #[async_trait]
 impl YouTubeCatalogProvider for HttpYouTubeInnertubeProvider {
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
-        let limit = limit.clamp(1, 20);
-        let url = format!("{}/youtubei/v1/search?prettyPrint=false", self.base_url);
-        let body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20250501.00.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
-            "query": query
-        });
-        let resp = self
-            .client
-            .post(&url)
-            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("youtube innertube search error: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("youtube innertube search HTTP {}", resp.status()));
-        }
-        let val =
-            read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube search").await?;
-        let mut out = Vec::with_capacity(limit);
-        let mut seen = HashSet::new();
-        collect_innertube_videos(&val, limit, &mut seen, &mut out);
-        Ok(out)
+        query_innertube_search(&self.client, &self.base_url, query, limit).await
     }
 
     async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
@@ -565,10 +581,9 @@ fn is_live_video_renderer(obj: &Value) -> bool {
                 .pointer("/thumbnailOverlayTimeStatusRenderer/style")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let text = overlay
-                .pointer("/thumbnailOverlayTimeStatusRenderer/text/simpleText")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let text = extract_innertube_text(
+                overlay.pointer("/thumbnailOverlayTimeStatusRenderer/text"),
+            );
             if style.eq_ignore_ascii_case("LIVE") || text.trim().eq_ignore_ascii_case("LIVE") {
                 return true;
             }
@@ -579,6 +594,25 @@ fn is_live_video_renderer(obj: &Value) -> bool {
         return true;
     }
     false
+}
+
+fn pick_innertube_thumbnail(obj: &Value) -> Option<String> {
+    let thumbs = obj.pointer("/thumbnail/thumbnails")?.as_array()?;
+    let mut best: Option<(u64, String)> = None;
+    for t in thumbs {
+        let Some(url) = t
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(sanitize_youtube_thumb_url)
+        else {
+            continue;
+        };
+        let w = t.get("width").and_then(Value::as_u64).unwrap_or(0);
+        if best.as_ref().is_none_or(|(b, _)| w >= *b) {
+            best = Some((w, url));
+        }
+    }
+    best.map(|(_, u)| u)
 }
 
 fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
@@ -612,7 +646,8 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     .map(|v| sanitize_text(extract_innertube_text(v).trim(), 96))
     .find(|s| !s.trim().is_empty());
     let channel = channel_raw.unwrap_or_else(|| "YouTube".to_string());
-    let thumb_url = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+    let thumb_url = pick_innertube_thumbnail(obj)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
     Some(YouTubeVideo {
         video_id,
         title,
@@ -622,13 +657,14 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     })
 }
 
-fn collect_innertube_videos(
+fn collect_innertube_videos_depth(
     val: &Value,
     limit: usize,
+    depth: usize,
     seen: &mut HashSet<String>,
     out: &mut Vec<YouTubeVideo>,
 ) {
-    if out.len() >= limit {
+    if out.len() >= limit || depth >= MAX_INNERTUBE_JSON_DEPTH {
         return;
     }
     match val {
@@ -646,7 +682,7 @@ fn collect_innertube_videos(
                 if k == "videoRenderer" {
                     continue;
                 }
-                collect_innertube_videos(child, limit, seen, out);
+                collect_innertube_videos_depth(child, limit, depth + 1, seen, out);
                 if out.len() >= limit {
                     return;
                 }
@@ -654,7 +690,7 @@ fn collect_innertube_videos(
         }
         Value::Array(arr) => {
             for child in arr {
-                collect_innertube_videos(child, limit, seen, out);
+                collect_innertube_videos_depth(child, limit, depth + 1, seen, out);
                 if out.len() >= limit {
                     return;
                 }
@@ -1109,6 +1145,9 @@ impl YouTubeService {
         query: Option<&str>,
     ) -> Result<YouTubePlaybackState, String> {
         let video = if let Some(vid) = video_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_valid_youtube_video_id(vid) {
+                return Err(format!("invalid YouTube video_id '{vid}'"));
+            }
             let cached = self
                 .last_results
                 .lock()
@@ -1203,7 +1242,10 @@ impl YouTubeService {
                 };
             }
             "stop" => {
-                *pb = YouTubePlaybackState::default();
+                *pb = YouTubePlaybackState {
+                    viewer_backend: self.viewer_backend,
+                    ..YouTubePlaybackState::default()
+                };
                 self.stop_revision.fetch_add(1, Ordering::Relaxed);
             }
             other => {
@@ -1222,7 +1264,10 @@ impl YouTubeService {
         self.stop_revision.fetch_add(1, Ordering::Relaxed);
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         if pb.status != YouTubeStatus::Idle {
-            *pb = YouTubePlaybackState::default();
+            *pb = YouTubePlaybackState {
+                viewer_backend: self.viewer_backend,
+                ..YouTubePlaybackState::default()
+            };
         }
         was_active
     }
@@ -1593,5 +1638,61 @@ mod tests {
             direct.viewer_url.as_deref(),
             Some("https://www.youtube.com/tv?v=directVid99")
         );
+    }
+
+    #[tokio::test]
+    async fn youtube_service_preserves_viewer_backend_on_stop_and_rejects_bad_ids() {
+        let yt = YouTubeService::with_backend(
+            Arc::new(FixtureYouTubeProvider::default()),
+            YouTubeViewerBackend::MpvYtDlp,
+            None,
+        )
+        .unwrap();
+        assert_eq!(yt.playback_state().viewer_backend, YouTubeViewerBackend::MpvYtDlp);
+
+        let invalid = yt.play(Some("../bad"), None).await.unwrap_err();
+        assert!(invalid.contains("invalid YouTube video_id"));
+
+        let playing = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        assert_eq!(playing.viewer_backend, YouTubeViewerBackend::MpvYtDlp);
+        assert_eq!(
+            playing.viewer_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=qkLullaby02")
+        );
+
+        let stopped = yt.control("stop", None).unwrap();
+        assert_eq!(stopped.status, YouTubeStatus::Idle);
+        assert_eq!(stopped.viewer_backend, YouTubeViewerBackend::MpvYtDlp);
+    }
+
+    #[test]
+    fn innertube_parser_skips_live_runs_and_bounds_json_depth() {
+        let live_runs = serde_json::json!({
+            "videoId": "liveRuns123",
+            "title": { "runs": [{ "text": "24/7 Live" }] },
+            "lengthText": { "simpleText": "0:00" },
+            "thumbnailOverlays": [{
+                "thumbnailOverlayTimeStatusRenderer": {
+                    "text": { "runs": [{ "text": "LIVE" }] }
+                }
+            }]
+        });
+        assert!(parse_innertube_video_renderer(&live_runs).is_none());
+
+        // Deeply nested JSON beyond MAX_INNERTUBE_JSON_DEPTH must terminate cleanly without stack overflow.
+        let mut nested = serde_json::json!({
+            "videoRenderer": {
+                "videoId": "deepVid1234",
+                "title": { "simpleText": "Deep" },
+                "lengthText": { "simpleText": "1:00" }
+            }
+        });
+        for _ in 0..(MAX_INNERTUBE_JSON_DEPTH + 16) {
+            nested = serde_json::json!([nested]);
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        collect_innertube_videos_depth(&nested, 5, 0, &mut seen, &mut out);
+        assert!(out.is_empty());
     }
 }

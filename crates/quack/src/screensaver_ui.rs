@@ -204,10 +204,29 @@ impl ScreensaverUiState {
         let settings = controller.runtime().ctx.settings.get();
         let page = screen.get_page();
         let setup_open = screen.get_quack_screensaver_setup_open();
-        let control_open = screen.get_control_open();
+        let control_open = screen.get_control_open() || screen.get_control_dragging();
         let jobs_open = screen.get_jobs_sheet_open();
         let dialog_open = !screen.get_dialog().is_empty();
         let clock_editor_open = screen.get_clock_editor_open();
+        let companion_open = screen.get_quack_companion_open();
+        let presence_setup_open = screen.get_quack_presence_setup_open();
+        let home_sheet_open = controller
+            .active_home_sheet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let wake_enroll_open = controller
+            .wake_enroll_controller()
+            .is_some_and(|e| e.snapshot().open);
+        let modal_overlay_open = setup_open
+            || control_open
+            || jobs_open
+            || dialog_open
+            || clock_editor_open
+            || companion_open
+            || presence_setup_open
+            || home_sheet_open
+            || wake_enroll_open;
         let voice_active = controller.is_voice_speaking();
         let video_keeps_awake = screen.get_mirror_active()
             || crate::ui::webview::visible()
@@ -235,11 +254,7 @@ impl ScreensaverUiState {
             || focus_changed
             || phase != Phase::Home
             || page != "home"
-            || setup_open
-            || control_open
-            || jobs_open
-            || dialog_open
-            || clock_editor_open
+            || modal_overlay_open
             || voice_active
             || video_keeps_awake
             || sound_playing
@@ -256,11 +271,11 @@ impl ScreensaverUiState {
             .started_active_app
             .as_deref()
             .is_some_and(|start_app| start_app != settings.active_app);
+        // Active voice conversations dock cleanly in the top Nest Hub bar and push the screensaver
+        // down instead of closing it; urgent alarms/offline and modal overlays still suppress it.
         let suppressed_now = settings.focus_mode == FocusMode::Sleep
-            || phase != Phase::Home
-            || setup_open
-            || control_open
-            || voice_active
+            || matches!(phase, Phase::Ringing | Phase::Offline)
+            || modal_overlay_open
             || video_keeps_awake
             || sound_playing
             || canvas_active;
@@ -278,10 +293,23 @@ impl ScreensaverUiState {
                 ScreensaverWorkerMsg::SlideReady(decoded) => {
                     self.decode_in_flight = false;
                     let still_suppressed = settings.focus_mode == FocusMode::Sleep
-                        || phase != Phase::Home
+                        || matches!(phase, Phase::Ringing | Phase::Offline)
                         || screen.get_quack_screensaver_setup_open()
                         || screen.get_control_open()
-                        || controller.is_voice_speaking()
+                        || screen.get_control_dragging()
+                        || screen.get_jobs_sheet_open()
+                        || !screen.get_dialog().is_empty()
+                        || screen.get_clock_editor_open()
+                        || screen.get_quack_companion_open()
+                        || screen.get_quack_presence_setup_open()
+                        || controller
+                            .active_home_sheet
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                        || controller
+                            .wake_enroll_controller()
+                            .is_some_and(|e| e.snapshot().open)
                         || controller.runtime().ctx.canvas.snapshot().active;
                     if still_suppressed {
                         continue;
@@ -386,12 +414,7 @@ impl ScreensaverUiState {
         }
 
         // 5. Automatic idle entry on the Clock page (never in Sleep focus).
-        let on_clock_page = page == "home"
-            && !setup_open
-            && !control_open
-            && !jobs_open
-            && !dialog_open
-            && !clock_editor_open;
+        let on_clock_page = page == "home" && !modal_overlay_open;
         if !self.active
             && !self.decode_in_flight
             && settings.screensaver_enabled

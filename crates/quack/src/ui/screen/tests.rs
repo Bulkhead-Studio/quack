@@ -834,7 +834,8 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
 #[cfg(feature = "qa")]
 #[test]
 fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
-    use slint::LogicalSize;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize};
 
     let prepared = super::super::renderer::prepare_fb(
         super::super::renderer::Kind::Headless,
@@ -854,6 +855,29 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
             .find(|el| el["label"] == label && el["role"] == role)
             .cloned()
     };
+    let tap = |x: f32, y: f32| {
+        let pos = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position: pos, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position: pos, button });
+    };
+    let swipe = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let p0 = LogicalPosition::new(x0, y0);
+        let p1 = LogicalPosition::new(x1, y1);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: p0 });
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position: p0, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: p1 });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position: p1, button });
+    };
 
     for (width, height) in [(1280.0_f32, 800.0_f32), (800.0_f32, 1280.0_f32)] {
         Screen::window(&w).set_size(LogicalSize::new(width, height));
@@ -868,23 +892,52 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
             find_el(&tree, "Raw ASR babble", "Text").is_none(),
             "compact top bar must never display raw heard text while answer is empty ({width}x{height})"
         );
-        let read_btn = find_el(&tree, "Read thread", "Button").expect("Read thread button visible");
-        let stop_btn = find_el(&tree, "Stop", "Button").expect("Stop button visible");
-        let settings_hdr = find_el(&tree, "Settings", "Text").expect("Settings header visible");
-        let read_bottom = read_btn["bounds"][1].as_f64().unwrap() + read_btn["bounds"][3].as_f64().unwrap();
-        let stop_bottom = stop_btn["bounds"][1].as_f64().unwrap() + stop_btn["bounds"][3].as_f64().unwrap();
-        let hdr_y = settings_hdr["bounds"][1].as_f64().unwrap();
-        assert!(read_bottom <= 76.0 && stop_bottom <= 76.0, "bar controls must stay inside 76px top bar");
         assert!(
-            hdr_y >= 72.0 && hdr_y >= read_bottom.max(stop_bottom),
-            "Settings header (y={hdr_y}) must sit cleanly below docked top bar ({read_bottom}, {stop_bottom})"
+            find_el(&tree, "Read thread", "Button").is_none(),
+            "docked voice bar must not expose a Read thread button ({width}x{height})"
         );
+        assert!(
+            find_el(&tree, "Stop", "Button").is_none(),
+            "docked voice bar must not expose a Stop button ({width}x{height})"
+        );
+        let voice_bar = find_el(&tree, "Voice bar", "Button").expect("Voice bar gesture surface visible");
+        let bar_y = voice_bar["bounds"][1].as_f64().unwrap();
+        let bar_bottom = bar_y + voice_bar["bounds"][3].as_f64().unwrap();
+        assert!(
+            bar_y >= 0.0 && bar_bottom <= 76.5,
+            "Voice bar gesture surface must sit inside y=0..76 ({bar_y}..{bar_bottom})"
+        );
+        let settings_hdr = find_el(&tree, "Settings", "Text").expect("Settings header visible");
+        let hdr_y = settings_hdr["bounds"][1].as_f64().unwrap();
+        assert!(
+            hdr_y >= 72.0 && hdr_y >= bar_bottom,
+            "Settings header (y={hdr_y}) must sit cleanly below docked top bar ({bar_bottom})"
+        );
+
+        // Stationary tap on Voice bar opens live conversation thread sheet; backdrop tap closes it.
+        let bar_cx = (voice_bar["bounds"][0].as_f64().unwrap() + voice_bar["bounds"][2].as_f64().unwrap() / 2.0) as f32;
+        let bar_cy = (bar_y + voice_bar["bounds"][3].as_f64().unwrap() / 2.0) as f32;
+        tap(bar_cx, bar_cy);
+        let (tree_thread, _) = w.qa_ui_tree();
+        assert!(w.get_voice_thread_open(), "tap on Voice bar must open live thread sheet");
+        assert!(find_el(&tree_thread, "Current conversation", "Text").is_some());
+        assert!(find_el(&tree_thread, "Stop", "Button").is_some());
+        tap(12.0, height - 12.0);
+        assert!(!w.get_voice_thread_open(), "tapping thread backdrop must dismiss live thread sheet");
+
+        // Swipe down on Voice bar also opens live thread sheet.
+        swipe(bar_cx, 18.0, bar_cx, 66.0);
+        assert!(w.get_voice_thread_open(), "swipe down on Voice bar must open live thread sheet");
+        tap(12.0, height - 12.0);
+        assert!(!w.get_voice_thread_open());
 
         w.set_state("speaking".into());
         w.set_answer("Quack calm answer".into());
         let (tree_speaking, _) = w.qa_ui_tree();
         assert!(find_el(&tree_speaking, "Quack calm answer", "Text").is_some());
         assert!(find_el(&tree_speaking, "Raw ASR babble", "Text").is_none());
+        assert!(find_el(&tree_speaking, "Read thread", "Button").is_none());
+        assert!(find_el(&tree_speaking, "Stop", "Button").is_none());
 
         // Expanded second sub-row (tool pill) pushes Settings further to >= 118px.
         w.set_voice_tool_text("Kitchen light · On".into());
@@ -894,5 +947,176 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
             settings_pushed["bounds"][1].as_f64().unwrap() >= 118.0,
             "expanded 118px bar must push Settings header below 118px"
         );
+
+        // Swipe up on Voice bar dismisses the docked bar cleanly.
+        swipe(bar_cx, 64.0, bar_cx, 10.0);
+        let (tree_dismissed, _) = w.qa_ui_tree();
+        assert!(
+            find_el(&tree_dismissed, "Voice bar", "Button").is_none(),
+            "swipe up on Voice bar must dismiss docked bar ({width}x{height})"
+        );
+        w.set_state("home".into());
+        w.set_voice_tool_text("".into());
     }
+}
+
+#[cfg(feature = "qa")]
+#[test]
+fn muted_mic_status_row_clears_localized_clock_date_and_weather() {
+    use slint::LogicalSize;
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let w = prepared.screen;
+    w.set_still(true);
+    w.set_page("home".into());
+    w.set_clock_face("minimal".into());
+    w.set_clock_show_date(true);
+    w.set_date("Wednesday 30 September".into());
+    w.set_weather_shown(true);
+    w.set_temperature("22°".into());
+    w.set_mic_off_line("Microphone off".into());
+    w.set_mic_off(true);
+
+    let find_text = |tree: &serde_json::Value, label: &str| {
+        tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["label"] == label && el["role"] == "Text")
+            .cloned()
+    };
+
+    for (width, height) in [(1280.0_f32, 800.0_f32), (800.0_f32, 1280.0_f32)] {
+        Screen::window(&w).set_size(LogicalSize::new(width, height));
+        w.set_active_timer_glance_text("".into());
+        w.invoke_reveal_clock_controls();
+
+        let (tree, _) = w.qa_ui_tree();
+        let mic_el = find_text(&tree, "Microphone off").expect("muted mic status label present");
+        let date_el = find_text(&tree, "Wednesday 30 September").expect("clock date label present");
+        let status_bottom = mic_el["bounds"][1].as_f64().unwrap() + mic_el["bounds"][3].as_f64().unwrap();
+        let date_top = date_el["bounds"][1].as_f64().unwrap();
+        assert!(
+            status_bottom + 8.0 <= date_top,
+            "muted mic status bottom ({status_bottom}) + 8 must clear clock date top ({date_top}) in {width}x{height}"
+        );
+
+        // With an active timer glance pill stacked above, status row and date must still stay clear.
+        w.set_active_timer_glance_text("4:32".into());
+        let (tree_timer, _) = w.qa_ui_tree();
+        let mic_timer = find_text(&tree_timer, "Microphone off").expect("muted mic visible with timer pill");
+        let date_timer = find_text(&tree_timer, "Wednesday 30 September").expect("clock date visible with timer pill");
+        let timer_status_bottom =
+            mic_timer["bounds"][1].as_f64().unwrap() + mic_timer["bounds"][3].as_f64().unwrap();
+        let timer_date_top = date_timer["bounds"][1].as_f64().unwrap();
+        assert!(
+            timer_status_bottom + 8.0 <= timer_date_top,
+            "with timer glance pill, mic status bottom ({timer_status_bottom}) + 8 must clear date top ({timer_date_top}) in {width}x{height}"
+        );
+    }
+}
+
+#[cfg(feature = "qa")]
+#[test]
+fn coupled_overlay_and_voice_state_guards() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{LogicalPosition, LogicalSize};
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let w = prepared.screen;
+    Screen::window(&w).set_size(LogicalSize::new(1280.0, 800.0));
+    w.set_still(true);
+    w.set_page("home".into());
+
+    let find_el = |tree: &serde_json::Value, label: &str, role: &str| {
+        tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["label"] == label && el["role"] == role)
+            .cloned()
+    };
+
+    // 1. Error -> swipe-up dismiss -> direct Listening transition must clear voice_dismissed.
+    w.set_state("error".into());
+    assert!(w.get_qa_voice_error_visible());
+    let (tree_err, _) = w.qa_ui_tree();
+    assert!(find_el(&tree_err, "Voice bar", "Button").is_some());
+
+    let start = LogicalPosition::new(640.0, 64.0);
+    let end = LogicalPosition::new(640.0, 10.0);
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position: start, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: end });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position: end, button });
+
+    let (tree_dismissed, _) = w.qa_ui_tree();
+    assert!(find_el(&tree_dismissed, "Voice bar", "Button").is_none());
+    assert!(!w.get_qa_voice_error_visible());
+
+    w.set_state("listening".into());
+    let (tree_listening, _) = w.qa_ui_tree();
+    assert!(
+        find_el(&tree_listening, "Voice bar", "Button").is_some(),
+        "transitioning directly from dismissed Error to Listening must show Voice bar again"
+    );
+
+    // 2. Ringing clears Control Tray, Dialogs, and live Voice thread sheet.
+    w.set_control_open(true);
+    w.set_dialog("new-timer".into());
+    w.set_voice_thread_open(true);
+    assert!(w.get_control_open());
+    assert_eq!(w.get_dialog(), "new-timer");
+    assert!(w.get_voice_thread_open());
+
+    w.set_state("ringing".into());
+    assert!(!w.get_control_open(), "ringing must close control tray");
+    assert!(w.get_dialog().is_empty(), "ringing must dismiss open dialog");
+    assert!(!w.get_voice_thread_open(), "ringing must close live voice thread");
+    assert!(!w.get_qa_control_visible(), "ringing must hide control tray");
+
+    // 3. Night mode unmounts Canvas Stage and Sounds Overlay cleanly.
+    w.set_state("home".into());
+    w.set_night(false);
+    w.set_clock_face("minimal".into());
+    w.set_quack_canvas_title("Canvas Night Test".into());
+    w.set_quack_canvas_active(true);
+    let (tree_canvas, _) = w.qa_ui_tree();
+    assert!(find_el(&tree_canvas, "Canvas Night Test", "Text").is_some());
+
+    w.set_night(true);
+    let (tree_canvas_night, _) = w.qa_ui_tree();
+    assert!(
+        find_el(&tree_canvas_night, "Canvas Night Test", "Text").is_none(),
+        "is-night must hide QuackCanvasStage"
+    );
+
+    w.set_quack_canvas_active(false);
+    w.set_night(false);
+    w.set_sounds_title("Ocean Night Test".into());
+    w.set_sounds_fullbleed(true);
+    let (tree_sounds, _) = w.qa_ui_tree();
+    assert!(find_el(&tree_sounds, "Ocean Night Test", "Text").is_some());
+
+    w.set_night(true);
+    let (tree_sounds_night, _) = w.qa_ui_tree();
+    assert!(
+        find_el(&tree_sounds_night, "Ocean Night Test", "Text").is_none(),
+        "is-night must hide QuackSoundsOverlay"
+    );
 }

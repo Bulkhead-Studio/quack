@@ -324,13 +324,12 @@ export component CompanionWindow inherits Window {
         }
     }
     changed portrait => {
-        if (!root.control-dragging) {
-            root.control-drag-y = -control.height;
-        }
+        root.reset-gestures();
         if (!root.is-night && !root.still) {
             root.orient-snapping = true;
             root.orient-tilt = root.portrait ? 8deg : -8deg;
             root.orient-settle = 0.0;
+            orient-settle-timer.running = false;
             orient-settle-timer.running = true;
         }
     }
@@ -353,11 +352,12 @@ export component CompanionWindow inherits Window {
         }
     }
     changed norm-page => {
-        root.home-body-dragging = false;
-        root.control-edge-pressed = false;
-        if (!root.is-night && !root.still && !root.back-dragging) {
+        let was-back-drag = root.back-dragging;
+        root.reset-gestures();
+        if (!root.is-night && !root.still && !was-back-drag) {
             root.page-snapping = true;
             root.page-settle = 0.0;
+            page-settle-timer.running = false;
             page-settle-timer.running = true;
         }
     }
@@ -504,7 +504,8 @@ export component CompanionWindow inherits Window {
     callback quack-restart-confirmed();
     callback request-quack-restart();
     property <bool> restart-confirmation-open: false;
-    property <bool> restart-confirmation-blocked: root.starting || root.ringing || root.noticing;
+    property <bool> restart-confirmation-blocked: root.starting || root.ringing || root.noticing
+        || root.is-night || root.ask-shown || root.ask-done;
     changed restart-confirmation-blocked => {
         if (root.restart-confirmation-blocked) {
             root.restart-confirmation-open = false;
@@ -1157,8 +1158,9 @@ export component CompanionWindow inherits Window {
     }
     property <float> mirror-t: root.mirror-freeze >= 0 ? root.mirror-freeze : root.mirror-in;
     // The video centred, as large as it fits without distortion (whole pixels).
+    property <length> mirror-stage-h: max(1px, root.height - root.voice-bar-height);
     property <float> mirror-scale: min(root.width / max(1px, root.mirror-frame-width),
-        root.height / max(1px, root.mirror-frame-height));
+        root.mirror-stage-h / max(1px, root.mirror-frame-height));
     property <length> mirror-w: round(root.mirror-frame-width * root.mirror-scale / 1px) * 1px;
     property <length> mirror-h: round(root.mirror-frame-height * root.mirror-scale / 1px) * 1px;
     // Each black band at the sides. A portrait sender leaves wide ones (an upright phone 456 px,
@@ -1169,17 +1171,79 @@ export component CompanionWindow inherits Window {
     // How much of Alfred's own screen is covered (it steps back under Casa or the mirror).
     property <float> covered: max(root.casa-cover, root.mirror-t);
     changed state => {
+        if (root.state == "listening" || !root.conversation) {
+            root.voice-dismissed = false;
+        }
         if (root.state == "listening") { root.reveal-clock-controls(); }
         root.dialog = "";
         root.state-changed(root.state);
     }
     changed page => {
+        root.dialog = "";
+        root.control-open = false;
+        root.clock-editor-open = false;
+        root.jobs-sheet-open = false;
         root.restart-confirmation-open = false;
         root.quack-weather-detail-kind = "";
+        if (root.norm-page != "chat") {
+            root.chat-open-session-id = "";
+            root.chat-open-session-title = "";
+            root.chat-open-session-meta = "";
+        }
         if (root.page != "mirror") {
             root.page-under = root.page;
         }
         root.page-changed(root.page);
+    }
+    changed ringing => {
+        if (root.ringing) {
+            root.dismiss-transient-overlays();
+            root.voice-thread-open = false;
+            root.voice-keep-reading = false;
+            root.clock-controls-seconds = 0;
+        }
+    }
+    changed noticing => {
+        if (root.noticing) {
+            root.dismiss-transient-overlays();
+            root.voice-thread-open = false;
+            root.voice-keep-reading = false;
+        }
+    }
+    changed ask-shown => {
+        if (root.ask-shown) {
+            root.reset-gestures();
+            root.control-open = false;
+            root.dialog = "";
+            root.jobs-sheet-open = false;
+            root.clock-editor-open = false;
+            root.restart-confirmation-open = false;
+        }
+    }
+    changed shell-gestures-enabled => {
+        if (!root.shell-gestures-enabled) {
+            root.reset-gestures();
+        }
+    }
+    changed control-open => {
+        root.control-dragging = false;
+        root.control-bg-dragging = false;
+        root.control-handle-pressed = false;
+        root.control-edge-pressed = false;
+        root.control-max-dy = 0px;
+        root.control-close-max-dy = 0px;
+        if (!root.control-open) {
+            root.control-drag-y = -control.height;
+            root.control-open-notified = false;
+        } else {
+            root.clock-controls-seconds = 0;
+        }
+    }
+    changed sounds-title => {
+        root.sounds-controls-visible = false;
+        if (root.sounds-title != "") {
+            root.jobs-sheet-open = false;
+        }
     }
     // The desk page drawn under the mirrored screen is the one it opened over: the home steps
     // back as it was while the mirror comes in (and comes forward as it is), not an empty desk.
@@ -1364,6 +1428,56 @@ export component CompanionWindow inherits Window {
             return false;
         }
         return true;
+    }
+
+    function reset-gestures() {
+        root.back-dragging = false;
+        root.back-drag-x = 0px;
+        root.home-body-dragging = false;
+        home-view.lp-armed = false;
+        root.control-edge-pressed = false;
+        root.control-dragging = false;
+        root.control-bg-dragging = false;
+        root.control-handle-pressed = false;
+        root.control-max-dy = 0px;
+        root.control-close-max-dy = 0px;
+        root.control-drag-y = -control.height;
+        root.control-open-notified = false;
+    }
+
+    function dismiss-transient-overlays() {
+        root.reset-gestures();
+        root.dialog = "";
+        root.control-open = false;
+        root.clock-editor-open = false;
+        root.jobs-sheet-open = false;
+        root.restart-confirmation-open = false;
+        root.quack-weather-detail-kind = "";
+        root.chat-open-session-id = "";
+        root.chat-open-session-title = "";
+        root.chat-open-session-meta = "";
+        root.sounds-controls-visible = false;
+        if (root.quack-screensaver-setup-open) {
+            root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-qr-open = false;
+            root.quack-screensaver-setup-closed();
+        } else {
+            root.quack-screensaver-qr-open = false;
+        }
+        if (root.quack-presence-setup-open) {
+            root.quack-presence-setup-open = false;
+            root.quack-presence-setup-closed();
+        }
+        if (root.quack-companion-open) {
+            root.quack-companion-open = false;
+            root.quack-companion-close-requested();
+        }
+        if (root.home-control-sheet.open) {
+            root.home-sheet-closed();
+        }
+        if (root.quack-canvas-active) {
+            root.quack-canvas-close();
+        }
     }
 
     function move-shell(direction: int) {
@@ -1551,8 +1665,13 @@ export component CompanionWindow inherits Window {
     }
     changed is-night => {
         root.clock-controls-seconds = 0;
-        root.home-body-dragging = false;
-        root.control-edge-pressed = false;
+        if (root.is-night) {
+            root.dismiss-transient-overlays();
+            root.voice-thread-open = false;
+            root.voice-keep-reading = false;
+        } else {
+            root.reset-gestures();
+        }
     }
 
     // This opaque transform contains every native page and overlay during rotation.
@@ -1780,8 +1899,10 @@ export component CompanionWindow inherits Window {
         }
 
         property <duration> morph-dur: (root.is-night || root.still || root.orient-snapping) ? 0ms : 240ms;
-        property <length> top-pill-offset: (root.timer-glance-visible && root.floating-voice-tool-visible) ? 100px
-            : (root.timer-glance-visible || root.floating-voice-tool-visible) ? 48px : 0px;
+        property <bool> status-row-shown: (root.show-quiet-line || root.mic-off) && !Grid.compact;
+        property <length> top-pill-offset: ((root.timer-glance-visible && root.floating-voice-tool-visible) ? 100px
+            : (root.timer-glance-visible || root.floating-voice-tool-visible) ? 48px : 0px)
+            + (self.status-row-shown ? 44px : 0px);
 
         if root.clock-face == "flip": QuackFlipClock {
             big: true;
@@ -1861,6 +1982,8 @@ export component CompanionWindow inherits Window {
                 color: root.clock-face == "night" ? Theme.night : (home-view.minimal-eyebrow ? Theme.text-3 : Theme.text-2);
                 vertical-alignment: center;
                 overflow: elide;
+                accessible-role: text;
+                accessible-label: self.text;
             }
             if root.clock-show-date && root.weather-shown: Rectangle {
                 width: home-view.minimal-eyebrow ? 5px : 6px;
@@ -2542,7 +2665,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Project Quack Interactive Canvas Stage (mounted below Voice Mode & Control Tray).
-    if root.quack-canvas-active: QuackCanvasStage {
+    if root.quack-canvas-active && root.desk && !root.is-night: QuackCanvasStage {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -3874,7 +3997,7 @@ export component CompanionWindow inherits Window {
     // Focus and microphone privacy appear side by side when both are on.
     if (root.show-quiet-line || root.mic-off) && (root.night-home || (root.desk && root.desk-page == "home" && !Grid.compact)): HorizontalLayout {
         x: root.desk-cx - self.width / 2;
-        y: 22px;
+        y: root.night-home ? 22px : (22px + (root.timer-glance-visible ? 48px : 0px) + (root.floating-voice-tool-visible ? 52px : 0px));
         width: min(self.preferred-width, root.desk-width - 140px);
         height: 32px;
         spacing: 10px;
@@ -3901,6 +4024,8 @@ export component CompanionWindow inherits Window {
                 color: root.night-home ? Theme.night : Theme.text-2;
                 vertical-alignment: center;
                 overflow: elide;
+                accessible-role: text;
+                accessible-label: self.text;
             }
         }
         if root.show-quiet-line && root.mic-off: Rectangle {
@@ -3922,6 +4047,8 @@ export component CompanionWindow inherits Window {
             color: root.night-home ? Theme.night : Theme.danger;
             vertical-alignment: center;
             overflow: elide;
+            accessible-role: text;
+            accessible-label: self.text;
         }
     }
 
@@ -3936,7 +4063,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Dialogs on the desk.
-    if root.dialog == "photo-delete": Dialog {
+    if root.dialog == "photo-delete" && root.desk && !root.is-night: Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: Icons.delete-48;
         title: root.t.photo-delete-question;
@@ -3949,7 +4076,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if root.dialog == "unlink": Dialog {
+    if root.dialog == "unlink" && root.desk && !root.is-night: Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: Icons.close-48;
         title: root.t.ha-unlink-question;
@@ -3962,7 +4089,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if root.dialog == "clear": Dialog {
+    if root.dialog == "clear" && root.desk && !root.is-night: Dialog {
         centre-x: (root.portrait || root.chat-page-shown) ? root.width / 2 : Grid.col-cx;
         icon: Icons.delete-48;
         title: root.t.clear-question;
@@ -3976,7 +4103,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if root.dialog == "new-timer": new-timer := Dialog {
+    if root.dialog == "new-timer" && root.desk && !root.is-night: new-timer := Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         property <int> minutes: 5;
         title: root.t.new-timer;
@@ -4009,7 +4136,7 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if root.dialog == "new-alarm": new-alarm := Dialog {
+    if root.dialog == "new-alarm" && root.desk && !root.is-night: new-alarm := Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         property <int> hour: 7;
         property <int> minute: 0;
@@ -4085,11 +4212,12 @@ export component CompanionWindow inherits Window {
         // It moves the way the swipe that closes it goes, as Home Assistant's view: in from the
         // side away from the home button's edge, out towards it (edge right: out to the left).
         property <length> off-w: round((1 - root.mirror-t) * root.width / 1px) * 1px;
-        property <length> off-h: round((1 - root.mirror-t) * root.height / 1px) * 1px;
+        property <length> off-h: round((1 - root.mirror-t) * root.mirror-stage-h / 1px) * 1px;
         x: CasaBridge.edge == "right" ? -self.off-w : CasaBridge.edge == "left" ? self.off-w : 0;
-        y: CasaBridge.edge == "bottom" ? -self.off-h : CasaBridge.edge == "top" ? self.off-h : 0;
+        y: root.voice-bar-height + (CasaBridge.edge == "bottom" ? -self.off-h : CasaBridge.edge == "top" ? self.off-h : 0);
         width: root.width;
-        height: root.height;
+        height: root.mirror-stage-h;
+        clip: true;
         background: #000000;
         // A tap on the picture: with the bar shown it goes, otherwise it comes up.
         TouchArea {
@@ -4160,7 +4288,7 @@ export component CompanionWindow inherits Window {
         if root.mirror-sides: Rectangle {
             x: 0;
             width: root.mirror-band;
-            height: root.height;
+            height: parent.height;
             // Home, top left (the same button as over a sideways video), drawn last: nothing
             // of the band ever covers it.
             MirrorHomeButton {
@@ -4176,7 +4304,7 @@ export component CompanionWindow inherits Window {
         if root.mirror-sides: Rectangle {
             x: root.width - root.mirror-band;
             width: root.mirror-band;
-            height: root.height;
+            height: parent.height;
             property <length> cx: self.width / 2;
             Text {
                 x: 0;
@@ -4262,7 +4390,7 @@ export component CompanionWindow inherits Window {
         // and hidden with the bar below (a tap). In the band above the video when there is one
         // (a sideways phone leaves ~104 px), else over the picture on a veil.
         if !root.mirror-sides: mirror-top := Rectangle {
-            property <length> band: (root.height - root.mirror-h) / 2;
+            property <length> band: (parent.height - root.mirror-h) / 2;
             property <bool> fits: self.band >= 56px;
             x: 0;
             y: 0;
@@ -4311,7 +4439,7 @@ export component CompanionWindow inherits Window {
             x: (parent.width - self.width) / 2;
             width: min(parent.width - 32px, root.mirror-session == "" ? 360px : 540px);
             height: root.mirror-session == "" ? 52px : 148px;
-            property <length> vband: (root.height - root.mirror-h) / 2;
+            property <length> vband: (parent.height - root.mirror-h) / 2;
             y: !root.mirror-chrome && !overlay-transport.scrubbing ? parent.height + 8px
                 : self.vband >= self.height + 8px ? parent.height - self.vband + (self.vband - self.height) / 2
                 : parent.height - 16px - self.height;
@@ -4426,7 +4554,7 @@ export component CompanionWindow inherits Window {
     // pop-up with a turning icon over the page, nothing to touch until it is done.
     // ---- Home Assistant's setup ended badly: its reason, until OK.
     // Its end: "All set" (done) with the gold check, or what went wrong in red.
-    if !root.ha-busy && root.ha-line != "" && root.desk && root.desk-page == "ha": Dialog {
+    if !root.ha-busy && root.ha-line != "" && root.desk && root.desk-page == "ha" && !root.is-night: Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: root.ha-done ? Icons.check-circle-48 : Icons.alert-circle-64;
         icon-color: root.ha-done ? Theme.accent : Theme.danger;
@@ -4437,7 +4565,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.ha-popup && root.desk && root.desk-page == "ha": Dialog {
+    if root.ha-popup && root.desk && root.desk-page == "ha" && !root.is-night: Dialog {
         centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
         icon: Icons.refresh-44;
         spinning: true;
@@ -4484,13 +4612,17 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Apple TV-caliber Photo Screen Saver overlay (right before Control Tray, hidden in Sleep/Voice/Ringing/Setup) ----
+    // ---- Apple TV-caliber Photo Screen Saver overlay (right before Control Tray, hidden in Sleep/Ringing/Setup) ----
     screensaver-overlay := QuackScreensaverOverlay {
-        x: 0;
-        y: 0;
+        x: 0px;
+        y: root.voice-bar-height;
         width: root.width;
-        height: root.height;
-        active: root.quack-screensaver-active && !root.is-night && root.desk;
+        height: root.height - root.voice-bar-height;
+        clip: true;
+        top-inset: root.voice-bar-height;
+        active: root.quack-screensaver-active && !root.is-night && root.desk
+            && !root.ask-shown && !root.ask-done && !root.restart-confirmation-open
+            && !root.has-back-overlay && !root.wake-enroll-open;
         exit-label: root.norm-page == "home" ? "Clock" : "Done";
         paused: root.quack-screensaver-paused;
         still: root.is-night || root.still;
@@ -4533,11 +4665,12 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing: QuackSoundsOverlay {
+    if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: QuackSoundsOverlay {
         x: 0px;
         y: root.voice-bar-height;
         width: root.width;
         height: root.height - root.voice-bar-height;
+        top-inset: root.voice-bar-height;
         image: root.sounds-image;
         title: root.sounds-title;
         subtitle: root.sounds-subtitle;
@@ -4567,7 +4700,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing: Rectangle {
+    if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: Rectangle {
         background: root.sounds-background;
         x: 0px;
         y: root.voice-bar-height;
@@ -4713,9 +4846,10 @@ export component CompanionWindow inherits Window {
         }
     }
     // ---- Phone Companion tap-to-approve banner (hidden during Sleep focus or when overlay is open) ----
-    if root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep": QuackCompanionPairBanner {
+    if root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep"
+        && root.desk && !root.is-night: QuackCompanionPairBanner {
         x: (root.width - self.width) / 2;
-        y: 16px;
+        y: root.voice-bar-height + 16px;
         width: min(720px, root.width - 48px);
         still: root.is-night || root.still;
         pending-device-name: root.quack-companion-pending-device;
@@ -4737,9 +4871,9 @@ export component CompanionWindow inherits Window {
         height: root.height;
         // Paint only the scrim with alpha so its TouchArea does not trigger a viewport-sized layer.
         background: #000000.with-alpha(self.open-amt * 0.72);
-        visible: self.open-amt > 0.01;
+        visible: root.desk && !root.ask-shown && !root.ask-done && self.open-amt > 0.01;
         TouchArea {
-            enabled: root.control-open || root.control-dragging;
+            enabled: root.desk && !root.ask-shown && !root.ask-done && (root.control-open || root.control-dragging);
             clicked => {
                 root.control-open = false;
                 root.control-dragging = false;
@@ -4752,7 +4886,7 @@ export component CompanionWindow inherits Window {
     // Stationary swipe-up-to-close / surface-tap-swallow area directly behind `control`.
     // Interactive children inside `control` (tiles, sliders, music buttons) sit above it in
     // z-order; keeping this TouchArea stationary eliminates self-moving coordinate jitter.
-    if root.control-open || root.control-bg-dragging: TouchArea {
+    if root.desk && !root.ask-shown && !root.ask-done && (root.control-open || root.control-bg-dragging): TouchArea {
         x: control.x;
         y: 0px;
         width: control.width;
@@ -4815,7 +4949,7 @@ export component CompanionWindow inherits Window {
         // sliders & tiles emerge immediately on pull-down with zero 250px empty black footer.
         height: min(root.height, self.content-end + 76px);
         clip: true;
-        visible: self.open-t > 0.002;
+        visible: root.desk && !root.ask-shown && !root.ask-done && self.open-t > 0.002;
         // The inset content never reaches the rounded bottom corners. Keep
         // clipping rectangular so FemtoVG can scissor instead of allocating
         // a full tray-sized layer on the first visible frame.
@@ -5113,7 +5247,7 @@ export component CompanionWindow inherits Window {
     }
     // Stationary top-z bottom grabber TouchArea (lives outside `control` so moving `control.y`
     // never causes self-moving TouchArea coordinate oscillation during swipe-up-to-close).
-    if root.control-open || root.control-handle-pressed: TouchArea {
+    if root.desk && !root.ask-shown && !root.ask-done && (root.control-open || root.control-handle-pressed): TouchArea {
         x: control.x + (control.width - 260px) / 2;
         y: control.height - 64px;
         width: 260px;
@@ -5153,7 +5287,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Guided 3-tap On-Device Wake Word Enrollment Overlay.
-    if root.wake-enroll-open: QuackWakeEnrollOverlay {
+    if root.wake-enroll-open && !root.ringing && !root.starting: QuackWakeEnrollOverlay {
         width: root.width;
         height: root.height;
         step: root.wake-enroll-step;
@@ -5207,7 +5341,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Photo Screen Saver Setup & Zero-Typing iCloud QR Link overlay ----
-    if root.quack-screensaver-setup-open: QuackScreensaverSetupOverlay {
+    if root.quack-screensaver-setup-open && root.desk && !root.is-night: QuackScreensaverSetupOverlay {
         x: 0;
         y: 0;
         width: root.width;
@@ -5268,6 +5402,7 @@ export component CompanionWindow inherits Window {
         }
         preview-clicked => {
             root.quack-screensaver-setup-open = false;
+            root.quack-screensaver-qr-open = false;
             root.quack-screensaver-preview();
         }
         close-clicked => {
@@ -5278,7 +5413,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Auto Presence & Auto-Wake Setup overlay ----
-    if root.quack-presence-setup-open: QuackPresenceSetupOverlay {
+    if root.quack-presence-setup-open && root.desk && !root.is-night: QuackPresenceSetupOverlay {
         x: 0;
         y: 0;
         width: root.width;
@@ -5318,7 +5453,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Local Web Companion (Phone Companion QR & Pairing) overlay ----
-    if root.quack-companion-open: QuackCompanionOverlay {
+    if root.quack-companion-open && root.desk && !root.is-night: QuackCompanionOverlay {
         x: 0;
         y: 0;
         width: root.width;
@@ -5359,7 +5494,7 @@ export component CompanionWindow inherits Window {
         && (root.conversation || (root.desk && (root.norm-page == "sounds-library"
             || root.norm-page == "airplay"))): QuackJobCornerArc {
         x: parent.width - 154px;
-        y: 18px;
+        y: root.voice-bar-height + 18px;
         running: root.jobs-any-running;
         ready: root.jobs-any-ready;
         progress: root.jobs-top-progress;
@@ -5369,7 +5504,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Background Tasks overlay sheet (tapped from corner arc, Control Tray, or Clock job card; never in Night mode).
-    if root.jobs-sheet-open && !root.is-night && root.sounds-title == "": QuackJobsSheet {
+    if root.jobs-sheet-open && root.desk && !root.is-night && root.sounds-title == "": QuackJobsSheet {
         jobs: root.jobs;
         close => {
             root.jobs-sheet-open = false;
@@ -5395,7 +5530,7 @@ export component CompanionWindow inherits Window {
     // ---- Camera Active Green Dot (top-right, #30D158, 8px — invisible when camera-streaming == false).
     if root.camera-streaming: Rectangle {
         x: 1258px;
-        y: 14px;
+        y: root.voice-bar-height + 14px;
         width: 8px;
         height: 8px;
         border-radius: 4px;
@@ -5405,7 +5540,7 @@ export component CompanionWindow inherits Window {
     // ---- 2-second Camera Shutter Toast Pill (bound by Wave 2 camera_ui.rs; invisible when empty).
     Rectangle {
         x: (root.width - self.width) / 2;
-        y: root.camera-toast != "" ? 22px : 6px;
+        y: root.voice-bar-height + (root.camera-toast != "" ? 22px : 6px);
         width: cam-toast-row.preferred-width;
         height: 44px;
         border-radius: 22px;
@@ -5537,7 +5672,7 @@ export component CompanionWindow inherits Window {
         width: min(620px, parent.width - 48px);
         height: 56px;
         x: (parent.width - self.width) / 2;
-        y: root.voice-bar-height + 26px;
+        y: root.voice-bar-height + (root.timer-glance-visible ? 68px : 20px);
         background: Theme.surface;
         border-color: Theme.line;
         border-width: 1px;
@@ -5575,7 +5710,7 @@ export component CompanionWindow inherits Window {
     // ---- Floating Voice Tool Confirmation Pill (#47) when docked voice bar closes after chime-only ack ----
     if root.floating-voice-tool-visible: QuackVoiceToolPill {
         x: (root.width - self.width) / 2;
-        y: (root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px;
+        y: root.voice-bar-height + ((root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px);
         height: 44px;
         max-w: min(640px, root.width - 200px);
         text: root.voice-tool-text;
@@ -5614,28 +5749,42 @@ export component CompanionWindow inherits Window {
         background: Theme.surface;
         clip: true;
         TouchArea {
+            accessible-role: button;
+            accessible-label: "Voice bar";
             property <bool> swiped-up: false;
+            property <bool> swiped-down: false;
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     self.swiped-up = false;
+                    self.swiped-down = false;
                 } else if (ev.kind == PointerEventKind.up) {
-                    let dy = self.pressed-y - self.mouse-y;
+                    let dy-up = self.pressed-y - self.mouse-y;
+                    let dy-down = self.mouse-y - self.pressed-y;
                     let dx = abs(self.mouse-x - self.pressed-x);
-                    if ((dy >= 28px || self.swiped-up) && dy >= 28px && dy > dx * 1.15) {
+                    if ((dy-up >= 28px || self.swiped-up) && dy-up >= 28px && dy-up > dx * 1.15) {
                         Feedback.back();
                         root.dismiss-voice();
+                    } else if (((dy-down >= 28px || self.swiped-down) && dy-down >= 28px && dy-down > dx * 1.15)
+                        || (!self.swiped-up && dx <= 14px && abs(self.mouse-y - self.pressed-y) <= 14px)) {
+                        Feedback.tap();
+                        root.voice-thread-open = true;
                     }
                     self.swiped-up = false;
+                    self.swiped-down = false;
                 } else if (ev.kind == PointerEventKind.cancel) {
                     self.swiped-up = false;
+                    self.swiped-down = false;
                 }
             }
             moved => {
                 if (self.pressed) {
-                    let dy = self.pressed-y - self.mouse-y;
+                    let dy-up = self.pressed-y - self.mouse-y;
+                    let dy-down = self.mouse-y - self.pressed-y;
                     let dx = abs(self.mouse-x - self.pressed-x);
-                    if (dy >= 28px && dy > dx * 1.15) {
+                    if (dy-up >= 28px && dy-up > dx * 1.15) {
                         self.swiped-up = true;
+                    } else if (dy-down >= 28px && dy-down > dx * 1.15) {
+                        self.swiped-down = true;
                     }
                 }
             }
@@ -5664,7 +5813,7 @@ export component CompanionWindow inherits Window {
             if root.voice-preview == "": Text {
                 x: 84px;
                 y: 0px;
-                width: parent.width - 342px;
+                width: parent.width - 108px;
                 height: 76px;
                 text: root.voice-status;
                 font-size: 21px;
@@ -5675,7 +5824,7 @@ export component CompanionWindow inherits Window {
             if root.voice-preview != "": Rectangle {
                 x: 84px;
                 y: 0px;
-                width: parent.width - 342px;
+                width: parent.width - 108px;
                 height: 76px;
 
                 Text {
@@ -5691,9 +5840,9 @@ export component CompanionWindow inherits Window {
                 }
                 Text {
                     x: 0px;
-                    y: 26px;
+                    y: 25px;
                     width: parent.width;
-                    height: 48px;
+                    height: 42px;
                     text: root.voice-preview;
                     font-size: 20px;
                     color: Theme.text;
@@ -5704,29 +5853,10 @@ export component CompanionWindow inherits Window {
                 }
             }
 
-            VoiceAction {
-                x: parent.width - 242px;
-                y: 16px;
-                width: 132px;
-                height: 44px;
-                font-size: 18px;
-                text: root.t.read-thread;
-                clicked => { root.voice-thread-open = true; }
-            }
-            VoiceAction {
-                x: parent.width - 98px;
-                y: 16px;
-                width: 78px;
-                height: 44px;
-                font-size: 18px;
-                text: root.state == "error" ? root.t.close : root.t.stop;
-                clicked => { root.dismiss-voice(); }
-            }
-
             if root.voice-tool-text != "": QuackVoiceToolPill {
                 x: 20px;
-                y: 72px;
-                height: 40px;
+                y: 68px;
+                height: 38px;
                 max-w: parent.width - (root.show-false-wake ? 216px : 40px);
                 text: root.voice-tool-text;
                 ok: root.voice-tool-ok;
@@ -5737,9 +5867,9 @@ export component CompanionWindow inherits Window {
             }
             if root.show-false-wake: VoiceAction {
                 x: parent.width - 176px;
-                y: 72px;
+                y: 68px;
                 width: 156px;
-                height: 40px;
+                height: 38px;
                 font-size: 18px;
                 text: root.t.false-wake;
                 clicked => {
@@ -5748,6 +5878,16 @@ export component CompanionWindow inherits Window {
                     root.false-wake-clicked();
                 }
             }
+        }
+
+        // Subtle centered bottom grabber indicating tap/pull-down for thread or swipe-up to dismiss.
+        Rectangle {
+            x: (parent.width - 36px) / 2;
+            y: parent.height - 8px;
+            width: 36px;
+            height: 3px;
+            border-radius: 1.5px;
+            background: Theme.text-3.with-alpha(0.45);
         }
 
         // Subtle bottom 1px structural hairline.
@@ -5764,7 +5904,13 @@ export component CompanionWindow inherits Window {
         width: root.width;
         height: root.height;
         background: #000000a8;
-        TouchArea { }
+        TouchArea {
+            clicked => {
+                Feedback.back();
+                root.voice-thread-open = false;
+                root.voice-keep-reading = false;
+            }
+        }
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -5774,9 +5920,20 @@ export component CompanionWindow inherits Window {
             border-radius: 24px;
             clip: true;
 
+            TouchArea { }
+
+            Rectangle {
+                x: (parent.width - 36px) / 2;
+                y: 10px;
+                width: 36px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: Theme.text-3.with-alpha(0.45);
+            }
+
             Text {
                 x: 28px;
-                y: 24px;
+                y: 26px;
                 width: parent.width - 56px;
                 height: 38px;
                 text: root.t.current-thread;
@@ -5788,12 +5945,44 @@ export component CompanionWindow inherits Window {
             }
             Text {
                 x: 30px;
-                y: 66px;
+                y: 68px;
                 width: parent.width - 60px;
                 height: 32px;
                 text: root.conversation ? root.voice-status : "";
                 font-size: 22px;
                 color: Theme.text-2;
+            }
+            TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 108px;
+                property <bool> swiped-up: false;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        self.swiped-up = false;
+                    } else if (ev.kind == PointerEventKind.up) {
+                        let dy-up = self.pressed-y - self.mouse-y;
+                        let dx = abs(self.mouse-x - self.pressed-x);
+                        if ((dy-up >= 36px || self.swiped-up) && dy-up >= 36px && dy-up > dx * 1.15) {
+                            Feedback.back();
+                            root.voice-thread-open = false;
+                            root.voice-keep-reading = false;
+                        }
+                        self.swiped-up = false;
+                    } else if (ev.kind == PointerEventKind.cancel) {
+                        self.swiped-up = false;
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        let dy-up = self.pressed-y - self.mouse-y;
+                        let dx = abs(self.mouse-x - self.pressed-x);
+                        if (dy-up >= 36px && dy-up > dx * 1.15) {
+                            self.swiped-up = true;
+                        }
+                    }
+                }
             }
             live-list := Flickable {
                 x: 28px;

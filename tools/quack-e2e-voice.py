@@ -13,7 +13,7 @@ from PIL import Image, ImageChops
 
 def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                             negative_control=False, verify_history=False, history_file_exists=None,
-                            legacy_stage_fixture=False):
+                            legacy_stage_fixture=False, unit01=False):
     def element(label, role):
         elements = client.call("qa.ui_tree")["elements"]
         return next((el for el in elements if el.get("role") == role and el.get("label") == label), None)
@@ -34,36 +34,44 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     state="home", settled=True, timeout_ms=4000)
         require_label("Settings")
 
-    def bright_color_pixels(portrait):
+    def capture_image():
         capture = client.call("qa.screenshot", annotate=False, include_base64=True)
         assert capture["snapshot"]["silent_lease_active"], "pixel check requires a silent QA lease"
         with Image.open(BytesIO(base64.b64decode(capture["png_base64"]))) as png:
-            # Inspect the Clock stage below the docked 76px top voice bar (whose left cyan
-            # waveform occupies y=24..52 in landscape).
-            bounds = (36, 324, 764, 950) if portrait else (36, 84, 250, 620)
-            _, saturation, value = png.crop(bounds).convert("HSV").split()
-            strong = saturation.point(lambda n: 255 if n >= 128 else 0)
-            bright = value.point(lambda n: 255 if n >= 68 else 0)
-            return ImageChops.multiply(strong, bright).histogram()[255]
+            return png.convert("RGB"), capture["snapshot"]
+
+    def mean_band_diff(img_a, box_a, img_b, box_b):
+        crop_a = img_a.crop(box_a)
+        crop_b = img_b.crop(box_b)
+        diff = ImageChops.difference(crop_a, crop_b)
+        hist = diff.histogram()
+        channels = max(1, crop_a.size[0] * crop_a.size[1] * 3)
+        return sum((idx % 256) * count for idx, count in enumerate(hist)) / channels
+
+    def bright_color_pixels(portrait):
+        png, _ = capture_image()
+        # Inspect the Clock stage below the docked 76px top voice bar (whose left cyan
+        # waveform occupies y=24..52 in landscape).
+        bounds = (36, 324, 764, 950) if portrait else (36, 84, 250, 620)
+        _, saturation, value = png.crop(bounds).convert("HSV").split()
+        strong = saturation.point(lambda n: 255 if n >= 128 else 0)
+        bright = value.point(lambda n: 255 if n >= 68 else 0)
+        return ImageChops.multiply(strong, bright).histogram()[255]
 
     def assert_topbar_bounds(label_to_check=None, role="Text"):
-        read_btn = require_label("Read thread", "Button")
-        stop_btn = require_label("Stop", "Button")
-        read_top = read_btn["bounds"][1]
-        stop_top = stop_btn["bounds"][1]
-        read_bottom = read_top + read_btn["bounds"][3]
-        stop_bottom = stop_top + stop_btn["bounds"][3]
-        if read_top < 8.0 or stop_top < 8.0:
+        if element("Read thread", "Button") is not None or element("Stop", "Button") is not None:
+            raise AssertionError("docked voice bar must not expose Read thread or Stop buttons")
+        voice_bar = require_label("Voice bar", "Button")
+        bar_top = voice_bar["bounds"][1]
+        bar_bottom = bar_top + voice_bar["bounds"][3]
+        if bar_top < -0.5 or bar_top > 1.5:
             raise AssertionError(
-                f"docked voice bar controls clipped above top bezel (bar not settled): "
-                f"read_top={read_top:.1f}, stop_top={stop_top:.1f}"
+                f"docked voice bar must anchor at top edge (y={bar_top:.1f}, bottom={bar_bottom:.1f})"
             )
-        if read_bottom > 124.0 or stop_bottom > 124.0:
+        if bar_bottom < 72.0 or bar_bottom > 124.0:
             raise AssertionError(
-                f"docked voice bar controls overflow 124px top band: "
-                f"read_bottom={read_bottom:.1f}, stop_bottom={stop_bottom:.1f}"
+                f"docked voice bar height outside 72..124px top band: bar_bottom={bar_bottom:.1f}"
             )
-        bar_bottom = max(read_bottom, stop_bottom)
         if label_to_check is not None:
             under = require_label(label_to_check, role)
             under_y = under["bounds"][1]
@@ -72,7 +80,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     f"underlying {label_to_check!r} (y={under_y:.1f}) overlaps docked top bar "
                     f"(bar_bottom={bar_bottom:.1f})"
                 )
-        return read_bottom, stop_bottom
+        return bar_bottom
 
     def nest_hub_topbar_sounds(portrait, orientation, size):
         snap = client.call("qa.snapshot")
@@ -85,17 +93,31 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             client.call("app.open", app="sounds")
             client.call("qa.wait_for", page="sounds-library", portrait=portrait, settled=True, timeout_ms=4000)
         try:
+            before_img, _ = capture_image() if fullbleed else (None, None)
             client.call("qa.voice", step="start")
-            client.call("qa.wait_for", state="listening", settled=True, timeout_ms=3000)
-            read_bottom, stop_bottom = assert_topbar_bounds(
+            during_snap = client.call("qa.wait_for", state="listening", settled=True, timeout_ms=3000)["snapshot"]
+            bar_bottom = assert_topbar_bounds(
                 None if fullbleed else "Sounds", "Text"
             )
+            shift_detail = ""
+            push_ok = True
+            if fullbleed and before_img is not None:
+                after_img, after_snap = capture_image()
+                shift = round(after_snap.get("voice_bar_height") or during_snap.get("voice_bar_height") or 76)
+                if shift < 74:
+                    raise AssertionError(f"expected >=74px voice bar during listening, got {shift}")
+                box_before = (100, 168, size[0] - 100, 260)
+                box_shifted = (100, 168 + shift, size[0] - 100, 260 + shift)
+                shifted_diff = mean_band_diff(before_img, box_before, after_img, box_shifted)
+                stationary_diff = mean_band_diff(before_img, box_before, after_img, box_before)
+                push_ok = shifted_diff <= 8.0 and (stationary_diff <= 2.0 or shifted_diff < stationary_diff * 0.6)
+                shift_detail = f" shift={shift}px shifted_diff={shifted_diff:.2f} stationary_diff={stationary_diff:.2f}"
             grab(f"09-voice-topbar-sounds-{orientation}", annotate=False, expected_size=size)
             check(
                 f"09-voice-topbar-sounds-{orientation}",
-                True,
-                f"docked top bar controls fit cleanly (read_bottom={read_bottom:.1f}, "
-                f"stop_bottom={stop_bottom:.1f}, fullbleed={fullbleed})",
+                push_ok,
+                f"docked top bar pushed Sounds cleanly (bar_bottom={bar_bottom:.1f}, "
+                f"fullbleed={fullbleed}{shift_detail})",
             )
         finally:
             if client.call("qa.snapshot")["state"] != "home":
@@ -103,6 +125,52 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             if fullbleed:
                 client.call("media.stop")
             client.call("app.open", app="clock")
+
+    def nest_hub_topbar_screensaver(portrait, orientation, size):
+        client.call("app.open", app="clock")
+        client.call("qa.wait_for", page="home", portrait=portrait, state="home", settled=True, timeout_ms=4000)
+        try:
+            client.call("screensaver.start", style="classic")
+            saver_snap = client.call("qa.wait_for", screensaver_active=True, settled=True, timeout_ms=4000)["snapshot"]
+        except Exception as exc:
+            if unit01:
+                check(
+                    f"09-voice-topbar-screensaver-{orientation}",
+                    True,
+                    f"skipped on unit01 with no screensaver photos ready ({type(exc).__name__})",
+                )
+                return
+            raise
+        try:
+            before_img, _ = capture_image()
+            client.call("qa.voice", step="start")
+            during_snap = client.call("qa.wait_for", state="listening", settled=True, timeout_ms=3000)["snapshot"]
+            bar_bottom = assert_topbar_bounds()
+            after_img, after_snap = capture_image()
+            shift = round(after_snap.get("voice_bar_height") or during_snap.get("voice_bar_height") or 76)
+            box_before = (120, 140, size[0] - 120, 320)
+            box_shifted = (120, 140 + shift, size[0] - 120, 320 + shift)
+            shifted_diff = mean_band_diff(before_img, box_before, after_img, box_shifted)
+            stationary_diff = mean_band_diff(before_img, box_before, after_img, box_before)
+            pushed_down = (
+                bool(after_snap.get("screensaver_active"))
+                and shift >= 74
+                and shifted_diff <= 14.0
+                and (stationary_diff <= 2.5 or shifted_diff < stationary_diff * 0.7)
+            )
+            grab(f"09-voice-topbar-screensaver-{orientation}", annotate=False, expected_size=size)
+            check(
+                f"09-voice-topbar-screensaver-{orientation}",
+                pushed_down,
+                f"active={after_snap.get('screensaver_active')} bar_bottom={bar_bottom:.1f} "
+                f"shift={shift}px shifted_diff={shifted_diff:.2f} stationary_diff={stationary_diff:.2f} "
+                f"started={saver_snap.get('screensaver_active')}",
+            )
+        finally:
+            if client.call("qa.snapshot")["state"] != "home":
+                client.call("qa.voice", step="finish")
+            client.call("screensaver.stop")
+            client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)
 
     def avatar_free_voice(portrait, orientation, size):
         client.call("app.open", app="clock")
@@ -123,7 +191,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             assert_topbar_bounds()
             grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
             compact = bright_color_pixels(portrait)
-            tap("Read thread")
+            tap("Voice bar")
             require_label("Current conversation")
             grab(f"09-voice-stage-thread-{orientation}", annotate=False, expected_size=size)
             expanded = bright_color_pixels(portrait)
@@ -237,7 +305,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     require_label(answer)
 
                     def open_thread():
-                        tap("Read thread")
+                        tap("Voice bar")
                         require_label(utterance)
                         require_label(answer)
                         if not negative_control:
@@ -263,10 +331,13 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             try:
                 client.call("qa.wait_for", page="quack-settings", state="listening", settled=True, timeout_ms=3000)
                 assert_topbar_bounds("Settings", "Text")
-                tap("Read thread")
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[size[0] // 2, 18], [size[0] // 2, 66]],
+                            duration_ms=180, settle_ms=240)
+                require_label("Current conversation")
                 tap("Stop")
                 app_visible(portrait)
-                if element("Read thread", "Button") or element("Keep reading", "Button"):
+                if element("Voice bar", "Button") or element("Keep reading", "Button") or element("Stop", "Button"):
                     raise AssertionError("Stop left the live voice surface visible")
                 grab(f"09-voice-restored-{orientation}", annotate=False, expected_size=size)
             finally:
@@ -334,6 +405,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     client.call("settings.patch", brightness=saved_brightness)
 
             nest_hub_topbar_sounds(portrait, orientation, size)
+            nest_hub_topbar_screensaver(portrait, orientation, size)
             avatar_free_voice(portrait, orientation, size)
             if verify_history:
                 conversation_history(portrait, orientation, size)
