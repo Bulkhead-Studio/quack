@@ -100,7 +100,7 @@ quack_ensure_apple_volume() {
     local name=$1
     local size=$2
     if ! container volume inspect "$name" >/dev/null 2>&1; then
-        container volume create --size "$size" "$name" >/dev/null
+        container volume create -s "$size" "$name" >/dev/null
     fi
 }
 
