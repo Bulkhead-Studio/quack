@@ -17,12 +17,21 @@ set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO_ROOT"
 
+# shellcheck source=tools/lib/container-runtime.sh
+source "$REPO_ROOT/tools/lib/container-runtime.sh"
+
+CONTAINER_RT=$(quack_detect_container_runtime)
 BUILDER_IMAGE=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 TARGET_CACHE=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
 SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
-BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
+else
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+fi
 NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
 WORK_RO=${QUACK_CARGO_WORK_RO:-1}
 
@@ -31,18 +40,21 @@ usage() {
 Usage:
   ./tools/quack-cargo.sh build-device [--canary|--release] [--qa] [--with-os]
   ./tools/quack-cargo.sh test-all
+  ./tools/quack-cargo.sh export-bins [dest-dir]
   ./tools/quack-cargo.sh cargo <cargo-args...>
   ./tools/quack-cargo.sh exec <shell-command>
 
 Environment:
-  QUACK_BUILDER_IMAGE   Docker image (default: quack-gate2-builder:trixie)
-  QUACK_CARGO_CACHE     Cargo registry cache (default: ~/.cache/quack-cargo)
-  QUACK_TARGET_CACHE    Cargo target dir (default: ~/.cache/quack-target)
-  QUACK_SCCACHE_CACHE   sccache dir (default: ~/.cache/quack-sccache)
-  QUACK_WEBRTC_CACHE    WebRTC AEC3 ARM64 cache (default: ~/.cache/quack-webrtc-aarch64)
-  CARGO_BUILD_JOBS      Parallel rustc jobs (default: 8)
-  QUACK_NO_SCCACHE=1    Disable sccache wrapper
-  QUACK_CARGO_WORK_RO=0 Mount /work read-write (e.g. for cargo update/lockfile)
+  QUACK_CONTAINER_RUNTIME Override runtime: docker or container (auto-detected)
+  QUACK_BUILDER_IMAGE     Builder image (default: quack-gate2-builder:trixie)
+  QUACK_CARGO_CACHE       Docker Cargo cache dir (default: ~/.cache/quack-cargo)
+  QUACK_TARGET_CACHE      Docker Cargo target dir (default: ~/.cache/quack-target)
+  QUACK_SCCACHE_CACHE     Docker sccache dir (default: ~/.cache/quack-sccache)
+  QUACK_WEBRTC_CACHE      Docker WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
+  QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
+  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 6 on Apple container)
+  QUACK_NO_SCCACHE=1      Disable sccache wrapper
+  QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
 EOF
 }
 
@@ -51,7 +63,12 @@ if (( $# == 0 )) || [[ $1 == -h || $1 == --help ]]; then
     exit 0
 fi
 
-mkdir -p "$CARGO_CACHE" "$TARGET_CACHE" "$SCCACHE_CACHE" "$WEBRTC_CACHE"
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    quack_ensure_apple_cache_volumes
+    mkdir -p "$BIN_CACHE"
+else
+    mkdir -p "$CARGO_CACHE" "$TARGET_CACHE" "$SCCACHE_CACHE" "$WEBRTC_CACHE"
+fi
 
 TFLM_MOUNT=()
 if [[ ! -f "$REPO_ROOT/crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
@@ -83,13 +100,37 @@ fi
 run_in_builder() {
     local script=$1
     shift
-    docker run --rm -i --platform linux/arm64 \
-        -v "$WORK_MOUNT" \
-        -v "$CARGO_CACHE:/cargo" \
-        -v "$TARGET_CACHE:/target" \
-        -v "$SCCACHE_CACHE:/sccache" \
-        -v "$WEBRTC_CACHE:/webrtc-cache" \
-        "${TFLM_MOUNT[@]}" \
+    local rt_args=()
+    local extra_env=()
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        rt_args=(
+            run --rm -i --platform linux/arm64
+            -c "${QUACK_CONTAINER_CPUS:-8}"
+            -m "${QUACK_CONTAINER_MEM:-6G}"
+            -v "$WORK_MOUNT"
+            -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
+            -v "${QUACK_TARGET_VOL:-quack-target}:/target"
+            -v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache"
+            -v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache"
+            -v "$BIN_CACHE:/host-bin"
+        )
+        extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
+    else
+        rt_args=(
+            run --rm -i --platform linux/arm64
+            -v "$WORK_MOUNT"
+            -v "$CARGO_CACHE:/cargo"
+            -v "$TARGET_CACHE:/target"
+            -v "$SCCACHE_CACHE:/sccache"
+            -v "$WEBRTC_CACHE:/webrtc-cache"
+        )
+        if [[ -n "${CARGO_INCREMENTAL:-}" ]]; then
+            extra_env=(-e "CARGO_INCREMENTAL=$CARGO_INCREMENTAL")
+        fi
+    fi
+
+    "$CONTAINER_RT" "${rt_args[@]}" \
+        ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"} \
         -w /work \
         -e CARGO_HOME=/cargo \
         -e CARGO_TARGET_DIR=/target \
@@ -98,6 +139,7 @@ run_in_builder() {
         -e "QUACK_NO_SCCACHE=$NO_SCCACHE" \
         -e "QUACK_BOARD_RUSTFLAGS=$BOARD_RUSTFLAGS" \
         -e "OWNER=$(id -u):$(id -g)" \
+        ${extra_env[@]+"${extra_env[@]}"} \
         "$BUILDER_IMAGE" bash -se -- "$@" <<EOF
 set -euo pipefail
 if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
@@ -161,7 +203,47 @@ if [[ "$with_os" == true ]]; then
     cargo build --locked --profile "$profile" -j "${CARGO_BUILD_JOBS:-8}" \
         -p quack-boot-splash -p quack-fw-loader
 fi
+if [[ -d /host-bin ]]; then
+    for bin in quack quackctl; do
+        if [[ -f "/target/$profile/$bin" ]]; then
+            install -m 0755 "/target/$profile/$bin" "/host-bin/$bin"
+        fi
+    done
+    if [[ -f "$wap_lib" ]]; then
+        install -m 0644 "$wap_lib" /host-bin/libwebrtc-audio-processing-2.so.1
+    fi
+fi
 ' "$profile" "$qa_feat" "$with_os"
+        ;;
+    export-bins)
+        dest=${1:-"$BIN_CACHE"}
+        profile=${QUACK_SIM_PROFILE:-release-canary}
+        mkdir -p "$dest"
+        if [[ "$CONTAINER_RT" == "container" ]]; then
+            run_in_builder '
+profile=$1
+for bin in quack quackctl; do
+    if [[ -f "/target/$profile/$bin" ]]; then
+        install -m 0755 "/target/$profile/$bin" "/host-bin/$bin"
+    fi
+done
+if [[ -f /webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1 ]]; then
+    install -m 0644 /webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1 /host-bin/libwebrtc-audio-processing-2.so.1
+fi
+' "$profile"
+            if [[ "$dest" != "$BIN_CACHE" ]]; then
+                cp -f "$BIN_CACHE"/* "$dest/" 2>/dev/null || true
+            fi
+        else
+            for bin in quack quackctl; do
+                if [[ -f "$TARGET_CACHE/$profile/$bin" ]]; then
+                    install -m 0755 "$TARGET_CACHE/$profile/$bin" "$dest/$bin"
+                fi
+            done
+            if [[ -f "$WEBRTC_CACHE/prefix/lib/libwebrtc-audio-processing-2.so.1" ]]; then
+                install -m 0644 "$WEBRTC_CACHE/prefix/lib/libwebrtc-audio-processing-2.so.1" "$dest/libwebrtc-audio-processing-2.so.1"
+            fi
+        fi
         ;;
     test-all)
         run_in_builder '

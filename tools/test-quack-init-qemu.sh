@@ -13,6 +13,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# shellcheck source=tools/lib/container-runtime.sh
+source "$REPO_ROOT/tools/lib/container-runtime.sh"
+
 TARGET_CACHE="${QUACK_TARGET_CACHE:-$HOME/.cache/quack-target}"
 INIT_BIN="${TARGET_CACHE}/release/quack-init"
 KERNEL_PATH="${QUACK_QEMU_KERNEL:-}"
@@ -153,10 +156,12 @@ find_arm64_cc() {
 }
 
 USE_NATIVE_QEMU=0
+CONTAINER_RT=""
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
     USE_NATIVE_QEMU=1
-elif ! command -v docker >/dev/null 2>&1; then
-    die "neither qemu-system-aarch64 nor docker is available"
+else
+    CONTAINER_RT="$(quack_detect_container_runtime 2>/dev/null || true)"
+    [ -n "$CONTAINER_RT" ] || die "neither qemu-system-aarch64 nor docker/container is available"
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quack-init-qemu.XXXXXX")"
@@ -257,7 +262,8 @@ truncate -s 16M "$ROOTFS_IMG"
 if MKFS_EXT4_BIN="$(find_mkfs_ext4)"; then
     "$MKFS_EXT4_BIN" -q -F -U "$FIXED_TEST_UUID" -d "$ROOTFS_DIR" "$ROOTFS_IMG"
 else
-    docker run --rm -v "$WORK_DIR:/work/run" "$QEMU_IMAGE" \
+    [ -n "$CONTAINER_RT" ] || CONTAINER_RT="$(quack_detect_container_runtime)"
+    "$CONTAINER_RT" run --rm -v "$WORK_DIR:/work/run" "$QEMU_IMAGE" \
         /usr/sbin/mkfs.ext4 -q -F -U "$FIXED_TEST_UUID" -d /work/run/rootfs /work/run/rootfs.ext4
 fi
 log "staged 16 MiB ext4 rootfs (UUID=$FIXED_TEST_UUID)"
@@ -280,7 +286,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$USE_NATIVE_QEMU" -eq 1 ]; then
         log "dry-run command: timeout $TIMEOUT_SECS qemu-system-aarch64 -M virt -cpu cortex-a53 -m 512 -nographic -no-reboot -nic none -kernel $KERNEL_PATH -initrd $INITRAMFS_OUT -drive file=$ROOTFS_IMG,if=virtio,format=raw -append \"$QEMU_APPEND\""
     else
-        log "dry-run command: docker run --rm -v $KERNEL_PATH:/work/kernel:ro -v $WORK_DIR:/work/run $QEMU_IMAGE timeout $TIMEOUT_SECS qemu-system-aarch64 ${QEMU_ARGS[*]}"
+        log "dry-run command: $CONTAINER_RT run --rm -v $KERNEL_PATH:/work/kernel:ro -v $WORK_DIR:/work/run $QEMU_IMAGE timeout $TIMEOUT_SECS qemu-system-aarch64 ${QEMU_ARGS[*]}"
     fi
     log "dry-run succeeded"
     exit 0
@@ -297,7 +303,7 @@ if [ "$USE_NATIVE_QEMU" -eq 1 ]; then
         -append "$QEMU_APPEND" > "$SERIAL_LOG" 2>&1
     qemu_rc=$?
 else
-    docker run --rm \
+    "$CONTAINER_RT" run --rm \
         -v "$KERNEL_PATH:/work/kernel:ro" \
         -v "$WORK_DIR:/work/run" \
         "$QEMU_IMAGE" \

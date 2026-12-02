@@ -26,7 +26,8 @@ DEFAULT_SIM_OUT = Path("/tmp/quack-sim-e2e")
 DEFAULT_VOICE_LIVE_OUT = Path("/tmp/quack-voice-live-eval")
 DEFAULT_VOICE_CORPUS_DIR = Path.home() / ".cache" / "quack-voice-eval" / "corpus"
 DOCKER_VOICE_REPRO = (
-    'docker run --rm --platform linux/arm64 -v "$PWD:/work:ro" '
+    'CONTAINER_RT=$(command -v container || command -v docker); '
+    '"$CONTAINER_RT" run --rm --platform linux/arm64 -v "$PWD:/work:ro" '
     '-v "$HOME/.cache/quack-target:/target:ro" -w /work '
     'quack-gate2-builder:trixie /target/release/quackctl eval'
 )
@@ -199,15 +200,43 @@ def _locate_arm64_kernel() -> Path | None:
     return None
 
 
-def _docker_image_present(image: str) -> bool:
-    if not shutil.which("docker"):
+def _container_runtime() -> str | None:
+    if platform.system() == "Darwin":
+        for d in ("/opt/homebrew/bin", "/usr/local/bin"):
+            if d not in os.environ.get("PATH", "").split(os.pathsep) and os.path.isdir(d):
+                os.environ["PATH"] = f"{d}{os.pathsep}{os.environ.get('PATH', '')}"
+    requested = os.environ.get("QUACK_CONTAINER_RUNTIME", "").strip()
+    if requested in ("docker", "container"):
+        return requested if shutil.which(requested) else None
+    order = ("container", "docker") if platform.system() == "Darwin" else ("docker", "container")
+    for cand in order:
+        if shutil.which(cand):
+            return cand
+    return None
+
+
+def _container_image_present(image: str) -> bool:
+    rt = _container_runtime()
+    if not rt:
         return False
     res = subprocess.run(
-        ["docker", "image", "inspect", image],
+        [rt, "image", "inspect", image],
         capture_output=True,
         check=False,
     )
     return res.returncode == 0
+
+
+def _ensure_apple_volumes() -> None:
+    for vol, size in (
+        (os.environ.get("QUACK_CARGO_VOL") or "quack-cargo", "4G"),
+        (os.environ.get("QUACK_TARGET_VOL") or "quack-target", "16G"),
+        (os.environ.get("QUACK_SCCACHE_VOL") or "quack-sccache", "4G"),
+        (os.environ.get("QUACK_WEBRTC_VOL") or "quack-webrtc", "512M"),
+    ):
+        chk = subprocess.run(["container", "volume", "inspect", vol], capture_output=True, check=False)
+        if chk.returncode != 0:
+            subprocess.run(["container", "volume", "create", "--size", size, vol], capture_output=True, check=False)
 
 
 def run_quack_init_qemu_gate() -> GateResult:
@@ -235,7 +264,7 @@ def run_quack_init_qemu_gate() -> GateResult:
         )
 
     qemu_image = os.environ.get("QUACK_QEMU_IMAGE") or "quack-thinksmart-qemu:trixie"
-    if not shutil.which("qemu-system-aarch64") and not _docker_image_present(qemu_image):
+    if not shutil.which("qemu-system-aarch64") and not _container_image_present(qemu_image):
         return GateResult(
             id="quack-init-qemu",
             status="skip",
@@ -275,12 +304,12 @@ def run_gpu_gles3_gate() -> GateResult:
     repro_cmd = "./tools/test-gpu-gles3.sh"
     t0 = time.perf_counter()
 
-    if not _docker_image_present("quack-gate2-builder:trixie"):
+    if not _container_image_present("quack-gate2-builder:trixie"):
         return GateResult(
             id="gpu-gles3",
             status="skip",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details="docker image quack-gate2-builder:trixie not available",
+            details="builder image quack-gate2-builder:trixie not available",
             repro_cmd=repro_cmd,
         )
 
@@ -349,7 +378,9 @@ def _locate_quackctl() -> Path | None:
     target_cache = Path(
         os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target")
     )
+    bin_cache = Path(os.environ.get("QUACK_BIN_CACHE") or (Path.home() / ".cache" / "quack-bin"))
     candidates = [
+        bin_cache / "quackctl",
         target_cache / "release-canary" / "quackctl",
         target_cache / "release" / "quackctl",
         REPO_ROOT / "target" / "release-canary" / "quackctl",
@@ -405,8 +436,9 @@ def run_voice_bakeoff_selftest_gate() -> GateResult:
 def run_voice_gate(require_runnable: bool = False) -> GateResult:
     t0 = time.perf_counter()
     unavailable_status = "fail" if require_runnable else "skip"
+    rt = _container_runtime()
     quackctl = _locate_quackctl()
-    if quackctl is None:
+    if quackctl is None and not (rt == "container" and _container_image_present("quack-gate2-builder:trixie")):
         return GateResult(
             id="voice-eval",
             status=unavailable_status,
@@ -415,28 +447,71 @@ def run_voice_gate(require_runnable: bool = False) -> GateResult:
             repro_cmd=DOCKER_VOICE_REPRO,
         )
 
-    bin_machine = _elf_machine(quackctl)
-    host_machine = _host_elf_machine()
-    if bin_machine is not None and host_machine is not None and bin_machine != host_machine:
-        return GateResult(
-            id="voice-eval",
-            status=unavailable_status,
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details=(
-                f"quackctl at {quackctl} is ELF machine {bin_machine}, "
-                f"incompatible with host arch {platform.machine()}"
-            ),
-            repro_cmd=DOCKER_VOICE_REPRO,
-        )
+    use_container = False
+    if quackctl is None:
+        use_container = True
+    else:
+        bin_machine = _elf_machine(quackctl)
+        host_machine = _host_elf_machine()
+        if (platform.system() != "Linux") or (
+            bin_machine is not None and host_machine is not None and bin_machine != host_machine
+        ):
+            if rt and _container_image_present("quack-gate2-builder:trixie"):
+                use_container = True
+            else:
+                return GateResult(
+                    id="voice-eval",
+                    status=unavailable_status,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    details=(
+                        f"quackctl at {quackctl} is ELF machine {bin_machine}, "
+                        f"incompatible with host arch {platform.machine()}"
+                    ),
+                    repro_cmd=DOCKER_VOICE_REPRO,
+                )
 
     try:
-        res = subprocess.run(
-            [str(quackctl), "eval"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        if use_container:
+            assert rt is not None
+            builder_image = os.environ.get("QUACK_BUILDER_IMAGE") or "quack-gate2-builder:trixie"
+            run_cmd = [rt, "run", "--rm", "--platform", "linux/arm64", "-v", f"{REPO_ROOT}:/work:ro", "-w", "/work"]
+            if rt == "container":
+                _ensure_apple_volumes()
+                run_cmd.extend([
+                    "-c", "4", "-m", "2G",
+                    "-v", f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target:ro",
+                    "-v", f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
+                ])
+                q_path = "/target/release-canary/quackctl"
+                inner = f"LD_LIBRARY_PATH=/webrtc-cache/prefix/lib {q_path} eval"
+                run_cmd.extend([builder_image, "bash", "-c", inner])
+            else:
+                target_cache = Path(os.environ.get("QUACK_TARGET_CACHE") or (Path.home() / ".cache" / "quack-target"))
+                webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
+                run_cmd.extend(["-v", f"{target_cache}:/target:ro"])
+                if webrtc_cache.is_dir():
+                    run_cmd.extend(["-v", f"{webrtc_cache}:/webrtc-cache:ro"])
+                assert quackctl is not None
+                rel_q = "/target/release-canary/quackctl" if (target_cache / "release-canary" / "quackctl").is_file() else "/target/release/quackctl"
+                run_cmd.extend([builder_image, "bash", "-c", f"LD_LIBRARY_PATH=/webrtc-cache/prefix/lib {rel_q} eval"])
+            res = subprocess.run(
+                run_cmd,
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            repro_cmd = f"./tools/quack-cargo.sh exec '/target/release-canary/quackctl eval'"
+        else:
+            assert quackctl is not None
+            res = subprocess.run(
+                [str(quackctl), "eval"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            repro_cmd = f"{quackctl} eval"
     except OSError as exc:
         return GateResult(
             id="voice-eval",
@@ -460,7 +535,6 @@ def run_voice_gate(require_runnable: bool = False) -> GateResult:
             repro_cmd=DOCKER_VOICE_REPRO,
         )
 
-    repro_cmd = f"{quackctl} eval"
     details = _tail_line(combined, f"exit {res.returncode}")
     try:
         voice_data = json.loads(res.stdout)
@@ -614,87 +688,146 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 text=True,
                 check=False,
             )
-        elif _docker_image_present(builder_image):
+        elif _container_image_present(builder_image):
             fd, env_file = tempfile.mkstemp(prefix="quack-voice-live-", suffix=".env")
             tmp_env_path = Path(env_file)
             os.chmod(tmp_env_path, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(f"GEMINI_API_KEY={api_key}\n")
 
-            custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR") or os.environ.get("QUACK_TARGET_CACHE")
-            default_target = Path.home() / ".cache" / "quack-target"
-            if custom_target:
-                target_dir = Path(custom_target).resolve()
-                target_dir.mkdir(parents=True, exist_ok=True)
-                cleanup_cmd = ""
-            elif default_target.is_dir():
-                target_dir = default_target
+            rt = _container_runtime()
+            assert rt is not None
+            build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("6" if rt == "container" else "8")
+            if rt == "container":
+                _ensure_apple_volumes()
+                docker_cmd = [
+                    "container",
+                    "run",
+                    "--rm",
+                    "--platform",
+                    "linux/arm64",
+                    "-c",
+                    os.environ.get("QUACK_CONTAINER_CPUS") or "8",
+                    "-m",
+                    os.environ.get("QUACK_CONTAINER_MEM") or "6G",
+                    "--env-file",
+                    str(tmp_env_path),
+                    "-v",
+                    f"{REPO_ROOT}:/work:ro",
+                    "-v",
+                    f"{os.environ.get('QUACK_CARGO_VOL') or 'quack-cargo'}:/cargo",
+                    "-v",
+                    f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target",
+                    "-v",
+                    f"{os.environ.get('QUACK_SCCACHE_VOL') or 'quack-sccache'}:/sccache",
+                    "-v",
+                    f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
+                    "-v",
+                    f"{out_dir}:/live-out",
+                    "-w",
+                    "/work",
+                    "-e",
+                    "CARGO_HOME=/cargo",
+                    "-e",
+                    "CARGO_TARGET_DIR=/target",
+                    "-e",
+                    "SCCACHE_DIR=/sccache",
+                    "-e",
+                    f"CARGO_BUILD_JOBS={build_jobs}",
+                    "-e",
+                    f"CARGO_INCREMENTAL={os.environ.get('CARGO_INCREMENTAL', '0')}",
+                    "-e",
+                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
+                    "-e",
+                    "QUACK_VOICE_LIVE_EVAL=1",
+                    "-e",
+                    "QUACK_VOICE_LIVE_OUT=/live-out",
+                    "-e",
+                    "QUACK_VOICE_CORPUS_DIR=/corpus",
+                    "-e",
+                    "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
+                    "-e",
+                    "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
+                    "-e",
+                    "CXXFLAGS=-I/webrtc-cache/prefix/include",
+                    "-e",
+                    "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
+                ]
                 cleanup_cmd = ""
             else:
-                tmp_target_dir = Path(tempfile.mkdtemp(prefix="quack-target-voice-live-"))
-                target_dir = tmp_target_dir
-                cleanup_cmd = "; rc=$?; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; exit $rc"
+                custom_target = os.environ.get("QUACK_VOICE_LIVE_TARGET_DIR") or os.environ.get("QUACK_TARGET_CACHE")
+                default_target = Path.home() / ".cache" / "quack-target"
+                if custom_target:
+                    target_dir = Path(custom_target).resolve()
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    cleanup_cmd = ""
+                elif default_target.is_dir():
+                    target_dir = default_target
+                    cleanup_cmd = ""
+                else:
+                    tmp_target_dir = Path(tempfile.mkdtemp(prefix="quack-target-voice-live-"))
+                    target_dir = tmp_target_dir
+                    cleanup_cmd = "; rc=$?; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; exit $rc"
 
-            cargo_cache = Path(os.environ.get("QUACK_CARGO_CACHE") or (Path.home() / ".cache" / "quack-cargo"))
-            sccache_cache = Path(os.environ.get("QUACK_SCCACHE_CACHE") or (Path.home() / ".cache" / "quack-sccache"))
-            sccache_cache.mkdir(parents=True, exist_ok=True)
-            webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
-            build_jobs = os.environ.get("CARGO_BUILD_JOBS") or "8"
-            docker_cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "--platform",
-                "linux/arm64",
-                "--env-file",
-                str(tmp_env_path),
-                "-v",
-                f"{REPO_ROOT}:/work:ro",
-                "-v",
-                f"{cargo_cache}:/cargo",
-                "-v",
-                f"{target_dir}:/target",
-                "-v",
-                f"{sccache_cache}:/sccache",
-                "-v",
-                f"{out_dir}:/live-out",
-                "-w",
-                "/work",
-                "-e",
-                "CARGO_HOME=/cargo",
-                "-e",
-                "CARGO_TARGET_DIR=/target",
-                "-e",
-                "SCCACHE_DIR=/sccache",
-                "-e",
-                f"CARGO_BUILD_JOBS={build_jobs}",
-                "-e",
-                f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
-                "-e",
-                "QUACK_VOICE_LIVE_EVAL=1",
-                "-e",
-                "QUACK_VOICE_LIVE_OUT=/live-out",
-                "-e",
-                "QUACK_VOICE_CORPUS_DIR=/corpus",
-            ]
+                cargo_cache = Path(os.environ.get("QUACK_CARGO_CACHE") or (Path.home() / ".cache" / "quack-cargo"))
+                sccache_cache = Path(os.environ.get("QUACK_SCCACHE_CACHE") or (Path.home() / ".cache" / "quack-sccache"))
+                sccache_cache.mkdir(parents=True, exist_ok=True)
+                webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
+                docker_cmd = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--platform",
+                    "linux/arm64",
+                    "--env-file",
+                    str(tmp_env_path),
+                    "-v",
+                    f"{REPO_ROOT}:/work:ro",
+                    "-v",
+                    f"{cargo_cache}:/cargo",
+                    "-v",
+                    f"{target_dir}:/target",
+                    "-v",
+                    f"{sccache_cache}:/sccache",
+                    "-v",
+                    f"{out_dir}:/live-out",
+                    "-w",
+                    "/work",
+                    "-e",
+                    "CARGO_HOME=/cargo",
+                    "-e",
+                    "CARGO_TARGET_DIR=/target",
+                    "-e",
+                    "SCCACHE_DIR=/sccache",
+                    "-e",
+                    f"CARGO_BUILD_JOBS={build_jobs}",
+                    "-e",
+                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
+                    "-e",
+                    "QUACK_VOICE_LIVE_EVAL=1",
+                    "-e",
+                    "QUACK_VOICE_LIVE_OUT=/live-out",
+                    "-e",
+                    "QUACK_VOICE_CORPUS_DIR=/corpus",
+                ]
+                if webrtc_cache.is_dir():
+                    docker_cmd.extend(
+                        [
+                            "-v",
+                            f"{webrtc_cache}:/webrtc-cache:ro",
+                            "-e",
+                            "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
+                            "-e",
+                            "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
+                            "-e",
+                            "CXXFLAGS=-I/webrtc-cache/prefix/include",
+                            "-e",
+                            "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
+                        ]
+                    )
             if os.environ.get("QUACK_VOICE_LIVE_CONCURRENCY"):
                 docker_cmd.extend(
                     ["-e", f"QUACK_VOICE_LIVE_CONCURRENCY={os.environ['QUACK_VOICE_LIVE_CONCURRENCY']}"]
-                )
-            if webrtc_cache.is_dir():
-                docker_cmd.extend(
-                    [
-                        "-v",
-                        f"{webrtc_cache}:/webrtc-cache:ro",
-                        "-e",
-                        "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
-                        "-e",
-                        "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
-                        "-e",
-                        "CXXFLAGS=-I/webrtc-cache/prefix/include",
-                        "-e",
-                        "BINDGEN_EXTRA_CLANG_ARGS=-I/webrtc-cache/prefix/include",
-                    ]
                 )
             shared_wake_tp = _locate_wakeword_third_party()
             if shared_wake_tp is not None:

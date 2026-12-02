@@ -16,6 +16,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# shellcheck source=tools/lib/container-runtime.sh
+source "$PWD/tools/lib/container-runtime.sh"
+
+CONTAINER_RT=$(quack_detect_container_runtime)
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 TARGET_DIR=${QUACK_GLES3_TARGET_CACHE:-/tmp/quack-target-gles3}
 KEEP_TARGET=${QUACK_GLES3_KEEP_TARGET:-0}
@@ -24,7 +28,7 @@ TFLM_MOUNT=()
 if [[ ! -f "crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
     for candidate in "${QUACK_TFLM_THIRD_PARTY:-}" "$PWD/../../quack/crates/wakeword/third_party"; do
         if [[ -n "$candidate" && -f "$candidate/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
-            TFLM_MOUNT=(-v "$(realpath "$candidate"):/tflm-ro:ro")
+            TFLM_MOUNT=(-v "$(quack_realpath "$candidate"):/tflm-ro:ro")
             break
         fi
     done
@@ -37,14 +41,31 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$CARGO_CACHE" "$TARGET_DIR"
+mkdir -p "$TARGET_DIR"
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    quack_ensure_apple_volume "${QUACK_CARGO_VOL:-quack-cargo}" "${QUACK_CARGO_VOL_SIZE:-4G}"
+    rt_args=(
+        run --rm -i --platform linux/arm64
+        -c "${QUACK_CONTAINER_CPUS:-6}"
+        -m "${QUACK_CONTAINER_MEM:-4G}"
+        -v "$PWD:/work:ro"
+        -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
+        -v "$TARGET_DIR:/target"
+        -e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+    )
+else
+    mkdir -p "$CARGO_CACHE"
+    rt_args=(
+        run --rm -i --platform linux/arm64
+        -v "$PWD:/work:ro"
+        -v "$CARGO_CACHE:/cargo"
+        -v "$TARGET_DIR:/target"
+    )
+fi
 
 printf '==> Running live Mesa GLES 3.2 GPU parity verification in quack-gate2-builder:trixie...\n'
-docker run --rm -i --platform linux/arm64 \
-    -v "$PWD:/work:ro" \
-    -v "$CARGO_CACHE:/cargo" \
-    -v "$TARGET_DIR:/target" \
-    "${TFLM_MOUNT[@]}" \
+"$CONTAINER_RT" "${rt_args[@]}" \
+    ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"} \
     -w /work \
     -e CARGO_HOME=/cargo \
     -e CARGO_TARGET_DIR=/target \

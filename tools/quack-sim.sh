@@ -6,6 +6,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# shellcheck source=tools/lib/container-runtime.sh
+source "$PWD/tools/lib/container-runtime.sh"
+
+CONTAINER_RT=$(quack_detect_container_runtime)
 BUILDER_IMAGE=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
 CONTAINER=${QUACK_SIM_CONTAINER:-quack-sim}
 PORT=${QUACK_SIM_PORT:-18765}
@@ -14,10 +18,15 @@ CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 TARGET_CACHE=${QUACK_SIM_TARGET_CACHE:-${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}}
 SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
+BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}
-BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
+else
+    BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+fi
 NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
 
 usage() {
@@ -67,10 +76,15 @@ while (( $# > 0 )); do
     esac
 done
 
-# Default to 4 parallel shards on full `e2e` unless single-container flags were passed.
+# Default to parallel shards on full `e2e` unless single-container flags were passed
+# (4 shards on Linux Docker, 2 shards on Apple container for 16 GiB RAM headroom).
 if [[ -z "$shards" ]]; then
     if [[ "$cmd" == "e2e" ]] && ! "$keep_alive" && ! "$explicit_port" && (( ${#qa_args[@]} == 0 )); then
-        shards=4
+        if [[ "$CONTAINER_RT" == "container" ]]; then
+            shards=2
+        else
+            shards=4
+        fi
     else
         shards=1
     fi
@@ -97,14 +111,15 @@ resolve_tflm_mount() {
 
 resolved_host_binary() {
     if [[ -n "$explicit_binary" ]]; then
-        realpath -e -- "$explicit_binary"
+        quack_realpath_e "$explicit_binary"
+    elif [[ "$CONTAINER_RT" == "container" ]]; then
+        printf '%s/quack' "$BIN_CACHE"
     else
         printf '%s/%s/quack' "$TARGET_CACHE" "$SIM_PROFILE"
     fi
 }
 
 build_sim() {
-    mkdir -p "$CARGO_CACHE" "$TARGET_CACHE" "$SCCACHE_CACHE" "$WEBRTC_CACHE"
     resolve_tflm_mount
     local board_rustflags=${QUACK_BOARD_RUSTFLAGS:-}
     if [[ -z "$board_rustflags" && -f os/boards/thinksmart-view/board.env ]]; then
@@ -115,13 +130,40 @@ build_sim() {
             printf '%s' "${CARGO_TARGET_RUSTFLAGS:-}"
         )
     fi
-    docker run --rm -i --platform linux/arm64 \
-        -v "$PWD:/work:ro" \
-        -v "$CARGO_CACHE:/cargo" \
-        -v "$TARGET_CACHE:/target" \
-        -v "$SCCACHE_CACHE:/sccache" \
-        -v "$WEBRTC_CACHE:/webrtc-cache" \
-        "${TFLM_MOUNT[@]}" \
+    local rt_args=()
+    local extra_env=()
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        quack_ensure_apple_cache_volumes
+        mkdir -p "$BIN_CACHE"
+        rt_args=(
+            run --rm -i --platform linux/arm64
+            -c "${QUACK_CONTAINER_CPUS:-8}"
+            -m "${QUACK_CONTAINER_MEM:-6G}"
+            -v "$PWD:/work:ro"
+            -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
+            -v "${QUACK_TARGET_VOL:-quack-target}:/target"
+            -v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache"
+            -v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache"
+            -v "$BIN_CACHE:/host-bin"
+        )
+        extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
+    else
+        mkdir -p "$CARGO_CACHE" "$TARGET_CACHE" "$SCCACHE_CACHE" "$WEBRTC_CACHE"
+        rt_args=(
+            run --rm -i --platform linux/arm64
+            -v "$PWD:/work:ro"
+            -v "$CARGO_CACHE:/cargo"
+            -v "$TARGET_CACHE:/target"
+            -v "$SCCACHE_CACHE:/sccache"
+            -v "$WEBRTC_CACHE:/webrtc-cache"
+        )
+        if [[ -n "${CARGO_INCREMENTAL:-}" ]]; then
+            extra_env=(-e "CARGO_INCREMENTAL=$CARGO_INCREMENTAL")
+        fi
+    fi
+
+    "$CONTAINER_RT" "${rt_args[@]}" \
+        ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"} \
         -w /work \
         -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
         -e SCCACHE_DIR=/sccache \
@@ -130,6 +172,7 @@ build_sim() {
         -e "QUACK_SIM_PROFILE=$SIM_PROFILE" \
         -e "QUACK_BOARD_RUSTFLAGS=$board_rustflags" \
         -e "OWNER=$(id -u):$(id -g)" \
+        ${extra_env[@]+"${extra_env[@]}"} \
         "$BUILDER_IMAGE" bash -se <<'BUILDER'
 set -euo pipefail
 wap_lib="/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1"
@@ -160,11 +203,21 @@ cargo build --locked --profile "${QUACK_SIM_PROFILE:-release-canary}" \
     -j "${CARGO_BUILD_JOBS:-8}" -p quack -p quack-agent \
     --bin quack --bin quackctl --no-default-features \
     --features quack/fbdev,quack/gpu,quack/webrtc-system,quack/qa
+if [[ -d /host-bin ]]; then
+    prof=${QUACK_SIM_PROFILE:-release-canary}
+    install -m 0755 "/target/$prof/quack" /host-bin/quack
+    if [[ -f "/target/$prof/quackctl" ]]; then
+        install -m 0755 "/target/$prof/quackctl" /host-bin/quackctl
+    fi
+    if [[ -f "$wap_lib" ]]; then
+        install -m 0644 "$wap_lib" /host-bin/libwebrtc-audio-processing-2.so.1
+    fi
+fi
 BUILDER
 }
 
 stop_container() {
-    docker rm -f "$1" >/dev/null 2>&1 || true
+    quack_container_rm_force "$CONTAINER_RT" "$1"
 }
 
 stop_sim() {
@@ -174,41 +227,8 @@ stop_sim() {
     done
 }
 
-start_one_container() {
-    local cname=$1
-    local cport=$2
-    local cipc=$3
-    local host_bin=$4
-
-    stop_container "$cname"
-
-    if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(s.connect_ex(("127.0.0.1", int(sys.argv[1]))))' "$cport"; then
-        printf 'MCP port %s is already in use\n' "$cport" >&2
-        exit 1
-    fi
-
-    install -d -m 0700 "$cipc" "$cipc/airplay"
-    rm -f "$cipc/airplay/video.sock"
-
-    local character_mount=()
-    if [[ -n "$SIM_CHARACTERS" ]]; then
-        if [[ ! -d "$SIM_CHARACTERS" ]]; then
-            printf 'Missing character fixtures directory: %s\n' "$SIM_CHARACTERS" >&2
-            exit 2
-        fi
-        character_mount=(-v "$(realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
-    fi
-
-    local webrtc_mount=()
-    local webrtc_env=()
-    if [[ -d "$WEBRTC_CACHE/prefix/lib" ]]; then
-        webrtc_mount=(-v "$WEBRTC_CACHE:/webrtc-cache:ro")
-        webrtc_env=(-e "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib")
-    fi
-
-    # Headless simulator inside Docker: NO /dev/snd and NO X11/Wayland sockets mounted -> physically 0 dB.
-    local sim_script
-    sim_script=$(cat <<'SIM'
+sim_setup_script() {
+    cat <<'SIM'
 set -euo pipefail
 mkdir -p /tmp/sim-state/packs /tmp/sim-state/screenshots /tmp/sim-chars /tmp/sim-backlight
 echo 650 > /tmp/sim-backlight/brightness
@@ -229,15 +249,17 @@ for extra in atlas nova pip bark ember wren; do
         cp -r /work/characters/alfred/rig "/tmp/sim-chars/$extra/rig"
     fi
 done
-for pack in /sim-character-fixtures/*; do
-    if [[ -f "$pack/character.toml" ]]; then
-        if [[ -e "/tmp/sim-chars/${pack##*/}" ]]; then
-            printf 'Character fixture uses a reserved directory name: %s\n' "${pack##*/}" >&2
-            exit 2
+if compgen -G "/sim-character-fixtures/*" >/dev/null; then
+    for pack in /sim-character-fixtures/*; do
+        if [[ -f "$pack/character.toml" ]]; then
+            if [[ -e "/tmp/sim-chars/${pack##*/}" ]]; then
+                printf 'Character fixture uses a reserved directory name: %s\n' "${pack##*/}" >&2
+                exit 2
+            fi
+            cp -r "$pack" /tmp/sim-chars/
         fi
-        cp -r "$pack" /tmp/sim-chars/
-    fi
-done
+    done
+fi
 for pack in /tmp/sim-chars/*; do
     if [[ ! -L "$pack/poses" ]]; then
         /sim-bin/quack prepare-stage "$pack"
@@ -314,24 +336,92 @@ nova = 155
 pip = 105
 bark = 45
 TOML
-
-exec /sim-bin/quack --config /tmp/sim.toml
 SIM
-)
-    docker run -d --name "$cname" --platform linux/arm64 \
-        --network host \
-        --env-file <(sed -En 's/^Environment=((MALLOC_ARENA_MAX|MALLOC_MMAP_THRESHOLD_)=[0-9]+)$/\1/p' packaging/quack.service) \
-        -v "$PWD:/work:ro" \
-        -v "$host_bin:/sim-bin/quack:ro" \
-        -v "$cipc:$cipc" \
-        "${webrtc_mount[@]}" \
-        "${character_mount[@]}" -w /work \
-        "${webrtc_env[@]}" \
-        -e QUACK_QA_FIXTURES=1 \
-        -e QUACK_REPO_ROOT=/work \
-        -e QUACK_SIM_PORT="$cport" \
-        -e QUACK_SIM_IPC_DIR="$cipc" \
-        "$BUILDER_IMAGE" bash -c "$sim_script" >/dev/null
+}
+
+service_env_args() {
+    local kv
+    SERVICE_ENV_ARGS=()
+    while IFS= read -r kv; do
+        [[ -n "$kv" ]] || continue
+        SERVICE_ENV_ARGS+=(-e "$kv")
+    done < <(sed -En 's/^Environment=((MALLOC_ARENA_MAX|MALLOC_MMAP_THRESHOLD_)=[0-9]+)$/\1/p' packaging/quack.service)
+}
+
+start_one_container() {
+    local cname=$1
+    local cport=$2
+    local cipc=$3
+    local host_bin=$4
+
+    stop_container "$cname"
+
+    if [[ "$CONTAINER_RT" == "docker" ]]; then
+        if python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(s.connect_ex(("127.0.0.1", int(sys.argv[1]))))' "$cport"; then
+            printf 'MCP port %s is already in use\n' "$cport" >&2
+            exit 1
+        fi
+    fi
+
+    install -d -m 0700 "$cipc" "$cipc/airplay"
+    rm -f "$cipc/airplay/video.sock"
+
+    local character_mount=()
+    if [[ -n "$SIM_CHARACTERS" ]]; then
+        if [[ ! -d "$SIM_CHARACTERS" ]]; then
+            printf 'Missing character fixtures directory: %s\n' "$SIM_CHARACTERS" >&2
+            exit 2
+        fi
+        character_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+    fi
+
+    local webrtc_mount=()
+    local webrtc_env=()
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        quack_ensure_apple_volume "${QUACK_WEBRTC_VOL:-quack-webrtc}" "${QUACK_WEBRTC_VOL_SIZE:-512M}"
+        webrtc_mount=(-v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache:ro")
+        webrtc_env=(-e "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib")
+    elif [[ -d "$WEBRTC_CACHE/prefix/lib" ]]; then
+        webrtc_mount=(-v "$WEBRTC_CACHE:/webrtc-cache:ro")
+        webrtc_env=(-e "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib")
+    fi
+
+    service_env_args
+    local sim_script
+    sim_script="$(sim_setup_script)"$'\nexec /sim-bin/quack --config /tmp/sim.toml'
+
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        container run -d --name "$cname" --platform linux/arm64 \
+            -c "${QUACK_SIM_CONTAINER_CPUS:-4}" \
+            -m "${QUACK_SIM_CONTAINER_MEM:-3G}" \
+            ${SERVICE_ENV_ARGS[@]+"${SERVICE_ENV_ARGS[@]}"} \
+            -v "$PWD:/work:ro" \
+            -v "$host_bin:/sim-bin/quack:ro" \
+            ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
+            ${character_mount[@]+"${character_mount[@]}"} -w /work \
+            ${webrtc_env[@]+"${webrtc_env[@]}"} \
+            -e QUACK_QA_FIXTURES=1 \
+            -e QUACK_REPO_ROOT=/work \
+            -e QUACK_SIM_PORT="$cport" \
+            -e QUACK_SIM_IPC_DIR="$cipc" \
+            "$BUILDER_IMAGE" bash -c "$sim_script" >/dev/null
+    else
+        # Headless simulator inside Docker: NO /dev/snd and NO X11/Wayland sockets mounted -> physically 0 dB.
+        docker run -d --name "$cname" --platform linux/arm64 \
+            --network host \
+            ${SERVICE_ENV_ARGS[@]+"${SERVICE_ENV_ARGS[@]}"} \
+            -v "$PWD:/work:ro" \
+            -v "$host_bin:/sim-bin/quack:ro" \
+            -v "$cipc:$cipc" \
+            ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
+            ${character_mount[@]+"${character_mount[@]}"} -w /work \
+            ${webrtc_env[@]+"${webrtc_env[@]}"} \
+            -e QUACK_QA_FIXTURES=1 \
+            -e QUACK_REPO_ROOT=/work \
+            -e QUACK_SIM_PORT="$cport" \
+            -e QUACK_SIM_IPC_DIR="$cipc" \
+            "$BUILDER_IMAGE" bash -c "$sim_script" >/dev/null
+    fi
 }
 
 wait_one_container() {
@@ -339,24 +429,118 @@ wait_one_container() {
     local cport=$2
     local cipc=$3
     local ready=false
+    local probe_py='import json,sys; r=json.load(sys.stdin)["result"]; assert not r["isError"] and isinstance(r["structuredContent"]["page"], str)'
     for ((i = 0; i < 60; i++)); do
-        local snapshot
-        snapshot=$(curl -fsS --max-time 2 -H 'Content-Type: application/json' \
-            --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa.snapshot","arguments":{}}}' \
-            "http://127.0.0.1:${cport}/mcp" 2>/dev/null) || snapshot=
-        if [[ -n "$snapshot" ]] && python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; assert not r["isError"] and isinstance(r["structuredContent"]["page"], str)' <<<"$snapshot" 2>/dev/null; then
+        local snapshot=
+        if [[ "$CONTAINER_RT" == "container" ]]; then
+            snapshot=$(container exec "$cname" curl -fsS --max-time 2 -H 'Content-Type: application/json' \
+                --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa.snapshot","arguments":{}}}' \
+                "http://127.0.0.1:${cport}/mcp" 2>/dev/null) || snapshot=
+        else
+            snapshot=$(curl -fsS --max-time 2 -H 'Content-Type: application/json' \
+                --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa.snapshot","arguments":{}}}' \
+                "http://127.0.0.1:${cport}/mcp" 2>/dev/null) || snapshot=
+        fi
+        if [[ -n "$snapshot" ]] && python3 -c "$probe_py" <<<"$snapshot" 2>/dev/null; then
             ready=true
             break
         fi
         sleep 0.2
     done
     if ! "$ready"; then
-        docker logs "$cname" >&2 || true
+        quack_container_logs "$CONTAINER_RT" "$cname" >&2 || true
         stop_container "$cname"
         printf 'Headless simulator %s failed to start MCP on 127.0.0.1:%s\n' "$cname" "$cport" >&2
         exit 1
     fi
     printf 'Headless simulator %s running (0 dB silent) at http://127.0.0.1:%s/mcp (IPC: %s)\n' "$cname" "$cport" "$cipc"
+}
+
+run_container_e2e_shard() {
+    local cname=$1
+    local cport=$2
+    local shard_out=$3
+    local host_bin=$4
+    local shard_spec=${5:-}
+
+    stop_container "$cname"
+    mkdir -p "$shard_out"
+
+    local character_mount=()
+    if [[ -n "$SIM_CHARACTERS" ]]; then
+        if [[ ! -d "$SIM_CHARACTERS" ]]; then
+            printf 'Missing character fixtures directory: %s\n' "$SIM_CHARACTERS" >&2
+            exit 2
+        fi
+        character_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+    fi
+
+    quack_ensure_apple_volume "${QUACK_WEBRTC_VOL:-quack-webrtc}" "${QUACK_WEBRTC_VOL_SIZE:-512M}"
+    service_env_args
+
+    local shard_args=(--mcp "http://127.0.0.1:${cport}/mcp" --out /sim-out --ipc-dir /tmp/sim-ipc --presence-fixture)
+    if [[ -n "$shard_spec" ]]; then
+        shard_args+=(--shard "$shard_spec")
+    fi
+    shard_args+=(${qa_args[@]+"${qa_args[@]}"})
+
+    local runner_script
+    runner_script="$(sim_setup_script)"$'\n'
+    runner_script+=$(cat <<'RUNNER'
+mkdir -p /tmp/sim-ipc/airplay
+/sim-bin/quack --config /tmp/sim.toml >/tmp/quack-sim.log 2>&1 &
+sim_pid=$!
+cleanup_in_container() {
+    local rc=$?
+    if (( rc != 0 )); then
+        printf 'In-container simulator tail (exit %s):\n' "$rc" >&2
+        tail -n 60 /tmp/quack-sim.log >&2 || true
+    fi
+    kill "$sim_pid" 2>/dev/null || true
+    wait "$sim_pid" 2>/dev/null || true
+    return "$rc"
+}
+trap cleanup_in_container EXIT
+
+ready=0
+for _ in $(seq 1 60); do
+    snap=$(curl -fsS --max-time 2 -H 'Content-Type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa.snapshot","arguments":{}}}' \
+        "http://127.0.0.1:${QUACK_SIM_PORT}/mcp" 2>/dev/null || true)
+    if [[ -n "$snap" ]] && python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; assert not r["isError"] and isinstance(r["structuredContent"]["page"], str)' <<<"$snap" 2>/dev/null; then
+        ready=1
+        break
+    fi
+    if ! kill -0 "$sim_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
+if [[ "$ready" != "1" ]]; then
+    echo "Headless simulator failed to start MCP inside container" >&2
+    exit 1
+fi
+
+python3 /work/tools/quack-e2e.py "$@"
+RUNNER
+)
+
+    container run --rm --name "$cname" --platform linux/arm64 \
+        -c "${QUACK_SIM_CONTAINER_CPUS:-4}" \
+        -m "${QUACK_SIM_CONTAINER_MEM:-3G}" \
+        ${SERVICE_ENV_ARGS[@]+"${SERVICE_ENV_ARGS[@]}"} \
+        -v "$PWD:/work:ro" \
+        -v "$host_bin:/sim-bin/quack:ro" \
+        -v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache:ro" \
+        -v "$(quack_realpath "$shard_out"):/sim-out" \
+        ${character_mount[@]+"${character_mount[@]}"} \
+        -w /work \
+        -e LD_LIBRARY_PATH=/webrtc-cache/prefix/lib \
+        -e QUACK_QA_FIXTURES=1 \
+        -e QUACK_REPO_ROOT=/work \
+        -e QUACK_SIM_PORT="$cport" \
+        -e QUACK_SIM_IPC_DIR=/tmp/sim-ipc \
+        "$BUILDER_IMAGE" bash -c "$runner_script" -- "${shard_args[@]}"
 }
 
 start_sim() {
@@ -468,20 +652,81 @@ case "$cmd" in
         printf 'Stopped %s\n' "$CONTAINER"
         ;;
     status)
-        docker ps --filter "name=^/${CONTAINER}"
+        quack_container_ps_prefix "$CONTAINER_RT" "$CONTAINER"
         ;;
     e2e)
         if ! "$skip_build"; then
             build_sim
+        elif [[ "$CONTAINER_RT" == "container" && -z "$explicit_binary" && ! -x "$BIN_CACHE/quack" ]]; then
+            "$PWD/tools/quack-cargo.sh" export-bins "$BIN_CACHE"
         fi
         host_bin=$(resolved_host_binary)
         if [[ ! -x "$host_bin" ]]; then
             printf 'Missing simulator binary at %s\n' "$host_bin" >&2
             exit 1
         fi
+        mkdir -p "$out_dir"
         rm -f "$out_dir/sim-attestation.json"
 
-        if (( shards == 1 )); then
+        if [[ "$CONTAINER_RT" == "container" ]] && ! "$keep_alive"; then
+            if (( shards == 1 )); then
+                run_container_e2e_shard "$CONTAINER" "$PORT" "$out_dir" "$host_bin"
+            else
+                mkdir -p "$out_dir/shards"
+                shard_pids=()
+                shard_dirs=()
+                container_shard_dirs=()
+                cleanup_apple_shards() {
+                    local rc=$?
+                    for ((s = 1; s <= shards; s++)); do
+                        stop_container "${CONTAINER}-s${s}"
+                    done
+                    return "$rc"
+                }
+                trap cleanup_apple_shards EXIT
+
+                for ((s = 1; s <= shards; s++)); do
+                    sdir="$out_dir/shards/s${s}"
+                    rm -rf "$sdir"
+                    mkdir -p "$sdir"
+                    shard_dirs+=("$sdir")
+                    container_shard_dirs+=("/sim-out/shards/s${s}")
+                    cname="${CONTAINER}-s${s}"
+                    cport=$((PORT + s - 1))
+                    run_container_e2e_shard "$cname" "$cport" "$sdir" "$host_bin" "${s}/${shards}" >"$sdir/shard.log" 2>&1 &
+                    shard_pids+=($!)
+                done
+
+                shard_rc=0
+                for idx in "${!shard_pids[@]}"; do
+                    s=$((idx + 1))
+                    if ! wait "${shard_pids[$idx]}"; then
+                        printf 'Simulator shard %d/%d FAILED:\n' "$s" "$shards" >&2
+                        tail -n 60 "${shard_dirs[$idx]}/shard.log" >&2 || true
+                        shard_rc=1
+                    fi
+                done
+
+                all_reports_present=true
+                for sdir in "${shard_dirs[@]}"; do
+                    if [[ ! -f "$sdir/report.json" ]]; then
+                        all_reports_present=false
+                    fi
+                done
+                if "$all_reports_present"; then
+                    container run --rm --platform linux/arm64 \
+                        -c 4 -m 2G \
+                        -v "$PWD:/work:ro" \
+                        -v "$(quack_realpath "$out_dir"):/sim-out" \
+                        -w /work \
+                        "$BUILDER_IMAGE" \
+                        python3 /work/tools/quack-e2e.py --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
+                fi
+                if (( shard_rc != 0 )); then
+                    exit "$shard_rc"
+                fi
+            fi
+        elif (( shards == 1 )); then
             start_one_container "$CONTAINER" "$PORT" "$IPC_DIR" "$host_bin"
             wait_one_container "$CONTAINER" "$PORT" "$IPC_DIR"
             if ! "$keep_alive"; then
@@ -489,7 +734,7 @@ case "$cmd" in
                     local rc=$?
                     if (( rc != 0 )); then
                         printf 'Simulator diagnostics (exit %s):\n' "$rc" >&2
-                        docker logs "$CONTAINER" >&2 || true
+                        quack_container_logs "$CONTAINER_RT" "$CONTAINER" >&2 || true
                     fi
                     stop_container "$CONTAINER"
                     return "$rc"
@@ -497,16 +742,16 @@ case "$cmd" in
                 trap cleanup_sim EXIT
             fi
             ./tools/quack-e2e.py --mcp "http://127.0.0.1:${PORT}/mcp" --out "$out_dir" --ipc-dir "$IPC_DIR" \
-                --presence-fixture "${qa_args[@]}"
+                --presence-fixture ${qa_args[@]+"${qa_args[@]}"}
         else
             mkdir -p "$out_dir/shards"
             shard_containers=()
             cleanup_shards() {
                 local rc=$?
-                for cname in "${shard_containers[@]}"; do
+                for cname in ${shard_containers[@]+"${shard_containers[@]}"}; do
                     if (( rc != 0 )); then
                         printf 'Shard container %s diagnostics (exit %s):\n' "$cname" "$rc" >&2
-                        docker logs "$cname" 2>&1 | tail -n 40 >&2 || true
+                        quack_container_logs "$CONTAINER_RT" "$cname" 2>&1 | tail -n 40 >&2 || true
                     fi
                     stop_container "$cname"
                 done
@@ -542,7 +787,7 @@ case "$cmd" in
                     --ipc-dir "$cipc" \
                     --presence-fixture \
                     --shard "${s}/${shards}" \
-                    "${qa_args[@]}" >"$sdir/shard.log" 2>&1 &
+                    ${qa_args[@]+"${qa_args[@]}"} >"$sdir/shard.log" 2>&1 &
                 shard_pids+=($!)
             done
 
@@ -556,7 +801,7 @@ case "$cmd" in
                 fi
             done
             # Stop containers before merge to reclaim RAM immediately.
-            for cname in "${shard_containers[@]}"; do
+            for cname in ${shard_containers[@]+"${shard_containers[@]}"}; do
                 stop_container "$cname"
             done
             shard_containers=()

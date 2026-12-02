@@ -6,6 +6,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# shellcheck source=tools/lib/container-runtime.sh
+source "$PWD/tools/lib/container-runtime.sh"
+
+CONTAINER_RT=$(quack_detect_container_runtime)
+
 case "${1:-}" in
     ''|--full) ;;
     -h|--help) printf 'Usage: %s [--full]\n' "$0"; exit 0 ;;
@@ -19,7 +24,7 @@ if [[ ${1:-} == --full ]]; then
     full=true
     matrix=${QUACK_QA_MATRIX_DIR:-/tmp/quack-qa-matrix}
     install -d -m 0700 "$matrix"
-    matrix=$(realpath -- "$matrix")
+    matrix=$(quack_realpath "$matrix")
     qa_mount=(-v "$matrix:/tmp/quack-qa-matrix")
 fi
 git_dir=$(git rev-parse --absolute-git-dir)
@@ -29,8 +34,13 @@ cargo_cache=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 target_cache=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
 sccache_cache=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 webrtc_cache=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
-build_jobs=${CARGO_BUILD_JOBS:-8}
-mkdir -p "$cargo_cache" "$target_cache" "$sccache_cache" "$webrtc_cache"
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    build_jobs=${CARGO_BUILD_JOBS:-6}
+    quack_ensure_apple_cache_volumes
+else
+    build_jobs=${CARGO_BUILD_JOBS:-8}
+    mkdir -p "$cargo_cache" "$target_cache" "$sccache_cache" "$webrtc_cache"
+fi
 
 tflm_mount=()
 if [[ ! -f "$PWD/crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/micro_interpreter.cc" ]]; then
@@ -42,21 +52,48 @@ if [[ ! -f "$PWD/crates/wakeword/third_party/tflite-micro/tensorflow/lite/micro/
 fi
 
 webrtc_mount=()
-if [[ -d "$webrtc_cache/prefix/lib" ]]; then
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    webrtc_mount=(-v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache:ro")
+elif [[ -d "$webrtc_cache/prefix/lib" ]]; then
     webrtc_mount=(-v "$webrtc_cache:/webrtc-cache:ro")
 fi
 
+rt_args=()
+extra_env=()
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    rt_args=(
+        run --rm -i --platform linux/arm64
+        -c "${QUACK_CONTAINER_CPUS:-8}"
+        -m "${QUACK_CONTAINER_MEM:-6G}"
+        -v "$PWD:/work:ro"
+        -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
+        -v "$git_dir:/quack-git:ro"
+        -v "$git_common_dir:/quack-git-common:ro"
+        -v "${QUACK_TARGET_VOL:-quack-target}:/target"
+        -v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache"
+    )
+    extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
+else
+    rt_args=(
+        run --rm -i --platform linux/arm64
+        -v "$PWD:/work:ro"
+        -v "$cargo_cache:/cargo"
+        -v "$git_dir:/quack-git:ro"
+        -v "$git_common_dir:/quack-git-common:ro"
+        -v "$target_cache:/target"
+        -v "$sccache_cache:/sccache"
+    )
+fi
+
 status=0
-docker run --rm -i --platform linux/arm64 \
-    -v "$PWD:/work:ro" -v "$cargo_cache:/cargo" \
-    -v "$git_dir:/quack-git:ro" -v "$git_common_dir:/quack-git-common:ro" \
-    -v "$target_cache:/target" -v "$sccache_cache:/sccache" \
-    "${webrtc_mount[@]}" "${tflm_mount[@]}" "${qa_mount[@]}" -w /work \
+"$CONTAINER_RT" "${rt_args[@]}" \
+    ${webrtc_mount[@]+"${webrtc_mount[@]}"} ${tflm_mount[@]+"${tflm_mount[@]}"} ${qa_mount[@]+"${qa_mount[@]}"} -w /work \
     -e "QUACK_FULL=$full" -e "QUACK_ARTIFACT_OWNER=$(id -u):$(id -g)" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e SCCACHE_DIR=/sccache \
     -e "CARGO_BUILD_JOBS=$build_jobs" -e "QUACK_NO_SCCACHE=${QUACK_NO_SCCACHE:-0}" \
     -e GIT_DIR=/quack-git -e GIT_COMMON_DIR=/quack-git-common -e GIT_WORK_TREE=/work \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
+    ${extra_env[@]+"${extra_env[@]}"} \
     "$builder_image" bash -se <<'BUILDER' || status=$?
 set -euo pipefail
 

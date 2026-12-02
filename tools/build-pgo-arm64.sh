@@ -5,6 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# shellcheck source=tools/lib/container-runtime.sh
+source "$PWD/tools/lib/container-runtime.sh"
+
+CONTAINER_RT=$(quack_detect_container_runtime)
+
 usage() {
     cat <<'EOF'
 Usage: build-pgo-arm64.sh [OPTIONS]
@@ -145,16 +150,38 @@ EOF
     exit 0
 fi
 
-mkdir -p "$cargo_cache" "$target_cache" "$webrtc_cache" "$prof_dir" "$out_dir"
+mkdir -p "$prof_dir" "$out_dir"
+if [[ "$CONTAINER_RT" == "container" ]]; then
+    quack_ensure_apple_cache_volumes
+    cargo_vol=${QUACK_CARGO_VOL:-quack-cargo}
+    target_vol=${QUACK_PGO_TARGET_VOL:-${QUACK_TARGET_VOL:-quack-target}}
+    webrtc_vol=${QUACK_WEBRTC_VOL:-quack-webrtc}
+    rt_common=(
+        run --rm -i --platform linux/arm64
+        -c "${QUACK_CONTAINER_CPUS:-8}"
+        -m "${QUACK_CONTAINER_MEM:-6G}"
+        -v "$PWD:/work:ro"
+        -v "$cargo_vol:/cargo"
+        -v "$target_vol:/target"
+        -v "$webrtc_vol:/webrtc-cache"
+        -v "$prof_dir:/pgo-prof"
+        -e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
+    )
+else
+    mkdir -p "$cargo_cache" "$target_cache" "$webrtc_cache"
+    rt_common=(
+        run --rm -i --platform linux/arm64
+        -v "$PWD:/work:ro"
+        -v "$cargo_cache:/cargo"
+        -v "$target_cache:/target"
+        -v "$webrtc_cache:/webrtc-cache"
+        -v "$prof_dir:/pgo-prof"
+    )
+fi
 rm -f -- "$prof_dir"/*.profraw "$prof_dir"/merged.profdata
 
 run_stage1_and_2() {
-    docker run --rm -i --platform linux/arm64 \
-        -v "$PWD:/work:ro" \
-        -v "$cargo_cache:/cargo" \
-        -v "$target_cache:/target" \
-        -v "$webrtc_cache:/webrtc-cache" \
-        -v "$prof_dir:/pgo-prof" \
+    "$CONTAINER_RT" "${rt_common[@]}" \
         -w /work \
         -e CARGO_HOME=/cargo \
         -e CARGO_TARGET_DIR=/target \
@@ -219,12 +246,7 @@ if "$sim_train"; then
     rm -rf -- "$sim_out"
 fi
 
-docker run --rm -i --platform linux/arm64 \
-    -v "$PWD:/work:ro" \
-    -v "$cargo_cache:/cargo" \
-    -v "$target_cache:/target" \
-    -v "$webrtc_cache:/webrtc-cache" \
-    -v "$prof_dir:/pgo-prof" \
+"$CONTAINER_RT" "${rt_common[@]}" \
     -v "$out_dir:/artifacts" \
     -w /work \
     -e CARGO_HOME=/cargo \
