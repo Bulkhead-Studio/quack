@@ -25,12 +25,15 @@ use crate::ui::webview::canvas::{
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Screen};
 
+pub const CANVAS_STAGE_IDLE_RETURN: Duration = Duration::from_secs(90);
+
 const LIBRARY_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct CanvasUiState {
     web: CanvasWebController,
     last_session_id: u64,
-    last_round_id: u64,
+    stage_idle_since: Option<Instant>,
+    stage_activity_seq: u64,
     last_active: bool,
     last_portrait: Option<bool>,
     last_library_sync: Option<Instant>,
@@ -66,7 +69,8 @@ impl CanvasUiState {
         Self {
             web: CanvasWebController::new(config),
             last_session_id: 0,
-            last_round_id: 0,
+            stage_idle_since: None,
+            stage_activity_seq: crate::ui::screen::user_activity_seq(),
             last_active: false,
             last_portrait: None,
             last_library_sync: None,
@@ -160,6 +164,8 @@ impl CanvasUiState {
         player: &Player,
         portrait: bool,
         dirty: bool,
+        phase: crate::core::Phase,
+        now: Instant,
     ) {
         let canvas_svc = &controller.runtime().ctx.canvas;
         let focus_mode = controller.runtime().ctx.settings.get().focus_mode;
@@ -167,20 +173,8 @@ impl CanvasUiState {
         if focus_mode.is_sleep() {
             canvas_svc.suppress_for_sleep();
             let _ = canvas_svc.take_pending_sfx();
-            if self.web.is_open() || self.web.wpe_active() {
-                self.web.close();
-            }
-            self.last_html_fingerprint = None;
+            self.clear_stage(screen);
             self.last_portrait = Some(portrait);
-            if self.last_active {
-                self.last_active = false;
-                self.last_session_id = 0;
-                self.last_round_id = 0;
-                self.last_stage_fingerprint = None;
-                self.story_illustration_rx = None;
-                self.story_illustration = Image::default();
-                screen.set_canvas_stage(&empty_canvas_stage());
-            }
             self.last_page_was_play = screen.get_page() == "play";
             return;
         }
@@ -232,6 +226,12 @@ impl CanvasUiState {
             }
         }
 
+        // Drain queued SFX cues and play cleanly via MixBus (0 dB silent in QA AudioTap).
+        for cue in canvas_svc.take_pending_sfx() {
+            let clip = synthesize_sfx_clip(&cue);
+            self.active_sfx = Some(player.play(&clip));
+        }
+
         let snap = canvas_svc.snapshot();
         if snap.active {
             if self.last_session_id != snap.session_id {
@@ -273,7 +273,26 @@ impl CanvasUiState {
             }
 
             let stage_fp = StageFingerprint::from_snapshot(&snap);
-            if !self.last_active || self.last_stage_fingerprint.as_ref() != Some(&stage_fp) {
+            // Session and round IDs are part of the fingerprint, along with in-round interactions.
+            let changed = self.last_stage_fingerprint.as_ref() != Some(&stage_fp);
+            let busy = changed
+                || self.story_illustration_rx.is_some()
+                || self.active_sfx.is_some_and(|id| player.is_active(id));
+            let hold = controller.overlay_has_activity(
+                phase, &mut self.stage_activity_seq, busy, "canvas.create",
+            );
+            let since = self.stage_idle_since.get_or_insert(now);
+            if hold {
+                *since = now;
+            } else if now.duration_since(*since) >= CANVAS_STAGE_IDLE_RETURN {
+                canvas_svc.close();
+                let _ = controller.runtime().ctx.settings.set_active_app("clock");
+                self.clear_stage(screen);
+                screen.set_page("home");
+                controller.mark_ui_dirty();
+                return;
+            }
+            if changed {
                 let deck_cards = if matches!(snap.template_kind, Some(TemplateKind::MemoryGrid)) {
                     canvas_svc.memory_deck_cards()
                 } else {
@@ -285,30 +304,11 @@ impl CanvasUiState {
             }
             self.last_active = true;
             self.last_session_id = snap.session_id;
-            self.last_round_id = snap.round_id;
         } else {
-            if self.last_active || self.web.is_open() || self.web.wpe_active() {
-                self.web.close();
-            }
-            if self.last_active {
-                screen.set_canvas_stage(&empty_canvas_stage());
-            }
-            self.last_active = false;
-            self.last_session_id = 0;
-            self.last_round_id = 0;
-            self.last_html_fingerprint = None;
-            self.last_stage_fingerprint = None;
-            self.story_illustration_rx = None;
-            self.story_illustration = Image::default();
+            self.clear_stage(screen);
         }
 
         self.web.idle_teardown_if_due(Instant::now());
-
-        // Drain queued SFX cues and play cleanly via MixBus (0 dB silent in QA AudioTap).
-        for cue in canvas_svc.take_pending_sfx() {
-            let clip = synthesize_sfx_clip(&cue);
-            self.active_sfx = Some(player.play(&clip));
-        }
 
         // Project Play Library cards when on "play" page (or when dirty / periodic 500 ms).
         let on_play_page = screen.get_page() == "play";
@@ -344,6 +344,22 @@ impl CanvasUiState {
                 }
             }
         }
+    }
+
+    fn clear_stage(&mut self, screen: &impl Screen) {
+        if self.last_active || self.web.is_open() || self.web.wpe_active() {
+            self.web.close();
+        }
+        if self.last_active {
+            screen.set_canvas_stage(&empty_canvas_stage());
+        }
+        self.last_active = false;
+        self.last_session_id = 0;
+        self.stage_idle_since = None;
+        self.last_html_fingerprint = None;
+        self.last_stage_fingerprint = None;
+        self.story_illustration_rx = None;
+        self.story_illustration = Image::default();
     }
 }
 

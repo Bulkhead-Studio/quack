@@ -6,6 +6,28 @@
 
 use super::*;
 
+/// Return to the clock once a Sound Card has been unattended for this long.
+pub const SOUND_OVERLAY_IDLE_RETURN: Duration = Duration::from_secs(45);
+
+impl QuackApplianceController {
+    pub(super) fn overlay_has_activity(
+        &self,
+        phase: crate::core::Phase,
+        previous_activity: &mut u64,
+        presentation_busy: bool,
+        job_kind: &str,
+    ) -> bool {
+        let activity = crate::ui::screen::user_activity_seq();
+        let touched = std::mem::replace(previous_activity, activity) != activity;
+        touched
+            || presentation_busy
+            || phase.in_conversation()
+            || self.is_voice_speaking()
+            || self.runtime.ctx.jobs.list(None, Some(job_kind)).jobs
+                .iter().any(|job| job.status.is_active())
+    }
+}
+
 /// UI-thread live Project Quack driver run inside `renderer::run`'s 20 ms tick loop.
 ///
 /// Synchronizes runtime changes onto the Slint screen, drives Sounds playback,
@@ -19,6 +41,8 @@ pub struct QuackUiDriver {
     pub(super) sound_assets_revision: Option<u64>,
     pub(super) last_sync: Instant,
     pub(super) last_sound_presentation_id: Option<u64>,
+    pub(super) sound_idle_since: Option<Instant>,
+    pub(super) sound_activity_seq: u64,
     pub(super) sound_image: Option<(String, Image)>,
     pub(super) sound_image_pending_path: Option<String>,
     pub(super) sound_image_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
@@ -142,6 +166,8 @@ impl QuackUiDriver {
             sound_assets_revision: None,
             last_sync: Instant::now() - Duration::from_secs(10),
             last_sound_presentation_id: None,
+            sound_idle_since: None,
+            sound_activity_seq: crate::ui::screen::user_activity_seq(),
             sound_image: None,
             sound_image_pending_path: None,
             sound_image_rx: None,
@@ -242,8 +268,15 @@ impl QuackUiDriver {
             self.project_sound_library_if_changed(screen);
         }
         self.project(screen);
-        self.canvas
-            .poll(&self.controller, screen, &self.player, self.last_portrait, true);
+        self.canvas.poll(
+            &self.controller,
+            screen,
+            &self.player,
+            self.last_portrait,
+            true,
+            self.last_phase,
+            Instant::now(),
+        );
         self.screensaver.poll(
             &self.controller,
             screen,
@@ -288,6 +321,11 @@ impl QuackUiDriver {
 
     /// Called by the Quack frame timer in `renderer::run`.
     pub fn poll(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
+        self.poll_at(screen, phase, Instant::now());
+    }
+
+    /// Poll a frame with an explicit timestamp for the overlay inactivity deadlines.
+    pub fn poll_at(&mut self, screen: &impl Screen, phase: crate::core::Phase, now: Instant) {
         #[cfg(feature = "qa")]
         let poll_started = Instant::now();
         let visible_state_changed = phase != self.last_phase;
@@ -353,22 +391,26 @@ impl QuackUiDriver {
         {
             self.evict_sound_library_assets(screen);
         }
+        // A disconnected decode worker has no pending asset and must release the idle hold.
+        use tokio::sync::oneshot::error::TryRecvError::Empty;
         if let Some(rx) = &mut self.sound_image_rx
-            && let Ok(image) = rx.try_recv()
+            && let result = rx.try_recv()
+            && !matches!(result, Err(Empty))
         {
             self.sound_image_rx = None;
             if let Some(path) = self.sound_image_pending_path.take()
-                && let Some(decoded) = image
+                && let Ok(Some(decoded)) = result
             {
                 self.sound_image = Some((path, decoded.into_image()));
             }
             ready = true;
         }
         if let Some(rx) = &mut self.sound_clip_rx
-            && let Ok(clip) = rx.try_recv()
+            && let result = rx.try_recv()
+            && !matches!(result, Err(Empty))
         {
             self.sound_clip_rx = None;
-            self.pending_sound = clip;
+            self.pending_sound = result.ok().flatten();
         }
         if let Some(rx) = &mut self.music_cover_rx
             && let Ok(cover) = rx.try_recv()
@@ -386,6 +428,12 @@ impl QuackUiDriver {
         let app_open_changed =
             self.controller.runtime.ctx.settings.app_open_seq() != self.last_app_open_seq
                 || settings.active_app != self.last_active_app;
+        if !app_open_changed
+            && page == "home"
+            && quack_app_to_slint_page(&self.last_active_app).is_some_and(|route| route != "home")
+        {
+            self.sync_clock_app();
+        }
         let revision_changed =
             self.projected_settings.as_ref().map(|s| s.revision) != Some(settings.revision);
         let volume_only = revision_changed
@@ -432,7 +480,7 @@ impl QuackUiDriver {
             self.projected_settings = Some(settings);
         }
         self.canvas
-            .poll(&self.controller, screen, &self.player, portrait, dirty);
+            .poll(&self.controller, screen, &self.player, portrait, dirty, phase, now);
         self.screensaver
             .poll(&self.controller, screen, phase, portrait, dirty);
         let companion_dirty = self.companion.lock().unwrap().poll(screen);
@@ -446,18 +494,11 @@ impl QuackUiDriver {
             .tick(quack_agent::QuackEventBus::now_epoch_ms())
             && screen.get_page() == "weather"
         {
-            let _ = self
-                .controller
-                .runtime
-                .ctx
-                .settings
-                .set_active_app("clock");
-            self.last_active_app = "clock".into();
-            self.last_app_open_seq = self.controller.runtime.ctx.settings.app_open_seq();
+            self.sync_clock_app();
             screen.set_page("home");
         }
         self.sync_weather_ui(screen);
-        self.play_sound_when_quiet();
+        self.poll_sound(screen, phase, now);
         // The queue also holds notifications emitted before the driver subscribed.
         while !matches!(self.ready_events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed))
@@ -510,6 +551,13 @@ impl QuackUiDriver {
             screen.set_quack_voice_configured(configured);
             self.voice_configured_projected = Some(configured);
         }
+    }
+
+    pub(super) fn sync_clock_app(&mut self) {
+        let settings = &self.controller.runtime.ctx.settings;
+        let _ = settings.set_active_app("clock");
+        self.last_active_app = "clock".into();
+        self.last_app_open_seq = settings.app_open_seq();
     }
 
     pub(super) fn project(&mut self, screen: &impl Screen) {

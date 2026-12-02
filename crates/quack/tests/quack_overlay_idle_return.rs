@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use quack::config::Config;
+use quack::core::{CoreEvent, Phase};
+use quack::quack_bridge::{QuackApplianceController, QuackUiDriver};
+use quack::settings::FirstStart;
+use quack::ui::Screen;
+use quack::ui::renderer::{Kind, prepare_fb};
+use quack::ui::screen::{Ui, UiOptions};
+use quack::ui::sw::CompanionWindow;
+use quack_agent::canvas::BUILTIN_GUESS_SOUND_ID;
+use quack_agent::jobs::JobStatus;
+use quack_agent::policy::CallerPrincipal;
+use quack_agent::tools::QuackRuntimeConfig;
+use serde_json::{Value, json};
+
+// The appliance's user activity counter is process-wide.
+static APPLIANCE: Mutex<()> = Mutex::new(());
+
+struct Fixture {
+    controller: Arc<QuackApplianceController>,
+    ui: Rc<Ui<CompanionWindow>>,
+    driver: QuackUiDriver,
+    audio: audio::Audio,
+    finished: mpsc::Receiver<audio::SourceId>,
+    events: mpsc::Receiver<CoreEvent>,
+    start: Instant,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().join("state").display().to_string();
+        let packs = dir.path().join("packs");
+        cfg.quack.packs_dir = packs.display().to_string();
+        let pack = packs.join("airplane");
+        std::fs::create_dir_all(&pack).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([40, 90, 150]))
+            .save(pack.join("visual.png"))
+            .unwrap();
+        for take in ["airplane-take-1.wav", "airplane-take-2.wav"] {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut wav = hound::WavWriter::create(pack.join(take), spec).unwrap();
+            for _ in 0..24_000 {
+                wav.write_sample(100i16).unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+        let runtime = QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+        let (tx, events) = mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let ui = Ui::new(
+            prepared.screen,
+            None,
+            UiOptions {
+                locales: locale::repo_locales(),
+                language: "en".into(),
+                sample_weather: false,
+                demo: None,
+                screen: Default::default(),
+                state_dir: Some(dir.path().into()),
+                ha_linked: false,
+                ha_host: None,
+                setup_at_start: false,
+                first_start: FirstStart {
+                    language: false,
+                    home_assistant: false,
+                },
+                link: None,
+                quack_managed_character: true,
+            },
+            tx.clone(),
+        )
+        .unwrap();
+        ui.show(Phase::Home);
+        let (audio_tx, finished) = mpsc::channel();
+        let audio = audio::Audio::start(
+            &audio::AudioConfig {
+                backend: audio::Backend::Null,
+                ..Default::default()
+            },
+            Box::new(move |event| {
+                if let audio::AudioEvent::Finished(id) = event {
+                    let _ = audio_tx.send(id);
+                }
+            }),
+        )
+        .unwrap();
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), tx);
+        driver.sync_now(&ui.screen);
+        Self {
+            controller,
+            ui,
+            driver,
+            audio,
+            finished,
+            events,
+            start: Instant::now(),
+            _dir: dir,
+        }
+    }
+
+    fn call(&self, name: &str, args: Value) {
+        let result = self
+            .controller
+            .invoke_sync(CallerPrincipal::TouchUi, name, args);
+        assert!(result.ok, "{name}: {}", result.output);
+    }
+
+    fn poll(&mut self, millis: u64, phase: Phase) {
+        self.driver.poll_at(
+            &self.ui.screen,
+            phase,
+            self.start + Duration::from_millis(millis),
+        );
+    }
+
+    fn assert_route(&self, page: &str, app: &str) {
+        assert_eq!(self.ui.screen.get_page(), page);
+        assert_eq!(self.controller.runtime().ctx.settings.get().active_app, app);
+    }
+
+    fn assert_sound(&self, open: bool) {
+        let sounds = &self.controller.runtime().ctx.sounds;
+        assert_eq!(sounds.active().is_some(), open);
+        assert_eq!(sounds.active_decoded_bytes() > 0, open);
+        assert_eq!(self.ui.screen.get_sounds_fullbleed(), open);
+        assert_eq!(self.ui.screen.get_sounds_image().size().width > 0, open);
+    }
+
+    fn wait_for_clip(&mut self, millis: u64) -> audio::SourceId {
+        // Only the background asset decode and playback queue need real scheduler time.
+        // Keep the overlay clock frozen until the mixer actually owns the clip.
+        let timeout = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.poll(millis, Phase::Home);
+            for event in self.events.try_iter() {
+                if let CoreEvent::QuackSoundStarted(source) = event {
+                    assert!(self.audio.player().is_active(source));
+                    self.assert_sound(true);
+                    return source;
+                }
+            }
+            assert!(Instant::now() < timeout, "fixture clip never started");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn finish_clip(&self, source: audio::SourceId) {
+        assert_eq!(
+            self.finished.recv_timeout(Duration::from_secs(5)).unwrap(),
+            source
+        );
+        assert!(!self.audio.player().is_active(source));
+    }
+
+    fn assert_canvas(&self, open: bool) {
+        assert_eq!(self.controller.runtime().ctx.canvas.snapshot().active, open);
+        assert_eq!(self.ui.screen.get_quack_canvas_active(), open);
+    }
+}
+
+#[test]
+fn sound_holds_for_playback_voice_and_creation_then_expires_at_45_seconds() {
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    f.call("sounds.play", json!({"subject":"airplane"}));
+    let source = f.wait_for_clip(0);
+    f.poll(50_000, Phase::Home);
+    f.assert_sound(true);
+    f.finish_clip(source);
+    f.poll(100_000, Phase::Listening);
+    f.assert_sound(true);
+    f.poll(150_000, Phase::Speaking);
+    f.assert_sound(true);
+
+    let jobs = &f.controller.runtime().ctx.jobs;
+    jobs.register("take", "sounds.create", "Another take", "queued", 0.0, 0);
+    f.poll(200_000, Phase::Home);
+    f.assert_sound(true);
+    f.controller
+        .runtime()
+        .ctx
+        .jobs
+        .update_stage("take", JobStatus::Running, "working", 0.5);
+    f.poll(250_000, Phase::Home);
+    f.assert_sound(true);
+    f.controller
+        .runtime()
+        .ctx
+        .jobs
+        .mark_ready("take", "airplane");
+
+    f.poll(294_999, Phase::Home);
+    f.assert_sound(true);
+    f.poll(295_000, Phase::Home);
+    f.assert_sound(false);
+    f.assert_route("home", "clock");
+}
+
+#[test]
+fn manual_grid_close_restores_sounds_and_unattended_replays_return_home() {
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    f.call("app.open", json!({"app":"sounds"}));
+    f.poll(0, Phase::Home);
+    f.call("sounds.play", json!({"subject":"airplane"}));
+    assert_eq!(
+        f.controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .parent_surface,
+        "sounds"
+    );
+    f.call("sounds.close", json!({}));
+    f.poll(0, Phase::Home);
+    f.assert_route("sounds-library", "sounds");
+
+    f.call("sounds.play", json!({"subject":"airplane"}));
+    let source = f.wait_for_clip(0);
+    f.finish_clip(source);
+    for (millis, action) in [(45_000, "sounds.replay"), (90_000, "sounds.different")] {
+        f.poll(millis - 1, Phase::Home);
+        f.assert_sound(true);
+        let previous = f
+            .controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .presentation_id;
+        f.call(action, json!({}));
+        assert_ne!(
+            f.controller
+                .runtime()
+                .ctx
+                .sounds
+                .active()
+                .unwrap()
+                .presentation_id,
+            previous
+        );
+        let source = f.wait_for_clip(millis);
+        f.finish_clip(source);
+    }
+    f.ui.screen.invoke_character_touched();
+    f.poll(135_000, Phase::Home);
+    f.assert_sound(true);
+    f.poll(179_999, Phase::Home);
+    f.assert_sound(true);
+    f.poll(180_000, Phase::Home);
+    f.assert_sound(false);
+    f.assert_route("home", "clock");
+}
+
+#[test]
+fn canvas_interaction_and_work_reset_the_90_second_window() {
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    f.call("app.open", json!({"app":"play"}));
+    f.call("canvas.show", json!({"pack_id": BUILTIN_GUESS_SOUND_ID}));
+    f.controller.runtime().ctx.canvas.take_pending_sfx();
+    f.poll(0, Phase::Home);
+    f.assert_canvas(true);
+    f.poll(89_999, Phase::Home);
+    f.assert_canvas(true);
+    for (millis, command) in [(90_000, "show_hint"), (180_000, "next_round")] {
+        f.call("canvas.interact", json!({"command":command}));
+        // Isolate the stage fingerprint from any SFX that could also hold it open.
+        f.controller.runtime().ctx.canvas.take_pending_sfx();
+        f.poll(millis, Phase::Home);
+        f.assert_canvas(true);
+    }
+    f.poll(270_000, Phase::Listening);
+    f.assert_canvas(true);
+    f.controller
+        .runtime()
+        .ctx
+        .jobs
+        .register("game", "canvas.create", "Game", "queued", 0.0, 0);
+    f.poll(360_000, Phase::Home);
+    f.assert_canvas(true);
+    f.controller.runtime().ctx.jobs.mark_ready("game", "game");
+    f.ui.screen.invoke_character_touched();
+    f.poll(450_000, Phase::Home);
+    f.assert_canvas(true);
+    f.poll(539_999, Phase::Home);
+    f.assert_canvas(true);
+    f.poll(540_000, Phase::Home);
+    f.assert_canvas(false);
+    f.assert_route("home", "clock");
+}
+
+#[test]
+fn page_idle_syncs_clock_and_preserves_photo_setup() {
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    f.call("app.open", json!({"app":"settings"}));
+    f.poll(0, Phase::Home);
+    f.assert_route("quack-settings", "settings");
+    Screen::set_page(&f.ui.screen, "home");
+    f.poll(60_000, Phase::Home);
+    f.assert_route("home", "clock");
+    f.call("app.open", json!({"app":"photos"}));
+    f.poll(60_001, Phase::Home);
+    f.poll(130_000, Phase::Home);
+    f.assert_route("home", "photos");
+    assert!(f.ui.screen.get_quack_screensaver_setup_open());
+}

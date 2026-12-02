@@ -599,6 +599,7 @@ impl QuackUiDriver {
             return;
         }
         self.last_sound_presentation_id = presentation_id;
+        self.sound_idle_since = None;
         if let Some(prev) = self.active_sound_source.take() {
             self.player.stop(prev);
         }
@@ -642,7 +643,12 @@ impl QuackUiDriver {
         });
     }
 
-    pub(super) fn play_sound_when_quiet(&mut self) {
+    pub(super) fn poll_sound(
+        &mut self,
+        screen: &impl Screen,
+        phase: crate::core::Phase,
+        now: Instant,
+    ) {
         // A newer Stop or presentation can arrive between projected frames.
         let active = self
             .controller
@@ -652,6 +658,34 @@ impl QuackUiDriver {
             .active()
             .filter(|sound| sound.playing)
             .map(|sound| sound.presentation_id);
+        if active.is_none() {
+            self.sound_idle_since = None;
+        } else {
+            let busy = active != self.last_sound_presentation_id
+                || self.sound_image_rx.is_some()
+                || self.sound_clip_rx.is_some()
+                || self.pending_sound.is_some()
+                || self.active_sound_source.is_some_and(|id| self.player.is_active(id));
+            let hold = self.controller.overlay_has_activity(
+                phase, &mut self.sound_activity_seq, busy, "sounds.create",
+            );
+            let since = self.sound_idle_since.get_or_insert(now);
+            if hold {
+                *since = now;
+            } else if now.duration_since(*since) >= super::driver::SOUND_OVERLAY_IDLE_RETURN {
+                self.controller.runtime.ctx.sounds.close();
+                self.sync_clock_app();
+                screen.clear_sounds_fullbleed();
+                screen.set_page("home");
+                self.prepare_sound();
+                self.controller.mark_ui_dirty();
+                return;
+            }
+        }
+        self.play_sound_when_quiet(active);
+    }
+
+    fn play_sound_when_quiet(&mut self, active: Option<u64>) {
         if active != self.last_sound_presentation_id {
             return;
         }
