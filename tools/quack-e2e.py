@@ -23,6 +23,7 @@ import importlib.util
 import io
 import json
 import math
+import operator
 import os
 import re
 import runpy
@@ -673,39 +674,41 @@ def audit_transition_frames(frames_png_b64: list[str]) -> dict:
     }
 
 
-def _motion_signature(img: Image.Image) -> tuple[float, float, float]:
-    """Return coarse (mean_luma, fg_centroid_x, fg_centroid_y) on an 80x50 grayscale grid."""
-    gray = img.convert("L").resize((80, 50), Image.Resampling.BILINEAR)
-    px = list(gray.getdata())
-    w, h = gray.size
-    mean_luma = sum(px) / len(px)
-    tw = 0.0
-    sx = 0.0
-    sy = 0.0
-    for idx, val in enumerate(px):
-        if val > 32:
-            y, x = divmod(idx, w)
-            tw += val
-            sx += val * x
-            sy += val * y
-    if tw > 0.0:
-        return (mean_luma, sx / tw, sy / tw)
-    return (mean_luma, w / 2.0, h / 2.0)
+def _estimate_translation_step(a: Image.Image, b: Image.Image) -> tuple[int, int]:
+    """Find the shift from a to b on an 80x50 grayscale grid using overlap-normalized error."""
+    width, height = a.size
 
+    def score(step: tuple[int, int]):
+        dx, dy = step
+        x, y = max(0, -dx), max(0, -dy)
+        w, h = width - abs(dx), height - abs(dy)
+        prev = a.crop((x, y, x + w, y + h))
+        curr = b.crop((x + dx, y + dy, x + dx + w, y + dy + h))
+        histogram = ImageChops.difference(prev, curr).histogram()
+        error = sum(map(operator.mul, range(256), histogram)) / (w * h)
+        return error, dx * dx + dy * dy
 
-def _motion_cosine(
-    prev_sig: tuple[float, float, float],
-    curr_sig: tuple[float, float, float],
-    next_sig: tuple[float, float, float],
-) -> float:
-    """Cosine similarity between consecutive coarse motion steps; 0.0 if either step is degenerate."""
-    v1 = (curr_sig[0] - prev_sig[0], curr_sig[1] - prev_sig[1], curr_sig[2] - prev_sig[2])
-    v2 = (next_sig[0] - curr_sig[0], next_sig[1] - curr_sig[1], next_sig[2] - curr_sig[2])
-    n1 = math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2])
-    n2 = math.sqrt(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2])
-    if n1 < 1.0 or n2 < 1.0:
-        return 0.0
-    return (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (n1 * n2)
+    # These bounds retain at least 52x28 pixels of common content.
+    # Project each axis first: a horizontal shift preserves row means and a
+    # vertical shift preserves column means, apart from entering content.
+    def candidates(size, limit):
+        prev = a.resize(size, Image.Resampling.BOX).tobytes()
+        curr = b.resize(size, Image.Resampling.BOX).tobytes()
+
+        def projection_error(d):
+            start, end = max(0, -d), min(len(prev), len(prev) - d)
+            error = sum(abs(x - y) for x, y in zip(prev[start:end], curr[start + d:end + d]))
+            return error / (end - start), abs(d)
+
+        return {0, *sorted(range(-limit, limit + 1, 2), key=projection_error)[:4]}
+
+    shifts_x = candidates((width, 1), 28)
+    shifts_y = candidates((1, height), 22)
+    coarse = ((x, y) for x in shifts_x for y in shifts_y)
+    cx, cy = min(coarse, key=score)
+    fine_x = range(max(-28, cx - 1), min(28, cx + 1) + 1)
+    fine_y = range(max(-22, cy - 1), min(22, cy + 1) + 1)
+    return min(((x, y) for x in fine_x for y in fine_y), key=score)
 
 
 def audit_drag_smoothness(
@@ -736,7 +739,14 @@ def audit_drag_smoothness(
         }
 
     step_diffs = [mean_abs_pixel_diff(imgs[i], imgs[i + 1]) for i in range(len(imgs) - 1)]
-    motion_sigs = [_motion_signature(img) for img in imgs]
+    grids = [img.convert("L").resize((80, 50), Image.Resampling.BILINEAR) for img in imgs]
+    translations = {}
+
+    def translation(i):
+        if i not in translations:
+            translations[i] = _estimate_translation_step(grids[i], grids[i + 1])
+        return translations[i]
+
     path_len = sum(step_diffs)
     denom = max(0.01, path_len)
     step_shares = [s / denom for s in step_diffs]
@@ -760,15 +770,15 @@ def audit_drag_smoothness(
         if dp >= 0.8 and dn >= 0.8:
             dskip = mean_abs_pixel_diff(imgs[i - 1], imgs[i + 1])
             if dskip < 0.80 * max(dp, dn):
-                # Extreme foldback (< 0.45 of the smaller step) is always a flash/reversal.
-                # Moderate triangle-inequality dips (0.45..0.80) can occur when a periodic
-                # bright/dark/bright UI (e.g. Control Tray tiles + sliders) translates
-                # monotonically at coarse capture cadence; confirm reversal via coarse motion
-                # direction alignment in (mean_luma, fg_centroid_x, fg_centroid_y).
-                if (
-                    dskip < 0.45 * min(dp, dn)
-                    or _motion_cosine(motion_sigs[i - 1], motion_sigs[i], motion_sigs[i + 1]) < 0.25
-                ):
+                # A moving tray can obscure a bright clock and reverse the luminance
+                # centroid even while every visible tile continues moving down.
+                if dskip < 0.45 * min(dp, dn):
+                    oscillations += 1
+                    continue
+                dx, dy = translation(i - 1)
+                ex, ey = translation(i)
+                norms = math.hypot(dx, dy) * math.hypot(ex, ey)
+                if norms and dx * ex + dy * ey < 0.25 * norms:
                     oscillations += 1
 
     flash = audit_transition_frames(frames_png_b64)
@@ -2519,7 +2529,7 @@ def run_workflows(
                 "01 · Control Tray Pull-Down (0 dB)",
                 lambda: client.call(
                     "qa.act", action="swipe", dispatch=dispatch,
-                    points=[[640, 18], [640, 440]], duration_ms=520, settle_ms=260,
+                    points=[[640, 18], [640, 440]], duration_ms=960, settle_ms=260,
                 ),
                 fps=24,
                 max_frames=36,
@@ -2824,7 +2834,7 @@ def run_workflows(
                     "01 · Control Tray Pull-Down (0 dB)",
                     lambda: client.call(
                         "qa.act", action="swipe", dispatch=dispatch,
-                        points=[[640, 18], [640, 440]], duration_ms=520, settle_ms=260,
+                        points=[[640, 18], [640, 440]], duration_ms=960, settle_ms=260,
                     ),
                     fps=24,
                     max_frames=36,
@@ -5823,6 +5833,23 @@ def run_self_test() -> int:
     assert striped_smooth["ok"] and striped_smooth["oscillations"] == 0, striped_smooth
     striped_bounce = audit_drag_smoothness([_striped_tray_b64(y) for y in (0, 24, 86, 30, 98)])
     assert not striped_bounce["ok"] and striped_bounce["oscillations"] > 0, striped_bounce
+
+    def _striped_tray_over_clock_b64(y_offset):
+        clock = Image.new("RGB", (40, 24), (9, 11, 14))
+        ImageDraw.Draw(clock).text((5, 7), "15:39", fill=(248, 248, 238))
+        img = clock.resize((160, 96), Image.Resampling.NEAREST)
+        draw = ImageDraw.Draw(img)
+        top = y_offset - 76
+        draw.rectangle((24, top, 135, top + 75), fill=(21, 24, 30))
+        draw.rectangle((29, top + 3, 63, top + 20), fill=(240, 236, 227))
+        draw.rectangle((69, top + 3, 113, top + 19), fill=(190, 193, 190))
+        draw.rectangle((29, top + 52, 122, top + 65), fill=(241, 237, 229))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    clock_pull = audit_drag_smoothness([_striped_tray_over_clock_b64(y) for y in range(0, 71, 14)])
+    assert clock_pull["ok"] and clock_pull["oscillations"] == 0, clock_pull
 
     clean_clock = {"page": "home", "character_visible": False, "family_gathering": False, "family_sprites": []}
     face = {"type": "QuackMinimalClock"}
