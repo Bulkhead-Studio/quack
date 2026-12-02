@@ -198,18 +198,28 @@ fn upsample_16k_to_24k_mono(pcm_16k: &[i16]) -> Vec<i16> {
 }
 
 /// Generates 24 kHz mono PCM16 bytes combining broadband speech-band audio (so WebRTC AEC3
-/// converges realistically) with a clean 200 Hz marker tone (for spectral overlap verification).
-fn synth_speech_with_marker_24k_bytes(duration_ms: usize, seed: u64) -> Vec<u8> {
+/// converges realistically) with an overlay sinusoidal marker at `period_24k` samples.
+fn synth_speech_with_period_marker_24k_bytes(
+    period_24k: f32,
+    duration_ms: usize,
+    seed: u64,
+) -> Vec<u8> {
     let samples_16k = (CAPTURE_RATE as usize * duration_ms) / 1000;
     let speech_16k = synth_speech_band_16k(samples_16k, seed, 0.55);
     let speech_24k = upsample_16k_to_24k_mono(&speech_16k);
     let mut bytes = Vec::with_capacity(speech_24k.len() * 2);
     for (i, &s) in speech_24k.iter().enumerate() {
-        let marker = 6_500.0 * (i as f32 * std::f32::consts::TAU / VOICE_MARKER_PERIOD_24K).sin();
+        let marker = 6_500.0 * (i as f32 * std::f32::consts::TAU / period_24k).sin();
         let mixed = (s as f32 + marker).round().clamp(-30_000.0, 30_000.0) as i16;
         bytes.extend_from_slice(&mixed.to_le_bytes());
     }
     bytes
+}
+
+/// Generates 24 kHz mono PCM16 bytes combining broadband speech-band audio (so WebRTC AEC3
+/// converges realistically) with a clean 200 Hz marker tone (for spectral overlap verification).
+fn synth_speech_with_marker_24k_bytes(duration_ms: usize, seed: u64) -> Vec<u8> {
+    synth_speech_with_period_marker_24k_bytes(VOICE_MARKER_PERIOD_24K, duration_ms, seed)
 }
 
 fn synth_tone_24k_bytes(period_24k: f32, duration_ms: usize, amp: f32) -> Vec<u8> {
@@ -374,6 +384,25 @@ fn load_contiguous_speech_frames(start_ms: usize, count: usize) -> Vec<Vec<i16>>
         "fixture WAV did not yield {count} frames starting at {start_ms} ms"
     );
     frames
+}
+
+fn load_continuous_active_speech_frames(count: usize, target_rms_dbfs: f32) -> Vec<Vec<i16>> {
+    let path = repo_root().join("crates/quack/fixtures/e2e-okay-alfred-what-time.wav");
+    let samples = read_wav_16k_mono(&path).expect("read e2e speech fixture");
+    let active_flat: Vec<i16> = samples
+        .chunks_exact(FRAME_SAMPLES)
+        .filter(|c| rms_dbfs_i16(c) > -32.0)
+        .cycle()
+        .take(count)
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    assert_eq!(
+        active_flat.len(),
+        count * FRAME_SAMPLES,
+        "fixture WAV did not yield {count} continuous active speech frames"
+    );
+    let scaled = scale_pcm_to_rms_dbfs(&active_flat, target_rms_dbfs);
+    scaled.chunks_exact(FRAME_SAMPLES).map(|c| c.to_vec()).collect()
 }
 
 fn load_active_speech_frames(count: usize, target_rms_dbfs: f32) -> Vec<Vec<i16>> {
@@ -2993,11 +3022,9 @@ fn start_speaking_and_warm_aec(
     monitor.reset_turn();
     voice.push(VoiceEvent::InputTranscriptComplete(Some(prompt.into())));
     voice.push(VoiceEvent::OutputTranscript(transcript.into()));
-    voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
-        period_24k,
-        duration_ms,
-        9_000.0,
-    )));
+    voice.push(VoiceEvent::AudioPcm24k(
+        synth_speech_with_period_marker_24k_bytes(period_24k, duration_ms, 0xD00B_0001 ^ (period_24k as u64)),
+    ));
     let speaking_deadline = Instant::now() + WAIT;
     let mut speaking_entered_at: Option<Instant> = None;
     let mut far_ticks_in_speaking = 0u32;
@@ -3096,7 +3123,7 @@ fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
     );
 
     // Inject sustained human double-talk speech mid-TTS and verify cutoff <= 250 ms.
-    let speech_frames = load_active_speech_frames(24, -18.0);
+    let speech_frames = load_continuous_active_speech_frames(24, -18.0);
     let cutoff_ms = trigger_local_speaking_barge_in_and_measure_cutoff(
         &mut app,
         &monitor,
@@ -3137,12 +3164,23 @@ fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
     });
     assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
     assert_eq!(voice.responses()[0].1, "clock_now");
-    assert_eq!(voice.responses()[0].2["status"], "ok");
+    assert!(
+        voice.responses()[0].2.get("error").is_none(),
+        "clock_now returned error: {}",
+        voice.responses()[0].2
+    );
+    assert!(voice.responses()[0].2["time_24h"].is_string());
+    assert!(voice.responses()[0].2["local_iso"].is_string());
     std::thread::sleep(Duration::from_millis(5));
     voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
     voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
         40.0, 260, 9_000.0,
     )));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["voice_answer"] == "It is 2:30 PM."),
+        "expected follow-up voice_answer before TurnComplete, got {:?}",
+        app.snap()["voice_answer"]
+    );
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
         monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
@@ -3170,7 +3208,6 @@ fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
         followup_lvl > 4000.0 && stale_bleed_lvl < 1000.0,
         "post-cutoff follow-up audio bleed check failed: followup_600hz={followup_lvl}, stale_200hz={stale_bleed_lvl}"
     );
-    assert_eq!(app.snap()["voice_answer"], "It is 2:30 PM.");
 
     let metrics = app.metrics_snapshot(Some(&monitor), None);
     verify_closed_loop_structural_metrics(&metrics).unwrap();
@@ -3217,7 +3254,7 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
     app.settle_offline(Duration::from_millis(350), Some(&monitor));
     app.reset_window_metrics();
 
-    let speech_frames = load_active_speech_frames(24, -18.0);
+    let speech_frames = load_continuous_active_speech_frames(24, -18.0);
     let dropped_before = app.controller.runtime().ctx.traces.counters().dropped_stale_audio_chunks;
 
     // Epoch N: 200 Hz (period 240.0 @ 48 kHz).
@@ -3249,7 +3286,9 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
     );
     assert!(app.recent_speaker_rms_dbfs < -55.0);
     voice.push(VoiceEvent::Interrupted);
-    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        monitor.interrupted_count() >= 1 && a.snap()["state"] == "listening"
+    }));
 
     // Epoch N+1: rapid back-to-back turn at 400 Hz (period 120.0 @ 48 kHz), interrupted again.
     start_speaking_and_warm_aec(
@@ -3279,7 +3318,9 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
     );
     assert!(app.recent_speaker_rms_dbfs < -55.0);
     voice.push(VoiceEvent::Interrupted);
-    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        monitor.interrupted_count() >= 1 && a.snap()["state"] == "listening"
+    }));
 
     // Epoch N+2: follow-up turn at 600 Hz (period 80.0 @ 48 kHz) after double interruption.
     app.tap_48k.clear();
@@ -3301,6 +3342,16 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
     voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
         40.0, 260, 9_000.0,
     )));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            let ans = a.snap()["voice_answer"].as_str().unwrap_or("").to_string();
+            ans == "It is 2:30 PM."
+                && !ans.contains("STALE_EPOCH_1")
+                && !ans.contains("STALE_EPOCH_2")
+        }),
+        "stale epoch transcript leaked or follow-up answer missing: {:?}",
+        app.snap()["voice_answer"]
+    );
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
         monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
@@ -3324,11 +3375,6 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
     assert!(
         epoch3_lvl > 4000.0 && bleed_n < 1000.0 && bleed_n1 < 1000.0,
         "Epoch N+2 AudioTap bleed check failed: epoch3={epoch3_lvl}, bleed_n={bleed_n}, bleed_n1={bleed_n1}"
-    );
-    let ans = app.snap()["voice_answer"].as_str().unwrap_or("").to_string();
-    assert!(
-        ans == "It is 2:30 PM." && !ans.contains("STALE_EPOCH_1") && !ans.contains("STALE_EPOCH_2"),
-        "stale epoch transcript leaked into UI: {ans:?}"
     );
 
     let metrics = app.metrics_snapshot(Some(&monitor), None);
@@ -3529,6 +3575,15 @@ fn run_offline_web_search_multilingual_scenario() -> OfflineScenarioOutcome {
     voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
         120.0, 260, 9_000.0,
     )));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.snap()["voice_answer"]
+                .as_str()
+                .is_some_and(|s| s.contains("8,849"))
+        }),
+        "expected grounded EN voice_answer before TurnComplete, got {:?}",
+        app.snap()["voice_answer"]
+    );
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
         monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
@@ -3548,11 +3603,6 @@ fn run_offline_web_search_multilingual_scenario() -> OfflineScenarioOutcome {
         .map(|t| t.saturating_duration_since(eos1).as_secs_f64() * 1000.0)
         .into_iter()
         .collect::<Vec<_>>();
-    assert!(
-        app.snap()["voice_answer"]
-            .as_str()
-            .is_some_and(|s| s.contains("8,849"))
-    );
 
     // Turn 2: Same open session switches cleanly from English to Hebrew with zero thread lock.
     monitor.reset_turn();
@@ -3575,6 +3625,15 @@ fn run_offline_web_search_multilingual_scenario() -> OfflineScenarioOutcome {
     voice.push(VoiceEvent::AudioPcm24k(synth_tone_24k_bytes(
         60.0, 260, 9_000.0,
     )));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.snap()["voice_answer"]
+                .as_str()
+                .is_some_and(|s| s.contains("האוורסט") && s.contains("8,849"))
+        }),
+        "expected Hebrew grounded response in UI before TurnComplete, got {:?}",
+        app.snap()["voice_answer"]
+    );
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
         monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
@@ -3586,15 +3645,6 @@ fn run_offline_web_search_multilingual_scenario() -> OfflineScenarioOutcome {
     if let Some(t) = *monitor.first_audio_at.lock().unwrap() {
         eos_audio.push(t.saturating_duration_since(eos2).as_secs_f64() * 1000.0);
     }
-
-    let he_ans = app.snap()["voice_answer"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    assert!(
-        he_ans.contains("האוורסט") && he_ans.contains("8,849"),
-        "expected Hebrew grounded response in UI, got {he_ans:?}"
-    );
     let traces = app.controller.runtime().ctx.traces.recent(5);
     assert!(
         traces
