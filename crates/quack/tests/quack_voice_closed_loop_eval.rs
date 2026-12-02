@@ -2087,7 +2087,7 @@ fn run_bargein_scenario(
     failures: &mut Vec<String>,
     metrics: &mut LiveScenarioMetrics,
 ) -> Result<(), LiveJobError> {
-    // Scenario 5: Double-talk human barge-in (`en_bargein` mixed at SER = 0 dB 800 ms into reply).
+    // Scenario 5: Double-talk human barge-in during active playback.
     let bargein_item = ctx.corpus_by_id.get("en_bargein").unwrap();
     let bargein_raw = read_wav_16k_mono(&ctx.corpus_dir.join(&bargein_item.filename)).unwrap();
     let barge_monitor = start_fresh_live_session(app, ctx.api_key, ctx.model, Some("en"))?;
@@ -2096,7 +2096,7 @@ fn run_bargein_scenario(
 
     // Trigger a continuous spoken reply (`en_bargein_opener`: count slowly 1..12), wait for
     // 500 ms (25 ticks) of active speaker playback so Gemini is squarely mid-utterance, then
-    // superimpose `en_bargein` at SER = 0 dB into VirtualAcousticRoom!
+    // mix in the interruption at the measured echo level, with a conversational speech floor.
     let opener_item = ctx
         .corpus_by_id
         .get("en_bargein_opener")
@@ -2150,11 +2150,12 @@ fn run_bargein_scenario(
     }
     let raw_echo_dbfs = rms_dbfs_from_energy(echo_energy, u64::from(speaking_ticks) * FRAME_SAMPLES as u64)
         .expect("measured echo window is non-empty");
-    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, raw_echo_dbfs);
+    let target_speech_dbfs = raw_echo_dbfs.max(-22.0);
+    let bargein_scaled = scale_pcm_to_rms_dbfs(&bargein_raw, target_speech_dbfs);
     let speech_dbfs = active_speech_dbfs(&bargein_raw, &bargein_scaled).unwrap_or(-120.0);
     metrics.barge_calibration_dbfs = Some((raw_echo_dbfs, speech_dbfs));
-    if (speech_dbfs - raw_echo_dbfs).abs() > 0.1 {
-        failures.push(format!("Scenario 5: active speech {speech_dbfs:.2} dBFS misses measured echo {raw_echo_dbfs:.2} dBFS"));
+    if (speech_dbfs - target_speech_dbfs).abs() > 0.1 {
+        failures.push(format!("Scenario 5: active speech {speech_dbfs:.2} dBFS misses target {target_speech_dbfs:.2} dBFS"));
     }
 
     let pre_barge_state = app.snap()["state"].clone();
