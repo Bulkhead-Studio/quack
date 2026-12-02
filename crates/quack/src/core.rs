@@ -1102,10 +1102,10 @@ impl Core {
                         self.quack.runtime().ctx.sounds.stop();
                     }
                     self.vad.reset();
-                    self.listening_gate.reset();
                     self.d.mic.set(MicMode::Stream);
                     self.wave.clear();
                     self.set_phase(Phase::Listening);
+                    let _ = self.listening_gate.mark_speech_seen();
                 }
             }
             CoreEvent::QuackSoundStarted(source_id) => {
@@ -1681,11 +1681,11 @@ impl Core {
                         self.speaking_barge_in_preroll.clear();
                     }
                     self.vad.reset();
-                    self.listening_gate.reset();
                     self.followup_preroll.clear();
                     self.wave.clear();
                     self.d.mic.set(MicMode::Stream);
                     self.set_phase(Phase::Listening);
+                    let _ = self.listening_gate.mark_speech_seen();
                     return;
                 }
             }
@@ -4777,66 +4777,70 @@ mod tests {
     }
 
     #[cfg(feature = "qa")]
-    #[test]
-    fn listening_audio_gate_preserves_wake_preroll_and_quick_one_syllable_command() {
-        struct PcmTapVoice {
-            tx: tokio::sync::mpsc::UnboundedSender<quack_agent::voice::VoiceEvent>,
-            rx: tokio::sync::Mutex<
-                tokio::sync::mpsc::UnboundedReceiver<quack_agent::voice::VoiceEvent>,
-            >,
-            pcm: std::sync::Mutex<Vec<u8>>,
-        }
-        impl PcmTapVoice {
-            fn new() -> Self {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                Self {
-                    tx,
-                    rx: tokio::sync::Mutex::new(rx),
-                    pcm: std::sync::Mutex::new(Vec::new()),
-                }
-            }
-            fn pcm_bytes(&self) -> Vec<u8> {
-                self.pcm.lock().unwrap().clone()
-            }
-        }
-        #[async_trait::async_trait]
-        impl quack_agent::voice::VoiceSession for PcmTapVoice {
-            fn backend_name(&self) -> &'static str {
-                "pcm-tap-gate"
-            }
-            async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-                self.pcm.lock().unwrap().extend_from_slice(pcm_bytes);
-                Ok(())
-            }
-            async fn commit_audio(&self) -> Result<(), String> {
-                Ok(())
-            }
-            async fn send_text(&self, _text: &str) -> Result<(), String> {
-                Ok(())
-            }
-            async fn send_tool_response(
-                &self,
-                _call_id: &str,
-                _name: &str,
-                _response: serde_json::Value,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            async fn interrupt(&self) -> Result<(), String> {
-                Ok(())
-            }
-            async fn next_event(
-                &self,
-                timeout: Duration,
-            ) -> Result<Option<quack_agent::voice::VoiceEvent>, String> {
-                let mut rx = self.rx.lock().await;
-                Ok(tokio::time::timeout(timeout, rx.recv()).await.ok().flatten())
-            }
-            async fn close(&self) -> Result<(), String> {
-                Ok(())
-            }
-        }
+    struct PcmTapVoice {
+        tx: tokio::sync::mpsc::UnboundedSender<quack_agent::voice::VoiceEvent>,
+        rx: tokio::sync::Mutex<
+            tokio::sync::mpsc::UnboundedReceiver<quack_agent::voice::VoiceEvent>,
+        >,
+        pcm: std::sync::Mutex<Vec<u8>>,
+    }
 
+    #[cfg(feature = "qa")]
+    impl PcmTapVoice {
+        fn new() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+                pcm: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn pcm_bytes(&self) -> Vec<u8> {
+            self.pcm.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[async_trait::async_trait]
+    impl quack_agent::voice::VoiceSession for PcmTapVoice {
+        fn backend_name(&self) -> &'static str {
+            "pcm-tap-gate"
+        }
+        async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+            self.pcm.lock().unwrap().extend_from_slice(pcm_bytes);
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_tool_response(
+            &self,
+            _call_id: &str,
+            _name: &str,
+            _response: serde_json::Value,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(
+            &self,
+            timeout: Duration,
+        ) -> Result<Option<quack_agent::voice::VoiceEvent>, String> {
+            let mut rx = self.rx.lock().await;
+            Ok(tokio::time::timeout(timeout, rx.recv()).await.ok().flatten())
+        }
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    fn spawn_pcm_tap_core() -> (tempfile::TempDir, Core, Arc<PcmTapVoice>) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
@@ -4885,6 +4889,13 @@ mod tests {
         }));
         let _ = voice.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
         std::thread::sleep(Duration::from_millis(40));
+        (dir, core, voice)
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn listening_audio_gate_preserves_wake_preroll_and_quick_one_syllable_command() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core();
 
         // 1. Wake pre-roll frames (wake_preroll: true) pass raw immediately without gating.
         let preroll_tone: Vec<i16> = (0..320).map(|i| if i % 2 == 0 { 900 } else { -900 }).collect();
@@ -5208,6 +5219,129 @@ mod tests {
             initial_turn_id,
             "Speaking post-grace wake must barge in on the warm session without cold reconnect"
         );
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn local_barge_in_and_interrupted_stream_continuously_without_preroll_hole() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core();
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert_eq!(core.phase, Phase::Speaking);
+        core.duplex
+            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(500));
+
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let active_start = speech_samples
+            .windows(320)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let speech_chunks: Vec<&[i16]> = speech_samples[active_start..active_start + 35 * 320]
+            .chunks_exact(320)
+            .collect();
+
+        let before_barge = voice.pcm_bytes().len();
+        let mut barge_idx = None;
+        for (idx, chunk) in speech_chunks.iter().enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: idx as u64,
+                },
+                wake_preroll: false,
+            });
+            if core.phase == Phase::Listening {
+                barge_idx = Some(idx);
+                break;
+            }
+        }
+        let barge_idx = barge_idx.expect("real speech over Speaking must trigger LocalBargeInSpeaking");
+        assert!(
+            core.listening_gate.speech_seen,
+            "LocalBargeInSpeaking must mark listening_gate speech_seen immediately after set_phase"
+        );
+
+        let flushed_count = (barge_idx + 1).min(15);
+        let expected_after_barge =
+            before_barge + (SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES + flushed_count) * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_barge {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_barge_len = voice.pcm_bytes().len();
+        assert!(after_barge_len >= expected_after_barge);
+
+        // Next 4 live speech frames immediately after LocalBargeInSpeaking preroll must stream raw
+        // with zero 60 ms (`0i16` warmup) hole inside the interrupting utterance.
+        for offset in 1..=4usize {
+            let chunk = speech_chunks[barge_idx + offset];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: (barge_idx + offset) as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let expected_after_cont = after_barge_len + 4 * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_cont {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_cont = voice.pcm_bytes();
+        assert!(after_cont.len() >= expected_after_cont);
+        for frame_i in 0..4usize {
+            let slice = &after_cont[after_barge_len + frame_i * 640..after_barge_len + (frame_i + 1) * 640];
+            assert!(
+                slice.iter().any(|&b| b != 0),
+                "post-LocalBargeInSpeaking live frame {frame_i} must not be zeroed (60 ms hole bug)"
+            );
+        }
+
+        // Same invariant for server-confirmed `CoreEvent::QuackVoiceInterrupted`.
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert_eq!(core.phase, Phase::Speaking);
+        let before_interrupt = voice.pcm_bytes().len();
+        core.handle(CoreEvent::QuackVoiceInterrupted);
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(
+            core.listening_gate.speech_seen,
+            "QuackVoiceInterrupted must mark listening_gate speech_seen immediately after set_phase"
+        );
+        for offset in 5..=8usize {
+            let chunk = speech_chunks[barge_idx + offset];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: (barge_idx + offset) as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let expected_after_int = before_interrupt + 4 * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_int {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_int = voice.pcm_bytes();
+        assert!(after_int.len() >= expected_after_int);
+        for frame_i in 0..4usize {
+            let slice = &after_int[before_interrupt + frame_i * 640..before_interrupt + (frame_i + 1) * 640];
+            assert!(
+                slice.iter().any(|&b| b != 0),
+                "post-QuackVoiceInterrupted live frame {frame_i} must not be zeroed (60 ms hole bug)"
+            );
+        }
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
