@@ -3218,7 +3218,7 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
     app.reset_window_metrics();
 
     let speech_frames = load_active_speech_frames(24, -18.0);
-    let dropped_before = app.controller.runtime().ctx.traces.counters().dropped_stale_audio;
+    let dropped_before = app.controller.runtime().ctx.traces.counters().dropped_stale_audio_chunks;
 
     // Epoch N: 200 Hz (period 240.0 @ 48 kHz).
     start_speaking_and_warm_aec(
@@ -3242,7 +3242,7 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
         app.tick_20ms(&[], Some(&monitor));
         std::thread::sleep(Duration::from_millis(4));
     }
-    let dropped_after_1 = app.controller.runtime().ctx.traces.counters().dropped_stale_audio;
+    let dropped_after_1 = app.controller.runtime().ctx.traces.counters().dropped_stale_audio_chunks;
     assert!(
         dropped_after_1 > dropped_before,
         "expected stale Epoch N audio frame to be fenced (before={dropped_before}, after={dropped_after_1})"
@@ -3272,7 +3272,7 @@ fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
         app.tick_20ms(&[], Some(&monitor));
         std::thread::sleep(Duration::from_millis(4));
     }
-    let dropped_after_2 = app.controller.runtime().ctx.traces.counters().dropped_stale_audio;
+    let dropped_after_2 = app.controller.runtime().ctx.traces.counters().dropped_stale_audio_chunks;
     assert!(
         dropped_after_2 > dropped_after_1,
         "expected stale Epoch N+1 audio frame to be fenced (after_1={dropped_after_1}, after_2={dropped_after_2})"
