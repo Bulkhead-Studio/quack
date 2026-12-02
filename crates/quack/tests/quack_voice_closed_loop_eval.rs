@@ -3940,8 +3940,8 @@ fn live_noisy_kitchen_eos_eval() {
     let corpus_dir = default_corpus_dir();
     let en_corpus = corpus_dir.join("en_lamp.wav");
     let he_corpus = corpus_dir.join("he_time.wav");
-    let (en_wav_path, en_expected_tools): (PathBuf, &[&str]) = if en_corpus.is_file() {
-        (en_corpus, &["home_control", "home.set", "home"])
+    let (en_wav_path, en_expected_tools): (PathBuf, &'static [&'static str]) = if en_corpus.is_file() {
+        (en_corpus, &["home_control", "ha_control", "home"])
     } else {
         (
             repo_root().join("crates/quack/fixtures/e2e-okay-alfred-what-time.wav"),
@@ -3959,18 +3959,30 @@ fn live_noisy_kitchen_eos_eval() {
         );
     }
 
-    let mut noise = KitchenNoise::new(-34.0, true);
-    let cal_noise = noise.next_frame(CAPTURE_RATE as usize);
+    let mut cal_probe = KitchenNoise::new(-34.0, true);
+    let cal_noise = cal_probe.next_frame(CAPTURE_RATE as usize);
     let noise_dbfs = rms_dbfs_i16(&cal_noise);
     assert!(
         noise_dbfs >= -36.0 && noise_dbfs <= -31.5,
         "calibrated kitchen noise floor out of expected -34 dBFS band: {noise_dbfs:.2} dBFS"
     );
 
-    let mut run_noisy_turn = |lang: &str, wav_path: &Path, expected_tools: &[&str]| -> Value {
-        let raw_speech = read_wav_16k_mono(wav_path).expect("read speech wav");
+    struct NoisyTurnJob {
+        lang: &'static str,
+        wav_path: PathBuf,
+        expected_tools: &'static [&'static str],
+    }
+
+    let run_noisy_turn = |job: NoisyTurnJob| -> Value {
+        let lang = job.lang;
+        let expected_tools = job.expected_tools;
+        let raw_speech = read_wav_16k_mono(&job.wav_path).expect("read speech wav");
         let speech_trimmed = trim_leading_and_trailing_silence(&raw_speech, -35.0);
+        let mut noise = KitchenNoise::new(-34.0, true);
         let mut app = ClosedLoopAppliance::new(true);
+        // Prime continuous -34 dBFS kitchen ambient floor in Home before waking so AGC2 tracks
+        // the real kitchen background instead of ramping to high gain on digital silence.
+        app.prime_ambient(60, &mut noise, None);
         let (session, monitor) = match connect_live_session_for_appliance(&app, &api_key, &model, Some(lang)) {
             Ok(pair) => pair,
             Err(err) => {
@@ -3981,8 +3993,33 @@ fn live_noisy_kitchen_eos_eval() {
             }
         };
         app.controller.inject_qa_voice(session);
-        app.core.handle(CoreEvent::Ui(UiEvent::Talk));
-        app.drain_core_events(Some(&monitor));
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        assert!(
+            app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
+                a.snap()["state"] == "listening"
+            }),
+            "appliance failed to enter listening for noisy-kitchen turn ({lang})"
+        );
+        // Mirror `start_fresh_live_session`: allow the 721 ms wake cue + 250 ms AEC cold-burst
+        // reset to finish under continuous -34 dBFS kitchen noise so NeuralVad's adaptive floor
+        // tracks the kitchen background cleanly without wake.wav echo bleeding into pre-speech.
+        for _ in 0..55 {
+            let tick_t0 = Instant::now();
+            let bg = noise.next_frame(FRAME_SAMPLES);
+            app.tick_20ms(&bg, Some(&monitor));
+            app.core.tick_timers();
+            if let Some(err) = monitor.ws_error() {
+                let safe = redact_secret(&err, &api_key);
+                if is_billing_or_auth_error(&safe) {
+                    fail_blocked(&out_dir, &model, &format!("billing/auth: {safe}"));
+                }
+                panic!("WS error settling noisy-kitchen wake ({lang}): {safe}");
+            }
+            if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+                std::thread::sleep(rem);
+            }
+        }
+        app.reset_window_metrics();
         monitor.reset_turn();
 
         // 1. Pre-speech continuous -34 dBFS kitchen noise (800 ms) verifying zero phantom onset.
@@ -4117,16 +4154,33 @@ fn live_noisy_kitchen_eos_eval() {
         })
     };
 
-    let en_turn = run_noisy_turn("en", &en_wav_path, en_expected_tools);
-    let he_turn = run_noisy_turn("he", &he_corpus, &["clock_now", "clock", "time"]);
-    let max_eos_ms = [
-        en_turn["end_of_speech_ms"].as_u64().unwrap_or(u64::MAX),
-        he_turn["end_of_speech_ms"].as_u64().unwrap_or(u64::MAX),
-    ]
-    .into_iter()
-    .max()
-    .unwrap();
-    let all_pass = en_turn["pass"] == true && he_turn["pass"] == true;
+    // Execute each turn on its own OS thread (`run_bounded_jobs` wraps each job in `thread::scope`)
+    // because `prepare_fb` initializes Slint's thread-local fbdev platform at most once per thread.
+    let abort_flag = AtomicBool::new(false);
+    let mut turns = run_bounded_jobs(
+        vec![
+            NoisyTurnJob {
+                lang: "en",
+                wav_path: en_wav_path,
+                expected_tools: en_expected_tools,
+            },
+            NoisyTurnJob {
+                lang: "he",
+                wav_path: he_corpus,
+                expected_tools: &["clock_now", "clock", "time"],
+            },
+        ],
+        1,
+        &abort_flag,
+        &run_noisy_turn,
+    );
+    turns.sort_by_key(|t| if t["lang"] == "en" { 0u8 } else { 1u8 });
+    let max_eos_ms = turns
+        .iter()
+        .map(|t| t["end_of_speech_ms"].as_u64().unwrap_or(u64::MAX))
+        .max()
+        .unwrap_or(u64::MAX);
+    let all_pass = turns.len() == 2 && turns.iter().all(|t| t["pass"] == true);
 
     let report = json!({
         "schema_version": 1,
@@ -4134,7 +4188,7 @@ fn live_noisy_kitchen_eos_eval() {
         "model": model,
         "noise_floor_dbfs": (noise_dbfs * 10.0).round() / 10.0,
         "max_end_of_speech_ms": max_eos_ms,
-        "turns": [en_turn, he_turn],
+        "turns": turns,
         "pass": all_pass,
     });
     let _ = std::fs::create_dir_all(&out_dir);

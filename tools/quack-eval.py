@@ -593,6 +593,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         "--",
         "--ignored",
         "--nocapture",
+        "--test-threads=1",
     ]
     layer_b_res: subprocess.CompletedProcess[str] | None = None
     tmp_env_path: Path | None = None
@@ -766,7 +767,8 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
     layer_b_artifacts = [
         str(p) for p in (report_path, turns_path, noisy_kitchen_path) if p.is_file()
     ]
-    layer_b_details = _tail_line(combined_b, f"exit {layer_b_res.returncode}")
+    tail_b = _tail_line(combined_b, f"exit {layer_b_res.returncode}")
+    layer_b_details = tail_b
     if report_path.is_file():
         try:
             rep = json.loads(report_path.read_text(encoding="utf-8"))
@@ -777,8 +779,12 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                     f"status=pass, turns={rep.get('turn_count', 0)}, "
                     f"model={rep.get('model')}, voice={rep.get('voice')}"
                 )
+                if layer_b_res.returncode != 0:
+                    layer_b_details = f"{layer_b_details}; {tail_b}"
             elif rep.get("failures"):
                 layer_b_details = _redact_secret("; ".join(map(str, rep["failures"])), api_key)
+                if layer_b_res.returncode != 0 and tail_b not in layer_b_details:
+                    layer_b_details = f"{layer_b_details}; {tail_b}"
         except (OSError, json.JSONDecodeError):
             pass
 
