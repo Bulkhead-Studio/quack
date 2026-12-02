@@ -2119,6 +2119,7 @@ fn run_bargein_scenario(
 
     let was_speaking_before_barge =
         speaking_ticks >= 25 && app.snap()["state"] == "speaking";
+    let pre_barge_state = app.snap()["state"].clone();
     let tool_calls_before = barge_monitor.tool_calls.lock().unwrap().len();
     let interrupted_turn = app.controller.runtime().ctx.sessions.current_turn_id();
     let mut barge_onset_at: Option<Instant> = None;
@@ -2208,7 +2209,9 @@ fn run_bargein_scenario(
             }));
     let human_double_talk_barge_in = server_barge_in || local_barge_in_confirmed;
     if !human_double_talk_barge_in {
-        failures.push("Scenario 5: human_double_talk_barge_in=false (expected true)".into());
+        failures.push(format!(
+            "Scenario 5: no confirmed human barge-in (active_frames={speaking_ticks}, pre_barge_state={pre_barge_state}, opener_tools={tool_calls_before}, target={echo_est_dbfs:.1} dBFS, local_flush_seen={local_barge_triggered}, followup_tool={followup_tool_ran})",
+        ));
     }
     // Under `VoiceVadConfig::balanced()` (`START_SENSITIVITY_LOW` over WAN), Gemini requires
     // confident speech onset before emitting `Interrupted` (<= 2200 ms total), while Quack's
@@ -3022,6 +3025,32 @@ mod quiet_duplex_and_pragmatics_eval {
     }
 
     #[test]
+    fn same_batch_clock_and_quiet_end_keep_the_reply_open() {
+        let mut app = Appliance::new(false);
+        app.player.set_silent_tap(true, 48_000);
+        app.controller.set_qa_close_on_terminal_turn(true);
+        let voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(voice.clone());
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::SessionReady);
+        voice.push(tool("clock", "clock_now", json!({})));
+        voice.push(tool("end", "conversation_end", json!({ "reason": "not_addressed" })));
+        assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
+        let responses = voice.responses();
+        assert!(responses.iter().any(|(tool, _)| tool == "clock_now"));
+        assert!(responses.iter().any(|(tool, reply)|
+            tool == "conversation_end" && reply["speak_answer_now"] == true));
+        assert!(!voice.closed());
+
+        voice.push(VoiceEvent::AudioPcm24k(super::synth_pure_voice_tone_24k_bytes(200, 8000.0)));
+        voice.push(VoiceEvent::TurnComplete);
+        assert!(app.wait(WAIT, |a| voice.closed() && a.snap()["state"] == "home"));
+        assert!(app.player.tap_samples(0).iter().any(|&s| s != 0));
+        assert!(app.pcm.iter().all(|&s| s == 0));
+    }
+
+    #[test]
     fn trailing_not_addressed_drains_domain_reply_and_preserves_session() {
         let mut app = Appliance::new(false);
         app.player.set_silent_tap(true, 48_000 * 4);
@@ -3050,6 +3079,11 @@ mod quiet_duplex_and_pragmatics_eval {
             json!({ "reason": "not_addressed" }),
         ));
         assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
+        let response = &voice.responses()[1].1;
+        assert_eq!(response["status"], "deferred_until_reply_spoken");
+        assert_eq!(response["conversation_ended"], false);
+        let ctx = &app.controller.runtime().ctx;
+        assert!(!ctx.is_conversation_ended(ctx.sessions.current_turn_id()));
         assert!(!voice.closed(), "trailing end cut the response short");
         voice.push(VoiceEvent::AudioPcm24k(tone));
         voice.push(VoiceEvent::TurnComplete);

@@ -87,7 +87,7 @@ DEFAULT_CORPUS_DIR = DEFAULT_CACHE_ROOT / "corpus"
 DEFAULT_JUDGE_CACHE_DIR = DEFAULT_CACHE_ROOT / "judge-cache"
 DEFAULT_SOUND_PACKS_DIR = Path.home() / ".local" / "share" / "quack" / "sound-packs-v2.5"
 
-RUBRIC_VERSION = "quack-c1-v2"
+RUBRIC_VERSION = "quack-c1-v3"
 PAIRWISE_RUBRIC_VERSION = "quack-c1-pw-v1"
 CORPUS_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000
@@ -380,7 +380,7 @@ JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
         "rationale": {
             "type": "STRING",
             "description": (
-                "Step-by-step Chain-of-Thought audio audit BEFORE assigning numeric scores: "
+                "Brief evidence for the scores: "
                 "describe what is heard, detected language, vocal timbre, pacing, grounding "
                 "against tool results, conciseness, and any defects."
             ),
@@ -390,11 +390,46 @@ JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
             "enum": ["en", "he", "ru", "other", "none"],
         },
         "language_matches_user": {"type": "BOOLEAN"},
-        "naturalness_mos": {"type": "NUMBER"},
-        "timbre_fit": {"type": "NUMBER"},
-        "prosody_and_pacing": {"type": "NUMBER"},
-        "groundedness": {"type": "NUMBER"},
-        "conciseness": {"type": "NUMBER"},
+        "naturalness_mos": {
+            "type": "NUMBER",
+            "description": (
+                "P.800-style speech quality: 1 bad, 3 fair, 4 good, 5 excellent. "
+                "Score the spoken voice, including any distortion, overlap or cutoff. "
+                "Exclude a separate, intentional sound effect after speech. "
+                "Clean natural speech scores 4–5. Describe the audible flaw for scores below 4."
+            ),
+        },
+        "timbre_fit": {
+            "type": "NUMBER",
+            "description": (
+                "Rate the assistant's spoken timbre. A calm, natural adult voice scores 4–5. "
+                "Identify an audible timbre mismatch for scores below 4, such as a shrill, "
+                "robotic or cartoon delivery. Exclude a sound pack played after the lead-in. "
+                "Count animal noises imitated by the assistant as a defect."
+            ),
+        },
+        "prosody_and_pacing": {
+            "type": "NUMBER",
+            "description": (
+                "Fluent conversational rhythm, stress and pronunciation score 4–5. "
+                "Identify the heard pronunciation, stress or pacing problem for scores below 4."
+            ),
+        },
+        "groundedness": {
+            "type": "NUMBER",
+            "description": (
+                "A response faithful to the request, action and supplied facts scores 4–5. "
+                "For scores below 4 identify the unsupported or inaccurate claim, including "
+                "naming a different action in the response language."
+            ),
+        },
+        "conciseness": {
+            "type": "NUMBER",
+            "description": (
+                "A complete, appropriately brief answer scores 4–5. "
+                "For scores below 4 identify the repetition, filler or unnecessary detail."
+            ),
+        },
         "defects": {
             "type": "ARRAY",
             "items": {"type": "STRING", "enum": DEFECT_ENUM},

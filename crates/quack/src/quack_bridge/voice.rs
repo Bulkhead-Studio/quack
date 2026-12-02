@@ -813,6 +813,8 @@ impl QuackApplianceController {
             let mut draining_sound = None;
             let mut voice_sound = None;
             let mut sound_job: Option<PendingSoundJob> = None;
+            let mut domain_tool_started_in_turn = false;
+            let mut defer_end_until_reply = false;
             let mut tool_completed_in_turn = false;
             let mut silent_tool_turn_complete_skipped = false;
             let mut suppress_post_tool_sound_audio = false;
@@ -921,6 +923,8 @@ impl QuackApplianceController {
                         suppress_post_tool_chime_audio = false;
                         post_tool_output_suppressed = false;
                         pending_turn_closure = None;
+                        domain_tool_started_in_turn = false;
+                        defer_end_until_reply = false;
                         turn_tool_outcomes.clear();
                         pill_bridge.clear();
                         capture_bg.lock().unwrap().cancel();
@@ -1445,6 +1449,22 @@ impl QuackApplianceController {
                                     arguments.clone(),
                                 )
                                 .unwrap_or_else(|_| (name.clone(), arguments.clone()));
+                            if canonical_tool == "conversation.end"
+                                && domain_tool_started_in_turn
+                                && canonical_args["reason"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("not_addressed"))
+                            {
+                                // Tool calls can arrive together. A domain call already admitted
+                                // to this turn owns its reply, even while its result is pending.
+                                defer_end_until_reply = true;
+                                let _ = session.send_tool_response(&call_id, &name, json!({
+                                    "status": "deferred_until_reply_spoken",
+                                    "conversation_ended": false,
+                                    "speak_answer_now": true,
+                                    "instruction": "Use the domain tool result to finish answering in the user's language. The device closes the microphone after playback."
+                                })).await;
+                                continue;
+                            }
+                            domain_tool_started_in_turn |= canonical_tool != "conversation.end";
                             let previous_home = if canonical_tool == "home.set"
                                 && runtime.ctx.has_home_snapshot()
                             {
@@ -1595,6 +1615,8 @@ impl QuackApplianceController {
                             suppress_post_tool_chime_audio = false;
                             post_tool_output_suppressed = false;
                             pending_turn_closure = None;
+                            domain_tool_started_in_turn = false;
+                            defer_end_until_reply = false;
                             turn_tool_outcomes.clear();
                             pill_bridge.clear();
                             local_barge_in_suppress_output = false;
@@ -1692,7 +1714,10 @@ impl QuackApplianceController {
                                 std::mem::take(&mut post_tool_output_suppressed);
                             let turn_had_sound =
                                 pending_sound.is_some() || draining_sound.is_some();
-                            if !runtime.ctx.conversation_ended_preserves_resume(turn_id) {
+                            domain_tool_started_in_turn = false;
+                            if std::mem::take(&mut defer_end_until_reply) {
+                                pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
+                            } else if !runtime.ctx.conversation_ended_preserves_resume(turn_id) {
                                 pending_turn_closure = Some(crate::duplex::classify_turn_closure(
                                     &turn_tool_outcomes,
                                 ));
