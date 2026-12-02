@@ -141,16 +141,16 @@ pub struct VoiceVadConfig {
 }
 
 impl VoiceVadConfig {
-    /// Far-field household smart-display default paired with WebRTC AEC3 + AGC2:
-    /// `START_SENSITIVITY_HIGH` + `300 ms` prefix catches quiet/far-field opening words and
-    /// intentional barge-in without dead-air misses, while `END_SENSITIVITY_LOW` + `600 ms`
-    /// protects natural mid-sentence pauses without sluggish turn latency.
+    /// Far-field household smart-display default paired with WebRTC AEC3 + AGC2 + local
+    /// `ListeningAudioGate`: `START_SENSITIVITY_HIGH` + `300 ms` prefix catches quiet/far-field
+    /// opening words and intentional barge-in, while `END_SENSITIVITY_HIGH` + `500 ms` silence
+    /// closes turns promptly (~0.8–1.1 s) even in noisy kitchens.
     pub const fn balanced() -> Self {
         Self {
             start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
-            end_of_speech_sensitivity: "END_SENSITIVITY_LOW",
+            end_of_speech_sensitivity: "END_SENSITIVITY_HIGH",
             prefix_padding_ms: 300,
-            silence_duration_ms: 600,
+            silence_duration_ms: 500,
             activity_handling: "START_OF_ACTIVITY_INTERRUPTS",
         }
     }
@@ -269,6 +269,87 @@ impl VoiceEvent {
     pub fn is_internal_text(&self) -> bool {
         matches!(self, Self::TextDelta(_))
     }
+}
+
+const OUTPUT_CONTROL_TOKENS: &[(&str, char)] = &[
+    ("no speech", '>'),
+    ("nospeech", '>'),
+    ("pause", '>'),
+    ("pause", '}'),
+    ("noise", '>'),
+    ("silence", '>'),
+];
+
+/// Matches one Gemini Live control marker at byte index 0 of `rest` (which must start with
+/// `<` or `{`) without ever byte-slicing across UTF-8 char boundaries. Returns the exact
+/// ASCII byte length of the matched marker when found.
+fn match_output_control_token(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let close = match *bytes.first()? {
+        b'<' => '>',
+        b'{' => '}',
+        _ => return None,
+    };
+    let mut end_idx = None;
+    for (i, &b) in bytes.iter().enumerate().skip(1).take(24) {
+        if !b.is_ascii() {
+            return None;
+        }
+        if b == close as u8 {
+            end_idx = Some(i);
+            break;
+        }
+        if b == b'<' || b == b'{' {
+            return None;
+        }
+    }
+    let end = end_idx?;
+    let inner = rest[1..end].trim();
+    if OUTPUT_CONTROL_TOKENS
+        .iter()
+        .any(|&(tok, c)| c == close && inner.eq_ignore_ascii_case(tok))
+    {
+        Some(end + 1)
+    } else {
+        None
+    }
+}
+
+/// Strips leaked Gemini Live audio-control tokens (`<no speech>`, `<nospeech>`, `{pause}`,
+/// `<pause>`, `<noise>`, `<silence>`, case-insensitive) from a streaming `OutputTranscript`
+/// delta while preserving intentional leading/trailing word-boundary spaces and valid UTF-8.
+pub fn sanitize_output_transcript_delta(delta: &str) -> String {
+    if !delta.contains('<') && !delta.contains('{') {
+        return delta.to_string();
+    }
+    let mut out = String::with_capacity(delta.len());
+    let mut stripped_any = false;
+    let mut idx = 0usize;
+    while idx < delta.len() {
+        let rest = &delta[idx..];
+        if let Some(len) = match_output_control_token(rest) {
+            stripped_any = true;
+            idx += len;
+            // Avoid creating a double space when stripping a token between two words.
+            if out.ends_with(' ') && delta[idx..].starts_with(' ') {
+                idx += 1;
+            }
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    if stripped_any && out.trim().is_empty() {
+        return String::new();
+    }
+    out
+}
+
+/// Strips leaked Gemini Live audio-control tokens from an assembled final transcript and trims
+/// outer whitespace cleanly.
+pub fn sanitize_transcript_text(text: &str) -> String {
+    sanitize_output_transcript_delta(text).trim().to_string()
 }
 
 const MAX_VOICE_TOOL_CALL_IDS: usize = 512;
@@ -471,7 +552,10 @@ impl VoiceSession for AdkRealtimeVoiceSession {
                     return Ok(Some(VoiceEvent::TextDelta(delta)));
                 }
                 ServerEvent::TranscriptDelta { delta, .. } => {
-                    return Ok(Some(VoiceEvent::OutputTranscript(delta)));
+                    let clean = sanitize_output_transcript_delta(&delta);
+                    if !clean.is_empty() {
+                        return Ok(Some(VoiceEvent::OutputTranscript(clean)));
+                    }
                 }
                 ServerEvent::InputTranscriptDelta { delta, .. } => {
                     return Ok(Some(VoiceEvent::InputTranscript(delta)));
@@ -926,7 +1010,10 @@ impl TungsteniteGeminiLiveSession {
                 .and_then(Value::as_str)
                 && !t.is_empty()
             {
-                events.push(VoiceEvent::OutputTranscript(t.to_string()));
+                let clean = sanitize_output_transcript_delta(t);
+                if !clean.is_empty() {
+                    events.push(VoiceEvent::OutputTranscript(clean));
+                }
             }
             if let Some(t) = sc
                 .get("inputTranscription")
@@ -2041,7 +2128,7 @@ mod tests {
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"],
-            "END_SENSITIVITY_LOW"
+            "END_SENSITIVITY_HIGH"
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],
@@ -2049,7 +2136,7 @@ mod tests {
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
-            600
+            500
         );
         assert_eq!(
             fresh["realtimeInputConfig"]["activityHandling"],
@@ -2965,5 +3052,70 @@ mod tests {
         assert!(saw_tc2, "expected final post-tool TurnComplete for turn 2");
         let _ = s.close().await;
         server.await.unwrap();
+    }
+
+    #[test]
+    fn sanitize_output_transcript_strips_gemini_control_tokens_en_he_and_utf8() {
+        // Exact live hardware regressions
+        assert_eq!(
+            sanitize_output_transcript_delta("Here's a Honey Bee!<no speech>{pause}"),
+            "Here's a Honey Bee!"
+        );
+        assert_eq!(
+            sanitize_output_transcript_delta("הנה חתול קליקו.<no speech>{pause}"),
+            "הנה חתול קליקו."
+        );
+        assert_eq!(
+            sanitize_transcript_text("  Here's a Honey Bee!<NO SPEECH>{PAUSE}  "),
+            "Here's a Honey Bee!"
+        );
+        assert_eq!(
+            sanitize_transcript_text("הנה חתול קליקו.<nospeech><pause><noise><silence>"),
+            "הנה חתול קליקו."
+        );
+        // Preserves streaming word boundary spaces when no control token removed
+        assert_eq!(sanitize_output_transcript_delta(" world"), " world");
+        assert_eq!(sanitize_output_transcript_delta("Hello "), "Hello ");
+        // Collapses double space introduced when stripping a middle control token
+        assert_eq!(
+            sanitize_output_transcript_delta("Hello <pause> world"),
+            "Hello world"
+        );
+        assert_eq!(
+            sanitize_output_transcript_delta("שלום <no speech> עולם"),
+            "שלום עולם"
+        );
+        // Pure control-token deltas reduce cleanly to empty string
+        assert_eq!(sanitize_output_transcript_delta("<no speech>{pause}"), "");
+        assert_eq!(sanitize_output_transcript_delta("  <silence>  "), "");
+        // Multi-byte UTF-8 and non-control angle/curly text remain untouched without char-boundary panics
+        assert_eq!(
+            sanitize_output_transcript_delta("Привет!<noise> 2 < 3 {ok} א<ב>ג {א}"),
+            "Привет! 2 < 3 {ok} א<ב>ג {א}"
+        );
+        assert_eq!(sanitize_output_transcript_delta("<no speech>שלום"), "שלום");
+
+        // Wire-level parse_frame strips control tokens and omits pure-token OutputTranscripts
+        let frame_with_text = json!({
+            "serverContent": {
+                "outputTranscription": { "text": "הנה חתול קליקו.<no speech>{pause}" }
+            }
+        });
+        let evts =
+            TungsteniteGeminiLiveSession::parse_frame(&frame_with_text.to_string()).unwrap();
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(
+            &evts[0],
+            VoiceEvent::OutputTranscript(s) if s == "הנה חתול קליקו."
+        ));
+
+        let frame_only_tokens = json!({
+            "serverContent": {
+                "outputTranscription": { "text": "<no speech>{pause}" }
+            }
+        });
+        let evts2 =
+            TungsteniteGeminiLiveSession::parse_frame(&frame_only_tokens.to_string()).unwrap();
+        assert!(evts2.is_empty());
     }
 }

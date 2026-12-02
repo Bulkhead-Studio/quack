@@ -1311,7 +1311,11 @@ impl QuackApplianceController {
                                 {
                                     for delta in buffered_captions {
                                         append_live_caption(&mut answer, &delta);
-                                        dialogue(DialogueUpdate::Answer(answer.clone()));
+                                        dialogue(DialogueUpdate::Answer(
+                                            quack_agent::voice::sanitize_output_transcript_delta(
+                                                &answer,
+                                            ),
+                                        ));
                                     }
                                     for bytes in buffered_audio {
                                         timer.mark_first_audio();
@@ -1536,7 +1540,9 @@ impl QuackApplianceController {
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
                             append_live_caption(&mut answer, event.spoken_caption_delta().unwrap());
-                            dialogue(DialogueUpdate::Answer(answer.clone()));
+                            dialogue(DialogueUpdate::Answer(
+                                quack_agent::voice::sanitize_output_transcript_delta(&answer),
+                            ));
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
                             if !finalized_input {
@@ -2096,8 +2102,9 @@ impl QuackApplianceController {
                             let safe_heard =
                                 quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                     .unwrap_or_default();
+                            let safe_answer = quack_agent::voice::sanitize_transcript_text(&answer);
                             let heard_empty = safe_heard.trim().is_empty();
-                            let answer_empty = answer.trim().is_empty();
+                            let answer_empty = safe_answer.is_empty();
                             // Never pollute `conversations.json` with empty `said: ""` junk turns
                             // (e.g. ASR-filtered noise, chime-only utility mutations, or suppressed
                             // duplicate lead-ins).
@@ -2112,7 +2119,7 @@ impl QuackApplianceController {
                             {
                                 dialogue(DialogueUpdate::Complete {
                                     heard: safe_heard,
-                                    answer,
+                                    answer: safe_answer,
                                     playback_pending: playback_pending || audio_drain_rx.is_some(),
                                     save_shared_history,
                                 });

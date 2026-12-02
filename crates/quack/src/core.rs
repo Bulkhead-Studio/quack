@@ -556,6 +556,178 @@ const FOLLOWUP_PREROLL_FRAMES: usize = 18;
 /// barge-in pre-roll so Gemini Live's `START_OF_ACTIVITY_INTERRUPTS` sees a clean
 /// silence-to-speech onset edge and emits `VoiceEvent::Interrupted` reliably.
 const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 4;
+/// Rolling pre-speech raw PCM pre-roll (`16 × 20 ms = 320 ms`) buffered while
+/// [`ListeningAudioGate`] sends digital silence (`0i16`) during pre-speech ambient noise.
+const PRE_SPEECH_PREROLL_FRAMES: usize = 16;
+/// Initial frames (`3 × 20 ms = 60 ms`) after `reset()` kept in the pre-roll ring before
+/// pre-speech onset unlocking, matching `WakeVadGate` so `earshot` GRU cold-start never leaks
+/// noise while real speech at `t=0` is preserved in the `320 ms` ring and flushed intact.
+const PRE_SPEECH_WARMUP_FRAMES: usize = 3;
+/// Sustained neural-VAD speech duration (ms) required before [`ListeningAudioGate`] arms
+/// trailing post-speech noise-floor zeroing for the current `Listening` sub-turn.
+const POST_SPEECH_CONFIRM_MS: u32 = 120;
+/// Number of consecutive `20 ms` non-speech frames (`28 × 20 ms = 560 ms`) passed raw after
+/// confirmed speech before [`ListeningAudioGate`] switches room noise to digital silence
+/// (`0i16`), preserving natural mid-sentence pauses and soft trailing consonants while closing
+/// noisy-kitchen end-of-speech cleanly within `~0.8–1.1 s`.
+const POST_SPEECH_HOLD_FRAMES: usize = 28;
+/// Shorter trailing raw hold (`10 × 20 ms = 200 ms`) for unconfirmed (`< 120 ms`) transients
+/// before re-arming pre-speech digital silence (`0i16`).
+const UNCONFIRMED_TRAILING_HOLD_FRAMES: usize = 10;
+/// Raw rolling lookback (`2 × 20 ms = 40 ms`) flushed when the speaker resumes talking after
+/// [`ListeningAudioGate`] has gated room noise to digital silence.
+const POST_SPEECH_LOOKBACK_FRAMES: usize = 2;
+
+#[derive(Debug)]
+enum ListeningGateOutput {
+    Raw,
+    Zeroed(CaptureFrame),
+    FlushWithPreRoll(Vec<CaptureFrame>),
+}
+
+/// Studio-clean bidirectional audio gate for `Phase::Listening` in noisy rooms
+/// (`-32..-38 dBFS` kitchen/hood/TV):
+/// - **Pre-speech (`!speech_seen`):** holds a `320 ms` (`16`-frame) rolling raw pre-roll ring
+///   while sending digital silence (`0i16`) so pre-speech ambient noise (including the `60 ms`
+///   post-reset `earshot` GRU warmup) never reaches Gemini Live server VAD; immediately flushes the
+///   `320 ms` raw pre-roll + live frame on first noise-floor-gated speech onset
+///   (`update.voice_active || update.sustained_speech_ms > 0`) or `QuackVoiceUserActivity`.
+/// - **Post-speech (`post_speech_armed` at `120 ms`):** passes raw PCM during speech and for
+///   `560 ms` (`28` frames) of trailing non-speech (preserving natural mid-sentence pauses and
+///   1-word endings), then replaces steady non-speech room noise with digital silence (`0i16`)
+///   while keeping a `40 ms` (`2`-frame) raw lookback flushed if speech resumes.
+#[derive(Debug, Default)]
+struct ListeningAudioGate {
+    speech_seen: bool,
+    post_speech_armed: bool,
+    frames_seen: usize,
+    pre_speech_preroll: VecDeque<CaptureFrame>,
+    trailing_nonspeech_frames: usize,
+    post_gated: bool,
+    lookback: VecDeque<CaptureFrame>,
+}
+
+impl ListeningAudioGate {
+    fn new() -> Self {
+        Self {
+            speech_seen: false,
+            post_speech_armed: false,
+            frames_seen: 0,
+            pre_speech_preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES + 1),
+            trailing_nonspeech_frames: 0,
+            post_gated: false,
+            lookback: VecDeque::with_capacity(POST_SPEECH_LOOKBACK_FRAMES + 1),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.speech_seen = false;
+        self.post_speech_armed = false;
+        self.frames_seen = 0;
+        self.pre_speech_preroll.clear();
+        self.trailing_nonspeech_frames = 0;
+        self.post_gated = false;
+        self.lookback.clear();
+    }
+
+    fn mark_speech_seen(&mut self) -> Vec<CaptureFrame> {
+        self.speech_seen = true;
+        self.post_speech_armed = true;
+        self.frames_seen = self.frames_seen.max(PRE_SPEECH_WARMUP_FRAMES);
+        self.trailing_nonspeech_frames = 0;
+        self.post_gated = false;
+        self.lookback.clear();
+        self.pre_speech_preroll.drain(..).collect()
+    }
+
+    fn zero_frame_like(frame: &CaptureFrame) -> CaptureFrame {
+        let zeros = vec![0i16; frame.samples.len()];
+        CaptureFrame {
+            level: audio::Level::of(&zeros),
+            samples: zeros.into(),
+            index: frame.index,
+        }
+    }
+
+    fn push_ring(ring: &mut VecDeque<CaptureFrame>, frame: &CaptureFrame, cap: usize) {
+        if ring.len() >= cap {
+            ring.pop_front();
+        }
+        ring.push_back(frame.clone());
+    }
+
+    fn process(&mut self, frame: &CaptureFrame, update: audio::VadFrameUpdate) -> ListeningGateOutput {
+        let frame_seq = self.frames_seen;
+        self.frames_seen = self.frames_seen.saturating_add(1);
+        if !self.speech_seen && frame_seq < PRE_SPEECH_WARMUP_FRAMES {
+            Self::push_ring(&mut self.pre_speech_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+            return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
+        }
+        if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
+            self.post_speech_armed = true;
+            self.pre_speech_preroll.clear();
+        }
+        let onset_detected = update.voice_active || update.sustained_speech_ms > 0;
+        if !self.speech_seen {
+            if onset_detected {
+                self.speech_seen = true;
+                self.trailing_nonspeech_frames = 0;
+                self.post_gated = false;
+                self.lookback.clear();
+                let flushed: Vec<CaptureFrame> = self.pre_speech_preroll.drain(..).collect();
+                return if flushed.is_empty() {
+                    ListeningGateOutput::Raw
+                } else {
+                    ListeningGateOutput::FlushWithPreRoll(flushed)
+                };
+            }
+            Self::push_ring(&mut self.pre_speech_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+            return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
+        }
+
+        if !self.post_speech_armed {
+            if onset_detected {
+                self.trailing_nonspeech_frames = 0;
+                self.pre_speech_preroll.clear();
+                return ListeningGateOutput::Raw;
+            }
+            Self::push_ring(&mut self.pre_speech_preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+            self.trailing_nonspeech_frames = self.trailing_nonspeech_frames.saturating_add(1);
+            if self.trailing_nonspeech_frames <= UNCONFIRMED_TRAILING_HOLD_FRAMES {
+                return ListeningGateOutput::Raw;
+            }
+            // Brief sub-120 ms transient ended and 200 ms of non-speech followed: re-arm
+            // pre-speech zeroing cleanly while retaining 320 ms raw pre-roll.
+            self.speech_seen = false;
+            self.trailing_nonspeech_frames = 0;
+            return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
+        }
+
+        let is_speech = update.sustained_speech_ms > 0;
+        if is_speech {
+            self.trailing_nonspeech_frames = 0;
+            if self.post_gated {
+                self.post_gated = false;
+                let flushed: Vec<CaptureFrame> = self.lookback.drain(..).collect();
+                return if flushed.is_empty() {
+                    ListeningGateOutput::Raw
+                } else {
+                    ListeningGateOutput::FlushWithPreRoll(flushed)
+                };
+            }
+            self.lookback.clear();
+            return ListeningGateOutput::Raw;
+        }
+
+        self.trailing_nonspeech_frames = self.trailing_nonspeech_frames.saturating_add(1);
+        if self.trailing_nonspeech_frames <= POST_SPEECH_HOLD_FRAMES {
+            return ListeningGateOutput::Raw;
+        }
+        self.post_gated = true;
+        Self::push_ring(&mut self.lookback, frame, POST_SPEECH_LOOKBACK_FRAMES);
+        ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
+    }
+}
 
 pub struct Core {
     cfg: CoreConfig,
@@ -607,6 +779,10 @@ pub struct Core {
     /// (`followup == true && !followup_speech_confirmed`) until neural VAD confirms `>= 260 ms`
     /// of sustained human speech.
     followup_preroll: VecDeque<CaptureFrame>,
+    /// Bidirectional pre-speech (`320 ms` ring) & post-speech (`560 ms` hold + `40 ms` lookback)
+    /// noise-floor gate that replaces ambient room noise with digital silence (`0i16`) during
+    /// `Phase::Listening` so Gemini Live closes turns promptly in noisy kitchens.
+    listening_gate: ListeningAudioGate,
     /// Pending background `sounds.create` ready announcements (`(subject, title)`).
     quack_pending_ready: VecDeque<(String, String)>,
 }
@@ -690,6 +866,7 @@ impl Core {
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(15),
             followup_preroll: VecDeque::with_capacity(FOLLOWUP_PREROLL_FRAMES),
+            listening_gate: ListeningAudioGate::new(),
             quack_pending_ready: VecDeque::new(),
         }
     }
@@ -848,6 +1025,15 @@ impl Core {
                 self.duplex.on_user_activity(Instant::now());
                 if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
                     self.flush_followup_preroll();
+                } else if self.phase == Phase::Listening {
+                    let pre_frames = self.listening_gate.mark_speech_seen();
+                    if !pre_frames.is_empty()
+                        && let Some(handle) = self.quack_voice.as_ref()
+                    {
+                        for pre in pre_frames {
+                            handle.push_capture_frame(&pre, true);
+                        }
+                    }
                 }
             }
             CoreEvent::QuackVoiceThinking => {
@@ -857,6 +1043,7 @@ impl Core {
                     // No `mic_idle()` here: the turn is still live and the realtime session
                     // keeps receiving microphone audio until the model starts speaking.
                     self.vad.reset();
+                    self.listening_gate.reset();
                     self.wave.clear();
                     self.set_phase(Phase::Thinking);
                 }
@@ -865,6 +1052,7 @@ impl Core {
                 if self.quack_voice.is_some() {
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
+                        self.listening_gate.reset();
                         if self.cfg.aec_enabled && !self.duplex.is_mic_paused() {
                             // WebRTC AEC3 cancels speaker echo from capture: keep full-duplex
                             // streaming open so the user can talk over Quack naturally for
@@ -892,6 +1080,7 @@ impl Core {
                 if self.quack_voice.is_some() {
                     self.duplex.on_pause_mic();
                     self.vad.reset();
+                    self.listening_gate.reset();
                     if self.duplex.is_media_playing() {
                         self.mic_idle();
                     } else {
@@ -916,11 +1105,13 @@ impl Core {
                     self.d.mic.set(MicMode::Stream);
                     self.wave.clear();
                     self.set_phase(Phase::Listening);
+                    let _ = self.listening_gate.mark_speech_seen();
                 }
             }
             CoreEvent::QuackSoundStarted(source_id) => {
                 self.duplex.on_media_started(source_id, Instant::now());
                 self.vad.reset();
+                self.listening_gate.reset();
                 if self.quack_voice.is_some() {
                     self.mic_idle();
                     self.wave.clear();
@@ -1000,6 +1191,7 @@ impl Core {
             self.phase = p;
             self.speaking_barge_in_preroll.clear();
             self.followup_preroll.clear();
+            self.listening_gate.reset();
             self.summary.phases.push(p);
             if p.in_conversation() && self.wave.is_empty() {
                 self.wave_t0 = Instant::now();
@@ -1034,6 +1226,7 @@ impl Core {
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
+        self.listening_gate.reset();
         self.followup_preroll.clear();
         self.wave.clear();
         let p = self.idle_phase();
@@ -1046,6 +1239,7 @@ impl Core {
             for pre in self.followup_preroll.drain(..) {
                 handle.push_capture_frame(&pre, true);
             }
+            let _ = self.listening_gate.mark_speech_seen();
         } else {
             self.followup_preroll.clear();
         }
@@ -1119,6 +1313,7 @@ impl Core {
                 self.duplex
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
                 self.vad.reset();
+                self.listening_gate.reset();
                 self.followup_preroll.clear();
                 self.d.mic.set(MicMode::Stream);
                 self.wave.clear();
@@ -1135,6 +1330,7 @@ impl Core {
             Err(e) => {
                 self.duplex.reset_idle();
                 self.vad.reset();
+                self.listening_gate.reset();
                 log::warn!(event = "quack_voice_start_error", error = e.as_str(); "Project Quack direct voice unavailable: {e}");
                 self.cue("error");
                 self.set_phase(Phase::Error);
@@ -1235,6 +1431,7 @@ impl Core {
             self.d.player.stop(sid);
             self.quack.runtime().ctx.sounds.stop();
             self.vad.reset();
+            self.listening_gate.reset();
             if self.quack_voice.is_some() {
                 self.d.mic.set(MicMode::Stream);
                 self.wave.clear();
@@ -1284,6 +1481,7 @@ impl Core {
         self.d.player.stop(sid);
         self.quack.runtime().ctx.sounds.stop();
         self.vad.reset();
+        self.listening_gate.reset();
         self.d.mic.set(MicMode::Stream);
         self.wave.clear();
         self.set_phase(Phase::Listening);
@@ -1350,9 +1548,11 @@ impl Core {
                         self.quack.runtime().ctx.sounds.stop();
                     }
                     // User spoke the wake word while already in Listening/follow-up state:
-                    // unpause mic, refresh dead-air/idle deadline, and acknowledge quietly.
+                    // unpause mic, refresh dead-air/idle deadline, reset silence gate, and
+                    // acknowledge quietly without dropping the warm WebSocket session.
                     self.duplex.start_listening_for(Instant::now(), true);
                     self.vad.reset();
+                    self.listening_gate.reset();
                     self.followup_preroll.clear();
                     self.d.mic.set(MicMode::Stream);
                     self.sync_mic_guards();
@@ -1363,10 +1563,56 @@ impl Core {
                     self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
                 }
             }
-            Phase::Speaking | Phase::Thinking if quack_wake_barge_in_allowed(self.phase, true) => {
-                // Wake-word barge-in: cut current speech/sound immediately and capture the new
-                // one-shot prompt + pre-roll with zero wait.
-                self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
+            Phase::Thinking if self.quack_voice.is_some() => {
+                // Active Thinking turn is already in flight (< 1 s to reply): ignore wake word
+                // detections so stale/echo triggers never destroy the live WebSocket session.
+                log::debug!(
+                    "wake word {} ignored during active Thinking turn",
+                    d.id
+                );
+                return;
+            }
+            Phase::Speaking if quack_wake_barge_in_allowed(self.phase, true) => {
+                let now = Instant::now();
+                if let Some(handle) = self.quack_voice.as_ref() {
+                    if !self.duplex.is_wake_barge_in_past_grace(now) {
+                        log::debug!(
+                            "wake word {} ignored during Speaking onset grace",
+                            d.id
+                        );
+                        if !self.cfg.aec_enabled || self.duplex.is_mic_paused() {
+                            if self.duplex.is_media_playing() || !self.duplex.is_mic_paused() {
+                                self.mic_idle();
+                                self.d.mic.request_reset();
+                            } else {
+                                self.d.mic.set(MicMode::Off);
+                            }
+                        }
+                        return;
+                    }
+                    // In-session wake-word barge-in: flush speaker/sound immediately and resume
+                    // Listening on the warm session without tearing down the WebSocket.
+                    handle.local_barge_in(&self.quack);
+                    self.d.player.stop_all();
+                    if let Some(sid) = self.duplex.active_sound() {
+                        self.d.player.stop(sid);
+                    }
+                    self.quack.runtime().ctx.sounds.stop();
+                    self.duplex.on_interrupted(now);
+                    self.vad.reset();
+                    self.listening_gate.reset();
+                    self.followup_preroll.clear();
+                    self.speaking_barge_in_preroll.clear();
+                    self.wave.clear();
+                    self.d.mic.set(MicMode::Stream);
+                    self.sync_mic_guards();
+                    self.set_phase(Phase::Listening);
+                    if self.should_play_wake_chime(VoiceTrigger::Wake) {
+                        self.cue("wake");
+                    }
+                } else {
+                    self.start_conversation(VoiceTrigger::Wake, wake_language_hint);
+                }
             }
             _ => log::debug!("wake word {} ignored in {}", d.id, self.phase.name()),
         }
@@ -1439,6 +1685,7 @@ impl Core {
                     self.wave.clear();
                     self.d.mic.set(MicMode::Stream);
                     self.set_phase(Phase::Listening);
+                    let _ = self.listening_gate.mark_speech_seen();
                     return;
                 }
             }
@@ -1467,20 +1714,32 @@ impl Core {
                     self.flush_followup_preroll();
                 }
             }
-        } else {
+        } else if !wake_preroll && self.phase == Phase::Listening {
+            // Always feed neural VAD during live `Phase::Listening` so wake/barge-in dead-air
+            // retract, follow-up extension, and bidirectional `ListeningAudioGate` run
+            // deterministically.
+            let update = self.vad.feed(&f.samples);
+            let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
             if let Some(handle) = self.quack_voice.as_ref() {
-                // Exclude wake pre-roll, but keep Thinking frames eligible so an early ordinary tool
-                // call before InputTranscriptComplete stays inside capture.
-                handle.push_capture_frame(&f, !wake_preroll);
+                match self.listening_gate.process(&f, update) {
+                    ListeningGateOutput::Raw => {
+                        handle.push_capture_frame(&f, true);
+                    }
+                    ListeningGateOutput::Zeroed(zero_frame) => {
+                        handle.push_capture_frame(&zero_frame, true);
+                    }
+                    ListeningGateOutput::FlushWithPreRoll(preroll) => {
+                        for pre in preroll {
+                            handle.push_capture_frame(&pre, true);
+                        }
+                        handle.push_capture_frame(&f, true);
+                    }
+                }
             }
-            let run_vad = !wake_preroll
-                && self.phase == Phase::Listening
-                && (self.duplex.has_no_speech_deadline()
-                    || (self.duplex.is_followup() && !self.duplex.is_media_origin_followup()));
-            if run_vad {
-                let update = self.vad.feed(&f.samples);
-                let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
-            }
+        } else if let Some(handle) = self.quack_voice.as_ref() {
+            // Preserve wake pre-roll frames, and keep Thinking frames eligible so an early
+            // ordinary tool call before InputTranscriptComplete stays inside capture.
+            handle.push_capture_frame(&f, !wake_preroll);
         }
         if !quack_bg_stream {
             if self.wave.len() == BARS / 2 {
@@ -1513,6 +1772,7 @@ impl Core {
                     let has_voice = self.quack_voice.is_some();
                     if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
                         self.vad.reset();
+                        self.listening_gate.reset();
                         self.followup_preroll.clear();
                         if has_voice {
                             log::info!(
@@ -1533,6 +1793,7 @@ impl Core {
                 let has_voice = self.quack_voice.is_some();
                 if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
                     self.vad.reset();
+                    self.listening_gate.reset();
                     self.followup_preroll.clear();
                     if has_voice {
                         self.d.mic.set(MicMode::Stream);
@@ -1851,6 +2112,7 @@ impl Core {
     fn resume_quack_listening(&mut self, media_origin: bool) {
         self.duplex.resume_followup(Instant::now(), media_origin);
         self.vad.reset();
+        self.listening_gate.reset();
         self.followup_preroll.clear();
         self.d.mic.set(MicMode::Stream);
         self.wave.clear();
@@ -1869,6 +2131,7 @@ impl Core {
         }
         self.duplex.reset_idle();
         self.vad.reset();
+        self.listening_gate.reset();
         self.followup_preroll.clear();
         self.go_idle();
     }
@@ -1882,6 +2145,7 @@ impl Core {
         }
         self.duplex.reset_idle();
         self.vad.reset();
+        self.listening_gate.reset();
         self.followup_preroll.clear();
         self.sync_mic_guards();
         if let Some(handle) = self.quack_voice.take() {
@@ -2294,6 +2558,11 @@ impl Core {
                     event = "quack_wake_no_speech_retract";
                     "Quack wake retracted quietly after dead-air timeout (no speech detected)"
                 );
+            } else if self.duplex.is_barge_in_no_speech_expired(now) {
+                log::info!(
+                    event = "quack_barge_in_no_speech_retract";
+                    "Quack barge-in retracted quietly after false-interruption timeout (no speech detected)"
+                );
             } else {
                 log::info!(
                     event = "quack_followup_idle_timeout",
@@ -2483,9 +2752,10 @@ fn effective_wake_language_hint(
     Some(hint.to_string())
 }
 
-/// Whether a wake word heard during `Speaking` or `Thinking` barges into a fresh Quack turn.
+/// Whether a wake word heard during `Speaking` barges into the live Quack session
+/// (`Thinking` is excluded so stale/echo wake detections never tear down an in-flight turn).
 fn quack_wake_barge_in_allowed(phase: Phase, quack_mode: bool) -> bool {
-    quack_mode && matches!(phase, Phase::Speaking | Phase::Thinking)
+    quack_mode && phase == Phase::Speaking
 }
 
 /// Short, calm on-screen notice when a live voice turn cannot start due to a missing provider key.
@@ -2525,9 +2795,9 @@ mod tests {
     }
 
     #[test]
-    fn quack_wake_word_barges_in_during_speaking_and_thinking() {
+    fn quack_wake_word_barges_in_during_speaking_but_not_thinking() {
         assert!(quack_wake_barge_in_allowed(Phase::Speaking, true));
-        assert!(quack_wake_barge_in_allowed(Phase::Thinking, true));
+        assert!(!quack_wake_barge_in_allowed(Phase::Thinking, true));
         assert!(!quack_wake_barge_in_allowed(Phase::Speaking, false));
         assert!(!quack_wake_barge_in_allowed(Phase::Listening, true));
     }
@@ -3913,7 +4183,7 @@ mod tests {
         }));
         assert_eq!(core.phase, Phase::Listening);
         assert!(core.duplex.has_no_speech_deadline());
-        // Simulate 5.5 s elapsed with zero speech frames.
+        // Simulate 4.5 s elapsed with zero speech frames.
         core.duplex
             .set_no_speech_deadline_for_test(Some(Instant::now() - Duration::from_millis(1)));
         core.tick();
@@ -3925,8 +4195,9 @@ mod tests {
             "dead-air wake retract must preserve ResumeToken"
         );
 
-        // 2. Wake followed by real human speech cancels the 5.5 s retract deadline and keeps
-        // the full 45 s listening window open.
+        // 2. Wake followed by a brief < 260 ms burst does NOT clear `no_speech_deadline`,
+        // while >= 260 ms sustained speech clears it up to the 12 s unconfirmed ceiling and
+        // live `QuackVoiceUserActivity` extends up to 30 s.
         quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
         core.handle(CoreEvent::WakeWord(wakeword::Detection {
             name: "hey_quack".into(),
@@ -3942,12 +4213,46 @@ mod tests {
             .samples::<i16>()
             .map(Result::unwrap)
             .collect();
-        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+        let active_start = speech_samples
+            .windows(320)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        // 160 ms burst (< 260 ms) followed by silence must NOT promote wake to 12 s ceiling.
+        for (i, chunk) in speech_samples[active_start..active_start + 8 * 320]
+            .chunks_exact(320)
+            .enumerate()
+        {
             core.handle(CoreEvent::MicFrame {
                 frame: CaptureFrame {
                     level: audio::Level::of(chunk),
                     samples: chunk.to_vec().into(),
                     index: i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        assert!(
+            core.duplex.has_no_speech_deadline(),
+            "160 ms transient (< 260 ms) must not clear wake no_speech_deadline"
+        );
+        // Reset VAD via silence frames, then feed full speech (>= 260 ms) to clear deadline.
+        for i in 0..10u64 {
+            let zeros = vec![0i16; 320];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&zeros),
+                    samples: zeros.into(),
+                    index: 100 + i,
+                },
+                wake_preroll: false,
+            });
+        }
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 200 + i as u64,
                 },
                 wake_preroll: false,
             });
@@ -3957,7 +4262,23 @@ mod tests {
         }
         assert!(
             !core.duplex.has_no_speech_deadline(),
-            "human speech onset must cancel the 5.5 s wake dead-air retract deadline"
+            "sustained >= 260 ms human speech onset must cancel the 4.5 s wake dead-air retract deadline"
+        );
+        let unconfirmed_deadline = core.duplex.listen_deadline().unwrap();
+        // Backdate the window by 5 s to verify `QuackVoiceUserActivity` slides deadline beyond 12 s (capped at 30 s).
+        let backdated_start = Instant::now() - Duration::from_secs(5);
+        core.duplex.set_listen_window_for_test(
+            backdated_start,
+            backdated_start + crate::duplex::INITIAL_LISTEN_TIMEOUT,
+        );
+        let before_activity = core.duplex.listen_deadline().unwrap();
+        core.handle(CoreEvent::QuackVoiceUserActivity);
+        let after_activity = core.duplex.listen_deadline().unwrap();
+        assert!(
+            after_activity > before_activity
+                && unconfirmed_deadline
+                    <= Instant::now() + crate::duplex::INITIAL_LISTEN_TIMEOUT + Duration::from_secs(1),
+            "QuackVoiceUserActivity must extend initial listening deadline past 12 s up to 30 s cap"
         );
         core.tick();
         assert_eq!(core.phase, Phase::Listening);
@@ -4253,5 +4574,775 @@ mod tests {
                 .any(|c| matches!(c, UiCommand::Brightness(p) if p == target)),
             "explicit settings brightness change must forward UiCommand::Brightness"
         );
+    }
+
+    #[test]
+    fn listening_audio_gate_silences_pre_and_post_speech_kitchen_noise_and_preserves_onsets() {
+        let mut gate = ListeningAudioGate::new();
+
+        // Generate synthetic -32 dBFS kitchen noise frames (deterministic non-zero PCM).
+        let noise_frame = |idx: u64| -> CaptureFrame {
+            let mut samples = Vec::with_capacity(320);
+            let mut s: u64 = 0x9e37_79b9_7f4a_7c15 ^ (idx.wrapping_mul(0x517c_c1b7_2722_0a95));
+            for _ in 0..320 {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let u = ((s.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / (1u64 << 24) as f32)
+                    * 2.0
+                    - 1.0;
+                samples.push((u * 1400.0).round() as i16);
+            }
+            CaptureFrame {
+                level: audio::Level::of(&samples),
+                samples: samples.into(),
+                index: idx,
+            }
+        };
+        let speech_update = |sustained_ms: u32| audio::VadFrameUpdate {
+            peak_prob: 0.92,
+            voice_active: true,
+            sustained_speech_ms: sustained_ms,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        let floored_noise_update = audio::VadFrameUpdate {
+            peak_prob: 0.65,
+            voice_active: false,
+            sustained_speech_ms: 0,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        let nonspeech_update = audio::VadFrameUpdate {
+            peak_prob: 0.08,
+            voice_active: false,
+            sustained_speech_ms: 0,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+
+        // 0. Warmup frames (first 3 frames = 60 ms) never unlock pre-speech even on cold-start
+        //    spurious GRU flags, while preserving those frames in the 320 ms pre-roll ring.
+        for i in 0..PRE_SPEECH_WARMUP_FRAMES as u64 {
+            assert!(matches!(
+                gate.process(&noise_frame(i), speech_update(20)),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        // Raw un-floored peak_prob blocked by NeuralVad adaptive floor also stays gated to 0i16.
+        assert!(matches!(
+            gate.process(&noise_frame(3), floored_noise_update),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        gate.reset();
+
+        // 1. Pre-speech kitchen noise (20 frames = 400 ms) sends pure 0i16 silence while
+        //    retaining the latest 16 frames (320 ms) in the pre-roll ring.
+        for i in 0..20u64 {
+            let f = noise_frame(i);
+            assert!(f.samples.iter().any(|&s| s != 0));
+            match gate.process(&f, nonspeech_update) {
+                ListeningGateOutput::Zeroed(zf) => {
+                    assert_eq!(zf.index, i);
+                    assert!(
+                        zf.samples.iter().all(|&s| s == 0),
+                        "pre-speech kitchen noise frame {i} must be gated to 0i16 silence"
+                    );
+                }
+                other => panic!("expected Zeroed during pre-speech noise, got {other:?}"),
+            }
+        }
+
+        // 2. First noise-floor-gated speech onset (voice_active before 120 ms confirmation)
+        //    flushes the full 16-frame (320 ms) raw pre-roll (indices 4..20) immediately!
+        let f_onset = noise_frame(20);
+        match gate.process(&f_onset, speech_update(20)) {
+            ListeningGateOutput::FlushWithPreRoll(preroll) => {
+                let got_indices: Vec<u64> = preroll.iter().map(|f| f.index).collect();
+                let expected: Vec<u64> = (4..20).collect();
+                assert_eq!(got_indices, expected);
+                assert!(
+                    preroll.iter().all(|f| f.samples.iter().any(|&s| s != 0)),
+                    "flushed pre-speech pre-roll must preserve raw PCM"
+                );
+            }
+            other => panic!("expected FlushWithPreRoll on first onset, got {other:?}"),
+        }
+
+        // 3. Short 1-word answer reaching POST_SPEECH_CONFIRM_MS = 120 ms passes 100% raw.
+        for step in 1..=6u64 {
+            let f = noise_frame(20 + step);
+            let out = gate.process(&f, speech_update(step as u32 * 20));
+            assert!(matches!(out, ListeningGateOutput::Raw));
+        }
+
+        // 4. Natural 400 ms mid-sentence pause (20 non-speech frames <= 28): 100% raw untouched!
+        for i in 30..50u64 {
+            let f = noise_frame(i);
+            let out = gate.process(&f, nonspeech_update);
+            assert!(
+                matches!(out, ListeningGateOutput::Raw),
+                "400 ms mid-sentence pause frame {i} must pass raw untouched"
+            );
+        }
+
+        // Resume speech briefly (resets trailing non-speech counter).
+        assert!(matches!(
+            gate.process(&noise_frame(50), speech_update(20)),
+            ListeningGateOutput::Raw
+        ));
+
+        // 5. End of 1-word utterance: first 28 frames (560 ms) of kitchen noise pass raw,
+        //    then frame 29 (> 560 ms) onward gates cleanly to pure digital silence (`0i16`).
+        for i in 0..POST_SPEECH_HOLD_FRAMES {
+            let f = noise_frame(60 + i as u64);
+            assert!(
+                matches!(gate.process(&f, nonspeech_update), ListeningGateOutput::Raw),
+                "hold frame {i} within 560 ms must pass raw"
+            );
+        }
+        let mut last_two_raw_indices = Vec::new();
+        for i in 0..6u64 {
+            let idx = 100 + i;
+            let f = noise_frame(idx);
+            match gate.process(&f, nonspeech_update) {
+                ListeningGateOutput::Zeroed(zf) => {
+                    assert_eq!(zf.index, idx);
+                    assert!(
+                        zf.samples.iter().all(|&s| s == 0),
+                        "gated kitchen noise frame {idx} must be pure digital 0i16 silence"
+                    );
+                }
+                other => panic!("expected Zeroed after 560 ms hold, got {other:?}"),
+            }
+            if i >= 4 {
+                last_two_raw_indices.push(idx);
+            }
+        }
+
+        // 6. User speaks another clause while gated: flushes 2-frame (40 ms) raw lookback cleanly!
+        match gate.process(&noise_frame(200), speech_update(20)) {
+            ListeningGateOutput::FlushWithPreRoll(lookback) => {
+                let got_indices: Vec<u64> = lookback.iter().map(|f| f.index).collect();
+                assert_eq!(got_indices, last_two_raw_indices);
+                assert!(
+                    lookback.iter().all(|f| f.samples.iter().any(|&s| s != 0)),
+                    "flushed lookback frames must preserve raw un-zeroed PCM"
+                );
+            }
+            other => panic!("expected FlushWithPreRoll(40ms lookback) on resumed speech, got {other:?}"),
+        }
+        assert!(matches!(
+            gate.process(&noise_frame(201), speech_update(40)),
+            ListeningGateOutput::Raw
+        ));
+
+        // 7. Sub-120 ms transient clink followed by 200+ ms non-speech re-arms pre-speech
+        //    zeroing cleanly rather than latching forever, preserving 320 ms pre-roll for real speech.
+        gate.reset();
+        for i in 0..10u64 {
+            assert!(matches!(
+                gate.process(&noise_frame(i), nonspeech_update),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        assert!(matches!(
+            gate.process(&noise_frame(10), speech_update(20)),
+            ListeningGateOutput::FlushWithPreRoll(_)
+        ));
+        for i in 11..11 + UNCONFIRMED_TRAILING_HOLD_FRAMES as u64 {
+            assert!(matches!(
+                gate.process(&noise_frame(i), nonspeech_update),
+                ListeningGateOutput::Raw
+            ));
+        }
+        let rearm_idx = 11 + UNCONFIRMED_TRAILING_HOLD_FRAMES as u64;
+        assert!(matches!(
+            gate.process(&noise_frame(rearm_idx), nonspeech_update),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        // Real speech later still receives a full 16-frame (320 ms) pre-roll flush.
+        for i in (rearm_idx + 1)..(rearm_idx + 20) {
+            assert!(matches!(
+                gate.process(&noise_frame(i), nonspeech_update),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        match gate.process(&noise_frame(rearm_idx + 20), speech_update(20)) {
+            ListeningGateOutput::FlushWithPreRoll(preroll) => {
+                assert_eq!(preroll.len(), PRE_SPEECH_PREROLL_FRAMES);
+            }
+            other => panic!("expected full 320 ms pre-roll after re-arm, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    struct PcmTapVoice {
+        tx: tokio::sync::mpsc::UnboundedSender<quack_agent::voice::VoiceEvent>,
+        rx: tokio::sync::Mutex<
+            tokio::sync::mpsc::UnboundedReceiver<quack_agent::voice::VoiceEvent>,
+        >,
+        pcm: std::sync::Mutex<Vec<u8>>,
+    }
+
+    #[cfg(feature = "qa")]
+    impl PcmTapVoice {
+        fn new() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+                pcm: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn pcm_bytes(&self) -> Vec<u8> {
+            self.pcm.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[async_trait::async_trait]
+    impl quack_agent::voice::VoiceSession for PcmTapVoice {
+        fn backend_name(&self) -> &'static str {
+            "pcm-tap-gate"
+        }
+        async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
+            self.pcm.lock().unwrap().extend_from_slice(pcm_bytes);
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_tool_response(
+            &self,
+            _call_id: &str,
+            _name: &str,
+            _response: serde_json::Value,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn next_event(
+            &self,
+            timeout: Duration,
+        ) -> Result<Option<quack_agent::voice::VoiceEvent>, String> {
+            let mut rx = self.rx.lock().await;
+            Ok(tokio::time::timeout(timeout, rx.recv()).await.ok().flatten())
+        }
+        async fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    fn spawn_pcm_tap_core() -> (tempfile::TempDir, Core, Arc<PcmTapVoice>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let voice = Arc::new(PcmTapVoice::new());
+        quack.inject_qa_voice(voice.clone());
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.94,
+            threshold: 0.86,
+            language_hint: Some("en".into()),
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        }));
+        let _ = voice.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
+        std::thread::sleep(Duration::from_millis(40));
+        (dir, core, voice)
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn listening_audio_gate_preserves_wake_preroll_and_quick_one_syllable_command() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core();
+
+        // 1. Wake pre-roll frames (wake_preroll: true) pass raw immediately without gating.
+        let preroll_tone: Vec<i16> = (0..320).map(|i| if i % 2 == 0 { 900 } else { -900 }).collect();
+        for idx in 0..4u64 {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&preroll_tone),
+                    samples: preroll_tone.clone().into(),
+                    index: idx,
+                },
+                wake_preroll: true,
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < 4 * 640 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_wake_preroll = voice.pcm_bytes();
+        assert_eq!(after_wake_preroll.len(), 4 * 640);
+        assert!(
+            after_wake_preroll.iter().any(|&b| b != 0),
+            "wake pre-roll frames must pass raw untouched"
+        );
+
+        // 2. Pre-speech quiet noise (5 frames) emits pure digital silence (0i16) while buffering raw PCM.
+        let noise_chunk: Vec<i16> = (0..320).map(|i| if i % 3 == 0 { 120 } else { -120 }).collect();
+        for idx in 4..9u64 {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&noise_chunk),
+                    samples: noise_chunk.clone().into(),
+                    index: idx,
+                },
+                wake_preroll: false,
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < 9 * 640 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_pre_noise = voice.pcm_bytes();
+        assert_eq!(after_pre_noise.len(), 9 * 640);
+        assert!(
+            after_pre_noise[4 * 640..9 * 640].iter().all(|&b| b == 0),
+            "pre-speech room noise must stream 0i16 digital silence before speech onset"
+        );
+
+        // 2b. Real -34 dBFS pink/kitchen noise with NeuralVad + ListeningAudioGate:
+        //     after NeuralVad settles past cold-boot frames (< 120 ms, re-armed cleanly),
+        //     steady-state -34 dBFS kitchen noise stays 100% gated to 0i16, flushes 320 ms
+        //     pre-roll immediately on real speech mixed in noise, and gates post-speech
+        //     kitchen noise back to 0i16 after 560 ms!
+        let mut kitchen_vad = audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in());
+        let mut kitchen_gate = ListeningAudioGate::new();
+        let mut s: u64 = 0x2026_1202_cafe_babe;
+        let mut b0 = 0.0f32;
+        let mut b1 = 0.0f32;
+        let scale = 10.0f32.powf(-34.0 / 20.0) / 0.165;
+        let mut next_kitchen = |idx: u64| -> CaptureFrame {
+            let mut out = Vec::with_capacity(320);
+            for sample_i in 0..320 {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let w = ((s.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32
+                    / (1u64 << 24) as f32)
+                    * 2.0
+                    - 1.0;
+                b0 = 0.96 * b0 + 0.04 * w;
+                b1 = 0.78 * b1 + 0.22 * w;
+                let t = (idx * 320 + sample_i as u64) as f32 / 16_000.0;
+                let hum = 0.015 * (std::f32::consts::TAU * 60.0 * t).sin()
+                    + 0.010 * (std::f32::consts::TAU * 120.0 * t).sin();
+                let y = ((0.55 * b0 + 0.35 * b1 + 0.10 * w) * scale + hum).clamp(-0.95, 0.95);
+                out.push((y * 32767.0).round() as i16);
+            }
+            CaptureFrame {
+                level: audio::Level::of(&out),
+                samples: out.into(),
+                index: idx,
+            }
+        };
+        // Feed 60 frames (1.2 s) of continuous -34 dBFS kitchen noise; verify steady-state
+        // frames (40..60) are 100% gated to 0i16 digital silence.
+        let mut steady_pre_zeroed = 0usize;
+        for idx in 0..60u64 {
+            let f = next_kitchen(idx);
+            let upd = kitchen_vad.feed(&f.samples);
+            let out = kitchen_gate.process(&f, upd);
+            if idx >= 40 && matches!(out, ListeningGateOutput::Zeroed(_)) {
+                steady_pre_zeroed += 1;
+            }
+        }
+        assert_eq!(
+            steady_pre_zeroed, 20,
+            "steady-state -34 dBFS kitchen noise must stay 100% gated to 0i16"
+        );
+
+        // Mix real speech into -34 dBFS kitchen noise -> gate flushes 16-frame (320 ms) pre-roll!
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let active_start = speech_samples
+            .windows(320)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let mut flushed_preroll_len = None;
+        let mut frame_idx = 60u64;
+        for chunk in speech_samples[active_start..active_start + 35 * 320].chunks_exact(320) {
+            let bg = next_kitchen(frame_idx);
+            let mixed: Vec<i16> = chunk
+                .iter()
+                .zip(bg.samples.iter())
+                .map(|(&sp, &bg_s)| sp.saturating_add(bg_s))
+                .collect();
+            let f = CaptureFrame {
+                level: audio::Level::of(&mixed),
+                samples: mixed.into(),
+                index: frame_idx,
+            };
+            let upd = kitchen_vad.feed(&f.samples);
+            if let ListeningGateOutput::FlushWithPreRoll(preroll) = kitchen_gate.process(&f, upd) {
+                flushed_preroll_len.get_or_insert(preroll.len());
+            }
+            frame_idx += 1;
+        }
+        assert_eq!(
+            flushed_preroll_len,
+            Some(PRE_SPEECH_PREROLL_FRAMES),
+            "speech onset in -34 dBFS kitchen noise must flush full 320 ms (16-frame) pre-roll"
+        );
+        // Trailing -34 dBFS kitchen noise gates back to 0i16 within ~780 ms (220 ms VAD hangover +
+        // 560 ms hold), leaving the remainder of a 60-frame (1.2 s) quiet tail gated to 0i16.
+        let mut post_zeroed = 0usize;
+        for _ in 0..60 {
+            let bg = next_kitchen(frame_idx);
+            let upd = kitchen_vad.feed(&bg.samples);
+            if matches!(kitchen_gate.process(&bg, upd), ListeningGateOutput::Zeroed(_)) {
+                post_zeroed += 1;
+            }
+            frame_idx += 1;
+        }
+        assert!(
+            post_zeroed >= 20,
+            "trailing -34 dBFS kitchen noise after speech must gate to 0i16 (post_zeroed={post_zeroed})"
+        );
+
+        // 3. Quick 1-syllable command (140 ms real speech from fixture) immediately flushes the
+        //    5 buffered raw pre-roll frames + live speech frames, and after 560 ms trailing hold
+        //    gates subsequent noise back to 0i16!
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let active_start = speech_samples
+            .windows(320)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let cmd_chunks: Vec<&[i16]> = speech_samples[active_start..active_start + 10 * 320]
+            .chunks_exact(320)
+            .collect();
+        for (i, chunk) in cmd_chunks.iter().enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 9 + i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        // Wait for flushed 5 pre-roll + 10 live speech frames -> total 4 + 5 + 5 + 10 = 24 frames!
+        let expected_after_cmd = (4 + 5 + 5 + cmd_chunks.len()) * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_cmd {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_cmd = voice.pcm_bytes();
+        assert!(
+            after_cmd.len() >= expected_after_cmd,
+            "quick 1-syllable command must flush pre-roll + live speech immediately ({} < {})",
+            after_cmd.len(),
+            expected_after_cmd
+        );
+        assert!(
+            after_cmd[9 * 640..14 * 640].iter().any(|&b| b != 0),
+            "flushed pre-speech pre-roll frames must contain raw non-zero PCM"
+        );
+
+        // 4. `QuackVoiceUserActivity` also unlocks pre-speech gate and flushes buffered frames.
+        core.listening_gate.reset();
+        let before_ua = voice.pcm_bytes().len();
+        for idx in 100..103u64 {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&noise_chunk),
+                    samples: noise_chunk.clone().into(),
+                    index: idx,
+                },
+                wake_preroll: false,
+            });
+        }
+        core.handle(CoreEvent::QuackVoiceUserActivity);
+        let expected_after_ua = before_ua + (3 + 3) * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_ua {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_ua = voice.pcm_bytes();
+        assert!(after_ua.len() >= expected_after_ua);
+        assert!(
+            after_ua[before_ua + 3 * 640..].iter().any(|&b| b != 0),
+            "QuackVoiceUserActivity must flush buffered pre-speech frames immediately"
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn quack_wake_during_thinking_ignored_and_speaking_barges_in_without_dropping_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let make_det = || wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.94,
+            threshold: 0.86,
+            language_hint: Some("en".into()),
+            at: Duration::from_secs(3),
+            at_samples: 48_000,
+        };
+
+        // Start a live voice session (turn 1).
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::QuackWakeDetected(make_det()));
+        assert_eq!(core.phase, Phase::Listening);
+        let initial_turn_id = quack.runtime().ctx.sessions.current_turn_id();
+        assert!(initial_turn_id > 0);
+
+        // 1. Phase::Thinking with active quack_voice: wake event MUST be ignored, keeping the
+        //    warm WebSocket turn alive and MicMode::Stream untouched.
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+        assert_eq!(mic.mode(), MicMode::Stream);
+        core.handle(CoreEvent::QuackWakeDetected(make_det()));
+        assert_eq!(core.phase, Phase::Thinking);
+        assert!(core.quack_voice.is_some());
+        assert_eq!(mic.mode(), MicMode::Stream);
+        assert_eq!(
+            quack.runtime().ctx.sessions.current_turn_id(),
+            initial_turn_id,
+            "Thinking wake must NOT tear down or restart the active voice session"
+        );
+
+        // 2. Phase::Speaking inside 350 ms onset grace: wake event MUST be ignored.
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert_eq!(core.phase, Phase::Speaking);
+        core.handle(CoreEvent::QuackWakeDetected(make_det()));
+        assert_eq!(core.phase, Phase::Speaking);
+        assert!(core.quack_voice.is_some());
+        assert_eq!(
+            quack.runtime().ctx.sessions.current_turn_id(),
+            initial_turn_id,
+            "Speaking onset-grace wake must NOT tear down or interrupt the active session"
+        );
+
+        // 3. Phase::Speaking past 350 ms grace: in-session barge-in transitions cleanly to
+        //    Phase::Listening WITHOUT dropping/reconnecting quack_voice, and arms 4.0 s
+        //    false-interruption retract.
+        core.duplex
+            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(500));
+        core.handle(CoreEvent::QuackWakeDetected(make_det()));
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(core.quack_voice.is_some());
+        assert!(core.duplex.has_no_speech_deadline());
+        assert_eq!(mic.mode(), MicMode::Stream);
+        assert_eq!(
+            quack.runtime().ctx.sessions.current_turn_id(),
+            initial_turn_id,
+            "Speaking post-grace wake must barge in on the warm session without cold reconnect"
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn local_barge_in_and_interrupted_stream_continuously_without_preroll_hole() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core();
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert_eq!(core.phase, Phase::Speaking);
+        core.duplex
+            .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(500));
+
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let active_start = speech_samples
+            .windows(320)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let speech_chunks: Vec<&[i16]> = speech_samples[active_start..active_start + 35 * 320]
+            .chunks_exact(320)
+            .collect();
+
+        let before_barge = voice.pcm_bytes().len();
+        let mut barge_idx = None;
+        for (idx, chunk) in speech_chunks.iter().enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: idx as u64,
+                },
+                wake_preroll: false,
+            });
+            if core.phase == Phase::Listening {
+                barge_idx = Some(idx);
+                break;
+            }
+        }
+        let barge_idx = barge_idx.expect("real speech over Speaking must trigger LocalBargeInSpeaking");
+        assert!(
+            core.listening_gate.speech_seen,
+            "LocalBargeInSpeaking must mark listening_gate speech_seen immediately after set_phase"
+        );
+
+        let flushed_count = (barge_idx + 1).min(15);
+        let expected_after_barge =
+            before_barge + (SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES + flushed_count) * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_barge {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_barge_len = voice.pcm_bytes().len();
+        assert!(after_barge_len >= expected_after_barge);
+
+        // Next 4 live speech frames immediately after LocalBargeInSpeaking preroll must stream raw
+        // with zero 60 ms (`0i16` warmup) hole inside the interrupting utterance.
+        for offset in 1..=4usize {
+            let chunk = speech_chunks[barge_idx + offset];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: (barge_idx + offset) as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let expected_after_cont = after_barge_len + 4 * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_cont {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_cont = voice.pcm_bytes();
+        assert!(after_cont.len() >= expected_after_cont);
+        for frame_i in 0..4usize {
+            let slice = &after_cont[after_barge_len + frame_i * 640..after_barge_len + (frame_i + 1) * 640];
+            assert!(
+                slice.iter().any(|&b| b != 0),
+                "post-LocalBargeInSpeaking live frame {frame_i} must not be zeroed (60 ms hole bug)"
+            );
+        }
+
+        // Same invariant for server-confirmed `CoreEvent::QuackVoiceInterrupted`.
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert_eq!(core.phase, Phase::Speaking);
+        let before_interrupt = voice.pcm_bytes().len();
+        core.handle(CoreEvent::QuackVoiceInterrupted);
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(
+            core.listening_gate.speech_seen,
+            "QuackVoiceInterrupted must mark listening_gate speech_seen immediately after set_phase"
+        );
+        for offset in 5..=8usize {
+            let chunk = speech_chunks[barge_idx + offset];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: (barge_idx + offset) as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let expected_after_int = before_interrupt + 4 * 640;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_int {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_int = voice.pcm_bytes();
+        assert!(after_int.len() >= expected_after_int);
+        for frame_i in 0..4usize {
+            let slice = &after_int[before_interrupt + frame_i * 640..before_interrupt + (frame_i + 1) * 640];
+            assert!(
+                slice.iter().any(|&b| b != 0),
+                "post-QuackVoiceInterrupted live frame {frame_i} must not be zeroed (60 ms hole bug)"
+            );
+        }
+
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
 }

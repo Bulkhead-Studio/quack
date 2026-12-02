@@ -205,16 +205,34 @@ pub fn should_chime_only_ack(
     })
 }
 
-/// Initial interactive listening deadline right after wake-word or Talk button activation.
-pub const INITIAL_LISTEN_TIMEOUT: Duration = Duration::from_secs(45);
+/// Initial unconfirmed listening ceiling right after wake-word or Talk button activation
+/// before any provider `InputTranscript` arrives (prevents noisy rooms from locking the UI in
+/// `Listening` for 45 s when server VAD never fires).
+pub const INITIAL_LISTEN_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Sliding extension granted on confirmed provider `InputTranscript` during initial `Listening`
+/// (`followup == false`), capped at [`INITIAL_LISTEN_MAX`] from turn start.
+pub const INITIAL_LISTEN_EXTEND: Duration = Duration::from_secs(12);
+
+/// Hard upper bound on initial interactive `Listening` (`followup == false`) even with active
+/// provider `InputTranscript` activity.
+pub const INITIAL_LISTEN_MAX: Duration = Duration::from_secs(30);
 
 /// Quiet dead-air retract window after an initial hands-free `VoiceTrigger::Wake` when zero
-/// human speech frames arrive (cancels immediately on first confirmed speech onset or transcript).
-pub const WAKE_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(5_500);
+/// sustained human speech frames arrive (cancels on `>= 260 ms` speech onset or transcript).
+pub const WAKE_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(4_500);
+
+/// False-interruption dead-air retract window after a `Speaking` or `MediaPlaying` barge-in
+/// (`LocalBargeInSpeaking` / `on_interrupted` / `on_media_barge_in`) when zero sustained human
+/// speech (`>= 260 ms`) or provider `InputTranscript` arrives (matches LiveKit
+/// `false_interruption_timeout` so accidental bumps retract calmly instead of hanging 12–45 s).
+pub const BARGE_IN_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(4_000);
 
 /// Sustained neural-VAD speech streak (ms) that clears [`WAKE_NO_SPEECH_TIMEOUT`] during initial
-/// wake-triggered `Listening`, promoting the session to the full [`INITIAL_LISTEN_TIMEOUT`].
-pub const WAKE_SPEECH_CONFIRM_MS: u32 = 120;
+/// wake-triggered `Listening` and [`BARGE_IN_NO_SPEECH_TIMEOUT`] after barge-in, promoting the
+/// session to the unconfirmed ceiling (matching [`FOLLOWUP_SPEECH_CONFIRM_MS`] so `< 260 ms`
+/// clinks/coughs never promote).
+pub const WAKE_SPEECH_CONFIRM_MS: u32 = 260;
 
 /// Sustained neural-VAD speech streak (ms) required to confirm a follow-up utterance and flush
 /// the `360 ms` pre-roll ring to Gemini Live, blocking `<250 ms` baby grunts / kitchen clinks.
@@ -418,6 +436,21 @@ impl DuplexTurnController {
         matches!(
             self.state,
             DuplexState::Listening {
+                followup: false,
+                no_speech_deadline: Some(nsd),
+                ..
+            } if now >= nsd
+        )
+    }
+
+    /// True when the active `Listening` window timed out after a `Speaking` / `MediaPlaying`
+    /// barge-in because zero sustained speech (`>= 260 ms`) or transcript arrived within
+    /// [`BARGE_IN_NO_SPEECH_TIMEOUT`].
+    pub fn is_barge_in_no_speech_expired(&self, now: Instant) -> bool {
+        matches!(
+            self.state,
+            DuplexState::Listening {
+                followup: true,
                 no_speech_deadline: Some(nsd),
                 ..
             } if now >= nsd
@@ -492,6 +525,20 @@ impl DuplexTurnController {
         }
     }
 
+    /// True when the active `Speaking` or `MediaPlaying` state has passed its onset grace window
+    /// so a wake-word detection is not a speaker-onset echo transient.
+    pub fn is_wake_barge_in_past_grace(&self, now: Instant) -> bool {
+        match self.state {
+            DuplexState::Speaking { started_at, .. } => {
+                now.saturating_duration_since(started_at) >= self.policy.speaking_barge_in_grace
+            }
+            DuplexState::MediaPlaying { started_at, .. } => {
+                now.saturating_duration_since(started_at) >= self.policy.media_barge_in_grace
+            }
+            _ => true,
+        }
+    }
+
     /// Whether the wake thread should run local post-AEC3 neural-VAD barge-in while `MicMode::Wake`
     /// is active during Sound Pack playback.
     pub fn should_arm_media_local_barge_in(&self, aec_enabled: bool, has_live_voice: bool) -> bool {
@@ -509,7 +556,7 @@ impl DuplexTurnController {
         self.start_listening_for(now, false)
     }
 
-    /// Enters initial interactive `Listening`, arming the `5.5 s` pure dead-air retract deadline
+    /// Enters initial interactive `Listening`, arming the `4.5 s` pure dead-air retract deadline
     /// when `trigger_is_wake` is `true` while streaming PCM immediately with zero added latency.
     pub fn start_listening_for(&mut self, now: Instant, trigger_is_wake: bool) -> u64 {
         let epoch = self.next_epoch();
@@ -532,7 +579,7 @@ impl DuplexTurnController {
     /// or after a completed Sound Pack (`media_origin = true`), arming the follow-up pre-roll
     /// speech-onset gate (`followup_speech_confirmed = false`).
     pub fn resume_followup(&mut self, now: Instant, media_origin: bool) -> u64 {
-        self.resume_followup_with_confirmation(now, media_origin, false)
+        self.enter_followup_listening(now, media_origin, false, None)
     }
 
     /// Opens a bounded follow-up `Listening` window with explicit initial `speech_confirmed`
@@ -542,6 +589,16 @@ impl DuplexTurnController {
         now: Instant,
         media_origin: bool,
         speech_confirmed: bool,
+    ) -> u64 {
+        self.enter_followup_listening(now, media_origin, speech_confirmed, None)
+    }
+
+    fn enter_followup_listening(
+        &mut self,
+        now: Instant,
+        media_origin: bool,
+        speech_confirmed: bool,
+        no_speech_deadline: Option<Instant>,
     ) -> u64 {
         let epoch = self.next_epoch();
         let base = if media_origin {
@@ -557,11 +614,20 @@ impl DuplexTurnController {
             followup: true,
             started_at: now,
             deadline: now + base,
-            no_speech_deadline: None,
+            no_speech_deadline,
             media_origin,
             followup_speech_confirmed: speech_confirmed,
         };
         epoch
+    }
+
+    fn resume_barge_in(&mut self, now: Instant) -> u64 {
+        self.enter_followup_listening(
+            now,
+            false,
+            true,
+            Some(now + BARGE_IN_NO_SPEECH_TIMEOUT),
+        )
     }
 
     /// Transitions `Listening -> Thinking` when the user finished speaking or a tool call began.
@@ -657,43 +723,60 @@ impl DuplexTurnController {
     }
 
     /// Stops active `MediaPlaying` due to local post-AEC3 neural-VAD speech barge-in and
-    /// transitions directly into conversational `Listening` (`MicMode::Stream`, already confirmed).
+    /// transitions directly into conversational `Listening` (`MicMode::Stream`, arming the
+    /// `4.0 s` [`BARGE_IN_NO_SPEECH_TIMEOUT`] false-interruption guard).
     pub fn on_media_barge_in(&mut self, now: Instant) -> Option<SourceId> {
         let sid = self.active_sound()?;
-        self.resume_followup_with_confirmation(now, false, true);
+        self.resume_barge_in(now);
         Some(sid)
     }
 
     /// Handles provider-side `VoiceEvent::Interrupted`, retiring any active Sound Pack and
-    /// resuming conversational `Listening` (already speech-confirmed for active barge-in).
+    /// resuming conversational `Listening` with the `4.0 s` [`BARGE_IN_NO_SPEECH_TIMEOUT`]
+    /// false-interruption guard.
     pub fn on_interrupted(&mut self, now: Instant) -> Option<SourceId> {
         let sid = self.active_sound();
-        self.resume_followup_with_confirmation(now, false, true);
+        self.resume_barge_in(now);
         sid
     }
 
     /// Handles confirmed live provider `InputTranscript` activity:
-    /// - Initial wake `Listening`: clears the `5.5 s` dead-air retract deadline so full `45 s` applies.
-    /// - Conversational follow-up (`media_origin = false`): marks speech confirmed and extends `+5 s` (cap `20 s`).
-    /// - Post-Sound-Pack follow-up (`media_origin = true`): marks speech confirmed and extends `+3.5 s` (cap `8 s`).
+    /// - Initial `Listening` (`followup = false`): clears `no_speech_deadline` and extends
+    ///   `deadline` to `(now + 12 s).min(started_at + 30 s)` so real multi-clause speech gets up
+    ///   to `30 s` while unconfirmed noisy turns retract within `4.5 s` or `12 s`.
+    /// - Conversational follow-up (`media_origin = false`): clears any barge-in false-interruption
+    ///   deadline, marks speech confirmed, and extends `+5 s` (cap `20 s`).
+    /// - Post-Sound-Pack follow-up (`media_origin = true`): clears any barge-in deadline, marks
+    ///   speech confirmed, and extends `+3.5 s` (cap `8 s`).
     pub fn on_user_activity(&mut self, now: Instant) -> Option<Instant> {
         match self.state {
             DuplexState::Listening {
                 followup: false,
+                started_at,
+                ref mut deadline,
                 ref mut no_speech_deadline,
                 ..
             } => {
                 *no_speech_deadline = None;
-                None
+                let cap = started_at + INITIAL_LISTEN_MAX;
+                let target = (now + INITIAL_LISTEN_EXTEND).min(cap);
+                if target > *deadline {
+                    *deadline = target;
+                    Some(target)
+                } else {
+                    None
+                }
             }
             DuplexState::Listening {
                 followup: true,
                 started_at,
                 ref mut deadline,
+                ref mut no_speech_deadline,
                 media_origin,
                 ref mut followup_speech_confirmed,
                 ..
             } => {
+                *no_speech_deadline = None;
                 *followup_speech_confirmed = true;
                 let (extend, max) = if media_origin {
                     (self.policy.media_extend, self.policy.media_max)
@@ -738,10 +821,16 @@ impl DuplexTurnController {
                 followup: true,
                 started_at,
                 ref mut deadline,
+                ref mut no_speech_deadline,
                 media_origin,
                 ref mut followup_speech_confirmed,
                 ..
             } => {
+                if no_speech_deadline.is_some()
+                    && update.sustained_speech_ms >= WAKE_SPEECH_CONFIRM_MS
+                {
+                    *no_speech_deadline = None;
+                }
                 if !*followup_speech_confirmed
                     && update.sustained_speech_ms >= FOLLOWUP_SPEECH_CONFIRM_MS
                 {
@@ -772,7 +861,7 @@ impl DuplexTurnController {
                 {
                     return DuplexVadAction::None;
                 }
-                self.resume_followup_with_confirmation(now, false, true);
+                self.resume_barge_in(now);
                 DuplexVadAction::LocalBargeInSpeaking { epoch }
             }
             DuplexState::MediaPlaying {
@@ -786,7 +875,7 @@ impl DuplexTurnController {
                 {
                     return DuplexVadAction::None;
                 }
-                self.resume_followup_with_confirmation(now, false, true);
+                self.resume_barge_in(now);
                 DuplexVadAction::LocalBargeInMedia { epoch, source_id }
             }
             _ => DuplexVadAction::None,
@@ -833,6 +922,17 @@ impl DuplexTurnController {
         } = self.state
         {
             *nsd = no_speech_deadline;
+        }
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn set_speaking_started_at_for_test(&mut self, started_at: Instant) {
+        if let DuplexState::Speaking {
+            started_at: ref mut s,
+            ..
+        } = self.state
+        {
+            *s = started_at;
         }
     }
 
@@ -1318,37 +1418,45 @@ mod tests {
     }
 
     #[test]
-    fn wake_no_speech_retract_expires_at_5_5s_and_cancels_on_speech_or_activity() {
+    fn wake_no_speech_retract_expires_at_4_5s_and_two_stage_initial_deadline() {
         let t0 = Instant::now();
         let mut ctrl = DuplexTurnController::default();
 
-        // 1. Pure dead-air wake retracts at 5.5 s while PCM streams immediately (0 ms delay).
+        // 1. Pure dead-air wake retracts at 4.5 s while PCM streams immediately (0 ms delay).
         ctrl.start_listening_for(t0, true);
         assert!(ctrl.has_no_speech_deadline());
         assert!(ctrl.can_stream_mic_at(t0, true));
-        assert!(!ctrl.is_listen_expired(t0 + Duration::from_millis(5_499)));
-        assert!(!ctrl.is_wake_no_speech_expired(t0 + Duration::from_millis(5_499)));
-        assert!(ctrl.is_listen_expired(t0 + Duration::from_millis(5_500)));
-        assert!(ctrl.is_wake_no_speech_expired(t0 + Duration::from_millis(5_500)));
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_millis(4_499)));
+        assert!(!ctrl.is_wake_no_speech_expired(t0 + Duration::from_millis(4_499)));
+        assert!(!ctrl.is_barge_in_no_speech_expired(t0 + Duration::from_millis(4_499)));
+        assert!(ctrl.is_listen_expired(t0 + Duration::from_millis(4_500)));
+        assert!(ctrl.is_wake_no_speech_expired(t0 + Duration::from_millis(4_500)));
+        assert!(!ctrl.is_barge_in_no_speech_expired(t0 + Duration::from_millis(4_500)));
 
-        // 2. Touch Talk (`trigger_is_wake = false`) has no 5.5 s retract deadline.
+        // 2. Touch Talk (`trigger_is_wake = false`) has no 4.5 s retract deadline, but still
+        // caps unconfirmed listening cleanly at 12 s (`INITIAL_LISTEN_TIMEOUT`).
         ctrl.start_listening_for(t0, false);
         assert!(!ctrl.has_no_speech_deadline());
-        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(10)));
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_millis(11_999)));
         assert!(ctrl.is_listen_expired(t0 + INITIAL_LISTEN_TIMEOUT));
 
-        // 3. A brief 80 ms transient does NOT clear `no_speech_deadline`, while a 120 ms
-        // speech burst at t0 + 2.0 s clears it and unlocks the full 45 s window.
+        // 3. Dish clinks / coughs (< 260 ms, including old 120 ms threshold) do NOT clear
+        // `no_speech_deadline`, while >= 260 ms speech clears it up to the 12 s unconfirmed ceiling.
         ctrl.start_listening_for(t0, true);
-        let transient = VadFrameUpdate {
-            peak_prob: 0.70,
-            voice_active: true,
-            sustained_speech_ms: 80,
-            barge_in_triggered: false,
-            followup_speech_triggered: false,
-        };
-        ctrl.on_vad_frame(t0 + Duration::from_secs(1), transient, true);
-        assert!(ctrl.has_no_speech_deadline());
+        for transient_ms in [80u32, 120, 240] {
+            let transient = VadFrameUpdate {
+                peak_prob: 0.78,
+                voice_active: true,
+                sustained_speech_ms: transient_ms,
+                barge_in_triggered: false,
+                followup_speech_triggered: false,
+            };
+            ctrl.on_vad_frame(t0 + Duration::from_secs(1), transient, true);
+            assert!(
+                ctrl.has_no_speech_deadline(),
+                "{transient_ms} ms transient must NOT clear wake no_speech_deadline"
+            );
+        }
 
         let speech_onset = VadFrameUpdate {
             peak_prob: 0.90,
@@ -1359,15 +1467,97 @@ mod tests {
         };
         ctrl.on_vad_frame(t0 + Duration::from_secs(2), speech_onset, true);
         assert!(!ctrl.has_no_speech_deadline());
-        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(10)));
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_millis(11_999)));
         assert!(ctrl.is_listen_expired(t0 + INITIAL_LISTEN_TIMEOUT));
 
-        // 4. Live InputTranscript (`on_user_activity`) also clears `no_speech_deadline`.
+        // 4. Live provider InputTranscript (`on_user_activity`) clears `no_speech_deadline`
+        // and slides `deadline` to `(now + 12 s).min(started_at + 30 s)`.
         ctrl.start_listening_for(t0, true);
         assert!(ctrl.has_no_speech_deadline());
-        ctrl.on_user_activity(t0 + Duration::from_secs(2));
+        let ext1 = ctrl.on_user_activity(t0 + Duration::from_secs(2));
         assert!(!ctrl.has_no_speech_deadline());
-        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(10)));
+        assert_eq!(ext1, Some(t0 + Duration::from_secs(14)));
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(13)));
+        assert!(ctrl.is_listen_expired(t0 + Duration::from_secs(14)));
+
+        // Multi-clause speech keeps sliding up to the 30 s hard cap.
+        let ext2 = ctrl.on_user_activity(t0 + Duration::from_secs(12));
+        assert_eq!(ext2, Some(t0 + Duration::from_secs(24)));
+        let ext3 = ctrl.on_user_activity(t0 + Duration::from_secs(22));
+        assert_eq!(ext3, Some(t0 + INITIAL_LISTEN_MAX));
+        assert_eq!(ctrl.on_user_activity(t0 + Duration::from_secs(25)), None);
+        assert!(!ctrl.is_listen_expired(t0 + Duration::from_secs(29)));
+        assert!(ctrl.is_listen_expired(t0 + INITIAL_LISTEN_MAX));
+    }
+
+    #[test]
+    fn barge_in_no_speech_retract_expires_at_4_0s_and_clears_on_260ms_speech_or_activity() {
+        let t0 = Instant::now();
+        let mut ctrl = DuplexTurnController::default();
+
+        // 1. LocalBargeInSpeaking arms BARGE_IN_NO_SPEECH_TIMEOUT (4.0 s).
+        assert!(ctrl.on_speaking(t0, true));
+        let t_barge = t0 + Duration::from_millis(500);
+        assert!(matches!(
+            ctrl.on_vad_frame(t_barge, vad_speech(true, false), true),
+            DuplexVadAction::LocalBargeInSpeaking { .. }
+        ));
+        assert!(ctrl.has_no_speech_deadline());
+        assert_eq!(
+            ctrl.no_speech_deadline(),
+            Some(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT)
+        );
+        assert!(!ctrl.is_listen_expired(t_barge + Duration::from_millis(3_999)));
+        assert!(!ctrl.is_barge_in_no_speech_expired(t_barge + Duration::from_millis(3_999)));
+        assert!(ctrl.is_listen_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
+        assert!(ctrl.is_barge_in_no_speech_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
+        assert!(!ctrl.is_wake_no_speech_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
+
+        // 2. Provider `on_interrupted` also arms 4.0 s; < 260 ms bumps do NOT clear it,
+        //    whereas >= 260 ms sustained speech clears it.
+        assert!(ctrl.on_speaking(t0, true));
+        ctrl.on_interrupted(t_barge);
+        assert!(ctrl.has_no_speech_deadline());
+        for transient_ms in [80u32, 120, 240] {
+            let bump = VadFrameUpdate {
+                peak_prob: 0.78,
+                voice_active: true,
+                sustained_speech_ms: transient_ms,
+                barge_in_triggered: false,
+                followup_speech_triggered: false,
+            };
+            ctrl.on_vad_frame(t_barge + Duration::from_secs(1), bump, true);
+            assert!(
+                ctrl.has_no_speech_deadline(),
+                "{transient_ms} ms bump must NOT clear barge-in no_speech_deadline"
+            );
+        }
+        let real_speech = VadFrameUpdate {
+            peak_prob: 0.90,
+            voice_active: true,
+            sustained_speech_ms: WAKE_SPEECH_CONFIRM_MS,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        ctrl.on_vad_frame(t_barge + Duration::from_secs(1), real_speech, true);
+        assert!(!ctrl.has_no_speech_deadline());
+
+        // 3. `on_media_barge_in` arms 4.0 s and `on_user_activity` clears it cleanly.
+        let sid = SourceId(11);
+        ctrl.on_media_started(sid, t0);
+        assert_eq!(ctrl.on_media_barge_in(t_barge), Some(sid));
+        assert!(ctrl.has_no_speech_deadline());
+        ctrl.on_user_activity(t_barge + Duration::from_secs(1));
+        assert!(!ctrl.has_no_speech_deadline());
+
+        // 4. `LocalBargeInMedia` via `on_vad_frame` also arms 4.0 s.
+        ctrl.on_media_started(sid, t0);
+        assert!(matches!(
+            ctrl.on_vad_frame(t_barge, vad_speech(true, false), true),
+            DuplexVadAction::LocalBargeInMedia { source_id, .. } if source_id == sid
+        ));
+        assert!(ctrl.has_no_speech_deadline());
+        assert!(ctrl.is_barge_in_no_speech_expired(t_barge + BARGE_IN_NO_SPEECH_TIMEOUT));
     }
 
     #[test]
