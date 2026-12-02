@@ -268,11 +268,26 @@ mod imp {
     }
 
     impl Agc {
+        /// Calibrated for fixed high-gain hardware DMICs (e.g. ThinkSmart View ALSA UCM
+        /// `+31 dB` digital capture gain):
+        /// - `initial_gain_db = 2.0` + `headroom_db = 6.0` prevents close/desk speech
+        ///   (`-12..-6 dBFS`) from slamming into the limiter or clipping consonants.
+        /// - `max_gain_db = 14.0` + `max_gain_change_db_per_second = 9.0` lifts quiet/far-field
+        ///   speech (`-32..-24 dBFS`) cleanly within a single short command without pumping
+        ///   `-40 dBFS` room hiss into speech-VAD range.
+        /// - `max_output_noise_level_dbfs = -38.0` guarantees stationary `-40 dBFS` room noise
+        ///   stays well below `-33 dBFS` (`<= -38 dBFS` steady state) with zero false VAD triggers.
         pub fn new(rate: u32) -> Result<Self, Error> {
             let p = Processor::new(rate).map_err(|e| Error::Device(format!("webrtc: {e}")))?;
             p.set_config(Config {
                 gain_controller: Some(GainController::GainController2(GainController2 {
-                    adaptive_digital: Some(AdaptiveDigital::default()),
+                    adaptive_digital: Some(AdaptiveDigital {
+                        headroom_db: 6.0,
+                        max_gain_db: 14.0,
+                        initial_gain_db: 2.0,
+                        max_gain_change_db_per_second: 9.0,
+                        max_output_noise_level_dbfs: -38.0,
+                    }),
                     ..Default::default()
                 })),
                 ..Default::default()
@@ -1562,6 +1577,304 @@ mod tests {
         assert!(
             dt_max_db > -25.0,
             "double-talk speech must remain strong after AEC3 (got {dt_max_db:.1} dBFS)"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    fn synth_pink_noise_16k(len: usize, seed: u32, target_rms_dbfs: f32) -> Vec<i16> {
+        // Paul Kellet's pink noise filter (deterministic LCG white -> 1/f room noise).
+        let mut lcg = seed;
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) =
+            (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            let white = (((lcg >> 16) as i16) as f64) / 32768.0;
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+            b6 = white * 0.115926;
+            raw.push(pink);
+        }
+        let rms = (raw.iter().map(|&x| x * x).sum::<f64>() / raw.len().max(1) as f64).sqrt();
+        let target_lin = 10.0f64.powf(target_rms_dbfs as f64 / 20.0) * 32768.0;
+        let scale = if rms > 1e-9 { target_lin / rms } else { 0.0 };
+        raw.into_iter()
+            .map(|x| (x * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    fn synth_white_noise_16k(len: usize, seed: u32, target_rms_dbfs: f32) -> Vec<i16> {
+        let mut lcg = seed;
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            raw.push((((lcg >> 16) as i16) as f64) / 32768.0);
+        }
+        let rms = (raw.iter().map(|&x| x * x).sum::<f64>() / raw.len().max(1) as f64).sqrt();
+        let target_lin = 10.0f64.powf(target_rms_dbfs as f64 / 20.0) * 32768.0;
+        let scale = if rms > 1e-9 { target_lin / rms } else { 0.0 };
+        raw.into_iter()
+            .map(|x| (x * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    fn load_active_speech_fixture(target_rms_dbfs: f32, num_frames_20ms: usize) -> Vec<i16> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (raw, rate) = crate::wav::read_mono(
+            &root.join("../quack/fixtures/e2e-okay-alfred-what-time.wav"),
+            crate::ChannelPick::Average,
+        )
+        .unwrap();
+        assert_eq!(rate, CAPTURE_RATE);
+        // Keep active voiced speech frames (dropping long multi-second silences inside the
+        // E2E fixture) and cycle to the requested duration so tail measurements cover speech.
+        let phrase: Vec<&[i16]> = raw
+            .chunks_exact(320)
+            .filter(|f| crate::Level::of(f).rms_dbfs >= -35.0)
+            .collect();
+        assert!(!phrase.is_empty(), "fixture must contain active speech frames");
+        let active: Vec<i16> = phrase
+            .iter()
+            .cycle()
+            .take(num_frames_20ms)
+            .flat_map(|f| f.iter().copied())
+            .collect();
+        let cur_db = crate::Level::of(&active).rms_dbfs;
+        let gain = 10.0f32.powf((target_rms_dbfs - cur_db) / 20.0);
+        active
+            .into_iter()
+            .map(|s| ((s as f32) * gain).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn agc_close_speech_at_minus_10_dbfs_never_clips_or_distorts() {
+        // 1. Real close-desk speech at -10 dBFS RMS (modeling +31 dB ThinkSmart DMIC capture).
+        // Peak-limited to -3 dBFS input so the source itself is clean and unclipped.
+        let raw_speech = load_active_speech_fixture(-10.0, 100); // 2.0 s
+        let max_in = raw_speech.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        // Normalize gently if any single speech peak is already near full scale.
+        let scale = if max_in > 23_000 {
+            23_000.0 / max_in as f32
+        } else {
+            1.0
+        };
+        let input: Vec<i16> = raw_speech
+            .iter()
+            .map(|&s| ((s as f32) * scale).round() as i16)
+            .collect();
+        let in_db = crate::Level::of(&input).rms_dbfs;
+
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+        let mut output = input.clone();
+        for chunk in output.chunks_exact_mut(320) {
+            agc.process(chunk).unwrap();
+        }
+        let max_abs = output.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        let clipped = output.iter().filter(|&&s| s.unsigned_abs() >= 32_000).count();
+        let out_db = crate::Level::of(&output).rms_dbfs;
+
+        // 2. Pure 1 kHz sine at -10 dBFS RMS to quantify harmonic distortion (THD) on onset.
+        let mut agc_tone = Agc::new(CAPTURE_RATE).unwrap();
+        let tone_len = CAPTURE_RATE as usize; // 1.0 s
+        let amp = 10.0f64.powf(-10.0 / 20.0) * 32768.0 * std::f64::consts::SQRT_2;
+        let mut tone: Vec<i16> = (0..tone_len)
+            .map(|i| {
+                let t = i as f64 / CAPTURE_RATE as f64;
+                (amp * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()).round() as i16
+            })
+            .collect();
+        for chunk in tone.chunks_exact_mut(320) {
+            agc_tone.process(chunk).unwrap();
+        }
+        let tone_max_abs = tone.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        // Compute fundamental (1 kHz) vs residual energy over 100..500 ms (exact integer cycles).
+        let seg = &tone[1600..8000];
+        let n = seg.len() as f64;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let mut total_e = 0.0f64;
+        for (k, &s) in seg.iter().enumerate() {
+            let x = s as f64;
+            let phase = 2.0 * std::f64::consts::PI * 1000.0 * (k as f64) / CAPTURE_RATE as f64;
+            re += x * phase.cos();
+            im += x * phase.sin();
+            total_e += x * x;
+        }
+        let fund_e = 2.0 * (re * re + im * im) / n;
+        let dist_e = (total_e - fund_e).max(0.0);
+        let thd_pct = 100.0 * (dist_e / fund_e.max(1.0)).sqrt();
+
+        eprintln!(
+            "AGC close speech: in={in_db:.2} dBFS -> out={out_db:.2} dBFS, max_abs={max_abs}, \
+             clipped={clipped}; 1kHz -10 dBFS tone: max_abs={tone_max_abs}, THD={thd_pct:.2}%"
+        );
+
+        assert!(
+            max_abs < 32_000 && clipped == 0,
+            "close -10 dBFS speech must never clip through Agc (max_abs={max_abs}, clipped={clipped})"
+        );
+        assert!(
+            tone_max_abs < 32_000,
+            "-10 dBFS tone must never clip through Agc (tone_max_abs={tone_max_abs})"
+        );
+        assert!(
+            thd_pct < 5.0,
+            "-10 dBFS tone THD must remain low (<5%), got {thd_pct:.2}%"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn agc_keeps_minus_40_dbfs_room_noise_quiet_while_lifting_minus_26_dbfs_far_field_speech() {
+        use crate::{NeuralVad, VadConfig};
+
+        // A. 3 seconds of steady -40 dBFS pink room noise (modeling +31 dB TX1=115 office floor).
+        let pink = synth_pink_noise_16k(CAPTURE_RATE as usize * 3, 0x1010_2020, -40.0);
+        let mut agc_pink = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad_pink = NeuralVad::new(VadConfig::default());
+        let mut pink_out = pink.clone();
+        let mut pink_confirm_hits = 0usize;
+        let mut pink_max_sustained = 0u32;
+        for chunk in pink_out.chunks_exact_mut(320) {
+            agc_pink.process(chunk).unwrap();
+            let u = vad_pink.feed(chunk);
+            pink_max_sustained = pink_max_sustained.max(u.sustained_speech_ms);
+            if u.followup_speech_triggered || u.sustained_speech_ms >= 260 {
+                pink_confirm_hits += 1;
+            }
+        }
+        let pink_out_db = crate::Level::of(&pink_out).rms_dbfs;
+
+        // B. 3 seconds of steady -40 dBFS white room noise.
+        let white = synth_white_noise_16k(CAPTURE_RATE as usize * 3, 0x3030_4040, -40.0);
+        let mut agc_white = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad_white = NeuralVad::new(VadConfig::default());
+        let mut white_out = white.clone();
+        let mut white_confirm_hits = 0usize;
+        for chunk in white_out.chunks_exact_mut(320) {
+            agc_white.process(chunk).unwrap();
+            let u = vad_white.feed(chunk);
+            if u.followup_speech_triggered || u.sustained_speech_ms >= 260 {
+                white_confirm_hits += 1;
+            }
+        }
+        let white_out_db = crate::Level::of(&white_out).rms_dbfs;
+
+        // C. Far-field -26 dBFS real human speech (with a realistic 300 ms quiet-room lead-in
+        //    at -48 dBFS + 3.0 s of speech) lifts cleanly and confirms earshot VAD, followed
+        //    immediately by 3 s of -40 dBFS pink room noise (post-turn follow-up window).
+        let far_speech = load_active_speech_fixture(-26.0, 150); // 3.0 s
+        let far_in_db = crate::Level::of(&far_speech).rms_dbfs;
+        let mut agc_far = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad_far = NeuralVad::new(VadConfig::default());
+        let mut lead_in = synth_pink_noise_16k(CAPTURE_RATE as usize * 3 / 10, 0x4242_0001, -48.0);
+        for chunk in lead_in.chunks_exact_mut(320) {
+            agc_far.process(chunk).unwrap();
+        }
+        let mut far_out = far_speech.clone();
+        let mut far_confirmed = false;
+        for chunk in far_out.chunks_exact_mut(320) {
+            agc_far.process(chunk).unwrap();
+            let u = vad_far.feed(chunk);
+            if u.followup_speech_triggered || u.sustained_speech_ms >= 260 {
+                far_confirmed = true;
+            }
+        }
+        // Measure lifted level over the final 1.0 s once adaptive gain has ramped in.
+        let tail_start = far_speech.len() - CAPTURE_RATE as usize;
+        let far_tail_in_db = crate::Level::of(&far_speech[tail_start..]).rms_dbfs;
+        let far_tail_out_db = crate::Level::of(&far_out[tail_start..]).rms_dbfs;
+
+        // Also verify far-field -26 dBFS speech mixed with realistic -40 dBFS office noise floor
+        // lifts cleanly without pushing room noise above -33 dBFS.
+        let mut agc_noisy_far = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad_noisy_far = NeuralVad::new(VadConfig::default());
+        let mut office_lead = synth_pink_noise_16k(CAPTURE_RATE as usize, 0x4242_0002, -40.0);
+        for chunk in office_lead.chunks_exact_mut(320) {
+            agc_noisy_far.process(chunk).unwrap();
+            let u = vad_noisy_far.feed(chunk);
+            assert!(
+                !u.followup_speech_triggered && u.sustained_speech_ms < 260,
+                "office -40 dBFS lead-in must not false-trigger VAD"
+            );
+        }
+        let office_bed = synth_pink_noise_16k(far_speech.len(), 0x4242_0003, -40.0);
+        let mut noisy_far: Vec<i16> = far_speech
+            .iter()
+            .zip(office_bed.iter())
+            .map(|(&s, &n)| (s as i32 + n as i32).clamp(-32768, 32767) as i16)
+            .collect();
+        let mut noisy_far_confirmed = false;
+        for chunk in noisy_far.chunks_exact_mut(320) {
+            agc_noisy_far.process(chunk).unwrap();
+            let u = vad_noisy_far.feed(chunk);
+            if u.followup_speech_triggered || u.sustained_speech_ms >= 260 {
+                noisy_far_confirmed = true;
+            }
+        }
+        let noisy_far_tail_db = crate::Level::of(&noisy_far[tail_start..]).rms_dbfs;
+
+        // Now transition directly into 3 s of -40 dBFS pink room noise on the SAME warm Agc!
+        vad_noisy_far.reset();
+        let mut post_noise = synth_pink_noise_16k(CAPTURE_RATE as usize * 3, 0x5050_6060, -40.0);
+        let mut post_confirm_hits = 0usize;
+        for chunk in post_noise.chunks_exact_mut(320) {
+            agc_noisy_far.process(chunk).unwrap();
+            let u = vad_noisy_far.feed(chunk);
+            if u.followup_speech_triggered || u.sustained_speech_ms >= 260 {
+                post_confirm_hits += 1;
+            }
+        }
+        let post_noise_db = crate::Level::of(&post_noise).rms_dbfs;
+
+        eprintln!(
+            "AGC room noise & far-field: pink(-40)->{pink_out_db:.2} dBFS (hits={pink_confirm_hits}, max_ms={pink_max_sustained}), \
+             white(-40)->{white_out_db:.2} dBFS (hits={white_confirm_hits}), \
+             far_speech_quiet_room({far_in_db:.2}, tail {far_tail_in_db:.2}->{far_tail_out_db:.2} dBFS, confirmed={far_confirmed}), \
+             far_speech_in_-40_room(tail {noisy_far_tail_db:.2} dBFS, confirmed={noisy_far_confirmed}), \
+             post_speech_pink(-40)->{post_noise_db:.2} dBFS (hits={post_confirm_hits})"
+        );
+
+        assert!(
+            pink_out_db <= -33.0,
+            "-40 dBFS pink room noise must stay <= -33.0 dBFS after Agc, got {pink_out_db:.2} dBFS"
+        );
+        assert_eq!(
+            pink_confirm_hits, 0,
+            "-40 dBFS pink room noise triggered {pink_confirm_hits} false VAD speech confirmations"
+        );
+        assert!(
+            white_out_db <= -33.0,
+            "-40 dBFS white room noise must stay <= -33.0 dBFS after Agc, got {white_out_db:.2} dBFS"
+        );
+        assert_eq!(
+            white_confirm_hits, 0,
+            "-40 dBFS white room noise triggered {white_confirm_hits} false VAD speech confirmations"
+        );
+        assert!(
+            far_confirmed && noisy_far_confirmed,
+            "-26 dBFS far-field human speech must confirm earshot VAD after Agc (quiet={far_confirmed}, noisy={noisy_far_confirmed})"
+        );
+        assert!(
+            far_tail_out_db >= far_tail_in_db + 4.0 && far_tail_out_db <= -10.0,
+            "-26 dBFS far-field speech should lift cleanly (+>=4 dB, <=-10 dBFS), got {far_tail_in_db:.2} -> {far_tail_out_db:.2} dBFS"
+        );
+        assert!(
+            noisy_far_tail_db >= far_tail_in_db + 2.0,
+            "-26 dBFS far-field speech in -40 dBFS room should still lift cleanly (+>=2.0 dB), got {far_tail_in_db:.2} -> {noisy_far_tail_db:.2} dBFS"
+        );
+        assert!(
+            post_noise_db <= -33.0 && post_confirm_hits == 0,
+            "post-speech -40 dBFS pink room noise must stay <= -33 dBFS with 0 false VAD confirmations, got {post_noise_db:.2} dBFS (hits={post_confirm_hits})"
         );
     }
 }

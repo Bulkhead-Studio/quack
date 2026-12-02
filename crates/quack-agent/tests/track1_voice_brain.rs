@@ -63,6 +63,7 @@ fn prompt_suppresses_generic_en_wake_bias_for_multilingual_households_and_remove
     let mem = HouseholdMemory::open_in_memory().unwrap();
 
     let mut snap = PromptContextSnapshot {
+        room: None,
         local_time: "2026-12-02T09:00:00Z".into(),
         active_app: "clock".into(),
         clock_face: "minimal".into(),

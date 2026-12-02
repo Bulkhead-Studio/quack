@@ -123,6 +123,8 @@ pub struct RuntimeContext {
     pub prompts: Arc<PromptAssembler>,
     /// Runtime locale configuration (`[quack.locale]`).
     locale: std::sync::RwLock<LocaleConfig>,
+    /// Optional room name where this unit is placed (from `[quack] room`).
+    pub room: Option<String>,
     /// When true, `sounds.play` requires real media files on disk (never plays synthetic stubs).
     strict_disk_packs: AtomicBool,
     /// `turn_id` on which `conversation.end` was most recently invoked.
@@ -590,6 +592,7 @@ pub struct QuackRuntimeConfig {
     pub decisions: Option<Arc<crate::decisions::DecisionSelector>>,
     pub character_provider: Option<Arc<dyn CharacterKitProvider>>,
     pub unit_name: Option<String>,
+    pub room: Option<String>,
     pub allow_loopback_link_http: bool,
     pub system2_config: System2Config,
     pub canvas_dir: Option<PathBuf>,
@@ -623,6 +626,7 @@ impl QuackRuntimeConfig {
             decisions: None,
             character_provider: None,
             unit_name: None,
+            room: None,
             allow_loopback_link_http: false,
             system2_config: System2Config::default(),
             canvas_dir: None,
@@ -1006,6 +1010,12 @@ impl QuackRuntime {
             memory,
             prompts,
             locale: std::sync::RwLock::new(effective_locale),
+            room: cfg
+                .room
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
@@ -1389,6 +1399,7 @@ impl QuackRuntime {
             .filter(|h| !h.is_empty())
             .filter(|h| !(locale.follow_spoken_language && locale.spoken_languages.len() > 1 && h == "en"));
         let snap = PromptContextSnapshot {
+            room: self.ctx.room.clone(),
             local_time: Local::now().to_rfc3339(),
             active_app: settings.active_app,
             clock_face: settings.clock_face.as_str().to_string(),
