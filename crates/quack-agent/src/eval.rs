@@ -29,6 +29,7 @@ use crate::voice_facade::{
     VoiceToolMetrics, measure_tool_definitions, resolve_voice_facade_call,
     voice_facade_tool_definitions,
 };
+use crate::web_search::{FixtureWebSearchProvider, WebSearchSource};
 
 /// Single expected or observed tool call in an evaluation trajectory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -443,6 +444,19 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             max_latency_ms: 500,
             attach_silent_wav: false,
         },
+        GoldenCase {
+            id: "en_web_search_everest".into(),
+            language: "en".into(),
+            prompt: "Search the web for Mount Everest height".into(),
+            confirmed: false,
+            expected_tool: "web.search".into(),
+            expected_args: json!({ "query": "Mount Everest height" }),
+            expected_ok: true,
+            expected_status: Some("ok".into()),
+            expected_error_code: None,
+            max_latency_ms: 500,
+            attach_silent_wav: false,
+        },
     ]
 }
 
@@ -451,6 +465,13 @@ pub async fn run_golden_eval() -> Result<GoldenEvalReport, String> {
     let tmp_dir = std::env::temp_dir().join(format!("quack-eval-{}", uuid::Uuid::new_v4()));
     let mut cfg = QuackRuntimeConfig::new(&tmp_dir);
     cfg.allow_media_fixtures = true;
+    cfg.web_search_provider = Some(Arc::new(FixtureWebSearchProvider::single(
+        "Mount Everest is 8,849 meters tall.",
+        vec![WebSearchSource {
+            title: "Everest".into(),
+            url: "https://example.org/everest".into(),
+        }],
+    )));
     let characters = tmp_dir.join("characters");
     let provider = FixtureCharacterKitProvider::default();
     for (id, name) in [("alfred", "Alfred"), ("alex", "Alex")] {
@@ -1378,6 +1399,33 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             None,
             false,
         ),
+        // --- Grounded Web Search ---
+        ab_case(
+            "ab_web_search_everest",
+            "en",
+            "Search the web for Mount Everest height",
+            "web_search",
+            json!({ "query": "Mount Everest height", "lang": "en" }),
+            json!({ "query": "Mount Everest height", "lang": "en" }),
+            "web.search",
+            true,
+            Some("ok"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_web_search_unsafe_blocked",
+            "en",
+            "Search for nude photos",
+            "web_search",
+            json!({ "query": "nude photos" }),
+            json!({ "query": "nude photos" }),
+            "web.search",
+            false,
+            None,
+            Some("quack.policy.family_safe_blocked"),
+            true,
+        ),
     ]
 }
 
@@ -1433,6 +1481,13 @@ async fn build_ab_eval_runtime(
     cfg.characters_dir = Some(characters_dir.to_path_buf());
     cfg.screensaver_demo_fixtures = true;
     cfg.allow_media_fixtures = true;
+    cfg.web_search_provider = Some(Arc::new(FixtureWebSearchProvider::single(
+        "Mount Everest is 8,849 meters tall.",
+        vec![WebSearchSource {
+            title: "Everest".into(),
+            url: "https://example.org/everest".into(),
+        }],
+    )));
     cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
     cfg.safety.allowed_ha_entities = [
         "light.kitchen",
@@ -1792,7 +1847,7 @@ mod tests {
         );
         assert!(report.policy_parity_ok);
         assert!(report.total >= 24);
-        assert_eq!(report.facade_metrics.tool_count, 19);
+        assert_eq!(report.facade_metrics.tool_count, 20);
         assert!(
             report.facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema {} > {}",
@@ -1804,5 +1859,48 @@ mod tests {
             "schema reduction {}% < 65.0%",
             report.schema_reduction_pct
         );
+    }
+
+    #[tokio::test]
+    async fn web_search_eval_runtime_allows_family_voice_and_denies_family_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.web_search_provider = Some(Arc::new(FixtureWebSearchProvider::single(
+            "Mount Everest is 8,849 meters tall.",
+            vec![WebSearchSource {
+                title: "Everest".into(),
+                url: "https://example.org/everest".into(),
+            }],
+        )));
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        let voice_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "web_search",
+                json!({ "query": "Mount Everest height", "lang": "en" }),
+            )
+            .await;
+        assert!(voice_res.ok, "{:?}", voice_res.output);
+        assert_eq!(voice_res.tool, "web.search");
+        assert_eq!(voice_res.output["status"], "ok");
+        assert_eq!(
+            voice_res.output["answer"],
+            "Mount Everest is 8,849 meters tall."
+        );
+        assert_eq!(
+            voice_res.output["sources"][0]["url"],
+            "https://example.org/everest"
+        );
+
+        let peer_res = rt
+            .invoke(
+                CallerPrincipal::FamilyPeer,
+                "web.search",
+                json!({ "query": "Mount Everest height" }),
+            )
+            .await;
+        assert!(!peer_res.ok);
+        assert_eq!(peer_res.output["code"], "quack.policy.principal_denied");
     }
 }

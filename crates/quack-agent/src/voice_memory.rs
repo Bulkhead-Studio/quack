@@ -1360,7 +1360,7 @@ tokio::task_local! {
 
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition::new("memory")
-        .with_description("Quiet opt-in memory: only call when asked. plays/variety for room history; personal notes need phone approval. Pass subject keywords in terms; Hebrew summary_he + exact user evidence on writes; remove_play uses source from plays.")
+        .with_description("Only call when asked. plays/variety=room; personal needs phone approval. Subject keywords in terms; Hebrew summary_he+evidence on writes; remove_play uses plays source.")
         .with_parameters(json!({"type":"object","required":["action"],"properties":{
             "action":{"type":"string","enum":["plays","remove_play","variety","recent","search","favorites","save","correct","forget"]},
             "shared":{"type":"boolean"},"terms":{"type":"array","items":{"type":"string"}},
@@ -1370,7 +1370,7 @@ pub(crate) fn definition() -> ToolDefinition {
 
 pub(crate) fn room_definition() -> ToolDefinition {
     ToolDefinition::new("memory")
-        .with_description("Shared room listening history only (personal notes are off): plays for songs played, variety to avoid repeats.")
+        .with_description("Room listening history only (personal notes off): plays=recent songs, variety=avoid repeats.")
         .with_parameters(json!({"type":"object","required":["action"],"properties":{
             "action":{"type":"string","enum":["plays","variety"]},
             "terms":{"type":"array","items":{"type":"string"}},

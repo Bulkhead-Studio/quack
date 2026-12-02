@@ -1415,6 +1415,22 @@ mod tests {
             &[outcome("timer.set", true)],
             &home_cache
         ));
+
+        // web.search -> KeepBoundedFollowUp and never chime-only ack.
+        assert_eq!(
+            classify_turn_closure(&[outcome("web.search", true)]),
+            TurnClosurePolicy::KeepBoundedFollowUp
+        );
+        assert!(!should_chime_only_ack(
+            "Living Room",
+            &[outcome("web.search", true)],
+            &home_cache
+        ));
+        assert!(!should_chime_only_ack(
+            "",
+            &[outcome("web.search", true)],
+            &home_cache
+        ));
     }
 
     #[test]

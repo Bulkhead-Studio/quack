@@ -143,6 +143,7 @@ pub fn is_allowed_for_family_voice(tool_name: &str) -> bool {
             | "weather.get"
             | "weather.show"
             | "weather.set_location"
+            | "web.search"
             | "home.list"
             | "home.get"
             | "home.set"
@@ -771,6 +772,7 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                 | "character.create"
                 | "canvas.show"
                 | "canvas.save"
+                | "web.search"
         ) {
             if let Err(category) = check_family_safe_args(&clean_args) {
                 self.traces.record_policy_denial();
@@ -1313,5 +1315,59 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(ok, BeforeToolCallResult::Continue(_)));
+    }
+
+    #[tokio::test]
+    async fn web_search_policy_allows_interactive_principals_denies_peer_and_enforces_family_safety() {
+        assert!(is_allowed_for_family_voice("web.search"));
+
+        let safety = Arc::new(Mutex::new(SafetyConfig::default()));
+        let traces = Arc::new(TraceStore::default());
+        let mgr = build_policy_manager(safety, traces);
+        let tool: Arc<dyn Tool> = Arc::new(DummyPolicyTool("web.search"));
+        let safe_args = json!({ "query": "how tall is Mount Everest", "lang": "en" });
+
+        for allowed in [
+            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::TouchUi,
+            CallerPrincipal::MaintainerCli,
+            CallerPrincipal::ExternalMcp,
+        ] {
+            let ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+                allowed,
+                "web.search",
+                safe_args.clone(),
+            ));
+            let res = mgr
+                .run_before_tool_call(tool.clone(), safe_args.clone(), ctx)
+                .await
+                .unwrap();
+            assert!(matches!(res, BeforeToolCallResult::Continue(_)));
+        }
+
+        let peer_ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+            CallerPrincipal::FamilyPeer,
+            "web.search",
+            safe_args.clone(),
+        ));
+        let peer_err = mgr
+            .run_before_tool_call(tool.clone(), safe_args, peer_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(peer_err.category, ErrorCategory::Forbidden);
+        assert_eq!(peer_err.code, "quack.policy.principal_denied");
+
+        let unsafe_args = json!({ "query": "nude portrait" });
+        let unsafe_ctx: Arc<dyn CallbackContext> = Arc::new(QuackToolContext::new(
+            CallerPrincipal::FamilyVoice,
+            "web.search",
+            unsafe_args.clone(),
+        ));
+        let unsafe_err = mgr
+            .run_before_tool_call(tool, unsafe_args, unsafe_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(unsafe_err.category, ErrorCategory::Forbidden);
+        assert_eq!(unsafe_err.code, "quack.policy.family_safe_blocked");
     }
 }

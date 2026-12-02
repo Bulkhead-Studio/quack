@@ -49,6 +49,7 @@ pub mod voice_facade;
 pub mod voice_inbox;
 pub mod voice_memory;
 pub mod weather;
+pub mod web_search;
 pub mod youtube;
 
 pub use asr_filter::{AsrFilterOutcome, classify_input_transcript, sanitize_input_transcript};
@@ -147,6 +148,12 @@ pub use weather::{
     WeatherSourceConfig, fetch_weather_for_place, geocode_place, parse_geojs_location,
     parse_ha_config_location, parse_open_meteo_geocoding_json, parse_open_meteo_json,
     wmo_code_to_condition,
+};
+pub use web_search::{
+    DEFAULT_WEB_SEARCH_MODEL, DEFAULT_WEB_SEARCH_TIMEOUT_SECS, FixtureWebSearchProvider,
+    GeminiGroundedSearchProvider, MAX_WEB_SEARCH_BODY_BYTES, UnconfiguredWebSearchProvider,
+    WEB_SEARCH_MODEL_ENV, WebSearchConfig, WebSearchProvider, WebSearchResult, WebSearchService,
+    WebSearchSource,
 };
 pub use youtube::{
     FixtureYouTubeProvider, HttpInvidiousProvider, YOUTUBE_DEVICE_SCOPES, YOUTUBE_TV_URL,

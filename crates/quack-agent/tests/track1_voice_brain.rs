@@ -85,6 +85,7 @@ fn prompt_suppresses_generic_en_wake_bias_for_multilingual_households_and_remove
         },
         wake_language_hint: Some("en".into()),
         voice_memory_mode: None,
+        web_search_enabled: false,
     };
 
     let en_wake_prompt = assembler.assemble(&snap, &mem, None);

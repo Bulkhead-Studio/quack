@@ -2338,10 +2338,11 @@ mod tests {
         )
         .unwrap();
 
-        // 0. Stock unconfigured runtime hides `home_control`, `youtube`, and `music` (16 tools)
-        //    and fails YouTube/music requests honestly without returning fake fixtures.
+        // 0. Stock unconfigured runtime hides `home_control`, `youtube`, `music`, and `web_search`
+        //    (16 tools) and fails YouTube/music requests honestly without returning fake fixtures.
         let mut unconfigured_cfg = QuackRuntimeConfig::new(dir.path().join("unconfigured"));
         unconfigured_cfg.characters_dir = Some(chars_dir.clone());
+        unconfigured_cfg.web_search.enabled = false;
         let rt_unconfigured = QuackRuntime::new(unconfigured_cfg).unwrap();
         let unconf_defs = voice_tool_definitions(&rt_unconfigured);
         let unconf_names: Vec<&str> = unconf_defs.iter().map(|d| d.name.as_str()).collect();
@@ -2349,6 +2350,7 @@ mod tests {
         assert!(!unconf_names.contains(&"home_control"));
         assert!(!unconf_names.contains(&"youtube"));
         assert!(!unconf_names.contains(&"music"));
+        assert!(!unconf_names.contains(&"web_search"));
         assert!(unconf_names.contains(&"media_stop"));
         let unconf_ys = rt_unconfigured
             .invoke(
@@ -2365,6 +2367,7 @@ mod tests {
         let mut cfg = QuackRuntimeConfig::new(dir.path().join("no_ha"));
         cfg.characters_dir = Some(chars_dir.clone());
         cfg.allow_media_fixtures = true;
+        cfg.web_search.enabled = false;
         let rt_no_ha = QuackRuntime::new(cfg).unwrap();
         let facade_defs = voice_tool_definitions(&rt_no_ha);
         let facade_metrics = crate::voice_facade::measure_tool_definitions(&facade_defs);
@@ -2518,10 +2521,11 @@ mod tests {
         assert_eq!(ph.output["matched_album"], "Landscapes");
         assert_eq!(ph.output["slide"]["primary"]["album_id"], "demo-landscapes");
 
-        // 2. With HA configured: facade exposes 20 tools including `home_control` & `family`,
-        //    and granular generator exposes `home_set`, while `agent_turn` stays omitted.
+        // 2. With HA configured (web_search still off): facade exposes 19 tools including `home_control`
+        //    & `family`, and granular generator exposes `home_set`, while `agent_turn` stays omitted.
         let mut cfg_ha = QuackRuntimeConfig::new(dir.path().join("with_ha"));
         cfg_ha.allow_media_fixtures = true;
+        cfg_ha.web_search.enabled = false;
         cfg_ha.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
         let ha_facade_defs = voice_tool_definitions(&rt_ha);
@@ -2535,7 +2539,28 @@ mod tests {
         );
         let ha_facade_names: Vec<&str> = ha_facade_defs.iter().map(|d| d.name.as_str()).collect();
         assert!(ha_facade_names.contains(&"home_control"));
+        assert!(!ha_facade_names.contains(&"web_search"));
         assert!(!ha_facade_names.contains(&"agent_turn"));
+
+        // 3. When web_search is configured, facade exposes `web_search` (20 tools) under budget.
+        let mut cfg_ws = QuackRuntimeConfig::new(dir.path().join("with_ha_ws"));
+        cfg_ws.allow_media_fixtures = true;
+        cfg_ws.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+        cfg_ws.web_search_provider = Some(Arc::new(crate::web_search::FixtureWebSearchProvider::single(
+            "Mount Everest is 8,849 meters tall.",
+            vec![],
+        )));
+        let rt_ws = QuackRuntime::new(cfg_ws).unwrap();
+        let ws_facade_defs = voice_tool_definitions(&rt_ws);
+        let ws_facade_metrics = crate::voice_facade::measure_tool_definitions(&ws_facade_defs);
+        assert_eq!(ws_facade_metrics.tool_count, 20);
+        assert!(ws_facade_defs.iter().any(|d| d.name == "web_search"));
+        assert!(
+            ws_facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
+            "HA+web_search facade schema too large: {} > {}",
+            ws_facade_metrics.schema_bytes,
+            crate::voice_facade::MAX_FACADE_SCHEMA_BYTES
+        );
 
         let ha_granular_names: Vec<String> = granular_voice_tool_definitions(&rt_ha)
             .into_iter()
@@ -2597,6 +2622,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut cfg = QuackRuntimeConfig::new(dir.path().join("schema_check"));
         cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
+        cfg.allow_media_fixtures = true;
+        cfg.web_search_provider = Some(Arc::new(crate::web_search::FixtureWebSearchProvider::single(
+            "Everest is 8,849 meters tall.",
+            vec![],
+        )));
         let rt = QuackRuntime::new(cfg).unwrap();
         for defs in [
             voice_tool_definitions(&rt),

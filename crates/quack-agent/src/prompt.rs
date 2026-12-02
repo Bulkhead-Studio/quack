@@ -618,6 +618,9 @@ pub struct PromptContextSnapshot {
     /// Active opt-in voice memory mode (`"room"` or `"personal"`), or `None` when off.
     #[serde(default)]
     pub voice_memory_mode: Option<String>,
+    /// True when grounded web search (`web_search`) is configured and available to voice.
+    #[serde(default)]
+    pub web_search_enabled: bool,
 }
 
 /// Loads editable prompt files from disk and assembles the runtime system prompt.
@@ -718,6 +721,9 @@ impl PromptAssembler {
         out.push_str(rules.trim());
         out.push_str("\n- Use device_control(action=volume) for this speaker in any language or mixed-language request. Bare levels 1..10 are tenths; use mode=percent for explicit percentages. For up/down use count only for a specified number of steps. If the target or change is unclear, ask before acting. Report the returned state.");
         out.push_str("\n- Focus modes are Off, Do Not Disturb (quiet), and Sleep (quiet with a dim, still clock). Use `focus_get` to check Focus or `focus_set` to change it. Use `sleep` for bedtime or night mode.");
+        if snapshot.web_search_enabled {
+            out.push_str("\n- When asked for current facts, live news, scores, prices, or general world knowledge outside device/home tools, call `web_search(query=..., lang=...)` and answer concisely in 1-3 plain spoken sentences without reading URLs or markdown aloud. For time/date call `clock_now`; for weather call `weather`.");
+        }
         match snapshot.voice_memory_mode.as_deref() {
             Some("room") => {
                 out.push_str("\n- Voice memory is in Room-only mode: shared room playback history IS ON (call `memory(action=\"plays\")` when asked what songs were played, and `memory(action=\"variety\")` to avoid repeats), while personal notes and favorites are OFF. Ignore `memory` on ordinary requests. Wait for tool results before confirming. Only if asked to save, remember, or read personal notes/preferences, never claim you saved them—reply in one short sentence that personal memory is turned off.");
@@ -852,6 +858,7 @@ mod tests {
             locale: LocaleConfig::default(),
             wake_language_hint: None,
             voice_memory_mode: None,
+            web_search_enabled: false,
         };
         assert!(!assembler.assemble(&snap, &mem, None).contains("# Household Memory"));
         let prompt = assembler.assemble(&snap, &mem, Some("duck"));
@@ -938,6 +945,7 @@ mod tests {
             locale: LocaleConfig::default(),
             wake_language_hint: None,
             voice_memory_mode: None,
+            web_search_enabled: false,
         };
 
         assert!(!assembler.assemble(&base, &mem, None).contains("- room:"));
@@ -1081,6 +1089,7 @@ mod tests {
             locale: LocaleConfig::default(),
             wake_language_hint: None,
             voice_memory_mode: None,
+            web_search_enabled: false,
         };
         let assembled = assembler.assemble(&snap, &mem, None);
         assert!(
@@ -1122,6 +1131,7 @@ mod tests {
             locale: LocaleConfig::default(),
             wake_language_hint: None,
             voice_memory_mode: None,
+            web_search_enabled: false,
         };
         let prompt = assembler.assemble(&snap, &mem, None);
         assert!(prompt.contains("# Local Sounds Packs"));
@@ -1129,5 +1139,39 @@ mod tests {
         assert!(prompt.contains("do not pre-filter against a fixed list"));
         assert!(!prompt.contains("pack-slug-000"));
         assert!(!prompt.contains("pack-slug-284"));
+    }
+
+    #[test]
+    fn web_search_grounding_guidance_is_injected_only_when_enabled() {
+        let dir = tempdir().unwrap();
+        let assembler = PromptAssembler::new(dir.path());
+        assembler.ensure_default_files().unwrap();
+        let mem = HouseholdMemory::open_in_memory().unwrap();
+        let mut snap = PromptContextSnapshot {
+            room: None,
+            local_time: "2026-12-02 18:00".into(),
+            active_app: "clock".into(),
+            clock_face: "minimal".into(),
+            focus_mode: FocusMode::Off,
+            muted: false,
+            active_sound: None,
+            active_timers: vec![],
+            background_jobs: vec![],
+            calendar_next: None,
+            sounds_packs: vec![],
+            home_entities: vec![],
+            photos_summary: None,
+            family_summary: None,
+            active_canvas: None,
+            locale: LocaleConfig::default(),
+            wake_language_hint: None,
+            voice_memory_mode: None,
+            web_search_enabled: false,
+        };
+        assert!(!assembler.assemble(&snap, &mem, None).contains("web_search(query="));
+        snap.web_search_enabled = true;
+        let enabled_prompt = assembler.assemble(&snap, &mem, None);
+        assert!(enabled_prompt.contains("web_search(query="));
+        assert!(enabled_prompt.contains("clock_now"));
     }
 }

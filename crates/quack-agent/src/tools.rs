@@ -61,6 +61,10 @@ use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
 use crate::voice_facade::{REQUEST_RESTART_TOOL, resolve_voice_facade_call};
 use crate::voice_inbox::VoiceInbox;
 use crate::weather::{WeatherConfig, WeatherService};
+use crate::web_search::{
+    GeminiGroundedSearchProvider, UnconfiguredWebSearchProvider, WebSearchConfig,
+    WebSearchProvider, WebSearchService,
+};
 
 /// Max age of the cached Home entity listing reused by [`QuackRuntime::prompt_preview`].
 pub const HOME_PROMPT_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -108,6 +112,7 @@ pub struct RuntimeContext {
     pub family_link: Arc<FamilyLinkService>,
     pub events: Arc<QuackEventBus>,
     pub weather: Arc<WeatherService>,
+    pub web_search: Arc<WebSearchService>,
     pub cameras: Arc<Mutex<crate::cameras::CamerasState>>,
     pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
     speaker_volume: std::sync::RwLock<Option<Arc<SpeakerVolumeHandler>>>,
@@ -597,6 +602,8 @@ pub struct QuackRuntimeConfig {
     pub system2_config: System2Config,
     pub canvas_dir: Option<PathBuf>,
     pub weather: WeatherConfig,
+    pub web_search: WebSearchConfig,
+    pub web_search_provider: Option<Arc<dyn WebSearchProvider>>,
     pub(crate) voice_memory_helper: Option<PathBuf>,
 }
 
@@ -631,6 +638,8 @@ impl QuackRuntimeConfig {
             system2_config: System2Config::default(),
             canvas_dir: None,
             weather: WeatherConfig::default(),
+            web_search: WebSearchConfig::default(),
+            web_search_provider: None,
             voice_memory_helper: None,
         }
     }
@@ -801,7 +810,7 @@ impl QuackRuntime {
         } else {
             cfg_locale
         };
-        let timers = Arc::new(TimerStore::default());
+        let timers = Arc::new(TimerStore::open(&cfg.data_dir));
         let packs_root = cfg
             .packs_dir
             .clone()
@@ -925,6 +934,14 @@ impl QuackRuntime {
         ));
         let events = Arc::new(QuackEventBus::new());
         let weather = Arc::new(WeatherService::new(cfg.weather));
+        let web_search_provider: Arc<dyn WebSearchProvider> = match cfg.web_search_provider {
+            Some(provider) => provider,
+            None if cfg.web_search.enabled => {
+                Arc::new(GeminiGroundedSearchProvider::new(cfg.web_search, &cfg.data_dir)?)
+            }
+            None => Arc::new(UnconfiguredWebSearchProvider),
+        };
+        let web_search = Arc::new(WebSearchService::new(web_search_provider));
 
         let mut initial_cameras = cfg.cameras;
         for cam in cfg.cameras_config.static_descriptors() {
@@ -998,6 +1015,7 @@ impl QuackRuntime {
             family_link,
             events,
             weather,
+            web_search,
             cameras: Arc::new(Mutex::new(cameras_state)),
             camera_aggregator: Arc::clone(&camera_aggregator),
             wake_backend: std::sync::RwLock::new(None),
@@ -1070,6 +1088,10 @@ impl QuackRuntime {
         self.ctx.music.is_voice_configured()
     }
 
+    pub fn web_search_configured(&self) -> bool {
+        self.ctx.web_search.is_configured()
+    }
+
     /// List all registered `adk_core::Tool` definitions (optionally filtered for a principal).
     pub fn list_tools(&self, principal: CallerPrincipal) -> Vec<Arc<dyn Tool>> {
         if principal == CallerPrincipal::FamilyPeer {
@@ -1138,6 +1160,10 @@ impl QuackRuntime {
                 let act = tool.strip_prefix("jobs.").map(str::to_owned);
                 let st = if result.ok { Some("ok".into()) } else { Some("error".into()) };
                 (act, st)
+            }
+            Some("web.search") => {
+                let st = if result.ok { Some("ok".into()) } else { Some("error".into()) };
+                (Some("search".into()), st)
             }
             Some("memory" | "family") | None => (None, None),
             Some(_) => {
@@ -1417,6 +1443,7 @@ impl QuackRuntime {
             locale,
             wake_language_hint: effective_wake_hint,
             voice_memory_mode,
+            web_search_enabled: self.web_search_configured(),
         };
         self.ctx
             .prompts
@@ -2764,6 +2791,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                     Ok(pres) => {
                                         let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
                                         let _ = c.youtube.stop();
+                                        let _ = c.music.stop_local();
                                         let _ = c.settings.set_active_app("sounds");
                                         return Ok(json!({
                                             "status": "playing",
@@ -2807,6 +2835,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         )
                                     {
                                         let _ = c.youtube.stop();
+                                        let _ = c.music.stop_local();
                                         let _ = c.settings.set_active_app("sounds");
                                         return Ok(json!({
                                             "status": "playing",
@@ -2876,6 +2905,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             strict_disk,
                         ) {
                             let _ = c.youtube.stop();
+                            let _ = c.music.stop_local();
                             let _ = c.settings.set_active_app("sounds");
                             return Ok(json!({
                                 "status": "playing",
@@ -3338,6 +3368,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let presentation_id = c.sessions.begin_presentation();
                     let pres = c.sounds.replay(presentation_id).map_err(tool_err)?;
+                    let _ = c.youtube.stop();
+                    let _ = c.music.stop_local();
                     Ok(json!({
                         "status": "replaying",
                         "presentation": pres,
@@ -3375,6 +3407,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .sounds
                         .different_with_options(presentation_id, force_new, &lang)
                         .map_err(tool_err)?;
+                    let _ = c.youtube.stop();
+                    let _ = c.music.stop_local();
                     let create_job = if needs_create {
                         let pack_meta = c.sounds.get_pack(&pres.pack_id);
                         let qualifier = pack_meta.as_ref().and_then(|p| p.qualifier.as_deref());
@@ -4148,10 +4182,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                         Err(err) => return Err(tool_err(err.to_string())),
                     };
-                    // Single-mixer handoff: stop active Sounds and YouTube video once playback starts.
+                    // Single-mixer handoff: stop active Sounds; hand off YouTube TV when YouTube Music uses youtube_wpe.
                     let _ = c.sounds.stop();
-                    let _ = c.youtube.stop();
-                    let _ = c.settings.set_active_app("airplay");
+                    if dispatch.mode == "youtube_wpe" && !track.track_id.trim().is_empty() {
+                        let _ = c.youtube.play(Some(&track.track_id), None).await;
+                        let _ = c.settings.set_active_app("youtube");
+                    } else {
+                        let _ = c.youtube.stop();
+                        let _ = c.settings.set_active_app("airplay");
+                    }
                     Ok(json!({
                         "track": track,
                         "dispatch": dispatch,
@@ -6590,6 +6629,59 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "required": ["action"]
         })));
     }
+
+    // web.search (Gemini Google Search grounding)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "web.search",
+            "Search the web for current facts, news, scores, or live world knowledge.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("web.search requires query"))?;
+                    let lang = args
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty());
+                    let res = c
+                        .web_search
+                        .search(query, lang.as_deref())
+                        .await
+                        .map_err(tool_err)?;
+                    Ok(json!({
+                        "status": "ok",
+                        "query": res.query,
+                        "answer": res.answer,
+                        "sources": res.sources,
+                        "model": res.model,
+                    }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query."
+                },
+                "lang": {
+                    "type": "string",
+                    "description": "Optional ISO-639-1 language tag."
+                }
+            },
+            "required": ["query"]
+        })));
+    }
 }
 
 fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
@@ -7281,6 +7373,26 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         return Some(("home.scene".into(), json!({ "scene_id": "scene.movie_night" })));
     }
 
+    let trimmed_text = text.trim();
+    for prefix in [
+        "search the web for ",
+        "search web for ",
+        "web search ",
+        "look up ",
+        "חפש באינטרנט ",
+        "найди в интернете ",
+    ] {
+        let prefix_chars = prefix.chars().count();
+        let head: String = trimmed_text.chars().take(prefix_chars).collect();
+        if head.to_lowercase() == prefix {
+            let rest: String = trimmed_text.chars().skip(prefix_chars).collect();
+            let query = rest.trim();
+            if !query.is_empty() {
+                return Some(("web.search".into(), json!({ "query": query })));
+            }
+        }
+    }
+
     None
 }
 
@@ -7351,6 +7463,7 @@ fn summarize_tool_reply(tool: &str, res: &ToolInvocationResult, lang: &str) -> S
         ("home.set", "he") => "בוצע.".into(),
         ("home.set", "ru") => "Готово.".into(),
         ("home.set", _) => "Done.".into(),
+        ("web.search", _) => "Here is what I found.".into(),
         _ => "Done.".into(),
     }
 }
@@ -9480,5 +9593,226 @@ mod tests {
         let rt2 = QuackRuntime::new(cfg2).unwrap();
         assert_eq!(rt2.ctx.settings.get().locale, custom);
         assert_eq!(*rt2.ctx.locale.read().unwrap(), custom);
+    }
+
+    #[tokio::test]
+    async fn runtime_timer_survives_restart_and_fires_on_schedule() {
+        let dir = tempdir().unwrap();
+        let rt1 = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let created = rt1
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "timer.set",
+                json!({ "duration_secs": 90, "label": "Pasta" }),
+            )
+            .await;
+        assert!(created.ok, "{:?}", created.output);
+        let timer_id = created.output["timer"]["id"].as_str().unwrap().to_string();
+        let fires_at_str = created.output["timer"]["fires_at"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(timer_id, "timer-1");
+        drop(rt1);
+
+        // Reconstruct QuackRuntime on the same data_dir (simulating Restart Quack / reboot).
+        let rt2 = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let listed = rt2
+            .invoke(CallerPrincipal::FamilyVoice, "timer.list", json!({}))
+            .await;
+        assert!(listed.ok, "{:?}", listed.output);
+        let timers = listed.output["timers"].as_array().unwrap();
+        assert_eq!(timers.len(), 1);
+        assert_eq!(timers[0]["id"], "timer-1");
+        assert_eq!(timers[0]["label"], "Pasta");
+        assert_eq!(timers[0]["duration_secs"], 90);
+        assert_eq!(timers[0]["fires_at"], fires_at_str);
+
+        // Next timer continues monotonic sequence after restart.
+        let second = rt2
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "timer.set",
+                json!({ "duration_secs": 300, "label": "Bread" }),
+            )
+            .await;
+        assert!(second.ok, "{:?}", second.output);
+        assert_eq!(second.output["timer"]["id"], "timer-2");
+
+        // Firing time arrives -> Pasta timer drains cleanly on schedule while Bread remains active.
+        let fires_at = chrono::DateTime::parse_from_rfc3339(&fires_at_str)
+            .unwrap()
+            .with_timezone(&Utc);
+        let due = rt2.ctx.timers.take_due_at(fires_at);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "timer-1");
+        assert_eq!(due[0].label, "Pasta");
+        assert_eq!(rt2.ctx.timers.list().len(), 1);
+        assert_eq!(rt2.ctx.timers.list()[0].id, "timer-2");
+    }
+
+    #[tokio::test]
+    async fn web_search_tool_redacts_query_from_traces_and_sounds_stop_competing_media() {
+        use crate::web_search::{FixtureWebSearchProvider, WebSearchSource};
+
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.allow_media_fixtures = true;
+        cfg.web_search_provider = Some(Arc::new(FixtureWebSearchProvider::single(
+            "Everest is 8,849 meters tall.",
+            vec![WebSearchSource {
+                title: "Everest".into(),
+                url: "https://example.org/everest".into(),
+            }],
+        )));
+        let rt = QuackRuntime::new(cfg).unwrap();
+        assert!(rt.web_search_configured());
+
+        // 1. web.search executes cleanly and never leaks raw search queries into diagnostic traces.
+        let secret_query = "private household query phrase";
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "web.search",
+                json!({ "query": secret_query, "lang": "en" }),
+            )
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "ok");
+        assert_eq!(res.output["answer"], "Everest is 8,849 meters tall.");
+        assert_eq!(res.output["sources"][0]["url"], "https://example.org/everest");
+
+        let trace_entry = rt.voice_tool_trace(&res, 10);
+        assert_eq!(trace_entry.tool, "web.search");
+        assert_eq!(trace_entry.action_summary.as_deref(), Some("search"));
+        assert_eq!(trace_entry.status.as_deref(), Some("ok"));
+        let turn_res = rt
+            .invoke(
+                CallerPrincipal::MaintainerCli,
+                "agent.turn",
+                json!({ "text": format!("Search the web for {secret_query}") }),
+            )
+            .await;
+        assert!(turn_res.ok, "{:?}", turn_res.output);
+        let snap = serde_json::to_value(rt.ctx.traces.snapshot(4)).unwrap();
+        assert!(!snap.to_string().contains(secret_query));
+        assert!(!snap.to_string().contains("Everest is 8,849 meters tall."));
+
+        // 2. sounds.play, sounds.replay, and sounds.different stop competing YouTube/music playback.
+        let two_take_pack = SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![
+                crate::state::SoundTake {
+                    id: "bell-take-1".into(),
+                    path: "packs/bell/take1.ogg".into(),
+                    labels: BTreeMap::new(),
+                    duration_ms: 800,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                },
+                crate::state::SoundTake {
+                    id: "bell-take-2".into(),
+                    path: "packs/bell/take2.ogg".into(),
+                    labels: BTreeMap::new(),
+                    duration_ms: 900,
+                    generated: false,
+                    provenance: None,
+                    image_id: None,
+                },
+            ],
+            generated: false,
+            pinned: false,
+        };
+        rt.ctx.sounds.register_pack(two_take_pack);
+
+        let yt1 = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.play",
+                json!({ "query": "lullaby" }),
+            )
+            .await;
+        assert!(yt1.ok, "{:?}", yt1.output);
+        assert_eq!(
+            rt.ctx.youtube.playback_state().status,
+            crate::youtube::YouTubeStatus::Playing
+        );
+
+        let play_s = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "bell" }),
+            )
+            .await;
+        assert!(play_s.ok, "{:?}", play_s.output);
+        assert_eq!(
+            rt.ctx.youtube.playback_state().status,
+            crate::youtube::YouTubeStatus::Idle
+        );
+
+        let yt2 = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.play",
+                json!({ "query": "lullaby" }),
+            )
+            .await;
+        assert!(yt2.ok);
+        let rep = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.replay", json!({}))
+            .await;
+        assert!(rep.ok, "{:?}", rep.output);
+        assert_eq!(
+            rt.ctx.youtube.playback_state().status,
+            crate::youtube::YouTubeStatus::Idle
+        );
+
+        let yt3 = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.play",
+                json!({ "query": "lullaby" }),
+            )
+            .await;
+        assert!(yt3.ok);
+        let diff = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.different", json!({}))
+            .await;
+        assert!(diff.ok, "{:?}", diff.output);
+        assert_eq!(
+            rt.ctx.youtube.playback_state().status,
+            crate::youtube::YouTubeStatus::Idle
+        );
+
+        // Verify local music playback is also stopped by sounds.play/replay/different.
+        for (tool, args) in [
+            ("sounds.play", json!({ "subject": "bell" })),
+            ("sounds.replay", json!({})),
+            ("sounds.different", json!({})),
+        ] {
+            let m = rt
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "chill beats" }),
+                )
+                .await;
+            assert!(m.ok, "{:?}", m.output);
+            let s = rt.invoke(CallerPrincipal::FamilyVoice, tool, args).await;
+            assert!(s.ok, "{:?}", s.output);
+            assert!(
+                !rt.ctx.music.stop_local(),
+                "{tool} should have stopped local music playback"
+            );
+        }
     }
 }

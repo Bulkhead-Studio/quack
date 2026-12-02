@@ -53,6 +53,7 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "settings.json",
     "settings.toml",
     "timers.json",
+    "agent-timers.json",
     "alarms.json",
     "ha-setup.json",
     "ha-auth.json",

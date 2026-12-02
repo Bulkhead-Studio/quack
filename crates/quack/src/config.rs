@@ -155,6 +155,9 @@ pub struct QuackCfg {
     /// Declarative multi-source Weather providers (`[quack.weather]` + `[[quack.weather.sources]]`).
     #[serde(default)]
     pub weather: quack_agent::WeatherConfig,
+    /// Declarative Gemini grounded Web Search settings (`[quack.web_search]`).
+    #[serde(default)]
+    pub web_search: quack_agent::WebSearchConfig,
     /// Optional room / Home Assistant area name for this unit (`""` = local device volume/brightness/focus
     /// mutations still chime-only ack; non-empty also enables chime-only ack for same-room
     /// lights/switches/fans/media_players).
@@ -242,6 +245,7 @@ impl Default for QuackCfg {
             companion_bind: "0.0.0.0:8080".into(),
             companion_name: String::new(),
             weather: quack_agent::WeatherConfig::default(),
+            web_search: quack_agent::WebSearchConfig::default(),
             room: String::new(),
         }
     }
@@ -1654,5 +1658,32 @@ priority = 20
         );
         let (cfg, _) = load(Some(&p), false).unwrap();
         assert_eq!(cfg.quack.room, "Living Room");
+    }
+
+    #[test]
+    fn quack_web_search_config_defaults_and_parses_from_toml() {
+        let def = Config::default();
+        assert!(def.quack.web_search.enabled);
+        assert_eq!(
+            def.quack.web_search.model,
+            quack_agent::DEFAULT_WEB_SEARCH_MODEL
+        );
+        assert_eq!(def.quack.web_search.api_key_env, "GEMINI_API_KEY");
+        assert_eq!(
+            def.quack.web_search.timeout_secs,
+            quack_agent::DEFAULT_WEB_SEARCH_TIMEOUT_SECS
+        );
+        assert!(def.quack.web_search.base_url.is_none());
+        assert!(!def.quack.web_search.allow_loopback);
+
+        let d = tmp("quack-web-search");
+        let p = write(
+            &d,
+            "version = 1\n[quack.web_search]\nenabled = false\nmodel = \"gemini-3.8-flash\"\ntimeout_secs = 6\n",
+        );
+        let (cfg, _) = load(Some(&p), false).unwrap();
+        assert!(!cfg.quack.web_search.enabled);
+        assert_eq!(cfg.quack.web_search.model, "gemini-3.8-flash");
+        assert_eq!(cfg.quack.web_search.timeout_secs, 6);
     }
 }

@@ -196,6 +196,7 @@ pub fn classify_state_file(rel_path: &str) -> SyncScope {
                 | "voice-notebook.json"
                 | "voice-learning-consent"
                 | "timers.json"
+                | "agent-timers.json"
                 | "alarms.json"
                 | "linked-units.json"
                 | "settings.json"
@@ -3882,6 +3883,8 @@ mod tests {
             "speaker-profiles.json",
             "voice-notebook.json",
             "timers.json",
+            "agent-timers.json",
+            "state/agent-timers.json",
             "alarms.json",
             "linked-units.json",
             "settings.json",
@@ -4321,5 +4324,67 @@ mod tests {
         assert!(!packs_b.join("duck").exists());
 
         server.abort();
+    }
+
+    #[test]
+    fn agent_timers_backup_restores_on_same_device_and_preserves_local_on_new_room_unit() {
+        use crate::backup::{
+            BackupOptions, RestoreMode, RestoreOptions, ensure_recovery_key,
+            export_encrypted_backup, restore_encrypted_backup_with_options,
+        };
+        use crate::state::AGENT_TIMERS_FILENAME;
+
+        let src_dir = tempdir().unwrap();
+        let src_state = src_dir.path();
+        let src_timers = br#"{"next_id":2,"timers":[{"id":"timer-2","label":"Kitchen Tea","duration_secs":180,"created_at":"2026-12-02T10:00:00Z","fires_at":"2026-12-02T10:03:00Z"}]}"#;
+        fs::write(src_state.join(AGENT_TIMERS_FILENAME), src_timers).unwrap();
+
+        let key = ensure_recovery_key(src_state).unwrap();
+        let exported = export_encrypted_backup(
+            src_state,
+            &BackupOptions {
+                include_packs: false,
+                config_path: None,
+            },
+        )
+        .unwrap();
+
+        // SameDevice restores agent-timers.json cleanly.
+        let same_dir = tempdir().unwrap();
+        restore_encrypted_backup_with_options(
+            same_dir.path(),
+            &exported.bytes,
+            &key,
+            None,
+            &RestoreOptions {
+                mode: RestoreMode::SameDevice,
+                preserve_device_local: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(same_dir.path().join(AGENT_TIMERS_FILENAME)).unwrap(),
+            src_timers
+        );
+
+        // NewRoomUnit preserves target unit's local agent-timers.json.
+        let room_dir = tempdir().unwrap();
+        let dst_timers = br#"{"next_id":5,"timers":[{"id":"timer-5","label":"Bedroom Nap","duration_secs":600,"created_at":"2026-12-02T10:00:00Z","fires_at":"2026-12-02T10:10:00Z"}]}"#;
+        fs::write(room_dir.path().join(AGENT_TIMERS_FILENAME), dst_timers).unwrap();
+        restore_encrypted_backup_with_options(
+            room_dir.path(),
+            &exported.bytes,
+            &key,
+            None,
+            &RestoreOptions {
+                mode: RestoreMode::NewRoomUnit,
+                preserve_device_local: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(room_dir.path().join(AGENT_TIMERS_FILENAME)).unwrap(),
+            dst_timers
+        );
     }
 }

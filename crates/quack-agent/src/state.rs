@@ -1559,14 +1559,118 @@ impl LocalTimer {
     }
 }
 
+/// Filename inside `data_dir` for persisted agent/voice timers (distinct from `timers.json`).
+pub const AGENT_TIMERS_FILENAME: &str = "agent-timers.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedAgentTimers {
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    timers: Vec<LocalTimer>,
+}
+
+#[derive(Default)]
+struct TimerStoreInner {
+    timers: BTreeMap<String, LocalTimer>,
+    next_id: u64,
+}
+
+fn persist_timer_store(path: &Path, inner: &TimerStoreInner) -> Result<(), String> {
+    let payload = PersistedAgentTimers {
+        next_id: inner.next_id,
+        timers: inner.timers.values().cloned().collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("serialize agent timers: {e}"))?;
+    crate::backup::write_file_atomic_durable(path, &bytes, 0o600)
+        .map_err(|e| format!("persist agent timers: {e}"))
+}
+
 /// Local on-device timer store (works completely offline, zero HA/cloud required).
 #[derive(Default)]
 pub struct TimerStore {
-    timers: Mutex<BTreeMap<String, LocalTimer>>,
-    next_id: Mutex<u64>,
+    inner: Mutex<TimerStoreInner>,
+    storage_path: Option<PathBuf>,
 }
 
 impl TimerStore {
+    /// Open a persistent `TimerStore` backed by `<state_dir>/agent-timers.json`, pruning overdue timers.
+    pub fn open(state_dir: &Path) -> Self {
+        Self::open_at(state_dir, Utc::now())
+    }
+
+    /// Deterministic version of [`Self::open`] anchored at `now`.
+    pub fn open_at(state_dir: &Path, now: DateTime<Utc>) -> Self {
+        let storage_path = state_dir.join(AGENT_TIMERS_FILENAME);
+        let mut inner = TimerStoreInner::default();
+        let mut pruned_on_load = false;
+
+        match std::fs::symlink_metadata(&storage_path) {
+            Ok(meta) if meta.file_type().is_file() => match std::fs::read(&storage_path) {
+                Ok(bytes) => match serde_json::from_slice::<PersistedAgentTimers>(&bytes) {
+                    Ok(persisted) => {
+                        let max_suffix = persisted
+                            .timers
+                            .iter()
+                            .filter_map(|t| t.id.strip_prefix("timer-")?.parse::<u64>().ok())
+                            .max()
+                            .unwrap_or(0);
+                        inner.next_id = persisted.next_id.max(max_suffix);
+                        let raw_count = persisted.timers.len();
+                        for timer in persisted.timers {
+                            if !timer.id.trim().is_empty() && timer.fires_at > now {
+                                inner.timers.insert(timer.id.clone(), timer);
+                            }
+                        }
+                        pruned_on_load = inner.timers.len() < raw_count;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %storage_path.display(),
+                            error = %err,
+                            "unreadable agent-timers.json; starting with empty TimerStore"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        path = %storage_path.display(),
+                        error = %err,
+                        "failed reading agent-timers.json; starting with empty TimerStore"
+                    );
+                }
+            },
+            Ok(_) => {
+                tracing::warn!(
+                    path = %storage_path.display(),
+                    "ignoring non-regular agent-timers.json; starting with empty TimerStore"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %storage_path.display(),
+                    error = %err,
+                    "failed inspecting agent-timers.json; starting with empty TimerStore"
+                );
+            }
+        }
+
+        if pruned_on_load && let Err(err) = persist_timer_store(&storage_path, &inner) {
+            tracing::warn!(
+                path = %storage_path.display(),
+                error = %err,
+                "failed rewriting pruned agent-timers.json"
+            );
+        }
+
+        Self {
+            inner: Mutex::new(inner),
+            storage_path: Some(storage_path),
+        }
+    }
+
     pub fn set(&self, duration_secs: u64, label: Option<String>) -> Result<LocalTimer, String> {
         self.set_at(duration_secs, label, Utc::now())
     }
@@ -1593,25 +1697,33 @@ impl TimerStore {
         if duration_secs == 0 || duration_secs > 86_400 {
             return Err("duration_secs must be between 1 and 86400".into());
         }
-        let mut nid = self.next_id.lock().unwrap();
-        *nid += 1;
-        let id = format!("timer-{}", *nid);
+        let mut inner = self.inner.lock().unwrap();
+        let next_num = inner.next_id + 1;
+        let id = format!("timer-{next_num}");
         let fires_at = now + chrono::Duration::seconds(duration_secs as i64);
         let timer = LocalTimer {
             id: id.clone(),
             label: label
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("Timer {}", *nid)),
+                .unwrap_or_else(|| format!("Timer {next_num}")),
             duration_secs,
             created_at: now,
             fires_at,
         };
-        self.timers.lock().unwrap().insert(id, timer.clone());
+        inner.next_id = next_num;
+        inner.timers.insert(id.clone(), timer.clone());
+        if let Some(ref path) = self.storage_path
+            && let Err(err) = persist_timer_store(path, &inner)
+        {
+            inner.timers.remove(&id);
+            inner.next_id = next_num - 1;
+            return Err(err);
+        }
         Ok(timer)
     }
 
     pub fn list(&self) -> Vec<LocalTimer> {
-        self.timers.lock().unwrap().values().cloned().collect()
+        self.inner.lock().unwrap().timers.values().cloned().collect()
     }
 
     /// Drain all timers whose `fires_at <= Utc::now()`, ordered soonest-due first.
@@ -1621,19 +1733,32 @@ impl TimerStore {
 
     /// Drain all timers whose `fires_at <= now`, ordered soonest-due first.
     pub fn take_due_at(&self, now: DateTime<Utc>) -> Vec<LocalTimer> {
-        let mut map = self.timers.lock().unwrap();
-        let due_ids: Vec<String> = map
+        let mut inner = self.inner.lock().unwrap();
+        let due_ids: Vec<String> = inner
+            .timers
             .iter()
             .filter(|(_, t)| t.fires_at <= now)
             .map(|(id, _)| id.clone())
             .collect();
+        if due_ids.is_empty() {
+            return Vec::new();
+        }
         let mut due = Vec::with_capacity(due_ids.len());
         for id in due_ids {
-            if let Some(t) = map.remove(&id) {
+            if let Some(t) = inner.timers.remove(&id) {
                 due.push(t);
             }
         }
         due.sort_by_key(|t| t.fires_at);
+        if let Some(ref path) = self.storage_path
+            && let Err(err) = persist_timer_store(path, &inner)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed persisting agent timers after draining due entries"
+            );
+        }
         due
     }
 
@@ -1645,26 +1770,33 @@ impl TimerStore {
     /// Deterministic version of [`Self::in_final_seconds`].
     pub fn in_final_seconds_at(&self, now: DateTime<Utc>, window_secs: u64) -> bool {
         let max_ms = (window_secs as i64).saturating_mul(1_000);
-        self.timers.lock().unwrap().values().any(|t| {
+        self.inner.lock().unwrap().timers.values().any(|t| {
             let left_ms = t.fires_at.signed_duration_since(now).num_milliseconds();
             left_ms > 0 && left_ms <= max_ms
         })
     }
 
     pub fn cancel(&self, id_or_label: &str) -> Result<LocalTimer, String> {
-        let mut map = self.timers.lock().unwrap();
-        if let Some(t) = map.remove(id_or_label) {
-            return Ok(t);
+        let mut inner = self.inner.lock().unwrap();
+        let key = if inner.timers.contains_key(id_or_label) {
+            id_or_label.to_string()
+        } else {
+            let needle = id_or_label.trim().to_ascii_lowercase();
+            inner
+                .timers
+                .iter()
+                .find(|(_, t)| t.label.to_ascii_lowercase() == needle)
+                .map(|(k, _)| k.clone())
+                .ok_or_else(|| format!("timer '{id_or_label}' not found"))?
+        };
+        let removed = inner.timers.remove(&key).unwrap();
+        if let Some(ref path) = self.storage_path
+            && let Err(err) = persist_timer_store(path, &inner)
+        {
+            inner.timers.insert(key, removed);
+            return Err(err);
         }
-        let needle = id_or_label.trim().to_ascii_lowercase();
-        let found_key = map
-            .iter()
-            .find(|(_, t)| t.label.to_ascii_lowercase() == needle)
-            .map(|(k, _)| k.clone());
-        if let Some(k) = found_key {
-            return Ok(map.remove(&k).unwrap());
-        }
-        Err(format!("timer '{id_or_label}' not found"))
+        Ok(removed)
     }
 }
 
@@ -4468,6 +4600,69 @@ path = "take.wav"
         assert_eq!(due2.len(), 1);
         assert_eq!(due2[0].id, pasta.id);
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn timer_store_persists_atomically_prunes_overdue_and_preserves_monotonic_next_id() {
+        let dir = tempdir().unwrap();
+        let t0 = DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+        let store = TimerStore::open_at(dir.path(), t0);
+
+        let tea = store.set_at(10, Some("Tea".into()), t0).unwrap();
+        let pasta = store.set_at(120, Some("Pasta".into()), t0).unwrap();
+        let eggs = store.set_at(300, Some("Eggs".into()), t0).unwrap();
+        assert_eq!(tea.id, "timer-1");
+        assert_eq!(pasta.id, "timer-2");
+        assert_eq!(eggs.id, "timer-3");
+
+        let persisted_path = dir.path().join(AGENT_TIMERS_FILENAME);
+        assert!(persisted_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&persisted_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "agent-timers.json must be 0600");
+        }
+
+        // Cancel tea before reopen.
+        store.cancel(&tea.id).unwrap();
+        drop(store);
+
+        // Reopen at t0 + 5s: Pasta and Eggs survive with exact fires_at and label; next_id stays monotonic.
+        let reopened = TimerStore::open_at(dir.path(), t0 + chrono::Duration::seconds(5));
+        let listed = reopened.list();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, pasta.id);
+        assert_eq!(listed[0].label, "Pasta");
+        assert_eq!(listed[0].fires_at, pasta.fires_at);
+        assert_eq!(listed[1].id, eggs.id);
+        assert_eq!(listed[1].label, "Eggs");
+        assert_eq!(listed[1].fires_at, eggs.fires_at);
+
+        let bread = reopened.set_at(600, Some("Bread".into()), t0).unwrap();
+        assert_eq!(bread.id, "timer-4");
+        drop(reopened);
+
+        // Reopen at t0 + 125s: Pasta (fires_at = t0 + 120s) is overdue and pruned; Eggs & Bread survive.
+        let pruned_store = TimerStore::open_at(dir.path(), t0 + chrono::Duration::seconds(125));
+        let after_prune = pruned_store.list();
+        assert_eq!(after_prune.len(), 2);
+        assert_eq!(after_prune[0].id, eggs.id);
+        assert_eq!(after_prune[1].id, bread.id);
+
+        // Monotonic next_id persists even after pruning/draining.
+        let soup = pruned_store.set_at(900, Some("Soup".into()), t0).unwrap();
+        assert_eq!(soup.id, "timer-5");
+
+        // Draining due timers updates disk so reopening at a later time does not resurrect them.
+        let due = pruned_store.take_due_at(t0 + chrono::Duration::seconds(1_000));
+        assert_eq!(due.len(), 3);
+        drop(pruned_store);
+
+        let empty_reopen = TimerStore::open_at(dir.path(), t0 + chrono::Duration::seconds(1_005));
+        assert!(empty_reopen.list().is_empty());
+        let after_drain = empty_reopen.set_at(30, Some("Final".into()), t0).unwrap();
+        assert_eq!(after_drain.id, "timer-6");
     }
 
     #[test]

@@ -224,6 +224,14 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     rt_cfg.cameras_config = cfg.quack.cameras.clone();
     rt_cfg.music_config = cfg.quack.music.clone();
     rt_cfg.weather = cfg.quack.weather.clone();
+    let mut web_search = cfg.quack.web_search.clone();
+    if !cfg.quack.api_key_env.trim().is_empty()
+        && (web_search.api_key_env.trim().is_empty()
+            || web_search.api_key_env == quack_agent::WebSearchConfig::default().api_key_env)
+    {
+        web_search.api_key_env = cfg.quack.api_key_env.clone();
+    }
+    rt_cfg.web_search = web_search;
     rt_cfg.screensaver_config = cfg.quack.screensaver.clone();
     rt_cfg.screensaver_cache_dir = Some(cfg.state_dir().join("photos-cache"));
     let qa_fixtures_env = std::env::var_os("QUACK_QA_FIXTURES").is_some()
@@ -329,6 +337,8 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
         YouTubeService::unconfigured(viewer_backend, device_flow)?
     };
     rt_cfg.youtube_service = Some(Arc::new(yt));
+    rt_cfg.music_config.innertube_enabled =
+        cfg.web.enabled || viewer_backend != YouTubeViewerBackend::WpeTv;
 
     Ok(rt_cfg)
 }
@@ -404,18 +414,42 @@ mod tests {
         cfg_default.paths.state_dir = dir.path().join("state-default").display().to_string();
         let rt_default = build_runtime_config(&cfg_default, &chars_dir).unwrap();
         assert!(!rt_default.youtube_service.unwrap().is_configured());
+        assert!(!rt_default.music_config.innertube_enabled);
 
         let mut cfg_web = Config::default();
         cfg_web.paths.state_dir = dir.path().join("state-web").display().to_string();
         cfg_web.web.enabled = true;
         let rt_web = build_runtime_config(&cfg_web, &chars_dir).unwrap();
         assert!(rt_web.youtube_service.unwrap().is_configured());
+        assert!(rt_web.music_config.innertube_enabled);
 
         let mut cfg_mpv = Config::default();
         cfg_mpv.paths.state_dir = dir.path().join("state-mpv").display().to_string();
         cfg_mpv.quack.youtube_viewer = "mpv_ytdlp".into();
         let rt_mpv = build_runtime_config(&cfg_mpv, &chars_dir).unwrap();
         assert!(rt_mpv.youtube_service.unwrap().is_configured());
+        assert!(rt_mpv.music_config.innertube_enabled);
+    }
+
+    #[test]
+    fn build_runtime_config_wires_web_search_inheriting_api_key_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let chars_dir = dir.path().join("characters");
+        std::fs::create_dir_all(&chars_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().join("state-ws").display().to_string();
+        cfg.quack.api_key_env = "CUSTOM_GEMINI_API_KEY".into();
+        let rt_cfg = build_runtime_config(&cfg, &chars_dir).unwrap();
+        assert!(rt_cfg.web_search.enabled);
+        assert_eq!(rt_cfg.web_search.api_key_env, "CUSTOM_GEMINI_API_KEY");
+
+        let mut cfg_override = Config::default();
+        cfg_override.paths.state_dir = dir.path().join("state-ws-ovr").display().to_string();
+        cfg_override.quack.api_key_env = "CUSTOM_GEMINI_API_KEY".into();
+        cfg_override.quack.web_search.api_key_env = "SEARCH_ONLY_KEY".into();
+        let rt_ovr = build_runtime_config(&cfg_override, &chars_dir).unwrap();
+        assert_eq!(rt_ovr.web_search.api_key_env, "SEARCH_ONLY_KEY");
     }
 
     #[test]
