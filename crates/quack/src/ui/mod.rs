@@ -1109,7 +1109,14 @@ macro_rules! impl_screen {
                 ComponentHandle::run(self)
             }
             fn set_state(&self, s: &str) {
-                $m::CompanionWindow::set_state(self, s.into())
+                $m::CompanionWindow::set_state(self, s.into());
+                $m::CompanionWindow::set_dialog(self, "".into());
+                if s == "ringing" {
+                    $m::CompanionWindow::invoke_dismiss_transient_overlays(self);
+                    $m::CompanionWindow::set_voice_thread_open(self, false);
+                    $m::CompanionWindow::set_voice_keep_reading(self, false);
+                    $m::CompanionWindow::invoke_hide_clock_controls(self);
+                }
             }
             fn get_state(&self) -> String {
                 $m::CompanionWindow::get_state(self).into()

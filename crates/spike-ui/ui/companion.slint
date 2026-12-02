@@ -1454,7 +1454,7 @@ export component CompanionWindow inherits Window {
         root.control-open-notified = false;
     }
 
-    function dismiss-transient-overlays() {
+    public function dismiss-transient-overlays() {
         root.reset-gestures();
         root.dialog = "";
         root.control-open = false;
