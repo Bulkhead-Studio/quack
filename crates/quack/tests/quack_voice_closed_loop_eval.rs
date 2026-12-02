@@ -56,7 +56,7 @@ use quack_agent::tools::QuackRuntimeConfig;
 use quack_agent::voice::{
     DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE, VoiceConnectOptions, VoiceEvent,
     VoiceSession, VoiceSessionConfig, VoiceVadConfig, connect_voice_session,
-    voice_tool_definitions,
+    sanitize_output_transcript_delta, sanitize_transcript_text, voice_tool_definitions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -298,6 +298,201 @@ fn scale_pcm_from_level(samples: &[i16], cur_dbfs: f32, target_rms_dbfs: f32) ->
         .collect()
 }
 
+/// Scales speech to a loud close-talk RMS target (`-10 dBFS`) while applying a smooth tanh
+/// soft-knee envelope above 0.55 FS so the input enters clean (`<= -2.9 dBFS` peak, 0 clipped samples).
+fn scale_pcm_close_talk_peak_safe(samples: &[i16], target_rms_dbfs: f32) -> Vec<i16> {
+    let active_dbfs = active_speech_dbfs(samples, samples).unwrap_or(-120.0);
+    if active_dbfs <= -90.0 {
+        return samples.to_vec();
+    }
+    let gain = (10.0f32.powf((target_rms_dbfs - active_dbfs) / 20.0) * 1.15).clamp(0.05, 16.0);
+    samples
+        .iter()
+        .map(|&s| {
+            let x = (s as f32 / 32768.0) * gain;
+            let y = if x.abs() > 0.55 {
+                x.signum() * (0.55 + 0.16 * ((x.abs() - 0.55) / 0.35).tanh())
+            } else {
+                x
+            };
+            (y.clamp(-0.71, 0.71) * 32767.0).round() as i16
+        })
+        .collect()
+}
+
+fn clipped_sample_count(samples: &[i16]) -> usize {
+    samples.iter().filter(|&&s| s.unsigned_abs() >= 32_760).count()
+}
+
+fn trim_leading_and_trailing_silence(samples: &[i16], threshold_dbfs: f32) -> &[i16] {
+    let Some(first_active) = samples
+        .chunks(FRAME_SAMPLES)
+        .position(|c| rms_dbfs_i16(c) > threshold_dbfs)
+        .map(|i| i * FRAME_SAMPLES)
+    else {
+        return samples;
+    };
+    let last_active = samples
+        .chunks(FRAME_SAMPLES)
+        .enumerate()
+        .rev()
+        .find(|(_, c)| rms_dbfs_i16(c) > threshold_dbfs)
+        .map(|(i, _)| ((i + 1) * FRAME_SAMPLES).min(samples.len()))
+        .unwrap_or(samples.len());
+    &samples[first_active..last_active]
+}
+
+fn load_contiguous_speech_frames(start_ms: usize, count: usize) -> Vec<Vec<i16>> {
+    let path = repo_root().join("crates/quack/fixtures/e2e-okay-alfred-what-time.wav");
+    let samples = read_wav_16k_mono(&path).expect("read e2e speech fixture");
+    let start_idx = (start_ms * CAPTURE_RATE as usize) / 1000;
+    let end_idx = (start_idx + count * FRAME_SAMPLES).min(samples.len());
+    let frames: Vec<Vec<i16>> = samples[start_idx..end_idx]
+        .chunks_exact(FRAME_SAMPLES)
+        .map(|c| c.to_vec())
+        .collect();
+    assert_eq!(
+        frames.len(),
+        count,
+        "fixture WAV did not yield {count} frames starting at {start_ms} ms"
+    );
+    frames
+}
+
+/// Deterministic continuous kitchen ambient noise generator (pink range-hood fan + 60/120 Hz hum
+/// + optional impulsive ceramic/cutlery clinks) calibrated empirically to `target_dbfs`.
+struct KitchenNoise {
+    state: u64,
+    b0: f32,
+    b1: f32,
+    sample_idx: u64,
+    scale: f32,
+    hum_scale: f32,
+    with_clinks: bool,
+    clink_phase: Option<(usize, f32, f32, f32)>,
+}
+
+impl KitchenNoise {
+    fn new(target_dbfs: f32, with_clinks: bool) -> Self {
+        let mut probe = Self {
+            state: 0x2026_1202_cafe_babe,
+            b0: 0.0,
+            b1: 0.0,
+            sample_idx: 0,
+            scale: 1.0,
+            hum_scale: 0.12,
+            with_clinks: false,
+            clink_phase: None,
+        };
+        let cal = probe.next_raw_f32(CAPTURE_RATE as usize);
+        let cur_rms = (cal.iter().map(|&x| x * x).sum::<f32>() / cal.len().max(1) as f32).sqrt();
+        let target_rms = 10.0f32.powf(target_dbfs / 20.0);
+        let gain = if cur_rms > 1e-6 { target_rms / cur_rms } else { 1.0 };
+        Self {
+            state: 0x2026_1202_cafe_babe,
+            b0: 0.0,
+            b1: 0.0,
+            sample_idx: 0,
+            scale: gain,
+            hum_scale: 0.12 * gain,
+            with_clinks,
+            clink_phase: None,
+        }
+    }
+
+    fn next_uniform(&mut self) -> f32 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        ((self.state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / (1u64 << 24) as f32)
+            * 2.0
+            - 1.0
+    }
+
+    fn next_raw_f32(&mut self, len: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let w = self.next_uniform();
+            self.b0 = 0.96 * self.b0 + 0.04 * w;
+            self.b1 = 0.78 * self.b1 + 0.22 * w;
+            let idx = self.sample_idx;
+            let t = idx as f32 / CAPTURE_RATE as f32;
+            self.sample_idx += 1;
+            let hum = self.hum_scale
+                * (0.65 * (std::f32::consts::TAU * 60.0 * t).sin()
+                    + 0.35 * (std::f32::consts::TAU * 120.0 * t).sin());
+            let mut y = (0.55 * self.b0 + 0.35 * self.b1 + 0.10 * w) * self.scale + hum;
+
+            if self.with_clinks {
+                if self.clink_phase.is_none() && idx > 4_000 && idx % 14_400 == 0 {
+                    let freq = 2_100.0 + ((idx / 14_400) % 5) as f32 * 380.0;
+                    self.clink_phase = Some((0, freq, 0.035, 0.16));
+                }
+                if let Some((j, freq, decay_s, amp)) = self.clink_phase {
+                    let dt = j as f32 / CAPTURE_RATE as f32;
+                    let env = (-dt / decay_s).exp();
+                    let tone = (std::f32::consts::TAU * freq * dt).sin()
+                        + 0.45 * (std::f32::consts::TAU * freq * 1.47 * dt).sin()
+                        + 0.25 * (std::f32::consts::TAU * freq * 2.13 * dt).sin();
+                    y += amp * env * tone;
+                    if j + 1 >= (decay_s * 5.0 * CAPTURE_RATE as f32) as usize {
+                        self.clink_phase = None;
+                    } else {
+                        self.clink_phase = Some((j + 1, freq, decay_s, amp));
+                    }
+                }
+            }
+            out.push(y.clamp(-0.95, 0.95));
+        }
+        out
+    }
+
+    fn next_frame(&mut self, len: usize) -> Vec<i16> {
+        self.next_raw_f32(len)
+            .into_iter()
+            .map(|y| (y * 32767.0).round() as i16)
+            .collect()
+    }
+}
+
+fn has_spanish_or_portuguese_hallucination(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            'ñ' | 'Ñ' | '¿' | '¡' | 'ã' | 'Ã' | 'õ' | 'Õ' | 'ç' | 'Ç'
+                | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú'
+        )
+    }) {
+        return true;
+    }
+    let words: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "sí" | "claro"
+                | "gracias"
+                | "obrigado"
+                | "obrigada"
+                | "buenos"
+                | "hola"
+                | "perdón"
+                | "não"
+                | "olá"
+                | "entendido"
+                | "español"
+                | "português"
+        )
+    })
+}
+
 #[test]
 fn barge_in_calibration_ignores_silence_padding() {
     let speech = vec![3200_i16; FRAME_SAMPLES];
@@ -379,11 +574,14 @@ struct SessionMonitor {
     sound_active: AtomicBool,
     pcm_bytes_total: AtomicUsize,
     pcm_bytes_during_sound: AtomicUsize,
+    record_uplink_pcm: AtomicBool,
+    uplink_pcm: Mutex<Vec<i16>>,
     interrupted_count: AtomicUsize,
     reply: Mutex<ReplyProgress>,
     audio_chunks_received: AtomicUsize,
     first_audio_at: Mutex<Option<Instant>>,
     last_audio_at: Mutex<Option<Instant>>,
+    first_eos_at: Mutex<Option<Instant>>,
     first_interrupt_at: Mutex<Option<Instant>>,
     input_transcript: Mutex<String>,
     output_transcript: Mutex<String>,
@@ -394,11 +592,13 @@ struct SessionMonitor {
 impl SessionMonitor {
     fn reset_turn(&self) {
         self.pcm_bytes_during_sound.store(0, Ordering::Release);
+        self.uplink_pcm.lock().unwrap().clear();
         self.interrupted_count.store(0, Ordering::Release);
         *self.reply.lock().unwrap() = ReplyProgress::default();
         self.audio_chunks_received.store(0, Ordering::Release);
         *self.first_audio_at.lock().unwrap() = None;
         *self.last_audio_at.lock().unwrap() = None;
+        *self.first_eos_at.lock().unwrap() = None;
         *self.first_interrupt_at.lock().unwrap() = None;
         self.input_transcript.lock().unwrap().clear();
         self.output_transcript.lock().unwrap().clear();
@@ -406,15 +606,33 @@ impl SessionMonitor {
         self.ws_errors.lock().unwrap().clear();
     }
 
+    fn set_record_uplink_pcm(&self, enabled: bool) {
+        self.record_uplink_pcm.store(enabled, Ordering::Release);
+    }
+
+    fn uplink_pcm_snapshot(&self) -> Vec<i16> {
+        self.uplink_pcm.lock().unwrap().clone()
+    }
+
+    fn uplink_sample_count(&self) -> usize {
+        self.uplink_pcm.lock().unwrap().len()
+    }
+
     fn set_sound_active(&self, active: bool) {
         self.sound_active.store(active, Ordering::Release);
     }
 
-    fn note_pcm_sent(&self, bytes_len: usize) {
-        self.pcm_bytes_total.fetch_add(bytes_len, Ordering::AcqRel);
+    fn note_pcm_sent(&self, pcm_bytes: &[u8]) {
+        self.pcm_bytes_total.fetch_add(pcm_bytes.len(), Ordering::AcqRel);
         if self.sound_active.load(Ordering::Acquire) {
             self.pcm_bytes_during_sound
-                .fetch_add(bytes_len, Ordering::AcqRel);
+                .fetch_add(pcm_bytes.len(), Ordering::AcqRel);
+        }
+        if self.record_uplink_pcm.load(Ordering::Acquire) {
+            let mut pcm = self.uplink_pcm.lock().unwrap();
+            for pair in pcm_bytes.chunks_exact(2) {
+                pcm.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
         }
     }
 
@@ -423,10 +641,20 @@ impl SessionMonitor {
             VoiceEvent::InputTranscript(delta) => {
                 self.input_transcript.lock().unwrap().push_str(delta);
             }
-            VoiceEvent::InputTranscriptComplete(Some(text)) => {
-                *self.input_transcript.lock().unwrap() = text.clone();
+            VoiceEvent::InputTranscriptComplete(opt_text) => {
+                if let Some(text) = opt_text {
+                    *self.input_transcript.lock().unwrap() = text.clone();
+                }
+                let mut eos = self.first_eos_at.lock().unwrap();
+                if eos.is_none() {
+                    *eos = Some(Instant::now());
+                }
             }
             VoiceEvent::OutputTranscript(delta) => {
+                let mut eos = self.first_eos_at.lock().unwrap();
+                if eos.is_none() {
+                    *eos = Some(Instant::now());
+                }
                 self.output_transcript.lock().unwrap().push_str(delta);
             }
             VoiceEvent::AudioPcm24k(bytes) if !bytes.is_empty() => {
@@ -434,6 +662,10 @@ impl SessionMonitor {
                 reply.pcm_bytes += bytes.len();
                 reply.completed = false;
                 let now = Instant::now();
+                let mut eos = self.first_eos_at.lock().unwrap();
+                if eos.is_none() {
+                    *eos = Some(now);
+                }
                 let mut first = self.first_audio_at.lock().unwrap();
                 if first.is_none() {
                     *first = Some(now);
@@ -446,6 +678,10 @@ impl SessionMonitor {
                 name,
                 arguments,
             } => {
+                let mut eos = self.first_eos_at.lock().unwrap();
+                if eos.is_none() {
+                    *eos = Some(Instant::now());
+                }
                 let mut reply = self.reply.lock().unwrap();
                 reply.pending_tools.insert(call_id.clone());
                 reply.completed = false;
@@ -543,7 +779,7 @@ impl VoiceSession for ScriptedClosedLoopVoice {
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        self.monitor.note_pcm_sent(pcm_bytes.len());
+        self.monitor.note_pcm_sent(pcm_bytes);
         Ok(())
     }
 
@@ -622,7 +858,7 @@ impl VoiceSession for ObservingLiveVoice {
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        self.monitor.note_pcm_sent(pcm_bytes.len());
+        self.monitor.note_pcm_sent(pcm_bytes);
         self.inner.send_pcm16_16k(pcm_bytes).await
     }
 
@@ -703,6 +939,8 @@ struct ClosedLoopAppliance {
     aec_resid_conv_samples: u64,
     recent_speaker_rms_dbfs: f32,
     recent_raw_echo_energy: Option<f64>,
+    wake_detections: u64,
+    listening_ticks: u64,
     _scratch: TempDir,
 }
 
@@ -865,6 +1103,8 @@ impl ClosedLoopAppliance {
             aec_resid_conv_samples: 0,
             recent_speaker_rms_dbfs: -120.0,
             recent_raw_echo_energy: None,
+            wake_detections: 0,
+            listening_ticks: 0,
             _scratch: scratch,
         };
         if with_sample_home {
@@ -944,19 +1184,34 @@ impl ClosedLoopAppliance {
 
     fn drain_core_events(&mut self, monitor: Option<&SessionMonitor>) {
         while let Ok(event) = self.core_rx.try_recv() {
-            if let CoreEvent::QuackSoundStarted(id) = event {
-                self.active_sound_source = Some(id);
-                if let Some(m) = monitor {
-                    m.set_sound_active(true);
+            match &event {
+                CoreEvent::QuackSoundStarted(id) => {
+                    self.active_sound_source = Some(*id);
+                    if let Some(m) = monitor {
+                        m.set_sound_active(true);
+                    }
                 }
+                CoreEvent::QuackWakeDetected(_) | CoreEvent::WakeWord(_) => {
+                    self.wake_detections = self.wake_detections.saturating_add(1);
+                }
+                _ => {}
             }
             self.core.handle(event);
         }
     }
 
-    /// Advances the closed-loop appliance by one 20 ms audio period (`960` @ 48 kHz / `320` @ 16 kHz):
-    /// `Core` -> `QuackUiDriver` -> `MixBus` (0 dB AudioTap) -> `VirtualAcousticRoom` -> `Aec3` -> `Core::on_mic`.
     fn tick_20ms(&mut self, near_end_16k: &[i16], monitor: Option<&SessionMonitor>) {
+        self.tick_20ms_with_wake(near_end_16k, monitor, None);
+    }
+
+    /// Advances the closed-loop appliance by one 20 ms audio period (`960` @ 48 kHz / `320` @ 16 kHz):
+    /// `Core` -> `QuackUiDriver` -> `MixBus` (0 dB AudioTap) -> `VirtualAcousticRoom` -> `Aec3` -> `Agc` -> `wake_tx` or `Core::on_mic`.
+    fn tick_20ms_with_wake(
+        &mut self,
+        near_end_16k: &[i16],
+        monitor: Option<&SessionMonitor>,
+        wake_tx: Option<&mpsc::SyncSender<CaptureFrame>>,
+    ) {
         self.drain_core_events(monitor);
         while let Ok(cmd) = self.ui_rx.try_recv() {
             self.ui.apply(cmd);
@@ -968,6 +1223,9 @@ impl ClosedLoopAppliance {
         // Immediately handle any CoreEvent::QuackSoundStarted emitted by driver.poll() before
         // rendering the period and evaluating mic/sound invariants.
         self.drain_core_events(monitor);
+        if self.snap()["state"] == "listening" {
+            self.listening_ticks = self.listening_ticks.saturating_add(1);
+        }
 
         // Render 20 ms of 48 kHz mono audio; physical output MUST remain bit-exact 0i16!
         let (hw_out, audio_events) = self.player.render_frames_with_events(OUTPUT_FRAME_48K, 1);
@@ -1052,8 +1310,7 @@ impl ClosedLoopAppliance {
                 .expect("WebRTC Agc::process");
         }
 
-        // Feed capture frame into Core::on_mic. During active Sound Pack playback Core::on_mic
-        // MUST drop it (defense-in-depth alongside MicMode::Off).
+        // Feed capture frame into wake thread (when wired) or directly into Core::on_mic.
         let level = Level::of(&mic_16k);
         let frame = CaptureFrame {
             samples: mic_16k.into(),
@@ -1061,10 +1318,14 @@ impl ClosedLoopAppliance {
             level,
         };
         self.capture_index = self.capture_index.wrapping_add(1);
-        self.core.handle(CoreEvent::MicFrame {
-            frame,
-            wake_preroll: false,
-        });
+        if let Some(tx) = wake_tx {
+            let _ = tx.send(frame);
+        } else {
+            self.core.handle(CoreEvent::MicFrame {
+                frame,
+                wake_preroll: false,
+            });
+        }
 
         // Retire playback AudioEvents after measuring this 20 ms tick.
         for ev in audio_events {
@@ -1083,15 +1344,17 @@ impl ClosedLoopAppliance {
         }
     }
 
-    fn wait_offline(
+    fn wait_offline_with_near_end(
         &mut self,
         timeout: Duration,
         monitor: Option<&SessionMonitor>,
+        mut next_near: impl FnMut() -> Vec<i16>,
         mut ready: impl FnMut(&Self) -> bool,
     ) -> bool {
         let end = Instant::now() + timeout;
         loop {
-            self.tick_20ms(&[], monitor);
+            let near = next_near();
+            self.tick_20ms(&near, monitor);
             if ready(self) {
                 return true;
             }
@@ -1102,8 +1365,42 @@ impl ClosedLoopAppliance {
         }
     }
 
+    fn wait_offline(
+        &mut self,
+        timeout: Duration,
+        monitor: Option<&SessionMonitor>,
+        ready: impl FnMut(&Self) -> bool,
+    ) -> bool {
+        self.wait_offline_with_near_end(timeout, monitor, Vec::new, ready)
+    }
+
+    fn wait_offline_with_bg(
+        &mut self,
+        timeout: Duration,
+        monitor: Option<&SessionMonitor>,
+        noise: &mut KitchenNoise,
+        ready: impl FnMut(&Self) -> bool,
+    ) -> bool {
+        self.wait_offline_with_near_end(
+            timeout,
+            monitor,
+            || noise.next_frame(FRAME_SAMPLES),
+            ready,
+        )
+    }
+
     fn settle_offline(&mut self, duration: Duration, monitor: Option<&SessionMonitor>) {
         self.wait_offline(duration, monitor, |_| false);
+    }
+
+    fn prime_ambient(&mut self, frames: usize, noise: &mut KitchenNoise, monitor: Option<&SessionMonitor>) {
+        for tick in 0..frames {
+            let bg = noise.next_frame(FRAME_SAMPLES);
+            self.tick_20ms(&bg, monitor);
+            if tick % 10 == 0 {
+                self.core.tick_timers();
+            }
+        }
     }
 
     fn metrics_snapshot(
@@ -1702,6 +1999,701 @@ fn closed_loop_barge_in_records_turn_trace_counter_and_aborts_audio() {
         .unwrap_or_else(|| panic!("expected interrupted TurnTrace; traces={traces:?}"));
     assert_eq!(interrupted_trace.barge_in_count, 1);
     assert!(interrupted_trace.barge_in_ms.is_some());
+    assert_eq!(app.hw_nonzero_samples, 0);
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_60s_kitchen_noise_and_clinks_torture() {
+    // Runs 60.0 s (3,000 x 20 ms frames) of continuous -34 dBFS kitchen fan/hum, impulsive
+    // dish/cutlery clinks, and embedded negative/cross-phrase speech through:
+    // VirtualAcousticRoom -> Aec3 -> Agc -> wake_thread::spawn_manager (hey_quack.tflite) -> Core.
+    // Asserts 0 false wakes, 0.0 s unprompted Phase::Listening, and 0 voice sessions opened.
+    let mut app = ClosedLoopAppliance::new(false);
+    let hq_manifest = repo_root().join("wakewords/hey_quack.json");
+    let hq_meta = wakeword::inspect_mww_manifest(&hq_manifest, true)
+        .expect("inspect built-in hey_quack.json");
+    let wake_mgr = wakeword::WakeManager::from_slots(
+        &[wakeword::WakeSlotSpec {
+            meta: hq_meta,
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        }],
+        Duration::from_secs(2),
+    )
+    .expect("build WakeManager for hey_quack");
+
+    // Inject a sentinel QA session so `has_voice_api_key()` is true: any false wake would
+    // immediately consume it, open a voice turn, and enter Phase::Listening.
+    let sentinel_monitor = Arc::new(SessionMonitor::default());
+    let sentinel_voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&sentinel_monitor)));
+    app.controller.inject_qa_voice(sentinel_voice);
+    assert!(app.controller.has_voice_api_key());
+
+    app.mic.set(MicMode::Wake);
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+    let wake_stats = Arc::new(Mutex::new(None));
+    let wake_handle = quack::wake_thread::spawn_manager(
+        wake_rx,
+        Some(wake_mgr),
+        None,
+        Duration::from_secs(2),
+        Arc::clone(&app.mic),
+        app.core_tx.clone(),
+        None,
+        wake_stats,
+    )
+    .expect("spawn wake_thread");
+
+    let mut noise = KitchenNoise::new(-34.0, true);
+    // Overlay repo negative & cross-phrase speech clips sparsely inside the 60 s kitchen stream.
+    let mut neg_clips: Vec<Vec<i16>> = Vec::new();
+    for rel in [
+        "crates/wakeword/fixtures/negatives/fuori1.wav",
+        "crates/wakeword/fixtures/negatives/fuori2.wav",
+        "crates/wakeword/fixtures/negatives/fuori3.wav",
+        "crates/wakeword/fixtures/negatives/ora.wav",
+        "crates/wakeword/fixtures/alfred/amy_okay_alfred.wav",
+    ] {
+        let p = repo_root().join(rel);
+        if p.is_file() {
+            neg_clips.push(scale_pcm_to_rms_dbfs(&read_wav_16k_mono(&p).unwrap(), -22.0));
+        }
+    }
+    let mut overlay: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, clip) in neg_clips.iter().enumerate() {
+        let start_tick = 150 + idx * 500;
+        let frames = clip.len() / FRAME_SAMPLES;
+        overlay.push((idx, start_tick, start_tick + frames));
+    }
+
+    let mut wake_tx_opt = Some(wake_tx);
+    for tick in 0..3_000usize {
+        let mut frame_pcm = noise.next_frame(FRAME_SAMPLES);
+        for &(clip_idx, s_tick, e_tick) in &overlay {
+            if tick >= s_tick && tick < e_tick {
+                let off = (tick - s_tick) * FRAME_SAMPLES;
+                for (dst, &src) in frame_pcm
+                    .iter_mut()
+                    .zip(&neg_clips[clip_idx][off..off + FRAME_SAMPLES])
+                {
+                    *dst = dst.saturating_add(src);
+                }
+            }
+        }
+        app.tick_20ms_with_wake(&frame_pcm, None, wake_tx_opt.as_ref());
+        if tick % 50 == 0 {
+            app.core.tick_timers();
+        }
+        assert_eq!(
+            app.snap()["state"],
+            "home",
+            "unprompted transition out of Phase::Home at tick {tick} ({:.2} s)",
+            tick as f32 * 0.02
+        );
+    }
+
+    drop(wake_tx_opt.take());
+    wake_handle.join().expect("join wake_thread");
+    app.drain_core_events(None);
+    app.tick_20ms(&[], None);
+
+    assert_eq!(app.wake_detections, 0, "expected 0 false wakes over 60 s kitchen torture");
+    assert_eq!(app.listening_ticks, 0, "expected 0.0 s unprompted Phase::Listening");
+    assert_eq!(
+        app.controller.runtime().ctx.traces.counters().total_turns,
+        0,
+        "expected 0 voice/WebSocket turns opened during 60 s kitchen torture"
+    );
+    assert!(
+        app.controller.has_voice_api_key(),
+        "sentinel QA session must remain unopened (0 voice connections opened)"
+    );
+    assert_eq!(sentinel_monitor.pcm_bytes_total(), 0);
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn closed_loop_close_talk_loud_minus_10_dbfs_zero_clipping() {
+    let raw_frames = load_contiguous_speech_frames(6640, 34);
+    let raw_flat: Vec<i16> = raw_frames.into_iter().flatten().collect();
+    let loud_flat = scale_pcm_close_talk_peak_safe(&raw_flat, -10.0);
+    assert_eq!(
+        clipped_sample_count(&loud_flat),
+        0,
+        "test precondition: loud close-talk fixture must enter unclipped"
+    );
+    let loud_dbfs = active_speech_dbfs(&raw_flat, &loud_flat).unwrap_or(-120.0);
+    assert!(
+        loud_dbfs >= -11.5 && loud_dbfs <= -8.5,
+        "expected loud close-talk speech near -10 dBFS, got {loud_dbfs:.2} dBFS"
+    );
+
+    let mut app = ClosedLoopAppliance::new(false);
+    let (voice, monitor) = app.start_scripted_voice();
+    monitor.set_record_uplink_pcm(true);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    app.reset_window_metrics();
+    monitor.reset_turn();
+
+    for chunk in loud_flat.chunks(FRAME_SAMPLES) {
+        app.tick_20ms(chunk, Some(&monitor));
+    }
+    for _ in 0..25 {
+        app.tick_20ms(&[], Some(&monitor));
+    }
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |_| {
+            monitor.uplink_sample_count() >= loud_flat.len()
+        }),
+        "close-talk speech did not reach VoiceSession uplink"
+    );
+
+    let uplink = monitor.uplink_pcm_snapshot();
+    let clipped = clipped_sample_count(&uplink);
+    let out_rms = rms_dbfs_i16(&uplink);
+    assert_eq!(
+        clipped, 0,
+        "expected 0 clipping distortion samples after Aec3 -> Agc on -10 dBFS close-talk speech, got {clipped}"
+    );
+    assert!(
+        out_rms > -24.0 && out_rms < -2.0,
+        "close-talk uplink speech level out of healthy range: {out_rms:.2} dBFS"
+    );
+    assert_eq!(app.hw_nonzero_samples, 0);
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_compound_not_addressed_emits_zero_speaker_samples() {
+    // 1. Compound failing domain tool + conversation_end(reason="not_addressed") + stray
+    //    caption/audio MUST clear buffered output, close quietly, preserve ResumeToken, and
+    //    emit 0 hardware samples AND 0 MixBus AudioTap samples.
+    let mut app = ClosedLoopAppliance::new(true);
+    app.controller
+        .runtime()
+        .ctx
+        .sessions
+        .set_resume_token("tok-compound-not-addressed");
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(450), Some(&monitor));
+    app.reset_window_metrics();
+    monitor.reset_turn();
+
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "bad-home-1".into(),
+        name: "home_control".into(),
+        arguments: json!({ "action": "set", "entity_id": "light.unknown_room", "state": "on" }),
+    });
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "end-1".into(),
+        name: "conversation_end".into(),
+        arguments: json!({ "reason": "not_addressed" }),
+    });
+    voice.push(VoiceEvent::OutputTranscript("<no speech>{pause}".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(240, 8_000.0)));
+
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| voice.closed() && a.snap()["state"] == "home"),
+        "compound failed-tool + not_addressed did not close cleanly to home"
+    );
+    assert_eq!(app.hw_nonzero_samples, 0, "0 dB violation on compound not_addressed");
+    assert!(
+        app.tap_48k.iter().all(|&s| s == 0),
+        "expected 0 MixBus AudioTap samples emitted when failed-tool + not_addressed exits"
+    );
+    assert_eq!(
+        app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+        Some("tok-compound-not-addressed")
+    );
+}
+
+#[test]
+fn closed_loop_noisy_kitchen_en_he_gating_and_eos_under_2s() {
+    // Verifies bidirectional `ListeningAudioGate` + adaptive VAD noise floor across real
+    // -34 dBFS continuous kitchen noise for BOTH English and short follow-up Hebrew speech:
+    // 1. Pre-speech -34 dBFS noise emits ONLY 0i16 digital silence to VoiceSession.
+    // 2. Speech onset flushes the 320 ms pre-roll + speech cleanly without dropping onsets and
+    //    clears `WAKE_NO_SPEECH_TIMEOUT` (zero zombie retract).
+    // 3. Post-speech continuous -34 dBFS kitchen noise transitions back to 0i16 digital silence
+    //    within < 2_000 ms (no 5.4 s-16.1 s Server VAD stall).
+    // 4. Short 400 ms follow-up utterance closes crisply via POST_SPEECH_CONFIRM_MS = 120 ms.
+    let mut app = ClosedLoopAppliance::new(true);
+    let mut noise = KitchenNoise::new(-34.0, false);
+    // Prime continuous -34 dBFS kitchen ambient floor on AGC2 before waking, mirroring a real room.
+    app.prime_ambient(60, &mut noise, None);
+    let (voice, monitor) = {
+        let m = Arc::new(SessionMonitor::default());
+        m.set_record_uplink_pcm(true);
+        let v = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m)));
+        app.controller.inject_qa_voice(v.clone());
+        app.core_tx
+            .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                engine: wakeword::WakeEngineKind::MicroWakeWord,
+                score: 0.94,
+                threshold: 0.86,
+                language_hint: None,
+                at: Duration::from_secs(1),
+                at_samples: 16_000,
+            }))
+            .unwrap();
+        (v, m)
+    };
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| a.snap()["state"]
+        == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    // Settle VoiceSession + NeuralVad noise-floor tracking on continuous -34 dBFS kitchen floor.
+    app.prime_ambient(35, &mut noise, Some(&monitor));
+    app.reset_window_metrics();
+    monitor.reset_turn();
+
+    let wait_uplink_samples = |target: usize| {
+        let deadline = Instant::now() + WAIT;
+        while monitor.uplink_sample_count() < target && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            monitor.uplink_sample_count() >= target,
+            "timed out waiting for {target} uplink samples (got {})",
+            monitor.uplink_sample_count()
+        );
+    };
+
+    // 1. Pre-speech: 60 frames (1.2 s) of continuous -34 dBFS kitchen noise.
+    let pre_start_base = monitor.uplink_sample_count();
+    app.prime_ambient(60, &mut noise, Some(&monitor));
+    wait_uplink_samples(pre_start_base + 60 * FRAME_SAMPLES);
+    let pre_uplink = monitor.uplink_pcm_snapshot();
+    assert!(
+        pre_uplink[pre_start_base..pre_start_base + 60 * FRAME_SAMPLES]
+            .iter()
+            .all(|&s| s == 0),
+        "ListeningAudioGate leaked non-zero -34 dBFS pre-speech kitchen noise to VoiceSession"
+    );
+    assert_eq!(app.snap()["state"], "listening");
+
+    // 2. EN speech (40 frames = 800 ms utterance) mixed with continuous -34 dBFS kitchen noise.
+    let en_frames = load_contiguous_speech_frames(3720, 40);
+    let expected_en_active = en_frames
+        .iter()
+        .filter(|c| rms_dbfs_i16(c) > -30.0)
+        .count();
+    let speech_start_samples = monitor.uplink_sample_count();
+    for speech_chunk in &en_frames {
+        let bg = noise.next_frame(FRAME_SAMPLES);
+        let mixed: Vec<i16> = speech_chunk
+            .iter()
+            .zip(bg.iter())
+            .map(|(&s, &n)| s.saturating_add(n))
+            .collect();
+        app.tick_20ms(&mixed, Some(&monitor));
+    }
+    wait_uplink_samples(speech_start_samples + 40 * FRAME_SAMPLES);
+    std::thread::sleep(Duration::from_millis(15));
+    let speech_end_samples = monitor.uplink_sample_count();
+
+    // 3. Post-speech continuous -34 dBFS kitchen noise (100 frames = 2.0 s, NEVER digital silence).
+    app.prime_ambient(100, &mut noise, Some(&monitor));
+    wait_uplink_samples(speech_end_samples + 100 * FRAME_SAMPLES);
+    let full_uplink = monitor.uplink_pcm_snapshot();
+    let en_speech_slice = &full_uplink[speech_start_samples..speech_end_samples];
+    let en_active_frames = en_speech_slice
+        .chunks_exact(FRAME_SAMPLES)
+        .filter(|c| rms_dbfs_i16(c) > -30.0)
+        .count();
+    assert!(
+        en_active_frames >= expected_en_active.saturating_sub(2) && en_active_frames >= 25,
+        "EN speech onset or body dropped under -34 dBFS kitchen noise (active={en_active_frames}/40, input_active={expected_en_active})"
+    );
+
+    let post_slice = &full_uplink[speech_end_samples..];
+    let post_frames: Vec<&[i16]> = post_slice.chunks_exact(FRAME_SAMPLES).collect();
+    assert!(
+        post_frames.len() >= 100,
+        "expected >= 100 post-speech frames, got {}",
+        post_frames.len()
+    );
+    let last_nonzero_idx = post_frames[..100]
+        .iter()
+        .rposition(|c| c.iter().any(|&s| s != 0));
+    let eos_gate_ms = last_nonzero_idx.map_or(0, |i| (i + 1) as u64 * FRAME_MS as u64);
+    assert!(
+        eos_gate_ms < 2_000 && eos_gate_ms <= 1_400,
+        "EN noisy-kitchen post-speech gate stalled at {eos_gate_ms} ms (>= 1400 ms / 2000 ms ceiling)"
+    );
+    assert!(
+        post_frames[70..100]
+            .iter()
+            .all(|c| c.iter().all(|&s| s == 0)),
+        "trailing -34 dBFS kitchen noise reopened or leaked past gate cutoff (eos_gate_ms={eos_gate_ms})"
+    );
+    assert_eq!(
+        app.snap()["state"],
+        "listening",
+        "WAKE_NO_SPEECH_TIMEOUT zombie-retracted despite confirmed EN speech"
+    );
+
+    // Complete EN turn cleanly.
+    let heard_en = "What time is it?";
+    let answer_en = "It is 7:15 PM.";
+    assert!(!has_spanish_or_portuguese_hallucination(heard_en));
+    assert!(!has_spanish_or_portuguese_hallucination(answer_en));
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(heard_en.into())));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "kitchen-en-clock".into(),
+        name: "clock_now".into(),
+        arguments: json!({}),
+    });
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |_| voice.responses().len()
+        == 1));
+    voice.push(VoiceEvent::OutputTranscript(answer_en.into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(240, 8_000.0)));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
+            monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+        }),
+        "EN turn did not settle back to follow-up listening"
+    );
+
+    // 4. Follow-up short HE utterance (20 frames = 400 ms) in -34 dBFS kitchen noise.
+    app.prime_ambient(6, &mut noise, Some(&monitor));
+    monitor.reset_turn();
+    let he_short_frames = load_contiguous_speech_frames(6680, 20);
+    let expected_he_active = he_short_frames
+        .iter()
+        .filter(|c| rms_dbfs_i16(c) > -30.0)
+        .count();
+    let he_start_samples = monitor.uplink_sample_count();
+    for speech_chunk in &he_short_frames {
+        let bg = noise.next_frame(FRAME_SAMPLES);
+        let mixed: Vec<i16> = speech_chunk
+            .iter()
+            .zip(bg.iter())
+            .map(|(&s, &n)| s.saturating_add(n))
+            .collect();
+        app.tick_20ms(&mixed, Some(&monitor));
+    }
+    wait_uplink_samples(he_start_samples + 20 * FRAME_SAMPLES);
+    std::thread::sleep(Duration::from_millis(15));
+    let he_end_samples = monitor.uplink_sample_count();
+    app.prime_ambient(90, &mut noise, Some(&monitor));
+    wait_uplink_samples(he_end_samples + 90 * FRAME_SAMPLES);
+    let he_uplink = monitor.uplink_pcm_snapshot();
+    let he_speech_active = he_uplink[he_start_samples..he_end_samples]
+        .chunks_exact(FRAME_SAMPLES)
+        .filter(|c| rms_dbfs_i16(c) > -30.0)
+        .count();
+    assert!(
+        he_speech_active >= expected_he_active.saturating_sub(2) && he_speech_active >= 14,
+        "short 400 ms follow-up speech lost onset under -34 dBFS kitchen noise ({he_speech_active}/20, input_active={expected_he_active})"
+    );
+    let he_post_frames: Vec<&[i16]> = he_uplink[he_end_samples..]
+        .chunks_exact(FRAME_SAMPLES)
+        .collect();
+    let he_last_nonzero = he_post_frames[..90]
+        .iter()
+        .rposition(|c| c.iter().any(|&s| s != 0));
+    let he_eos_ms = he_last_nonzero.map_or(0, |i| (i + 1) as u64 * FRAME_MS as u64);
+    assert!(
+        he_eos_ms < 2_000 && he_eos_ms <= 1_400,
+        "HE short-utterance post-speech gate stalled at {he_eos_ms} ms"
+    );
+
+    let heard_he = "מה השעה עכשיו?";
+    let answer_he = "השעה שבע ורבע.";
+    assert!(!has_spanish_or_portuguese_hallucination(answer_he));
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(heard_he.into())));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "kitchen-he-clock".into(),
+        name: "clock_now".into(),
+        arguments: json!({}),
+    });
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |_| voice.responses().len()
+        == 2));
+    voice.push(VoiceEvent::OutputTranscript(answer_he.into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(240, 8_000.0)));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
+            monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+        }),
+        "HE turn did not complete cleanly"
+    );
+    assert_eq!(app.hw_nonzero_samples, 0);
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_stream_mode_rewake_after_2s_grace() {
+    // Verifies `WakeVadGate` + `MicMode::Stream` re-wake (`STREAM_REWAKE_GRACE_MS = 2_000`):
+    // - Inside < 2.0 s Stream entry grace: wake utterance does NOT double-fire `QuackWakeDetected`,
+    //   while `MicFrame`s stream uninterrupted to `VoiceSession`.
+    // - Past > 2.0 s into `Listening` (`MicMode::Stream`): wake utterance passes `WakeVadGate` and
+    //   re-wakes `Core` cleanly into fresh `Listening` (`MicMode::Stream`, 0 hw speaker samples).
+    // - Continuous -34 dBFS kitchen noise > 2.0 s into `MicMode::Stream` emits 0 re-wakes.
+    let mut app = ClosedLoopAppliance::new(false);
+    let alfred_manifest = repo_root().join("characters/alfred/wakeword/okay_alfred.json");
+    let alfred_meta = wakeword::inspect_mww_manifest(&alfred_manifest, true)
+        .expect("inspect okay_alfred.json");
+    let wake_mgr = wakeword::WakeManager::from_slots(
+        &[wakeword::WakeSlotSpec {
+            meta: alfred_meta,
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        }],
+        Duration::from_secs(2),
+    )
+    .expect("build WakeManager for okay_alfred");
+
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(120), Some(&monitor));
+    assert_eq!(app.mic.mode(), MicMode::Stream);
+    app.wake_detections = 0;
+
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+    let wake_handle = quack::wake_thread::spawn_manager(
+        wake_rx,
+        Some(wake_mgr),
+        None,
+        Duration::from_secs(2),
+        Arc::clone(&app.mic),
+        app.core_tx.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+    )
+    .expect("spawn wake_thread");
+
+    let raw_wake = read_wav_16k_mono(
+        &repo_root().join("crates/wakeword/fixtures/alfred/amy_okay_alfred.wav"),
+    )
+    .expect("read amy_okay_alfred.wav");
+    let wake_active = trim_leading_and_trailing_silence(&raw_wake, -40.0);
+    let mut wake_phrase = vec![0i16; 10 * FRAME_SAMPLES]; // 200 ms lead-in
+    wake_phrase.extend_from_slice(wake_active);
+    wake_phrase.extend(std::iter::repeat_n(0i16, 15 * FRAME_SAMPLES)); // 300 ms tail
+    // Keep total < 1.8 s so the entire first pass falls strictly inside < 2.0 s Stream grace.
+    wake_phrase.truncate(88 * FRAME_SAMPLES);
+
+    let mut wake_tx_opt = Some(wake_tx);
+
+    // 1. Inside < 2.0 s Stream entry grace: 0 re-wakes, continuous MicFrame uplink.
+    for chunk in wake_phrase.chunks_exact(FRAME_SAMPLES) {
+        app.tick_20ms_with_wake(chunk, Some(&monitor), wake_tx_opt.as_ref());
+    }
+    // Pad to 2.4 s (120 frames total = 2,400 ms > 2,000 ms grace) with -34 dBFS kitchen noise.
+    let mut noise = KitchenNoise::new(-34.0, true);
+    let pad_frames = 120usize.saturating_sub(wake_phrase.len() / FRAME_SAMPLES);
+    for _ in 0..pad_frames {
+        let bg = noise.next_frame(FRAME_SAMPLES);
+        app.tick_20ms_with_wake(&bg, Some(&monitor), wake_tx_opt.as_ref());
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    app.drain_core_events(Some(&monitor));
+    assert_eq!(
+        app.wake_detections, 0,
+        "wake utterance inside < 2.0 s Stream grace must not double-fire"
+    );
+    assert!(
+        monitor.pcm_bytes_total() > 0,
+        "MicFrames must stream uninterrupted during MicMode::Stream"
+    );
+
+    // 2. Past > 2.0 s into MicMode::Stream: wake utterance passes WakeVadGate and re-wakes Core.
+    for chunk in wake_phrase.chunks_exact(FRAME_SAMPLES) {
+        app.tick_20ms_with_wake(chunk, Some(&monitor), wake_tx_opt.as_ref());
+    }
+    // 3. Follow with 2.0 s of -34 dBFS kitchen noise + clinks: 0 spurious extra wakes.
+    for _ in 0..100 {
+        let bg = noise.next_frame(FRAME_SAMPLES);
+        app.tick_20ms_with_wake(&bg, Some(&monitor), wake_tx_opt.as_ref());
+    }
+
+    drop(wake_tx_opt.take());
+    wake_handle.join().expect("join wake_thread");
+    app.drain_core_events(Some(&monitor));
+    app.tick_20ms(&[], Some(&monitor));
+
+    assert_eq!(
+        app.wake_detections, 1,
+        "expected exactly 1 clean re-wake > 2.0 s into MicMode::Stream (got {})",
+        app.wake_detections
+    );
+    assert_eq!(app.snap()["state"], "listening");
+    assert_eq!(app.mic.mode(), MicMode::Stream);
+    assert_eq!(app.hw_nonzero_samples, 0);
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_barge_in_false_interruption_retracts_at_4s() {
+    assert_eq!(quack::duplex::WAKE_NO_SPEECH_TIMEOUT, Duration::from_millis(4_500));
+    assert_eq!(quack::duplex::WAKE_SPEECH_CONFIRM_MS, 260);
+    assert_eq!(
+        quack::duplex::BARGE_IN_NO_SPEECH_TIMEOUT,
+        Duration::from_millis(4_000)
+    );
+    assert_eq!(quack::duplex::INITIAL_LISTEN_TIMEOUT, Duration::from_secs(12));
+
+    let mut app = ClosedLoopAppliance::new(false);
+    let mut noise = KitchenNoise::new(-34.0, false);
+    // Prime continuous -34 dBFS kitchen noise BEFORE waking so AGC2 tracks the real room floor
+    // instead of spiking from -55 dBFS digital vacuum right when Interrupted arrives.
+    app.prime_ambient(60, &mut noise, None);
+    app.controller
+        .runtime()
+        .ctx
+        .sessions
+        .set_resume_token("tok-barge-false-interruption");
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| a.snap()["state"]
+        == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.prime_ambient(20, &mut noise, Some(&monitor));
+
+    // Enter Speaking with TTS playback, then trigger Speaking -> Listening barge-in.
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("Tell me a story.".into())));
+    voice.push(VoiceEvent::OutputTranscript("Once upon a time...".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(
+        1_200, 10_000.0,
+    )));
+    assert!(
+        app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| a.snap()["state"]
+            == "speaking"),
+        "appliance never entered Speaking"
+    );
+
+    let barge_at = Instant::now();
+    voice.push(VoiceEvent::Interrupted);
+    assert!(
+        app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| a.snap()["state"]
+            == "listening"),
+        "barge-in did not transition Speaking -> Listening"
+    );
+
+    // Feed only -34 dBFS kitchen noise (0 sustained speech): must stay Listening past 2.5 s,
+    // then retract calmly to Home at 4.0 s (`BARGE_IN_NO_SPEECH_TIMEOUT`), preserving ResumeToken.
+    let mut retracted = false;
+    while barge_at.elapsed() < Duration::from_secs(6) {
+        let bg = noise.next_frame(FRAME_SAMPLES);
+        app.tick_20ms(&bg, Some(&monitor));
+        app.core.tick_timers();
+        let state = app.snap()["state"].clone();
+        if barge_at.elapsed() < Duration::from_millis(3_500) {
+            assert_eq!(
+                state, "listening",
+                "barge-in false-interruption retracted too early at {:?}",
+                barge_at.elapsed()
+            );
+        }
+        if state == "home" && voice.closed() {
+            retracted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let elapsed = barge_at.elapsed();
+    assert!(
+        retracted,
+        "barge-in false-interruption did not retract to Home after 4.0 s (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(3_800) && elapsed <= Duration::from_millis(5_000),
+        "barge-in retract timing out of expected 4.0 s window: {elapsed:?}"
+    );
+    assert_eq!(
+        app.controller.runtime().ctx.sessions.resume_token().as_deref(),
+        Some("tok-barge-false-interruption")
+    );
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn closed_loop_control_token_sanitization_en_and_he() {
+    assert_eq!(
+        sanitize_transcript_text("<no speech>{pause} Hello <nospeech> world <pause><noise><silence>"),
+        "Hello world"
+    );
+    assert_eq!(
+        sanitize_transcript_text("שלום <no speech>{pause} עולם! <silence>"),
+        "שלום עולם!"
+    );
+    assert_eq!(sanitize_transcript_text("<no speech>{pause}<silence>"), "");
+    assert_eq!(
+        sanitize_output_transcript_delta("השעה {pause} שבע"),
+        "השעה שבע"
+    );
+
+    let mut app = ClosedLoopAppliance::new(false);
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(120), Some(&monitor));
+
+    // 1. English OutputTranscript containing <no speech>{pause} and <silence> tokens.
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("Check the light".into())));
+    voice.push(VoiceEvent::OutputTranscript("<no speech> {pause} The kitchen ".into()));
+    voice.push(VoiceEvent::OutputTranscript("light is off. <silence>".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(240, 8_000.0)));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.snap()["voice_answer"]
+                .as_str()
+                .is_some_and(|s| s.trim() == "The kitchen light is off.")
+        }),
+        "expected sanitized English answer, got {:?}",
+        app.snap()["voice_answer"]
+    );
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+        }),
+        "EN sanitized turn did not complete"
+    );
+
+    // 2. Hebrew OutputTranscript split mid-token and across multi-byte UTF-8 boundaries.
+    monitor.reset_turn();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("מה השעה?".into())));
+    for delta in [
+        "<no ",
+        "speech>{pause}",
+        "השעה ",
+        "<nospeech>{pause}",
+        "שבע",
+        " <noise>.",
+    ] {
+        voice.push(VoiceEvent::OutputTranscript(delta.into()));
+    }
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(240, 8_000.0)));
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            let ans = a.snap()["voice_answer"].as_str().unwrap_or("").to_string();
+            ans.contains("השעה")
+                && ans.contains("שבע")
+                && !ans.contains("<no speech>")
+                && !ans.contains("<nospeech>")
+                && !ans.contains("{pause}")
+                && !ans.contains("<noise>")
+        }),
+        "expected clean Hebrew output without control tokens, got {:?}",
+        app.snap()["voice_answer"]
+    );
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+        }),
+        "HE sanitized turn did not complete"
+    );
     assert_eq!(app.hw_nonzero_samples, 0);
     app.stop_voice(Some(&monitor));
 }
@@ -2638,6 +3630,16 @@ fn live_closed_loop_voice_eval() {
         VoiceVadConfig::balanced(),
         "production default VAD must be VoiceVadConfig::balanced()"
     );
+    assert_eq!(
+        VoiceVadConfig::balanced().start_of_speech_sensitivity,
+        "START_SENSITIVITY_HIGH"
+    );
+    assert_eq!(
+        VoiceVadConfig::balanced().end_of_speech_sensitivity,
+        "END_SENSITIVITY_HIGH"
+    );
+    assert_eq!(VoiceVadConfig::balanced().prefix_padding_ms, 300);
+    assert_eq!(VoiceVadConfig::balanced().silence_duration_ms, 500);
     if !live_eval_opt_in() {
         fail_blocked(
             &out_dir,
@@ -2909,6 +3911,243 @@ fn live_closed_loop_voice_eval() {
         failures.is_empty(),
         "Layer B live closed-loop voice eval failed:\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+#[ignore = "Live 0 dB noisy-kitchen (-34 dBFS) EN & HE EOS latency eval; run with QUACK_VOICE_LIVE_EVAL=1"]
+fn live_noisy_kitchen_eos_eval() {
+    let out_dir = default_live_out_dir();
+    let model = std::env::var("QUACK_VOICE_LIVE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string());
+    if !live_eval_opt_in() {
+        fail_blocked(
+            &out_dir,
+            &model,
+            "env: set QUACK_VOICE_LIVE_EVAL=1 to execute live_noisy_kitchen_eos_eval",
+        );
+    }
+    let Some(api_key) = load_gemini_api_key_silent() else {
+        fail_blocked(
+            &out_dir,
+            &model,
+            "billing/auth: GEMINI_API_KEY not found in environment or ~/.config/quack/secrets.env",
+        );
+    };
+
+    let corpus_dir = default_corpus_dir();
+    let en_corpus = corpus_dir.join("en_lamp.wav");
+    let he_corpus = corpus_dir.join("he_time.wav");
+    let (en_wav_path, en_expected_tools): (PathBuf, &[&str]) = if en_corpus.is_file() {
+        (en_corpus, &["home_control", "home.set", "home"])
+    } else {
+        (
+            repo_root().join("crates/quack/fixtures/e2e-okay-alfred-what-time.wav"),
+            &["clock_now", "clock", "time"],
+        )
+    };
+    if !he_corpus.is_file() {
+        fail_blocked(
+            &out_dir,
+            &model,
+            &format!(
+                "corpus: {} not found; run python3 tools/quack-voice-bakeoff.py --build-corpus",
+                he_corpus.display()
+            ),
+        );
+    }
+
+    let mut noise = KitchenNoise::new(-34.0, true);
+    let cal_noise = noise.next_frame(CAPTURE_RATE as usize);
+    let noise_dbfs = rms_dbfs_i16(&cal_noise);
+    assert!(
+        noise_dbfs >= -36.0 && noise_dbfs <= -31.5,
+        "calibrated kitchen noise floor out of expected -34 dBFS band: {noise_dbfs:.2} dBFS"
+    );
+
+    let mut run_noisy_turn = |lang: &str, wav_path: &Path, expected_tools: &[&str]| -> Value {
+        let raw_speech = read_wav_16k_mono(wav_path).expect("read speech wav");
+        let speech_trimmed = trim_leading_and_trailing_silence(&raw_speech, -35.0);
+        let mut app = ClosedLoopAppliance::new(true);
+        let (session, monitor) = match connect_live_session_for_appliance(&app, &api_key, &model, Some(lang)) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if is_billing_or_auth_error(&err) {
+                    fail_blocked(&out_dir, &model, &format!("billing/auth: {err}"));
+                }
+                panic!("connect live session ({lang}) failed: {err}");
+            }
+        };
+        app.controller.inject_qa_voice(session);
+        app.core.handle(CoreEvent::Ui(UiEvent::Talk));
+        app.drain_core_events(Some(&monitor));
+        monitor.reset_turn();
+
+        // 1. Pre-speech continuous -34 dBFS kitchen noise (800 ms) verifying zero phantom onset.
+        for _ in 0..40 {
+            let tick_t0 = Instant::now();
+            let bg = noise.next_frame(FRAME_SAMPLES);
+            app.tick_20ms(&bg, Some(&monitor));
+            app.core.tick_timers();
+            if let Some(err) = monitor.ws_error() {
+                let safe = redact_secret(&err, &api_key);
+                if is_billing_or_auth_error(&safe) {
+                    fail_blocked(&out_dir, &model, &format!("billing/auth: {safe}"));
+                }
+                panic!("WS error during pre-speech kitchen noise ({lang}): {safe}");
+            }
+            assert_eq!(
+                app.snap()["state"],
+                "listening",
+                "pre-speech kitchen noise ({lang}) triggered premature turn/zombie state"
+            );
+            if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+                std::thread::sleep(rem);
+            }
+        }
+
+        // 2. Stream spoken EN/HE query mixed with continuous -34 dBFS kitchen noise.
+        for chunk in speech_trimmed.chunks(FRAME_SAMPLES) {
+            let tick_t0 = Instant::now();
+            let bg = noise.next_frame(chunk.len());
+            let mixed: Vec<i16> = chunk
+                .iter()
+                .zip(bg.iter())
+                .map(|(&s, &n)| s.saturating_add(n))
+                .collect();
+            app.tick_20ms(&mixed, Some(&monitor));
+            app.core.tick_timers();
+            if let Some(err) = monitor.ws_error() {
+                panic!("WS error during noisy-kitchen speech ({lang}): {}", redact_secret(&err, &api_key));
+            }
+            if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+                std::thread::sleep(rem);
+            }
+        }
+        let speech_end_at = Instant::now();
+
+        // 3. Stream continuous -34 dBFS kitchen noise (NEVER digital silence) until EOS + reply.
+        let wait_start = Instant::now();
+        let max_wait = Duration::from_secs(12);
+        let mut quiet_ticks = 0usize;
+        let mut zombie_retracted = false;
+        while wait_start.elapsed() < max_wait {
+            let tick_t0 = Instant::now();
+            let bg = noise.next_frame(FRAME_SAMPLES);
+            app.tick_20ms(&bg, Some(&monitor));
+            app.core.tick_timers();
+            if let Some(err) = monitor.ws_error() {
+                panic!("WS error waiting for noisy-kitchen EOS ({lang}): {}", redact_secret(&err, &api_key));
+            }
+            if app.snap()["state"] == "home" {
+                zombie_retracted = true;
+                break;
+            }
+            let eos_seen = monitor.first_eos_at.lock().unwrap().is_some();
+            let turn_done = monitor.reply.lock().unwrap().completed
+                && app.snap()["state"] == "listening"
+                && app.player.tap_snapshot().active_sources == 0;
+            if eos_seen && turn_done {
+                quiet_ticks += 1;
+                if quiet_ticks >= 5 {
+                    break;
+                }
+            } else {
+                quiet_ticks = 0;
+            }
+            if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+                std::thread::sleep(rem);
+            }
+        }
+
+        let eos_ms = monitor
+            .first_eos_at
+            .lock()
+            .unwrap()
+            .map(|t| t.saturating_duration_since(speech_end_at).as_millis() as u64);
+        let ttfa_ms = monitor
+            .first_audio_at
+            .lock()
+            .unwrap()
+            .map(|t| t.saturating_duration_since(speech_end_at).as_millis() as u64);
+        let input_transcript = monitor.input_transcript.lock().unwrap().trim().to_string();
+        let output_transcript = monitor.output_transcript.lock().unwrap().trim().to_string();
+        let tool_calls = monitor.tool_calls.lock().unwrap().clone();
+        let ws_error = monitor.ws_error().map(|e| redact_secret(&e, &api_key));
+        let hw_nonzero = app.hw_nonzero_samples;
+        let tool_matched = tool_calls.iter().any(|tc| {
+            tc["name"]
+                .as_str()
+                .is_some_and(|n| expected_tools.contains(&n))
+        });
+        let spanish_pt_halluc = has_spanish_or_portuguese_hallucination(&input_transcript)
+            || has_spanish_or_portuguese_hallucination(&output_transcript);
+        let lang_ok = if lang == "he" {
+            output_transcript.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c))
+        } else {
+            !output_transcript.is_empty()
+        };
+
+        let turn_pass = hw_nonzero == 0
+            && ws_error.is_none()
+            && !zombie_retracted
+            && eos_ms.is_some_and(|ms| ms < 2_000)
+            && !input_transcript.is_empty()
+            && tool_matched
+            && !spanish_pt_halluc
+            && lang_ok;
+
+        app.stop_voice(Some(&monitor));
+        json!({
+            "lang": lang,
+            "end_of_speech_ms": eos_ms,
+            "ttfa_from_speech_end_ms": ttfa_ms,
+            "input_transcript": input_transcript,
+            "output_transcript": output_transcript,
+            "tool_calls": tool_calls,
+            "tool_matched": tool_matched,
+            "spanish_or_portuguese_hallucination": spanish_pt_halluc,
+            "lang_ok": lang_ok,
+            "zombie_retracted": zombie_retracted,
+            "hw_nonzero_samples": hw_nonzero,
+            "ws_error": ws_error,
+            "pass": turn_pass,
+        })
+    };
+
+    let en_turn = run_noisy_turn("en", &en_wav_path, en_expected_tools);
+    let he_turn = run_noisy_turn("he", &he_corpus, &["clock_now", "clock", "time"]);
+    let max_eos_ms = [
+        en_turn["end_of_speech_ms"].as_u64().unwrap_or(u64::MAX),
+        he_turn["end_of_speech_ms"].as_u64().unwrap_or(u64::MAX),
+    ]
+    .into_iter()
+    .max()
+    .unwrap();
+    let all_pass = en_turn["pass"] == true && he_turn["pass"] == true;
+
+    let report = json!({
+        "schema_version": 1,
+        "scenario": "noisy_kitchen_eos_en_he",
+        "model": model,
+        "noise_floor_dbfs": (noise_dbfs * 10.0).round() / 10.0,
+        "max_end_of_speech_ms": max_eos_ms,
+        "turns": [en_turn, he_turn],
+        "pass": all_pass,
+    });
+    let _ = std::fs::create_dir_all(&out_dir);
+    let report_path = out_dir.join("noisy-kitchen-eos.json");
+    let _ = std::fs::write(
+        &report_path,
+        format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+    );
+    eprintln!("NOISY KITCHEN EOS REPORT ({}):\n{}", report_path.display(), report);
+
+    assert!(
+        all_pass,
+        "noisy-kitchen (-34 dBFS) EN/HE eval failed (max_end_of_speech_ms={max_eos_ms}): {report}"
     );
 }
 
@@ -3562,7 +4801,7 @@ mod quiet_duplex_and_pragmatics_eval {
             .sessions
             .set_resume_token("tok-preserve-dead-air");
 
-        // 1. Hands-free `VoiceTrigger::Wake` plays 0 wake chime audio and retracts quietly at 5.5 s.
+        // 1. Hands-free `VoiceTrigger::Wake` plays 0 wake chime audio and retracts quietly at 4.5 s.
         let wake_voice = Arc::new(EvalVoiceSession::new());
         app.controller.inject_qa_voice(wake_voice.clone());
         let wake_at = Instant::now();
@@ -3592,10 +4831,10 @@ mod quiet_duplex_and_pragmatics_eval {
         assert_eq!(
             app.snap()["state"],
             "listening",
-            "dead-air wake retracted prematurely before 5.5 s"
+            "dead-air wake retracted prematurely before 4.5 s"
         );
 
-        // With 0 speech frames, Core::tick_timers retracts quietly to Phase::Home after 5.5 s.
+        // With 0 speech frames, Core::tick_timers retracts quietly to Phase::Home after 4.5 s.
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut retracted = false;
         while Instant::now() < deadline {
@@ -3610,10 +4849,10 @@ mod quiet_duplex_and_pragmatics_eval {
         let elapsed = wake_at.elapsed();
         assert!(
             retracted,
-            "dead-air Wake did not retract quietly to Phase::Home after 5.5 s (elapsed={elapsed:?})"
+            "dead-air Wake did not retract quietly to Phase::Home after 4.5 s (elapsed={elapsed:?})"
         );
         assert!(
-            elapsed >= Duration::from_millis(5_200),
+            elapsed >= Duration::from_millis(4_200),
             "dead-air Wake retracted too early at {elapsed:?}"
         );
         assert!(
@@ -3623,7 +4862,7 @@ mod quiet_duplex_and_pragmatics_eval {
         assert_eq!(
             app.controller.runtime().ctx.sessions.resume_token().as_deref(),
             Some("tok-preserve-dead-air"),
-            "5.5 s dead-air retract must preserve ResumeToken"
+            "4.5 s dead-air retract must preserve ResumeToken"
         );
 
         // 2. Explicit `VoiceTrigger::Talk` still plays the wake chime (in 0 dB AudioTap).
