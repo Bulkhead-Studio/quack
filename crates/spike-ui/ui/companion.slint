@@ -848,8 +848,8 @@ export component CompanionWindow inherits Window {
     in property <[ChatRow]> dialogue-thread: [];
     in-out property <bool> voice-thread-open: false;
     in-out property <bool> voice-keep-reading: false;
-    property <bool> voice-dismissed: false;
-    property <bool> voice-error-dismissed: false;
+    in-out property <bool> voice-dismissed: false;
+    in-out property <bool> voice-error-dismissed: false;
     in property <string> heard: "";
     in property <string> answer: "";
     // Bar heights 0..1, left to right (72 bars).

@@ -881,7 +881,7 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
 
     for (width, height) in [(1280.0_f32, 800.0_f32), (800.0_f32, 1280.0_f32)] {
         Screen::window(&w).set_size(LogicalSize::new(width, height));
-        w.set_state("listening".into());
+        Screen::set_state(&w, "listening");
         w.set_heard("Raw ASR babble".into());
         w.set_answer("".into());
         w.set_voice_tool_text("".into());
@@ -931,7 +931,7 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
         tap(12.0, height - 12.0);
         assert!(!w.get_voice_thread_open());
 
-        w.set_state("speaking".into());
+        Screen::set_state(&w, "speaking");
         w.set_answer("Quack calm answer".into());
         let (tree_speaking, _) = w.qa_ui_tree();
         assert!(find_el(&tree_speaking, "Quack calm answer", "Text").is_some());
@@ -955,7 +955,7 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
             find_el(&tree_dismissed, "Voice bar", "Button").is_none(),
             "swipe up on Voice bar must dismiss docked bar ({width}x{height})"
         );
-        w.set_state("home".into());
+        Screen::set_state(&w, "home");
         w.set_voice_tool_text("".into());
     }
 }

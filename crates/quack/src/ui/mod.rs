@@ -1111,6 +1111,12 @@ macro_rules! impl_screen {
             fn set_state(&self, s: &str) {
                 $m::CompanionWindow::set_state(self, s.into());
                 $m::CompanionWindow::set_dialog(self, "".into());
+                if s == "listening" || !matches!(s, "listening" | "thinking" | "speaking" | "error") {
+                    $m::CompanionWindow::set_voice_dismissed(self, false);
+                    $m::CompanionWindow::set_voice_error_dismissed(self, false);
+                } else if s != "error" {
+                    $m::CompanionWindow::set_voice_error_dismissed(self, false);
+                }
                 if s == "ringing" {
                     $m::CompanionWindow::invoke_dismiss_transient_overlays(self);
                     $m::CompanionWindow::set_voice_thread_open(self, false);
