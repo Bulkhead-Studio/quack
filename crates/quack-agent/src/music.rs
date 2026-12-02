@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2228,6 +2229,7 @@ pub struct MusicService {
     pending_lyrics_open: Mutex<Option<bool>>,
     clock: Mutex<PlaybackClock>,
     active_challenge: Mutex<Option<AccountLinkChallenge>>,
+    state_revision: AtomicU64,
 }
 
 impl MusicService {
@@ -2268,6 +2270,7 @@ impl MusicService {
             pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
             active_challenge: Mutex::new(None),
+            state_revision: AtomicU64::new(0),
         })
     }
 
@@ -2290,6 +2293,7 @@ impl MusicService {
             pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
             active_challenge: Mutex::new(None),
+            state_revision: AtomicU64::new(0),
         }
     }
 
@@ -2297,8 +2301,13 @@ impl MusicService {
         &self.accounts
     }
 
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision.load(Ordering::Acquire)
+    }
+
     pub fn set_external_session(&self, session: Option<ExternalPlaybackSummary>) {
         *self.external_session.lock().unwrap() = session;
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn take_pending_external_controls(&self) -> Vec<MusicTransportAction> {
@@ -2562,6 +2571,7 @@ impl MusicService {
                 };
                 *self.clock.lock().unwrap() =
                     PlaybackClock::anchored(0, true, 100, state.clock_confidence);
+                self.state_revision.fetch_add(1, Ordering::AcqRel);
                 state.clone()
             } else {
                 NowPlayingState {
@@ -2659,6 +2669,7 @@ impl MusicService {
         }
         let mut state = self.now_playing.lock().unwrap();
         self.apply_transport(&mut state, action);
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
         Ok(state.clone())
     }
 
@@ -2688,6 +2699,7 @@ impl MusicService {
         let mut state = self.now_playing.lock().unwrap();
         if *state == state_before {
             self.apply_transport(&mut state, action);
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -2788,6 +2800,9 @@ impl MusicService {
         state.paused = false;
         state.position_ms = 0;
         *self.clock.lock().unwrap() = PlaybackClock::default();
+        if was_playing || was_external {
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+        }
         was_playing || was_external
     }
 
@@ -2795,6 +2810,7 @@ impl MusicService {
         let mut state = self.now_playing.lock().unwrap();
         state.lyrics_visible = visible;
         *self.pending_lyrics_open.lock().unwrap() = Some(visible);
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
         let mut snap = state.clone();
         drop(state);
         if !(snap.playing || snap.paused)
@@ -2810,6 +2826,7 @@ impl MusicService {
         state.lyrics_visible = !state.lyrics_visible;
         let visible = state.lyrics_visible;
         *self.pending_lyrics_open.lock().unwrap() = Some(visible);
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
         let mut snap = state.clone();
         drop(state);
         if !(snap.playing || snap.paused)
@@ -2883,6 +2900,7 @@ impl MusicService {
         state.clock_confidence = confidence;
         *self.clock.lock().unwrap() =
             PlaybackClock::anchored(position_ms, playing, output_latency_ms, confidence);
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     pub async fn start_account_link(

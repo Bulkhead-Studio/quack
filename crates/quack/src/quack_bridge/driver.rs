@@ -55,6 +55,7 @@ pub struct QuackUiDriver {
     pub(super) last_airplay_audio_active: bool,
     pub(super) last_local_music_active: bool,
     pub(super) last_local_music_playing: bool,
+    pub(super) last_music_revision: u64,
     pub(super) last_enroll_active: bool,
     pub(super) quack_music_active: bool,
     pub(super) last_music_key: Option<(MusicView, bool, String)>,
@@ -176,6 +177,7 @@ impl QuackUiDriver {
             last_airplay_audio_active: false,
             last_local_music_active: false,
             last_local_music_playing: false,
+            last_music_revision: 0,
             last_enroll_active: false,
             quack_music_active: false,
             last_music_key: None,
@@ -437,12 +439,22 @@ impl QuackUiDriver {
         } else {
             Duration::from_millis(250)
         };
+        let mirror_changed = screen.get_mirror_active() != self.last_mirror_active;
+        let music_changed =
+            self.controller.runtime.ctx.music.state_revision() != self.last_music_revision;
+        let youtube_changed = self.controller.runtime.ctx.youtube.launch_revision()
+            != self.last_youtube_launch_revision
+            || self.controller.runtime.ctx.youtube.stop_revision() != self.last_youtube_stop_revision
+            || crate::ui::webview::youtube_active() != self.last_youtube_webview_active;
         if ready
             || dirty
             || wake_gen_changed
             || app_open_changed
             || visible_state_changed
             || enroll_active
+            || mirror_changed
+            || music_changed
+            || youtube_changed
             || self.projected_focus != Some(settings.focus_mode)
             || (revision_changed && !volume_only)
             || self.last_sync.elapsed() >= sync_interval
@@ -556,12 +568,14 @@ impl QuackUiDriver {
         // another pass on the next tick.
         self.projected_settings = Some(self.controller.runtime.ctx.settings.get());
         self.prepare_sound();
+        let mirror_entered = screen.get_mirror_active() && !self.last_mirror_active;
         self.project_music(screen);
+        self.last_music_revision = self.controller.runtime.ctx.music.state_revision();
         self.project_youtube(screen);
         let external_media_playing = (self.quack_music_active && !screen.get_music_paused())
             || crate::ui::webview::youtube_active()
             || screen.get_mirror_active();
-        if external_media_playing != self.last_external_media_playing {
+        if external_media_playing != self.last_external_media_playing || mirror_entered {
             self.last_external_media_playing = external_media_playing;
             let _ = self
                 .core_tx
