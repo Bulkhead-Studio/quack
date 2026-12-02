@@ -4447,7 +4447,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let s = c.settings.get();
-                    let active_ids = if !s.active_wake_words.is_empty() {
+                    let configured_active = if !s.active_wake_words.is_empty() {
                         s.active_wake_words.clone()
                     } else if let Some(ref w) = s.wake_word {
                         vec![w.clone()]
@@ -4456,8 +4456,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     };
                     let models = c
                         .wake_backend()
-                        .map(|b| b.list_models(&active_ids))
+                        .map(|b| b.list_models(&configured_active))
                         .unwrap_or_default();
+                    let active_ids = if !models.is_empty() {
+                        models
+                            .iter()
+                            .filter(|m| m.active)
+                            .map(|m| m.id.clone())
+                            .collect()
+                    } else {
+                        configured_active
+                    };
                     Ok(json!({
                         "max_active": MAX_ACTIVE_WAKE_WORDS,
                         "active": active_ids,
@@ -4484,17 +4493,50 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let ids: Vec<String> = args
+                    let raw_ids: Vec<String> = args
                         .get("ids")
                         .ok_or_else(|| tool_err("wake.set_active requires ids array"))
                         .and_then(|v| {
                             serde_json::from_value(v.clone())
                                 .map_err(|_| tool_err("ids must be an array of wake word IDs"))
                         })?;
-                    if ids.len() > MAX_ACTIVE_WAKE_WORDS {
+                    if raw_ids.len() > MAX_ACTIVE_WAKE_WORDS {
                         return Err(tool_err(format!(
                             "up to {MAX_ACTIVE_WAKE_WORDS} wake words can be active at once"
                         )));
+                    }
+                    let mut ids = raw_ids;
+                    if let Some(backend) = c.wake_backend() {
+                        let discovered = backend.list_models(&[]);
+                        if !discovered.is_empty() {
+                            let mut canonical = Vec::with_capacity(ids.len());
+                            let mut unknown = Vec::new();
+                            for raw in &ids {
+                                let clean = raw.trim();
+                                if clean.is_empty() {
+                                    return Err(tool_err("wake word IDs must be non-empty"));
+                                }
+                                if let Some(found) =
+                                    discovered.iter().find(|m| m.id.eq_ignore_ascii_case(clean))
+                                {
+                                    if !canonical.contains(&found.id) {
+                                        canonical.push(found.id.clone());
+                                    }
+                                } else {
+                                    unknown.push(clean.to_string());
+                                }
+                            }
+                            if !unknown.is_empty() {
+                                let available: Vec<&str> =
+                                    discovered.iter().map(|m| m.id.as_str()).collect();
+                                return Err(tool_err(format!(
+                                    "unknown or unavailable wake word ID(s): {} (available: {})",
+                                    unknown.join(", "),
+                                    available.join(", ")
+                                )));
+                            }
+                            ids = canonical;
+                        }
                     }
                     let updated = c
                         .settings
@@ -8172,7 +8214,23 @@ mod tests {
         assert!(set_ok.ok, "{:?}", set_ok.output);
         assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["hey_quack", "quack_he"]);
 
-        // 2. Reject >4 active wake words cleanly.
+        // 2. Reject unknown/unavailable wake word IDs cleanly without mutating settings,
+        //    and reject >4 active wake words cleanly.
+        let unknown = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_active",
+                json!({ "ids": ["okay_alfred"] }),
+            )
+            .await;
+        assert!(!unknown.ok, "unknown wake ID must be rejected cleanly");
+        assert!(
+            unknown.output.to_string().contains("hey_quack"),
+            "rejection should list available IDs: {:?}",
+            unknown.output
+        );
+        assert_eq!(rt.ctx.settings.get().active_wake_words, vec!["hey_quack", "quack_he"]);
+
         let too_many = rt
             .invoke(
                 CallerPrincipal::TouchUi,
@@ -8213,6 +8271,20 @@ mod tests {
         let listed = rt.invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({})).await;
         assert!(listed.ok);
         assert_eq!(listed.output["models"].as_array().unwrap().len(), 2);
+        assert_eq!(listed.output["active"], json!(["hey_quack", "quack_he"]));
+
+        // Even if persisted settings contain a stale/unavailable ID (split-brain), wake.list
+        // aligns `active` with the backend's actual active models.
+        rt.ctx
+            .settings
+            .patch(SettingsPatch {
+                active_wake_words: Some(vec!["stale_missing".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let listed_stale = rt.invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({})).await;
+        assert!(listed_stale.ok);
+        assert_eq!(listed_stale.output["active"], json!([]));
 
         let deleted = rt
             .invoke(CallerPrincipal::TouchUi, "wake.delete", json!({ "id": "quack_he" }))
@@ -8225,6 +8297,24 @@ mod tests {
         assert!(prompt_he.contains("Hebrew"), "{prompt_he}");
         assert_eq!(rt.ctx.language_for_transcript_with_hint("", Some("ru")), "ru");
         assert_eq!(rt.ctx.language_for_transcript_with_hint("שלום", Some("en")), "he");
+
+        // 6. When no wake_backend is attached (offline/unit-test runtime), preserve existing
+        //    settings-only wake.set_active and wake.list behavior.
+        let bare_dir = dir.join("bare");
+        let bare_rt = QuackRuntime::new(QuackRuntimeConfig::new(bare_dir)).unwrap();
+        let bare_set = bare_rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "wake.set_active",
+                json!({ "ids": ["hey_quack"] }),
+            )
+            .await;
+        assert!(bare_set.ok, "{:?}", bare_set.output);
+        let bare_list = bare_rt
+            .invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({}))
+            .await;
+        assert!(bare_list.ok);
+        assert_eq!(bare_list.output["active"], json!(["hey_quack"]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
