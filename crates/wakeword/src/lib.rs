@@ -28,13 +28,14 @@ pub use enroll::{
     ENROLL_TAKES_REQUIRED, EnrollRejectReason, MAX_VOICE_CLUSTERS, QUACK_WAKE_SIDECAR_VERSION,
     QuackWakeSidecar, ValidatedTake, WakeEnrollPreset, build_calibrated_cluster,
     delete_user_wakeword, estimate_ambient_floor_dbfs, inspect_rustpotter_entry,
-    localized_quack_presets, preset_for_language, sanitize_wake_id, save_enrolled_wakeword,
-    synthetic_kitchen_negative_pcm, trim_and_validate_take,
+    localized_quack_presets, preset_for_language, rustpotter_sidecar_version, sanitize_wake_id,
+    save_enrolled_wakeword, synthetic_kitchen_negative_pcm, trim_and_validate_take,
 };
 pub use manifest::{Manifest, Micro, Model};
 pub use rustpotter_ref::{
-    RPW_DEFAULT_MFCC_SIZE, RustpotterSpotterConfig, ScoreMode, SpotterNearMiss, VadMode,
-    WakewordRef, calibrate_cluster_thresholds, leave_one_out_positive_scores,
+    RPW_DEFAULT_MFCC_SIZE, RPW_SPEECH_SAFE_AVG_THRESHOLD_FLOOR, RPW_SPEECH_SAFE_THRESHOLD_FLOOR,
+    RustpotterSpotterConfig, ScoreMode, SpotterNearMiss, VadMode, WakewordRef,
+    calibrate_cluster_thresholds, leave_one_out_positive_scores,
 };
 
 /// The only sample rate the front end takes.

@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 
 use quack_agent::state::WakeModelSummary;
 use wakeword::{
-    DetectorConfig, MAX_ACTIVE_WAKE_WORDS, WakeEngineKind, WakeModelMeta, WakeSensitivityLevel,
-    WakeSlotSpec, inspect_mww_manifest, inspect_rustpotter_entry,
+    DetectorConfig, MAX_ACTIVE_WAKE_WORDS, QUACK_WAKE_SIDECAR_VERSION, WakeEngineKind,
+    WakeModelMeta, WakeSensitivityLevel, WakeSlotSpec, inspect_mww_manifest,
+    inspect_rustpotter_entry, rustpotter_sidecar_version,
 };
 
 use crate::config::QuackWakeCfg;
@@ -50,13 +51,18 @@ pub struct WakeWordModelInfo {
 
 impl WakeWordModelInfo {
     fn from_meta(meta: WakeModelMeta) -> Self {
+        let language_hint = if is_multilingual_brand_wake_id(&meta.id) {
+            None
+        } else {
+            meta.language_hint
+        };
         Self {
             id: meta.id,
             phrase: format_wake_phrase(&meta.phrase),
             manifest_path: meta.path,
             engine: meta.engine,
             cluster_paths: meta.cluster_paths,
-            language_hint: meta.language_hint,
+            language_hint,
             user_recorded: meta.user_recorded,
             voice_clusters: meta.voice_clusters as usize,
             read_only: meta.read_only,
@@ -169,6 +175,20 @@ pub fn format_wake_phrase(raw: &str) -> String {
         .join(" ")
 }
 
+/// Universal multilingual proper brand wake phrase IDs (`"Hey Quack"`) that are spoken before
+/// English, Hebrew, Russian, etc. and must remain language-neutral (`language_hint: None`).
+pub fn is_multilingual_brand_wake_id(id: &str) -> bool {
+    id.trim().eq_ignore_ascii_case("hey_quack")
+}
+
+/// Returns `true` if a discovered Rustpotter entry is a legacy v2 (or bare `.rpw`) model rather
+/// than an explicit v3+ user-recorded override.
+fn is_legacy_rustpotter_entry(model: &WakeWordModelInfo) -> bool {
+    model.engine == WakeEngineKind::Rustpotter
+        && rustpotter_sidecar_version(&model.manifest_path)
+            .is_none_or(|ver| ver < QUACK_WAKE_SIDECAR_VERSION)
+}
+
 /// Legacy unrelated third-party wake-word IDs (test fixtures or inherited upstream HA models)
 /// that must never auto-discover, default, display, or wake Project Quack.
 pub fn is_legacy_unrelated_builtin_wake_id(id: &str) -> bool {
@@ -191,6 +211,9 @@ fn scan_dir(
     paths.sort();
 
     // First pass: microWakeWord v2 manifests (*.json, excluding *.quack-wake.json sidecars).
+    // When a built-in neural `hey_quack.tflite` is discovered alongside an older legacy v2
+    // (or bare `.rpw`) recording in `<state_dir>/wakewords/`, prefer the neural model unless
+    // the user explicitly recorded a v3+ override.
     for path in &paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.ends_with(".quack-wake.json") {
@@ -199,9 +222,15 @@ fn scan_dir(
         if path.extension().and_then(|e| e.to_str()) == Some("json")
             && let Some(meta) = inspect_mww_manifest(path, read_only)
             && !is_legacy_unrelated_builtin_wake_id(&meta.id)
-            && seen.insert(meta.id.clone())
         {
-            out.push(WakeWordModelInfo::from_meta(meta));
+            if seen.insert(meta.id.clone()) {
+                out.push(WakeWordModelInfo::from_meta(meta));
+            } else if is_multilingual_brand_wake_id(&meta.id)
+                && let Some(slot) = out.iter_mut().find(|m| m.id == meta.id)
+                && is_legacy_rustpotter_entry(slot)
+            {
+                *slot = WakeWordModelInfo::from_meta(meta);
+            }
         }
     }
 
@@ -314,7 +343,7 @@ pub fn discover_wake_models_with_config(
             if !entry.phrase.trim().is_empty() {
                 m.phrase = format_wake_phrase(&entry.phrase);
             }
-            if !entry.language.trim().is_empty() {
+            if !entry.language.trim().is_empty() && !is_multilingual_brand_wake_id(&m.id) {
                 m.language_hint = Some(entry.language.trim().to_ascii_lowercase());
             }
             if entry.cutoff.is_some() {
@@ -335,7 +364,7 @@ pub fn discover_wake_models_with_config(
                 if !entry.phrase.trim().is_empty() {
                     m.phrase = format_wake_phrase(&entry.phrase);
                 }
-                if !entry.language.trim().is_empty() {
+                if !entry.language.trim().is_empty() && !is_multilingual_brand_wake_id(&m.id) {
                     m.language_hint = Some(entry.language.trim().to_ascii_lowercase());
                 }
                 let mut info = WakeWordModelInfo::from_meta(m.clone());
@@ -378,6 +407,14 @@ pub fn resolve_wake_model(
         if let Some(found) = models.iter().find(|m| m.manifest_path == p) {
             return Some(found.clone());
         }
+    }
+    // Zero-setup default on fresh units: prefer built-in neural `"hey_quack"`, then any `"hey_quack"`.
+    if let Some(found) = models
+        .iter()
+        .find(|m| is_multilingual_brand_wake_id(&m.id) && m.engine == WakeEngineKind::MicroWakeWord)
+        .or_else(|| models.iter().find(|m| is_multilingual_brand_wake_id(&m.id)))
+    {
+        return Some(found.clone());
     }
     models.first().cloned()
 }
@@ -596,7 +633,11 @@ pub fn discover_stop_models(
 
     // Keep all user drop-ins (`!read_only`), all universal/English/multilingual built-ins, and
     // single-language built-ins (e.g. Italian `basta`) only when that language is configured.
+    // Never load `snooze*` quick-phrase models into the stop-word manager.
     out.retain(|m| {
+        if is_snooze_model_id(&m.id) {
+            return false;
+        }
         if !m.read_only {
             return true;
         }
@@ -657,6 +698,14 @@ pub fn discover_snooze_models(
 
     for sub in ["quickword", "stopword", "wakeword"] {
         scan_dir(&character_dir.join(sub), true, &mut seen, &mut out);
+    }
+    if !characters_dir.as_os_str().is_empty() {
+        scan_dir(
+            &characters_dir.join("alfred").join("quickword"),
+            true,
+            &mut seen,
+            &mut out,
+        );
     }
     let repo_characters = character::repo_characters();
     scan_dir(&repo_characters.join("alfred/quickword"), true, &mut seen, &mut out);
@@ -949,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn discovers_optional_snooze_models_and_returns_none_when_absent() {
+    fn discovers_builtin_and_user_snooze_models_and_excludes_unrelated_wake_words() {
         let base = std::env::temp_dir().join(format!("quack-snooze-models-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let state_dir = base.join("state");
@@ -966,9 +1015,17 @@ mod tests {
         )
         .unwrap();
 
+        let builtin =
+            discover_snooze_models(&state_dir, &char_dir, &chars_dir, &["en".into()], "en", "en");
         assert!(
-            discover_snooze_models(&state_dir, &char_dir, &chars_dir, &["en".into()], "en", "en")
-                .is_empty()
+            builtin.iter().all(|m| is_snooze_model_id(&m.id)),
+            "unrelated wake models must never populate snooze slot: {builtin:?}"
+        );
+        assert!(
+            builtin
+                .iter()
+                .any(|m| m.id == "snooze" && m.engine == WakeEngineKind::MicroWakeWord && m.read_only),
+            "expected built-in microWakeWord snooze model: {builtin:?}"
         );
         assert!(
             build_snooze_manager(
@@ -980,10 +1037,10 @@ mod tests {
                 "en",
                 &DetectorConfig::default()
             )
-            .is_none()
+            .is_some()
         );
 
-        // User-enrolled `snooze.rpw` in `<state_dir>/wakewords/` is discovered cleanly.
+        // User-enrolled `snooze.rpw` in `<state_dir>/wakewords/` overrides built-in cleanly.
         let pcm: Vec<i16> = (0..12_800)
             .map(|i| (8000.0 * (2.0 * std::f32::consts::PI * 360.0 * i as f32 / 16000.0).sin()) as i16)
             .collect();
@@ -1018,6 +1075,94 @@ mod tests {
             )
             .is_some()
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hey_quack_is_multilingual_prefers_builtin_mww_over_legacy_v2_rpw_and_preserves_v3_override() {
+        let base = std::env::temp_dir().join(format!("quack-hey-quack-prec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let opt_root = base.join("opt");
+        let char_dir = opt_root.join("characters/alfred");
+        std::fs::create_dir_all(state_dir.join("wakewords")).unwrap();
+        std::fs::create_dir_all(opt_root.join("wakewords")).unwrap();
+        std::fs::create_dir_all(&char_dir).unwrap();
+
+        // Built-in neural `hey_quack` in `opt/wakewords/` (even if single-language manifest).
+        std::fs::write(opt_root.join("wakewords/hey_quack.tflite"), b"dummy").unwrap();
+        std::fs::write(
+            opt_root.join("wakewords/hey_quack.json"),
+            r#"{"type":"micro","wake_word":"Hey Quack","model":"hey_quack.tflite","trained_languages":["en"],"version":2,"micro":{"probability_cutoff":0.9,"sliding_window_size":5}}"#,
+        )
+        .unwrap();
+
+        // 1. Fresh unit with zero user recordings: built-in hey_quack is multilingual & default.
+        let fresh = discover_wake_models(&state_dir, &char_dir, "");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "hey_quack");
+        assert_eq!(fresh[0].engine, WakeEngineKind::MicroWakeWord);
+        assert_eq!(fresh[0].language_hint, None);
+        assert_eq!(fresh[0].household_subtitle(), "Multilingual · Built-in");
+        let active = resolve_active_wake_models(&fresh, &[], None, &[], "", 4);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "hey_quack");
+
+        // 2. Legacy v2 recorded `hey_quack.rpw` in `<state_dir>/wakewords/` must yield to built-in mWW.
+        let pcm: Vec<i16> = (0..12_800)
+            .map(|i| (8000.0 * (2.0 * std::f32::consts::PI * 340.0 * i as f32 / 16000.0).sin()) as i16)
+            .collect();
+        let rpw =
+            WakewordRef::build_from_pcm_takes("hey_quack".into(), &[&pcm], Some(0.55), Some(0.42), 16)
+                .unwrap();
+        rpw.save_to_file(&state_dir.join("wakewords/hey_quack.rpw")).unwrap();
+        let v2_sidecar = wakeword::QuackWakeSidecar {
+            version: 2,
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: WakeEngineKind::Rustpotter,
+            language_hint: Some("en".into()),
+            clusters: vec!["hey_quack.rpw".into()],
+            calibrated_threshold: 0.55,
+            calibrated_avg_threshold: 0.42,
+            created_unix: 1_700_000_000,
+        };
+        std::fs::write(
+            state_dir.join("wakewords/hey_quack.quack-wake.json"),
+            serde_json::to_string_pretty(&v2_sidecar).unwrap(),
+        )
+        .unwrap();
+
+        let with_v2 = discover_wake_models(&state_dir, &char_dir, "");
+        assert_eq!(with_v2.len(), 1);
+        assert_eq!(
+            with_v2[0].engine,
+            WakeEngineKind::MicroWakeWord,
+            "built-in microWakeWord hey_quack must win over legacy v2 Rustpotter recording"
+        );
+        assert_eq!(with_v2[0].language_hint, None);
+
+        // 3. Explicit v3+ user-recorded `hey_quack` override IS preserved (and stays multilingual).
+        save_enrolled_wakeword(
+            &state_dir.join("wakewords"),
+            "hey_quack",
+            "Hey Quack",
+            Some("en".into()),
+            &rpw,
+            false,
+            1_700_000_100,
+        )
+        .unwrap();
+        let with_v3 = discover_wake_models(&state_dir, &char_dir, "");
+        assert_eq!(with_v3.len(), 1);
+        assert_eq!(
+            with_v3[0].engine,
+            WakeEngineKind::Rustpotter,
+            "explicit v3+ user-recorded hey_quack override must be preserved"
+        );
+        assert_eq!(with_v3[0].language_hint, None);
+        assert_eq!(with_v3[0].household_subtitle(), "Multilingual · Recorded · 1 voice");
 
         let _ = std::fs::remove_dir_all(&base);
     }
