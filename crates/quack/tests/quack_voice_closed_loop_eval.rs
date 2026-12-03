@@ -4378,7 +4378,93 @@ fn run_bargein_scenario(
     failures: &mut Vec<String>,
     metrics: &mut LiveScenarioMetrics,
 ) -> Result<(), LiveJobError> {
-    // Scenario 5: Short <200ms transient immunity + Double-talk human barge-in during playback.
+    let opener_item = ctx
+        .corpus_by_id
+        .get("en_bargein_opener")
+        .or_else(|| ctx.corpus_by_id.get("en_timer"))
+        .unwrap();
+    let opener_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&opener_item.filename)).unwrap();
+
+    // Scenario 5a: Short <200ms transient immunity + retract <= 200ms in its own live speaking turn.
+    let (_t_voice, transient_monitor, t_wake_ms) =
+        start_fresh_live_session(app, ctx.api_key, ctx.model, Some("en"))?;
+    metrics.wake_to_connect_samples_ms.push(t_wake_ms);
+    app.reset_window_metrics();
+    transient_monitor.reset_turn();
+    for chunk in opener_wav.chunks(FRAME_SAMPLES) {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&transient_monitor));
+        if let Some(err) = transient_monitor.ws_error()
+            && is_billing_or_auth_error(&err)
+        {
+            return Err(LiveJobError::Blocked(format!(
+                "billing/auth: {}",
+                redact_secret(&err, ctx.api_key)
+            )));
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let mut transient_speaking_ticks = 0u32;
+    let wait_t_speak = Instant::now();
+    let mut t_entered_at: Option<Instant> = None;
+    while wait_t_speak.elapsed() < Duration::from_secs(18) {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&transient_monitor));
+        if app.snap()["state"] == "speaking" {
+            let entered = *t_entered_at.get_or_insert_with(Instant::now);
+            if app.recent_speaker_rms_dbfs > -42.0 && app.recent_raw_echo_energy.is_some() {
+                transient_speaking_ticks += 1;
+            }
+            if transient_speaking_ticks >= 22 && entered.elapsed() >= Duration::from_millis(420) {
+                break;
+            }
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let transient_frames = load_active_speech_frames(7, -18.0);
+    let mut transient_ok = transient_speaking_ticks >= 22;
+    for chunk in &transient_frames {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(chunk, Some(&transient_monitor));
+        if app.snap()["state"] != "speaking" || transient_monitor.interrupted_count() > 0 {
+            transient_ok = false;
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let retract_t0 = Instant::now();
+    for _ in 0..4 {
+        let tick_t0 = Instant::now();
+        app.tick_20ms(&[], Some(&transient_monitor));
+        if app.snap()["state"] != "speaking" || transient_monitor.interrupted_count() > 0 {
+            transient_ok = false;
+        }
+        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let transient_retract_ms = retract_t0.elapsed().as_secs_f64() * 1000.0;
+    metrics
+        .false_interrupt_retract_samples_ms
+        .push(transient_retract_ms);
+    if !transient_ok {
+        failures.push(
+            "Scenario 5a: <200 ms transient prematurely interrupted active live Speaking TTS or speaking warmup missed".into(),
+        );
+    }
+    if transient_retract_ms > 200.0 {
+        failures.push(format!(
+            "Scenario 5a: false_interrupt_retract_ms={transient_retract_ms:.1} > 200.0 ms"
+        ));
+    }
+    app.stop_voice(Some(&transient_monitor));
+
+    // Scenario 5b: Double-talk human barge-in during fresh active Speaking TTS (`en_bargein`).
     let bargein_item = ctx.corpus_by_id.get("en_bargein").unwrap();
     let bargein_raw = read_wav_16k_mono(&ctx.corpus_dir.join(&bargein_item.filename)).unwrap();
     let (_voice, barge_monitor, wake_ms) =
@@ -4387,15 +4473,6 @@ fn run_bargein_scenario(
     app.reset_window_metrics();
     barge_monitor.reset_turn();
 
-    // Trigger a continuous spoken reply (`en_bargein_opener`: count slowly 1..12), wait for
-    // 400 ms of active speaker playback so Gemini is squarely mid-utterance, verify a <200 ms
-    // transient does not false-interrupt, then inject sustained double-talk barge-in.
-    let opener_item = ctx
-        .corpus_by_id
-        .get("en_bargein_opener")
-        .or_else(|| ctx.corpus_by_id.get("en_timer"))
-        .unwrap();
-    let opener_wav = read_wav_16k_mono(&ctx.corpus_dir.join(&opener_item.filename)).unwrap();
     for chunk in opener_wav.chunks(FRAME_SAMPLES) {
         let tick_t0 = Instant::now();
         app.tick_20ms(chunk, Some(&barge_monitor));
@@ -4411,7 +4488,7 @@ fn run_bargein_scenario(
             std::thread::sleep(rem);
         }
     }
-    const REQUIRED_SPEAKING_TICKS: u32 = 22;
+    const REQUIRED_SPEAKING_TICKS: u32 = 20;
     let mut speaking_ticks = 0u32;
     let mut echo_energy = 0.0;
     let wait_speak = Instant::now();
@@ -4436,7 +4513,7 @@ fn run_bargein_scenario(
                 echo_energy += energy;
             }
             if speaking_ticks >= REQUIRED_SPEAKING_TICKS
-                && entered.elapsed() >= Duration::from_millis(420)
+                && entered.elapsed() >= Duration::from_millis(380)
             {
                 break;
             }
@@ -4459,46 +4536,6 @@ fn run_bargein_scenario(
             details: format!("only {speaking_ticks}/{REQUIRED_SPEAKING_TICKS} active echo frames"),
         });
         return Ok(());
-    }
-
-    // 5a. Short <200 ms transient (140 ms burst + 80 ms gap) during active Speaking must NOT
-    // truncate TTS and must retract cleanly <= 200 ms before real barge-in begins.
-    let transient_frames = load_active_speech_frames(7, -18.0);
-    let mut transient_ok = true;
-    for chunk in &transient_frames {
-        let tick_t0 = Instant::now();
-        app.tick_20ms(chunk, Some(&barge_monitor));
-        if app.snap()["state"] != "speaking" || barge_monitor.interrupted_count() > 0 {
-            transient_ok = false;
-        }
-        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    let retract_t0 = Instant::now();
-    for _ in 0..4 {
-        let tick_t0 = Instant::now();
-        app.tick_20ms(&[], Some(&barge_monitor));
-        if app.snap()["state"] != "speaking" || barge_monitor.interrupted_count() > 0 {
-            transient_ok = false;
-        }
-        if let Some(rem) = Duration::from_millis(FRAME_MS as u64).checked_sub(tick_t0.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    let transient_retract_ms = retract_t0.elapsed().as_secs_f64() * 1000.0;
-    metrics
-        .false_interrupt_retract_samples_ms
-        .push(transient_retract_ms);
-    if !transient_ok {
-        failures.push(
-            "Scenario 5a: <200 ms transient prematurely interrupted active live Speaking TTS".into(),
-        );
-    }
-    if transient_retract_ms > 200.0 {
-        failures.push(format!(
-            "Scenario 5a: false_interrupt_retract_ms={transient_retract_ms:.1} > 200.0 ms"
-        ));
     }
 
     let raw_echo_dbfs = rms_dbfs_from_energy(echo_energy, u64::from(speaking_ticks) * FRAME_SAMPLES as u64)
@@ -4585,6 +4622,8 @@ fn run_bargein_scenario(
             std::thread::sleep(rem);
         }
     }
+    let end_state = app.snap()["state"].clone();
+    let end_speaker_rms = app.recent_speaker_rms_dbfs;
     let server_barge_in = barge_monitor.interrupted_count() > 0;
     let struct_metrics = app.metrics_snapshot(Some(&barge_monitor), None);
     metrics
@@ -4601,7 +4640,7 @@ fn run_bargein_scenario(
     let human_double_talk_barge_in = server_barge_in || local_barge_in_confirmed;
     if !human_double_talk_barge_in {
         failures.push(format!(
-            "Scenario 5: no confirmed human barge-in (active_frames={speaking_ticks}, pre_barge_state={pre_barge_state}, opener_tools={tool_calls_before}, measured_echo={raw_echo_dbfs:.1} dBFS, active_speech={speech_dbfs:.1} dBFS, local_flush_seen={local_barge_triggered}, followup_tool={followup_tool_ran})",
+            "Scenario 5: no confirmed human barge-in (active_frames={speaking_ticks}, pre_barge_state={pre_barge_state}, end_state={end_state}, end_speaker_rms={end_speaker_rms:.1}, opener_tools={tool_calls_before}, measured_echo={raw_echo_dbfs:.1} dBFS, active_speech={speech_dbfs:.1} dBFS, local_flush_seen={local_barge_triggered}, followup_tool={followup_tool_ran})",
         ));
     }
     if let Some(ms) = barge_cutoff_ms {

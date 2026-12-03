@@ -9,7 +9,7 @@
 //!   (`ai-auth.json` from Phone Companion OR `GEMINI_API_KEY` env var with zero restart).
 //! - Sends `x-goog-api-key` as a sensitive HTTP header (never `?key=` in URLs) and
 //!   redacts credentials from all transport/HTTP error messages.
-//! - Shared `reqwest::Client` with `redirect::Policy::none()`, 8s default timeout,
+//! - Shared `reqwest::Client` with `redirect::Policy::none()`, 15s default timeout,
 //!   `rustls` ring crypto provider, SSRF validation, and 512 KiB streaming body cap.
 //! - Grounding sources are strictly filtered to `https://` URLs without control chars
 //!   or embedded credentials, and all output text/titles truncate on UTF-8 boundaries.
@@ -31,7 +31,7 @@ use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_WEB_SEARCH_MODEL: &str = "gemini-3.8-flash";
 pub const WEB_SEARCH_MODEL_ENV: &str = "QUACK_WEB_SEARCH_MODEL";
-pub const DEFAULT_WEB_SEARCH_TIMEOUT_SECS: u64 = 8;
+pub const DEFAULT_WEB_SEARCH_TIMEOUT_SECS: u64 = 15;
 pub const MAX_WEB_SEARCH_BODY_BYTES: usize = 512 * 1024;
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -372,7 +372,12 @@ impl WebSearchProvider for GeminiGroundedSearchProvider {
                 "role": "user",
                 "parts": [{ "text": clean_query }]
             }],
-            "tools": [{ "google_search": {} }]
+            "tools": [{ "google_search": {} }],
+            "generationConfig": {
+                "thinkingConfig": {
+                    "thinkingBudget": 0
+                }
+            }
         });
 
         let mut resp = self
@@ -709,6 +714,10 @@ mod tests {
             let req_json: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(req_json["tools"], json!([{ "google_search": {} }]));
             assert_eq!(
+                req_json["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                0
+            );
+            assert_eq!(
                 req_json["contents"][0]["parts"][0]["text"],
                 "How tall is Mount Everest?"
             );
@@ -829,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_enforces_configured_limit() {
         assert_eq!(WebSearchConfig::default().timeout_secs, DEFAULT_WEB_SEARCH_TIMEOUT_SECS);
-        assert_eq!(DEFAULT_WEB_SEARCH_TIMEOUT_SECS, 8);
+        assert_eq!(DEFAULT_WEB_SEARCH_TIMEOUT_SECS, 15);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
