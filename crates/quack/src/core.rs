@@ -1058,16 +1058,29 @@ impl Core {
             }
             CoreEvent::QaSilence { mute, tap_frames } => {
                 if mute {
+                    // Lock hardware output to bit-exact 0i16 BEFORE lifting user `speaker_muted`
+                    // so `AudioTap` observes internal sounds/TTS on `--leave-muted` canaries
+                    // while physical speakers stay triple-locked at 0 dB.
+                    self.d.player.set_silent_tap(true, tap_frames);
+                    let first_acquire = self.qa_saved_speaker_mute.is_none();
                     self.qa_saved_speaker_mute
                         .get_or_insert_with(|| self.d.player.is_speaker_muted());
-                } else if let Some(saved) = self.qa_saved_speaker_mute.take() {
-                    self.d.player.set_speaker_muted(saved);
-                }
-                self.d.player.set_silent_tap(mute, tap_frames);
-                if let Some(v) = &mut self.d.volume {
-                    v.set_shadow_mute(mute);
-                }
-                if !mute {
+                    if first_acquire {
+                        self.d.player.set_speaker_muted(false);
+                    }
+                    if let Some(v) = &mut self.d.volume {
+                        v.set_shadow_mute(true);
+                    }
+                } else {
+                    // Restore user `speaker_muted` BEFORE releasing `silent_tap` so a muted unit
+                    // never has an unmuted hardware window.
+                    if let Some(saved) = self.qa_saved_speaker_mute.take() {
+                        self.d.player.set_speaker_muted(saved);
+                    }
+                    self.d.player.set_silent_tap(false, 0);
+                    if let Some(v) = &mut self.d.volume {
+                        v.set_shadow_mute(false);
+                    }
                     self.publish_volume(false);
                 }
             }
@@ -3694,6 +3707,93 @@ mod tests {
         assert!(!unmuted_state.muted);
         assert!(!player.is_speaker_muted());
         assert!(!quack.runtime().ctx.settings.get().muted);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn qa_silence_captures_audiotap_on_persisted_muted_unit_and_restores_mute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                muted: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(0),
+            Some(70),
+        );
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        assert!(player.is_speaker_muted());
+
+        // Acquiring silent QA lease locks 0 dB hardware output before lifting digital speaker_muted
+        // so AudioTap captures internal audio while physical output stays bit-exact 0i16.
+        core.handle(CoreEvent::QaSilence {
+            mute: true,
+            tap_frames: 48_000,
+        });
+        assert!(player.is_silent_tap());
+        assert!(!player.is_speaker_muted());
+
+        let clip = audio::Clip::from_pcm(&[8_000i16; 1_920], 48_000).unwrap();
+        player.play(&clip);
+        let hw_out = player.render_frames(960, 1);
+        assert!(hw_out.iter().all(|&s| s == 0), "hardware output must remain bit-exact 0i16");
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "AudioTap must observe non-zero internal audio even on persisted muted units"
+        );
+
+        // Renewing an already-active QA lease must not clobber mid-QA mute tests.
+        assert!(core.on_speaker_volume(SpeakerVolumeAction::Mute).unwrap().muted);
+        assert!(player.is_speaker_muted());
+        core.handle(CoreEvent::QaSilence {
+            mute: true,
+            tap_frames: 48_000,
+        });
+        assert!(player.is_speaker_muted());
+
+        // Releasing QA lease restores persisted mute before releasing silent_tap.
+        core.handle(CoreEvent::QaSilence {
+            mute: false,
+            tap_frames: 0,
+        });
+        assert!(!player.is_silent_tap());
+        assert!(player.is_speaker_muted());
     }
 
     #[test]
