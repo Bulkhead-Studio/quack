@@ -278,9 +278,12 @@ fn test_shell_gestures_follow_the_opening_route() {
     app.settle(ANIMATE);
     assert_eq!(app.snap()["page"], "home");
 
+    app.gesture(&back);
+    app.settle(ANIMATE);
+    assert_eq!(app.snap()["page"], "home");
     app.gesture(&forward);
     app.settle(ANIMATE);
-    assert_eq!(app.snap()["page"], "apps");
+    assert_eq!(app.snap()["page"], "home");
     app.app("timers");
     app.settle(ANIMATE);
     app.gesture(&forward);

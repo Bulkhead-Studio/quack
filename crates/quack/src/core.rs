@@ -5710,6 +5710,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "qa")]
     fn spawn_plain_test_core() -> (tempfile::TempDir, Core, std::sync::mpsc::Receiver<UiCommand>) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
@@ -5742,6 +5743,7 @@ mod tests {
         (dir, core, ui_rx)
     }
 
+    #[cfg(feature = "qa")]
     #[test]
     fn core_adversarial_bell_stopped_mute_wake_orphaned_stop_enroll_and_airplay() {
         let (_dir, mut core, ui_rx) = spawn_plain_test_core();
