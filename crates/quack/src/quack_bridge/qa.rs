@@ -296,7 +296,7 @@ impl QuackUiDriver {
             let snap = self.qa_snapshot(screen);
             let settled = !screen.window().has_active_animations()
                 && self.qa.active_gesture.is_none()
-                && screen.is_voice_bar_settled();
+                && screen.is_transitions_settled();
             let now = Instant::now();
             let mut remaining = Vec::with_capacity(self.qa.waiters.len());
             for waiter in self.qa.waiters.drain(..) {
@@ -521,7 +521,7 @@ impl QuackUiDriver {
                 let snap = self.qa_snapshot(screen);
                 let settled = !screen.window().has_active_animations()
                     && self.qa.active_gesture.is_none()
-                    && screen.is_voice_bar_settled();
+                    && screen.is_transitions_settled();
                 if waiter.matches(&snap, settled) {
                     let _ = waiter.reply.send(Ok(json!({
                         "matched": true,

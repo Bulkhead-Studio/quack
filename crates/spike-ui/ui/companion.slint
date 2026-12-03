@@ -1329,6 +1329,11 @@ export component CompanionWindow inherits Window {
     out property <bool> qa-voice-bar-settled: !root.voice-bar-visible
         ? root.voice-bar-height <= 0.5px
         : root.voice-bar-height >= (root.voice-tool-text != "" || root.show-false-wake ? 117.5px : 75.5px);
+    out property <bool> qa-transitions-settled: root.qa-voice-bar-settled
+        && root.page-settle >= 0.999 && !page-settle-timer.running
+        && root.orient-settle >= 0.999 && !orient-settle-timer.running
+        && !back-dismiss-timer.running
+        && screensaver-overlay.qa-screensaver-settled;
     property <bool> timer-glance-page-allowed: root.quack-screensaver-active
         || root.norm-page == "home"
         || root.norm-page == "sounds-library"

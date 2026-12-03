@@ -83,9 +83,18 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         return bar_bottom
 
     def nest_hub_topbar_sounds(portrait, orientation, size):
-        snap = client.call("qa.snapshot")
+        client.call("app.open", app="sounds")
+        library_snap = client.call(
+            "qa.wait_for",
+            page="sounds-library",
+            portrait=portrait,
+            state="home",
+            voice_bar_height=0.0,
+            settled=True,
+            timeout_ms=4000,
+        )["snapshot"]
         fullbleed = False
-        if snap.get("sounds_packs_count", 0) > 0:
+        if library_snap.get("sounds_packs_count", 0) > 0:
             client.call("sounds.play", subject="duck", auto_create=False)
             client.call(
                 "qa.wait_for",
@@ -96,28 +105,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 settled=True,
                 timeout_ms=4000,
             )
-            time.sleep(0.05)
-            client.call(
-                "qa.wait_for",
-                sounds_fullbleed=True,
-                sounds_image_ready=True,
-                state="home",
-                voice_bar_height=0.0,
-                settled=True,
-                timeout_ms=2000,
-            )
             fullbleed = True
-        else:
-            client.call("app.open", app="sounds")
-            client.call(
-                "qa.wait_for",
-                page="sounds-library",
-                portrait=portrait,
-                state="home",
-                voice_bar_height=0.0,
-                settled=True,
-                timeout_ms=4000,
-            )
         try:
             before_img, _ = capture_image() if fullbleed else (None, None)
             client.call("qa.voice", step="start")

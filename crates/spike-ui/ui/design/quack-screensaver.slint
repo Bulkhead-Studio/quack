@@ -171,6 +171,11 @@ export component QuackScreensaverOverlay inherits Rectangle {
         easing: ease-in-out;
     }
 
+    out property <bool> qa-screensaver-settled: !root.active
+        ? root.open-progress <= 0.001
+        : (root.open-progress >= 0.999
+            && (root.active-slot == 0 ? root.slot-a-opacity >= 0.999 : root.slot-b-opacity >= 0.999));
+
     property <float> hud-amt: (root.hud-visible && root.active && root.open-progress > 0.45) ? 1.0 : 0.0;
     animate hud-amt {
         duration: (root.still || root.orient-snapping) ? 0ms : 220ms;

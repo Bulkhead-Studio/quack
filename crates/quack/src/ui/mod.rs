@@ -744,6 +744,9 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn is_voice_bar_settled(&self) -> bool {
         true
     }
+    fn is_transitions_settled(&self) -> bool {
+        self.is_voice_bar_settled()
+    }
     fn set_sounds_fullbleed(
         &self,
         title: &str,
@@ -1676,6 +1679,9 @@ macro_rules! impl_screen {
             }
             fn is_voice_bar_settled(&self) -> bool {
                 $m::CompanionWindow::get_qa_voice_bar_settled(self)
+            }
+            fn is_transitions_settled(&self) -> bool {
+                $m::CompanionWindow::get_qa_transitions_settled(self)
             }
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
                 set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows);
