@@ -189,14 +189,29 @@ fn is_cjk_punctuation(c: char) -> bool {
 }
 
 fn is_noise_tag_inner(inner: &str) -> bool {
-    let norm = inner
+    let trimmed = inner.trim();
+    let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let norm = trimmed
         .trim()
         .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-' && c != '_')
         .to_ascii_lowercase();
     if norm.is_empty() {
         return false;
     }
+    if let Some(rest) = norm.strip_prefix("ctrl")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
     const EXACT_OR_PREFIX: &[&str] = &[
+        "speech",
+        "no speech",
+        "no_speech",
+        "no-speech",
+        "nospeech",
+        "end of speech",
+        "pause",
         "noise",
         "inaudible",
         "unintelligible",
@@ -238,18 +253,54 @@ fn is_noise_tag_inner(inner: &str) -> bool {
         .any(|kw| norm == *kw || norm.starts_with(&format!("{kw} ")) || norm.ends_with(&format!(" {kw}")))
 }
 
-/// Strip Gemini Live non-speech tags (`<noise>`, `[inaudible]`, `(music)`, etc.) and collapse whitespace.
+fn is_noise_tag_prefix(inner: &str) -> bool {
+    let trimmed = inner.trim_start();
+    let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let norm = trimmed.to_ascii_lowercase();
+    if norm.len() > 24 {
+        return false;
+    }
+    if let Some(rest) = norm.strip_prefix("ctrl") {
+        return rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    "ctrl".starts_with(&norm)
+        || [
+            "speech",
+            "no speech",
+            "no_speech",
+            "no-speech",
+            "nospeech",
+            "end of speech",
+            "pause",
+            "noise",
+            "inaudible",
+            "unintelligible",
+            "laughter",
+            "music",
+            "silence",
+            "background",
+        ]
+        .iter()
+        .any(|kw| kw.starts_with(&norm))
+}
+
+/// Strip Gemini Live non-speech tags (`<noise>`, `<speech>`, `{pause}`, `[inaudible]`, `(music)`, etc.)
+/// including trailing unclosed control-tag prefixes and orphan closing boundary tags like `speech>`.
 fn strip_noise_artifacts(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if matches!(ch, '<' | '[' | '(') {
+        if matches!(ch, '<' | '[' | '(' | '{') {
             let close = match ch {
                 '<' => '>',
                 '[' => ']',
                 '(' => ')',
+                '{' => '}',
                 _ => unreachable!(),
             };
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
@@ -260,6 +311,26 @@ fn strip_noise_artifacts(raw: &str) -> String {
                     i = end + 1;
                     continue;
                 }
+            } else {
+                let tail: String = chars[i + 1..].iter().collect();
+                if !tail.contains(['>', ']', ')', '}']) && is_noise_tag_prefix(&tail) {
+                    out.push(' ');
+                    break;
+                }
+            }
+        }
+        let at_boundary = out.is_empty() || out.chars().next_back().is_some_and(char::is_whitespace);
+        if at_boundary
+            && let Some(rel_end) = chars[i..]
+                .iter()
+                .take(28)
+                .position(|&c| matches!(c, '>' | '}' | ']'))
+        {
+            let inner: String = chars[i..i + rel_end].iter().collect();
+            if is_noise_tag_inner(&inner) {
+                out.push(' ');
+                i += rel_end + 1;
+                continue;
             }
         }
         if matches!(ch, '♪' | '♫' | '♬' | '🎵' | '🎶') {
@@ -429,6 +500,10 @@ fn is_strict_spanish_word(word: &str) -> bool {
             | "tambien"
             | "aquí"
             | "aqui"
+            | "mierda"
+            | "joder"
+            | "coño"
+            | "carajo"
     )
 }
 
@@ -501,6 +576,14 @@ fn has_unconfigured_spanish_markers(
         return true;
     }
     if !allowed.other_romance && has_spanish_accent && !stopword_hits.is_empty() {
+        return true;
+    }
+    if words.len() == 1
+        && matches!(
+            words[0].as_str(),
+            "mierda" | "joder" | "coño" | "carajo"
+        )
+    {
         return true;
     }
     strict_hits.len() >= 2
@@ -835,6 +918,16 @@ mod tests {
         );
         for artifact in [
             "<noise>",
+            "<speech>",
+            "</speech>",
+            "[speech]",
+            "[no speech]",
+            "{pause}",
+            "<no_speech>",
+            "<ctrl46>",
+            "<no ",
+            "<spe",
+            "speech>",
             "[inaudible]",
             "[laughter]",
             "[babbling]",
@@ -853,6 +946,11 @@ mod tests {
                 "expected noise_artifact for {artifact:?}"
             );
         }
+
+        assert_eq!(
+            classify_input_transcript("great speech", &langs),
+            AsrFilterOutcome::Accepted("great speech".into())
+        );
 
         // Leading/inline noise tag stripped cleanly from real speech without UTF-8 panics.
         assert_eq!(
@@ -885,6 +983,7 @@ mod tests {
             "Esos celos se mató a",
             "dejar tu luz",
             "andavo a vedere",
+            "mierda",
         ] {
             assert_eq!(
                 classify_input_transcript(sample, &langs),
@@ -912,6 +1011,10 @@ mod tests {
         assert_eq!(
             classify_input_transcript("andavo a vedere", &["en".into(), "it".into()]),
             AsrFilterOutcome::Accepted("andavo a vedere".into())
+        );
+        assert_eq!(
+            classify_input_transcript("mierda", &["en".into(), "es".into()]),
+            AsrFilterOutcome::Accepted("mierda".into())
         );
 
         // 1-char alphabetic fragments & unconfigured 2-3 char non-English noise tokens.

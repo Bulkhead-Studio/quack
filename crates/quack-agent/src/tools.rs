@@ -2578,6 +2578,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         )));
                     }
                     let _ = c.canvas.close();
+                    let _ = c.sounds.close();
                     let mut screensaver_started = false;
                     if app == "cameras" {
                         c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;

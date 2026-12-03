@@ -2308,12 +2308,12 @@ impl<S: Screen> Casa<S> {
         if visible {
             self.update_sync(now);
             self.update_controls(now);
-            // A frame kept back by the cap, now due.
-            let due = {
-                let i = self.inner.borrow();
-                i.in_flight.is_none() && i.pending.is_some() && !self.throttled(&i, now)
-            };
-            if due && let Some(f) = self.inner.borrow_mut().pending.take() {
+            // A frame kept back by the cap, now due. Wait until the borrow ends before `set_frame`.
+            if let Some(f) = take_due_pending_with(&self.inner, |i| {
+                (i.in_flight.is_none() && i.pending.is_some() && !self.throttled(i, now))
+                    .then(|| i.pending.take())
+                    .flatten()
+            }) {
                 self.set_frame(f);
             }
             // Voice stays over the view. A ringing timer or reminder takes priority.
@@ -2357,6 +2357,14 @@ impl<S: Screen> Casa<S> {
             log::info!(event = "casa_frozen", hidden_s = hidden as f64; "web view: helper frozen after {hidden:.0} s hidden");
         }
     }
+}
+
+/// Takes a value out of `cell` while releasing its `RefMut` before the caller handles `Some(T)`.
+fn take_due_pending_with<S, T>(
+    cell: &RefCell<S>,
+    take: impl FnOnce(&mut S) -> Option<T>,
+) -> Option<T> {
+    take(&mut cell.borrow_mut())
 }
 
 /// Where the user left the home button (settings.toml), or the default.
@@ -2591,5 +2599,26 @@ mod tests {
         // Conversation bar stays centered inside both landscape and portrait widths.
         assert_eq!(conversation_bar_rect(1280.0), (280.0, 0.0, 1000.0, 160.0));
         assert_eq!(conversation_bar_rect(800.0), (40.0, 0.0, 760.0, 160.0));
+    }
+
+    #[test]
+    fn take_due_pending_releases_refcell_borrow_before_caller_reborrows() {
+        #[derive(Default)]
+        struct PendingState {
+            pending: Option<u32>,
+            frame_set_at_ticks: u32,
+        }
+
+        let state = RefCell::new(PendingState {
+            pending: Some(42),
+            frame_set_at_ticks: 0,
+        });
+        if let Some(frame) = take_due_pending_with(&state, |s| s.pending.take()) {
+            assert_eq!(frame, 42);
+            // Would panic with `RefCell already borrowed` if `borrow_mut()` lived across `if let`.
+            state.borrow_mut().frame_set_at_ticks += 1;
+        }
+        assert!(state.borrow().pending.is_none());
+        assert_eq!(state.borrow().frame_set_at_ticks, 1);
     }
 }

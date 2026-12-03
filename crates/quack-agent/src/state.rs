@@ -2496,6 +2496,10 @@ pub struct ActiveSoundPresentation {
     pub first_frame_ready: bool,
     pub audio_started_after_frame: bool,
     pub playing: bool,
+    /// True when conversational barge-in or follow-up stopped the audio clip while keeping
+    /// the visual presentation on screen until superseded or explicitly closed.
+    #[serde(default)]
+    pub audio_stopped: bool,
     pub generated: bool,
     pub active_decoded_bytes: usize,
     pub previous_dropped: bool,
@@ -2883,6 +2887,7 @@ impl SoundsCatalog {
             first_frame_ready: true,
             audio_started_after_frame: true,
             playing: true,
+            audio_stopped: false,
             generated: pack.generated,
             active_decoded_bytes,
             previous_dropped,
@@ -2930,6 +2935,7 @@ impl SoundsCatalog {
         pres.first_frame_ready = true;
         pres.audio_started_after_frame = true;
         pres.playing = true;
+        pres.audio_stopped = false;
         Ok(pres.clone())
     }
 
@@ -2988,6 +2994,7 @@ impl SoundsCatalog {
             pres.first_frame_ready = true;
             pres.audio_started_after_frame = true;
             pres.playing = true;
+            pres.audio_stopped = false;
         } else {
             // Single-take pack (or forced new take): do NOT advance `presentation_id` so the
             // audio driver never silently replays the exact same audio clip claiming it's a
@@ -3023,6 +3030,29 @@ impl SoundsCatalog {
         self.different_with_options(presentation_id, false, "en")
     }
 
+    /// Stop active Sound Pack audio (e.g., on voice barge-in) while keeping the full-bleed
+    /// visual presentation on screen until superseded by another animal or explicitly closed.
+    pub fn stop_audio(&self) -> bool {
+        self.stop_audio_matching_presentation(None)
+    }
+
+    /// Stop audio only for the named presentation while leaving its visual presentation active.
+    pub fn stop_audio_for_presentation(&self, presentation_id: u64) -> bool {
+        self.stop_audio_matching_presentation(Some(presentation_id))
+    }
+
+    fn stop_audio_matching_presentation(&self, presentation_id: Option<u64>) -> bool {
+        let mut active = self.active.lock().unwrap();
+        if let Some(pres) = active.as_mut()
+            && presentation_id.is_none_or(|id| pres.presentation_id == id)
+        {
+            let was_playing = pres.playing && !pres.audio_stopped;
+            pres.audio_stopped = true;
+            return was_playing;
+        }
+        false
+    }
+
     /// Stop playback and immediately drop active decoded visual/PCM buffers from RAM.
     pub fn stop(&self) -> bool {
         self.stop_matching_presentation(None)
@@ -3041,6 +3071,7 @@ impl SoundsCatalog {
         {
             let was_playing = pres.playing;
             pres.playing = false;
+            pres.audio_stopped = true;
             pres.active_decoded_bytes = 0;
             pres.previous_dropped = decoded_ram.clear();
             return was_playing;
@@ -3850,6 +3881,21 @@ mod tests {
         assert_eq!(p8.take_id, "jet-take-1");
         assert!(p8.playing);
         assert_eq!(sounds.active().unwrap().presentation_id, 7);
+
+        // stop_audio / stop_audio_for_presentation stop audio while keeping playing=true for visual hold.
+        assert!(!sounds.stop_audio_for_presentation(999));
+        assert!(sounds.stop_audio_for_presentation(7));
+        assert!(!sounds.stop_audio(), "subsequent stop_audio reports already stopped");
+        let held = sounds.active().unwrap();
+        assert!(held.playing, "visual presentation must remain active after barge-in audio stop");
+        assert!(held.audio_stopped);
+
+        // replay and close reset/clear cleanly.
+        let replayed = sounds.replay(9).unwrap();
+        assert!(!replayed.audio_stopped);
+        assert!(replayed.playing);
+        assert!(sounds.close().0);
+        assert!(sounds.active().is_none());
     }
 
     #[test]

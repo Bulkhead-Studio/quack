@@ -108,7 +108,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Play, replay, vary, create, or close sounds.")
+            .with_description("Play or close sounds (ONLY when user asks for a sound).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {

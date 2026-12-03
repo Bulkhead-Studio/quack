@@ -1007,7 +1007,7 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::PlaybackSettled);
                         }
                         if let Some(id) = pending_sound.take().or_else(|| draining_sound.take()) {
-                            runtime.ctx.sounds.stop_presentation(id);
+                            runtime.ctx.sounds.stop_audio_for_presentation(id);
                             ui_dirty.mark();
                         }
                         sound_boundary.store(0, Ordering::Release);
@@ -1050,12 +1050,12 @@ impl QuackApplianceController {
                         if (thinking_notified || !heard.is_empty())
                             && let Some(id) = draining_sound.take()
                         {
-                            runtime.ctx.sounds.stop_presentation(id);
+                            runtime.ctx.sounds.stop_audio_for_presentation(id);
                             ui_dirty.mark();
                         }
                         if let Some(id) = draining_sound.take().filter(|id| {
                             runtime.ctx.sounds.active().is_some_and(|sound| {
-                                sound.playing && sound.presentation_id == *id
+                                sound.playing && !sound.audio_stopped && sound.presentation_id == *id
                             })
                         }) {
                             let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
@@ -1343,7 +1343,7 @@ impl QuackApplianceController {
                                     for delta in buffered_captions {
                                         append_live_caption(&mut answer, &delta);
                                         dialogue(DialogueUpdate::Answer(
-                                            quack_agent::voice::sanitize_output_transcript_delta(
+                                            quack_agent::voice::sanitize_live_output_caption(
                                                 &answer,
                                             ),
                                         ));
@@ -1583,7 +1583,7 @@ impl QuackApplianceController {
                             }
                             append_live_caption(&mut answer, event.spoken_caption_delta().unwrap());
                             dialogue(DialogueUpdate::Answer(
-                                quack_agent::voice::sanitize_output_transcript_delta(&answer),
+                                quack_agent::voice::sanitize_live_output_caption(&answer),
                             ));
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
@@ -1642,7 +1642,7 @@ impl QuackApplianceController {
                                     stream.abort();
                                 }
                                 if let Some(id) = draining_sound.take() {
-                                    runtime.ctx.sounds.stop_presentation(id);
+                                    runtime.ctx.sounds.stop_audio_for_presentation(id);
                                     ui_dirty.mark();
                                 }
                             }
@@ -2014,7 +2014,7 @@ impl QuackApplianceController {
                             local_barge_in_suppress_output = false;
                             sound_boundary.store(0, Ordering::Release);
                             if let Some(id) = voice_sound.take() {
-                                runtime.ctx.sounds.stop_presentation(id);
+                                runtime.ctx.sounds.stop_audio_for_presentation(id);
                             }
                             next_input_complete = false;
                             capture_bg.lock().unwrap().cancel();

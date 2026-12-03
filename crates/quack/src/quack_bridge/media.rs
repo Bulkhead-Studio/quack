@@ -77,6 +77,32 @@ impl SoundPresentationState {
         }
     }
 
+    pub(super) fn stop_audio_only(&mut self, player: &Player) {
+        if let SoundPlaybackPhase::Playing { source, .. } =
+            std::mem::replace(&mut self.phase, SoundPlaybackPhase::Settled)
+        {
+            player.stop(source);
+            return;
+        }
+        match &mut self.phase {
+            SoundPlaybackPhase::Loading {
+                clip,
+                clip_rx,
+                image_loading,
+            } => {
+                *clip = None;
+                *clip_rx = None;
+                if !*image_loading {
+                    self.phase = SoundPlaybackPhase::Settled;
+                }
+            }
+            SoundPlaybackPhase::WaitingForQuiet { .. } => {
+                self.phase = SoundPlaybackPhase::Settled;
+            }
+            SoundPlaybackPhase::Idle | SoundPlaybackPhase::Playing { .. } | SoundPlaybackPhase::Settled => {}
+        }
+    }
+
     pub(super) fn clear(&mut self, player: &Player) -> bool {
         self.stop_active(player);
         self.presentation_id = None;
@@ -107,8 +133,17 @@ impl SoundPresentationState {
                 unreachable!();
             };
             let matches_current = self.presentation_id == Some(rx_id);
-            if matches_current && let Ok(Some(decoded)) = result {
-                self.image = Some((path, decoded.into_image()));
+            if matches_current {
+                match result {
+                    Ok(Some(decoded)) => {
+                        self.image = Some((path, decoded.into_image()));
+                    }
+                    _ => {
+                        if self.image.as_ref().is_some_and(|(cur, _)| cur != &path) {
+                            self.image = None;
+                        }
+                    }
+                }
             }
             if let SoundPlaybackPhase::Loading {
                 clip,
@@ -903,6 +938,15 @@ impl QuackUiDriver {
             .filter(|sound| sound.playing);
         let presentation_id = active.as_ref().map(|sound| sound.presentation_id);
         if presentation_id == self.sound.presentation_id {
+            if active.as_ref().is_some_and(|sound| sound.audio_stopped) {
+                self.sound.stop_audio_only(&self.player);
+                if let Some(id) = presentation_id {
+                    let _ = self
+                        .controller
+                        .voice_sound_boundary
+                        .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+            }
             return;
         }
         self.sound.stop_active(&self.player);
@@ -940,17 +984,29 @@ impl QuackUiDriver {
             });
             true
         };
-        self.sound.phase = SoundPlaybackPhase::Loading {
-            clip: None,
-            clip_rx: Some(clip_rx),
-            image_loading,
-        };
-        self.controller.tokio_handle().spawn_blocking(move || {
-            let clip = Clip::from_file(Path::new(&active.audio_path))
-                .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
-                .ok();
-            let _ = clip_tx.send(clip);
-        });
+        if active.audio_stopped {
+            self.sound.phase = if image_loading {
+                SoundPlaybackPhase::Loading {
+                    clip: None,
+                    clip_rx: None,
+                    image_loading: true,
+                }
+            } else {
+                SoundPlaybackPhase::Settled
+            };
+        } else {
+            self.sound.phase = SoundPlaybackPhase::Loading {
+                clip: None,
+                clip_rx: Some(clip_rx),
+                image_loading,
+            };
+            self.controller.tokio_handle().spawn_blocking(move || {
+                let clip = Clip::from_file(Path::new(&active.audio_path))
+                    .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
+                    .ok();
+                let _ = clip_tx.send(clip);
+            });
+        }
     }
 
     pub(super) fn poll_sound(

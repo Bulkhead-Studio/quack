@@ -56,6 +56,13 @@ export component QuackSoundsOverlay inherits Rectangle {
     property <length> matte-hero-h: min(root.height * 0.52, root.width / max(root.img-aspect, 0.6));
     property <length> matte-hero-y: max(24px, (root.height - root.matte-hero-h) / 2 - 42px);
     property <bool> actions-shown: root.controls-visible || root.presence-near;
+    // Animate a dimensionless reveal scalar instead of pixel `y` so resizing `QuackSoundsOverlay`
+    // while `voice-bar-height` changes never transiently triggers `self.y < parent.height`.
+    property <float> controls-reveal: root.actions-shown ? 1.0 : 0.0;
+    animate controls-reveal {
+        duration: root.still ? 0ms : 220ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
     property <bool> show-subtitle: root.subtitle != ""
         && root.subtitle != "take-1"
         && root.subtitle != "take-2"
@@ -174,14 +181,10 @@ export component QuackSoundsOverlay inherits Rectangle {
     // Subtle top-left circular glass Back button: slides in only when tapped or presence-near.
     back-wrap := Rectangle {
         x: 22px;
-        y: root.actions-shown ? 18px : -84px;
+        y: -84px + (102px * root.controls-reveal);
         width: 64px;
         height: 64px;
-        visible: self.y > -64px;
-        animate y {
-            duration: root.still ? 0ms : 220ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
+        visible: root.controls-reveal > 0.001;
 
         QuackCornerButton {
             x: 0;
@@ -293,15 +296,10 @@ export component QuackSoundsOverlay inherits Rectangle {
     // Lower-right row of 3 circular glass icon-only buttons: opaque slide-in/out on tap or presence-near.
     controls-row := Rectangle {
         x: parent.width - 36px - 248px;
-        y: root.actions-shown ? parent.height - 36px - 76px : parent.height + 24px;
+        y: parent.height + 24px - (136px * root.controls-reveal);
         width: 248px;
         height: 76px;
-        visible: self.y < parent.height;
-
-        animate y {
-            duration: root.still ? 0ms : 220ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
+        visible: root.controls-reveal > 0.001;
 
         // 1. Dice — Different
         different-button := GlassActionButton {

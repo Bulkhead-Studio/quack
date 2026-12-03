@@ -565,10 +565,11 @@ pub struct Deps {
 }
 
 const BARS: usize = 72;
-/// Rolling 360 ms (`18 × 20 ms`) post-tail-mute pre-roll held during unconfirmed follow-up
-/// listening so `<250 ms` ambient grunts/clinks never reach Gemini Live while real speech
-/// flushes from `t = 0` consonant onset with zero end-of-speech latency penalty.
-const FOLLOWUP_PREROLL_FRAMES: usize = 18;
+/// Rolling 448 ms (`28 × 16 ms`) post-tail-mute pre-roll held during unconfirmed follow-up
+/// listening so `<250 ms` ambient grunts/clinks never reach Gemini Live while preserving ~160 ms
+/// of pre-onset headroom ahead of the `260–288 ms` VAD confirmation window so opening consonants
+/// in follow-up speech are never clipped.
+const FOLLOWUP_PREROLL_FRAMES: usize = 28;
 /// Digital zero-PCM prefix (`4 × 20 ms = 80 ms`) sent immediately before replayed Speaking
 /// barge-in pre-roll so Gemini Live's `START_OF_ACTIVITY_INTERRUPTS` sees a clean
 /// silence-to-speech onset edge and emits `VoiceEvent::Interrupted` reliably.
@@ -1189,7 +1190,8 @@ impl Core {
                     self.mic_pause_started_at = None;
                     if let Some(source) = self.duplex.on_interrupted(Instant::now()) {
                         self.d.player.stop(source);
-                        self.quack.runtime().ctx.sounds.stop();
+                        self.quack.runtime().ctx.sounds.stop_audio();
+                        self.quack.mark_ui_dirty();
                     }
                     self.vad.reset();
                     self.set_mic_stream();
@@ -1435,7 +1437,8 @@ impl Core {
         }
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
-            self.quack.runtime().ctx.sounds.stop();
+            self.quack.runtime().ctx.sounds.stop_audio();
+            self.quack.mark_ui_dirty();
         }
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
@@ -1624,7 +1627,8 @@ impl Core {
             "sound pack stopped by local neural VAD barge-in (prob={peak_prob:.2}, sustained={sustained_ms}ms)"
         );
         self.d.player.stop(sid);
-        self.quack.runtime().ctx.sounds.stop();
+        self.quack.runtime().ctx.sounds.stop_audio();
+        self.quack.mark_ui_dirty();
         self.mic_pause_started_at = None;
         self.vad.reset();
         self.listening_gate.reset();
@@ -1714,7 +1718,8 @@ impl Core {
                 if self.quack_voice.is_some() {
                     if let Some(sid) = self.duplex.active_sound() {
                         self.d.player.stop(sid);
-                        self.quack.runtime().ctx.sounds.stop();
+                        self.quack.runtime().ctx.sounds.stop_audio();
+                        self.quack.mark_ui_dirty();
                     }
                     self.mic_pause_started_at = None;
                     // User spoke the wake word while already in Listening/follow-up state:
@@ -1738,7 +1743,8 @@ impl Core {
                     if let Some(sid) = self.duplex.on_media_barge_in(Instant::now()) {
                         self.d.player.stop(sid);
                     }
-                    self.quack.runtime().ctx.sounds.stop();
+                    self.quack.runtime().ctx.sounds.stop_audio();
+                    self.quack.mark_ui_dirty();
                     self.mic_pause_started_at = None;
                     self.vad.reset();
                     self.listening_gate.reset();
@@ -1789,7 +1795,8 @@ impl Core {
                     if let Some(sid) = self.duplex.active_sound() {
                         self.d.player.stop(sid);
                     }
-                    self.quack.runtime().ctx.sounds.stop();
+                    self.quack.runtime().ctx.sounds.stop_audio();
+                    self.quack.mark_ui_dirty();
                     self.mic_pause_started_at = None;
                     self.duplex.on_interrupted(now);
                     self.vad.reset();
@@ -1888,9 +1895,9 @@ impl Core {
                 }
             }
         } else if unconfirmed_followup {
-            // Buffer post-tail-mute follow-up frames locally in a 360 ms ring until neural VAD
+            // Buffer post-tail-mute follow-up frames locally in a ~448 ms ring until neural VAD
             // confirms >= 260 ms of sustained speech. Blocks <250 ms baby grunts/clinks from
-            // triggering Gemini turns while flushing real speech from t = 0 with 0 ms penalty.
+            // triggering Gemini turns while flushing real speech cleanly with pre-onset headroom.
             if !wake_preroll {
                 if self.followup_preroll.len() >= FOLLOWUP_PREROLL_FRAMES {
                     self.followup_preroll.pop_front();
@@ -2339,7 +2346,8 @@ impl Core {
         }
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
-            self.quack.runtime().ctx.sounds.stop();
+            self.quack.runtime().ctx.sounds.stop_audio();
+            self.quack.mark_ui_dirty();
         }
         self.mic_pause_started_at = None;
         self.duplex.reset_idle();
@@ -2354,7 +2362,8 @@ impl Core {
         self.quack.clear_voice_tool_pill();
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
-            self.quack.runtime().ctx.sounds.stop();
+            self.quack.runtime().ctx.sounds.stop_audio();
+            self.quack.mark_ui_dirty();
         }
         self.mic_pause_started_at = None;
         self.duplex.reset_idle();
@@ -2826,7 +2835,13 @@ impl Core {
                 self.go_idle();
             } else if let Some(started_at) = self.mic_pause_started_at {
                 let elapsed = now.saturating_duration_since(started_at);
-                let sounds_inactive = self.quack.runtime().ctx.sounds.active().is_none();
+                let sounds_inactive = self
+                    .quack
+                    .runtime()
+                    .ctx
+                    .sounds
+                    .active()
+                    .is_none_or(|s| !s.playing || s.audio_stopped);
                 if (sounds_inactive && elapsed >= PAUSED_LISTENING_RECOVERY_TIMEOUT)
                     || elapsed >= Duration::from_secs(6)
                 {

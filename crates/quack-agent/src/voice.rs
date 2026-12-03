@@ -272,55 +272,130 @@ impl VoiceEvent {
     }
 }
 
-const OUTPUT_CONTROL_TOKENS: &[(&str, char)] = &[
-    ("no speech", '>'),
-    ("nospeech", '>'),
-    ("pause", '>'),
-    ("pause", '}'),
-    ("noise", '>'),
-    ("silence", '>'),
+const OUTPUT_CONTROL_NAMES: &[&str] = &[
+    "no speech",
+    "nospeech",
+    "no_speech",
+    "no-speech",
+    "speech",
+    "end of speech",
+    "endofspeech",
+    "pause",
+    "noise",
+    "silence",
+    "inaudible",
+    "unintelligible",
+    "laughter",
+    "music",
+    "background",
+    "applause",
+    "breath",
+    "breathing",
+    "cough",
+    "sigh",
 ];
 
-/// Matches one Gemini Live control marker at byte index 0 of `rest` (which must start with
-/// `<` or `{`) without ever byte-slicing across UTF-8 char boundaries. Returns the exact
-/// ASCII byte length of the matched marker when found.
+fn normalize_control_inner(raw: &str) -> Option<String> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    let stripped = raw.trim().strip_prefix('/').unwrap_or(raw.trim()).trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_ascii_lowercase())
+}
+
+fn is_output_control_name(raw: &str) -> bool {
+    let Some(norm) = normalize_control_inner(raw) else {
+        return false;
+    };
+    if let Some(rest) = norm.strip_prefix("ctrl")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    OUTPUT_CONTROL_NAMES
+        .iter()
+        .any(|&tok| norm == tok)
+}
+
+fn is_output_control_prefix(raw: &str) -> bool {
+    if !raw.is_ascii() {
+        return false;
+    }
+    let stripped = raw.trim_start();
+    let stripped = stripped.strip_prefix('/').unwrap_or(stripped).trim_start();
+    if stripped.is_empty() {
+        return true;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("ctrl") {
+        return rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    "ctrl".starts_with(&lower)
+        || OUTPUT_CONTROL_NAMES.iter().any(|&tok| tok.starts_with(&lower))
+}
+
+fn control_close_for(open: u8) -> Option<u8> {
+    match open {
+        b'<' => Some(b'>'),
+        b'{' => Some(b'}'),
+        b'[' => Some(b']'),
+        b'(' => Some(b')'),
+        _ => None,
+    }
+}
+
+/// Matches one Gemini Live control marker at byte index 0 of `rest` (`<...>`, `{...}`, `[...]`,
+/// `(...)`) without ever byte-slicing across UTF-8 char boundaries. Returns its ASCII byte length.
 fn match_output_control_token(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
-    let close = match *bytes.first()? {
-        b'<' => '>',
-        b'{' => '}',
-        _ => return None,
-    };
+    let close = control_close_for(*bytes.first()?)?;
     let mut end_idx = None;
-    for (i, &b) in bytes.iter().enumerate().skip(1).take(24) {
+    for (i, &b) in bytes.iter().enumerate().skip(1).take(32) {
         if !b.is_ascii() {
             return None;
         }
-        if b == close as u8 {
+        if b == close {
             end_idx = Some(i);
             break;
         }
-        if b == b'<' || b == b'{' {
+        if control_close_for(b).is_some() {
             return None;
         }
     }
     let end = end_idx?;
-    let inner = rest[1..end].trim();
-    if OUTPUT_CONTROL_TOKENS
-        .iter()
-        .any(|&(tok, c)| c == close && inner.eq_ignore_ascii_case(tok))
-    {
-        Some(end + 1)
-    } else {
-        None
-    }
+    is_output_control_name(&rest[1..end]).then_some(end + 1)
 }
 
-/// Strips leaked Gemini Live audio-control tokens (`<no speech>`, `<nospeech>`, `{pause}`,
-/// `<pause>`, `<noise>`, `<silence>`, case-insensitive) from a streaming `OutputTranscript`
-/// delta while preserving intentional leading/trailing word-boundary spaces and valid UTF-8.
+/// Matches a malformed orphan closing boundary token (e.g. `speech>` or `no speech>`) at byte
+/// index 0 of `rest` when immediately preceded by start-of-string, whitespace, or sentence punct.
+fn match_orphan_closing_control_token(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut end_idx = None;
+    for (i, &b) in bytes.iter().enumerate().take(28) {
+        if !b.is_ascii() {
+            return None;
+        }
+        if matches!(b, b'>' | b'}' | b']') {
+            end_idx = Some(i);
+            break;
+        }
+        if control_close_for(b).is_some() {
+            return None;
+        }
+    }
+    let end = end_idx?;
+    is_output_control_name(&rest[..end]).then_some(end + 1)
+}
+
+/// Strips leaked Gemini Live audio-control tokens (`<no speech>`, `<speech>`, `</speech>`,
+/// `<nospeech>`, `{pause}`, `[speech]`, `(silence)`, `<ctrl46>`, etc., case-insensitive) from
+/// a streaming `OutputTranscript` delta while preserving valid UTF-8 and normal word spacing.
 pub fn sanitize_output_transcript_delta(delta: &str) -> String {
-    if !delta.contains('<') && !delta.contains('{') {
+    if !delta.contains(['<', '{', '[', '(']) {
         return delta.to_string();
     }
     let mut out = String::with_capacity(delta.len());
@@ -347,10 +422,50 @@ pub fn sanitize_output_transcript_delta(delta: &str) -> String {
     out
 }
 
-/// Strips leaked Gemini Live audio-control tokens from an assembled final transcript and trims
-/// outer whitespace cleanly.
+/// Strips both complete control tokens and any trailing unclosed control-token prefix (e.g.
+/// `"<no "` before `"speech>"` arrives) from an assembled live UI caption buffer.
+pub fn sanitize_live_output_caption(assembled: &str) -> String {
+    let mut out = sanitize_output_transcript_delta(assembled);
+    if let Some(open_idx) = out.rfind(['<', '{', '[', '(']) {
+        let tail = &out[open_idx + 1..];
+        if !tail.contains(['>', '}', ']', ')']) && tail.len() <= 24 && is_output_control_prefix(tail) {
+            out.truncate(open_idx);
+            while out.ends_with(' ') {
+                out.pop();
+            }
+        }
+    }
+    out
+}
+
+/// Strips leaked Gemini Live audio-control tokens (including split/trailing fragments and orphan
+/// closing boundary tokens like `speech>`) from an assembled final transcript and trims cleanly.
 pub fn sanitize_transcript_text(text: &str) -> String {
-    sanitize_output_transcript_delta(text).trim().to_string()
+    let cleaned = sanitize_live_output_caption(text);
+    if !cleaned.contains(['>', '}', ']']) {
+        return cleaned.trim().to_string();
+    }
+    let mut out = String::with_capacity(cleaned.len());
+    let mut idx = 0usize;
+    while idx < cleaned.len() {
+        let rest = &cleaned[idx..];
+        let at_boundary = out.is_empty()
+            || out
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | ':' | ';'));
+        if at_boundary && let Some(len) = match_orphan_closing_control_token(rest) {
+            idx += len;
+            if out.ends_with(' ') && cleaned[idx..].starts_with(' ') {
+                idx += 1;
+            }
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out.trim().to_string()
 }
 
 const MAX_VOICE_TOOL_CALL_IDS: usize = 512;
@@ -3135,7 +3250,24 @@ mod tests {
             sanitize_output_transcript_delta("Привет!<noise> 2 < 3 {ok} א<ב>ג {א}"),
             "Привет! 2 < 3 {ok} א<ב>ג {א}"
         );
-        assert_eq!(sanitize_output_transcript_delta("<no speech>שלום"), "שלום");
+        assert_eq!(
+            sanitize_output_transcript_delta("<no speech>שלום"),
+            "שלום"
+        );
+        assert_eq!(sanitize_output_transcript_delta("Hello <speech> world"), "Hello world");
+        assert_eq!(sanitize_output_transcript_delta("</speech>[speech]{speech}"), "");
+        assert_eq!(sanitize_output_transcript_delta("<no_speech><no-speech><ctrl46>"), "");
+        assert_eq!(
+            sanitize_live_output_caption("Here's a duck! <no "),
+            "Here's a duck!"
+        );
+        assert_eq!(sanitize_live_output_caption("Hello </spe"), "Hello");
+        assert_eq!(sanitize_live_output_caption("2 < 3"), "2 < 3");
+        assert_eq!(sanitize_transcript_text("speech> Hello"), "Hello");
+        assert_eq!(
+            sanitize_transcript_text("That was a great speech."),
+            "That was a great speech."
+        );
 
         // Wire-level parse_frame strips control tokens and omits pure-token OutputTranscripts
         let frame_with_text = json!({

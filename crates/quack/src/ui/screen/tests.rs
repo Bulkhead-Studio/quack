@@ -1120,3 +1120,66 @@ fn coupled_overlay_and_voice_state_guards() {
         "is-night must hide QuackSoundsOverlay"
     );
 }
+
+#[cfg(feature = "qa")]
+#[test]
+fn sounds_overlay_controls_do_not_flash_when_voice_bar_height_shrinks() {
+    use slint::LogicalSize;
+
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let w = prepared.screen;
+    Screen::window(&w).set_size(LogicalSize::new(1280.0, 800.0));
+    w.set_still(false);
+    w.set_night(false);
+    w.set_sounds_title("Duck".into());
+    w.set_sounds_fullbleed(true);
+    w.set_sounds_controls_visible(false);
+    w.set_quack_presence_near(false);
+
+    let find_different = |tree: &serde_json::Value| {
+        tree["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["label"] == "Different" && el["role"] == "Button")
+            .cloned()
+    };
+
+    // Start in Speaking with voice bar open, then collapse voice bar back to Home.
+    Screen::set_state(&w, "speaking");
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        slint::platform::update_timers_and_animations();
+        let (tree, _) = w.qa_ui_tree();
+        assert!(
+            find_different(&tree).is_none(),
+            "controls must stay hidden while voice bar opens"
+        );
+    }
+
+    Screen::set_state(&w, "home");
+    for step in 0..18 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        slint::platform::update_timers_and_animations();
+        let (tree, _) = w.qa_ui_tree();
+        assert!(
+            find_different(&tree).is_none(),
+            "bottom-right sound buttons flashed visible during voice-bar shrink step {step}: {tree}"
+        );
+    }
+
+    // Explicitly revealing controls makes the bottom-right buttons visible.
+    w.set_sounds_controls_visible(true);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    slint::platform::update_timers_and_animations();
+    let (tree_shown, _) = w.qa_ui_tree();
+    assert!(
+        find_different(&tree_shown).is_some(),
+        "revealing sound controls must show Different button"
+    );
+}

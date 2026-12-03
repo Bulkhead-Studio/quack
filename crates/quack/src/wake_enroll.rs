@@ -792,8 +792,8 @@ impl EnrollWorker {
                 saved_meta.voice_clusters
             );
             let cb = Arc::clone(&self.on_saved);
-            self.reset_to_idle();
             cb(saved_meta.id, saved_meta.phrase);
+            self.reset_to_idle();
         }
     }
 

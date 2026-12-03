@@ -570,6 +570,100 @@ path = "duck-2.wav"
     }
 
     #[test]
+    fn sounds_stop_audio_and_consecutive_animals_hold_previous_visual_until_ready() {
+        let temp = TestDirectory::new("sounds-consecutive-hold");
+        let config = config(&temp.0);
+        let write_pack = |id: &str, subject: &str, title: &str, r: u8| {
+            let pack = temp.0.join("packs").join(id);
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(
+                pack.join("pack.toml"),
+                format!(
+                    "schema_version = 2\nid = \"{id}\"\nsubject = \"{subject}\"\n\
+                     [titles]\nen = \"{title}\"\n\
+                     [[images]]\nid = \"img-1\"\npath = \"{id}.png\"\n\
+                     [[takes]]\nid = \"take-1\"\npath = \"{id}.wav\"\n"
+                ),
+            )
+            .unwrap();
+            audio::wav::write_mono(&pack.join(format!("{id}.wav")), 24_000, &vec![0; 12_000]).unwrap();
+            let file = std::fs::File::create(pack.join(format!("{id}.png"))).unwrap();
+            let mut enc = png::Encoder::new(file, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut px = vec![0u8; 4 * 4 * 4];
+            for chunk in px.chunks_exact_mut(4) {
+                chunk[0] = r;
+                chunk[1] = 100;
+                chunk[2] = 180;
+                chunk[3] = 255;
+            }
+            writer.write_image_data(&px).unwrap();
+        };
+        write_pack("duck", "duck", "Duck", 220);
+        write_pack("lion", "lion", "Lion", 50);
+
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        // 1. Play Duck and wait until full-bleed is active.
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "duck" })).ok);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !prepared.screen.get_sounds_fullbleed() && Instant::now() < deadline {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(prepared.screen.get_sounds_fullbleed());
+        assert_eq!(prepared.screen.get_sounds_title().as_str(), "Duck");
+
+        // 2. Barge-in calls stop_audio(): sound audio stops while Duck stays on screen.
+        assert!(controller.runtime().ctx.sounds.stop_audio());
+        driver.poll(&prepared.screen, crate::core::Phase::Listening);
+        assert!(prepared.screen.get_sounds_fullbleed());
+        assert_eq!(prepared.screen.get_sounds_title().as_str(), "Duck");
+
+        // 3. Consecutive animal ("lion"): Duck's photo & title stay intact while Lion decodes.
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "lion" })).ok);
+        let lion_path = controller.runtime().ctx.sounds.active().unwrap().visual_path;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            driver.poll(&prepared.screen, crate::core::Phase::Home);
+            assert!(
+                prepared.screen.get_sounds_fullbleed(),
+                "full-bleed overlay must never clear between consecutive animals"
+            );
+            let decoded_lion = driver
+                .sound
+                .image
+                .as_ref()
+                .is_some_and(|(p, img)| p == &lion_path && img.size().width > 0);
+            if !decoded_lion {
+                assert_eq!(
+                    prepared.screen.get_sounds_title().as_str(),
+                    "Duck",
+                    "must keep previous animal title intact until new photo is ready"
+                );
+            } else if prepared.screen.get_sounds_title().as_str() == "Lion" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out switching to Lion");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(prepared.screen.get_sounds_title().as_str(), "Lion");
+
+        // 4. Explicit app.open("clock") dismisses the resting sound overlay cleanly.
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "app.open", json!({ "app": "clock" })).ok);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!prepared.screen.get_sounds_fullbleed());
+    }
+
+    #[test]
     fn screensaver_decodes_off_ui_thread_sets_frame0_and_suppresses_in_sleep() {
         use slint::Model as _;
         let temp = TestDirectory::new("screensaver-ui");

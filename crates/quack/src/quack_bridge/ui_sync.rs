@@ -338,60 +338,57 @@ impl QuackApplianceController {
         );
 
         // 8. Active Sounds overlay, independent of the library page.
-        if let Some(active_sound) = ctx.sounds.active() {
-            if active_sound.playing {
-                // Keep the previous decoded frame visible while the next take's image decodes on
-                // the background thread so tapping "Different" (dice) never flashes back to the
-                // Sounds Library before showing the next photo.
-                let image = if live_driver {
-                    sound_image
-                        .filter(|(path, img)| *path == active_sound.visual_path && img.size().width > 0)
-                        .or_else(|| sound_image.filter(|(_, img)| img.size().width > 0))
-                        .map(|(_, image)| image.clone())
-                } else {
-                    Some(
-                        decode_pack_image(Path::new(&active_sound.visual_path), SOUND_ARTWORK_BOUNDS)
-                            .map(DecodedRgba::into_image)
-                            .unwrap_or_default(),
-                    )
-                };
-                if let Some(image) = image {
-                    let locale = ctx.locale();
-                    let overlay_subtitle = quack_agent::state::multilingual_subtitle(
-                        &active_sound.titles,
-                        &active_sound.title,
-                        &locale.spoken_languages,
-                        &active_sound.subtitle,
-                    );
-                    let active_create_toast = ctx
-                        .jobs
-                        .list(None, Some("sounds.create"))
-                        .jobs
-                        .into_iter()
-                        .find(|job| matches!(job.status, JobStatus::Queued | JobStatus::Running))
-                        .map(|job| localize_create_toast(&job.label, &locale.ui_language))
-                        .unwrap_or_default();
-                    screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));
-                    screen.set_sounds_framing(
-                        active_sound.focal_x,
-                        active_sound.focal_y,
-                        &active_sound.portrait_mode,
-                    );
-                    screen.set_sounds_fullbleed(
-                        &active_sound.title,
-                        &overlay_subtitle,
-                        image,
-                        active_sound.generated,
-                        &active_create_toast,
-                    );
-                } else {
-                    screen.clear_sounds_fullbleed();
+        let overlay_image = ctx.sounds.active().filter(|s| s.playing).and_then(|active| {
+            if live_driver {
+                match sound_image.filter(|(_, img)| img.size().width > 0) {
+                    Some((path, image)) if path == active.visual_path => {
+                        Some((active, Some(image.clone())))
+                    }
+                    // Keep the previous animal's complete full-bleed photo, title, and framing
+                    // intact while the next animal's image decodes on the background thread.
+                    Some(_) => Some((active, None)),
+                    None => None,
                 }
             } else {
-                screen.clear_sounds_fullbleed();
+                let image = decode_pack_image(Path::new(&active.visual_path), SOUND_ARTWORK_BOUNDS)
+                    .map(DecodedRgba::into_image)
+                    .unwrap_or_default();
+                Some((active, Some(image)))
             }
-        } else {
-            screen.clear_sounds_fullbleed();
+        });
+        match overlay_image {
+            Some((active_sound, Some(image))) => {
+                let locale = ctx.locale();
+                let overlay_subtitle = quack_agent::state::multilingual_subtitle(
+                    &active_sound.titles,
+                    &active_sound.title,
+                    &locale.spoken_languages,
+                    &active_sound.subtitle,
+                );
+                let active_create_toast = ctx
+                    .jobs
+                    .list(None, Some("sounds.create"))
+                    .jobs
+                    .into_iter()
+                    .find(|job| matches!(job.status, JobStatus::Queued | JobStatus::Running))
+                    .map(|job| localize_create_toast(&job.label, &locale.ui_language))
+                    .unwrap_or_default();
+                screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));
+                screen.set_sounds_framing(
+                    active_sound.focal_x,
+                    active_sound.focal_y,
+                    &active_sound.portrait_mode,
+                );
+                screen.set_sounds_fullbleed(
+                    &active_sound.title,
+                    &overlay_subtitle,
+                    image,
+                    active_sound.generated,
+                    &active_create_toast,
+                );
+            }
+            Some((_, None)) => {}
+            None => screen.clear_sounds_fullbleed(),
         }
 
         // 9. Synced Lyrics 4-line window (Apple Music–style).
