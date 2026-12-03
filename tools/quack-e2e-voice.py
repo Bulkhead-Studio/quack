@@ -87,11 +87,37 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         fullbleed = False
         if snap.get("sounds_packs_count", 0) > 0:
             client.call("sounds.play", subject="duck", auto_create=False)
-            client.call("qa.wait_for", sounds_fullbleed=True, sounds_image_ready=True, timeout_ms=4000)
+            client.call(
+                "qa.wait_for",
+                sounds_fullbleed=True,
+                sounds_image_ready=True,
+                state="home",
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=4000,
+            )
+            time.sleep(0.05)
+            client.call(
+                "qa.wait_for",
+                sounds_fullbleed=True,
+                sounds_image_ready=True,
+                state="home",
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=2000,
+            )
             fullbleed = True
         else:
             client.call("app.open", app="sounds")
-            client.call("qa.wait_for", page="sounds-library", portrait=portrait, settled=True, timeout_ms=4000)
+            client.call(
+                "qa.wait_for",
+                page="sounds-library",
+                portrait=portrait,
+                state="home",
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=4000,
+            )
         try:
             before_img, _ = capture_image() if fullbleed else (None, None)
             client.call("qa.voice", step="start")
@@ -130,8 +156,22 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         client.call("app.open", app="clock")
         client.call("qa.wait_for", page="home", portrait=portrait, state="home", settled=True, timeout_ms=4000)
         try:
+            gen_before = int(client.call("qa.snapshot").get("screensaver_slide_gen", 0))
             client.call("screensaver.start", style="classic")
-            saver_snap = client.call("qa.wait_for", screensaver_active=True, settled=True, timeout_ms=4000)["snapshot"]
+            deadline_gen = time.monotonic() + 4.0
+            while time.monotonic() < deadline_gen:
+                snap_now = client.call("qa.snapshot")
+                if snap_now.get("screensaver_active") and int(snap_now.get("screensaver_slide_gen", 0)) > gen_before:
+                    break
+                time.sleep(0.08)
+            saver_snap = client.call(
+                "qa.wait_for",
+                screensaver_active=True,
+                state="home",
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=4000,
+            )["snapshot"]
         except Exception as exc:
             if unit01:
                 check(

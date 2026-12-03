@@ -1301,11 +1301,11 @@ export component CompanionWindow inherits Window {
     property <string> back-dismiss-page: "";
     property <length> back-drag-x: 0px;
     animate back-drag-x {
-        duration: (root.back-dragging || root.back-snapping || root.is-night || root.still) ? 0ms : 180ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        duration: (root.back-dragging || root.back-snapping || root.is-night || root.still) ? 0ms : 220ms;
+        easing: cubic-bezier(0.25, 0.46, 0.45, 0.94);
     }
     back-dismiss-timer := Timer {
-        interval: 195ms;
+        interval: 235ms;
         running: false;
         triggered => {
             self.running = false;
@@ -2308,7 +2308,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         QuackAppsLauncher {
             ha-configured: root.ha-configured;
@@ -2368,7 +2368,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if sounds-library-page.active || sounds-library-page.visible: QuackSoundsLibrary {
             width: parent.width;
@@ -2404,7 +2404,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         QuackMintHomeApp {
             mount-device-tiles: mint-home-page.active || mint-home-page.visible;
@@ -2447,7 +2447,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         QuackYouTubeApp {
             dial-name: root.youtube-dial-name;
@@ -2505,7 +2505,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if airplay-page.active || airplay-page.visible: QuackAirPlayApp {
             width: parent.width;
@@ -2561,7 +2561,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if quack-settings-page.active || quack-settings-page.visible: QuackSettingsPage {
             width: parent.width;
@@ -2656,7 +2656,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         wake-words-view := QuackWakeWordsPage {
             width: parent.width;
@@ -2690,7 +2690,7 @@ export component CompanionWindow inherits Window {
         background: #000000;
         transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if play-library-page.active || play-library-page.visible: QuackPlayLibrary {
             width: parent.width;
