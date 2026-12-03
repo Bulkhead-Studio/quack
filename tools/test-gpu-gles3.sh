@@ -44,22 +44,21 @@ trap cleanup EXIT
 if [[ "$CONTAINER_RT" == "container" ]]; then
     CARGO_JOBS=${QUACK_CARGO_JOBS:-2}
     quack_ensure_apple_volume "${QUACK_CARGO_VOL:-quack-cargo}" "${QUACK_CARGO_VOL_SIZE:-4G}"
-    quack_ensure_apple_volume "${QUACK_TARGET_VOL:-quack-target}" "${QUACK_TARGET_VOL_SIZE:-16G}"
-    INNER_TARGET_DIR="/target-root/gles3"
+    mkdir -p "$TARGET_DIR"
+    REAL_TARGET_DIR=$(quack_realpath "$TARGET_DIR")
     rt_args=(
         run --rm -i --platform linux/arm64
         -c "${QUACK_CONTAINER_CPUS:-6}"
         -m "${QUACK_CONTAINER_MEM:-8G}"
         -v "$PWD:/work:ro"
         -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
-        -v "${QUACK_TARGET_VOL:-quack-target}:/target-root"
+        -v "$REAL_TARGET_DIR:/target"
         -e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}"
         -e "CARGO_BUILD_JOBS=$CARGO_JOBS"
         -e "QUACK_CARGO_JOBS=$CARGO_JOBS"
     )
 else
     CARGO_JOBS=${QUACK_CARGO_JOBS:-4}
-    INNER_TARGET_DIR="/target"
     mkdir -p "$CARGO_CACHE" "$TARGET_DIR"
     rt_args=(
         run --rm -i --platform linux/arm64
@@ -76,7 +75,7 @@ printf '==> Running live Mesa GLES 3.2 GPU parity verification in quack-gate2-bu
     ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"} \
     -w /work \
     -e CARGO_HOME=/cargo \
-    -e CARGO_TARGET_DIR="$INNER_TARGET_DIR" \
+    -e CARGO_TARGET_DIR=/target \
     -e EGL_PLATFORM=surfaceless \
     -e LIBGL_ALWAYS_SOFTWARE=1 \
     -e QUACK_MESA_GLES3=1 \
@@ -84,14 +83,9 @@ printf '==> Running live Mesa GLES 3.2 GPU parity verification in quack-gate2-bu
     quack-gate2-builder:trixie bash -se <<'RUNNER'
 set -euo pipefail
 
-mkdir -p "$CARGO_TARGET_DIR"
 cleanup_container() {
     if [[ "${KEEP_TARGET:-0}" != "1" ]]; then
-        if [[ "$CARGO_TARGET_DIR" == "/target" ]]; then
-            rm -rf /target/* /target/.rustc_info.json /target/CACHEDIR.TAG 2>/dev/null || true
-        else
-            rm -rf "${CARGO_TARGET_DIR:?}" 2>/dev/null || true
-        fi
+        rm -rf /target/* /target/.rustc_info.json /target/CACHEDIR.TAG 2>/dev/null || true
     fi
 }
 trap cleanup_container EXIT
