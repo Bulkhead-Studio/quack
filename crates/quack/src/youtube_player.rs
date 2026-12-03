@@ -567,9 +567,17 @@ impl YouTubePlayer {
                 (self.0.ui_wake)();
             }
             YouTubePlayerEvent::Stats { frames, fps } => {
-                let mut st = lock(&self.0.state);
-                st.stats.frames = frames;
-                st.stats.fps = fps;
+                {
+                    let mut st = lock(&self.0.state);
+                    st.stats.frames = frames;
+                    st.stats.fps = fps;
+                }
+                log::info!(
+                    event = "yt_player_stats",
+                    frames = frames,
+                    fps = fps;
+                    "YouTube native player stats"
+                );
             }
             YouTubePlayerEvent::Position {
                 position_secs,
@@ -892,9 +900,10 @@ pub fn build_load_command_line(
     start_pos_secs: u64,
     audio_only: bool,
 ) -> String {
+    let prefer_muxed = streams.muxed_url.is_some();
     let payload = json!({
-        "video_url": streams.video_url,
-        "audio_url": streams.audio_url,
+        "video_url": if prefer_muxed { None } else { streams.video_url.as_deref() },
+        "audio_url": if prefer_muxed { None } else { streams.audio_url.as_deref() },
         "muxed_url": streams.muxed_url,
         "user_agent": streams.user_agent,
         "audio_only": audio_only,
@@ -986,6 +995,21 @@ mod tests {
         assert_eq!(json_part["start_pos"], 42);
         assert_eq!(json_part["audio_only"], false);
         assert_eq!(json_part["user_agent"], "QuestUA");
+        assert_eq!(json_part["video_url"], "https://rr1.googlevideo.com/v?a=1&b=2");
+
+        let muxed = ResolvedYouTubeStreams {
+            video_url: Some("https://rr1.googlevideo.com/v".into()),
+            audio_url: Some("https://rr1.googlevideo.com/a".into()),
+            muxed_url: Some("https://rr1.googlevideo.com/muxed18".into()),
+            duration_secs: Some(180),
+            title: Some("Ducks".into()),
+            user_agent: Some("AndroidUA".into()),
+        };
+        let mux_line = build_load_command_line(&muxed, 0, false);
+        let mux_json: Value = serde_json::from_str(mux_line.strip_prefix("load ").unwrap().trim()).unwrap();
+        assert!(mux_json["video_url"].is_null());
+        assert!(mux_json["audio_url"].is_null());
+        assert_eq!(mux_json["muxed_url"], "https://rr1.googlevideo.com/muxed18");
     }
 
     #[test]

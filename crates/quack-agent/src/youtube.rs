@@ -37,6 +37,9 @@ pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_INNERTUBE_JSON_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_YOUTUBE_REDIRECTS: usize = 3;
 pub const YOUTUBE_WEB_CLIENT_VERSION: &str = "2.20260601.00.00";
+pub const YOUTUBE_ANDROID_CLIENT_VERSION: &str = "20.10.38";
+pub const YOUTUBE_ANDROID_UA: &str =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 14; gzip)";
 pub const YOUTUBE_ANDROID_VR_CLIENT_VERSION: &str = "1.60.19";
 pub const YOUTUBE_ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 pub const YOUTUBE_IOS_CLIENT_VERSION: &str = "20.10.4";
@@ -2088,8 +2091,8 @@ impl crate::music::YouTubeAudioStreamResolver for YouTubeService {
     ) -> Result<crate::music::ResolvedAudioStream, String> {
         let streams = self.resolve_media_streams(video_id).await?;
         let audio_url = streams
-            .audio_url
-            .or(streams.muxed_url)
+            .muxed_url
+            .or(streams.audio_url)
             .ok_or_else(|| format!("no audio stream resolved for YouTube video '{video_id}'"))?;
         Ok(crate::music::ResolvedAudioStream {
             audio_url,
@@ -2111,6 +2114,16 @@ struct InnertubePlayerProfile {
 }
 
 const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[
+    InnertubePlayerProfile {
+        client_name: "ANDROID",
+        client_version: YOUTUBE_ANDROID_CLIENT_VERSION,
+        device_make: "Google",
+        device_model: "Pixel 8",
+        os_name: "Android",
+        os_version: "14",
+        android_sdk_version: Some(34),
+        user_agent: YOUTUBE_ANDROID_UA,
+    },
     InnertubePlayerProfile {
         client_name: "ANDROID_VR",
         client_version: YOUTUBE_ANDROID_VR_CLIENT_VERSION,
@@ -3091,7 +3104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_media_streams_prefers_android_vr_falls_back_to_ios_and_prefers_720p_h264() {
+    async fn resolve_media_streams_prefers_android_falls_back_to_ios_and_prefers_720p_h264() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -3105,7 +3118,46 @@ mod tests {
                     let mut buf = [0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body_json = if req.contains("\"ANDROID_VR\"") {
+                    let is_android_direct = req.contains("\"aNdRoId1234\"");
+                    let is_split_only = req.contains("\"sPlItOnly12\"");
+                    let body_json = if is_android_direct && req.contains("\"ANDROID\"") {
+                        serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": { "title": "Android Mix", "lengthSeconds": "90" },
+                            "streamingData": {
+                                "formats": [{
+                                    "itag": 18,
+                                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                                    "height": 360,
+                                    "bitrate": 400_000,
+                                    "url": "https://rr1.googlevideo.com/android-muxed-18"
+                                }]
+                            }
+                        })
+                    } else if is_split_only && req.contains("\"ANDROID\"") {
+                        serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": { "title": "Split Audio", "lengthSeconds": "120" },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 136,
+                                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                        "height": 720,
+                                        "fps": 30,
+                                        "bitrate": 1_200_000,
+                                        "url": "https://rr1.googlevideo.com/split-v"
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 128_000,
+                                        "url": "https://rr1.googlevideo.com/split-aac"
+                                    }
+                                ]
+                            }
+                        })
+                    } else if req.contains("\"ANDROID\"") || req.contains("\"ANDROID_VR\"") {
                         serde_json::json!({
                             "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in required" }
                         })
@@ -3177,6 +3229,13 @@ mod tests {
         let yt = YouTubeService::with_fixture()
             .with_innertube_base_url(&base_url)
             .unwrap();
+        let resolved_android = yt.resolve_media_streams("aNdRoId1234").await.unwrap();
+        assert_eq!(
+            resolved_android.muxed_url.as_deref(),
+            Some("https://rr1.googlevideo.com/android-muxed-18")
+        );
+        assert_eq!(resolved_android.user_agent.as_deref(), Some(YOUTUBE_ANDROID_UA));
+
         let resolved = yt.resolve_media_streams("dQw4w9WgXcQ").await.unwrap();
         assert_eq!(
             resolved.video_url.as_deref(),
@@ -3193,11 +3252,19 @@ mod tests {
         assert_eq!(resolved.duration_secs, Some(245));
         assert_eq!(resolved.title.as_deref(), Some("Duck Symphony"));
         assert_eq!(resolved.user_agent.as_deref(), Some(YOUTUBE_IOS_UA));
-        let audio_only = crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "dQw4w9WgXcQ")
+
+        // YouTubeAudioStreamResolver prefers un-throttled muxed_url when available, else audio_url.
+        let audio_muxed = crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "dQw4w9WgXcQ")
             .await
             .unwrap();
-        assert_eq!(audio_only.audio_url, "https://rr1.googlevideo.com/aac-128");
-        assert_eq!(audio_only.duration_secs, Some(245));
+        assert_eq!(audio_muxed.audio_url, "https://rr1.googlevideo.com/muxed-360");
+        assert_eq!(audio_muxed.duration_secs, Some(245));
+
+        let audio_split = crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "sPlItOnly12")
+            .await
+            .unwrap();
+        assert_eq!(audio_split.audio_url, "https://rr1.googlevideo.com/split-aac");
+        assert_eq!(audio_split.duration_secs, Some(120));
     }
 
     #[test]
