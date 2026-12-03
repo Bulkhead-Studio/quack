@@ -406,12 +406,32 @@ async fn media_playback_e2e_innertube_youtube_music_and_youtube() {
     assert!(rt.music_configured());
     assert!(rt.youtube_configured());
 
+    struct E2eYtmAudioResolver {
+        base_url: String,
+    }
+    #[async_trait::async_trait]
+    impl quack_agent::music::YouTubeAudioStreamResolver for E2eYtmAudioResolver {
+        async fn resolve_audio_stream(
+            &self,
+            video_id: &str,
+        ) -> Result<quack_agent::music::ResolvedAudioStream, String> {
+            Ok(quack_agent::music::ResolvedAudioStream {
+                audio_url: format!("{}/stream/{video_id}.ogg", self.base_url),
+                mime: Some("audio/ogg".into()),
+                duration_secs: Some(210),
+            })
+        }
+    }
+    rt.ctx.music.attach_youtube_audio_resolver(Arc::new(E2eYtmAudioResolver {
+        base_url: innertube.base_url(),
+    }));
+
     // 1a. Alias resolution ("yt music" / "ytm") resolves deterministically.
     let (resolved_provider, _) = rt.ctx.music.resolve_target(Some("yt music"), None).unwrap();
     assert_eq!(resolved_provider.id(), "youtube_music");
     assert_eq!(resolved_provider.kind(), MusicProviderKind::YouTubeMusic);
 
-    // 1b. music.play with provider="youtube_music" hits Innertube, skips live, launches WPE TV.
+    // 1b. music.play with provider="youtube_music" hits Innertube and dispatches audio-only native stream (never WPE TV).
     let ytm_play = rt
         .invoke(
             CallerPrincipal::FamilyVoice,
@@ -428,10 +448,10 @@ async fn media_playback_e2e_innertube_youtube_music_and_youtube() {
     assert_eq!(ytm_play.output["track"]["artist"], "Quack Quartet");
     assert_eq!(ytm_play.output["track"]["provider_id"], "youtube_music");
     assert_eq!(ytm_play.output["dispatch"]["started"], true);
-    assert_eq!(ytm_play.output["dispatch"]["mode"], "youtube_wpe");
+    assert_eq!(ytm_play.output["dispatch"]["mode"], "native_audio");
     assert_eq!(
         ytm_play.output["dispatch"]["handoff_url"],
-        "https://www.youtube.com/tv?v=qUaCk012345"
+        format!("{}/stream/qUaCk012345.ogg", innertube.base_url())
     );
     assert_eq!(ytm_play.output["now_playing"]["playing"], true);
 
@@ -485,7 +505,9 @@ async fn media_playback_e2e_innertube_youtube_music_and_youtube() {
     let reqs = innertube.requests();
     let search_calls = reqs.iter().filter(|r| r.path == "/youtubei/v1/search").count();
     let oembed_calls = reqs.iter().filter(|r| r.path == "/oembed").count();
-    assert!(search_calls >= 3, "expected Innertube /search calls, got {search_calls}");
+    // 1b calls /search (youtube_music), 1c ("ytm" alias) hits TrackMemoryCache (0 HTTP calls),
+    // and 1d calls /search (youtube video): 2 Innertube /search calls total.
+    assert!(search_calls >= 2, "expected Innertube /search calls, got {search_calls}");
     assert!(oembed_calls >= 1, "expected at least 1 /oembed call, got {oembed_calls}");
     assert!(
         reqs.iter().any(|r| {
@@ -644,6 +666,19 @@ async fn media_playback_e2e_spotify_unlinked_vs_linked_web_api() {
                     }),
                 )
             }
+            ("GET", "/me/player/devices") => MockHttpResponse::json(
+                200,
+                &json!({
+                    "devices": [
+                        {
+                            "id": "dev-quack-e2e",
+                            "name": "Quack Display",
+                            "type": "Speaker",
+                            "is_active": false
+                        }
+                    ]
+                }),
+            ),
             ("PUT", "/me/player/play") => {
                 let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
                 assert_eq!(body["uris"][0], "spotify:track:spTrack001");
@@ -733,12 +768,17 @@ async fn media_playback_e2e_spotify_unlinked_vs_linked_web_api() {
     assert_eq!(linked.output["now_playing"]["playing"], true);
 
     let reqs = spotify.requests();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 3);
     assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/search"));
     assert_eq!(
         (reqs[1].method.as_str(), reqs[1].path.as_str()),
+        ("GET", "/me/player/devices")
+    );
+    assert_eq!(
+        (reqs[2].method.as_str(), reqs[2].path.as_str()),
         ("PUT", "/me/player/play")
     );
+    assert_eq!(query_param(&reqs[2].query, "device_id").as_deref(), Some("dev-quack-e2e"));
 }
 
 #[tokio::test]

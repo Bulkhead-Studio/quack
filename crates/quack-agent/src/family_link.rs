@@ -193,6 +193,7 @@ pub fn classify_state_file(rel_path: &str) -> SyncScope {
                 | "backup-pull-token.json"
                 | "backup-meta.json"
                 | "speaker-profiles.json"
+                | "speaker-music-prefs.json"
                 | "voice-notebook.json"
                 | "voice-learning-consent"
                 | "timers.json"
@@ -270,6 +271,7 @@ pub struct PeerCapabilities {
     pub share_notes: bool,
     pub sync_focus: bool,
     pub sync_sounds: bool,
+    pub sync_media: bool,
 }
 
 impl Default for PeerCapabilities {
@@ -286,6 +288,7 @@ impl PeerCapabilities {
             share_notes: true,
             sync_focus: scope == LinkScope::SameHome,
             sync_sounds: scope == LinkScope::SameHome,
+            sync_media: scope == LinkScope::SameHome,
         }
     }
 }
@@ -297,6 +300,8 @@ pub struct PeerCapabilitiesPatch {
     pub share_photos: Option<bool>,
     pub share_notes: Option<bool>,
     pub sync_focus: Option<bool>,
+    #[serde(default)]
+    pub sync_media: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -709,6 +714,23 @@ pub struct SoundPackSyncReport {
     pub packs_installed: Vec<String>,
     pub packs_skipped_existing: Vec<String>,
     pub packs_rejected: Vec<String>,
+}
+
+/// Metadata-only playback handoff payload sent to a `SameHome` peer with `sync_media == true`
+/// (`POST /api/link/media-transfer`). Never carries expiring CDN URLs or OAuth tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicTransferPayload {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub source_unit_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1160,6 +1182,7 @@ impl FamilyLinkService {
         if accepted.scope == LinkScope::FamilyHome {
             caps.sync_focus = false;
             caps.sync_sounds = false;
+            caps.sync_media = false;
         }
         let now = now_unix_secs();
 
@@ -1217,6 +1240,7 @@ impl FamilyLinkService {
                 if peer.scope == LinkScope::FamilyHome {
                     caps.sync_focus = false;
                     caps.sync_sounds = false;
+                    caps.sync_media = false;
                 }
                 matched = Some(AuthenticatedPeer {
                     peer_id: peer.id.clone(),
@@ -1245,6 +1269,9 @@ impl FamilyLinkService {
         if peer.scope == LinkScope::FamilyHome && patch.sync_focus == Some(true) {
             return Err("sync_focus cannot be enabled on a family_home link".into());
         }
+        if peer.scope == LinkScope::FamilyHome && patch.sync_media == Some(true) {
+            return Err("sync_media cannot be enabled on a family_home link".into());
+        }
         if let Some(v) = patch.share_events {
             peer.capabilities.share_events = v;
         }
@@ -1256,6 +1283,13 @@ impl FamilyLinkService {
         }
         if let Some(v) = patch.sync_focus {
             peer.capabilities.sync_focus = if peer.scope == LinkScope::FamilyHome {
+                false
+            } else {
+                v
+            };
+        }
+        if let Some(v) = patch.sync_media {
+            peer.capabilities.sync_media = if peer.scope == LinkScope::FamilyHome {
                 false
             } else {
                 v
@@ -2140,6 +2174,69 @@ impl FamilyLinkService {
             }
         }
         pushed
+    }
+
+    /// Hand off active playback metadata to one `SameHome` peer with `sync_media == true`.
+    /// Fails closed before network I/O on unknown peers, `FamilyHome` links, or `sync_media == false`.
+    pub async fn transfer_music_to_peer(
+        &self,
+        target_room_or_peer_id: &str,
+        payload: &MusicTransferPayload,
+    ) -> Result<LinkedPeerSummary, String> {
+        let needle = target_room_or_peer_id.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Err("transfer target room cannot be empty".into());
+        }
+        let (summary, peer_url, token) = {
+            let st = self.link_state.lock().unwrap();
+            let peer = st
+                .peers
+                .iter()
+                .find(|p| {
+                    p.id.eq_ignore_ascii_case(&needle)
+                        || p.unit_id.eq_ignore_ascii_case(&needle)
+                        || p.name.eq_ignore_ascii_case(&needle)
+                })
+                .ok_or_else(|| format!("linked room '{target_room_or_peer_id}' not found"))?;
+            if peer.scope != LinkScope::SameHome || !peer.capabilities.sync_media {
+                return Err(
+                    "media transfer requires same_home scope with sync_media enabled".into(),
+                );
+            }
+            let url = peer
+                .peer_url
+                .clone()
+                .ok_or_else(|| format!("linked room '{}' has no reachable URL", peer.name))?;
+            let tok = peer
+                .outbound_token
+                .clone()
+                .ok_or_else(|| format!("linked room '{}' has no outbound peer token", peer.name))?;
+            (peer.to_summary(), url, tok)
+        };
+
+        let validated = validate_peer_url(
+            &peer_url,
+            LinkScope::SameHome,
+            self.allow_loopback_http_for_tests,
+        )?;
+        let endpoint = format!(
+            "{}/api/link/media-transfer",
+            validated.as_str().trim_end_matches('/')
+        );
+        let resp = self
+            .http
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("media transfer HTTP error: {e}"))?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("media transfer HTTP {code}: {body}"));
+        }
+        Ok(summary)
     }
 
     /// Compute the Clock glance card with strict Focus suppression and calm priority order:
@@ -3776,12 +3873,14 @@ mod tests {
         let same = PeerCapabilities::for_scope(LinkScope::SameHome);
         assert!(same.sync_focus);
         assert!(same.sync_sounds);
+        assert!(same.sync_media);
 
         let family = PeerCapabilities::for_scope(LinkScope::FamilyHome);
         assert!(!family.sync_focus);
         assert!(!family.sync_sounds);
+        assert!(!family.sync_media);
 
-        // Legacy persisted JSON without `sync_sounds` deserializes cleanly (fail-closed false).
+        // Legacy persisted JSON without `sync_sounds` or `sync_media` deserializes cleanly (fail-closed false).
         let legacy: PeerCapabilities = serde_json::from_str(
             r#"{"share_events":true,"share_photos":false,"share_notes":true,"sync_focus":true}"#,
         )
@@ -3791,6 +3890,7 @@ mod tests {
         assert!(legacy.share_notes);
         assert!(legacy.sync_focus);
         assert!(!legacy.sync_sounds);
+        assert!(!legacy.sync_media);
 
         // `update_peer_sync_sounds` allows toggling on SameHome and hard-blocks FamilyHome.
         let dir = tempdir().unwrap();
@@ -3881,6 +3981,7 @@ mod tests {
             "state/companion-sessions.json",
             "backup-recovery.key",
             "speaker-profiles.json",
+            "speaker-music-prefs.json",
             "voice-notebook.json",
             "timers.json",
             "agent-timers.json",

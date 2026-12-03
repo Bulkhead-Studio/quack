@@ -212,7 +212,7 @@ async fn dynamic_lang_enum_reply_lang_and_voice_device_control_languages() {
         );
         assert_eq!(
             params["properties"]["lang"]["description"],
-            "Language spoken in THIS utterance."
+            "ISO lang."
         );
     }
     let conv_def = defs.iter().find(|d| d.name == "conversation_end").unwrap();

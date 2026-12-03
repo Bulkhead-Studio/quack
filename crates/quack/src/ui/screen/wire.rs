@@ -274,6 +274,10 @@ impl<S: Screen> Ui<S> {
             let r = crate::volume::VolumeRequest::Set(v.clamp(0, 100) as u8);
             let _ = tx.send(CoreEvent::Volume(r));
         });
+        let tx = self.core.clone();
+        self.screen.on_control_alarm_volume(move |v| {
+            let _ = tx.send(CoreEvent::Ui(UiEvent::ControlAlarmVolume(v.clamp(30, 100) as u8)));
+        });
         let ui = Rc::downgrade(self);
         self.screen.on_control_brightness(move |v| {
             if let Some(ui) = ui.upgrade() {

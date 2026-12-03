@@ -26,6 +26,12 @@ pub struct Alarm {
     /// The minute it last rang (minutes since the epoch), so a minute rings once.
     #[serde(default)]
     pub rung_minute: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub sunrise_mins: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
 }
 
 impl Alarm {
@@ -127,7 +133,23 @@ impl Alarms {
     }
 
     pub fn add(&mut self, hour: u8, minute: u8, days: u8) -> u32 {
+        self.add_with_options(hour, minute, days, None, 0, None)
+    }
+
+    pub fn add_with_options(
+        &mut self,
+        hour: u8,
+        minute: u8,
+        days: u8,
+        label: Option<String>,
+        sunrise_mins: u8,
+        tone: Option<String>,
+    ) -> u32 {
         let id = self.list.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+        let clean_opt = |s: Option<String>| -> Option<String> {
+            s.map(|raw| raw.trim().chars().take(64).collect::<String>())
+                .filter(|clean| !clean.is_empty())
+        };
         self.list.push(Alarm {
             id,
             hour: hour.min(23),
@@ -135,10 +157,74 @@ impl Alarms {
             days: days & EVERY_DAY,
             on: true,
             rung_minute: 0,
+            label: clean_opt(label),
+            sunrise_mins: sunrise_mins.min(30),
+            tone: clean_opt(tone),
         });
         self.list.sort_by_key(|a| (a.hour, a.minute, a.id));
         self.save();
         id
+    }
+
+    /// Match an alarm by numeric ID, `"HH:MM"` / `"H:MM"`, or case-insensitive label.
+    pub fn find_by_time_or_label(&self, query: &str) -> Option<u32> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Ok(id) = q.parse::<u32>()
+            && self.list.iter().any(|a| a.id == id)
+        {
+            return Some(id);
+        }
+        if let Some((hh, mm)) = q.split_once(':')
+            && let (Ok(h), Ok(m)) = (hh.trim().parse::<u8>(), mm.trim().parse::<u8>())
+            && h < 24
+            && m < 60
+            && let Some(a) = self.list.iter().find(|a| a.hour == h && a.minute == m)
+        {
+            return Some(a.id);
+        }
+        let needle = q.to_ascii_lowercase();
+        self.list
+            .iter()
+            .find(|a| {
+                a.label
+                    .as_deref()
+                    .is_some_and(|l| l.trim().to_ascii_lowercase() == needle)
+            })
+            .map(|a| a.id)
+    }
+
+    pub fn toggle(&mut self, id_or_query: &str, on: Option<bool>) -> Option<Alarm> {
+        let id = self.find_by_time_or_label(id_or_query)?;
+        let updated = {
+            let a = self.list.iter_mut().find(|a| a.id == id)?;
+            a.on = on.unwrap_or(!a.on);
+            a.clone()
+        };
+        self.save();
+        Some(updated)
+    }
+
+    /// Midnight-wrap-safe sunrise backlight ramp progress (`0.0..=1.0`) when `now` falls inside
+    /// an enabled alarm's pre-wake window (`0 < minutes_until <= sunrise_mins`).
+    pub fn sunrise_progress(&self, now: Now) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for a in &self.list {
+            if !a.on || a.sunrise_mins == 0 {
+                continue;
+            }
+            let win = a.sunrise_mins.min(30) as u32;
+            if let Some(rem) = a.minutes_until(now.weekday, now.minute_of_day())
+                && rem > 0
+                && rem <= win
+            {
+                let progress = ((win - rem) as f32 / win as f32).clamp(0.0, 1.0);
+                best = Some(best.map_or(progress, |cur| cur.max(progress)));
+            }
+        }
+        best
     }
 
     pub fn set_on(&mut self, id: u32, on: bool) {
@@ -304,5 +390,39 @@ mod tests {
         assert_eq!(days_text(0, &names, w), "once");
         assert_eq!(days_text(0b000_0101, &names, w), "lun mer");
         assert_eq!(days_text(0b100_0000, &names, w), "dom");
+    }
+
+    #[test]
+    fn alarm_labels_sunrise_midnight_wrap_and_legacy_json() {
+        let legacy: Vec<Alarm> = serde_json::from_str(
+            r#"[{"id":1,"hour":7,"minute":15,"days":31,"on":true}]"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].label, None);
+        assert_eq!(legacy[0].sunrise_mins, 0);
+        assert_eq!(legacy[0].tone, None);
+
+        let mut alarms = Alarms::in_memory();
+        let id = alarms.add_with_options(
+            0,
+            10,
+            EVERY_DAY,
+            Some("Early Shift".into()),
+            20,
+            Some("gentle".into()),
+        );
+        assert_eq!(alarms.find_by_time_or_label("early shift"), Some(id));
+        assert_eq!(alarms.find_by_time_or_label("00:10"), Some(id));
+        assert_eq!(alarms.find_by_time_or_label(&id.to_string()), Some(id));
+
+        // 23:55 -> 15 min before 00:10 with 20 min sunrise window wraps across midnight cleanly.
+        let p = alarms.sunrise_progress(at(2, 23, 55)).unwrap();
+        assert!((p - 0.25).abs() < 1e-4, "expected 0.25 progress, got {p}");
+        assert!(alarms.sunrise_progress(at(2, 23, 40)).is_none());
+
+        let toggled = alarms.toggle("early shift", Some(false)).unwrap();
+        assert!(!toggled.on);
+        assert!(alarms.sunrise_progress(at(2, 23, 55)).is_none());
     }
 }

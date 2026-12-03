@@ -108,14 +108,15 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Play or close sounds (ONLY when user asks for a sound).")
+            .with_description("Play, ambient loop, or stop sounds.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "replay", "different", "close", "create"] },
-                    "subject": { "type": "string", "description": "English subject, e.g. duck." },
+                    "action": { "type": "string", "enum": ["play", "ambient", "replay", "different", "close", "create"] },
+                    "subject": { "type": "string", "description": "Subject or sound." },
                     "qualifier": { "type": "string" },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "Language spoken in THIS utterance." }
+                    "sleep_mins": { "type": "integer" },
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." }
                 },
                 "required": ["action"]
             })),
@@ -123,9 +124,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     if runtime.music_configured() {
         let desc = if runtime.youtube_configured() {
-            "Spotify/Apple Music/AirPlay control & catalog; use youtube for YouTube."
+            "Spotify/Apple/AirPlay music (non-YouTube)."
         } else {
-            "Discover/play music; playback controls and lyrics."
+            "Play/control music, sleep timer, transfer, lyrics."
         };
         defs.push(
             ToolDefinition::new("music")
@@ -133,9 +134,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics"] },
-                        "query": { "type": "string", "description": "Query or show/hide lyrics." },
-                        "provider": { "type": "string" }
+                        "action": { "type": "string", "enum": ["play", "discover", "pause", "resume", "next", "previous", "stop", "lyrics", "sleep_timer", "transfer"] },
+                        "query": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "account": { "type": "string" },
+                        "sleep_mins": { "type": "integer" },
+                        "target_room": { "type": "string" }
                     },
                     "required": ["action"]
                 })),
@@ -145,7 +149,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("Play/search/control YouTube TV.")
+                .with_description("YouTube playback/search.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -159,13 +163,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("cameras")
-            .with_description("Control live cameras.")
+            .with_description("Cameras.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["show", "open", "mute", "unmute", "close"] },
                     "camera": { "type": "string" },
-                    "layout": { "type": "integer", "description": "Tiles 1-4." }
+                    "layout": { "type": "integer", "description": "1-4 tiles." }
                 },
                 "required": ["action"]
             })),
@@ -173,12 +177,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("photos")
-            .with_description("Photo screensaver.")
+            .with_description("Photos.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["show", "hide", "undo", "next", "previous", "close"] },
-                    "album": { "type": "string", "description": "Album or 'all'." },
+                    "album": { "type": "string" },
                     "mode": { "type": "string", "enum": ["memories", "diptych", "classic"] }
                 },
                 "required": ["action"]
@@ -188,7 +192,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.home_configured() {
         defs.push(
             ToolDefinition::new("home_control")
-                .with_description("Smart-home devices/scenes.")
+                .with_description("Home devices/scenes.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -205,14 +209,19 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("timer")
-            .with_description("Manage timers.")
+            .with_description("Timers/alarms.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["set", "list", "cancel"] },
+                    "action": { "type": "string", "enum": ["set", "list", "cancel", "pause", "resume", "add_secs", "alarm_set", "alarm_list", "alarm_toggle", "alarm_cancel"] },
                     "duration_secs": { "type": "integer" },
                     "label": { "type": "string" },
-                    "id": { "type": "string", "description": "ID or label." }
+                    "id": { "type": "string" },
+                    "time": { "type": "string" },
+                    "days": { "type": "string" },
+                    "sunrise_mins": { "type": "integer" },
+                    "tone": { "type": "string" },
+                    "enabled": { "type": "boolean" }
                 },
                 "required": ["action"]
             })),
@@ -220,14 +229,14 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("device_control")
-            .with_description("Device settings; request_restart asks touch confirm.")
+            .with_description("Settings; request_restart needs touch.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["volume", "brightness", "focus", "status", "undo", "add_language", "remove_language", "request_restart"] },
-                    "level": { "type": "integer", "description": "Vol 1..10/%; brightness 0..100." },
+                    "level": { "type": "integer", "description": "Vol 1-10/%; bright 0-100." },
                     "mode": { "type": "string", "description": "Focus: off/do_not_disturb/sleep. Vol: percent/min/max/up/down/mute/unmute/status." },
-                    "value": { "type": "string", "description": "ISO-639-1 (e.g. he, fr)." },
+                    "value": { "type": "string", "description": "ISO-639-1." },
                     "count": { "type": "integer" }
                 },
                 "required": ["action"]
@@ -251,12 +260,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("weather")
-            .with_description("Home or city weather; omit location for here.")
+            .with_description("Weather (omit location for home).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "show", "set_location"] },
-                    "location": { "type": "string", "description": "City name (omit for here)." }
+                    "location": { "type": "string" }
                 }
             })),
     );
@@ -264,12 +273,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Search the web for current facts, news, or live info.")
+                .with_description("Live web search.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Search query." },
-                        "lang": { "type": "string", "description": "ISO-639-1 utterance language." }
+                        "query": { "type": "string" },
+                        "lang": { "type": "string" }
                     },
                     "required": ["query"]
                 })),
@@ -309,16 +318,16 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Show/update Play activity.")
+            .with_description("Play activity.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "brief": { "type": "string" },
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
-                    "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
+                    "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "cooking_guide"] },
                     "pack_id": { "type": "string" },
-                    "cameo_character_id": { "type": "string", "description": "Character ID/name (pack_id=builtin-duck-story)." },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "Language spoken in THIS utterance." },
+                    "cameo_character_id": { "type": "string", "description": "Char ID (builtin-duck-story)." },
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }
                 },
@@ -328,7 +337,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Steer active Play canvas (requires active_canvas).")
+            .with_description("Steer active canvas.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -348,13 +357,13 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_close")
-            .with_description("Close active Play canvas (requires active_canvas).")
+            .with_description("Close active canvas.")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("family")
-            .with_description("Events, family notes, linked units.")
+            .with_description("Family events & notes.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -376,7 +385,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End turn: 'done' on goodbye, or 'not_addressed' ALONE (no tools/speech) on baby coos/noise/side-talk.")
+            .with_description("End turn: 'done' on goodbye, or 'not_addressed' ALONE (no tools/speech) on noise/side-talk.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -487,6 +496,19 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     copy_opt_str(&mut out, &obj, "lang");
                     Ok((format!("sounds.{action}"), Value::Object(out)))
                 }
+                "ambient" => {
+                    let subject = non_empty_str(&obj, "subject")
+                        .or_else(|| non_empty_str(&obj, "sound"))
+                        .ok_or_else(|| "sounds ambient requires subject".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("subject".into(), json!(subject));
+                    if let Some(mins) = obj.get("sleep_mins").and_then(parse_i64_value)
+                        && mins > 0
+                    {
+                        out.insert("sleep_mins".into(), json!(mins));
+                    }
+                    Ok(("sounds.ambient".into(), Value::Object(out)))
+                }
                 "replay" => Ok(("sounds.replay".into(), json!({}))),
                 "different" => {
                     let mut out = Map::new();
@@ -505,6 +527,7 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     let mut out = Map::new();
                     copy_opt_str(&mut out, &obj, "query");
                     copy_opt_str(&mut out, &obj, "provider");
+                    copy_opt_str(&mut out, &obj, "account");
                     if action == "discover" {
                         out.insert("discover".into(), Value::Bool(true));
                     }
@@ -530,6 +553,19 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                         "music.lyrics".into(),
                         json!({ "action": lyrics_action }),
                     ))
+                }
+                "sleep_timer" => {
+                    let mut out = Map::new();
+                    if let Some(mins) = obj.get("sleep_mins").and_then(parse_i64_value) {
+                        out.insert("sleep_mins".into(), json!(mins));
+                    }
+                    Ok(("music.sleep_timer".into(), Value::Object(out)))
+                }
+                "transfer" => {
+                    let target = non_empty_str(&obj, "target_room")
+                        .or_else(|| non_empty_str(&obj, "query"))
+                        .ok_or_else(|| "music transfer requires target_room".to_string())?;
+                    Ok(("music.transfer".into(), json!({ "target_room": target })))
                 }
                 other => Err(format!("unsupported music action '{other}'")),
             }
@@ -719,6 +755,11 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
         "timer" => {
             let obj = as_object_clean(args)?;
             let action = require_action(&obj, "timer")?;
+            let target_id = || {
+                non_empty_str(&obj, "id")
+                    .or_else(|| non_empty_str(&obj, "time"))
+                    .or_else(|| non_empty_str(&obj, "label"))
+            };
             match action.as_str() {
                 "set" => {
                     let secs = obj
@@ -736,6 +777,61 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                         .or_else(|| non_empty_str(&obj, "label"))
                         .ok_or_else(|| "timer cancel requires id or label".to_string())?;
                     Ok(("timer.cancel".into(), json!({ "id": id })))
+                }
+                "pause" => {
+                    let id = non_empty_str(&obj, "id")
+                        .or_else(|| non_empty_str(&obj, "label"))
+                        .ok_or_else(|| "timer pause requires id or label".to_string())?;
+                    Ok(("timer.pause".into(), json!({ "id": id })))
+                }
+                "resume" => {
+                    let id = non_empty_str(&obj, "id")
+                        .or_else(|| non_empty_str(&obj, "label"))
+                        .ok_or_else(|| "timer resume requires id or label".to_string())?;
+                    Ok(("timer.resume".into(), json!({ "id": id })))
+                }
+                "add_secs" => {
+                    let id = non_empty_str(&obj, "id")
+                        .or_else(|| non_empty_str(&obj, "label"))
+                        .ok_or_else(|| "timer add_secs requires id or label".to_string())?;
+                    let delta = obj
+                        .get("duration_secs")
+                        .or_else(|| obj.get("delta_secs"))
+                        .and_then(parse_i64_value)
+                        .ok_or_else(|| "timer add_secs requires duration_secs".to_string())?;
+                    Ok((
+                        "timer.add_secs".into(),
+                        json!({ "id": id, "delta_secs": delta }),
+                    ))
+                }
+                "alarm_set" => {
+                    let time = non_empty_str(&obj, "time")
+                        .ok_or_else(|| "timer alarm_set requires time".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("time".into(), json!(time));
+                    copy_opt_str(&mut out, &obj, "days");
+                    copy_opt_str(&mut out, &obj, "label");
+                    copy_opt_str(&mut out, &obj, "tone");
+                    if let Some(s) = obj.get("sunrise_mins").and_then(parse_i64_value) {
+                        out.insert("sunrise_mins".into(), json!(s));
+                    }
+                    Ok(("alarm.set".into(), Value::Object(out)))
+                }
+                "alarm_list" => Ok(("alarm.list".into(), json!({}))),
+                "alarm_toggle" => {
+                    let id = target_id()
+                        .ok_or_else(|| "timer alarm_toggle requires id, time, or label".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("id".into(), json!(id));
+                    if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+                        out.insert("enabled".into(), json!(enabled));
+                    }
+                    Ok(("alarm.toggle".into(), Value::Object(out)))
+                }
+                "alarm_cancel" => {
+                    let id = target_id()
+                        .ok_or_else(|| "timer alarm_cancel requires id, time, or label".to_string())?;
+                    Ok(("alarm.cancel".into(), json!({ "id": id })))
                 }
                 other => Err(format!("unsupported timer action '{other}'")),
             }
@@ -1310,6 +1406,7 @@ mod tests {
 
         let cases: Vec<(&str, Value, &str)> = vec![
             ("sounds", json!({ "action": "play", "subject": "duck" }), "sounds.play"),
+            ("sounds", json!({ "action": "ambient", "subject": "rain", "sleep_mins": 45 }), "sounds.ambient"),
             ("sounds", json!({ "action": "replay" }), "sounds.replay"),
             ("sounds", json!({ "action": "different", "lang": "en" }), "sounds.different"),
             ("sounds", json!({ "action": "close" }), "sounds.close"),
@@ -1321,6 +1418,16 @@ mod tests {
             ("music", json!({ "action": "previous", "provider": "spotify" }), "music.control"),
             ("music", json!({ "action": "lyrics", "query": "show" }), "music.lyrics"),
             ("music", json!({ "action": "stop", "provider": "spotify" }), "music.control"),
+            ("music", json!({ "action": "play", "query": "jazz", "account": "maya" }), "music.play"),
+            ("music", json!({ "action": "sleep_timer", "sleep_mins": 15 }), "music.sleep_timer"),
+            ("timer", json!({ "action": "set", "duration_secs": 90, "label": "tea" }), "timer.set"),
+            ("timer", json!({ "action": "pause", "id": "tea" }), "timer.pause"),
+            ("timer", json!({ "action": "add_secs", "id": "tea", "duration_secs": 30 }), "timer.add_secs"),
+            ("timer", json!({ "action": "resume", "id": "tea" }), "timer.resume"),
+            ("timer", json!({ "action": "alarm_set", "time": "07:15", "days": "weekdays", "label": "Morning", "sunrise_mins": 10 }), "alarm.set"),
+            ("timer", json!({ "action": "alarm_list" }), "alarm.list"),
+            ("timer", json!({ "action": "alarm_toggle", "id": "Morning", "enabled": false }), "alarm.toggle"),
+            ("timer", json!({ "action": "alarm_cancel", "id": "07:15" }), "alarm.cancel"),
             ("youtube", json!({ "action": "search", "query": "lullaby" }), "youtube.search"),
             ("youtube", json!({ "action": "play", "query": "lullaby" }), "youtube.play"),
             ("youtube", json!({ "action": "pause" }), "youtube.control"),
@@ -1344,7 +1451,6 @@ mod tests {
             ("home_control", json!({ "action": "set", "entity_id": "climate.living_room", "command": "set_temperature", "value": "23.5" }), "home.set"),
             ("home_control", json!({ "action": "set", "entity_id": "fan.bedroom", "command": "set_percentage", "value": "60" }), "home.set"),
             ("home_control", json!({ "action": "scene", "scene": "scene.movie_night" }), "home.scene"),
-            ("timer", json!({ "action": "set", "duration_secs": 90, "label": "tea" }), "timer.set"),
             ("timer", json!({ "action": "list" }), "timer.list"),
             ("timer", json!({ "action": "cancel", "id": "tea" }), "timer.cancel"),
             ("device_control", json!({ "action": "volume", "level": 45 }), "speaker.volume"),

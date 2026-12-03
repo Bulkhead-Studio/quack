@@ -24,6 +24,7 @@ use adk_tool::FunctionTool;
 use chrono::{Local, Utc};
 use serde_json::{Value, json};
 
+use crate::ambient::AmbientController;
 use crate::calendar_ical::CalendarService;
 use crate::canvas::{
     CanvasGenerator, CanvasPackIndex, CanvasService, CanvasVoiceSink, CreativeCanvasRequest,
@@ -51,10 +52,10 @@ use crate::sounds_pipeline::{
     ReadyPreference, SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    AccentPreset, ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity,
-    LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS, OrientationMode,
-    SettingsPatch, SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, WakeToolBackend,
-    available_apps, normalize_lang_tag, normalize_wake_sensitivity,
+    AccentPreset, AlarmSummary, AlarmToolBackend, ClockFace, DisplayOrientationSnapshot, FocusMode,
+    HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS,
+    OrientationMode, SettingsPatch, SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore,
+    WakeToolBackend, available_apps, normalize_lang_tag, normalize_wake_sensitivity,
 };
 use crate::system2::{System2Config, System2Error, System2Request, System2Role, System2Router};
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
@@ -97,6 +98,7 @@ pub struct RuntimeContext {
     pub settings: Arc<SettingsStore>,
     pub timers: Arc<TimerStore>,
     pub sounds: Arc<SoundsCatalog>,
+    pub ambient: Arc<AmbientController>,
     pub pack_index: Arc<PackIndex>,
     pub sounds_pipeline: Arc<SoundsPipeline>,
     pub characters: Arc<CharacterCatalog>,
@@ -117,6 +119,8 @@ pub struct RuntimeContext {
     pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
     speaker_volume: std::sync::RwLock<Option<Arc<SpeakerVolumeHandler>>>,
     wake_backend: std::sync::RwLock<Option<Arc<dyn WakeToolBackend>>>,
+    alarm_backend: std::sync::RwLock<Option<Arc<dyn AlarmToolBackend>>>,
+    standalone_alarms_lock: Mutex<()>,
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
     pub home_refresh: tokio::sync::Notify,
     home_refresh_failed: std::sync::atomic::AtomicBool,
@@ -198,6 +202,14 @@ impl RuntimeContext {
 
     pub fn wake_backend(&self) -> Option<Arc<dyn WakeToolBackend>> {
         self.wake_backend.read().unwrap().clone()
+    }
+
+    pub fn attach_alarm_backend(&self, backend: Arc<dyn AlarmToolBackend>) {
+        *self.alarm_backend.write().unwrap() = Some(backend);
+    }
+
+    pub fn alarm_backend(&self) -> Option<Arc<dyn AlarmToolBackend>> {
+        self.alarm_backend.read().unwrap().clone()
     }
 
     pub fn strict_disk_packs(&self) -> bool {
@@ -905,6 +917,11 @@ impl QuackRuntime {
             MusicService::from_config(&music_config, &cfg.data_dir)
                 .map_err(|err| err.to_string())?,
         );
+        if !cfg.allow_media_fixtures {
+            let resolver: Arc<dyn crate::music::YouTubeAudioStreamResolver> =
+                youtube.clone() as Arc<dyn crate::music::YouTubeAudioStreamResolver>;
+            music.attach_youtube_audio_resolver(resolver);
+        }
         let calendar = cfg
             .calendar_service
             .unwrap_or_else(|| Arc::new(CalendarService::unlinked()));
@@ -1000,6 +1017,7 @@ impl QuackRuntime {
             settings,
             timers,
             sounds,
+            ambient: Arc::new(AmbientController::new()),
             pack_index,
             sounds_pipeline,
             characters,
@@ -1019,6 +1037,8 @@ impl QuackRuntime {
             cameras: Arc::new(Mutex::new(cameras_state)),
             camera_aggregator: Arc::clone(&camera_aggregator),
             wake_backend: std::sync::RwLock::new(None),
+            alarm_backend: std::sync::RwLock::new(None),
+            standalone_alarms_lock: Mutex::new(()),
             home: std::sync::RwLock::new(cfg.home_adapter),
             home_refresh: tokio::sync::Notify::new(),
             home_refresh_failed: std::sync::atomic::AtomicBool::new(false),
@@ -1145,7 +1165,14 @@ impl QuackRuntime {
             .map(|tool| tool.name());
         let tool = registered.unwrap_or("unknown").to_owned();
         let (action_summary, status) = match registered {
-            Some("sounds.play" | "sounds.replay" | "sounds.different" | "sounds.create" | "sounds.close") => {
+            Some(
+                "sounds.play"
+                    | "sounds.ambient"
+                    | "sounds.replay"
+                    | "sounds.different"
+                    | "sounds.create"
+                    | "sounds.close",
+            ) => {
                 let st = result
                     .output
                     .get("status")
@@ -1283,14 +1310,31 @@ impl QuackRuntime {
         let tool_ctx: Arc<dyn ToolContext> = ctx.clone();
         let (ok, raw_result) = match tool.execute(tool_ctx, final_args.clone()).await {
             Ok(v) => (true, v),
-            Err(e) => (
-                false,
-                json!({
-                    "error": e.message,
-                    "code": e.code,
-                    "category": e.category.to_string(),
-                }),
-            ),
+            Err(e) => {
+                let structured = if e.code == "quack.tool.music_refusal"
+                    && let Ok(refusal) =
+                        serde_json::from_str::<crate::music::MusicRefusal>(&e.message)
+                {
+                    let mut obj = serde_json::to_value(&refusal).unwrap_or_else(|_| json!({}));
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("error".into(), json!(refusal.remediation));
+                        m.insert("category".into(), json!(e.category.to_string()));
+                    }
+                    Some(obj)
+                } else {
+                    None
+                };
+                (
+                    false,
+                    structured.unwrap_or_else(|| {
+                        json!({
+                            "error": e.message,
+                            "code": e.code,
+                            "category": e.category.to_string(),
+                        })
+                    }),
+                )
+            }
         };
 
         let final_output = match self
@@ -1508,6 +1552,16 @@ fn tool_err(msg: impl Into<String>) -> AdkError {
         ErrorCategory::InvalidInput,
         "quack.tool.invalid_input",
         msg,
+    )
+}
+
+fn music_refusal_err(refusal: crate::music::MusicRefusal) -> AdkError {
+    let payload = serde_json::to_string(&refusal).unwrap_or_else(|_| refusal.remediation);
+    AdkError::new(
+        ErrorComponent::Tool,
+        ErrorCategory::InvalidInput,
+        "quack.tool.music_refusal",
+        payload,
     )
 }
 
@@ -2645,6 +2699,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let stopped_sound = c.sounds.stop();
+                    let stopped_ambient = c.ambient.stop();
                     let stopped_youtube = c.youtube.stop();
                     let stopped_music = c.music.stop_local();
                     let stopped_canvas = c.canvas.close();
@@ -2652,6 +2707,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "stopped": true,
                         "stopped_sound": stopped_sound,
+                        "stopped_ambient": stopped_ambient,
                         "stopped_youtube": stopped_youtube,
                         "stopped_music": stopped_music,
                         "stopped_canvas": stopped_canvas,
@@ -2751,6 +2807,243 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "id": { "type": "string", "description": "Timer ID or label to cancel." }
+            },
+            "required": ["id"]
+        })));
+    }
+
+    // 15a. timer.pause
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "timer.pause",
+            "Pause an active local timer by id or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "timer.pause")?;
+                    let timer = c.timers.pause(&target).map_err(tool_err)?;
+                    Ok(json!({ "timer": timer, "paused": timer.is_paused() }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Timer ID or label." },
+                "label": { "type": "string" }
+            }
+        })));
+    }
+
+    // 15b. timer.resume
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "timer.resume",
+            "Resume a paused local timer by id or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "timer.resume")?;
+                    let timer = c.timers.resume(&target).map_err(tool_err)?;
+                    Ok(json!({ "timer": timer, "paused": timer.is_paused() }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Timer ID or label." },
+                "label": { "type": "string" }
+            }
+        })));
+    }
+
+    // 15c. timer.add_secs
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "timer.add_secs",
+            "Add seconds to an active or paused local timer.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "timer.add_secs")?;
+                    let delta = args
+                        .get("delta_secs")
+                        .or_else(|| args.get("duration_secs"))
+                        .or_else(|| args.get("seconds"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            args.get("minutes")
+                                .and_then(Value::as_u64)
+                                .map(|m| m.saturating_mul(60))
+                        })
+                        .ok_or_else(|| {
+                            tool_err("timer.add_secs requires delta_secs (or seconds/minutes)")
+                        })?;
+                    let timer = c.timers.add_seconds(&target, delta).map_err(tool_err)?;
+                    Ok(json!({ "timer": timer }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Timer ID or label." },
+                "label": { "type": "string" },
+                "delta_secs": { "type": "integer", "description": "Seconds to add (1..86400)." }
+            },
+            "required": ["delta_secs"]
+        })));
+    }
+
+    // 15d. alarm.set
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.set",
+            "Create a local alarm (HH:MM, days mask/spec, optional label, sunrise ramp minutes, tone).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let (hour, minute) = parse_alarm_time_args(&args)?;
+                    let days = args.get("days").map(parse_alarm_days_value).transpose()?.unwrap_or(0);
+                    let label = args
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let sunrise_mins = args
+                        .get("sunrise_mins")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(30) as u8;
+                    let tone = args
+                        .get("tone")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let alarm = if let Some(backend) = c.alarm_backend() {
+                        tokio::task::spawn_blocking(move || {
+                            backend.set_alarm(hour, minute, days, label, sunrise_mins, tone)
+                        })
+                        .await
+                        .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                        .map_err(tool_err)?
+                    } else {
+                        c.standalone_alarm_set(hour, minute, days, label, sunrise_mins, tone)
+                            .map_err(tool_err)?
+                    };
+                    Ok(json!({ "alarm": alarm }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "time": { "type": "string", "description": "24h HH:MM or H:MM am/pm." },
+                "hour": { "type": "integer" },
+                "minute": { "type": "integer" },
+                "days": { "type": "string", "description": "once, weekdays, weekend, every_day, or mon,wed." },
+                "label": { "type": "string" },
+                "sunrise_mins": { "type": "integer", "description": "Pre-wake ramp 0..30 minutes." },
+                "tone": { "type": "string" }
+            }
+        })));
+    }
+
+    // 15e. alarm.list
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.list",
+            "List configured local alarms.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let alarms = if let Some(backend) = c.alarm_backend() {
+                        tokio::task::spawn_blocking(move || backend.list_alarms())
+                            .await
+                            .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                    } else {
+                        c.standalone_alarm_list()
+                    };
+                    Ok(json!({ "alarms": alarms }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 15f. alarm.toggle
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.toggle",
+            "Enable, disable, or toggle an alarm by ID, HH:MM time, or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "alarm.toggle")?;
+                    let enabled = args
+                        .get("enabled")
+                        .or_else(|| args.get("on"))
+                        .and_then(Value::as_bool);
+                    let alarm = if let Some(backend) = c.alarm_backend() {
+                        tokio::task::spawn_blocking(move || backend.toggle_alarm(&target, enabled))
+                            .await
+                            .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                            .map_err(tool_err)?
+                    } else {
+                        c.standalone_alarm_toggle(&target, enabled).map_err(tool_err)?
+                    };
+                    Ok(json!({ "alarm": alarm }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." },
+                "enabled": { "type": "boolean" }
+            },
+            "required": ["id"]
+        })));
+    }
+
+    // 15g. alarm.cancel
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.cancel",
+            "Delete a local alarm by ID, HH:MM time, or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "alarm.cancel")?;
+                    let removed = if let Some(backend) = c.alarm_backend() {
+                        tokio::task::spawn_blocking(move || backend.cancel_alarm(&target))
+                            .await
+                            .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                            .map_err(tool_err)?
+                    } else {
+                        c.standalone_alarm_cancel(&target).map_err(tool_err)?
+                    };
+                    Ok(json!({ "cancelled": removed }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." }
             },
             "required": ["id"]
         })));
@@ -2861,6 +3154,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 ) {
                                     Ok(pres) => {
                                         let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
+                                        let _ = c.ambient.stop();
+                                        let _ = c.ambient.stop();
                                         let _ = c.youtube.stop();
                                         let _ = c.music.stop_local();
                                         let _ = c.settings.set_active_app("sounds");
@@ -2905,6 +3200,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             strict_disk,
                                         )
                                     {
+                                        let _ = c.ambient.stop();
                                         let _ = c.youtube.stop();
                                         let _ = c.music.stop_local();
                                         let _ = c.settings.set_active_app("sounds");
@@ -3439,6 +3735,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let presentation_id = c.sessions.begin_presentation();
                     let pres = c.sounds.replay(presentation_id).map_err(tool_err)?;
+                    let _ = c.ambient.stop();
                     let _ = c.youtube.stop();
                     let _ = c.music.stop_local();
                     Ok(json!({
@@ -3478,6 +3775,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .sounds
                         .different_with_options(presentation_id, force_new, &lang)
                         .map_err(tool_err)?;
+                    let _ = c.ambient.stop();
                     let _ = c.youtube.stop();
                     let _ = c.music.stop_local();
                     let create_job = if needs_create {
@@ -3530,6 +3828,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let (stopped_sound, parent_surface) = c.sounds.close();
+                    let stopped_ambient = c.ambient.stop();
                     let target_app = if parent_surface == "sounds" || args["return_to_library"] == true {
                         "sounds"
                     } else {
@@ -3539,6 +3838,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "closed": true,
                         "stopped_sound": stopped_sound,
+                        "stopped_ambient": stopped_ambient,
                         "return_surface": target_app,
                         "active_app": settings.active_app,
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
@@ -3550,6 +3850,70 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "return_to_library": { "type": "boolean", "description": "Return to the Sounds library." }
+            }
+        })));
+    }
+
+    // 18c. sounds.ambient (continuous zero-disk sleep soundscapes with optional sleep_mins)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "sounds.ambient",
+            "Start or stop continuous gapless ambient sleep soundscapes (rain, white_noise, pink_noise, brown_noise, ocean, fan, fireplace) with an optional silence sleep timer.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    if args.get("action").and_then(Value::as_str) == Some("stop") {
+                        let stopped = c.ambient.stop();
+                        return Ok(json!({
+                            "status": "stopped",
+                            "stopped": stopped,
+                            "quiet_ack": true,
+                        }));
+                    }
+                    let query = args
+                        .get("sound")
+                        .or_else(|| args.get("subject"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("sounds.ambient requires sound or subject"))?;
+                    let sleep_mins = args
+                        .get("sleep_mins")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        })
+                        .filter(|&m| m > 0)
+                        .map(|m| m.clamp(1, 720) as u32);
+                    let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    let st = c
+                        .ambient
+                        .start(query, sleep_mins, night_mode, now_ms)
+                        .map_err(tool_err)?;
+                    let _ = c.sounds.stop();
+                    let _ = c.youtube.stop();
+                    let _ = c.music.stop_local();
+                    Ok(json!({
+                        "status": "playing",
+                        "mode": "ambient_loop",
+                        "ambient_id": st.preset_id,
+                        "label": st.label,
+                        "continuous": st.continuous,
+                        "sleep_mins": sleep_mins,
+                        "quiet_ack": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "subject": { "type": "string", "description": "Ambient sound name (rain, white_noise, pink_noise, brown_noise, ocean, fan, fireplace)." },
+                "sound": { "type": "string" },
+                "sleep_mins": { "type": "integer", "description": "Optional auto-silence sleep timer in minutes (continuous when omitted)." },
+                "action": { "type": "string", "enum": ["play", "stop"] }
             }
         })));
     }
@@ -4149,6 +4513,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "default_provider": c.music.default_provider_id(),
                         "default_account": c.music.default_account_name(),
                         "active_challenge": c.music.active_challenge(),
+                        "providers": c.music.list_providers(),
+                        "speaker_prefs": c.music.speaker_prefs().list(),
+                        "sleep_timer": c.ambient.state(),
                     }))
                 }
             },
@@ -4237,28 +4604,38 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         None
                     };
+                    let speaker_id = if account.is_none() {
+                        crate::voice_memory::CURRENT_REQUEST
+                            .try_with(|r| r.matched_speaker_id_if_ready())
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
                     let (track, dispatch, now_playing) = match c
                         .music
-                        .play_with_history(query, provider, account, recent.as_deref())
+                        .play_with_history_for_speaker(
+                            query,
+                            provider,
+                            account,
+                            recent.as_deref(),
+                            speaker_id.as_deref(),
+                        )
                         .await
                     {
                         Ok(res) => res,
-                        Err(
-                            err @ (crate::music::MusicError::AuthRequired(_)
-                            | crate::music::MusicError::Unavailable(_)),
-                        ) => {
-                            let hint = if c.youtube.is_configured() {
-                                "No music catalog account is linked for autonomous music.play. Cast via Spotify Connect or AirPlay on the same Wi-Fi, link a Spotify/music plugin account, or use the youtube tool to play songs/videos on YouTube TV."
-                            } else {
-                                "No music catalog account is linked for autonomous music.play. Cast via Spotify Connect or AirPlay on the same Wi-Fi, or link a Spotify/music plugin account."
-                            };
-                            return Err(tool_err(format!("{err} ({hint})")));
+                        Err(err) => {
+                            return Err(music_refusal_err(err.to_refusal(None)));
                         }
-                        Err(err) => return Err(tool_err(err.to_string())),
                     };
-                    // Single-mixer handoff: stop active Sounds; hand off to YouTube player when YouTube Music dispatches playback.
+                    // Single-mixer handoff: stop active Sounds & ambient; YT Music ALWAYS plays
+                    // audio-only via the music UI (never YouTube Web TV).
                     let _ = c.sounds.stop();
-                    if dispatch.mode == "youtube_wpe" && !track.track_id.trim().is_empty() {
+                    let _ = c.ambient.stop();
+                    if track.provider_kind == crate::music::MusicProviderKind::YouTube
+                        && dispatch.mode == "youtube_wpe"
+                        && !track.track_id.trim().is_empty()
+                    {
                         c.youtube
                             .play(Some(&track.track_id), None)
                             .await
@@ -4272,6 +4649,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "track": track,
                         "dispatch": dispatch,
                         "now_playing": now_playing,
+                        "quiet_ack": true,
                     }))
                 }
             },
@@ -4550,6 +4928,244 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 }
             },
             "required": ["account"]
+        })));
+    }
+
+    // 39b. music.account_unlink (owner-only token revocation & cleanup)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.account_unlink",
+            "Revoke and purge a linked music account and its OAuth tokens from disk and memory.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let provider_ref = args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let provider = if provider_ref.is_empty() {
+                        let def = c
+                            .music
+                            .default_provider_id()
+                            .ok_or_else(|| tool_err("no default music provider"))?;
+                        c.music
+                            .find_provider(&def)
+                            .map_err(|e| tool_err(e.to_string()))?
+                    } else {
+                        c.music
+                            .find_provider(provider_ref)
+                            .map_err(|e| tool_err(e.to_string()))?
+                    };
+                    let account = args
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("music.account_unlink requires account"))?;
+                    let removed = c
+                        .music
+                        .accounts()
+                        .remove(provider.id(), account)
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    c.music.prefetch_cache().invalidate_provider(provider.id());
+                    Ok(json!({
+                        "provider": provider.id(),
+                        "removed": removed,
+                        "accounts": c.music.accounts().list_public(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "provider": { "type": "string" },
+                "account": { "type": "string" }
+            },
+            "required": ["account"]
+        })));
+    }
+
+    // 39c. music.speaker_pref (owner-only CAM++ speaker -> preferred music provider/account binding)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.speaker_pref",
+            "Configure or list device-local speaker-to-music provider/account bindings (strictly isolated from VoiceMemory).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("set")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if action == "list" {
+                        return Ok(json!({
+                            "speaker_prefs": c.music.speaker_prefs().list(),
+                        }));
+                    }
+                    let speaker_id = args
+                        .get("speaker_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("music.speaker_pref requires speaker_id"))?;
+                    if action == "remove" || action == "clear" {
+                        let removed = c
+                            .music
+                            .speaker_prefs()
+                            .remove(speaker_id)
+                            .map_err(|e| tool_err(e.to_string()))?;
+                        return Ok(json!({
+                            "removed": removed,
+                            "speaker_prefs": c.music.speaker_prefs().list(),
+                        }));
+                    }
+                    let provider = args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let provider_id = if let Some(p) = provider {
+                        Some(
+                            c.music
+                                .find_provider(p)
+                                .map_err(|e| tool_err(e.to_string()))?
+                                .id()
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    let account = args
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let saved = c
+                        .music
+                        .speaker_prefs()
+                        .set(speaker_id, provider_id.as_deref(), account)
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    Ok(json!({
+                        "pref": saved,
+                        "speaker_prefs": c.music.speaker_prefs().list(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["set", "remove", "clear", "list"] },
+                "speaker_id": { "type": "string" },
+                "provider": { "type": "string" },
+                "account": { "type": "string" }
+            }
+        })));
+    }
+
+    // 39d. music.sleep_timer (quiet 30s log fade + silent stop for active music or ambient)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.sleep_timer",
+            "Attach, update, or cancel a silent 30s log-fade sleep timer for music playback.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let mins_raw = args
+                        .get("sleep_mins")
+                        .or_else(|| args.get("duration_mins"))
+                        .or_else(|| args.get("minutes"))
+                        .or_else(|| args.get("mins"))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        });
+                    let sleep_mins = mins_raw.filter(|&m| m > 0).map(|m| m.clamp(1, 720) as u32);
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    let state = c.ambient.set_sleep_timer(
+                        crate::ambient::SleepTarget::Music,
+                        sleep_mins,
+                        now_ms,
+                    );
+                    Ok(json!({
+                        "sleep_mins": sleep_mins,
+                        "sleep_timer": state,
+                        "quiet_ack": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "sleep_mins": { "type": "integer" },
+                "duration_mins": { "type": "integer" },
+                "minutes": { "type": "integer" }
+            }
+        })));
+    }
+
+    // 39e. music.transfer (SameHome-scoped room playback handoff via FamilyLink)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.transfer",
+            "Transfer current playing music to a linked SameHome Quack unit and stop local playback.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = args
+                        .get("target_room")
+                        .or_else(|| args.get("room"))
+                        .or_else(|| args.get("peer"))
+                        .or_else(|| args.get("target"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("music.transfer requires target_room or peer"))?;
+                    let np = c.music.now_playing();
+                    if !(np.playing || np.paused) || np.title.trim().is_empty() {
+                        return Err(tool_err("No active music track to transfer."));
+                    }
+                    let query = if np.artist.trim().is_empty() {
+                        np.title.clone()
+                    } else {
+                        format!("{} {}", np.title.trim(), np.artist.trim())
+                    };
+                    let payload = crate::family_link::MusicTransferPayload {
+                        query,
+                        provider: np.active_provider_id.clone(),
+                        title: Some(np.title.clone()),
+                        artist: (!np.artist.is_empty()).then_some(np.artist.clone()),
+                        position_ms: np.position_ms,
+                        source_unit_name: Some(c.family_link.unit_name()),
+                    };
+                    let peer = c
+                        .family_link
+                        .transfer_music_to_peer(target, &payload)
+                        .await
+                        .map_err(tool_err)?;
+                    let _ = c.music.stop_local();
+                    Ok(json!({
+                        "transferred": true,
+                        "target": peer,
+                        "title": np.title,
+                        "quiet_ack": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "target_room": { "type": "string" },
+                "room": { "type": "string" },
+                "peer": { "type": "string" }
+            }
         })));
     }
 
@@ -6077,6 +6693,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         share_photos: args.get("share_photos").and_then(Value::as_bool),
                         share_notes: args.get("share_notes").and_then(Value::as_bool),
                         sync_focus: args.get("sync_focus").and_then(Value::as_bool),
+                        sync_media: args.get("sync_media").and_then(Value::as_bool),
                     };
                     let peer = c.family_link.update_peer(peer_id, patch).map_err(tool_err)?;
                     Ok(json!({ "ok": true, "peer": peer }))
@@ -6090,7 +6707,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "share_events": { "type": "boolean", "description": "Share opted-in events." },
                 "share_photos": { "type": "boolean", "description": "Share opted-in photo albums." },
                 "share_notes": { "type": "boolean", "description": "Allow short family notes." },
-                "sync_focus": { "type": "boolean", "description": "Sync Focus mode (same_home only)." }
+                "sync_focus": { "type": "boolean", "description": "Sync Focus mode (same_home only)." },
+                "sync_media": { "type": "boolean", "description": "Allow music handoff transfers (same_home only)." }
             },
             "required": ["peer_id"]
         })));
@@ -7596,6 +8214,264 @@ fn strip_music_provider_phrases(lower: &str) -> String {
         s = s.replace(pat, " ");
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StandaloneAlarmRecord {
+    id: u32,
+    hour: u8,
+    minute: u8,
+    days: u8,
+    on: bool,
+    #[serde(default)]
+    rung_minute: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default)]
+    sunrise_mins: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tone: Option<String>,
+}
+
+impl StandaloneAlarmRecord {
+    fn to_summary(&self) -> AlarmSummary {
+        AlarmSummary {
+            id: self.id,
+            hour: self.hour,
+            minute: self.minute,
+            days: self.days,
+            on: self.on,
+            label: self.label.clone(),
+            sunrise_mins: self.sunrise_mins,
+            tone: self.tone.clone(),
+        }
+    }
+}
+
+fn extract_timer_or_alarm_target(args: &Value, tool: &str) -> Result<String, AdkError> {
+    if let Some(id_num) = args.get("id").and_then(Value::as_u64) {
+        return Ok(id_num.to_string());
+    }
+    args.get("id")
+        .or_else(|| args.get("time"))
+        .or_else(|| args.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| tool_err(format!("{tool} requires id, time, or label")))
+}
+
+fn parse_alarm_time_args(args: &Value) -> Result<(u8, u8), AdkError> {
+    if let Some(raw_time) = args.get("time").and_then(Value::as_str) {
+        let trimmed = raw_time.trim().to_ascii_lowercase();
+        let (is_am, is_pm, body) = if let Some(s) = trimmed.strip_suffix("am") {
+            (true, false, s.trim())
+        } else if let Some(s) = trimmed.strip_suffix("pm") {
+            (false, true, s.trim())
+        } else {
+            (false, false, trimmed.as_str())
+        };
+        let (hh_s, mm_s) = body
+            .split_once(':')
+            .ok_or_else(|| tool_err(format!("invalid alarm time '{raw_time}', expected HH:MM")))?;
+        let mut h = hh_s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| tool_err(format!("invalid hour in '{raw_time}'")))?;
+        let m = mm_s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| tool_err(format!("invalid minute in '{raw_time}'")))?;
+        if is_am {
+            if h == 12 {
+                h = 0;
+            } else if h > 12 {
+                return Err(tool_err(format!("invalid 12h AM hour in '{raw_time}'")));
+            }
+        } else if is_pm {
+            if h == 0 || h > 12 {
+                return Err(tool_err(format!("invalid 12h PM hour in '{raw_time}'")));
+            }
+            if h < 12 {
+                h += 12;
+            }
+        }
+        if h >= 24 || m >= 60 {
+            return Err(tool_err(format!("alarm time out of range: '{raw_time}'")));
+        }
+        return Ok((h, m));
+    }
+    let hour = args
+        .get("hour")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&h| h < 24)
+        .ok_or_else(|| tool_err("alarm.set requires time (HH:MM) or hour (0..23)"))?;
+    let minute = args
+        .get("minute")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let minute = u8::try_from(minute)
+        .ok()
+        .filter(|&m| m < 60)
+        .ok_or_else(|| tool_err("alarm minute must be 0..59"))?;
+    Ok((hour, minute))
+}
+
+fn parse_alarm_days_str(raw: &str) -> Result<u8, AdkError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "once" || lower == "none" {
+        return Ok(0);
+    }
+    if lower == "weekdays" || lower == "weekday" || lower == "workdays" {
+        return Ok(0b001_1111);
+    }
+    if lower == "weekend" || lower == "weekends" {
+        return Ok(0b110_0000);
+    }
+    if matches!(lower.as_str(), "every_day" | "everyday" | "every day" | "daily" | "all") {
+        return Ok(0b111_1111);
+    }
+    let mut mask = 0u8;
+    for tok in lower.split([',', ' ', ';']).filter(|t| !t.is_empty()) {
+        let bit = match tok {
+            "mon" | "monday" => 0,
+            "tue" | "tues" | "tuesday" => 1,
+            "wed" | "wednesday" => 2,
+            "thu" | "thur" | "thurs" | "thursday" => 3,
+            "fri" | "friday" => 4,
+            "sat" | "saturday" => 5,
+            "sun" | "sunday" => 6,
+            other => {
+                return Err(tool_err(format!("unrecognized alarm day token '{other}'")));
+            }
+        };
+        mask |= 1 << bit;
+    }
+    Ok(mask)
+}
+
+fn parse_alarm_days_value(val: &Value) -> Result<u8, AdkError> {
+    if let Some(num) = val.as_u64() {
+        return u8::try_from(num)
+            .ok()
+            .filter(|&m| m <= 0b111_1111)
+            .ok_or_else(|| tool_err("alarm days bitmask must be 0..127"));
+    }
+    if let Some(s) = val.as_str() {
+        return parse_alarm_days_str(s);
+    }
+    if let Some(arr) = val.as_array() {
+        let mut mask = 0u8;
+        for item in arr {
+            mask |= parse_alarm_days_value(item)?;
+        }
+        return Ok(mask);
+    }
+    Err(tool_err("alarm days must be a bitmask, string, or day list"))
+}
+
+fn find_standalone_alarm_index(list: &[StandaloneAlarmRecord], query: &str) -> Option<usize> {
+    let q = query.trim();
+    if let Ok(id) = q.parse::<u32>()
+        && let Some(idx) = list.iter().position(|a| a.id == id)
+    {
+        return Some(idx);
+    }
+    if let Some((hh, mm)) = q.split_once(':')
+        && let (Ok(h), Ok(m)) = (hh.trim().parse::<u8>(), mm.trim().parse::<u8>())
+        && let Some(idx) = list.iter().position(|a| a.hour == h && a.minute == m)
+    {
+        return Some(idx);
+    }
+    let needle = q.to_ascii_lowercase();
+    list.iter().position(|a| {
+        a.label
+            .as_deref()
+            .is_some_and(|l| l.trim().to_ascii_lowercase() == needle)
+    })
+}
+
+impl RuntimeContext {
+    fn load_standalone_alarms_locked(&self) -> Vec<StandaloneAlarmRecord> {
+        let path = self.data_dir.join("alarms.json");
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_standalone_alarms_locked(&self, list: &[StandaloneAlarmRecord]) -> Result<(), String> {
+        let path = self.data_dir.join("alarms.json");
+        let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+        crate::backup::write_file_atomic_durable(&path, text.as_bytes(), 0o600)
+            .map_err(|e| e.to_string())
+    }
+
+    fn standalone_alarm_list(&self) -> Vec<AlarmSummary> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        self.load_standalone_alarms_locked()
+            .iter()
+            .map(StandaloneAlarmRecord::to_summary)
+            .collect()
+    }
+
+    fn standalone_alarm_set(
+        &self,
+        hour: u8,
+        minute: u8,
+        days: u8,
+        label: Option<String>,
+        sunrise_mins: u8,
+        tone: Option<String>,
+    ) -> Result<AlarmSummary, String> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        let mut list = self.load_standalone_alarms_locked();
+        let id = list.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+        let rec = StandaloneAlarmRecord {
+            id,
+            hour: hour.min(23),
+            minute: minute.min(59),
+            days: days & 0b111_1111,
+            on: true,
+            rung_minute: 0,
+            label: label.map(|s| s.chars().take(64).collect()),
+            sunrise_mins: sunrise_mins.min(30),
+            tone: tone.map(|s| s.chars().take(64).collect()),
+        };
+        let summary = rec.to_summary();
+        list.push(rec);
+        list.sort_by_key(|a| (a.hour, a.minute, a.id));
+        self.save_standalone_alarms_locked(&list)?;
+        Ok(summary)
+    }
+
+    fn standalone_alarm_toggle(
+        &self,
+        id_or_query: &str,
+        enabled: Option<bool>,
+    ) -> Result<AlarmSummary, String> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        let mut list = self.load_standalone_alarms_locked();
+        let idx = find_standalone_alarm_index(&list, id_or_query)
+            .ok_or_else(|| format!("alarm '{id_or_query}' not found"))?;
+        let next = enabled.unwrap_or(!list[idx].on);
+        list[idx].on = next;
+        let summary = list[idx].to_summary();
+        self.save_standalone_alarms_locked(&list)?;
+        Ok(summary)
+    }
+
+    fn standalone_alarm_cancel(&self, id_or_query: &str) -> Result<AlarmSummary, String> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        let mut list = self.load_standalone_alarms_locked();
+        let idx = find_standalone_alarm_index(&list, id_or_query)
+            .ok_or_else(|| format!("alarm '{id_or_query}' not found"))?;
+        let summary = list.remove(idx).to_summary();
+        self.save_standalone_alarms_locked(&list)?;
+        Ok(summary)
+    }
 }
 
 #[cfg(test)]
@@ -9959,5 +10835,137 @@ mod tests {
                 "{tool} should have stopped local music playback"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sounds_ambient_plays_continuously_and_stops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.ambient",
+                json!({ "subject": "rain" }),
+            )
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "playing");
+        assert_eq!(res.output["mode"], "ambient_loop");
+        assert_eq!(res.output["ambient_id"], "rain");
+        assert_eq!(res.output["continuous"], true);
+        assert_eq!(res.output["quiet_ack"], true);
+        assert!(rt.ctx.ambient.state().active);
+
+        let timed = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.ambient",
+                json!({ "subject": "brown noise", "sleep_mins": 30 }),
+            )
+            .await;
+        assert!(timed.ok, "{:?}", timed.output);
+        assert_eq!(timed.output["ambient_id"], "brown_noise");
+        assert_eq!(timed.output["continuous"], false);
+        assert_eq!(timed.output["sleep_mins"], 30);
+
+        let stop = rt
+            .invoke(CallerPrincipal::FamilyVoice, "media.stop", json!({}))
+            .await;
+        assert!(stop.ok);
+        assert_eq!(stop.output["stopped_ambient"], true);
+        assert!(!rt.ctx.ambient.state().active);
+    }
+
+    #[tokio::test]
+    async fn timer_pause_resume_add_and_alarm_crud_work_via_family_voice() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+
+        let set = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "timer.set",
+                json!({ "duration_secs": 120, "label": "Tea" }),
+            )
+            .await;
+        assert!(set.ok, "{:?}", set.output);
+        let tid = set.output["timer"]["id"].as_str().unwrap().to_string();
+
+        let paused = rt
+            .invoke(CallerPrincipal::FamilyVoice, "timer.pause", json!({ "id": tid }))
+            .await;
+        assert!(paused.ok, "{:?}", paused.output);
+        assert_eq!(paused.output["paused"], true);
+
+        let added = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "timer.add_secs",
+                json!({ "id": "Tea", "delta_secs": 45 }),
+            )
+            .await;
+        assert!(added.ok, "{:?}", added.output);
+        assert_eq!(added.output["timer"]["duration_secs"], 165);
+
+        let resumed = rt
+            .invoke(CallerPrincipal::FamilyVoice, "timer.resume", json!({ "id": tid }))
+            .await;
+        assert!(resumed.ok, "{:?}", resumed.output);
+        assert_eq!(resumed.output["paused"], false);
+
+        let alarm = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "alarm.set",
+                json!({
+                    "time": "6:45 am",
+                    "days": "weekdays",
+                    "label": "School",
+                    "sunrise_mins": 15,
+                    "tone": "chimes"
+                }),
+            )
+            .await;
+        assert!(alarm.ok, "{:?}", alarm.output);
+        assert_eq!(alarm.output["alarm"]["hour"], 6);
+        assert_eq!(alarm.output["alarm"]["minute"], 45);
+        assert_eq!(alarm.output["alarm"]["days"], 0b001_1111);
+        assert_eq!(alarm.output["alarm"]["sunrise_mins"], 15);
+        assert_eq!(alarm.output["alarm"]["label"], "School");
+
+        let toggled = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "alarm.toggle",
+                json!({ "id": "06:45", "enabled": false }),
+            )
+            .await;
+        assert!(toggled.ok, "{:?}", toggled.output);
+        assert_eq!(toggled.output["alarm"]["on"], false);
+
+        let listed = rt
+            .invoke(CallerPrincipal::FamilyVoice, "alarm.list", json!({}))
+            .await;
+        assert!(listed.ok, "{:?}", listed.output);
+        assert_eq!(listed.output["alarms"].as_array().unwrap().len(), 1);
+
+        let cancelled = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "alarm.cancel",
+                json!({ "id": "School" }),
+            )
+            .await;
+        assert!(cancelled.ok, "{:?}", cancelled.output);
+        assert_eq!(cancelled.output["cancelled"]["hour"], 6);
+        assert!(
+            rt.invoke(CallerPrincipal::FamilyVoice, "alarm.list", json!({}))
+                .await
+                .output["alarms"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

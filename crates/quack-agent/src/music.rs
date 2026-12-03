@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::music_cache::{SpeculativePrefetchCache, TrackMemoryCache};
 use crate::policy::sanitize_text;
 use crate::voice::ensure_rustls_crypto_provider;
 use crate::youtube::{
@@ -43,9 +44,12 @@ use crate::youtube::{
 
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
 pub const DEFAULT_SPOTIFY_AUTH_URL: &str = "https://accounts.spotify.com/authorize";
+pub const DEFAULT_SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 pub const DEFAULT_SPOTIFY_API_BASE: &str = "https://api.spotify.com/v1";
 pub const DEFAULT_ITUNES_SEARCH_URL: &str = "https://itunes.apple.com/search";
 pub const DEFAULT_MUSIC_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+pub const OAUTH_REFRESH_LEAD_SECS: u64 = 120;
+pub const UNFILTERED_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
 pub const YOUTUBE_MUSIC_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 pub const SPOTIFY_OAUTH_SCOPES: &str =
     "user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read";
@@ -62,6 +66,8 @@ pub enum MusicError {
     AccountNotFound(String),
     #[error("authentication required: {0}")]
     AuthRequired(String),
+    #[error("premium subscription required: {0}")]
+    PremiumRequired(String),
     #[error("music service unavailable: {0}")]
     Unavailable(String),
     #[error("unsupported operation for {provider}: {detail}")]
@@ -70,6 +76,91 @@ pub enum MusicError {
     Backend(String),
     #[error("persistence error: {0}")]
     Storage(String),
+}
+
+/// Producer-owned structured refusal returned on voice/companion/MCP music failures (never bare
+/// prose inviting cross-lane fallbacks).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MusicRefusal {
+    pub status: String,
+    pub code: String,
+    pub retryable: bool,
+    pub remediation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_url: Option<String>,
+}
+
+impl MusicError {
+    pub fn to_refusal(&self, handoff_url: Option<&str>) -> MusicRefusal {
+        let (code, retryable, remediation) = match self {
+            Self::AuthRequired(msg) => (
+                "auth_required",
+                false,
+                format!("{msg} Link your account in Phone Companion -> Music Services, or cast directly from your phone on the same Wi-Fi."),
+            ),
+            Self::PremiumRequired(msg) => (
+                "premium_required",
+                false,
+                format!("{msg} Cast directly from your Spotify phone app via Spotify Connect."),
+            ),
+            Self::Unavailable(msg) => ("provider_unavailable", false, msg.clone()),
+            Self::AccountNotFound(msg) => ("account_not_found", false, msg.clone()),
+            Self::ProviderNotFound(msg) => ("provider_not_found", false, msg.clone()),
+            Self::NoProviders => (
+                "no_providers",
+                false,
+                "Enable Spotify, YouTube Music, or a Music Plugin in settings.".into(),
+            ),
+            Self::Unsupported { detail, .. } => ("unsupported_operation", false, detail.clone()),
+            Self::Backend(msg) => ("backend_error", true, msg.clone()),
+            Self::InvalidConfig(msg) | Self::Storage(msg) => {
+                ("configuration_error", false, msg.clone())
+            }
+        };
+        MusicRefusal {
+            status: "error".into(),
+            code: code.into(),
+            retryable,
+            remediation,
+            handoff_url: handoff_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// Direct playable audio stream resolved for native MixBus output (no WPE browser SPA).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAudioStream {
+    pub audio_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+}
+
+/// Async audio-stream extractor bridge implemented by `crates/quack` (`YouTubeService::resolve_media_streams`).
+#[async_trait]
+pub trait YouTubeAudioStreamResolver: Send + Sync {
+    async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedAudioStream, String>;
+}
+
+#[derive(Clone)]
+pub struct OAuthRefreshConfig {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+}
+
+impl fmt::Debug for OAuthRefreshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthRefreshConfig")
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("has_client_secret", &self.client_secret.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -491,6 +582,7 @@ impl From<&MusicAccount> for MusicAccountPublic {
 pub struct MusicAccountStore {
     path: PathBuf,
     accounts: Mutex<Vec<MusicAccount>>,
+    refresh_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl MusicAccountStore {
@@ -507,7 +599,49 @@ impl MusicAccountStore {
         Ok(Self {
             path,
             accounts: Mutex::new(accounts),
+            refresh_locks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn refresh_lock_for(&self, provider_id: &str, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{provider_id}::{account_id}");
+        let mut locks = self.refresh_locks.lock().unwrap();
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn get_by_id(&self, provider_id: &str, account_id: &str) -> Option<MusicAccount> {
+        self.accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.provider_id == provider_id && a.account_id == account_id)
+            .cloned()
+    }
+
+    pub fn update_tokens(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_at_epoch: Option<u64>,
+    ) -> Result<MusicAccount, MusicError> {
+        let mut guard = self.accounts.lock().unwrap();
+        let entry = guard
+            .iter_mut()
+            .find(|a| a.provider_id == provider_id && a.account_id == account_id)
+            .ok_or_else(|| MusicError::AccountNotFound(account_id.to_string()))?;
+        entry.access_token = Some(access_token);
+        if let Some(rt) = refresh_token.filter(|s| !s.trim().is_empty()) {
+            entry.refresh_token = Some(rt);
+        }
+        entry.expires_at_epoch = expires_at_epoch;
+        let updated = entry.clone();
+        self.persist_locked(&guard)?;
+        Ok(updated)
     }
 
     pub fn list_public(&self) -> Vec<MusicAccountPublic> {
@@ -646,6 +780,125 @@ impl MusicAccountStore {
     }
 }
 
+/// Device-local `CAM++` speaker -> preferred music provider/account binding.
+/// Strictly isolated from `speaker-profiles.json` (`#[serde(deny_unknown_fields)]`) and from
+/// `VoiceMemory` private notebooks.
+pub const SPEAKER_MUSIC_PREFS_FILE: &str = "speaker-music-prefs.json";
+const MAX_SPEAKER_MUSIC_PREFS_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeakerMusicPref {
+    pub speaker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+/// Persistent `0600` device-local store of per-speaker music preferences.
+pub struct SpeakerMusicPrefStore {
+    path: Option<PathBuf>,
+    prefs: Mutex<Vec<SpeakerMusicPref>>,
+}
+
+impl SpeakerMusicPrefStore {
+    pub fn open(state_dir: &Path) -> Result<Self, MusicError> {
+        std::fs::create_dir_all(state_dir).map_err(|e| MusicError::Storage(e.to_string()))?;
+        let path = state_dir.join(SPEAKER_MUSIC_PREFS_FILE);
+        let prefs = match crate::backup::read_private_regular_file(
+            &path,
+            MAX_SPEAKER_MUSIC_PREFS_BYTES,
+        ) {
+            Ok(Some(bytes)) => serde_json::from_slice::<Vec<SpeakerMusicPref>>(&bytes)
+                .unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(MusicError::Storage(e.to_string())),
+        };
+        Ok(Self {
+            path: Some(path),
+            prefs: Mutex::new(prefs),
+        })
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            prefs: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn get(&self, speaker_id: &str) -> Option<SpeakerMusicPref> {
+        let needle = speaker_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.prefs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.speaker_id.eq_ignore_ascii_case(needle))
+            .cloned()
+    }
+
+    pub fn list(&self) -> Vec<SpeakerMusicPref> {
+        self.prefs.lock().unwrap().clone()
+    }
+
+    pub fn set(
+        &self,
+        speaker_id: &str,
+        provider_id: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<SpeakerMusicPref, MusicError> {
+        let clean_speaker = sanitize_text(speaker_id, 64);
+        if clean_speaker.is_empty() {
+            return Err(MusicError::Storage("speaker_id cannot be empty".into()));
+        }
+        let pref = SpeakerMusicPref {
+            speaker_id: clean_speaker,
+            provider_id: provider_id
+                .map(|s| sanitize_text(s, 48))
+                .filter(|s| !s.is_empty()),
+            account_id: account_id
+                .map(|s| sanitize_text(s, 96))
+                .filter(|s| !s.is_empty()),
+        };
+        let mut guard = self.prefs.lock().unwrap();
+        if let Some(slot) = guard
+            .iter_mut()
+            .find(|p| p.speaker_id.eq_ignore_ascii_case(&pref.speaker_id))
+        {
+            *slot = pref.clone();
+        } else {
+            guard.push(pref.clone());
+        }
+        self.persist_locked(&guard)?;
+        Ok(pref)
+    }
+
+    pub fn remove(&self, speaker_id: &str) -> Result<bool, MusicError> {
+        let needle = speaker_id.trim();
+        let mut guard = self.prefs.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|p| !p.speaker_id.eq_ignore_ascii_case(needle));
+        let removed = guard.len() < before;
+        if removed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    fn persist_locked(&self, prefs: &[SpeakerMusicPref]) -> Result<(), MusicError> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let payload =
+            serde_json::to_string_pretty(prefs).map_err(|e| MusicError::Storage(e.to_string()))?;
+        crate::backup::write_file_atomic_durable(path, payload.as_bytes(), 0o600)
+            .map_err(|e| MusicError::Storage(e.to_string()))
+    }
+}
+
 /// Timeline sync confidence for LRCLIB synced lyrics.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -734,6 +987,16 @@ pub trait MusicProvider: Send + Sync {
         false
     }
 
+    fn oauth_refresh_config(&self) -> Option<OAuthRefreshConfig> {
+        None
+    }
+
+    fn http_client(&self) -> Option<&reqwest::Client> {
+        None
+    }
+
+    fn set_audio_resolver(&self, _resolver: Arc<dyn YouTubeAudioStreamResolver>) {}
+
     async fn search(
         &self,
         query: &str,
@@ -790,6 +1053,111 @@ fn validate_http_endpoint(url: &str, label: &str) -> Result<(), MusicError> {
         )));
     }
     Ok(())
+}
+
+pub const MAX_AUDIO_STREAM_DOWNLOAD_BYTES: usize = 32 << 20;
+
+fn is_forbidden_audio_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V6(v6) => {
+            // Check native IPv6 loopback / unspecified BEFORE checking IPv4-mapped forms.
+            if (!allow_loopback && v6.is_loopback()) || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_forbidden_audio_ip(std::net::IpAddr::V4(v4), allow_loopback);
+            }
+            false
+        }
+        std::net::IpAddr::V4(v4) => {
+            if (!allow_loopback && v4.is_loopback())
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+            {
+                return true;
+            }
+            // CGNAT 100.64.0.0/10
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0b1100_0000) == 64
+        }
+    }
+}
+
+/// Validate an audio stream URL before opening HTTP or spawning a local decoder (SSRF guard).
+pub fn validate_audio_stream_url(url: &str, allow_loopback: bool) -> Result<reqwest::Url, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("audio stream URL is empty or contains control characters".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid audio URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("unsupported audio URL scheme '{}'", parsed.scheme()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("audio URL must not embed credentials".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "audio URL missing host".to_string())?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if !allow_loopback && host_unbracketed.eq_ignore_ascii_case("localhost") {
+        return Err("loopback audio URL rejected".into());
+    }
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>()
+        && is_forbidden_audio_ip(ip, allow_loopback)
+    {
+        return Err(format!("audio stream IP {ip} rejected by SSRF guard"));
+    }
+    Ok(parsed)
+}
+
+/// Bounded HTTP(S) download for native Ogg/WAV audio playback streams (`<= 32 MiB`).
+pub fn fetch_bounded_audio_bytes(url: &str, allow_loopback: bool) -> Result<Vec<u8>, String> {
+    let parsed = validate_audio_stream_url(url, allow_loopback)?;
+    ensure_rustls_crypto_provider();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("audio fetch rt: {e}"))?;
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("ProjectQuack/0.3 (Native Audio)")
+            .build()
+            .map_err(|e| format!("audio http client: {e}"))?;
+        let mut resp = client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| format!("audio fetch: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("audio fetch HTTP {}", resp.status()));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n as usize > MAX_AUDIO_STREAM_DOWNLOAD_BYTES)
+        {
+            return Err("audio stream exceeds 32 MiB limit".into());
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("audio chunk: {e}"))?
+        {
+            if out.len().saturating_add(chunk.len()) > MAX_AUDIO_STREAM_DOWNLOAD_BYTES {
+                return Err("audio stream exceeded 32 MiB download cap".into());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    })
 }
 
 fn resolve_bearer_env(bearer_env: Option<&str>) -> Option<String> {
@@ -881,6 +1249,7 @@ pub struct SpotifyProvider {
     api_base: String,
     allow_fixture_fallback: bool,
     fixture_tracks: Vec<MusicTrack>,
+    cached_device_id: Mutex<Option<String>>,
 }
 
 impl SpotifyProvider {
@@ -935,17 +1304,91 @@ impl SpotifyProvider {
             api_base,
             allow_fixture_fallback,
             fixture_tracks,
+            cached_device_id: Mutex::new(None),
         }
     }
 
     fn client_id(&self) -> Option<String> {
-        self.cfg
+        let from_env = self
+            .cfg
             .auth
             .client_id_env
             .as_deref()
             .and_then(|env_name| std::env::var(env_name).ok())
             .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty());
+        if from_env.is_some() {
+            return from_env;
+        }
+        #[cfg(test)]
+        if self
+            .cfg
+            .auth
+            .token_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1"))
+        {
+            return Some("test-spotify-client".into());
+        }
+        None
+    }
+
+    async fn discover_device_id(&self, token: &str, force_refresh: bool) -> Option<String> {
+        if !force_refresh
+            && let Some(cached) = self.cached_device_id.lock().unwrap().clone()
+        {
+            return Some(cached);
+        }
+        let url = format!("{}/me/player/devices", self.api_base);
+        let resp = self.client.get(&url).bearer_auth(token).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "spotify devices")
+            .await
+            .ok()?;
+        let devices = body.get("devices").and_then(Value::as_array)?;
+        let target_name = if self.cfg.device_name.trim().is_empty() {
+            "Quack"
+        } else {
+            self.cfg.device_name.trim()
+        };
+        let picked = devices
+            .iter()
+            .find(|d| {
+                d.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            })
+            .or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.get("is_active").and_then(Value::as_bool) == Some(true))
+            })
+            .or_else(|| devices.first())?;
+        let did = picked
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        *self.cached_device_id.lock().unwrap() = Some(did.clone());
+        Some(did)
+    }
+
+    async fn send_play_request(&self, token: &str, device_id: Option<&str>, play_uri: &str) -> Result<reqwest::Response, MusicError> {
+        let url = format!("{}/me/player/play", self.api_base);
+        let mut req = self
+            .client
+            .put(&url)
+            .bearer_auth(token)
+            .json(&json!({ "uris": [play_uri] }));
+        if let Some(did) = device_id {
+            req = req.query(&[("device_id", did)]);
+        }
+        req.send()
+            .await
+            .map_err(|e| MusicError::Backend(format!("spotify play: {}", e.without_url())))
     }
 }
 
@@ -1011,6 +1454,33 @@ impl MusicProvider for SpotifyProvider {
                 .is_some_and(|t| !t.trim().is_empty())
     }
 
+    fn oauth_refresh_config(&self) -> Option<OAuthRefreshConfig> {
+        let client_id = self.client_id()?;
+        let token_url = self
+            .cfg
+            .auth
+            .token_url
+            .as_deref()
+            .unwrap_or(DEFAULT_SPOTIFY_TOKEN_URL)
+            .to_string();
+        let client_secret = self
+            .cfg
+            .auth
+            .client_secret_env
+            .as_deref()
+            .and_then(|e| std::env::var(e).ok())
+            .filter(|s| !s.trim().is_empty());
+        Some(OAuthRefreshConfig {
+            token_url,
+            client_id,
+            client_secret,
+        })
+    }
+
+    fn http_client(&self) -> Option<&reqwest::Client> {
+        Some(&self.client)
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -1042,6 +1512,11 @@ impl MusicProvider for SpotifyProvider {
                     .map_err(MusicError::Backend)?;
                 return Ok(parse_spotify_tracks(&body, self.id(), limit));
             }
+            if resp.status().as_u16() == 401 {
+                return Err(MusicError::AuthRequired(
+                    "Spotify session expired; please relink your account in Phone Companion.".into(),
+                ));
+            }
             if !self.allow_fixture_fallback {
                 return Err(MusicError::Backend(format!(
                     "spotify search HTTP {}",
@@ -1068,16 +1543,33 @@ impl MusicProvider for SpotifyProvider {
             .filter(|t| !t.trim().is_empty())
         {
             validate_http_endpoint(&self.api_base, "spotify api_base_url")?;
-            let url = format!("{}/me/player/play", self.api_base);
-            let resp = self
-                .client
-                .put(&url)
-                .bearer_auth(token)
-                .json(&json!({ "uris": [track.play_uri] }))
-                .send()
-                .await
-                .map_err(|e| MusicError::Backend(format!("spotify play: {}", e.without_url())))?;
-            if resp.status().is_success() || resp.status().as_u16() == 204 {
+            let initial_did = self.discover_device_id(token, false).await;
+            let mut resp = self
+                .send_play_request(token, initial_did.as_deref(), &track.play_uri)
+                .await?;
+
+            if resp.status().as_u16() == 404 {
+                *self.cached_device_id.lock().unwrap() = None;
+                if let Some(ref did) = self.discover_device_id(token, true).await {
+                    let transfer_url = format!("{}/me/player", self.api_base);
+                    let transfer = self
+                        .client
+                        .put(&transfer_url)
+                        .bearer_auth(token)
+                        .json(&json!({ "device_ids": [did], "play": true }))
+                        .send()
+                        .await;
+                    if transfer.is_ok_and(|r| r.status().is_success() || r.status().as_u16() == 204)
+                    {
+                        resp = self
+                            .send_play_request(token, Some(did), &track.play_uri)
+                            .await?;
+                    }
+                }
+            }
+
+            let status = resp.status();
+            if status.is_success() || status.as_u16() == 204 {
                 return Ok(PlaybackDispatch {
                     started: true,
                     mode: "spotify_connect_api".into(),
@@ -1085,10 +1577,27 @@ impl MusicProvider for SpotifyProvider {
                     handoff_url: None,
                 });
             }
+            if status.as_u16() == 401 {
+                return Err(MusicError::AuthRequired(
+                    "Spotify session expired; please relink your account in Phone Companion.".into(),
+                ));
+            }
+            if status.as_u16() == 403 {
+                let err_txt = resp.text().await.unwrap_or_default();
+                if err_txt.to_ascii_uppercase().contains("PREMIUM_REQUIRED")
+                    || err_txt.to_ascii_lowercase().contains("premium")
+                {
+                    return Err(MusicError::PremiumRequired(
+                        "Spotify Premium is required to start specific tracks by voice.".into(),
+                    ));
+                }
+                if !self.allow_fixture_fallback {
+                    return Err(MusicError::Backend("spotify play HTTP 403 Forbidden".into()));
+                }
+            }
             if !self.allow_fixture_fallback {
                 return Err(MusicError::Backend(format!(
-                    "spotify play HTTP {}",
-                    resp.status()
+                    "spotify play HTTP {status}"
                 )));
             }
         }
@@ -1207,7 +1716,7 @@ impl MusicProvider for SpotifyProvider {
 }
 
 /// YouTube Music & regular YouTube provider: native DIAL (`theme=m` / `theme=cl`), zero-config
-/// Innertube catalog search + WPE YouTube TV launch, and RFC 8628 Device Flow QR.
+/// Innertube catalog search, audio-only native stream dispatch for `YouTubeMusic`, and RFC 8628 QR.
 pub struct YouTubeMusicProvider {
     cfg: MusicSourceConfig,
     client: reqwest::Client,
@@ -1215,6 +1724,7 @@ pub struct YouTubeMusicProvider {
     innertube_enabled: bool,
     allow_fixture_fallback: bool,
     fixture_tracks: Vec<MusicTrack>,
+    audio_resolver: std::sync::RwLock<Option<Arc<dyn YouTubeAudioStreamResolver>>>,
 }
 
 impl YouTubeMusicProvider {
@@ -1289,6 +1799,7 @@ impl YouTubeMusicProvider {
             innertube_enabled: innertube_enabled || has_explicit_innertube,
             allow_fixture_fallback,
             fixture_tracks,
+            audio_resolver: std::sync::RwLock::new(None),
         }
     }
 
@@ -1302,13 +1813,28 @@ impl YouTubeMusicProvider {
     }
 
     fn client_id(&self) -> Option<String> {
-        self.cfg
+        let from_env = self
+            .cfg
             .auth
             .client_id_env
             .as_deref()
             .and_then(|e| std::env::var(e).ok())
             .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty());
+        if from_env.is_some() {
+            return from_env;
+        }
+        #[cfg(test)]
+        if self
+            .cfg
+            .auth
+            .token_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1"))
+        {
+            return Some("test-ytm-client".into());
+        }
+        None
     }
 }
 
@@ -1389,6 +1915,37 @@ impl MusicProvider for YouTubeMusicProvider {
                 || account
                     .and_then(|a| a.access_token.as_deref())
                     .is_some_and(|t| !t.trim().is_empty()))
+    }
+
+    fn oauth_refresh_config(&self) -> Option<OAuthRefreshConfig> {
+        let client_id = self.client_id()?;
+        let token_url = self
+            .cfg
+            .auth
+            .token_url
+            .as_deref()
+            .unwrap_or(DEFAULT_GOOGLE_TOKEN_URL)
+            .to_string();
+        let client_secret = self
+            .cfg
+            .auth
+            .client_secret_env
+            .as_deref()
+            .and_then(|e| std::env::var(e).ok())
+            .filter(|s| !s.trim().is_empty());
+        Some(OAuthRefreshConfig {
+            token_url,
+            client_id,
+            client_secret,
+        })
+    }
+
+    fn http_client(&self) -> Option<&reqwest::Client> {
+        Some(&self.client)
+    }
+
+    fn set_audio_resolver(&self, resolver: Arc<dyn YouTubeAudioStreamResolver>) {
+        *self.audio_resolver.write().unwrap() = Some(resolver);
     }
 
     async fn search(
@@ -1475,6 +2032,31 @@ impl MusicProvider for YouTubeMusicProvider {
             return Err(MusicError::Backend(format!(
                 "invalid YouTube video_id '{vid}'"
             )));
+        }
+        if self.kind() == MusicProviderKind::YouTubeMusic {
+            let resolver = self.audio_resolver.read().unwrap().clone();
+            if let Some(resolver) = resolver {
+                let resolved = resolver.resolve_audio_stream(vid).await.map_err(|e| {
+                    MusicError::Unavailable(format!("YouTube Music audio stream unavailable: {e}"))
+                })?;
+                return Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("Playing {} on {}", track.title, self.display_name()),
+                    handoff_url: Some(resolved.audio_url),
+                });
+            }
+            if self.allow_fixture_fallback {
+                return Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio_fixture".into(),
+                    message: format!("Playing {} on {}", track.title, self.display_name()),
+                    handoff_url: Some(format!("https://music.youtube.com/watch?v={vid}")),
+                });
+            }
+            return Err(MusicError::Unavailable(
+                "YouTube Music audio stream extractor is not attached on this device.".into(),
+            ));
         }
         Ok(PlaybackDispatch {
             started: true,
@@ -2217,12 +2799,27 @@ pub struct ExternalPlaybackSummary {
     pub duration_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+struct PersonalAccountLease {
+    provider_id: String,
+    account_id: String,
+    revert_to_account: Option<String>,
+    last_active_epoch: u64,
+}
+
 /// Unified multi-provider music service shared by voice, touch, CLI, MCP, and LAN receivers.
 pub struct MusicService {
     providers: Vec<Arc<dyn MusicProvider>>,
     accounts: Arc<MusicAccountStore>,
+    speaker_prefs: Arc<SpeakerMusicPrefStore>,
+    track_cache: Option<Arc<TrackMemoryCache>>,
+    prefetch_cache: Arc<SpeculativePrefetchCache>,
+    local_control_hook: std::sync::RwLock<Option<Arc<dyn Fn(MusicTransportAction) + Send + Sync>>>,
+    local_play_hook: std::sync::RwLock<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
     default_provider: Mutex<Option<String>>,
     default_account: Mutex<Option<String>>,
+    idle_revert_minutes: u32,
+    personal_lease: Mutex<Option<PersonalAccountLease>>,
     now_playing: Mutex<NowPlayingState>,
     external_session: Mutex<Option<ExternalPlaybackSummary>>,
     pending_external_controls: Mutex<Vec<MusicTransportAction>>,
@@ -2235,6 +2832,8 @@ pub struct MusicService {
 impl MusicService {
     pub fn from_config(config: &MusicConfig, state_dir: &Path) -> Result<Self, MusicError> {
         let accounts = Arc::new(MusicAccountStore::open(state_dir)?);
+        let speaker_prefs = Arc::new(SpeakerMusicPrefStore::open(state_dir)?);
+        let track_cache = TrackMemoryCache::open(state_dir).ok().map(Arc::new);
         let mut providers: Vec<Arc<dyn MusicProvider>> = Vec::new();
         for src in config.effective_sources() {
             if !src.enabled {
@@ -2262,8 +2861,15 @@ impl MusicService {
         Ok(Self {
             providers,
             accounts,
+            speaker_prefs,
+            track_cache,
+            prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
+            local_control_hook: std::sync::RwLock::new(None),
+            local_play_hook: std::sync::RwLock::new(None),
             default_provider: Mutex::new(config.default_provider.clone()),
             default_account: Mutex::new(config.default_account.clone()),
+            idle_revert_minutes: config.idle_revert_minutes,
+            personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
             external_session: Mutex::new(None),
             pending_external_controls: Mutex::new(Vec::new()),
@@ -2285,8 +2891,15 @@ impl MusicService {
         Self {
             providers: sorted,
             accounts,
+            speaker_prefs: Arc::new(SpeakerMusicPrefStore::in_memory()),
+            track_cache: TrackMemoryCache::open_in_memory().ok().map(Arc::new),
+            prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
+            local_control_hook: std::sync::RwLock::new(None),
+            local_play_hook: std::sync::RwLock::new(None),
             default_provider: Mutex::new(default_provider),
             default_account: Mutex::new(default_account),
+            idle_revert_minutes: 45,
+            personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
             external_session: Mutex::new(None),
             pending_external_controls: Mutex::new(Vec::new()),
@@ -2297,8 +2910,190 @@ impl MusicService {
         }
     }
 
+    pub fn attach_youtube_audio_resolver(&self, resolver: Arc<dyn YouTubeAudioStreamResolver>) {
+        for p in &self.providers {
+            p.set_audio_resolver(Arc::clone(&resolver));
+        }
+    }
+
+    pub fn attach_local_control_hook(&self, hook: Arc<dyn Fn(MusicTransportAction) + Send + Sync>) {
+        *self.local_control_hook.write().unwrap() = Some(hook);
+    }
+
+    pub fn attach_local_play_hook(
+        &self,
+        hook: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    ) {
+        *self.local_play_hook.write().unwrap() = Some(hook);
+    }
+
+    fn fire_local_control_hook(&self, action: MusicTransportAction) {
+        let hook = self.local_control_hook.read().unwrap().clone();
+        if let Some(h) = hook {
+            h(action);
+        }
+    }
+
+    pub fn track_cache(&self) -> Option<&Arc<TrackMemoryCache>> {
+        self.track_cache.as_ref()
+    }
+
+    pub fn prefetch_cache(&self) -> &Arc<SpeculativePrefetchCache> {
+        &self.prefetch_cache
+    }
+
+    /// Proactive coalesced OAuth `refresh_token` refresh when `now + 120 >= expires_at_epoch`.
+    pub async fn ensure_fresh_account(
+        &self,
+        provider: &dyn MusicProvider,
+        account: Option<MusicAccount>,
+    ) -> Result<Option<MusicAccount>, MusicError> {
+        let Some(acc) = account else {
+            return Ok(None);
+        };
+        let Some(exp) = acc.expires_at_epoch else {
+            return Ok(Some(acc));
+        };
+        if now_epoch().saturating_add(OAUTH_REFRESH_LEAD_SECS) < exp {
+            return Ok(Some(acc));
+        }
+        let Some(ref_tok) = acc
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+        else {
+            return Ok(Some(acc));
+        };
+        let Some(cfg) = provider.oauth_refresh_config() else {
+            return Ok(Some(acc));
+        };
+        let Some(client) = provider.http_client() else {
+            return Ok(Some(acc));
+        };
+
+        let lock = self
+            .accounts
+            .refresh_lock_for(provider.id(), &acc.account_id);
+        let _guard = lock.lock().await;
+
+        // Re-check persisted token under lock in case a concurrent caller already refreshed it.
+        if let Some(latest) = self.accounts.get_by_id(provider.id(), &acc.account_id)
+            && latest
+                .expires_at_epoch
+                .is_some_and(|e| now_epoch().saturating_add(OAUTH_REFRESH_LEAD_SECS) < e)
+        {
+            return Ok(Some(latest));
+        }
+
+        let mut pairs = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", ref_tok.as_str()),
+            ("client_id", cfg.client_id.as_str()),
+        ];
+        let secret_holder;
+        if let Some(ref secret) = cfg.client_secret {
+            secret_holder = secret.clone();
+            pairs.push(("client_secret", secret_holder.as_str()));
+        }
+        let form_body = encode_form_pairs(&pairs);
+        let resp = client
+            .post(&cfg.token_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|e| MusicError::Backend(format!("oauth refresh: {}", e.without_url())))?;
+
+        if resp.status().as_u16() == 400 || resp.status().as_u16() == 401 {
+            return Err(MusicError::AuthRequired(format!(
+                "{} session expired and refresh was rejected; please relink account '{}'.",
+                provider.display_name(),
+                acc.display_name
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(MusicError::Backend(format!(
+                "oauth refresh HTTP {}",
+                resp.status()
+            )));
+        }
+        let body = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "oauth refresh")
+            .await
+            .map_err(MusicError::Backend)?;
+        let new_access = body
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MusicError::AuthRequired("oauth refresh response omitted access_token".into())
+            })?
+            .to_string();
+        let new_refresh = body
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let expires_in = body.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+        let updated = self.accounts.update_tokens(
+            provider.id(),
+            &acc.account_id,
+            new_access,
+            new_refresh,
+            Some(now_epoch().saturating_add(expires_in)),
+        )?;
+        Ok(Some(updated))
+    }
+
     pub fn accounts(&self) -> &Arc<MusicAccountStore> {
         &self.accounts
+    }
+
+    pub fn speaker_prefs(&self) -> &Arc<SpeakerMusicPrefStore> {
+        &self.speaker_prefs
+    }
+
+    pub fn idle_revert_minutes(&self) -> u32 {
+        self.idle_revert_minutes
+    }
+
+    pub fn record_playback_activity(&self, now_epoch_secs: u64) {
+        if let Some(ref mut lease) = *self.personal_lease.lock().unwrap() {
+            lease.last_active_epoch = now_epoch_secs;
+        }
+    }
+
+    /// Revert any temporary personal account override back to the household default once playback has
+    /// been idle for `idle_revert_minutes` (45 m default).
+    pub fn maybe_revert_idle_account(&self, now_epoch_secs: u64) -> bool {
+        if self.idle_revert_minutes == 0 {
+            return false;
+        }
+        let is_idle = {
+            let np = self.now_playing.lock().unwrap();
+            !np.playing && !np.paused
+        } && self.external_session.lock().unwrap().is_none();
+        if !is_idle {
+            return false;
+        }
+        let timeout_secs = u64::from(self.idle_revert_minutes).saturating_mul(60);
+        let expired_lease = {
+            let mut guard = self.personal_lease.lock().unwrap();
+            match guard.as_ref() {
+                Some(lease) if now_epoch_secs.saturating_sub(lease.last_active_epoch) >= timeout_secs => {
+                    guard.take()
+                }
+                _ => None,
+            }
+        };
+        if let Some(lease) = expired_lease {
+            if let Some(ref revert_acc) = lease.revert_to_account {
+                let _ = self.accounts.switch_active(&lease.provider_id, revert_acc);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn state_revision(&self) -> u64 {
@@ -2407,50 +3202,179 @@ impl MusicService {
         Err(MusicError::ProviderNotFound(raw.to_string()))
     }
 
-    /// 3-tier voice routing:
+    /// 4-tier voice routing:
     /// 1. Explicit provider + explicit account
-    /// 2. Explicit provider + active/default/sole linked account
-    /// 3. Unqualified -> default_provider (or highest priority) + active/default account
+    /// 2. Explicit provider + speaker-bound / active / default linked account
+    /// 3. Matched `CAM++` speaker ID -> per-speaker provider/account (reverts to household default
+    ///    after `idle_revert_minutes` idle; strictly music-only, never unlocks `VoiceMemory`)
+    /// 4. Unqualified -> default_provider (or highest priority) + household default account
     pub fn resolve_target(
         &self,
         explicit_provider: Option<&str>,
         explicit_account: Option<&str>,
     ) -> Result<(Arc<dyn MusicProvider>, Option<MusicAccount>), MusicError> {
-        let provider = match explicit_provider.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => self.find_provider(p)?,
-            None => {
-                let explicit_default = self.default_provider.lock().unwrap().clone();
-                if let Some(ref raw) = explicit_default {
-                    self.find_provider(raw)?
-                } else if let Some(usable) = self.providers.iter().find(|p| {
-                    let acc = self.accounts.active_for(p.id());
-                    p.has_usable_backend(acc.as_ref())
-                }) {
-                    Arc::clone(usable)
-                } else {
-                    let default_id = self
-                        .default_provider_id()
-                        .ok_or(MusicError::NoProviders)?;
-                    self.find_provider(&default_id)?
-                }
+        self.resolve_target_for_speaker(explicit_provider, explicit_account, None, now_epoch())
+    }
+
+    pub fn resolve_target_for_speaker(
+        &self,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        speaker_id: Option<&str>,
+        now_epoch_secs: u64,
+    ) -> Result<(Arc<dyn MusicProvider>, Option<MusicAccount>), MusicError> {
+        self.maybe_revert_idle_account(now_epoch_secs);
+        let speaker_pref = speaker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| self.speaker_prefs.get(sid));
+
+        let active_lease = self.personal_lease.lock().unwrap().clone();
+        let clean_exp_provider = explicit_provider.map(str::trim).filter(|s| !s.is_empty());
+        let clean_exp_account = explicit_account.map(str::trim).filter(|s| !s.is_empty());
+
+        let provider = if let Some(p) = clean_exp_provider {
+            self.find_provider(p)?
+        } else if let Some(sp_prov) = speaker_pref
+            .as_ref()
+            .and_then(|sp| sp.provider_id.as_deref())
+            .and_then(|raw| self.find_provider(raw).ok())
+        {
+            sp_prov
+        } else if clean_exp_account.is_none()
+            && let Some(ref lease) = active_lease
+            && let Ok(lp) = self.find_provider(&lease.provider_id)
+        {
+            lp
+        } else {
+            let explicit_default = self.default_provider.lock().unwrap().clone();
+            if let Some(ref raw) = explicit_default {
+                self.find_provider(raw)?
+            } else if let Some(usable) = self.providers.iter().find(|p| {
+                let acc = self.accounts.active_for(p.id());
+                p.has_usable_backend(acc.as_ref())
+            }) {
+                Arc::clone(usable)
+            } else {
+                let default_id = self
+                    .default_provider_id()
+                    .ok_or(MusicError::NoProviders)?;
+                self.find_provider(&default_id)?
             }
         };
-        let account = if let Some(acc_q) = explicit_account.map(str::trim).filter(|s| !s.is_empty())
+
+        let def_acc_name = self.default_account_name();
+        let household_acc = def_acc_name
+            .as_deref()
+            .and_then(|name| self.accounts.find_for(provider.id(), name))
+            .or_else(|| self.accounts.active_for(provider.id()));
+
+        let mut override_acc: Option<MusicAccount> = None;
+        let account = if let Some(acc_q) = clean_exp_account {
+            if let Some(found) = self.accounts.find_for(provider.id(), acc_q) {
+                override_acc = Some(found.clone());
+                Some(found)
+            } else {
+                household_acc.clone()
+            }
+        } else if let Some(sp_acc_id) = speaker_pref.as_ref().and_then(|sp| sp.account_id.as_deref()) {
+            if let Some(found) = self.accounts.find_for(provider.id(), sp_acc_id) {
+                override_acc = Some(found.clone());
+                Some(found)
+            } else {
+                household_acc.clone()
+            }
+        } else if let Some(ref lease) = active_lease
+            && lease.provider_id == provider.id()
+            && let Some(leased) = self.accounts.get_by_id(&lease.provider_id, &lease.account_id)
         {
-            self.accounts
-                .find_for(provider.id(), acc_q)
-                .or_else(|| self.accounts.active_for(provider.id()))
-        } else if let Some(def_acc) = self.default_account_name() {
-            self.accounts
-                .find_for(provider.id(), &def_acc)
-                .or_else(|| self.accounts.active_for(provider.id()))
+            Some(leased)
         } else {
-            self.accounts.active_for(provider.id())
+            household_acc.clone()
         };
+
+        let is_default_provider = self.default_provider_id().as_deref() == Some(provider.id());
+        if let Some(ov) = override_acc {
+            let is_already_household = is_default_provider
+                && household_acc
+                    .as_ref()
+                    .is_some_and(|h| h.account_id == ov.account_id);
+            if !is_already_household {
+                *self.personal_lease.lock().unwrap() = Some(PersonalAccountLease {
+                    provider_id: provider.id().to_string(),
+                    account_id: ov.account_id.clone(),
+                    revert_to_account: is_default_provider
+                        .then(|| household_acc.map(|h| h.account_id))
+                        .flatten(),
+                    last_active_epoch: now_epoch_secs,
+                });
+            }
+        } else if !is_default_provider && (clean_exp_provider.is_some() || speaker_pref.is_some()) {
+            *self.personal_lease.lock().unwrap() = Some(PersonalAccountLease {
+                provider_id: provider.id().to_string(),
+                account_id: account
+                    .as_ref()
+                    .map(|a| a.account_id.clone())
+                    .unwrap_or_default(),
+                revert_to_account: None,
+                last_active_epoch: now_epoch_secs,
+            });
+        }
         Ok((provider, account))
     }
 
-    /// Search one provider (if specified) or aggregate across all enabled providers with failure isolation.
+    /// Strictly read-only speculative catalog + cover prefetch during streaming partial ASR.
+    /// Never calls `play()`, mutates playback state, or hits write endpoints.
+    pub async fn prefetch_search(&self, query: &str, explicit_provider: Option<&str>) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok((provider, account)) = self.resolve_target(explicit_provider, None) else {
+            return;
+        };
+        let account_id = account.as_ref().map(|a| a.account_id.clone());
+        let now = Instant::now();
+        if self
+            .prefetch_cache
+            .get(trimmed, provider.id(), account_id.as_deref(), now)
+            .is_some()
+        {
+            return;
+        }
+        let flight = self
+            .prefetch_cache
+            .flight_lock(trimmed, provider.id(), account_id.as_deref());
+        let _flight_guard = flight.lock().await;
+        if self
+            .prefetch_cache
+            .get(trimmed, provider.id(), account_id.as_deref(), Instant::now())
+            .is_some()
+        {
+            return;
+        }
+        let Ok(fresh_acc) = self.ensure_fresh_account(provider.as_ref(), account).await else {
+            return;
+        };
+        let Ok(tracks) = provider.search(trimmed, 3, fresh_acc.as_ref()).await else {
+            return;
+        };
+        let cover_bytes = match tracks.first().and_then(|t| t.cover_url.as_deref()) {
+            Some(url) => fetch_cover_art_bytes(url).await,
+            None => None,
+        };
+        self.prefetch_cache.insert(
+            trimmed,
+            provider.id(),
+            account_id.as_deref(),
+            tracks,
+            cover_bytes,
+            Instant::now(),
+        );
+    }
+
+    /// Search one provider (if specified) or fan out concurrently (`2.5 s` timeout/provider) across
+    /// all enabled providers with failure isolation.
     pub async fn search(
         &self,
         query: &str,
@@ -2460,15 +3384,31 @@ impl MusicService {
         let limit = limit.clamp(1, 20);
         if let Some(pref) = provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
             let (provider, account) = self.resolve_target(Some(pref), None)?;
-            return provider.search(query, limit, account.as_ref()).await;
+            let fresh_acc = self.ensure_fresh_account(provider.as_ref(), account).await?;
+            return provider.search(query, limit, fresh_acc.as_ref()).await;
         }
+        let futs = self.providers.iter().map(|p| {
+            let p = Arc::clone(p);
+            let account = self.accounts.active_for(p.id());
+            let q = query.to_string();
+            async move {
+                match tokio::time::timeout(UNFILTERED_SEARCH_TIMEOUT, async move {
+                    let fresh_acc = self.ensure_fresh_account(p.as_ref(), account).await?;
+                    p.search(&q, limit, fresh_acc.as_ref()).await
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(MusicError::Backend("provider search timed out".into())),
+                }
+            }
+        });
+        let results = futures_util::future::join_all(futs).await;
         let mut combined = Vec::new();
         let mut seen = BTreeMap::<String, ()>::new();
         let mut last_err: Option<MusicError> = None;
-        for p in &self.providers {
-            let account = self.accounts.active_for(p.id());
-            // Isolated failure domain: one offline provider never blocks the rest.
-            match p.search(query, limit, account.as_ref()).await {
+        for outcome in results {
+            match outcome {
                 Ok(tracks) => {
                     for t in tracks {
                         let key = format!(
@@ -2508,7 +3448,8 @@ impl MusicService {
             .await
     }
 
-    /// Discovery uses room history in newest-first order. Explicit playback keeps provider ranking.
+    /// Discovery uses room history in newest-first order. Explicit playback checks speculative
+    /// prefetch and persistent TrackMemoryCache before invoking provider search.
     pub(crate) async fn play_with_history(
         &self,
         query: &str,
@@ -2516,45 +3457,106 @@ impl MusicService {
         explicit_account: Option<&str>,
         recent: Option<&[String]>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
-        let (provider, account) = self.resolve_target(explicit_provider, explicit_account)?;
+        self.play_with_history_for_speaker(
+            query,
+            explicit_provider,
+            explicit_account,
+            recent,
+            None,
+        )
+        .await
+    }
+
+    pub async fn play_with_history_for_speaker(
+        &self,
+        query: &str,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        recent: Option<&[String]>,
+        speaker_id: Option<&str>,
+    ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
+        let (provider, account) = self.resolve_target_for_speaker(
+            explicit_provider,
+            explicit_account,
+            speaker_id,
+            now_epoch(),
+        )?;
+        let fresh_account = self
+            .ensure_fresh_account(provider.as_ref(), account)
+            .await?;
         let query = if recent.is_some() && query.trim().is_empty() {
             "popular music"
         } else {
             query
         };
-        let mut tracks = provider
-            .search(query, 5, account.as_ref())
-            .await?
-            .into_iter();
-        let track = match recent {
-            None => tracks.next(),
-            Some(recent) => tracks
-                .enumerate()
-                .max_by_key(|(index, track)| {
-                    let key = format!("{} {}", track.title, track.artist)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_lowercase();
-                    let age = recent.iter().position(|previous| previous == &key);
-                    (age.unwrap_or(usize::MAX), std::cmp::Reverse(*index))
-                })
-                .map(|(_, track)| track),
+        let account_id = fresh_account.as_ref().map(|a| a.account_id.as_str());
+
+        let track = if recent.is_none()
+            && let Some(hit) =
+                self.prefetch_cache
+                    .get(query, provider.id(), account_id, Instant::now())
+            && let Some(t) = hit.tracks.into_iter().next()
+        {
+            t
+        } else if recent.is_none()
+            && let Some(ref cache) = self.track_cache
+            && let Some(t) = cache.lookup(query, provider.id(), now_epoch() as i64)
+        {
+            t
+        } else {
+            let mut tracks = provider
+                .search(query, 5, fresh_account.as_ref())
+                .await?
+                .into_iter();
+            match recent {
+                None => tracks.next(),
+                Some(recent) => tracks
+                    .enumerate()
+                    .max_by_key(|(index, track)| {
+                        let key = format!("{} {}", track.title, track.artist)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_lowercase();
+                        let age = recent.iter().position(|previous| previous == &key);
+                        (age.unwrap_or(usize::MAX), std::cmp::Reverse(*index))
+                    })
+                    .map(|(_, track)| track),
+            }
+            .ok_or_else(|| {
+                MusicError::Backend(format!(
+                    "no results for '{query}' on {}",
+                    provider.display_name()
+                ))
+            })?
+        };
+        let dispatch = provider.play(&track, fresh_account.as_ref()).await?;
+        if dispatch.started {
+            if dispatch.mode == "native_audio" {
+                if let Some(url) = dispatch.handoff_url.as_deref()
+                    && let Some(hook) = self.local_play_hook.read().unwrap().clone()
+                {
+                    hook(url).map_err(MusicError::Backend)?;
+                }
+            } else {
+                self.fire_local_control_hook(MusicTransportAction::Stop);
+            }
         }
-        .ok_or_else(|| {
-            MusicError::Backend(format!(
-                "no results for '{query}' on {}",
-                provider.display_name()
-            ))
-        })?;
-        let dispatch = provider.play(&track, account.as_ref()).await?;
+        if dispatch.started {
+            self.record_playback_activity(now_epoch());
+            if recent.is_none()
+                && let Some(ref cache) = self.track_cache
+            {
+                let _ = cache.record_play(query, &track, now_epoch() as i64);
+            }
+        }
         let np = {
             let mut state = self.now_playing.lock().unwrap();
             if dispatch.started {
                 state.active_provider_id = Some(provider.id().to_string());
                 state.provider_kind = Some(provider.kind());
                 state.source_label = provider.display_name().to_string();
-                state.active_account_name = account.as_ref().map(|a| a.display_name.clone());
+                state.active_account_name = fresh_account.as_ref().map(|a| a.display_name.clone());
                 state.title = track.title.clone();
                 state.artist = track.artist.clone();
                 state.album = track.album.clone();
@@ -2578,7 +3580,7 @@ impl MusicService {
                     active_provider_id: Some(provider.id().to_string()),
                     provider_kind: Some(provider.kind()),
                     source_label: provider.display_name().to_string(),
-                    active_account_name: account.as_ref().map(|a| a.display_name.clone()),
+                    active_account_name: fresh_account.as_ref().map(|a| a.display_name.clone()),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
@@ -2655,17 +3657,41 @@ impl MusicService {
             .or_else(|| self.now_playing.lock().unwrap().active_provider_id.clone());
         if !local_active && explicit_provider.is_none() {
             if action == MusicTransportAction::Stop {
+                self.fire_local_control_hook(MusicTransportAction::Stop);
                 return Ok(self.now_playing());
             }
             return Err(MusicError::Unavailable(
                 "No active music playback to control".into(),
             ));
         }
+
+        // Immediate (< 10 ms) local silence/resume on MixBus BEFORE awaiting remote API RTT.
+        let instant_local = matches!(
+            action,
+            MusicTransportAction::Pause | MusicTransportAction::Stop | MusicTransportAction::Play
+        ) || (action == MusicTransportAction::Toggle);
+        let updated_local = if instant_local && local_active {
+            self.fire_local_control_hook(action);
+            let mut state = self.now_playing.lock().unwrap();
+            self.apply_transport(&mut state, action);
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+            Some(state.clone())
+        } else {
+            None
+        };
+
         if let Some(ref pid) = active_id
             && let Ok(provider) = self.find_provider(pid)
         {
             let account = self.accounts.active_for(provider.id());
-            let _ = provider.control(action, account.as_ref()).await;
+            let fresh_acc = self
+                .ensure_fresh_account(provider.as_ref(), account)
+                .await
+                .unwrap_or(None);
+            let _ = provider.control(action, fresh_acc.as_ref()).await;
+        }
+        if let Some(state) = updated_local {
+            return Ok(state);
         }
         let mut state = self.now_playing.lock().unwrap();
         self.apply_transport(&mut state, action);
@@ -2800,7 +3826,12 @@ impl MusicService {
         state.paused = false;
         state.position_ms = 0;
         *self.clock.lock().unwrap() = PlaybackClock::default();
+        drop(state);
+        if was_playing {
+            self.fire_local_control_hook(MusicTransportAction::Stop);
+        }
         if was_playing || was_external {
+            self.record_playback_activity(now_epoch());
             self.state_revision.fetch_add(1, Ordering::AcqRel);
         }
         was_playing || was_external
@@ -3700,6 +4731,24 @@ mod tests {
         let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
         assert!(svc.is_voice_configured());
 
+        // Negative control: without an audio stream resolver attached, YT Music refuses honestly
+        // instead of launching WPE YouTube TV (`youtube_wpe`).
+        let no_resolver = svc.play("midnight jazz", Some("ytm"), None).await.unwrap_err();
+        assert!(matches!(no_resolver, MusicError::Unavailable(_)), "got {no_resolver:?}");
+
+        struct MockYtmAudioResolver;
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for MockYtmAudioResolver {
+            async fn resolve_audio_stream(&self, video_id: &str) -> Result<ResolvedAudioStream, String> {
+                Ok(ResolvedAudioStream {
+                    audio_url: format!("https://audio.example/stream/{video_id}.ogg"),
+                    mime: Some("audio/ogg".into()),
+                    duration_secs: Some(245),
+                })
+            }
+        }
+        svc.attach_youtube_audio_resolver(Arc::new(MockYtmAudioResolver));
+
         // Alias routing resolves deterministically across YouTube Music, YouTube, Apple Music, Spotify.
         for (alias, expected_kind) in [
             ("youtube music", MusicProviderKind::YouTubeMusic),
@@ -3724,10 +4773,10 @@ mod tests {
         assert_eq!(track.duration_ms, Some(245_000));
         assert_eq!(track.play_uri, "https://music.youtube.com/watch?v=ytmSong1234");
         assert!(dispatch.started);
-        assert_eq!(dispatch.mode, "youtube_wpe");
+        assert_eq!(dispatch.mode, "native_audio");
         assert_eq!(
             dispatch.handoff_url.as_deref(),
-            Some("https://www.youtube.com/tv?v=ytmSong1234")
+            Some("https://audio.example/stream/ytmSong1234.ogg")
         );
         assert!(np.playing);
         assert_eq!(np.provider_kind, Some(MusicProviderKind::YouTubeMusic));
@@ -3868,5 +4917,290 @@ mod tests {
         assert_eq!(disp.mode, "apple_music_plugin");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn spotify_device_pinning_404_transfer_retry_403_premium_oauth_refresh_and_prefetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let play_attempts = Arc::new(AtomicUsize::new(0));
+        let transfer_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let return_403 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_pinned_device = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sc = Arc::clone(&search_calls);
+        let pa = Arc::clone(&play_attempts);
+        let tc = Arc::clone(&transfer_calls);
+        let rc = Arc::clone(&refresh_calls);
+        let r403 = Arc::clone(&return_403);
+        let spd = Arc::clone(&saw_pinned_device);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&sc);
+                let pa = Arc::clone(&pa);
+                let tc = Arc::clone(&tc);
+                let rc = Arc::clone(&rc);
+                let r403 = Arc::clone(&r403);
+                let spd = Arc::clone(&spd);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("POST /token") {
+                        rc.fetch_add(1, StdOrdering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        (
+                            "200 OK",
+                            json!({
+                                "access_token": "fresh-sp-token",
+                                "refresh_token": "new-rt-token",
+                                "expires_in": 3600
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("GET /spotify/me/player/devices") {
+                        (
+                            "200 OK",
+                            json!({
+                                "devices": [{ "id": "dev-kitchen-1", "name": "Quack", "is_active": false }]
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("GET /spotify/search") {
+                        sc.fetch_add(1, StdOrdering::Relaxed);
+                        (
+                            "200 OK",
+                            json!({
+                                "tracks": {
+                                    "items": [{
+                                        "id": "spTrackPin",
+                                        "name": "Waltz for Debby",
+                                        "artists": [{ "name": "Bill Evans" }],
+                                        "album": { "name": "Sunday at the Village Vanguard" },
+                                        "duration_ms": 418000,
+                                        "uri": "spotify:track:spTrackPin"
+                                    }]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("PUT /spotify/me/player/play") {
+                        if first.contains("device_id=dev-kitchen-1") {
+                            spd.store(true, StdOrdering::Relaxed);
+                        }
+                        if r403.load(StdOrdering::Relaxed) {
+                            (
+                                "403 Forbidden",
+                                json!({ "error": { "status": 403, "reason": "PREMIUM_REQUIRED", "message": "Player command failed: Premium required" } }).to_string(),
+                            )
+                        } else {
+                            let attempt = pa.fetch_add(1, StdOrdering::Relaxed);
+                            if attempt == 0 {
+                                ("404 Not Found", r#"{"error":{"status":404,"message":"Device not found"}}"#.to_string())
+                            } else {
+                                ("204 No Content", String::new())
+                            }
+                        }
+                    } else if first.starts_with("PUT /spotify/me/player ") {
+                        tc.fetch_add(1, StdOrdering::Relaxed);
+                        ("204 No Content", String::new())
+                    } else if first.starts_with("PUT /spotify/me/player/pause") {
+                        ("204 No Content", String::new())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig {
+            default_provider: Some("spotify".into()),
+            sources: vec![MusicSourceConfig {
+                id: "spotify".into(),
+                kind: MusicProviderKind::Spotify,
+                device_name: "Quack".into(),
+                api_base_url: Some(format!("http://{addr}/spotify")),
+                auth: MusicAuthConfig {
+                    token_url: Some(format!("http://{addr}/token")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let svc = Arc::new(MusicService::from_config(&cfg, dir.path()).unwrap());
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "sp-acc".into(),
+                provider_id: "spotify".into(),
+                provider_kind: MusicProviderKind::Spotify,
+                display_name: "Maya".into(),
+                handle: None,
+                auth_method: AuthMethod::PkceBounceQr,
+                active: true,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("stale-token".into()),
+                refresh_token: Some("rt-initial".into()),
+                // Already expiring (< 120 s left): proactive OAuth refresh must trigger & coalesce.
+                expires_at_epoch: Some(now_epoch().saturating_add(30)),
+            })
+            .unwrap();
+
+        // 1. Two concurrent read-only `prefetch_search` calls coalesce onto ONE OAuth refresh and
+        //    execute zero `/play` requests!
+        let (s1, s2) = (Arc::clone(&svc), Arc::clone(&svc));
+        tokio::join!(
+            s1.prefetch_search("Bill Evans", Some("spotify")),
+            s2.prefetch_search("Bill Evans", Some("spotify")),
+        );
+        assert_eq!(refresh_calls.load(StdOrdering::Relaxed), 1, "concurrent OAuth refreshes must coalesce");
+        assert_eq!(play_attempts.load(StdOrdering::Relaxed), 0, "prefetch must never start playback");
+        assert_eq!(search_calls.load(StdOrdering::Relaxed), 1);
+
+        // 2. Subsequent `play("Bill Evans")` hits the speculative prefetch (0 additional /search calls),
+        //    pins `device_id=dev-kitchen-1`, handles HTTP 404 via `PUT /me/player`, and succeeds!
+        let (track, dispatch, np) = svc.play("Bill Evans", Some("spotify"), None).await.unwrap();
+        assert_eq!(track.track_id, "spTrackPin");
+        assert!(dispatch.started);
+        assert!(np.playing);
+        assert!(saw_pinned_device.load(StdOrdering::Relaxed));
+        assert_eq!(transfer_calls.load(StdOrdering::Relaxed), 1);
+        assert_eq!(play_attempts.load(StdOrdering::Relaxed), 2);
+        assert_eq!(search_calls.load(StdOrdering::Relaxed), 1, "play must reuse prefetch search result");
+
+        // 3. Instant local pause hook fires BEFORE HTTP /pause finishes.
+        let local_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lp_clone = Arc::clone(&local_paused);
+        svc.attach_local_control_hook(Arc::new(move |act| {
+            if matches!(act, MusicTransportAction::Pause | MusicTransportAction::Stop) {
+                lp_clone.store(true, StdOrdering::Relaxed);
+            }
+        }));
+        let st = svc.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert!(st.paused && !st.playing);
+        assert!(local_paused.load(StdOrdering::Relaxed));
+
+        // 4. `403 PREMIUM_REQUIRED` produces structured `MusicRefusal` with code `"premium_required"`.
+        return_403.store(true, StdOrdering::Relaxed);
+        let err403 = svc.play("Bill Evans", Some("spotify"), None).await.unwrap_err();
+        assert!(matches!(err403, MusicError::PremiumRequired(_)));
+        let refusal = err403.to_refusal(None);
+        assert_eq!(refusal.code, "premium_required");
+        assert!(!refusal.retryable);
+
+        server.abort();
+    }
+
+    #[test]
+    fn four_tier_speaker_music_prefs_persist_0600_revert_after_45m_and_isolate_voice_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig {
+            default_provider: Some("spotify".into()),
+            default_account: Some("Household".into()),
+            idle_revert_minutes: 45,
+            allow_fixture_fallback: true,
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "sp-home".into(),
+                provider_id: "spotify".into(),
+                provider_kind: MusicProviderKind::Spotify,
+                display_name: "Household".into(),
+                handle: None,
+                auth_method: AuthMethod::PkceBounceQr,
+                active: true,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("tok-home".into()),
+                refresh_token: None,
+                expires_at_epoch: None,
+            })
+            .unwrap();
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "ytm-alex".into(),
+                provider_id: "youtube_music".into(),
+                provider_kind: MusicProviderKind::YouTubeMusic,
+                display_name: "Alex YT".into(),
+                handle: Some("alex".into()),
+                auth_method: AuthMethod::DeviceCodeQr,
+                active: false,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("tok-alex".into()),
+                refresh_token: None,
+                expires_at_epoch: None,
+            })
+            .unwrap();
+
+        let saved = svc
+            .speaker_prefs()
+            .set("spk-alex", Some("youtube_music"), Some("ytm-alex"))
+            .unwrap();
+        assert_eq!(saved.speaker_id, "spk-alex");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(SPEAKER_MUSIC_PREFS_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reload from disk verifies persistence.
+        let reloaded = MusicService::from_config(&cfg, dir.path()).unwrap();
+        let t0 = 1_700_010_000;
+
+        // Tier 4: unknown/unmatched speaker falls back to household default (Spotify + Household).
+        let (p0, a0) = reloaded
+            .resolve_target_for_speaker(None, None, None, t0)
+            .unwrap();
+        assert_eq!(p0.id(), "spotify");
+        assert_eq!(a0.unwrap().account_id, "sp-home");
+
+        // Tier 3: matched CAM++ speaker routes to Alex's YouTube Music without altering VoiceMemory.
+        let (p1, a1) = reloaded
+            .resolve_target_for_speaker(None, None, Some("spk-alex"), t0)
+            .unwrap();
+        assert_eq!(p1.id(), "youtube_music");
+        assert_eq!(a1.unwrap().account_id, "ytm-alex");
+
+        // Before 45m idle elapses, follow-up unqualified query stays on temporary override.
+        let (p2, a2) = reloaded
+            .resolve_target_for_speaker(None, None, None, t0 + 30 * 60)
+            .unwrap();
+        assert_eq!(p2.id(), "youtube_music");
+        assert_eq!(a2.unwrap().account_id, "ytm-alex");
+
+        // Negative control: matched CAM++ music route NEVER enables or unlocks VoiceMemory.
+        let vm = crate::voice_memory::VoiceMemory::open(dir.path());
+        assert!(!vm.enabled());
+        assert!(vm.consent_status("owner-phone") == "idle");
+        assert!(vm.private_request("owner-phone").is_none());
+
+        // After 45m idle, unqualified resolution cleanly reverts to Household default.
+        let (p3, a3) = reloaded
+            .resolve_target_for_speaker(None, None, None, t0 + 46 * 60)
+            .unwrap();
+        assert_eq!(p3.id(), "spotify");
+        assert_eq!(a3.unwrap().account_id, "sp-home");
     }
 }

@@ -42,7 +42,7 @@ const STREAM_REWAKE_GRACE_MS: u64 = 2_000;
 /// ESPHome-style dual-stage neural VAD gate: requires `NeuralVad` to observe genuine
 /// RMS + SNR-qualified human speech (`update.voice_active`) within the last `450 ms` before a
 /// `microWakeWord` detection fires, blocking quiet silent-room and AGC2 transients.
-struct WakeVadGate {
+pub struct WakeVadGate {
     vad: audio::NeuralVad,
     warmup_frames_left: u32,
     speech_streak_frames: u32,
@@ -50,7 +50,7 @@ struct WakeVadGate {
 }
 
 impl WakeVadGate {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             // Inner VAD keeps hangover_ms = 0 so WakeVadGate owns the exact 450 ms hangover,
             // with relaxed SNR margin (`VadConfig::for_wake_gate()`) for noisy kitchen recall.
@@ -61,14 +61,14 @@ impl WakeVadGate {
         }
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.vad.reset();
         self.warmup_frames_left = WAKE_VAD_WARMUP_FRAMES;
         self.speech_streak_frames = 0;
         self.hangover_remaining_ms = 0;
     }
 
-    fn feed(&mut self, samples: &[i16]) -> bool {
+    pub fn feed(&mut self, samples: &[i16]) -> bool {
         let frame_ms = ((samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64) as u32;
         let update = self.vad.feed(samples);
         if self.warmup_frames_left > 0 {
@@ -91,11 +91,11 @@ impl WakeVadGate {
         self.is_open()
     }
 
-    fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.hangover_remaining_ms > 0
     }
 
-    fn noise_floor_dbfs(&self) -> f32 {
+    pub fn noise_floor_dbfs(&self) -> f32 {
         self.vad.noise_floor_dbfs()
     }
 }

@@ -632,6 +632,29 @@ impl QuackUiDriver {
                 c.mark_ui_dirty();
             });
         }
+        {
+            let c = Arc::clone(&self.controller);
+            screen.on_airplay_seek(move |ms| {
+                c.invoke_touch(
+                    "music.control",
+                    json!({ "action": "seek", "position_ms": ms.max(0) }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&self.controller);
+            screen.on_airplay_sleep_timer_selected(move |mins| {
+                c.invoke_touch("music.sleep_timer", json!({ "sleep_mins": mins.max(0) }));
+            });
+        }
+        {
+            let c = Arc::clone(&self.controller);
+            screen.on_airplay_transfer_room_selected(move |room| {
+                if !room.trim().is_empty() {
+                    c.invoke_touch("music.transfer", json!({ "target_room": room }));
+                }
+            });
+        }
     }
 
     /// Apply manual brightness to the backlight in the same callback as the drag.

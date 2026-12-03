@@ -5,7 +5,7 @@
 
 use crate::apm::{AecRefBus, Decimator48To16};
 use crate::backend::Playback;
-use crate::mixer::{MixBus, StreamShared};
+use crate::mixer::{AudioRail, MixBus, StreamShared};
 use crate::resample::{Quality, StreamResampler, resample_clip};
 use crate::stats::{StatsShared, thread_cpu_seconds, try_realtime};
 use crate::{AudioEvent, Error, EventSink, Level, OUTPUT_RATE, SourceId, lock};
@@ -187,9 +187,29 @@ impl Player {
         }
     }
 
-    /// Starts at once (the next period), mixed over anything else.
+    /// Starts continuous zero-disk procedural ambient audio on [`AudioRail::Media`].
+    pub fn play_ambient(&self, kind: crate::ambient::AmbientKind) -> SourceId {
+        let id = self.0.next_id();
+        self.0.add_ambient(id, kind);
+        id
+    }
+
+    /// Starts an endless equal-power crossfaded loop clip on [`AudioRail::Media`].
+    pub fn play_looping_clip(&self, clip: &Arc<Clip>) -> Result<SourceId, Error> {
+        let looped = crate::ambient::GaplessLoopClip::from_clip(clip, self.0.rate())?;
+        let id = self.0.next_id();
+        self.0.add_loop_clip(id, looped);
+        Ok(id)
+    }
+
+    /// Starts at once (the next period), mixed over anything else on [`AudioRail::Earcon`].
     pub fn play(&self, clip: &Arc<Clip>) -> SourceId {
-        self.play_repeated(clip, 1, Duration::ZERO)
+        self.play_repeated_on_rail(clip, 1, Duration::ZERO, AudioRail::Earcon)
+    }
+
+    /// Starts a clip explicitly tagged on `rail` (`Alarm`, `Voice`, `Media`, or `Earcon`).
+    pub fn play_on_rail(&self, clip: &Arc<Clip>, rail: AudioRail) -> SourceId {
+        self.play_repeated_on_rail(clip, 1, Duration::ZERO, rail)
     }
 
     /// Queues a feedback cue only if no source is scheduled, active, or draining to the speaker.
@@ -197,11 +217,23 @@ impl Player {
         self.0.add_idle_clip(self.at_mixer_rate(clip))
     }
 
-    /// Plays the clip `times` times with `gap` of silence between (the timer bell).
+    /// Plays the clip `times` times with `gap` of silence between on [`AudioRail::Earcon`].
     pub fn play_repeated(&self, clip: &Arc<Clip>, times: u32, gap: Duration) -> SourceId {
+        self.play_repeated_on_rail(clip, times, gap, AudioRail::Earcon)
+    }
+
+    /// Plays the clip `times` times with `gap` of silence between on `rail` (the alarm/timer bell
+    /// uses [`AudioRail::Alarm`]).
+    pub fn play_repeated_on_rail(
+        &self,
+        clip: &Arc<Clip>,
+        times: u32,
+        gap: Duration,
+        rail: AudioRail,
+    ) -> SourceId {
         let id = self.0.next_id();
         self.0
-            .add_clip(id, self.at_mixer_rate(clip), times, gap, None);
+            .add_clip_on_rail(id, self.at_mixer_rate(clip), times, gap, None, rail);
         id
     }
 
@@ -218,13 +250,13 @@ impl Player {
 
     /// Opens an answer/announcement stream: any rate (8-48 kHz), width 1/2/4, 1-2 channels.
     ///
-    /// Unbounded queue (never blocks on `push`); live receivers such as AirPlay enforce their
-    /// own latency ceiling (e.g. 300 ms drop rule in `airplay.rs`) separately from voice TTS.
+    /// Unbounded queue (never blocks on `push`) on [`AudioRail::Media`]; live receivers such as
+    /// AirPlay and music streams enforce their own latency/prebuffer policies.
     pub fn open_stream(&self, format: StreamFormat) -> Stream {
-        self.open_stream_inner(format, None)
+        self.open_stream_on_rail(format, AudioRail::Media, None)
     }
 
-    /// Opens a dedicated non-dropping voice stream with a bounded ~5 s queue
+    /// Opens a dedicated non-dropping voice stream on [`AudioRail::Voice`] with a bounded ~5 s queue
     /// ([`VOICE_STREAM_MAX_QUEUED`]) and instant [`Stream::flush`] for 3–7× real-time TTS bursts
     /// (e.g. `gemini-3.8-flash-tts`), completely separate from AirPlay's 300 ms drop policy.
     ///
@@ -235,19 +267,36 @@ impl Player {
         self.open_voice_stream_with_capacity(format, VOICE_STREAM_MAX_QUEUED)
     }
 
-    /// Opens a non-dropping voice stream with an explicit bounded queue capacity.
+    /// Opens a non-dropping voice stream on [`AudioRail::Voice`] with an explicit bounded queue
+    /// capacity.
     pub fn open_voice_stream_with_capacity(
         &self,
         format: StreamFormat,
         max_queued: Duration,
     ) -> Stream {
-        let min_cap = (self.0.rate() as usize / 5).max(1); // at least 200 ms
-        let frames =
-            ((max_queued.as_secs_f64() * self.0.rate() as f64).round() as usize).max(min_cap);
-        self.open_stream_inner(format, Some(frames))
+        self.open_stream_on_rail(format, AudioRail::Voice, Some(max_queued))
     }
 
-    fn open_stream_inner(&self, format: StreamFormat, max_frames: Option<usize>) -> Stream {
+    /// Opens a playback stream explicitly tagged on `rail` with optional bounded queue duration.
+    pub fn open_stream_on_rail(
+        &self,
+        format: StreamFormat,
+        rail: AudioRail,
+        max_queued: Option<Duration>,
+    ) -> Stream {
+        let max_frames = max_queued.map(|d| {
+            let min_cap = (self.0.rate() as usize / 5).max(1); // at least 200 ms
+            ((d.as_secs_f64() * self.0.rate() as f64).round() as usize).max(min_cap)
+        });
+        self.open_stream_inner(format, rail, max_frames)
+    }
+
+    fn open_stream_inner(
+        &self,
+        format: StreamFormat,
+        rail: AudioRail,
+        max_frames: Option<usize>,
+    ) -> Stream {
         let id = self.0.next_id();
         let shared = Arc::new(StreamShared::new(max_frames));
         let conv = StreamConv {
@@ -256,7 +305,7 @@ impl Player {
             leftover: Vec::new(),
             scratch: Vec::new(),
         };
-        self.0.add_stream(id, shared.clone());
+        self.0.add_stream_on_rail(id, shared.clone(), rail);
         Stream {
             id,
             shared,
@@ -271,8 +320,21 @@ impl Player {
         self.0.stop(id);
     }
 
+    /// Smooth `-60 dB` logarithmic fade-out over `duration` (e.g. 30 s sleep timer fade), then `Stopped`.
+    pub fn fade_out(&self, id: SourceId, duration: Duration) {
+        self.0.fade_out_source(id, duration);
+    }
+
     pub fn stop_all(&self) {
         self.0.stop_all();
+    }
+
+    pub fn set_rail_gain(&self, rail: AudioRail, gain: f32) {
+        self.0.set_rail_gain(rail, gain);
+    }
+
+    pub fn rail_gain(&self, rail: AudioRail) -> f32 {
+        self.0.rail_gain(rail)
     }
 
     pub fn set_volume(&self, v: f32) {

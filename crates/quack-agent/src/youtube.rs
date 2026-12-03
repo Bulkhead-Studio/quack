@@ -2080,6 +2080,25 @@ impl YouTubeService {
     }
 }
 
+#[async_trait]
+impl crate::music::YouTubeAudioStreamResolver for YouTubeService {
+    async fn resolve_audio_stream(
+        &self,
+        video_id: &str,
+    ) -> Result<crate::music::ResolvedAudioStream, String> {
+        let streams = self.resolve_media_streams(video_id).await?;
+        let audio_url = streams
+            .audio_url
+            .or(streams.muxed_url)
+            .ok_or_else(|| format!("no audio stream resolved for YouTube video '{video_id}'"))?;
+        Ok(crate::music::ResolvedAudioStream {
+            audio_url,
+            mime: None,
+            duration_secs: streams.duration_secs,
+        })
+    }
+}
+
 struct InnertubePlayerProfile {
     client_name: &'static str,
     client_version: &'static str,
@@ -3174,6 +3193,11 @@ mod tests {
         assert_eq!(resolved.duration_secs, Some(245));
         assert_eq!(resolved.title.as_deref(), Some("Duck Symphony"));
         assert_eq!(resolved.user_agent.as_deref(), Some(YOUTUBE_IOS_UA));
+        let audio_only = crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "dQw4w9WgXcQ")
+            .await
+            .unwrap();
+        assert_eq!(audio_only.audio_url, "https://rr1.googlevideo.com/aac-128");
+        assert_eq!(audio_only.duration_secs, Some(245));
     }
 
     #[test]

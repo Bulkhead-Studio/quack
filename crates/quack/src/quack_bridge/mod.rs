@@ -74,6 +74,7 @@ mod config;
 mod driver;
 mod home;
 mod media;
+pub mod prefetch;
 mod presence_ui;
 mod qa;
 mod startup;
@@ -231,6 +232,7 @@ pub struct QuackApplianceController {
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
     airplay_music: Mutex<Option<crate::airplay::NowPlaying>>,
+    music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
     live_turns: Arc<Mutex<usize>>,
     voice_tool_pill: Arc<Mutex<Option<VoiceToolPillState>>>,
@@ -534,6 +536,7 @@ impl QuackApplianceController {
             mcp_server: Mutex::new(None),
             active_lyrics: Mutex::new(None),
             airplay_music: Mutex::new(None),
+            music_native_player: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
             focus_config: cfg.quack.focus.clone(),
@@ -933,6 +936,52 @@ impl QuackApplianceController {
     /// Attach a live Home Assistant WebSocket `state_changed` listener for Home app entities.
     /// Updates `home_cache` immediately on physical/remote changes while REST polling stays a
     /// reconnect/resync safety net.
+    pub fn attach_audio_backends(&self, player: Player) {
+        let mut slot = self.music_native_player.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        struct PlayerAmbientBackend {
+            player: Player,
+        }
+        impl quack_agent::ambient::AmbientPlaybackBackend for PlayerAmbientBackend {
+            fn start_ambient(&self, preset_id: &str) -> Result<u64, String> {
+                let kind = audio::ambient::AmbientKind::from_str_fuzzy(preset_id)
+                    .ok_or_else(|| format!("unknown ambient preset '{preset_id}'"))?;
+                Ok(self.player.play_ambient(kind).0)
+            }
+
+            fn stop_ambient(&self, source_id: Option<u64>) {
+                if let Some(id) = source_id {
+                    self.player.stop(audio::SourceId(id));
+                }
+            }
+
+            fn fade_out_ambient(&self, source_id: Option<u64>, duration: Duration) {
+                if let Some(id) = source_id {
+                    self.player.fade_out(audio::SourceId(id), duration);
+                }
+            }
+        }
+        self.runtime
+            .ctx
+            .ambient
+            .attach_backend(Arc::new(PlayerAmbientBackend {
+                player: player.clone(),
+            }));
+        let native = Arc::new(crate::music::NativeAudioPlayer::new(player));
+        self.runtime
+            .ctx
+            .music
+            .attach_local_control_hook(native.control_hook());
+        let play_native = Arc::clone(&native);
+        self.runtime
+            .ctx
+            .music
+            .attach_local_play_hook(Arc::new(move |url: &str| play_native.play_url(url)));
+        *slot = Some(native);
+    }
+
     pub fn attach_home_state_ws(
         &self,
         url: String,

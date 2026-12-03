@@ -18,6 +18,7 @@
 //! (WAV in, WAV out; tests and CI). There is no mixer-control code in this crate: the volume
 //! is a software gain on the mix, the card's controls are never touched.
 
+pub mod ambient;
 mod apm;
 mod backend;
 mod capture;
@@ -35,10 +36,11 @@ pub mod vad;
 pub mod virtual_room;
 pub mod wav;
 
+pub use ambient::{AmbientKind, AmbientSynth, GaplessLoopClip};
 pub use apm::{
     AEC_FRAME_SAMPLES, AEC_REVERB_TAIL_MS, Aec3, AecRefBus, AecStats, Agc, Decimator48To16,
 };
-pub use mixer::TapStats;
+pub use mixer::{AudioRail, TapStats};
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
 pub use stats::{Stats, process_cpu_seconds};

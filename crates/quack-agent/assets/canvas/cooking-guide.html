@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
+<html lang="{{LANG}}" dir="{{DIR}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+  <title>{{TITLE}}</title>
+  <style>{{BASE_CSS}}
+    .q-cook-step-card {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      gap: 24px;
+      align-items: center;
+      background: var(--surface);
+      border-radius: var(--radius-lg);
+      padding: 24px 28px;
+    }
+    .q-cook-badge {
+      width: 140px;
+      height: 140px;
+      border-radius: 20px;
+      background: var(--surface-hi);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      gap: 6px;
+    }
+    .q-cook-emoji { font-size: 64px; line-height: 1; }
+    .q-cook-num { font-size: 16px; font-weight: 600; color: var(--fg-2); }
+    .q-cook-body-wrap {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .q-cook-heading {
+      margin: 0;
+      font-size: 34px;
+      font-weight: 600;
+      color: var(--accent);
+      line-height: 1.2;
+    }
+    .q-cook-body {
+      margin: 0;
+      font-size: 28px;
+      line-height: 1.42;
+      color: var(--fg);
+    }
+    .q-cook-drawer {
+      background: var(--surface-hi);
+      border-radius: var(--radius-lg);
+      padding: 16px 22px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px 18px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .q-cook-ing {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 21px;
+      color: var(--fg);
+      background: none;
+      border: none;
+      padding: 6px 8px;
+      border-radius: 10px;
+      cursor: pointer;
+      text-align: start;
+      font-family: inherit;
+    }
+    .q-cook-ing.checked { color: var(--fg-2); text-decoration: line-through; }
+    .q-cook-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+    .q-cook-nav-group { display: flex; gap: 12px; align-items: center; }
+    @media (max-width: 900px), (orientation: portrait) {
+      .q-cook-step-card { flex-direction: column; text-align: center; }
+      .q-cook-badge { width: 110px; height: 110px; }
+      .q-cook-emoji { font-size: 48px; }
+    }
+    html[data-orientation="portrait"] .q-cook-step-card { flex-direction: column; text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="app" class="q-app"></div>
+  <script>{{BRIDGE_JS}}</script>
+  <script>window.__QUACK_PACK__ = {{PACK_JSON}};</script>
+  <script>
+    (function () {
+      var pack = window.__QUACK_PACK__ || { title: "Recipe", subtitle: "", lang: "en", ingredients: [], steps: [] };
+      var lang = (pack.lang || "en").toLowerCase();
+      var I18N = {
+        en: { step: "Step", prev: "Previous", next: "Next Step", finish: "Done!", ingredients: "Ingredients", timer: "Start Timer", again: "Start Over" },
+        he: { step: "שלב", prev: "הקודם", next: "השלב הבא", finish: "סיום!", ingredients: "מצרכים", timer: "הפעל טיימר", again: "מהתחלה" },
+        ru: { step: "Шаг", prev: "Назад", next: "Далее", finish: "Готово!", ingredients: "Ингредиенты", timer: "Таймер", again: "Сначала" }
+      };
+      var t = I18N[lang] || I18N.en;
+      var state = { stepIdx: 0, roundId: 1, showIngredients: false, checked: {}, completed: false };
+      var root = document.getElementById("app");
+
+      function steps() { return pack.steps || []; }
+      function currentStep() { return steps()[state.stepIdx] || null; }
+      function fmtTimer(secs) {
+        var m = Math.floor(secs / 60), s = secs % 60;
+        return m > 0 ? (s > 0 ? (m + "m " + s + "s") : (m + "m")) : (s + "s");
+      }
+
+      function gotoStep(idx) {
+        var list = steps();
+        if (idx < 0) idx = 0;
+        if (idx >= list.length) {
+          state.completed = true;
+          window.quack.sfx("win");
+        } else {
+          state.stepIdx = idx;
+          state.completed = false;
+          window.quack.sfx("whoosh");
+        }
+        state.roundId += 1;
+        render();
+        window.quack.emit("state", {
+          template: "cooking_guide",
+          step_index: state.stepIdx,
+          step_id: currentStep() ? currentStep().id : "",
+          completed: state.completed,
+          round_id: state.roundId
+        });
+      }
+
+      function triggerStepTimer() {
+        var step = currentStep();
+        if (!step || !step.timer_secs) return;
+        window.quack.sfx("tick");
+        var lbl = step.timer_label || step.heading || pack.title;
+        window.quack.emit("prompt", {
+          template: "cooking_guide",
+          action: "start_timer",
+          timer_secs: step.timer_secs,
+          label: lbl,
+          text: "Start cooking timer for " + lbl + " (" + step.timer_secs + " seconds)"
+        });
+      }
+
+      function render() {
+        root.innerHTML = "";
+        var list = steps();
+        var total = list.length;
+
+        var top = document.createElement("div");
+        top.className = "q-topbar";
+        var tg = document.createElement("div");
+        tg.className = "q-title-group";
+        var h1 = document.createElement("h1");
+        h1.className = "q-title";
+        h1.textContent = pack.title || "";
+        tg.appendChild(h1);
+        if (pack.subtitle) {
+          var sub = document.createElement("p");
+          sub.className = "q-subtitle";
+          sub.textContent = pack.subtitle;
+          tg.appendChild(sub);
+        }
+        top.appendChild(tg);
+
+        var actions = document.createElement("div");
+        actions.className = "q-actions";
+        if ((pack.ingredients || []).length > 0) {
+          var ingBtn = document.createElement("button");
+          ingBtn.type = "button";
+          ingBtn.className = "q-pill-btn" + (state.showIngredients ? " primary" : "");
+          ingBtn.textContent = t.ingredients + " (" + pack.ingredients.length + ")";
+          ingBtn.onclick = function () { state.showIngredients = !state.showIngredients; render(); };
+          actions.appendChild(ingBtn);
+        }
+        var prog = document.createElement("div");
+        prog.className = "q-stars";
+        prog.textContent = Math.min(state.stepIdx + 1, Math.max(1, total)) + " / " + total;
+        actions.appendChild(prog);
+        top.appendChild(actions);
+        root.appendChild(top);
+
+        if (state.showIngredients && (pack.ingredients || []).length > 0) {
+          var drawer = document.createElement("div");
+          drawer.className = "q-cook-drawer";
+          pack.ingredients.forEach(function (item, idx) {
+            var b = document.createElement("button");
+            b.type = "button";
+            b.className = "q-cook-ing" + (state.checked[idx] ? " checked" : "");
+            b.textContent = (state.checked[idx] ? "☑ " : "☐ ") + item;
+            b.onclick = function () { state.checked[idx] = !state.checked[idx]; render(); };
+            drawer.appendChild(b);
+          });
+          root.appendChild(drawer);
+        }
+
+        var stage = document.createElement("div");
+        stage.className = "q-stage";
+        var step = currentStep();
+        if (state.completed || !step) {
+          var fin = document.createElement("div");
+          fin.className = "q-finish-card";
+          var ft = document.createElement("h2");
+          ft.className = "q-finish-title";
+          ft.textContent = "🍽️ " + t.finish;
+          fin.appendChild(ft);
+          var fa = document.createElement("div");
+          fa.className = "q-finish-actions";
+          var again = document.createElement("button");
+          again.type = "button";
+          again.className = "q-pill-btn primary";
+          again.textContent = t.again;
+          again.onclick = function () { state.completed = false; gotoStep(0); };
+          fa.appendChild(again);
+          fin.appendChild(fa);
+          stage.appendChild(fin);
+          root.appendChild(stage);
+          return;
+        }
+
+        var card = document.createElement("div");
+        card.className = "q-cook-step-card";
+        var badge = document.createElement("div");
+        badge.className = "q-cook-badge";
+        var em = document.createElement("div");
+        em.className = "q-cook-emoji";
+        em.textContent = step.emoji || "🍳";
+        var num = document.createElement("div");
+        num.className = "q-cook-num";
+        num.textContent = t.step + " " + (state.stepIdx + 1);
+        badge.appendChild(em);
+        badge.appendChild(num);
+        card.appendChild(badge);
+
+        var wrap = document.createElement("div");
+        wrap.className = "q-cook-body-wrap";
+        var hd = document.createElement("h2");
+        hd.className = "q-cook-heading";
+        hd.textContent = step.heading;
+        wrap.appendChild(hd);
+        var bd = document.createElement("p");
+        bd.className = "q-cook-body";
+        bd.textContent = step.body;
+        wrap.appendChild(bd);
+        card.appendChild(wrap);
+        stage.appendChild(card);
+
+        var ctrls = document.createElement("div");
+        ctrls.className = "q-cook-controls";
+        var leftNav = document.createElement("div");
+        leftNav.className = "q-cook-nav-group";
+        if (state.stepIdx > 0) {
+          var prev = document.createElement("button");
+          prev.type = "button";
+          prev.className = "q-pill-btn";
+          prev.textContent = "← " + t.prev;
+          prev.onclick = function () { gotoStep(state.stepIdx - 1); };
+          leftNav.appendChild(prev);
+        }
+        if (step.timer_secs && step.timer_secs > 0) {
+          var tbtn = document.createElement("button");
+          tbtn.type = "button";
+          tbtn.className = "q-pill-btn";
+          tbtn.textContent = "⏱ " + t.timer + " · " + fmtTimer(step.timer_secs);
+          tbtn.onclick = triggerStepTimer;
+          leftNav.appendChild(tbtn);
+        }
+        ctrls.appendChild(leftNav);
+
+        var nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "q-pill-btn primary";
+        nextBtn.textContent = state.stepIdx + 1 >= total ? t.finish : (t.next + " →");
+        nextBtn.onclick = function () { gotoStep(state.stepIdx + 1); };
+        ctrls.appendChild(nextBtn);
+        stage.appendChild(ctrls);
+        root.appendChild(stage);
+      }
+
+      window.quack.onCommand(function (msg) {
+        var cmd = (msg && msg.command) || "";
+        var args = (msg && msg.args) || {};
+        if (cmd === "next_step" || cmd === "next" || cmd === "advance") {
+          gotoStep(state.stepIdx + 1);
+        } else if (cmd === "prev_step" || cmd === "previous" || cmd === "prev") {
+          gotoStep(state.stepIdx - 1);
+        } else if (cmd === "goto_step" || cmd === "step") {
+          var targetIdx = typeof args.index === "number" ? args.index
+            : (typeof args.step === "number" ? args.step - 1 : state.stepIdx);
+          if (args.id && steps().length) {
+            for (var i = 0; i < steps().length; i++) {
+              if (steps()[i].id === args.id) { targetIdx = i; break; }
+            }
+          }
+          gotoStep(targetIdx);
+        } else if (cmd === "toggle_ingredients" || cmd === "ingredients") {
+          state.showIngredients = !state.showIngredients;
+          render();
+        } else if (cmd === "start_timer") {
+          triggerStepTimer();
+        } else if (cmd === "restart") {
+          state.completed = false;
+          gotoStep(0);
+        }
+      });
+
+      render();
+      window.quack.emit("state", { template: "cooking_guide", action: "ready", round_id: state.roundId });
+    })();
+  </script>
+</body>
+</html>

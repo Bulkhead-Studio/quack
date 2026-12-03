@@ -1319,7 +1319,157 @@
     window.location.assign(started.authorize_url);
   }
 
+  function renderMusicServices(music) {
+    const owner = isOwnerDevice();
+    const defPill = $("music-default-pill");
+    if (defPill) {
+      defPill.textContent = music.default_provider || "none";
+      defPill.className = music.default_provider ? "pill pill-accent" : "pill";
+    }
+    const qrPanel = $("music-qr-panel");
+    const challenge = music.active_challenge || null;
+    if (qrPanel) {
+      qrPanel.classList.toggle("hidden", !owner || !challenge);
+      if (owner && challenge) {
+        $("music-qr-title").textContent = "Finish linking " + (challenge.provider_id || "music");
+        $("music-qr-code").textContent = challenge.user_code || "Pending";
+        $("music-qr-url").textContent = challenge.qr_url || challenge.instructions || "";
+      }
+    }
+    const root = $("music-services-list");
+    if (root) {
+      root.replaceChildren();
+      const providers = Array.isArray(music.providers) ? music.providers : [];
+      if (!providers.length) {
+        const empty = document.createElement("p");
+        empty.className = "muted small m-0";
+        empty.textContent = "No music services configured.";
+        root.appendChild(empty);
+      } else {
+        providers.forEach((p) => {
+          const box = document.createElement("div");
+          box.className = "backup-section stack-sm";
+          const head = document.createElement("div");
+          head.className = "row between wrap gap-sm";
+          const left = document.createElement("div");
+          left.className = "row gap-xs wrap";
+          const title = document.createElement("strong");
+          title.textContent = p.name || p.id;
+          left.appendChild(title);
+          if (p.is_default) {
+            const defTag = document.createElement("span");
+            defTag.className = "pill pill-accent";
+            defTag.textContent = "Default";
+            left.appendChild(defTag);
+          }
+          head.appendChild(left);
+          if (owner) {
+            const btns = document.createElement("div");
+            btns.className = "row gap-xs";
+            if (!p.is_default) {
+              const defBtn = document.createElement("button");
+              defBtn.className = "btn btn-secondary btn-sm";
+              defBtn.type = "button";
+              defBtn.textContent = "Set Default";
+              defBtn.addEventListener("click", () => runAction(defBtn, async () => {
+                await invokeTool("music.set_default", { provider: p.id });
+                await loadAppState();
+                showToast((p.name || p.id) + " set as default", "ok");
+              }, { errorPrefix: "Set default failed" }));
+              btns.appendChild(defBtn);
+            }
+            const linkBtn = document.createElement("button");
+            linkBtn.className = "btn btn-secondary btn-sm";
+            linkBtn.type = "button";
+            linkBtn.textContent = "Connect";
+            linkBtn.addEventListener("click", () => runAction(linkBtn, async () => {
+              await invokeTool("music.account_link", { provider: p.id });
+              await loadAppState();
+              showToast("Follow link instructions for " + (p.name || p.id), "ok");
+            }, { errorPrefix: "Link account failed" }));
+            btns.appendChild(linkBtn);
+            head.appendChild(btns);
+          }
+          box.appendChild(head);
+
+          const accounts = Array.isArray(p.accounts) ? p.accounts : [];
+          accounts.forEach((acc) => {
+            const aRow = document.createElement("div");
+            aRow.className = "list-item";
+            const label = document.createElement("span");
+            label.textContent = (acc.display_name || acc.account_id) + (acc.active ? " (Active)" : "");
+            aRow.appendChild(label);
+            if (owner) {
+              const act = document.createElement("div");
+              act.className = "row gap-xs";
+              if (!acc.active) {
+                const useBtn = document.createElement("button");
+                useBtn.className = "btn btn-secondary btn-sm";
+                useBtn.type = "button";
+                useBtn.textContent = "Use";
+                useBtn.addEventListener("click", () => runAction(useBtn, async () => {
+                  await invokeTool("music.account_switch", { provider: p.id, account: acc.account_id });
+                  await loadAppState();
+                  showToast("Switched active account", "ok");
+                }, { errorPrefix: "Switch failed" }));
+                act.appendChild(useBtn);
+              }
+              const unlinkBtn = document.createElement("button");
+              unlinkBtn.className = "btn btn-danger btn-sm";
+              unlinkBtn.type = "button";
+              unlinkBtn.textContent = "Unlink";
+              unlinkBtn.addEventListener("click", () => runAction(unlinkBtn, async () => {
+                await invokeTool("music.account_unlink", { provider: p.id, account: acc.account_id });
+                await loadAppState();
+                showToast("Unlinked account");
+              }, { errorPrefix: "Unlink failed" }));
+              act.appendChild(unlinkBtn);
+              aRow.appendChild(act);
+            }
+            box.appendChild(aRow);
+          });
+          root.appendChild(box);
+        });
+      }
+    }
+
+    const spSec = $("music-speaker-section");
+    if (spSec) {
+      spSec.classList.toggle("hidden", !owner);
+      const spList = $("music-speaker-bindings");
+      if (owner && spList) {
+        spList.replaceChildren();
+        const prefs = Array.isArray(music.speaker_prefs) ? music.speaker_prefs : [];
+        if (!prefs.length) {
+          const p = document.createElement("p");
+          p.className = "muted small m-0";
+          p.textContent = "No speaker bindings yet.";
+          spList.appendChild(p);
+        } else {
+          prefs.forEach((sp) => {
+            const row = document.createElement("div");
+            row.className = "list-item";
+            const txt = document.createElement("span");
+            txt.textContent = sp.speaker_id + " -> " + (sp.provider_id || "default") + (sp.account_id ? " (" + sp.account_id + ")" : "");
+            const rm = document.createElement("button");
+            rm.className = "btn btn-ghost btn-sm";
+            rm.type = "button";
+            rm.textContent = "Clear";
+            rm.addEventListener("click", () => runAction(rm, async () => {
+              await invokeTool("music.speaker_pref", { action: "remove", speaker_id: sp.speaker_id });
+              await loadAppState();
+              showToast("Speaker binding cleared");
+            }, { errorPrefix: "Remove failed" }));
+            row.append(txt, rm);
+            spList.appendChild(row);
+          });
+        }
+      }
+    }
+  }
+
   function renderMusicWake(music, wake) {
+    renderMusicServices(music || {});
     const root = $("music-wake-summary");
     root.replaceChildren();
     const mRow = document.createElement("div");
@@ -1591,6 +1741,7 @@
         ["share_notes", "Notes"],
       ];
       if (isSameHome) capItems.push(["sync_focus", "Sync Focus"]);
+      if (isSameHome) capItems.push(["sync_media", "Media Handoff"]);
       capItems.forEach(([key, labelText]) => {
         const lbl = document.createElement("label");
         lbl.className = "switch";
@@ -2710,6 +2861,29 @@
       $("backup-restore-filename").textContent = f ? (f.name + " (" + formatBytes(f.size) + ")") : "No file selected";
     });
     $("btn-backup-restore").addEventListener("click", restoreBackupFromFile);
+    const spSave = $("btn-speaker-pref-save");
+    if (spSave) {
+      spSave.addEventListener("click", () => {
+        const speakerId = $("speaker-pref-id").value.trim();
+        const provider = $("speaker-pref-provider").value.trim();
+        const account = $("speaker-pref-account").value.trim();
+        if (!speakerId) {
+          showToast("Enter a speaker ID first", "error");
+          return;
+        }
+        runAction(spSave, async () => {
+          const args = { action: "set", speaker_id: speakerId };
+          if (provider) args.provider = provider;
+          if (account) args.account = account;
+          await invokeTool("music.speaker_pref", args);
+          $("speaker-pref-id").value = "";
+          $("speaker-pref-provider").value = "";
+          $("speaker-pref-account").value = "";
+          await loadAppState();
+          showToast("Saved speaker routing", "ok");
+        }, { errorPrefix: "Save speaker binding failed" });
+      });
+    }
   }
 
   async function init() {

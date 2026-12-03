@@ -579,6 +579,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_control_refresh(&self, f: impl Fn() + 'static);
     fn on_focus_changed(&self, f: impl Fn(String) + 'static);
     fn set_volume_level(&self, percent: u8);
+    fn set_alarm_volume(&self, percent: u8);
     fn set_volume_settings(&self, percent: u8, revision: i32, can_undo: bool);
     fn set_sounds_pinned(&self, pinned: bool);
     fn on_sounds_active_pin_toggled(&self, f: impl Fn() + 'static);
@@ -591,6 +592,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
 
     fn on_control_opened(&self, f: impl Fn() + 'static);
     fn on_control_volume(&self, f: impl Fn(i32) + 'static);
+    fn on_control_alarm_volume(&self, f: impl Fn(i32) + 'static);
     fn on_control_brightness(&self, f: impl Fn(i32) + 'static);
     fn on_control_brightness_auto(&self, f: impl Fn() + 'static);
     /// Screen mirroring: a session is on, the sender's name, the video frame's size (pixels).
@@ -820,6 +822,17 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_youtube_seek(&self, f: impl Fn(i32) + 'static);
     fn on_youtube_stop(&self, f: impl Fn() + 'static);
     fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
+    fn set_airplay_extended(
+        &self,
+        progress_ms: i32,
+        duration_ms: i32,
+        active_account: &str,
+        sleep_timer_mins: i32,
+        transfer_rooms: &[String],
+    );
+    fn on_airplay_seek(&self, f: impl Fn(i32) + 'static);
+    fn on_airplay_sleep_timer_selected(&self, f: impl Fn(i32) + 'static);
+    fn on_airplay_transfer_room_selected(&self, f: impl Fn(String) + 'static);
     fn on_airplay_stop(&self, f: impl Fn() + 'static);
     fn set_music_lyrics_open(&self, open: bool);
     fn get_music_lyrics_open(&self) -> bool;
@@ -1920,6 +1933,9 @@ macro_rules! impl_screen {
             fn set_volume_level(&self, percent: u8) {
                 $m::CompanionWindow::set_volume(self, i32::from(percent));
             }
+            fn set_alarm_volume(&self, percent: u8) {
+                $m::CompanionWindow::set_alarm_volume(self, i32::from(percent.clamp(30, 100)));
+            }
             fn set_volume_settings(&self, percent: u8, revision: i32, can_undo: bool) {
                 $m::CompanionWindow::set_quack_volume(self, i32::from(percent));
                 $m::CompanionWindow::set_quack_settings_revision(self, revision);
@@ -1983,6 +1999,9 @@ macro_rules! impl_screen {
             }
             fn on_control_volume(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_control_volume(self, f)
+            }
+            fn on_control_alarm_volume(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_control_alarm_volume(self, f)
             }
             fn on_control_brightness(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_control_brightness(self, f)
@@ -2828,6 +2847,33 @@ macro_rules! impl_screen {
             fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool) {
                 $m::CompanionWindow::set_airplay_device_name(self, device_name.into());
                 $m::CompanionWindow::set_airplay_hls_enabled(self, hls_enabled);
+            }
+            fn set_airplay_extended(
+                &self,
+                progress_ms: i32,
+                duration_ms: i32,
+                active_account: &str,
+                sleep_timer_mins: i32,
+                transfer_rooms: &[String],
+            ) {
+                $m::CompanionWindow::set_airplay_progress_ms(self, progress_ms.max(0));
+                $m::CompanionWindow::set_airplay_duration_ms(self, duration_ms.max(0));
+                $m::CompanionWindow::set_airplay_active_account(self, active_account.into());
+                $m::CompanionWindow::set_airplay_sleep_timer_mins(self, sleep_timer_mins.max(0));
+                let rooms: Vec<slint::SharedString> = transfer_rooms
+                    .iter()
+                    .map(|r| r.as_str().into())
+                    .collect();
+                $m::CompanionWindow::set_airplay_transfer_rooms(self, model!(rooms));
+            }
+            fn on_airplay_seek(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_airplay_seek(self, f)
+            }
+            fn on_airplay_sleep_timer_selected(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_airplay_sleep_timer_selected(self, f)
+            }
+            fn on_airplay_transfer_room_selected(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_airplay_transfer_room_selected(self, move |room| f(room.into()))
             }
             fn on_airplay_stop(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_airplay_stop(self, f)

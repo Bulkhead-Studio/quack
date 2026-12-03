@@ -8,6 +8,7 @@
 //! `adk-plugin`, and optional `adk-realtime` via `adk-realtime-legacy`)
 //! with zero WebRTC/LiveKit/Opus bloat.
 
+pub mod ambient;
 pub mod asr_filter;
 pub mod backup;
 pub mod calendar_ical;
@@ -29,6 +30,7 @@ pub mod lyrics;
 pub mod mcp_server;
 pub mod memory_eval;
 pub mod music;
+pub mod music_cache;
 pub mod notebook;
 pub mod pack_index;
 pub mod policy;
@@ -52,6 +54,10 @@ pub mod weather;
 pub mod web_search;
 pub mod youtube;
 
+pub use ambient::{
+    AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
+    SleepTimerAction, match_ambient_preset, night_fallback_preset,
+};
 pub use asr_filter::{AsrFilterOutcome, classify_input_transcript, sanitize_input_transcript};
 pub use backup::{
     BackupOptions, BackupStatus, ExportedBackup, RecoveryKeyReveal, RestoreSummary,
@@ -64,8 +70,9 @@ pub use canvas::{
     CanvasShowRequest, CanvasVoiceSink, FixtureCanvasGenerator, canvas_tools,
 };
 pub use canvas_templates::{
-    CANVAS_CSP, CanvasCommandSpec, CreativeCanvasPayload, FastPackPayload, MAX_CANVAS_HTML_BYTES,
-    TemplateKind, render_template_html, sanitize_and_wrap_creative_html, validate_fast_pack,
+    CANVAS_CSP, CanvasCommandSpec, CookingGuidePack, CookingStep, CreativeCanvasPayload,
+    FastPackPayload, MAX_CANVAS_HTML_BYTES, TemplateKind, render_template_html,
+    sanitize_and_wrap_creative_html, validate_fast_pack,
 };
 pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
 pub use character_pipeline::{
@@ -88,8 +95,8 @@ pub use family_link::{
     AcceptInviteRequest, AcceptInviteResponse, AuthenticatedPeer, ClockFamilyGlance,
     CompanionEventInput, CompanionEventsSyncResult, FamilyEvent, FamilyEventInput,
     FamilyEventKind, FamilyEventSource, FamilyLinkService, FamilyNote, LinkInviteView,
-    LinkScope, LinkedPeerSummary, PeerCapabilities, PeerCapabilitiesPatch, PeerSyncReport,
-    UpcomingFamilyEvent,
+    LinkScope, LinkedPeerSummary, MusicTransferPayload, PeerCapabilities, PeerCapabilitiesPatch,
+    PeerSyncReport, UpcomingFamilyEvent,
 };
 pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
 pub use jobs::{JobEvent, JobListResponse, JobRecord, JobRegistry, JobStatus};
@@ -101,9 +108,16 @@ pub use music::{
     AccountLinkChallenge, AccountLinkPoll, AppleMusicProvider, AuthMethod, ClockConfidence,
     DiscoveryAdvertisement, DiscoveryMode, HttpPluginMusicProvider, MusicAccount,
     MusicAccountPublic, MusicAccountStore, MusicAuthConfig, MusicCapabilities, MusicConfig,
-    MusicError, MusicProvider, MusicProviderKind, MusicService, MusicSourceConfig, MusicTrack,
-    MusicTransportAction, NowPlayingState, PlaybackClock, PlaybackDispatch, ProviderSummary,
-    SpotifyProvider, YouTubeMusicProvider,
+    MusicError, MusicProvider, MusicProviderKind, MusicRefusal, MusicService, MusicSourceConfig,
+    MusicTrack, MusicTransportAction, NowPlayingState, OAuthRefreshConfig, PlaybackClock,
+    PlaybackDispatch, ProviderSummary, ResolvedAudioStream, SPEAKER_MUSIC_PREFS_FILE,
+    SpeakerMusicPref, SpeakerMusicPrefStore, SpotifyProvider, YouTubeAudioStreamResolver,
+    YouTubeMusicProvider,
+};
+pub use music_cache::{
+    MUSIC_CACHE_DB_FILE, MAX_RECENT_TRACK_ROWS, PREFETCH_TTL, PrefetchHit,
+    SpeculativePlayIntent, SpeculativePrefetchCache, TRACK_CACHE_TTL_SECS, TrackMemoryCache,
+    extract_speculative_play_intent, extract_speculative_play_query,
 };
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
@@ -121,8 +135,8 @@ pub use screensaver::{
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
 pub use sounds_pipeline::{PackBudget, SoundsPipeline};
 pub use state::{
-    ClockFace, DeviceSettings, DisplayOrientationSnapshot, FocusMode, HomeAdapter, LauncherMode,
-    MockHomeAdapter, OrientationMode,
+    AlarmSummary, AlarmToolBackend, ClockFace, DeviceSettings, DisplayOrientationSnapshot,
+    FocusMode, HomeAdapter, LauncherMode, MockHomeAdapter, OrientationMode,
 };
 pub use system2::{
     System2Config, System2Error, System2Provider, System2Request, System2Response, System2Role,

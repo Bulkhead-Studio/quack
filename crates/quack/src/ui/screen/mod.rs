@@ -1494,6 +1494,9 @@ impl<S: Screen> Ui<S> {
                     self.show_volume();
                 }
             }
+            UiCommand::AlarmVolume(percent) => {
+                self.screen.set_alarm_volume(percent);
+            }
             UiCommand::Brightness(percent) => self.set_brightness_immediate(percent),
             UiCommand::QuackFocus(mode) => {
                 let mut desk = self.desk.borrow_mut();

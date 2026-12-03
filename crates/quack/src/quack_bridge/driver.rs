@@ -61,6 +61,8 @@ pub struct QuackUiDriver {
     pub(super) last_music_key: Option<(MusicView, bool, String)>,
     pub(super) last_music_artwork: Option<super::media::MusicArtwork>,
     pub(super) music_cover: Option<Image>,
+    pub(super) last_airplay_extended: Option<(i32, i32, String, i32, Vec<String>)>,
+    pub(super) last_airplay_extended_at: Instant,
     pub(super) music_cover_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     pub(super) music_cover_dirty: bool,
     pub(super) last_lyrics_track: Option<super::media::LyricsTrack>,
@@ -119,6 +121,7 @@ impl QuackUiDriver {
         player: Player,
         core_tx: std::sync::mpsc::Sender<CoreEvent>,
     ) -> Self {
+        controller.attach_audio_backends(player.clone());
         let initial_app = controller.runtime().ctx.settings.get().active_app;
         let initial_app_open_seq = controller.runtime().ctx.settings.app_open_seq();
         let ready_events = controller.runtime.ctx.sounds_pipeline.subscribe_ready();
@@ -183,6 +186,8 @@ impl QuackUiDriver {
             last_music_key: None,
             last_music_artwork: None,
             music_cover: None,
+            last_airplay_extended: None,
+            last_airplay_extended_at: Instant::now() - Duration::from_secs(10),
             music_cover_rx: None,
             music_cover_dirty: false,
             last_lyrics_track: None,

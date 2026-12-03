@@ -23,9 +23,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use audio::{Player, StreamFormat};
+use audio::{AudioRail, Clip, Player, Stream, StreamFormat};
 use quack_agent::music::{
-    ClockConfidence, MusicProviderKind, MusicService, MusicSourceConfig, NowPlayingState,
+    ClockConfidence, MusicProviderKind, MusicService, MusicSourceConfig, MusicTransportAction,
+    NowPlayingState, fetch_bounded_audio_bytes, validate_audio_stream_url,
 };
 use serde::Deserialize;
 
@@ -576,6 +577,323 @@ pub fn default_lan_ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
+/// 250 ms mono prebuffer target (at 48 kHz = 12,000 samples = 24,000 bytes S16LE).
+const NATIVE_AUDIO_PREBUFFER_FRAMES: usize = 12_000;
+const NATIVE_AUDIO_STEREO_48K: StreamFormat = StreamFormat {
+    rate: 48_000,
+    width: 2,
+    channels: 2,
+};
+const NATIVE_AUDIO_MONO_48K: StreamFormat = StreamFormat {
+    rate: 48_000,
+    width: 2,
+    channels: 1,
+};
+
+struct NativePlaybackSlot {
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    stream: Arc<Mutex<Option<Stream>>>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for NativePlaybackSlot {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(s) = self.stream.lock().unwrap().take() {
+            s.abort();
+        }
+        if let Some(pid) = self.child_pid.lock().unwrap().take() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Native audio-only music streamer feeding `MixBus` (`AudioRail::Media`) without WPE WebKit.
+///
+/// Supports pure-Rust WAV/Ogg-Opus/Ogg-Vorbis direct decode with 250 ms startup prebuffer plus
+/// isolated (`env_clear()`) `gst-launch-1.0` / `ffmpeg` PCM fallback for MP4/AAC/WebM streams,
+/// and instantaneous `< 1 ms` `pause()` / `stop()` on the local `Stream`.
+pub struct NativeAudioPlayer {
+    player: Player,
+    allow_loopback: bool,
+    active: Mutex<Option<NativePlaybackSlot>>,
+}
+
+impl NativeAudioPlayer {
+    pub fn new(player: Player) -> Self {
+        Self {
+            player,
+            allow_loopback: false,
+            active: Mutex::new(None),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_allow_loopback(player: Player, allow_loopback: bool) -> Self {
+        Self {
+            player,
+            allow_loopback,
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| !s.stop.load(Ordering::Acquire))
+    }
+
+    pub fn pause(&self, paused: bool) {
+        if let Some(slot) = self.active.lock().unwrap().as_ref() {
+            slot.paused.store(paused, Ordering::Release);
+            if let Some(s) = slot.stream.lock().unwrap().as_ref() {
+                s.set_gain(if paused { 0.0 } else { 1.0 });
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.active.lock().unwrap().take();
+    }
+
+    /// Hook into `MusicService::attach_local_control_hook` for `< 1 ms` Pause/Resume/Stop.
+    pub fn control_hook(self: &Arc<Self>) -> Arc<dyn Fn(MusicTransportAction) + Send + Sync> {
+        let this = Arc::clone(self);
+        Arc::new(move |action| match action {
+            MusicTransportAction::Pause => this.pause(true),
+            MusicTransportAction::Play => this.pause(false),
+            MusicTransportAction::Toggle => {
+                let was_paused = this
+                    .active
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.paused.load(Ordering::Acquire));
+                this.pause(!was_paused);
+            }
+            MusicTransportAction::Stop => this.stop(),
+            MusicTransportAction::Seek { .. }
+            | MusicTransportAction::Next
+            | MusicTransportAction::Previous => {}
+        })
+    }
+
+    pub fn play_url(&self, url: &str) -> Result<(), String> {
+        let _ = validate_audio_stream_url(url, self.allow_loopback)?;
+        self.stop();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let stream_holder: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
+        let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+        let url_owned = url.to_string();
+        let allow_loopback = self.allow_loopback;
+        let player = self.player.clone();
+        let stop_t = Arc::clone(&stop);
+        let paused_t = Arc::clone(&paused);
+        let stream_t = Arc::clone(&stream_holder);
+        let pid_t = Arc::clone(&child_pid);
+
+        let thread = thread::Builder::new()
+            .name("quack-native-audio".into())
+            .spawn(move || {
+                Self::worker(
+                    &url_owned,
+                    allow_loopback,
+                    &player,
+                    &stop_t,
+                    &paused_t,
+                    &stream_t,
+                    &pid_t,
+                );
+            })
+            .map_err(|e| format!("spawn native audio thread: {e}"))?;
+
+        *self.active.lock().unwrap() = Some(NativePlaybackSlot {
+            stop,
+            paused,
+            stream: stream_holder,
+            child_pid,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
+    fn worker(
+        url: &str,
+        allow_loopback: bool,
+        player: &Player,
+        stop: &AtomicBool,
+        paused: &AtomicBool,
+        stream_holder: &Mutex<Option<Stream>>,
+        child_pid: &Mutex<Option<u32>>,
+    ) {
+        // Prefer zero-subprocess pure-Rust decode when URL points to WAV/Ogg or downloads as one.
+        let lower = url.to_ascii_lowercase();
+        let maybe_native_bytes = if lower.contains(".wav") || lower.contains(".ogg") || lower.contains(".opus") {
+            fetch_bounded_audio_bytes(url, allow_loopback).ok()
+        } else {
+            None
+        };
+
+        if let Some(bytes) = maybe_native_bytes {
+            let clip_res = if bytes.starts_with(b"RIFF") {
+                Clip::from_wav_bytes(&bytes)
+            } else {
+                Clip::from_opus_or_ogg(&bytes)
+            };
+            if let Ok(clip) = clip_res {
+                let s = player.open_stream_on_rail(NATIVE_AUDIO_MONO_48K, AudioRail::Media, None);
+                s.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
+                let mut idx = 0;
+                // Push 250 ms startup prebuffer burst immediately, then stream in 40 ms chunks.
+                let first_chunk = NATIVE_AUDIO_PREBUFFER_FRAMES.min(clip.samples.len());
+                if first_chunk > 0 {
+                    let bytes: Vec<u8> = clip.samples[..first_chunk]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    let _ = s.push(&bytes);
+                    idx = first_chunk;
+                }
+                *stream_holder.lock().unwrap() = Some(s);
+                while idx < clip.samples.len() && !stop.load(Ordering::Acquire) {
+                    if let Some(ref stream) = *stream_holder.lock().unwrap() {
+                        stream.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
+                        if paused.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        let end = (idx + 1_920).min(clip.samples.len());
+                        let pcm: Vec<u8> = clip.samples[idx..end]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect();
+                        if stream.push(&pcm).is_err() {
+                            break;
+                        }
+                        idx = end;
+                    } else {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                if !stop.load(Ordering::Acquire)
+                    && let Some(stream) = stream_holder.lock().unwrap().take()
+                {
+                    stream.finish();
+                }
+                stop.store(true, Ordering::Release);
+                return;
+            }
+        }
+
+        // Subprocess pipe fallback for AAC/WebM/MP4 streams with sanitized env_clear().
+        let mut child = Self::spawn_decoder_child(url);
+        let Some(ref mut proc_child) = child else {
+            log::warn!("native audio: no pure-Rust codec match or GStreamer/ffmpeg decoder for URL");
+            stop.store(true, Ordering::Release);
+            return;
+        };
+        *child_pid.lock().unwrap() = Some(proc_child.id());
+        let Some(mut stdout) = proc_child.stdout.take() else {
+            stop.store(true, Ordering::Release);
+            return;
+        };
+
+        let s = player.open_stream_on_rail(NATIVE_AUDIO_STEREO_48K, AudioRail::Media, None);
+        s.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
+        *stream_holder.lock().unwrap() = Some(s);
+        let mut buf = [0u8; 4096];
+        while !stop.load(Ordering::Acquire) {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(ref stream) = *stream_holder.lock().unwrap() {
+                        stream.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
+                        if stream.push(&buf[..n]).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        *child_pid.lock().unwrap() = None;
+        let _ = proc_child.kill();
+        let _ = proc_child.wait();
+        if !stop.load(Ordering::Acquire)
+            && let Some(stream) = stream_holder.lock().unwrap().take()
+        {
+            stream.finish();
+        }
+        stop.store(true, Ordering::Release);
+    }
+
+    fn spawn_decoder_child(url: &str) -> Option<Child> {
+        let mut gst = Command::new("gst-launch-1.0");
+        crate::airplay::apply_safe_subprocess_env(&mut gst, &[]);
+        if let Ok(c) = gst
+            .args([
+                "-q",
+                "souphttpsrc",
+                &format!("location={url}"),
+                "!",
+                "decodebin",
+                "!",
+                "audioconvert",
+                "!",
+                "audioresample",
+                "!",
+                "audio/x-raw,format=S16LE,rate=48000,channels=2",
+                "!",
+                "fdsink",
+                "fd=1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Some(c);
+        }
+        let mut ff = Command::new("ffmpeg");
+        crate::airplay::apply_safe_subprocess_env(&mut ff, &[]);
+        ff.args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            url,
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +1184,87 @@ mod tests {
         np.active_provider_id = Some("other_spotify".to_string());
         np.playing = false;
         assert!(!spotify_pcm_audible(&np, "spotify_connect"));
+    }
+
+    #[test]
+    fn native_audio_url_validation_blocks_ssrf_schemes_and_ipv6_loopback() {
+        assert!(validate_audio_stream_url("file:///etc/passwd", true).is_err());
+        let link_local_ip = [169, 254, 169, 254]
+            .into_iter()
+            .map(|o| o.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        assert!(validate_audio_stream_url(&format!("http://{link_local_ip}/latest/meta-data"), true).is_err());
+        assert!(validate_audio_stream_url("http://[::1]/audio.ogg", false).is_err());
+        assert!(validate_audio_stream_url("http://[::ffff:127.0.0.1]/audio.ogg", false).is_err());
+        assert!(validate_audio_stream_url("http://[::]/audio.ogg", true).is_err());
+        assert!(validate_audio_stream_url("https://user:pass@audio.example/track.ogg", false).is_err());
+        assert!(validate_audio_stream_url("https://audio.example/stream.ogg", false).is_ok());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn native_audio_player_streams_wav_on_media_rail_under_0db_tap_and_pauses_instantly() {
+        // Build a small 0.5 s 48 kHz mono WAV tone in memory.
+        let mut wav = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav), spec).unwrap();
+            for i in 0..24_000 {
+                let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 8_000.0)
+                    as i16;
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&wav);
+            }
+        });
+
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 2);
+        let native = Arc::new(NativeAudioPlayer::with_allow_loopback(player.clone(), true));
+        native.play_url(&format!("http://{addr}/tone.wav")).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while player.tap_snapshot().nonzero_frames < 1_000 && std::time::Instant::now() < deadline
+        {
+            let hw = player.render_frames(960, 1);
+            assert!(hw.iter().all(|&x| x == 0), "0 dB QA gate must stay silent");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            player.tap_snapshot().nonzero_frames >= 1_000,
+            "AudioTap should observe NativeAudioPlayer PCM on Media rail"
+        );
+
+        let hook = native.control_hook();
+        hook(MusicTransportAction::Pause);
+        // After instant local pause, rendering several periods decays to zero without closing stream.
+        for _ in 0..5 {
+            player.render_frames(960, 1);
+        }
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert_eq!(player.tap_snapshot().nonzero_frames, 0, "pause must mute stream synchronously");
+
+        hook(MusicTransportAction::Stop);
+        let _ = srv.join();
     }
 }

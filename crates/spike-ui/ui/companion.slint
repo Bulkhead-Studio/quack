@@ -454,6 +454,14 @@ export component CompanionWindow inherits Window {
     in property <string> music-lyric-next2: "";
     in property <string> music-control-target: "airplay";
     property <bool> music-remote-controls: root.music-control-target != "";
+    in property <int> airplay-progress-ms: 0;
+    in property <int> airplay-duration-ms: 0;
+    in property <string> airplay-active-account: "";
+    in property <int> airplay-sleep-timer-mins: 0;
+    in property <[string]> airplay-transfer-rooms: [];
+    callback airplay-seek(int);
+    callback airplay-sleep-timer-selected(int);
+    callback airplay-transfer-room-selected(string);
     callback airplay-stop();
     // v0 Quack Settings (revisioned settings + atomic Undo).
     in-out property <string> quack-speech-pace: "normal";
@@ -1046,7 +1054,9 @@ export component CompanionWindow inherits Window {
     callback control-opened();
     callback focus-changed(string);
     in property <bool> music-paused: false;
+    in-out property <int> alarm-volume: 70;
     callback control-volume(int);
+    callback control-alarm-volume(int);
     callback control-brightness(int);
     callback control-brightness-auto();
     // One photo of the gallery (its own page) and its date.
@@ -2532,6 +2542,20 @@ export component CompanionWindow inherits Window {
             lyric-next2: root.music-lyric-next2;
             still: root.is-night || root.still;
             talk-label: root.t.talk;
+            progress-ms: root.airplay-progress-ms;
+            duration-ms: root.airplay-duration-ms;
+            active-account: root.airplay-active-account;
+            sleep-timer-mins: root.airplay-sleep-timer-mins;
+            transfer-rooms: root.airplay-transfer-rooms;
+            seek(ms) => {
+                root.airplay-seek(ms);
+            }
+            sleep-timer-selected(mins) => {
+                root.airplay-sleep-timer-selected(mins);
+            }
+            transfer-room-selected(room) => {
+                root.airplay-transfer-room-selected(room);
+            }
             previous => {
                 root.music-previous();
             }
@@ -5203,7 +5227,7 @@ export component CompanionWindow inherits Window {
         LevelBar {
             x: 24px;
             y: 24px + control.tile-rows * 112px + 16px;
-            width: control.content-w;
+            width: (control.content-w - 16px) / 2;
             icon-precolored: false;
             icon: root.volume-icon-band == 0 ? Icons.volume-off-28
                 : root.volume-icon-band == 3 ? Icons.volume-high-28
@@ -5216,6 +5240,19 @@ export component CompanionWindow inherits Window {
                 } else {
                     root.control-volume(v);
                 }
+            }
+        }
+        LevelBar {
+            x: 24px + (control.content-w - 16px) / 2 + 16px;
+            y: 24px + control.tile-rows * 112px + 16px;
+            width: (control.content-w - 16px) / 2;
+            icon-precolored: false;
+            icon: Icons.bell-32;
+            level: root.alarm-volume;
+            value: root.alarm-volume + "%";
+            changed(v) => {
+                root.alarm-volume = max(30, v);
+                root.control-alarm-volume(max(30, v));
             }
         }
         LevelBar {

@@ -508,6 +508,11 @@ export component QuackAirPlayApp inherits Rectangle {
     in property <string> lyric-next2: "";
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
+    in property <int> progress-ms: 0;
+    in property <int> duration-ms: 0;
+    in property <string> active-account: "";
+    in property <int> sleep-timer-mins: 0;
+    in property <[string]> transfer-rooms: [];
     callback previous();
     callback toggle();
     callback next();
@@ -515,8 +520,16 @@ export component QuackAirPlayApp inherits Rectangle {
     callback back();
     callback talk-clicked();
     callback apps-clicked();
+    callback seek(int);
+    callback sleep-timer-selected(int);
+    callback transfer-room-selected(string);
 
     property <bool> portrait: root.width < root.height;
+    property <int> prog-s: floor(max(0, root.progress-ms) / 1000);
+    property <int> dur-s: floor(max(0, root.duration-ms) / 1000);
+    property <string> prog-label: floor(root.prog-s / 60) + ":" + (mod(root.prog-s, 60) < 10 ? "0" : "") + mod(root.prog-s, 60);
+    property <string> dur-label: floor(root.dur-s / 60) + ":" + (mod(root.dur-s, 60) < 10 ? "0" : "") + mod(root.dur-s, 60);
+    property <float> prog-ratio: root.duration-ms > 0 ? clamp(root.progress-ms / root.duration-ms, 0.0, 1.0) : 0.0;
     property <length> cover-size: root.portrait ? (root.lyrics-open ? 216px : 360px)
         : (root.lyrics-open ? 280px : 360px);
     property <length> cover-radius: root.lyrics-open ? 24px : 32px;
@@ -654,9 +667,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Track title + artist + source (centered below cover; zero overlap with portrait lyrics).
         Rectangle {
             x: root.portrait ? 48px : 140px;
-            y: root.portrait ? (root.lyrics-open ? 328px : 576px) : 472px;
+            y: root.portrait ? (root.lyrics-open ? 324px : 560px) : 460px;
             width: root.portrait ? parent.width - 96px : 1000px;
-            height: 118px;
+            height: 92px;
             opacity: root.portrait || !root.lyrics-open ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity { duration: root.still ? 0ms : 220ms; easing: ease-out; }
@@ -674,7 +687,7 @@ export component QuackAirPlayApp inherits Rectangle {
             }
             Text {
                 x: 0;
-                y: root.portrait && root.lyrics-open ? 40px : 48px;
+                y: root.portrait && root.lyrics-open ? 38px : 46px;
                 width: parent.width;
                 text: root.artist != "" ? (root.artist + " · " + root.source-caption) : root.source-caption;
                 font-size: root.portrait && root.lyrics-open ? 19px : 21px;
@@ -687,9 +700,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Stacked left metadata beneath 280px cover when lyrics are open (landscape only).
         Rectangle {
             x: 108px;
-            y: 428px;
+            y: 422px;
             width: 316px;
-            height: 140px;
+            height: 120px;
             opacity: !root.portrait && root.lyrics-open ? 1.0 : 0.0;
             visible: self.opacity > 0.01;
             animate opacity { duration: root.still ? 0ms : 260ms; easing: ease-out; }
@@ -717,9 +730,35 @@ export component QuackAirPlayApp inherits Rectangle {
                 x: 0;
                 y: 68px;
                 width: parent.width;
-                text: root.source-caption;
+                text: root.active-account != "" ? (root.source-caption + " · " + root.active-account) : root.source-caption;
                 font-size: 16px;
                 color: Theme.text-3;
+                overflow: elide;
+            }
+        }
+
+        // Matched-account badge anchored calmly in the top header when present.
+        if root.active-account != "": Rectangle {
+            x: (parent.width - min(280px, acct-lbl.preferred-width + 28px)) / 2;
+            y: 28px;
+            width: min(280px, acct-lbl.preferred-width + 28px);
+            height: 32px;
+            border-radius: 16px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            acct-lbl := Text {
+                x: 14px;
+                y: 0;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: root.active-account;
+                font-size: 15px;
+                font-weight: 500;
+                color: Theme.accent;
+                vertical-alignment: center;
+                horizontal-alignment: center;
                 overflow: elide;
             }
         }
@@ -727,9 +766,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Apple Music-inspired synced lyrics stage (right half in landscape, centered vertical stack in portrait).
         Rectangle {
             x: root.portrait ? 56px : (root.lyrics-open ? 464px : 504px);
-            y: root.portrait ? 448px : 112px;
+            y: root.portrait ? 436px : 112px;
             width: root.portrait ? parent.width - 112px : 720px;
-            height: root.portrait ? parent.height - 640px : 472px;
+            height: root.portrait ? parent.height - 684px : 464px;
             clip: true;
             visible: root.lyrics-open;
             animate x {
@@ -802,6 +841,156 @@ export component QuackAirPlayApp inherits Rectangle {
                     color: Theme.text-3;
                     horizontal-alignment: center;
                     wrap: word-wrap;
+                }
+            }
+        }
+
+        // Track Scrub Bar + Elapsed / Remaining durations (above transport; never overlaps lyrics).
+        if root.duration-ms > 0: Rectangle {
+            property <length> bar-w: min(580px, parent.width - 112px);
+            x: (parent.width - self.bar-w) / 2;
+            y: root.portrait ? (root.lyrics-open ? parent.height - 246px : 668px) : 582px;
+            width: self.bar-w;
+            height: 30px;
+
+            Text {
+                x: 0;
+                y: 0;
+                width: 52px;
+                height: parent.height;
+                text: root.prog-label;
+                font-family: "Inter Tnum";
+                font-size: 14px;
+                color: Theme.text-2;
+                vertical-alignment: center;
+                horizontal-alignment: left;
+            }
+
+            scrub-track := Rectangle {
+                x: 56px;
+                y: 12px;
+                width: parent.width - 112px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.surface-2;
+                clip: true;
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width * root.prog-ratio;
+                    height: parent.height;
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+
+            TouchArea {
+                x: 48px;
+                y: 0;
+                width: parent.width - 96px;
+                height: parent.height;
+                accessible-role: slider;
+                accessible-label: "Seek track position";
+                clicked => {
+                    if (root.duration-ms > 0 && self.width > 0px) {
+                        Feedback.tap();
+                        root.seek(round(clamp((self.mouse-x - 8px) / max(1px, self.width - 16px), 0.0, 1.0) * root.duration-ms));
+                    }
+                }
+            }
+
+            Text {
+                x: parent.width - 52px;
+                y: 0;
+                width: 52px;
+                height: parent.height;
+                text: root.dur-label;
+                font-family: "Inter Tnum";
+                font-size: 14px;
+                color: Theme.text-3;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+
+        // Sleep Timer selector + SameHome Room Transfer pills centered calmly above Transport.
+        Rectangle {
+            y: root.portrait ? (root.lyrics-open ? parent.height - 208px : 716px) : 620px;
+            x: 32px;
+            width: parent.width - 64px;
+            height: 34px;
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+
+                Text {
+                    text: "Sleep";
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: root.sleep-timer-mins > 0 ? Theme.accent : Theme.text-3;
+                    vertical-alignment: center;
+                }
+
+                for mins in [0, 15, 30, 60]: Rectangle {
+                    property <bool> selected: root.sleep-timer-mins == mins || (mins == 0 && root.sleep-timer-mins <= 0);
+                    width: mins == 0 ? 48px : 52px;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: self.selected ? Theme.accent : Theme.surface;
+                    border-width: 1px;
+                    border-color: self.selected ? Theme.accent : Theme.line;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: mins == 0 ? "Off" : (mins + "m");
+                        font-size: 14px;
+                        font-weight: 500;
+                        color: parent.selected ? Theme.on-accent : Theme.text-2;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: mins == 0 ? "Sleep timer off" : ("Sleep timer " + mins + " minutes");
+                        clicked => {
+                            Feedback.tap();
+                            root.sleep-timer-selected(mins);
+                        }
+                    }
+                }
+
+                for room in root.transfer-rooms: Rectangle {
+                    width: min(168px, room-lbl.preferred-width + 24px);
+                    height: 30px;
+                    border-radius: 15px;
+                    background: Theme.surface-2;
+                    border-width: 1px;
+                    border-color: Theme.line;
+
+                    room-lbl := Text {
+                        x: 12px;
+                        y: 0;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: "→ " + room;
+                        font-size: 14px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Move music to " + room;
+                        clicked => {
+                            Feedback.tap();
+                            root.transfer-room-selected(room);
+                        }
+                    }
                 }
             }
         }

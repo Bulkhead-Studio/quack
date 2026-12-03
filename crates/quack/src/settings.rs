@@ -127,6 +127,21 @@ impl Settings {
         }
     }
 
+    /// Saved independent alarm/timer volume in percent (`30..=100`).
+    pub fn alarm_volume(&self) -> Option<u8> {
+        let v = self.table()?.get("alarm_volume")?.as_integer()?;
+        u8::try_from(v)
+            .ok()
+            .filter(|v| (crate::volume::ALARM_VOLUME_MIN_PERCENT..=100).contains(v))
+    }
+
+    pub fn save_alarm_volume(&self, percent: u8) {
+        let clamped = percent.clamp(crate::volume::ALARM_VOLUME_MIN_PERCENT, 100);
+        if let Err(e) = self.save("alarm_volume", (clamped as i64).into()) {
+            log::warn!("{}: {e}", self.path.display());
+        }
+    }
+
     /// Where the user left "Casa"'s home button: (edge, offset), unchecked.
     pub fn casa_home_button(&self) -> Option<(String, f32)> {
         let t = self.table()?;
@@ -510,9 +525,13 @@ mod tests {
         let s = Settings::in_dir(&dir);
         assert_eq!(s.ha_url(), None);
         s.save_volume(30);
+        s.save_alarm_volume(15);
         s.save_ha_url("http://ha.example:8123").unwrap();
         assert_eq!(s.ha_url().as_deref(), Some("http://ha.example:8123"));
         assert_eq!(s.volume(), Some(30));
+        assert_eq!(s.alarm_volume(), Some(30));
+        s.save_alarm_volume(75);
+        assert_eq!(s.alarm_volume(), Some(75));
 
         let some = |v: &str| Some(v.to_string());
         // Nothing anywhere: both still to ask.
