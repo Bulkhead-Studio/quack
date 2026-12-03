@@ -36,9 +36,13 @@ sccache_cache=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
 webrtc_cache=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
     build_jobs=${CARGO_BUILD_JOBS:-2}
+    no_sccache=${QUACK_NO_SCCACHE:-1}
+    export QUACK_NO_SCCACHE="$no_sccache"
     quack_ensure_apple_cache_volumes
 else
     build_jobs=${CARGO_BUILD_JOBS:-8}
+    no_sccache=${QUACK_NO_SCCACHE:-0}
+    export QUACK_NO_SCCACHE="$no_sccache"
     mkdir -p "$cargo_cache" "$target_cache" "$sccache_cache" "$webrtc_cache"
 fi
 
@@ -70,8 +74,10 @@ if [[ "$CONTAINER_RT" == "container" ]]; then
         -v "$git_dir:/quack-git:ro"
         -v "$git_common_dir:/quack-git-common:ro"
         -v "${QUACK_TARGET_VOL:-quack-target}:/target"
-        -v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache"
     )
+    if [[ "$no_sccache" != 1 ]]; then
+        rt_args+=(-v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache")
+    fi
     extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
 else
     rt_args=(
@@ -90,12 +96,17 @@ status=0
     ${webrtc_mount[@]+"${webrtc_mount[@]}"} ${tflm_mount[@]+"${tflm_mount[@]}"} ${qa_mount[@]+"${qa_mount[@]}"} -w /work \
     -e "QUACK_FULL=$full" -e "QUACK_ARTIFACT_OWNER=$(id -u):$(id -g)" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e SCCACHE_DIR=/sccache \
-    -e "CARGO_BUILD_JOBS=$build_jobs" -e "QUACK_NO_SCCACHE=${QUACK_NO_SCCACHE:-0}" \
+    -e "CARGO_BUILD_JOBS=$build_jobs" -e "QUACK_NO_SCCACHE=$no_sccache" \
+    -e "QUACK_CONTAINER_RT=$CONTAINER_RT" \
     -e GIT_DIR=/quack-git -e GIT_COMMON_DIR=/quack-git-common -e GIT_WORK_TREE=/work \
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work \
     ${extra_env[@]+"${extra_env[@]}"} \
     "$builder_image" bash -se <<'BUILDER' || status=$?
 set -euo pipefail
+if [[ "${QUACK_CONTAINER_RT:-}" == container ]]; then
+    source /work/tools/lib/container-runtime.sh
+    quack_ensure_apple_target_headroom debug
+fi
 
 if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
     export RUSTC_WRAPPER=sccache

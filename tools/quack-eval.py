@@ -239,12 +239,14 @@ def _container_image_present(image: str) -> bool:
 
 
 def _ensure_apple_volumes() -> None:
-    for vol, size in (
+    vols = [
         (os.environ.get("QUACK_CARGO_VOL") or "quack-cargo", "4G"),
         (os.environ.get("QUACK_TARGET_VOL") or "quack-target", "16G"),
-        (os.environ.get("QUACK_SCCACHE_VOL") or "quack-sccache", "4G"),
         (os.environ.get("QUACK_WEBRTC_VOL") or "quack-webrtc", "512M"),
-    ):
+    ]
+    if (os.environ.get("QUACK_NO_SCCACHE") or "1") != "1":
+        vols.append((os.environ.get("QUACK_SCCACHE_VOL") or "quack-sccache", "4G"))
+    for vol, size in vols:
         chk = subprocess.run(["container", "volume", "inspect", vol], capture_output=True, check=False)
         if chk.returncode != 0:
             subprocess.run(["container", "volume", "create", "--size", size, vol], capture_output=True, check=False)
@@ -780,6 +782,7 @@ def _run_quack_cargo_test(
                 fh.write(f"GEMINI_API_KEY={api_key}\n")
 
         build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("2" if rt == "container" else "8")
+        no_sccache = os.environ.get("QUACK_NO_SCCACHE") or ("1" if rt == "container" else "0")
         if rt == "container":
             _ensure_apple_volumes()
             cmd = [
@@ -795,18 +798,20 @@ def _run_quack_cargo_test(
             ]
             if tmp_env_path is not None:
                 cmd.extend(["--env-file", str(tmp_env_path)])
+            mounts = [
+                "-v",
+                f"{REPO_ROOT}:/work:ro",
+                "-v",
+                f"{os.environ.get('QUACK_CARGO_VOL') or 'quack-cargo'}:/cargo",
+                "-v",
+                f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target",
+            ]
+            if no_sccache != "1":
+                mounts.extend(["-v", f"{os.environ.get('QUACK_SCCACHE_VOL') or 'quack-sccache'}:/sccache"])
+            mounts.extend(["-v", f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro"])
             cmd.extend(
                 [
-                    "-v",
-                    f"{REPO_ROOT}:/work:ro",
-                    "-v",
-                    f"{os.environ.get('QUACK_CARGO_VOL') or 'quack-cargo'}:/cargo",
-                    "-v",
-                    f"{os.environ.get('QUACK_TARGET_VOL') or 'quack-target'}:/target",
-                    "-v",
-                    f"{os.environ.get('QUACK_SCCACHE_VOL') or 'quack-sccache'}:/sccache",
-                    "-v",
-                    f"{os.environ.get('QUACK_WEBRTC_VOL') or 'quack-webrtc'}:/webrtc-cache:ro",
+                    *mounts,
                     "-w",
                     "/work",
                     "-e",
@@ -820,7 +825,7 @@ def _run_quack_cargo_test(
                     "-e",
                     f"CARGO_INCREMENTAL={os.environ.get('CARGO_INCREMENTAL', '0')}",
                     "-e",
-                    f"QUACK_NO_SCCACHE={os.environ.get('QUACK_NO_SCCACHE', '0')}",
+                    f"QUACK_NO_SCCACHE={no_sccache}",
                     "-e",
                     "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
                     "-e",
@@ -917,7 +922,13 @@ def _run_quack_cargo_test(
             cmd.extend(["-v", f"{shared_wake_tp}:/work/crates/wakeword/third_party:ro"])
 
         inner_env = (
-            'if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi; '
+            (
+                'source /work/tools/lib/container-runtime.sh && '
+                'quack_ensure_apple_target_headroom debug; '
+                if rt == "container"
+                else ""
+            )
+            + 'if [[ "${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then export RUSTC_WRAPPER=sccache; fi; '
             'if command -v mold >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"; '
             'elif command -v ld.lld >/dev/null; then export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"; fi; '
         )

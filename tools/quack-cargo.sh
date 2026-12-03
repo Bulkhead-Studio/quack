@@ -29,10 +29,12 @@ WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 if [[ "$CONTAINER_RT" == "container" ]]; then
     BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+    NO_SCCACHE=${QUACK_NO_SCCACHE:-1}
 else
     BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+    NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
 fi
-NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
+export QUACK_NO_SCCACHE="$NO_SCCACHE"
 WORK_RO=${QUACK_CARGO_WORK_RO:-1}
 
 usage() {
@@ -41,6 +43,7 @@ Usage:
   ./tools/quack-cargo.sh build-device [--canary|--release] [--qa] [--with-os]
   ./tools/quack-cargo.sh test-all
   ./tools/quack-cargo.sh export-bins [dest-dir]
+  ./tools/quack-cargo.sh prune-target [--all-debug]
   ./tools/quack-cargo.sh cargo <cargo-args...>
   ./tools/quack-cargo.sh exec <shell-command>
 
@@ -53,7 +56,7 @@ Environment:
   QUACK_WEBRTC_CACHE      Docker WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
   QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
   CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker, 2 on Apple container)
-  QUACK_NO_SCCACHE=1      Disable sccache wrapper
+  QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker)
   QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
 EOF
 }
@@ -110,10 +113,12 @@ run_in_builder() {
             -v "$WORK_MOUNT"
             -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
             -v "${QUACK_TARGET_VOL:-quack-target}:/target"
-            -v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache"
             -v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache"
             -v "$BIN_CACHE:/host-bin"
         )
+        if [[ "$NO_SCCACHE" != 1 ]]; then
+            rt_args+=(-v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache")
+        fi
         extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
     else
         rt_args=(
@@ -137,6 +142,7 @@ run_in_builder() {
         -e SCCACHE_DIR=/sccache \
         -e "CARGO_BUILD_JOBS=$BUILD_JOBS" \
         -e "QUACK_NO_SCCACHE=$NO_SCCACHE" \
+        -e "QUACK_CONTAINER_RT=$CONTAINER_RT" \
         -e "QUACK_BOARD_RUSTFLAGS=$BOARD_RUSTFLAGS" \
         -e "OWNER=$(id -u):$(id -g)" \
         ${extra_env[@]+"${extra_env[@]}"} \
@@ -173,6 +179,10 @@ case "$cmd" in
             esac
         done
         run_in_builder '
+if [[ "${QUACK_CONTAINER_RT:-}" == container ]]; then
+    source /work/tools/lib/container-runtime.sh
+    quack_ensure_apple_target_headroom "$1"
+fi
 wap_lib="/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1"
 if [[ ! -f "$wap_lib" ]]; then
     WEBRTC_WORK_DIR=/webrtc-cache/work WEBRTC_PREFIX=/webrtc-cache/prefix \
@@ -245,8 +255,25 @@ fi
             fi
         fi
         ;;
+    prune-target)
+        all_debug=false
+        if [[ "${1:-}" == "--all-debug" ]]; then
+            all_debug=true
+            shift
+        fi
+        (( $# == 0 )) || { usage >&2; exit 2; }
+        run_in_builder '
+source /work/tools/lib/container-runtime.sh
+quack_prune_target_debug "$1"
+df -h /target
+' "$all_debug"
+        ;;
     test-all)
         run_in_builder '
+if [[ "${QUACK_CONTAINER_RT:-}" == container ]]; then
+    source /work/tools/lib/container-runtime.sh
+    quack_ensure_apple_target_headroom debug
+fi
 if command -v mold >/dev/null; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
 elif command -v ld.lld >/dev/null; then
@@ -269,6 +296,10 @@ fi
         ;;
     cargo)
         run_in_builder '
+if [[ "${QUACK_CONTAINER_RT:-}" == container && "${1:-}" != clean ]]; then
+    source /work/tools/lib/container-runtime.sh
+    quack_ensure_apple_target_headroom debug
+fi
 if command -v mold >/dev/null; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
 elif command -v ld.lld >/dev/null; then

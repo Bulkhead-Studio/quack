@@ -107,8 +107,50 @@ quack_ensure_apple_volume() {
 quack_ensure_apple_cache_volumes() {
     quack_ensure_apple_volume "${QUACK_CARGO_VOL:-quack-cargo}" "${QUACK_CARGO_VOL_SIZE:-4G}"
     quack_ensure_apple_volume "${QUACK_TARGET_VOL:-quack-target}" "${QUACK_TARGET_VOL_SIZE:-16G}"
-    quack_ensure_apple_volume "${QUACK_SCCACHE_VOL:-quack-sccache}" "${QUACK_SCCACHE_VOL_SIZE:-4G}"
+    if [[ "${QUACK_NO_SCCACHE:-1}" != 1 ]]; then
+        quack_ensure_apple_volume "${QUACK_SCCACHE_VOL:-quack-sccache}" "${QUACK_SCCACHE_VOL_SIZE:-4G}"
+    fi
     quack_ensure_apple_volume "${QUACK_WEBRTC_VOL:-quack-webrtc}" "${QUACK_WEBRTC_VOL_SIZE:-512M}"
+}
+
+quack_prune_target_debug() {
+    local all_debug=${1:-false}
+    if [[ "$all_debug" == true ]]; then
+        rm -rf /target/debug
+    else
+        rm -rf /target/debug/build/quack-* /target/debug/build/quack_* \
+            /target/debug/incremental /target/debug/deps/libquack* \
+            /target/debug/deps/quack* /target/debug/quack /target/debug/quackctl
+    fi
+}
+
+quack_ensure_apple_target_headroom() {
+    local keep_profile=${1:-debug}
+    local min_free_mib=${2:-${QUACK_TARGET_MIN_FREE_MIB:-4096}}
+    case "$keep_profile" in
+        debug|release-canary|release) ;;
+        *) keep_profile=debug ;;
+    esac
+    if [[ ! "$min_free_mib" =~ ^[0-9]+$ ]]; then
+        min_free_mib=4096
+    fi
+    local min_kib=$(( min_free_mib * 1024 ))
+    local avail_kib
+    avail_kib=$(df -Pk /target 2>/dev/null | awk 'NR==2 {print $4}')
+    if [[ -n "${avail_kib:-}" ]] && (( avail_kib < min_kib )); then
+        printf 'Pruning stale workspace debug artifacts on /target (%s MiB free < %s MiB)...\n' "$(( avail_kib / 1024 ))" "$min_free_mib"
+        quack_prune_target_debug false
+        avail_kib=$(df -Pk /target 2>/dev/null | awk 'NR==2 {print $4}')
+        if [[ "$keep_profile" != "debug" && -n "${avail_kib:-}" ]] && (( avail_kib < 3145728 )); then
+            printf 'Pruning /target/debug (%s MiB free < 3072 MiB)...\n' "$(( avail_kib / 1024 ))"
+            quack_prune_target_debug true
+            avail_kib=$(df -Pk /target 2>/dev/null | awk 'NR==2 {print $4}')
+        fi
+        if [[ "$keep_profile" == "release" && -n "${avail_kib:-}" ]] && (( avail_kib < 2097152 )); then
+            printf 'Pruning /target/release-canary (%s MiB free < 2048 MiB)...\n' "$(( avail_kib / 1024 ))"
+            rm -rf /target/release-canary
+        fi
+    fi
 }
 
 quack_container_image_exists() {

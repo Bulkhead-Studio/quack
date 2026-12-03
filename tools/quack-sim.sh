@@ -24,10 +24,12 @@ SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}
 if [[ "$CONTAINER_RT" == "container" ]]; then
     BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+    NO_SCCACHE=${QUACK_NO_SCCACHE:-1}
 else
     BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
+    NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
 fi
-NO_SCCACHE=${QUACK_NO_SCCACHE:-0}
+export QUACK_NO_SCCACHE="$NO_SCCACHE"
 
 usage() {
     cat <<'EOF'
@@ -142,10 +144,12 @@ build_sim() {
             -v "$PWD:/work:ro"
             -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
             -v "${QUACK_TARGET_VOL:-quack-target}:/target"
-            -v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache"
             -v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache"
             -v "$BIN_CACHE:/host-bin"
         )
+        if [[ "$NO_SCCACHE" != 1 ]]; then
+            rt_args+=(-v "${QUACK_SCCACHE_VOL:-quack-sccache}:/sccache")
+        fi
         extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
     else
         mkdir -p "$CARGO_CACHE" "$TARGET_CACHE" "$SCCACHE_CACHE" "$WEBRTC_CACHE"
@@ -169,12 +173,17 @@ build_sim() {
         -e SCCACHE_DIR=/sccache \
         -e "CARGO_BUILD_JOBS=$BUILD_JOBS" \
         -e "QUACK_NO_SCCACHE=$NO_SCCACHE" \
+        -e "QUACK_CONTAINER_RT=$CONTAINER_RT" \
         -e "QUACK_SIM_PROFILE=$SIM_PROFILE" \
         -e "QUACK_BOARD_RUSTFLAGS=$board_rustflags" \
         -e "OWNER=$(id -u):$(id -g)" \
         ${extra_env[@]+"${extra_env[@]}"} \
         "$BUILDER_IMAGE" bash -se <<'BUILDER'
 set -euo pipefail
+if [[ "${QUACK_CONTAINER_RT:-}" == container ]]; then
+    source /work/tools/lib/container-runtime.sh
+    quack_ensure_apple_target_headroom "${QUACK_SIM_PROFILE:-release-canary}"
+fi
 wap_lib="/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1"
 if [[ ! -f "$wap_lib" ]]; then
     WEBRTC_WORK_DIR=/webrtc-cache/work WEBRTC_PREFIX=/webrtc-cache/prefix \
