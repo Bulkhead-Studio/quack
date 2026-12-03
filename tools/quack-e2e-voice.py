@@ -105,6 +105,22 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 settled=True,
                 timeout_ms=4000,
             )
+            deadline_play = time.monotonic() + 0.7
+            while time.monotonic() < deadline_play:
+                if client.call("qa.snapshot").get("sound_playing"):
+                    break
+                time.sleep(0.04)
+            client.call(
+                "qa.wait_for",
+                sounds_fullbleed=True,
+                sounds_image_ready=True,
+                sound_playing=False,
+                state="home",
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=4000,
+            )
+            time.sleep(0.06)
             fullbleed = True
         try:
             before_img, _ = capture_image() if fullbleed else (None, None)
@@ -124,8 +140,15 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 box_shifted = (100, 168 + shift, size[0] - 100, 260 + shift)
                 shifted_diff = mean_band_diff(before_img, box_before, after_img, box_shifted)
                 stationary_diff = mean_band_diff(before_img, box_before, after_img, box_before)
-                push_ok = shifted_diff <= 8.0 and (stationary_diff <= 2.0 or shifted_diff < stationary_diff * 0.6)
-                shift_detail = f" shift={shift}px shifted_diff={shifted_diff:.2f} stationary_diff={stationary_diff:.2f}"
+                push_ok = (
+                    bool(after_snap.get("sounds_fullbleed"))
+                    and shifted_diff <= 8.0
+                    and (stationary_diff <= 2.0 or shifted_diff < stationary_diff * 0.6)
+                )
+                shift_detail = (
+                    f" active={after_snap.get('sounds_fullbleed')} shift={shift}px "
+                    f"shifted_diff={shifted_diff:.2f} stationary_diff={stationary_diff:.2f}"
+                )
             grab(f"09-voice-topbar-sounds-{orientation}", annotate=False, expected_size=size)
             check(
                 f"09-voice-topbar-sounds-{orientation}",
