@@ -3118,7 +3118,7 @@ def run_workflows(
                         try:
                             client.call("qa.act", action="tap", dispatch=dispatch, ref=confirm_btn["ref"],
                                         settle_ms=100, timeout=4.0)
-                        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
+                        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException, RuntimeError):
                             pass
                         deadline = time.monotonic() + 15.0
                         restarted = False
@@ -3388,7 +3388,7 @@ def run_workflows(
                                                     if pause_btn is not None:
                                                         break
                                                     time.sleep(0.08)
-                                                if pause_btn is not None and pause_btn["bounds"][1] >= m_size[1]:
+                                                if pause_btn is None or pause_btn["bounds"][1] >= m_size[1]:
                                                     client.call("qa.act", action="tap", dispatch=dispatch,
                                                                 x=m_size[0] // 2, y=m_size[1] // 2, settle_ms=260)
                                                     pause_btn = find_mirror_el("Pause video", "Button")

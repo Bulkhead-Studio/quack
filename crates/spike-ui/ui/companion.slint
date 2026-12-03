@@ -353,7 +353,20 @@ export component CompanionWindow inherits Window {
     }
     changed norm-page => {
         let was-back-drag = root.back-dragging;
-        root.reset-gestures();
+        if (root.back-dismiss-page != "" && root.norm-page == "home") {
+            root.home-body-dragging = false;
+            home-view.lp-armed = false;
+            root.control-edge-pressed = false;
+            root.control-dragging = false;
+            root.control-bg-dragging = false;
+            root.control-handle-pressed = false;
+            root.control-max-dy = 0px;
+            root.control-close-max-dy = 0px;
+            root.control-drag-y = -control.height;
+            root.control-open-notified = false;
+        } else {
+            root.reset-gestures();
+        }
         if (!root.is-night && !root.still && !was-back-drag) {
             root.page-snapping = true;
             root.page-settle = 0.0;
@@ -1284,10 +1297,22 @@ export component CompanionWindow inherits Window {
         && !root.restart-confirmation-open && !root.ask-shown && !root.ask-done;
 
     property <bool> back-dragging: false;
+    property <bool> back-snapping: true;
+    property <string> back-dismiss-page: "";
     property <length> back-drag-x: 0px;
     animate back-drag-x {
-        duration: (root.back-dragging || root.is-night || root.still) ? 0ms : 220ms;
+        duration: (root.back-dragging || root.back-snapping || root.is-night || root.still) ? 0ms : 180ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    back-dismiss-timer := Timer {
+        interval: 195ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.back-dismiss-page = "";
+            root.back-snapping = true;
+            root.back-drag-x = 0px;
+        }
     }
 
     out property <bool> control-dragging: false;
@@ -1440,6 +1465,9 @@ export component CompanionWindow inherits Window {
     }
 
     function reset-gestures() {
+        back-dismiss-timer.running = false;
+        root.back-dismiss-page = "";
+        root.back-snapping = true;
         root.back-dragging = false;
         root.back-drag-x = 0px;
         root.home-body-dragging = false;
@@ -2272,14 +2300,15 @@ export component CompanionWindow inherits Window {
     // ---- Creative Apps Launcher (opaque zero-flash layer, live edge-swipe tracking).
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "apps";
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "apps";
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackAppsLauncher {
             ha-configured: root.ha-configured;
@@ -2330,15 +2359,16 @@ export component CompanionWindow inherits Window {
     // ---- Quack Voices Grid Library (pure #000000, character NEVER shown, 60 fps glide transition).
     sounds-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "sounds-library";
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "sounds-library";
         property <length> scroll-y: 0px;
-        x: self.active ? root.back-drag-x : 0px;
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if sounds-library-page.active || sounds-library-page.visible: QuackSoundsLibrary {
             width: parent.width;
@@ -2366,14 +2396,15 @@ export component CompanionWindow inherits Window {
     // ---- v0 Home App (pure #000000, character stage OFF, 60 fps horizontal glide-in).
     mint-home-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "home-app";
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "home-app";
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackMintHomeApp {
             mount-device-tiles: mint-home-page.active || mint-home-page.visible;
@@ -2408,14 +2439,15 @@ export component CompanionWindow inherits Window {
     // ---- v0 YouTube App (browse grid + QR pairing + lean playback shell, 60 fps transition).
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "youtube";
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "youtube";
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         QuackYouTubeApp {
             dial-name: root.youtube-dial-name;
@@ -2465,14 +2497,15 @@ export component CompanionWindow inherits Window {
     // ---- v0 AirPlay / Music App (large hero cover + 60 fps synced lyrics + smooth transition).
     airplay-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "airplay";
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "airplay";
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if airplay-page.active || airplay-page.visible: QuackAirPlayApp {
             width: parent.width;
@@ -2520,14 +2553,15 @@ export component CompanionWindow inherits Window {
     // ---- v0 Quack Settings Page (pure #000000 two-column Mint settings + Clock Face Gallery + Undo).
     quack-settings-page := Rectangle {
         property <bool> active: root.desk && (root.norm-page == "quack-settings" || root.norm-page == "settings");
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && (root.back-dismiss-page == "quack-settings" || root.back-dismiss-page == "settings");
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if quack-settings-page.active || quack-settings-page.visible: QuackSettingsPage {
             width: parent.width;
@@ -2614,14 +2648,15 @@ export component CompanionWindow inherits Window {
     // ---- Pluggable Multilingual Wake Words Page (up to 4 active concurrently + Record New).
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "wake-words";
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "wake-words";
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         wake-words-view := QuackWakeWordsPage {
             width: parent.width;
@@ -2647,14 +2682,15 @@ export component CompanionWindow inherits Window {
     // ---- Project Quack Play Library (pure #000000, character stage OFF, 60 fps transition).
     play-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "play";
-        x: self.active ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.back-dismiss-page == "play";
+        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        transform-scale: self.active ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
-        visible: self.active;
-        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging) ? 0ms : 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
+        visible: self.active || self.dismissing;
+        animate transform-scale { duration: (root.is-night || root.still || root.back-dragging || root.back-snapping) ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
         if play-library-page.active || play-library-page.visible: QuackPlayLibrary {
             width: parent.width;
@@ -4449,13 +4485,16 @@ export component CompanionWindow inherits Window {
             width: min(parent.width - 32px, root.mirror-session == "" ? 360px : 540px);
             height: root.mirror-session == "" ? 52px : 148px;
             property <length> vband: (parent.height - root.mirror-h) / 2;
-            y: !root.mirror-chrome && !overlay-transport.scrubbing ? parent.height + 8px
-                : self.vband >= self.height + 8px ? parent.height - self.vband + (self.vband - self.height) / 2
+            property <length> base-y: self.vband >= self.height + 8px
+                ? parent.height - self.vband + (self.vband - self.height) / 2
                 : parent.height - 16px - self.height;
-            animate y {
+            property <length> chrome-slide: !root.mirror-chrome && !overlay-transport.scrubbing
+                ? (parent.height + 8px - self.base-y) : 0px;
+            animate chrome-slide {
                 duration: 180ms;
                 easing: ease-out;
             }
+            y: self.base-y + self.chrome-slide;
             background: #101116db;
             border-width: 1px;
             border-color: #efe9df1c;
@@ -5609,6 +5648,9 @@ export component CompanionWindow inherits Window {
         height: root.height - self.y - 52px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
+                back-dismiss-timer.running = false;
+                root.back-dismiss-page = "";
+                root.back-snapping = true;
                 root.back-dragging = false;
                 root.back-drag-x = 0px;
                 self.moved-away = false;
@@ -5629,16 +5671,42 @@ export component CompanionWindow inherits Window {
                 let stationary = !self.moved-away && abs(self.mouse-x - self.pressed-x) <= 12px
                     && abs(self.mouse-y - self.pressed-y) <= 12px;
                 if (ev.kind == PointerEventKind.up && commit) {
+                    let outgoing = root.norm-page;
+                    let slide-out = root.back-dragging && self.preview-clock && !root.is-night && !root.still;
+                    if (slide-out) {
+                        root.back-dismiss-page = outgoing;
+                    }
                     root.move-shell(direction);
-                } else if (ev.kind == PointerEventKind.up && stationary) {
-                    if (root.norm-page == "home" && !root.has-back-overlay && root.sounds-title == "") {
-                        root.reveal-clock-controls();
-                    } else if (direction == -1 && self.pressed-y + self.y < 88px) {
-                        root.move-shell(-1);
+                    if (slide-out && root.norm-page == "home") {
+                        root.back-snapping = false;
+                        root.back-dragging = false;
+                        root.back-drag-x = root.width;
+                        back-dismiss-timer.running = false;
+                        back-dismiss-timer.running = true;
+                    } else {
+                        root.back-dismiss-page = "";
+                        root.back-snapping = true;
+                        root.back-dragging = false;
+                        root.back-drag-x = 0px;
+                    }
+                } else {
+                    if (ev.kind == PointerEventKind.up && stationary) {
+                        if (root.norm-page == "home" && !root.has-back-overlay && root.sounds-title == "") {
+                            root.reveal-clock-controls();
+                        } else if (direction == -1 && self.pressed-y + self.y < 88px) {
+                            root.move-shell(-1);
+                        }
+                    }
+                    if (root.back-dragging) {
+                        root.back-snapping = false;
+                        root.back-dragging = false;
+                        root.back-drag-x = 0px;
+                    } else {
+                        root.back-snapping = true;
+                        root.back-dragging = false;
+                        root.back-drag-x = 0px;
                     }
                 }
-                root.back-dragging = false;
-                root.back-drag-x = 0px;
             }
         }
         moved => {
