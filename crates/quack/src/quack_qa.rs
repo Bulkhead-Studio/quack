@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 static MIRROR_FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
+static YOUTUBE_FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
 
 pub fn reset_mirror_frames() {
     MIRROR_FRAMES_DRAWN.store(0, Ordering::Release);
@@ -24,6 +25,18 @@ pub fn inc_mirror_frames() {
 
 pub fn mirror_frames_count() -> u64 {
     MIRROR_FRAMES_DRAWN.load(Ordering::Acquire)
+}
+
+pub fn reset_youtube_frames() {
+    YOUTUBE_FRAMES_DRAWN.store(0, Ordering::Release);
+}
+
+pub fn inc_youtube_frames() {
+    YOUTUBE_FRAMES_DRAWN.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn youtube_frames_count() -> u64 {
+    YOUTUBE_FRAMES_DRAWN.load(Ordering::Acquire)
 }
 
 use quack_agent::state::{HomeAdapter, HomeEntity, SoundPackEntry};

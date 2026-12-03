@@ -215,7 +215,6 @@ fn caps_range(caps: &str) -> Option<YuvRange> {
     }
 }
 
-#[cfg(feature = "qa")]
 fn packed_nv12_caps(caps: &str) -> Option<(u32, u32)> {
     let mut fields = caps.trim_end_matches('\0').split(',').map(str::trim);
     if fields.next()? != "video/x-raw" {
@@ -237,11 +236,10 @@ fn packed_nv12_caps(caps: &str) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
-#[cfg(feature = "qa")]
 fn packed_nv12_layout(payload: &[u8], (width, height): (u32, u32)) -> Option<Layout> {
     // GStreamer may omit GstVideoMeta for default-layout shared memory. Accept a
     // single segment of exactly the negotiated NV12 size. DMA-BUF always needs meta.
-    if payload.len() != 72 || payload[52..56] != [0, 1, 0, 0] {
+    if payload.len() < 72 || payload[52] != 0 || payload[53] != 1 {
         return None;
     }
     let size = u64::from_le_bytes(payload[56..64].try_into().ok()?);
@@ -290,7 +288,6 @@ pub struct Mirror {
     aspect: Option<f32>,
     range_override: Option<YuvRange>,
     caps_range: Option<YuvRange>,
-    #[cfg(feature = "qa")]
     packed_nv12: Option<(u32, u32)>,
 }
 
@@ -329,7 +326,6 @@ impl Mirror {
             aspect: None,
             range_override: None,
             caps_range: None,
-            #[cfg(feature = "qa")]
             packed_nv12: None,
         }
     }
@@ -431,10 +427,7 @@ impl Mirror {
                     CMD_CAPS => {
                         let caps = String::from_utf8_lossy(&m.payload);
                         self.caps_range = caps_range(&caps);
-                        #[cfg(feature = "qa")]
-                        {
-                            self.packed_nv12 = packed_nv12_caps(&caps);
-                        }
+                        self.packed_nv12 = packed_nv12_caps(&caps);
                         log::info!(event = "mirror", caps = caps.trim_end_matches('\0'); "mirroring: caps");
                     }
                     CMD_EOS => log::info!("mirroring: end of stream"),
@@ -455,10 +448,7 @@ impl Mirror {
     }
 
     fn frame_layout(&self, payload: &[u8]) -> Option<Layout> {
-        let layout = parse_new_buffer(payload);
-        #[cfg(feature = "qa")]
-        let layout = layout.or_else(|| packed_nv12_layout(payload, self.packed_nv12?));
-        layout
+        parse_new_buffer(payload).or_else(|| packed_nv12_layout(payload, self.packed_nv12?))
     }
 
     fn draw(&mut self, l: &Layout, fds: &[OwnedFd], vw: u32, vh: u32) -> Option<slint::Image> {
@@ -539,10 +529,7 @@ impl Mirror {
         self.caps_range = None;
         self.last_frame_at = None;
         self.paused = false;
-        #[cfg(feature = "qa")]
-        {
-            self.packed_nv12 = None;
-        }
+        self.packed_nv12 = None;
         if self.sock.take().is_some() {
             let secs = self.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
             log::info!(event = "mirror", state = "closed", frames = self.frames; "mirroring: video socket closed ({why}), {} frames in {secs:.0} s", self.frames);
@@ -1215,7 +1202,6 @@ mod cpu {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "qa")]
     #[test]
     fn accepts_only_default_layout_shared_memory_without_video_meta() {
         let caps = "video/x-raw, format=(string)NV12, width=(int)641, height=(int)359";
@@ -1226,6 +1212,12 @@ mod tests {
         payload[56..64].copy_from_slice(&(luma * 3 / 2).to_le_bytes());
         let layout = packed_nv12_layout(&payload, dimensions).unwrap();
         assert_eq!(layout.planes, [(0, 644), (luma, 644)]);
+        // Also accept shared-memory buffers carrying trailing non-video metadata.
+        let mut with_meta = Vec::from(payload);
+        with_meta[54] = 1;
+        with_meta.extend_from_slice(&[0u8; 16]);
+        let layout_with_meta = packed_nv12_layout(&with_meta, dimensions).unwrap();
+        assert_eq!(layout_with_meta.planes, [(0, 644), (luma, 644)]);
         payload[52] = MEMORY_DMABUF;
         assert!(packed_nv12_layout(&payload, dimensions).is_none());
         payload[52] = 0;

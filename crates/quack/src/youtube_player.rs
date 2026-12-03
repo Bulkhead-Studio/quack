@@ -766,19 +766,26 @@ impl UiYouTubeVideo {
     }
 
     /// Poll next decoded video frame while YouTube video is active/visible; tears down `Mirror` when inactive.
-    pub fn poll_frame(&mut self, active: bool) -> Option<(slint::Image, u32, u32)> {
+    pub fn poll_frame(&mut self, active: bool, paused: bool) -> Option<(slint::Image, u32, u32)> {
         if !active {
             if self.mirror.is_some() {
                 self.mirror = None;
             }
             self.last_frame = None;
+            #[cfg(feature = "qa")]
+            crate::quack_qa::reset_youtube_frames();
             return None;
         }
         if self.mirror.is_none() && self.video_sock.exists() {
+            #[cfg(feature = "qa")]
+            crate::quack_qa::reset_youtube_frames();
             self.mirror = Some(Mirror::new(self.video_sock.clone()));
         }
         if let Some(ref mut mirror) = self.mirror {
+            mirror.set_paused(paused);
             if let Some(frame) = mirror.poll() {
+                #[cfg(feature = "qa")]
+                crate::quack_qa::inc_youtube_frames();
                 self.last_frame = Some(frame.clone());
                 return Some(frame);
             }

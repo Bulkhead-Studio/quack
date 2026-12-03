@@ -230,6 +230,17 @@ static gint64 json_extract_i64(const char *json, const char *key, gint64 def_val
     return (gint64)v;
 }
 
+static GstPadProbeReturn unixfdsink_allocation_probe(
+    GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
+    (void)pad;
+    (void)user_data;
+    GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
+    if (query && GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION) {
+        gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
 static GstPadProbeReturn on_video_sink_pad_probe(
     GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
     PlayerApp *app = (PlayerApp *)user_data;
@@ -450,6 +461,12 @@ static GstElement *build_video_sink_bin(PlayerApp *app) {
 
     GstPad *sink_pad = gst_element_get_static_pad(sink, "sink");
     if (sink_pad) {
+        gst_pad_add_probe(
+            sink_pad,
+            GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
+            unixfdsink_allocation_probe,
+            NULL,
+            NULL);
         gst_pad_add_probe(
             sink_pad,
             GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,

@@ -945,7 +945,10 @@ impl QuackUiDriver {
             let frame = st
                 .video
                 .get_or_insert_with(|| crate::youtube_player::UiYouTubeVideo::new(video_sock))
-                .poll_frame(crate::youtube_player::is_visible());
+                .poll_frame(
+                    crate::youtube_player::is_visible(),
+                    pb.status == YouTubeStatus::Paused,
+                );
             let results = youtube.last_results();
             let category = youtube.browse_category();
             let sig = (

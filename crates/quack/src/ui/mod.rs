@@ -1250,6 +1250,7 @@ macro_rules! impl_screen {
                     obj.insert("viewport_height".into(), serde_json::json!(sz.height));
                     obj.insert("mirror_active".into(), serde_json::json!(self.get_page().as_str() == "mirror"));
                     obj.insert("mirror_frames".into(), serde_json::json!(crate::quack_qa::mirror_frames_count()));
+                    obj.insert("youtube_frames".into(), serde_json::json!(crate::quack_qa::youtube_frames_count()));
                     obj.insert("family_sprites".into(), serde_json::Value::Array(family_sprites));
                     obj.insert("home_tiles".into(), serde_json::Value::Array(home_tiles));
                     obj.insert("cameras_available".into(), serde_json::json!(self.get_cameras_available()));
