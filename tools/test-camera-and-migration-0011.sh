@@ -40,6 +40,7 @@ assert_not_contains() {
 # ---- 0. Zero CRLF check on owned scripts/units ---------------------------------
 for f in \
   "$REPO_ROOT/os/migrations/0011-sync-quack-firewall-and-units.sh" \
+  "$REPO_ROOT/os/migrations/0012-ensure-quack-web-wants.sh" \
   "$REPO_ROOT/packaging/quack-camera-publisher" \
   "$REPO_ROOT/packaging/quack-camera-publisher.service" \
   "$REPO_ROOT/packaging/quack-camera-demand" \
@@ -341,4 +342,41 @@ assert_contains "$log_out" "start quack-camera-publisher.service" "first reader 
 assert_contains "$log_out" "stop --no-block quack-camera-publisher.service" "last reader stops publisher"
 
 echo "PASS: quack-camera-demand start/restart/stop transitions"
+
+# ---- 4. Migration 0012 offline replay & idempotency ----------------------------
+ROOT12="$TMP_DIR/root-0012"
+mkdir -p "$ROOT12/etc/systemd/system" "$ROOT12/etc/quack" "$ROOT12/opt/quack"
+cp "$REPO_ROOT/packaging/quack-web.service" "$ROOT12/etc/systemd/system/quack-web.service"
+echo '#!/bin/sh' > "$ROOT12/opt/quack/quack-web"
+chmod 0755 "$ROOT12/opt/quack/quack-web"
+ln -s quack-web.service "$ROOT12/etc/systemd/system/home-companion-web.service"
+cat > "$ROOT12/etc/quack/quack.toml" <<'EOF'
+[web]
+enabled = true
+EOF
+
+QUACK_TARGET_ROOT="$ROOT12" bash -euo pipefail "$REPO_ROOT/os/migrations/0012-ensure-quack-web-wants.sh"
+WANTS12="$ROOT12/etc/systemd/system/quack.service.wants/quack-web.service"
+[ -L "$WANTS12" ] || fail "0012 did not create quack.service.wants/quack-web.service symlink"
+[ "$(readlink "$WANTS12")" = "/etc/systemd/system/quack-web.service" ] \
+  || fail "0012 symlink target mismatch: $(readlink "$WANTS12")"
+
+ino_wants12="$(stat -c '%i' "$WANTS12")"
+QUACK_TARGET_ROOT="$ROOT12" bash -euo pipefail "$REPO_ROOT/os/migrations/0012-ensure-quack-web-wants.sh"
+[ "$(stat -c '%i' "$WANTS12")" = "$ino_wants12" ] || fail "0012 rewrote wants symlink on 2nd run"
+
+# Disabled web config must not create wants link when absent
+ROOT12_OFF="$TMP_DIR/root-0012-off"
+mkdir -p "$ROOT12_OFF/etc/systemd/system" "$ROOT12_OFF/etc/quack" "$ROOT12_OFF/opt/quack"
+cp "$REPO_ROOT/packaging/quack-web.service" "$ROOT12_OFF/etc/systemd/system/quack-web.service"
+echo '#!/bin/sh' > "$ROOT12_OFF/opt/quack/quack-web"
+cat > "$ROOT12_OFF/etc/quack/quack.toml" <<'EOF'
+[web]
+enabled = false
+EOF
+QUACK_TARGET_ROOT="$ROOT12_OFF" bash -euo pipefail "$REPO_ROOT/os/migrations/0012-ensure-quack-web-wants.sh"
+[ ! -e "$ROOT12_OFF/etc/systemd/system/quack.service.wants/quack-web.service" ] \
+  || fail "0012 created wants symlink even though [web] enabled = false"
+
+echo "PASS: migration 0012 offline replay + idempotency"
 echo "ALL LANE E OFFLINE CAMERA & MIGRATION 0011 CHECKS PASSED"

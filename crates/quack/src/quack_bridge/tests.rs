@@ -2457,7 +2457,7 @@ mod voice_canvas_tests {
 
         // With `preserve_resume: true` -> `preserve_idle = true`, resume token is preserved!
         assert!(!should_clear_resume_token_on_exit(
-            true, false, false, false, true, true
+            true, false, false, false, true, true, false
         ));
         assert_eq!(
             live_voice_trace_status(false, true, true, false, true),
@@ -2466,22 +2466,25 @@ mod voice_canvas_tests {
 
         // Normal `conversation.end` (goodbye, `preserve_idle = false`) clears resume token.
         assert!(should_clear_resume_token_on_exit(
-            true, false, false, false, false, true
+            true, false, false, false, false, true, false
         ));
         assert_eq!(
             live_voice_trace_status(false, false, false, false, true),
             "ok"
         );
 
-        // Errors, recognition isolation, or memory socket ALWAYS clear resume token.
+        // Errors, recognition isolation, wedged resumed turns, or memory socket ALWAYS clear resume token.
         assert!(should_clear_resume_token_on_exit(
-            false, false, false, false, true, true
+            false, false, false, false, true, true, false
         ));
         assert!(should_clear_resume_token_on_exit(
-            true, true, false, false, true, true
+            true, true, false, false, true, true, false
         ));
         assert!(should_clear_resume_token_on_exit(
-            true, false, true, false, true, true
+            true, false, true, false, true, true, false
+        ));
+        assert!(should_clear_resume_token_on_exit(
+            true, false, false, false, true, false, true
         ));
     }
 

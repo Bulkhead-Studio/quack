@@ -251,12 +251,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("weather")
-            .with_description("Local or city weather.")
+            .with_description("Home or city weather; omit location for here.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "show", "set_location"] },
-                    "location": { "type": "string", "description": "City/place, or 'auto'." }
+                    "location": { "type": "string", "description": "City name (omit for here)." }
                 }
             })),
     );

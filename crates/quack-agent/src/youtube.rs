@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -833,6 +833,7 @@ impl Default for YouTubePlaybackState {
 pub struct YouTubeService {
     provider: Arc<dyn YouTubeCatalogProvider>,
     viewer_backend: YouTubeViewerBackend,
+    viewer_ready: AtomicBool,
     playback: Mutex<YouTubePlaybackState>,
     launch_revision: AtomicU64,
     stop_revision: AtomicU64,
@@ -873,6 +874,7 @@ impl YouTubeService {
         Ok(Self {
             provider,
             viewer_backend,
+            viewer_ready: AtomicBool::new(true),
             playback: Mutex::new(initial_pb),
             launch_revision: AtomicU64::new(0),
             stop_revision: AtomicU64::new(0),
@@ -1127,6 +1129,16 @@ impl YouTubeService {
         Ok((status, v))
     }
 
+    /// Update whether the local WPE YouTube TV viewer helper (`quack-web`) is connected.
+    pub fn set_viewer_ready(&self, ready: bool) {
+        self.viewer_ready.store(ready, Ordering::Release);
+    }
+
+    /// True when the local WPE YouTube TV viewer helper is ready (defaults `true` offline/headless).
+    pub fn viewer_ready(&self) -> bool {
+        self.viewer_ready.load(Ordering::Acquire)
+    }
+
     /// Search videos and cache results for subsequent playback by `video_id`.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
         let results = self.provider.search(query, limit.clamp(1, 20)).await?;
@@ -1144,6 +1156,12 @@ impl YouTubeService {
         video_id: Option<&str>,
         query: Option<&str>,
     ) -> Result<YouTubePlaybackState, String> {
+        if self.viewer_backend == YouTubeViewerBackend::WpeTv && !self.viewer_ready() {
+            return Err(
+                "YouTube viewer helper (quack-web) is offline; cannot start playback right now."
+                    .into(),
+            );
+        }
         let video = if let Some(vid) = video_id.map(str::trim).filter(|s| !s.is_empty()) {
             if !is_valid_youtube_video_id(vid) {
                 return Err(format!("invalid YouTube video_id '{vid}'"));
@@ -1694,5 +1712,27 @@ mod tests {
         let mut out = Vec::new();
         collect_innertube_videos_depth(&nested, 5, 0, &mut seen, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wpe_tv_play_fails_truthfully_when_viewer_helper_offline() {
+        let yt = YouTubeService::with_fixture();
+        assert!(yt.viewer_ready());
+        yt.set_viewer_ready(false);
+        let err = yt
+            .play(None, Some("lullaby"))
+            .await
+            .expect_err("offline WpeTv viewer helper must reject youtube.play");
+        assert!(
+            err.contains("quack-web") && err.contains("offline"),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(yt.launch_revision(), 0);
+
+        yt.set_viewer_ready(true);
+        let ok = yt.play(None, Some("lullaby")).await.unwrap();
+        assert_eq!(ok.status, YouTubeStatus::Playing);
+        assert_eq!(yt.launch_revision(), 1);
     }
 }

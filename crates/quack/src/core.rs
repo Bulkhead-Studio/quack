@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender as ChanSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -348,6 +348,8 @@ pub struct MicControl {
         std::sync::Mutex<Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)>>,
     /// Optional `"Snooze"` quick-phrase manager handed off to the wake thread.
     snooze_manager: std::sync::Mutex<Option<wakeword::WakeManager>>,
+    /// Latest ambient noise floor (dBFS bits; 0 = unset) measured by the wake-thread neural VAD.
+    ambient_noise_floor_bits: AtomicU32,
 }
 
 impl std::fmt::Debug for MicControl {
@@ -477,6 +479,18 @@ impl MicControl {
         &self,
     ) -> Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)> {
         self.wake_slots.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn set_ambient_noise_floor_dbfs(&self, floor_dbfs: f32) {
+        if floor_dbfs.is_finite() {
+            self.ambient_noise_floor_bits
+                .store(floor_dbfs.to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn ambient_noise_floor_dbfs(&self) -> Option<f32> {
+        let bits = self.ambient_noise_floor_bits.load(Ordering::Acquire);
+        (bits != 0).then(|| f32::from_bits(bits))
     }
 }
 
@@ -791,6 +805,8 @@ pub struct Core {
     airplay_on: bool,
     now_playing: Option<crate::airplay::NowPlaying>,
     external_media_playing: bool,
+    /// When AirPlay / Music / YouTube playback began, used to hold local `"Stop"` off while AEC3 converges.
+    external_media_started_at: Option<Instant>,
     /// "Non disturbare" until then (seconds since the epoch): no card, reminder or announcement
     /// sounds, no final ticks; timers and alarms still ring.
     dnd_until: Option<u64>,
@@ -830,6 +846,9 @@ pub struct Core {
 }
 
 const PAUSED_LISTENING_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Onset grace window before arming offline `"Stop"` during AirPlay/Music/YouTube so AEC3 settles
+/// on speaker startup transients without false-dropping the media session.
+const EXTERNAL_MEDIA_STOP_GRACE: Duration = Duration::from_millis(1_500);
 
 fn relative_volume(percent: u8, steps: i8) -> u8 {
     let boundary = if steps < 0 {
@@ -899,6 +918,7 @@ impl Core {
             airplay_on: true,
             now_playing: None,
             external_media_playing: false,
+            external_media_started_at: None,
             dnd_until: None,
             focus_mode: Default::default(),
             qa_saved_speaker_mute: None,
@@ -1284,7 +1304,28 @@ impl Core {
         self.ui(UiCommand::View(p));
     }
 
-    fn sync_mic_guards(&self) {
+    fn reset_vad_for_listening(&mut self) {
+        self.vad.reset();
+        if let Some(floor_dbfs) = self.d.mic.ambient_noise_floor_dbfs() {
+            self.vad.seed_noise_floor_dbfs(floor_dbfs);
+        }
+    }
+
+    fn refresh_external_media_grace(&mut self) {
+        if self.external_media_playing() {
+            self.external_media_started_at.get_or_insert_with(Instant::now);
+        } else {
+            self.external_media_started_at = None;
+        }
+    }
+
+    fn external_media_stop_past_grace(&self) -> bool {
+        self.external_media_started_at
+            .is_some_and(|started_at| started_at.elapsed() >= EXTERNAL_MEDIA_STOP_GRACE)
+    }
+
+    fn sync_mic_guards(&mut self) {
+        self.refresh_external_media_grace();
         self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
         self.d.mic.set_snooze_listening(self.snooze_wanted(self.phase));
         let arm_media_barge_in = !self.mic_muted
@@ -1397,7 +1438,7 @@ impl Core {
                 self.mic_pause_started_at = None;
                 self.duplex
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
-                self.vad.reset();
+                self.reset_vad_for_listening();
                 self.listening_gate.reset();
                 self.followup_preroll.clear();
                 self.set_mic_stream();
@@ -1456,6 +1497,7 @@ impl Core {
             && !self.mic_switch_off
             && !p.in_conversation()
             && self.external_media_playing()
+            && self.external_media_stop_past_grace()
     }
 
     /// The local `"Snooze"` quick-phrase detector runs strictly during `Phase::Ringing`.
@@ -1525,7 +1567,7 @@ impl Core {
             } else {
                 self.sync_mic_guards();
             }
-        } else if self.external_media_playing() {
+        } else if self.external_media_playing() && self.external_media_stop_past_grace() {
             log::info!(
                 event = "media_stopped",
                 by = "stop_word",
@@ -1541,6 +1583,7 @@ impl Core {
             let _ = self.quack.runtime().ctx.youtube.stop();
             self.quack.invoke_touch_media_stop();
             self.external_media_playing = false;
+            self.external_media_started_at = None;
             self.sync_mic_guards();
         }
     }
@@ -1662,7 +1705,7 @@ impl Core {
                     // unpause mic, refresh dead-air/idle deadline, reset silence gate, and
                     // acknowledge quietly without dropping the warm WebSocket session.
                     self.duplex.start_listening_for(Instant::now(), true);
-                    self.vad.reset();
+                    self.reset_vad_for_listening();
                     self.listening_gate.reset();
                     self.followup_preroll.clear();
                     self.set_mic_stream();
@@ -1910,7 +1953,7 @@ impl Core {
                 } else {
                     let has_voice = self.quack_voice.is_some();
                     if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
-                        self.vad.reset();
+                        self.reset_vad_for_listening();
                         self.listening_gate.reset();
                         self.followup_preroll.clear();
                         if has_voice {
@@ -1935,7 +1978,7 @@ impl Core {
                 } else {
                     let has_voice = self.quack_voice.is_some();
                     if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
-                        self.vad.reset();
+                        self.reset_vad_for_listening();
                         self.listening_gate.reset();
                         self.followup_preroll.clear();
                         if has_voice {
@@ -2260,7 +2303,7 @@ impl Core {
     fn resume_quack_listening(&mut self, media_origin: bool) {
         self.mic_pause_started_at = None;
         self.duplex.resume_followup(Instant::now(), media_origin);
-        self.vad.reset();
+        self.reset_vad_for_listening();
         self.listening_gate.reset();
         self.followup_preroll.clear();
         self.set_mic_stream();
@@ -2269,10 +2312,14 @@ impl Core {
     }
 
     /// Quietly end an idle Quack follow-up session while preserving `ResumeToken` for context
-    /// continuity on the next wake.
+    /// continuity on the next wake unless the live session wedged after confirmed speech.
     fn finish_quack_idle(&mut self) {
+        self.finish_quack_idle_with_speech_seen(false);
+    }
+
+    fn finish_quack_idle_with_speech_seen(&mut self, speech_seen: bool) {
         if let Some(handle) = self.quack_voice.take() {
-            handle.finish_idle(&self.quack);
+            handle.finish_idle_with_speech_seen(&self.quack, speech_seen);
         }
         if let Some(sid) = self.duplex.active_sound() {
             self.d.player.stop(sid);
@@ -2713,6 +2760,7 @@ impl Core {
         let now = Instant::now();
         self.ring_due();
         self.refresh_rows(false);
+        self.refresh_external_media_grace();
         if self.d.mic.stop_listening() != self.stop_wanted(self.phase) {
             self.sync_mic_guards();
         }
@@ -2770,24 +2818,27 @@ impl Core {
             }
         }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
-            if self.duplex.is_wake_no_speech_expired(now) {
+            let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
                 log::info!(
                     event = "quack_wake_no_speech_retract";
                     "Quack wake retracted quietly after dead-air timeout (no speech detected)"
                 );
+                false
             } else if self.duplex.is_barge_in_no_speech_expired(now) {
                 log::info!(
                     event = "quack_barge_in_no_speech_retract";
                     "Quack barge-in retracted quietly after false-interruption timeout (no speech detected)"
                 );
+                false
             } else {
                 log::info!(
                     event = "quack_followup_idle_timeout",
                     media_origin = self.duplex.is_media_origin_followup();
                     "Quack multi-turn follow-up timed out quietly"
                 );
-            }
-            self.finish_quack_idle();
+                !self.duplex.is_followup() || self.listening_gate.is_speech_seen()
+            };
+            self.finish_quack_idle_with_speech_seen(speech_seen_without_reply);
         }
         if now.duration_since(self.last_stats) >= self.cfg.stats_every {
             self.stats_line();
@@ -3927,14 +3978,24 @@ mod tests {
         core.handle(CoreEvent::QuackVoiceUserActivity);
         assert_eq!(core.duplex.listen_deadline(), Some(cap));
 
-        // Post-Sound-Pack follow-up (`media_origin = true`) NEVER extends on ambient / local speech.
+        // Post-Sound-Pack follow-up (`media_origin = true`): <260 ms transients do NOT extend,
+        // first >=260 ms speech confirmation grants ONE bounded grace, and subsequent sustained
+        // speech frames NEVER slide the deadline further.
         core.resume_quack_listening(true);
+        core.duplex.set_uplink_unmute_for_test(None);
         assert!(core.duplex.is_media_origin_followup());
+        let active_start = speech_samples
+            .windows(320)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
         let media_now = Instant::now();
         let media_near_expiry = media_now + Duration::from_secs(1);
         core.duplex
             .set_listen_window_for_test(media_now, media_near_expiry);
-        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+        for (i, chunk) in speech_samples[active_start..active_start + 8 * 320]
+            .chunks_exact(320)
+            .enumerate()
+        {
             core.handle(CoreEvent::MicFrame {
                 frame: CaptureFrame {
                     level: audio::Level::of(chunk),
@@ -3947,7 +4008,49 @@ mod tests {
         assert_eq!(
             core.duplex.listen_deadline(),
             Some(media_near_expiry),
-            "post-Sound-Pack follow-up must NEVER extend on local room speech"
+            "post-Sound-Pack follow-up must not extend on <260 ms ambient bursts"
+        );
+        for i in 0..10u64 {
+            let zeros = vec![0i16; 320];
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(&zeros),
+                    samples: zeros.into(),
+                    index: 250 + i,
+                },
+                wake_preroll: false,
+            });
+        }
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 300 + i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        let after_confirm = core.duplex.listen_deadline().unwrap();
+        assert!(
+            after_confirm > media_near_expiry
+                && after_confirm <= media_now + core.duplex.policy().media_max,
+            "confirmed post-Sound-Pack speech should receive one bounded completion grace"
+        );
+        for (i, chunk) in speech_samples.chunks_exact(320).enumerate() {
+            core.handle(CoreEvent::MicFrame {
+                frame: CaptureFrame {
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                    index: 600 + i as u64,
+                },
+                wake_preroll: false,
+            });
+        }
+        assert_eq!(
+            core.duplex.listen_deadline(),
+            Some(after_confirm),
+            "post-Sound-Pack follow-up must NEVER extend past its single confirmation grace"
         );
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
@@ -4102,12 +4205,38 @@ mod tests {
         );
         assert!(!mic2.stop_listening());
 
-        // AirPlay NowPlaying active -> stop_listening true.
+        // AirPlay NowPlaying active -> stop_listening waits for 1.5 s AEC3 onset grace before arming.
         let mut np = crate::airplay::NowPlaying::default();
         np.source = "Phone".into();
         np.title = "Track".into();
         np.set_playing(true);
         core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(np)));
+        assert!(
+            !mic2.stop_listening(),
+            "stop_listening must stay disarmed inside 1.5 s external-media AEC3 onset grace"
+        );
+        core.handle(CoreEvent::StopWord(wakeword::Detection {
+            name: "stop".into(),
+            probability: 0.99,
+            at: Duration::from_millis(400),
+            at_samples: 6_400,
+        }));
+        assert!(
+            core.now_playing.is_some(),
+            "early StopWord inside onset grace must not drop AirPlay session"
+        );
+        core.external_media_started_at =
+            Some(Instant::now() - EXTERNAL_MEDIA_STOP_GRACE - Duration::from_millis(50));
+        core.tick();
+        assert!(
+            mic2.stop_listening(),
+            "stop_listening must arm automatically once 1.5 s onset grace elapses"
+        );
+
+        // Phase::Ringing still arms StopWord immediately (zero external-media grace delay).
+        core.set_phase(Phase::Ringing);
+        assert!(mic2.stop_listening(), "Phase::Ringing must arm stop_listening immediately");
+        core.set_phase(Phase::Home);
         assert!(mic2.stop_listening());
 
         // Muting mic disarms stop_listening immediately.

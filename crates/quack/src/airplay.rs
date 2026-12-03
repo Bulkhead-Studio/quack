@@ -61,9 +61,9 @@ pub enum HlsMode {
     /// Disabled: no `-hls` flag passed to UxPlay.
     #[default]
     Off,
-    /// Enabled with UxPlay's default `-hls` flag.
+    /// Enabled with `-hls 2` (`playbin` v2 + `hlsdemux`, avoiding `playbin3` VP9/MPEG-TS freezes).
     Default,
-    /// Enabled with an explicit numeric mode (`-hls <n>`, e.g. `-hls 2`).
+    /// Enabled with an explicit numeric mode (`-hls <n>`, e.g. `-hls 2` or `-hls 3`).
     Level(u8),
 }
 
@@ -72,7 +72,7 @@ impl HlsMode {
     pub fn args(self) -> Vec<String> {
         match self {
             HlsMode::Off => Vec::new(),
-            HlsMode::Default => vec!["-hls".into()],
+            HlsMode::Default => vec!["-hls".into(), "2".into()],
             HlsMode::Level(n) => vec!["-hls".into(), n.to_string()],
         }
     }
@@ -1936,7 +1936,7 @@ mod tests {
         assert!(is_drop_ack("secret-key\r\n", "secret-key"));
         assert!(!is_drop_ack("wrong-key", "secret-key"));
         assert!(!is_drop_ack("", ""));
-        assert_eq!(a.last().map(String::as_str), Some("-hls"));
+        assert_eq!(a[a.len() - 2..], ["-hls", "2"]);
         assert_eq!(a.iter().filter(|arg| *arg == "-hls").count(), 1);
 
         let hls_off = uxplay_args(
@@ -1945,16 +1945,16 @@ mod tests {
             Path::new("/var/lib/home-companion/airplay"),
             HlsMode::Off,
         );
-        assert_eq!(hls_off, &a[..a.len() - 1]);
+        assert_eq!(hls_off, &a[..a.len() - 2]);
 
-        let hls_two = uxplay_args(
+        let hls_three = uxplay_args(
             "Alfred",
             6010,
             Path::new("/var/lib/home-companion/airplay"),
-            HlsMode::Level(2),
+            HlsMode::Level(3),
         );
-        let hls_pos = hls_two.iter().position(|x| x == "-hls").unwrap();
-        assert_eq!(hls_two.get(hls_pos + 1).map(String::as_str), Some("2"));
+        let hls_pos = hls_three.iter().position(|x| x == "-hls").unwrap();
+        assert_eq!(hls_three.get(hls_pos + 1).map(String::as_str), Some("3"));
     }
 
     #[test]

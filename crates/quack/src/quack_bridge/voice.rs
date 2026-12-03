@@ -31,10 +31,12 @@ pub(crate) fn should_clear_resume_token_on_exit(
     cancelled: bool,
     preserve_idle: bool,
     conversation_ended: bool,
+    clear_wedged_resume: bool,
 ) -> bool {
     !outcome_ok
         || recognition_transport
         || memory_socket_used
+        || clear_wedged_resume
         || (cancelled && !preserve_idle)
         || (conversation_ended && !preserve_idle)
 }
@@ -406,6 +408,7 @@ pub struct LiveVoiceTurnHandle {
     dialogue_tx: std::sync::mpsc::Sender<UiCommand>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) preserve_resume: Arc<AtomicBool>,
+    pub(super) speech_seen_before_idle: Arc<AtomicBool>,
     pub(super) cancel_wake: Arc<tokio::sync::Notify>,
     pub(super) local_barge_in: Arc<AtomicBool>,
     pub(super) barge_in_wake: Arc<tokio::sync::Notify>,
@@ -515,6 +518,18 @@ impl LiveVoiceTurnHandle {
     /// Quietly closes an idle multi-turn session after follow-up timeout while preserving the
     /// latest `ResumeToken` so a follow-up wake retains conversational context.
     pub fn finish_idle(&self, controller: &QuackApplianceController) {
+        self.finish_idle_with_speech_seen(controller, false);
+    }
+
+    /// Quietly closes an idle multi-turn session, recording whether confirmed user speech
+    /// cleared the short dead-air retract timer without producing any model reply.
+    pub fn finish_idle_with_speech_seen(
+        &self,
+        controller: &QuackApplianceController,
+        speech_seen: bool,
+    ) {
+        self.speech_seen_before_idle
+            .store(speech_seen, Ordering::Release);
         self.preserve_resume.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
         self.cancel_memory_capture();
@@ -527,8 +542,9 @@ impl LiveVoiceTurnHandle {
         log::info!(
             event = "quack_voice_idle_closed",
             turn_id = self.turn_id,
+            speech_seen = speech_seen,
             dropped_pcm_frames = self.dropped_pcm_frames();
-            "Project Quack direct voice turn {} closed quietly (resume token preserved)",
+            "Project Quack direct voice turn {} closed quietly (resume token preserved unless wedged)",
             self.turn_id
         );
     }
@@ -662,6 +678,7 @@ impl QuackApplianceController {
             tokio::sync::mpsc::channel::<Vec<u8>>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let preserve_resume = Arc::new(AtomicBool::new(false));
+        let speech_seen_before_idle = Arc::new(AtomicBool::new(false));
         let cancel_wake = Arc::new(tokio::sync::Notify::new());
         let wake_bg = Arc::clone(&cancel_wake);
         let local_barge_in = Arc::new(AtomicBool::new(false));
@@ -697,6 +714,7 @@ impl QuackApplianceController {
         let sound_boundary = Arc::clone(&self.voice_sound_boundary);
         let cancel_bg = Arc::clone(&cancel);
         let preserve_resume_bg = Arc::clone(&preserve_resume);
+        let speech_seen_before_idle_bg = Arc::clone(&speech_seen_before_idle);
         let stream_bg = Arc::clone(&voice_stream);
         let dropped_bg = Arc::clone(&dropped_pcm_frames);
 
@@ -899,6 +917,11 @@ impl QuackApplianceController {
             let mut not_addressed_closed = false;
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
+            let mut turn_was_resumed = timer.trace.resumed;
+            let mut provider_responded_in_turn = false;
+            let mut saw_user_input_transcript = false;
+            let mut spurious_pre_output_interrupt = false;
+            let mut resume_unavailable = false;
 
             let mark_setup_ready = || {
                 if !setup_ready.swap(true, Ordering::AcqRel) {
@@ -1431,6 +1454,7 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::ResumeToken(tok))) => {
                             mark_setup_ready();
+                            resume_unavailable = false;
                             if !recognition_transport
                                 && !memory_socket_used
                                 && !memory_request.used_memory()
@@ -1438,8 +1462,14 @@ impl QuackApplianceController {
                                 runtime.ctx.sessions.set_resume_token(tok);
                             }
                         }
+                        Ok(Some(VoiceEvent::ResumeUnavailable)) => {
+                            mark_setup_ready();
+                            resume_unavailable = true;
+                            runtime.ctx.clear_resume_token();
+                        }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
                             if !delta.trim().is_empty() {
+                                saw_user_input_transcript = true;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
                             }
                             if memory_socket_used && finalized_input {
@@ -1487,6 +1517,9 @@ impl QuackApplianceController {
                             }
                             mark_setup_ready();
                             if let Some(transcript) = transcript {
+                                if !transcript.trim().is_empty() {
+                                    saw_user_input_transcript = true;
+                                }
                                 heard.clear();
                                 append_live_caption(&mut heard, &transcript);
 
@@ -1539,6 +1572,7 @@ impl QuackApplianceController {
                                 }
                                 continue;
                             }
+                            provider_responded_in_turn = true;
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 timer.mark_end_of_speech();
@@ -1586,6 +1620,7 @@ impl QuackApplianceController {
                                 }
                                 continue;
                             }
+                            provider_responded_in_turn = true;
                             if tool_completed_in_turn {
                                 timer.trace.audio_chunks_post_tool =
                                     timer.trace.audio_chunks_post_tool.saturating_add(1);
@@ -1741,14 +1776,17 @@ impl QuackApplianceController {
                                 && !has_sanitized_user_speech(&runtime, &heard);
                             if inactive_canvas_misfire {
                                 suppress_post_tool_noise_output = true;
-                            } else if audio_drain_rx.is_some() || turn_complete_pending {
-                                sound_job = None;
-                                next_input_complete = true;
-                            } else if !thinking_notified && !speaking_notified {
-                                sound_job = None;
-                                thinking_notified = true;
-                                timer.mark_end_of_speech();
-                                let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                            } else {
+                                provider_responded_in_turn = true;
+                                if audio_drain_rx.is_some() || turn_complete_pending {
+                                    sound_job = None;
+                                    next_input_complete = true;
+                                } else if !thinking_notified && !speaking_notified {
+                                    sound_job = None;
+                                    thinking_notified = true;
+                                    timer.mark_end_of_speech();
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                                }
                             }
                             timer.mark_tool_call();
                             // Any subsequent tool call in a compound turn re-enables spoken responses.
@@ -1911,6 +1949,14 @@ impl QuackApplianceController {
                             // Full-duplex server barge-in: abort tools and flush speaker audio in
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
+                            if !provider_responded_in_turn {
+                                spurious_pre_output_interrupt = true;
+                            } else {
+                                turn_was_resumed = true;
+                                provider_responded_in_turn = false;
+                                saw_user_input_transcript = false;
+                                spurious_pre_output_interrupt = false;
+                            }
                             timer.mark_barge_in();
                             timer.trace.barge_in_count =
                                 timer.trace.barge_in_count.saturating_add(1);
@@ -2073,6 +2119,10 @@ impl QuackApplianceController {
                             timer.trace.language_hint = wake_language_hint.clone();
                             timer.trace.resumed = true;
                             timer.mark_ws_ready();
+                            turn_was_resumed = true;
+                            provider_responded_in_turn = false;
+                            saw_user_input_transcript = false;
+                            spurious_pre_output_interrupt = false;
                             tool_completed_in_turn = false;
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
@@ -2268,6 +2318,26 @@ impl QuackApplianceController {
                 ui_dirty.mark();
             }
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire) || idle_timeout_closed;
+            let idle_after_confirmed_speech =
+                speech_seen_before_idle_bg.load(Ordering::Acquire);
+            let clear_wedged_resume = resume_unavailable
+                || (turn_was_resumed
+                    && !provider_responded_in_turn
+                    && !not_addressed_closed
+                    && (spurious_pre_output_interrupt
+                        || saw_user_input_transcript
+                        || idle_after_confirmed_speech));
+            if clear_wedged_resume {
+                log::warn!(
+                    event = "quack_voice_resumed_session_wedged",
+                    turn_id = turn_id,
+                    spurious_interrupt = spurious_pre_output_interrupt,
+                    saw_transcript = saw_user_input_transcript,
+                    idle_after_speech = idle_after_confirmed_speech,
+                    resume_unavailable = resume_unavailable;
+                    "Clearing wedged/non-resumable Gemini Live ResumeToken so next turn connects fresh"
+                );
+            }
             if runtime.ctx.sessions.is_turn_current(turn_id) {
                 if should_clear_resume_token_on_exit(
                     outcome_ok,
@@ -2276,6 +2346,7 @@ impl QuackApplianceController {
                     cancel_bg.load(Ordering::Acquire),
                     preserve_idle,
                     runtime.ctx.is_conversation_ended(turn_id),
+                    clear_wedged_resume,
                 ) {
                     runtime.ctx.clear_resume_token();
                 }
@@ -2348,6 +2419,7 @@ impl QuackApplianceController {
             dialogue_tx,
             cancel,
             preserve_resume,
+            speech_seen_before_idle,
             cancel_wake,
             local_barge_in,
             barge_in_wake,
@@ -2408,6 +2480,9 @@ impl QuackApplianceController {
                     }
                     VoiceEvent::ResumeToken(tok) => {
                         sessions.set_resume_token(tok);
+                    }
+                    VoiceEvent::ResumeUnavailable => {
+                        sessions.clear_resume_token();
                     }
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
@@ -4091,6 +4166,140 @@ mod capture_tests {
         assert_eq!(
             build_committed_tool_pill(&failed, &args, None, &[], &runtime),
             ("Web search · Failed".to_string(), false, None)
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn resumed_turn_pre_output_interrupt_clears_wedged_resume_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("wedged-handle-pre-interrupt");
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::Interrupted);
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.finish_idle(&controller);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            controller.runtime().ctx.sessions.resume_token().is_none(),
+            "resumed turn receiving pre-output Interrupted must clear wedged ResumeToken"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn resumed_turn_input_transcript_idle_timeout_clears_wedged_resume_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("wedged-handle-transcript");
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("hello quack".into()));
+        session.push_err("tungstenite next_event timed out");
+        controller.inject_qa_voice(session);
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            controller.runtime().ctx.sessions.resume_token().is_none(),
+            "resumed turn with user transcript and zero model output must clear wedged ResumeToken"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn resumed_turn_confirmed_speech_idle_timeout_clears_wedged_resume_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("wedged-handle-speech-seen");
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        handle.finish_idle_with_speech_seen(&controller, true);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            controller.runtime().ctx.sessions.resume_token().is_none(),
+            "resumed turn ending after confirmed speech with zero model output must clear wedged ResumeToken"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn resume_unavailable_clears_resume_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("stale-non-resumable");
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ResumeUnavailable);
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.finish_idle(&controller);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            controller.runtime().ctx.sessions.resume_token().is_none(),
+            "ResumeUnavailable must clear ResumeToken so next turn starts fresh"
         );
     }
 }

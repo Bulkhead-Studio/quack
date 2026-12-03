@@ -226,6 +226,7 @@ pub struct QuackApplianceController {
     packs_dir: PathBuf,
     airplay_device_name: String,
     airplay_hls_enabled: bool,
+    web_enabled: bool,
     ui_dirty: UiDirtyWake,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
@@ -514,6 +515,7 @@ impl QuackApplianceController {
             airplay_device_name: cfg.satellite.name.clone(),
             airplay_hls_enabled: cfg.airplay.enabled
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
+            web_enabled: cfg.web.enabled,
             ui_dirty,
             touch_tx,
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
@@ -609,6 +611,29 @@ impl QuackApplianceController {
         }
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
+        if cfg.web.enabled
+            && controller.runtime.ctx.youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
+        {
+            controller
+                .runtime
+                .ctx
+                .youtube
+                .set_viewer_ready(crate::ui::webview::youtube_available());
+            let mut rx = crate::ui::webview::youtube_availability();
+            let yt_rt = Arc::downgrade(&controller.runtime);
+            controller.tokio_rt.spawn(async move {
+                loop {
+                    let ready = *rx.borrow_and_update();
+                    let Some(rt) = yt_rt.upgrade() else {
+                        break;
+                    };
+                    rt.ctx.youtube.set_viewer_ready(ready);
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         if (std::env::var_os("QUACK_QA_FIXTURES").is_some()
             || std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some()
             || cfg!(feature = "simulator"))

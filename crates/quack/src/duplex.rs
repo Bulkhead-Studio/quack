@@ -238,6 +238,10 @@ pub const WAKE_SPEECH_CONFIRM_MS: u32 = 260;
 /// the `360 ms` pre-roll ring to Gemini Live, blocking `<250 ms` baby grunts / kitchen clinks.
 pub const FOLLOWUP_SPEECH_CONFIRM_MS: u32 = 260;
 
+/// Single bounded completion grace granted ONCE when genuine `>= 260 ms` human speech is
+/// confirmed near the end of a brief post-Sound-Pack follow-up window (`media_origin = true`).
+pub const MEDIA_SPEECH_CONFIRM_GRACE: Duration = Duration::from_millis(3_500);
+
 /// Timing and grace-window policy for follow-up listening and local neural-VAD barge-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FollowupPolicy {
@@ -831,12 +835,24 @@ impl DuplexTurnController {
                 {
                     *no_speech_deadline = None;
                 }
-                if !*followup_speech_confirmed
-                    && update.sustained_speech_ms >= FOLLOWUP_SPEECH_CONFIRM_MS
-                {
+                let newly_confirmed = !*followup_speech_confirmed
+                    && update.sustained_speech_ms >= FOLLOWUP_SPEECH_CONFIRM_MS;
+                if newly_confirmed {
                     *followup_speech_confirmed = true;
+                    if media_origin {
+                        let cap = started_at + self.policy.media_max;
+                        let target = (now + MEDIA_SPEECH_CONFIRM_GRACE).min(cap);
+                        if target > *deadline {
+                            *deadline = target;
+                            return DuplexVadAction::ExtendedFollowup {
+                                epoch,
+                                deadline: target,
+                            };
+                        }
+                        return DuplexVadAction::None;
+                    }
                 }
-                // Post-Sound-Pack follow-ups NEVER extend on local VAD / ambient chatter.
+                // Post-Sound-Pack follow-ups NEVER keep extending once confirmation grace is granted.
                 if media_origin || !update.followup_speech_triggered {
                     return DuplexVadAction::None;
                 }
@@ -1052,17 +1068,41 @@ mod tests {
             Some(t_done + Duration::from_millis(4_500))
         );
 
-        // Ambient kitchen chatter / local VAD MUST NEVER extend a post-Sound-Pack window!
+        // <260 ms ambient grunt MUST NOT confirm or extend a post-Sound-Pack window!
+        let grunt = VadFrameUpdate {
+            peak_prob: 0.88,
+            voice_active: true,
+            sustained_speech_ms: 180,
+            barge_in_triggered: false,
+            followup_speech_triggered: false,
+        };
+        assert_eq!(
+            ctrl.on_vad_frame(t_done + Duration::from_secs(1), grunt, true),
+            DuplexVadAction::None
+        );
+        assert_eq!(
+            ctrl.listen_deadline(),
+            Some(t_done + Duration::from_millis(4_500))
+        );
+
+        // First >=260 ms confirmed speech grants ONE bounded completion grace (`5.5 s`), then
+        // subsequent local VAD speech frames NEVER extend again.
+        let confirm_at = t_done + Duration::from_secs(2);
+        let confirm_deadline = confirm_at + MEDIA_SPEECH_CONFIRM_GRACE;
+        assert_eq!(
+            ctrl.on_vad_frame(confirm_at, vad_speech(false, true), true),
+            DuplexVadAction::ExtendedFollowup {
+                epoch: ctrl.epoch(),
+                deadline: confirm_deadline,
+            }
+        );
         let act = ctrl.on_vad_frame(
             t_done + Duration::from_secs(3),
             vad_speech(true, true),
             true,
         );
         assert_eq!(act, DuplexVadAction::None);
-        assert_eq!(
-            ctrl.listen_deadline(),
-            Some(t_done + Duration::from_millis(4_500))
-        );
+        assert_eq!(ctrl.listen_deadline(), Some(confirm_deadline));
 
         // Confirmed Gemini InputTranscript (`on_user_activity`) extends tightly up to 8 s max.
         let ext1 = ctrl.on_user_activity(t_done + Duration::from_secs(4));
@@ -1577,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn followup_preroll_confirms_at_260ms_without_extending_media_origin_deadline() {
+    fn followup_preroll_confirms_at_260ms_with_single_bounded_media_grace() {
         let t0 = Instant::now();
         let mut ctrl = DuplexTurnController::default();
         ctrl.resume_followup(t0, true);
@@ -1586,7 +1626,7 @@ mod tests {
         assert!(!ctrl.is_followup_speech_confirmed());
         let initial_deadline = ctrl.listen_deadline().unwrap();
 
-        // 180 ms baby grunt does NOT confirm follow-up speech.
+        // 180 ms baby grunt does NOT confirm or extend follow-up speech.
         let grunt = VadFrameUpdate {
             peak_prob: 0.85,
             voice_active: true,
@@ -1594,12 +1634,18 @@ mod tests {
             barge_in_triggered: false,
             followup_speech_triggered: false,
         };
-        ctrl.on_vad_frame(t0 + Duration::from_secs(1), grunt, true);
+        assert_eq!(
+            ctrl.on_vad_frame(t0 + Duration::from_secs(1), grunt, true),
+            DuplexVadAction::None
+        );
         assert!(!ctrl.is_followup_speech_confirmed());
         assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
 
-        // 260 ms speech onset confirms follow-up speech (releasing pre-roll), without extending
-        // the strict `media_origin` deadline.
+        // 260 ms speech onset at t = 2.0 s confirms follow-up speech (releasing pre-roll) and
+        // grants ONE bounded completion grace (`t0 + 2.0 s + 3.5 s`, capped at `media_max`).
+        let confirm_at = t0 + Duration::from_secs(2);
+        let expected_grace = (confirm_at + MEDIA_SPEECH_CONFIRM_GRACE)
+            .min(t0 + ctrl.policy().media_max);
         let onset = VadFrameUpdate {
             peak_prob: 0.92,
             voice_active: true,
@@ -1607,9 +1653,29 @@ mod tests {
             barge_in_triggered: false,
             followup_speech_triggered: false,
         };
-        ctrl.on_vad_frame(t0 + Duration::from_secs(2), onset, true);
+        assert_eq!(
+            ctrl.on_vad_frame(confirm_at, onset, true),
+            DuplexVadAction::ExtendedFollowup {
+                epoch: ctrl.epoch(),
+                deadline: expected_grace,
+            }
+        );
         assert!(ctrl.is_followup_speech_confirmed());
-        assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
+        assert_eq!(ctrl.listen_deadline(), Some(expected_grace));
+
+        // Subsequent sustained local speech frames MUST NOT keep extending media_origin deadline.
+        let sustained = VadFrameUpdate {
+            peak_prob: 0.94,
+            voice_active: true,
+            sustained_speech_ms: 900,
+            barge_in_triggered: false,
+            followup_speech_triggered: true,
+        };
+        assert_eq!(
+            ctrl.on_vad_frame(t0 + Duration::from_secs(3), sustained, true),
+            DuplexVadAction::None
+        );
+        assert_eq!(ctrl.listen_deadline(), Some(expected_grace));
 
         // Mid-utterance barge-in transitions start already confirmed so active speech streams
         // continuously with zero re-gating delay.

@@ -190,6 +190,14 @@ impl NeuralVad {
         self.noise_floor_dbfs
     }
 
+    /// Seeds the ambient noise floor estimate (e.g. from the always-on wake-thread VAD upon
+    /// entering `Phase::Listening`), clamped strictly within `[-65.0, -30.0]` dBFS.
+    pub fn seed_noise_floor_dbfs(&mut self, floor_dbfs: f32) {
+        if floor_dbfs.is_finite() {
+            self.noise_floor_dbfs = floor_dbfs.clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
+        }
+    }
+
     /// Resets detector state, staging buffer, and all speech/hangover counters cleanly while
     /// preserving the learned ambient room noise floor estimate.
     pub fn reset(&mut self) {
@@ -692,5 +700,14 @@ mod tests {
             "expected fast downward recovery toward -58 dBFS, got {:.2}",
             vad.noise_floor_dbfs()
         );
+
+        // 4. Explicit ambient seeding survives reset() and raises floor immediately above cold -55 dBFS.
+        vad.reset();
+        vad.seed_noise_floor_dbfs(-38.0);
+        assert!((vad.noise_floor_dbfs() - (-38.0)).abs() < 0.01);
+        vad.seed_noise_floor_dbfs(-10.0);
+        assert!((vad.noise_floor_dbfs() - (-30.0)).abs() < 0.01);
+        vad.seed_noise_floor_dbfs(-90.0);
+        assert!((vad.noise_floor_dbfs() - (-65.0)).abs() < 0.01);
     }
 }

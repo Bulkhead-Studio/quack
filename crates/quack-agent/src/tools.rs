@@ -1575,6 +1575,76 @@ fn orientation_status_json(mode: OrientationMode, snap: &DisplayOrientationSnaps
     })
 }
 
+const LOCAL_WEATHER_ALIASES: &[&str] = &[
+    "auto",
+    "home",
+    "here",
+    "local",
+    "outside",
+    "outdoors",
+    "current",
+    "current location",
+    "my location",
+    "my city",
+    "nearby",
+    "now",
+    "default",
+    "בחוץ",
+    "כאן",
+    "פה",
+    "בבית",
+    "הבית",
+    "מקומי",
+    "здесь",
+    "дома",
+    "на улице",
+    "снаружи",
+    "kitchen",
+    "office",
+    "living room",
+    "bedroom",
+    "bathroom",
+    "dining room",
+    "hallway",
+    "nursery",
+    "garage",
+    "basement",
+    "attic",
+    "balcony",
+    "patio",
+    "yard",
+    "garden",
+];
+
+/// Normalizes a `weather.get` / `weather.show` `location` argument: returns `None` when empty,
+/// matching the unit's room label (e.g. `"Kitchen"` -> Kitchener, ON), or naming a local/outside
+/// alias so Home weather is queried instead of geocoding a place word.
+fn normalize_weather_query_location(raw: Option<&str>, device_room: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(room) = device_room.map(str::trim).filter(|s| !s.is_empty())
+        && lower == room.to_ascii_lowercase()
+    {
+        return None;
+    }
+    if LOCAL_WEATHER_ALIASES
+        .iter()
+        .any(|alias| lower == *alias || trimmed == *alias)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+async fn read_or_refresh_home_weather(
+    weather: &crate::weather::WeatherService,
+) -> Option<crate::weather::WeatherSnapshot> {
+    if let Some(snap) = weather.snapshot() {
+        return Some(snap);
+    }
+    weather.refresh().await.ok()
+}
+
 fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
     let mut add = |tool: SchemaFunctionTool| {
         tools.insert(tool.name().to_string(), Arc::new(tool));
@@ -6340,12 +6410,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let open = args.get("open").and_then(Value::as_bool).unwrap_or(false);
-                    let location = args
-                        .get("location")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                    let location = normalize_weather_query_location(
+                        args.get("location").and_then(Value::as_str),
+                        c.room.as_deref(),
+                    );
 
                     if let Some(loc) = location {
                         let unit_pref = c.settings.get().weather_fahrenheit;
@@ -6369,7 +6437,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     }
 
                     c.weather.clear_presented_snapshot();
-                    match c.weather.snapshot() {
+                    match read_or_refresh_home_weather(&c.weather).await {
                         Some(snap) => {
                             if open {
                                 c.settings.set_active_app("weather").map_err(tool_err)?;
@@ -6415,12 +6483,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let location = args
-                        .get("location")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                    let location = normalize_weather_query_location(
+                        args.get("location").and_then(Value::as_str),
+                        c.room.as_deref(),
+                    );
 
                     if let Some(loc) = location {
                         let unit_pref = c.settings.get().weather_fahrenheit;
@@ -6440,7 +6506,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     c.weather.clear_presented_snapshot();
                     c.settings.set_active_app("weather").map_err(tool_err)?;
-                    match c.weather.snapshot() {
+                    match read_or_refresh_home_weather(&c.weather).await {
                         Some(snap) => {
                             let mut val = serde_json::to_value(&snap)
                                 .map_err(|e| tool_err(e.to_string()))?;
@@ -9322,6 +9388,78 @@ mod tests {
         assert!(rt.ctx.weather.home_override().is_none());
         assert!(rt.ctx.settings.get().weather_latitude.is_none());
         assert_eq!(rt.ctx.weather.active_view_snapshot().unwrap().location, "Home");
+    }
+
+    #[tokio::test]
+    async fn weather_get_and_show_treat_room_and_local_aliases_as_home_weather() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.room = Some("Kitchen".to_string());
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        let mut home_snap = crate::weather::WeatherSnapshot::demo();
+        home_snap.location = "Home".to_string();
+        home_snap.temperature = 16.0;
+        rt.ctx.weather.set_snapshot(home_snap);
+
+        for alias in [
+            "Kitchen",
+            "kitchen",
+            "outside",
+            "home",
+            "here",
+            "auto",
+            "בחוץ",
+        ] {
+            let get_res = rt
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "weather",
+                    json!({ "action": "get", "location": alias }),
+                )
+                .await;
+            assert!(
+                get_res.ok,
+                "alias {alias:?} failed: {:?}",
+                get_res.output
+            );
+            assert_eq!(
+                get_res.output["is_home"], true,
+                "alias {alias:?} must route to Home weather instead of geocoding"
+            );
+            assert_eq!(get_res.output["temperature"], 16.0);
+
+            let show_res = rt
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "weather.show",
+                    json!({ "location": alias }),
+                )
+                .await;
+            assert!(show_res.ok, "show alias {alias:?} failed: {:?}", show_res.output);
+            assert_eq!(show_res.output["is_home"], true);
+        }
+
+        // Genuine city names containing "Kitchen..." must NOT be rewritten to Home.
+        assert_eq!(
+            normalize_weather_query_location(Some("Kitchener, Ontario"), Some("Kitchen"))
+                .as_deref(),
+            Some("Kitchener, Ontario")
+        );
+        assert_eq!(
+            normalize_weather_query_location(Some("Tel Aviv"), Some("Kitchen")).as_deref(),
+            Some("Tel Aviv")
+        );
+        assert_eq!(
+            rt.invoke(
+                CallerPrincipal::FamilyVoice,
+                "weather.get",
+                json!({ "location": "   " }),
+            )
+            .await
+            .output["is_home"],
+            true
+        );
     }
 
     #[tokio::test]

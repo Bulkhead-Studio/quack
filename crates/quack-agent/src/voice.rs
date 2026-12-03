@@ -251,6 +251,7 @@ pub enum VoiceEvent {
     Interrupted,
     TurnComplete,
     ResumeToken(String),
+    ResumeUnavailable,
     Error(String),
 }
 
@@ -977,12 +978,14 @@ impl TungsteniteGeminiLiveSession {
         if v.get("setupComplete").is_some() {
             events.push(VoiceEvent::SessionReady);
         }
-        if let Some(update) = v.get("sessionResumptionUpdate")
-            && update.get("resumable").and_then(Value::as_bool) != Some(false)
-            && let Some(event) =
+        if let Some(update) = v.get("sessionResumptionUpdate") {
+            if update.get("resumable").and_then(Value::as_bool) == Some(false) {
+                events.push(VoiceEvent::ResumeUnavailable);
+            } else if let Some(event) =
                 resume_event(update.get("newHandle").or_else(|| update.get("resumptionToken")))
-        {
-            events.push(event);
+            {
+                events.push(event);
+            }
         }
         if let Some(sc) = v.get("serverContent") {
             if let Some(parts) = sc
@@ -2247,7 +2250,16 @@ mod tests {
             r#"{"sessionResumptionUpdate":{"resumable":false,"newHandle":""}}"#,
         )
         .unwrap();
-        assert!(invalid.is_empty());
+        assert!(matches!(invalid.as_slice(), [VoiceEvent::ResumeUnavailable]));
+
+        let non_resumable_with_handle = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"sessionResumptionUpdate":{"resumable":false,"newHandle":"stale-ignored"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            non_resumable_with_handle.as_slice(),
+            [VoiceEvent::ResumeUnavailable]
+        ));
     }
 
     #[test]

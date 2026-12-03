@@ -996,6 +996,12 @@ elif [ "$WEB_AVAILABLE" = yes ]; then
 fi
 # shellcheck disable=SC2086
 run systemctl enable $UNITS_ON
+if echo " $UNITS_ON " | grep -q " quack-web\.service " \
+    && [ ! -e "$UNITS/quack.service.wants/quack-web.service" ]; then
+    # Recreate WantedBy=quack.service when an existing Alias symlink (home-companion-web.service)
+    # caused `systemctl enable` to consider the unit already enabled.
+    run systemctl reenable quack-web.service
+fi
 if [ -n "$DRY" ] || systemctl -q is-active quack.service; then
     say "restarting the services"
     # shellcheck disable=SC2086

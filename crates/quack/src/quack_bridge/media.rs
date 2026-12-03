@@ -818,6 +818,9 @@ impl QuackUiDriver {
         }
         let helper_online = youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
             && crate::ui::webview::youtube_available();
+        if self.controller.web_enabled && youtube.viewer_backend() == YouTubeViewerBackend::WpeTv {
+            youtube.set_viewer_ready(helper_online);
+        }
         let launch_rev = youtube.launch_revision();
         let just_launched = launch_rev != self.last_youtube_launch_revision;
         if just_launched {
