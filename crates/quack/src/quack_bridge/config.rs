@@ -244,17 +244,19 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
         decisions.clone(),
     )?));
     rt_cfg.audio_provider = Some(Arc::new(
-        ChainedAudioProvider::from_env()?.with_decisions(decisions.clone()),
+        ChainedAudioProvider::from_state_dir(&data_dir)?.with_decisions(decisions.clone()),
     ));
     rt_cfg.decisions = decisions;
     rt_cfg.system2_config = cfg.quack.system2.clone();
-    // System2Router::from_config currently resolves `api_key_env` strictly from process env,
-    // so only synthesize the default env source when GEMINI_API_KEY is present in env.
+    let system2_key_env = if cfg.quack.api_key_env.trim().is_empty() {
+        "GEMINI_API_KEY".to_string()
+    } else {
+        cfg.quack.api_key_env.trim().to_string()
+    };
     if rt_cfg.system2_config.enabled
         && rt_cfg.system2_config.sources.is_empty()
-        && std::env::var("GEMINI_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
+        && quack_agent::companion::resolve_provider_api_key(&data_dir, "gemini", &system2_key_env)
+            .is_some()
     {
         let model = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
             .ok()
@@ -267,7 +269,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
                 kind: "gemini".into(),
                 model,
                 base_url: None,
-                api_key_env: Some("GEMINI_API_KEY".into()),
+                api_key_env: Some(system2_key_env),
                 roles: vec![
                     quack_agent::system2::System2Role::SoundAuthor,
                     quack_agent::system2::System2Role::FastTemplate,
@@ -303,7 +305,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
         rt_cfg.calendar_service = Some(Arc::new(cal));
     }
 
-    // YouTube TV viewer backend (`wpe_tv` | `cattube` | `mpv_ytdlp`).
+    // Native GStreamer YouTube player backend (`native_gstreamer` | `wpe_tv` alias | `cattube` | `mpv_ytdlp`).
     let viewer_backend = match cfg
         .quack
         .youtube_viewer
@@ -313,7 +315,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     {
         "cattube" => YouTubeViewerBackend::CatTube,
         "mpv_ytdlp" => YouTubeViewerBackend::MpvYtDlp,
-        _ => YouTubeViewerBackend::WpeTv,
+        _ => YouTubeViewerBackend::NativeGStreamer,
     };
     let device_flow = std::env::var("QUACK_YOUTUBE_CLIENT_ID")
         .ok()
@@ -330,15 +332,12 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
             None,
         )?);
         YouTubeService::with_backend(provider, viewer_backend, device_flow)?
-    } else if cfg.web.enabled || viewer_backend != YouTubeViewerBackend::WpeTv {
+    } else {
         let provider = Arc::new(quack_agent::youtube::HttpYouTubeInnertubeProvider::default());
         YouTubeService::with_backend(provider, viewer_backend, device_flow)?
-    } else {
-        YouTubeService::unconfigured(viewer_backend, device_flow)?
     };
     rt_cfg.youtube_service = Some(Arc::new(yt));
-    rt_cfg.music_config.innertube_enabled =
-        cfg.web.enabled || viewer_backend != YouTubeViewerBackend::WpeTv;
+    rt_cfg.music_config.innertube_enabled = true;
 
     Ok(rt_cfg)
 }
@@ -413,8 +412,13 @@ mod tests {
         let mut cfg_default = Config::default();
         cfg_default.paths.state_dir = dir.path().join("state-default").display().to_string();
         let rt_default = build_runtime_config(&cfg_default, &chars_dir).unwrap();
-        assert!(!rt_default.youtube_service.unwrap().is_configured());
-        assert!(!rt_default.music_config.innertube_enabled);
+        let yt_default = rt_default.youtube_service.unwrap();
+        assert!(yt_default.is_configured());
+        assert_eq!(
+            yt_default.viewer_backend(),
+            YouTubeViewerBackend::NativeGStreamer
+        );
+        assert!(rt_default.music_config.innertube_enabled);
 
         let mut cfg_web = Config::default();
         cfg_web.paths.state_dir = dir.path().join("state-web").display().to_string();

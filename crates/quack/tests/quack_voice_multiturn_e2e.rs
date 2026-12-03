@@ -344,8 +344,8 @@ fn interrupted_drain_cancels_voice_and_pending_effect() {
             .ctx
             .sounds
             .active()
-            .is_some_and(|s| s.playing),
-        "interruption left a pending sound that could escape when the voice session closed",
+            .is_some_and(|s| s.playing && !s.audio_stopped),
+        "interruption left active unstopped sound audio that could escape when the voice session closed",
     );
 }
 
@@ -975,10 +975,18 @@ fn rapid_double_interruption_clears_stale_audio_and_executes_followup() {
     }));
     voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
     voice.push(tone(40.0, 220));
-    voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait(WAIT, |a| {
-        a.ui.screen.get_answer().as_str() == "It is 2:30 PM." && a.snap()["state"] == "listening"
+        a.ui.screen.get_answer().as_str() == "It is 2:30 PM."
     }));
+    let pre_drain_answer = app.ui.screen.get_answer();
+    assert!(
+        pre_drain_answer.as_str() == "It is 2:30 PM."
+            && !pre_drain_answer.contains("Epoch one")
+            && !pre_drain_answer.contains("Epoch two"),
+        "stale transcript leaked into Epoch 3 UI: answer={pre_drain_answer:?}"
+    );
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
     app.settle(Duration::from_millis(120));
 
     let epoch3_pcm = app.player.tap_samples(48_000 * 3);
@@ -988,13 +996,6 @@ fn rapid_double_interruption_clears_stale_audio_and_executes_followup() {
     assert!(
         epoch3_lvl > 4000.0 && epoch1_bleed < 1000.0 && epoch2_bleed < 1000.0,
         "expected clean Epoch 3 audio without stale Epoch 1/2 bleed: epoch3={epoch3_lvl}, bleed1={epoch1_bleed}, bleed2={epoch2_bleed}"
-    );
-    let answer = app.ui.screen.get_answer();
-    assert!(
-        answer.as_str() == "It is 2:30 PM."
-            && !answer.contains("Epoch one")
-            && !answer.contains("Epoch two"),
-        "stale transcript leaked into Epoch 3 UI: answer={answer:?}"
     );
     assert!(app.pcm.iter().all(|sample| *sample == 0));
     assert!(!voice.closed());

@@ -653,6 +653,14 @@ impl ListeningAudioGate {
         *self = Self::new();
     }
 
+    /// Hold trailing wake audio inside `PreSpeechBuffering` without emitting raw `"Quack"` PCM
+    /// before post-wake speech opens the gate.
+    fn push_wake_preroll(&mut self, frame: &CaptureFrame) {
+        if let Self::PreSpeechBuffering { preroll, .. } = self {
+            Self::push_ring(preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+        }
+    }
+
     fn is_speech_seen(&self) -> bool {
         !matches!(self, Self::PreSpeechBuffering { .. })
     }
@@ -844,9 +852,17 @@ pub struct Core {
     enroll_active: bool,
     /// Timestamp when `QuackVoicePauseMic` explicitly paused uplink while waiting on a Sound Pack.
     mic_pause_started_at: Option<Instant>,
+    /// Timestamp when `Phase::Thinking` was entered (or refreshed on tool progress).
+    thinking_started_at: Option<Instant>,
+    /// True once the current live conversation turn produced spoken output or active media.
+    active_voice_turn_answered: bool,
+    /// Armed when an answered turn returns to `Home`, so the next fresh wake from `Home` clears
+    /// stale provider `sessionResumption` state instead of bleeding prior-wake accent/context.
+    clear_resume_on_next_home_wake: bool,
 }
 
 const PAUSED_LISTENING_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+const THINKING_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Onset grace window before arming offline `"Stop"` during AirPlay/Music/YouTube so AEC3 settles
 /// on speaker startup transients without false-dropping the media session.
 const EXTERNAL_MEDIA_STOP_GRACE: Duration = Duration::from_millis(1_500);
@@ -938,6 +954,9 @@ impl Core {
             quack_pending_ready: VecDeque::new(),
             enroll_active: false,
             mic_pause_started_at: None,
+            thinking_started_at: None,
+            active_voice_turn_answered: false,
+            clear_resume_on_next_home_wake: false,
         }
     }
 
@@ -1132,11 +1151,15 @@ impl Core {
                     self.listening_gate.reset();
                     self.wave.clear();
                     self.set_phase(Phase::Thinking);
+                } else if self.phase == Phase::Thinking && self.quack_voice.is_some() {
+                    // Tool-completion notifications refresh the upstream Thinking watchdog.
+                    self.thinking_started_at = Some(Instant::now());
                 }
             }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
                     self.mic_pause_started_at = None;
+                    self.active_voice_turn_answered = true;
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
                         self.listening_gate.reset();
@@ -1303,6 +1326,11 @@ impl Core {
         if p == Phase::Error {
             self.error_until = Some(Instant::now() + self.cfg.error_show);
         }
+        if p == Phase::Thinking {
+            self.thinking_started_at = Some(Instant::now());
+        } else {
+            self.thinking_started_at = None;
+        }
         if let Some(m) = &self.d.music {
             // Music goes down under the character's voice, a ringing timer and the user's.
             m.duck(p.in_conversation() || p == Phase::Ringing);
@@ -1366,6 +1394,11 @@ impl Core {
     /// Back to waiting for the wake word.
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
+        self.thinking_started_at = None;
+        if self.active_voice_turn_answered {
+            self.clear_resume_on_next_home_wake = true;
+            self.active_voice_turn_answered = false;
+        }
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
@@ -1443,6 +1476,10 @@ impl Core {
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
         }
+        if self.phase == Phase::Home && self.clear_resume_on_next_home_wake {
+            self.clear_resume_on_next_home_wake = false;
+            self.quack.runtime().ctx.clear_resume_token();
+        }
         if self.should_play_wake_chime(trigger) {
             self.cue("wake");
         }
@@ -1454,6 +1491,7 @@ impl Core {
         ) {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
+                self.active_voice_turn_answered = false;
                 self.mic_pause_started_at = None;
                 self.duplex
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
@@ -1919,32 +1957,41 @@ impl Core {
                     self.flush_followup_preroll();
                 }
             }
-        } else if !wake_preroll && self.phase == Phase::Listening {
-            // Always feed neural VAD during live `Phase::Listening` so wake/barge-in dead-air
-            // retract, follow-up extension, and bidirectional `ListeningAudioGate` run
-            // deterministically.
-            let update = self.vad.feed(&f.samples);
-            let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
-            if let Some(handle) = self.quack_voice.as_ref() {
-                match self.listening_gate.process(&f, update) {
-                    ListeningGateOutput::Raw => {
-                        handle.push_capture_frame(&f, true);
-                    }
-                    ListeningGateOutput::Zeroed(zero_frame) => {
-                        handle.push_capture_frame(&zero_frame, true);
-                    }
-                    ListeningGateOutput::FlushWithPreRoll(preroll) => {
-                        for pre in preroll {
-                            handle.push_capture_frame(&pre, true);
+        } else if self.phase == Phase::Listening {
+            if wake_preroll {
+                // Buffer trailing wake audio inside `ListeningAudioGate` until real post-wake
+                // speech opens the gate — never transmit `"Quack"` tail followed by digital zeros
+                // while `ListeningAudioGate` is closed.
+                self.listening_gate.push_wake_preroll(&f);
+            } else {
+                // Always feed neural VAD during live `Phase::Listening` so wake/barge-in dead-air
+                // retract, follow-up extension, and bidirectional `ListeningAudioGate` run
+                // deterministically.
+                let update = self.vad.feed(&f.samples);
+                let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
+                if let Some(handle) = self.quack_voice.as_ref() {
+                    match self.listening_gate.process(&f, update) {
+                        ListeningGateOutput::Raw => {
+                            handle.push_capture_frame(&f, true);
                         }
-                        handle.push_capture_frame(&f, true);
+                        ListeningGateOutput::Zeroed(zero_frame) => {
+                            handle.push_capture_frame(&zero_frame, true);
+                        }
+                        ListeningGateOutput::FlushWithPreRoll(preroll) => {
+                            for pre in preroll {
+                                handle.push_capture_frame(&pre, true);
+                            }
+                            handle.push_capture_frame(&f, true);
+                        }
                     }
                 }
             }
-        } else if let Some(handle) = self.quack_voice.as_ref() {
-            // Preserve wake pre-roll frames, and keep Thinking frames eligible so an early
+        } else if !wake_preroll
+            && let Some(handle) = self.quack_voice.as_ref()
+        {
+            // Keep non-preroll Thinking/Speaking frames eligible when AEC3 streams so an early
             // ordinary tool call before InputTranscriptComplete stays inside capture.
-            handle.push_capture_frame(&f, !wake_preroll);
+            handle.push_capture_frame(&f, true);
         }
         if !quack_bg_stream {
             if self.wave.len() == BARS / 2 {
@@ -2858,6 +2905,25 @@ impl Core {
                     }
                 }
             }
+        }
+        if self.phase == Phase::Thinking
+            && !self.duplex.is_media_playing()
+            && let Some(started_at) = self.thinking_started_at
+            && now.saturating_duration_since(started_at) >= THINKING_STALL_TIMEOUT
+        {
+            let elapsed_ms = now.saturating_duration_since(started_at).as_millis() as u64;
+            self.thinking_started_at = None;
+            log::warn!(
+                event = "quack_thinking_stall_recovered",
+                elapsed_ms = elapsed_ms;
+                "Recovering silent Phase::Thinking stall after {} ms without reply/tool progress",
+                elapsed_ms
+            );
+            if let Some(handle) = self.quack_voice.take() {
+                handle.cancel(&self.quack);
+            }
+            self.duplex.on_voice_done();
+            self.go_idle();
         }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
             let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
@@ -5444,7 +5510,8 @@ mod tests {
     fn listening_audio_gate_preserves_wake_preroll_and_quick_one_syllable_command() {
         let (_dir, mut core, voice) = spawn_pcm_tap_core();
 
-        // 1. Wake pre-roll frames (wake_preroll: true) pass raw immediately without gating.
+        // 1. Wake pre-roll frames (wake_preroll: true) are held inside ListeningAudioGate while
+        //    closed so an empty wake never emits raw `"Quack"` tail followed by digital zeros.
         let preroll_tone: Vec<i16> = (0..320).map(|i| if i % 2 == 0 { 900 } else { -900 }).collect();
         for idx in 0..4u64 {
             core.handle(CoreEvent::MicFrame {
@@ -5456,15 +5523,12 @@ mod tests {
                 wake_preroll: true,
             });
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && voice.pcm_bytes().len() < 4 * 640 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        std::thread::sleep(Duration::from_millis(40));
         let after_wake_preroll = voice.pcm_bytes();
-        assert_eq!(after_wake_preroll.len(), 4 * 640);
         assert!(
-            after_wake_preroll.iter().any(|&b| b != 0),
-            "wake pre-roll frames must pass raw untouched"
+            after_wake_preroll.iter().all(|&b| b == 0),
+            "wake pre-roll must NOT stream raw PCM while ListeningAudioGate is closed (len={})",
+            after_wake_preroll.len()
         );
 
         // 2. Pre-speech quiet noise (5 frames) emits pure digital silence (0i16) while buffering raw PCM.
@@ -5480,14 +5544,14 @@ mod tests {
             });
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && voice.pcm_bytes().len() < 9 * 640 {
+        while Instant::now() < deadline && voice.pcm_bytes().len() < 5 * 640 {
             std::thread::sleep(Duration::from_millis(10));
         }
         let after_pre_noise = voice.pcm_bytes();
-        assert_eq!(after_pre_noise.len(), 9 * 640);
+        assert_eq!(after_pre_noise.len(), 5 * 640);
         assert!(
-            after_pre_noise[4 * 640..9 * 640].iter().all(|&b| b == 0),
-            "pre-speech room noise must stream 0i16 digital silence before speech onset"
+            after_pre_noise.iter().all(|&b| b == 0),
+            "empty wake + pre-speech room noise must stream 0i16 digital silence before speech onset"
         );
 
         // 2b. Real -34 dBFS pink/kitchen noise with NeuralVad + ListeningAudioGate:
@@ -5621,8 +5685,9 @@ mod tests {
                 wake_preroll: false,
             });
         }
-        // Wait for flushed 5 pre-roll + 10 live speech frames -> total 4 + 5 + 5 + 10 = 24 frames!
-        let expected_after_cmd = (4 + 5 + 5 + cmd_chunks.len()) * 640;
+        // Wait for 5 quiet Zeroed frames + flushed 9 pre-roll frames (4 wake_preroll + 5 noise) +
+        // 10 live speech frames -> total 5 + 4 + 5 + 10 = 24 frames!
+        let expected_after_cmd = (5 + 4 + 5 + cmd_chunks.len()) * 640;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_cmd {
             std::thread::sleep(Duration::from_millis(10));
@@ -5630,9 +5695,13 @@ mod tests {
         let after_cmd = voice.pcm_bytes();
         assert!(
             after_cmd.len() >= expected_after_cmd,
-            "quick 1-syllable command must flush pre-roll + live speech immediately ({} < {})",
+            "quick 1-syllable command must flush wake_preroll + pre-roll + live speech ({} < {})",
             after_cmd.len(),
             expected_after_cmd
+        );
+        assert!(
+            after_cmd[5 * 640..9 * 640].iter().any(|&b| b != 0),
+            "flushed wake pre-roll frames must arrive intact once real speech opens gate"
         );
         assert!(
             after_cmd[9 * 640..14 * 640].iter().any(|&b| b != 0),
@@ -6277,5 +6346,18 @@ mod tests {
         assert_eq!(core.phase, Phase::Ringing);
         core.handle(CoreEvent::Ui(UiEvent::Stop));
         assert_eq!(core.phase, Phase::Home);
+
+        // 7. Silent Phase::Thinking stall watchdog recovers to Home after 15 s.
+        core.set_phase(Phase::Thinking);
+        assert!(core.thinking_started_at.is_some());
+        core.thinking_started_at =
+            Some(Instant::now() - (THINKING_STALL_TIMEOUT + Duration::from_millis(50)));
+        core.tick();
+        assert_eq!(
+            core.phase,
+            Phase::Home,
+            "silent Phase::Thinking stall past 15 s must recover cleanly to Home"
+        );
+        assert!(core.thinking_started_at.is_none());
     }
 }

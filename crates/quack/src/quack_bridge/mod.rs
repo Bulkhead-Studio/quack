@@ -65,7 +65,7 @@ use crate::ui::{
     CardView, HomeControlSheetView, HomeSceneView, HomeTileView, JobCardView,
     MusicView, QuackAutoPresenceView, QuackSettingsView, QuackWeatherDayView,
     QuackWeatherHourView, QuackWeatherView, Screen, SoundPackTileView, TimerLineView,
-    WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView,
+    WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView, YouTubeVideoView,
 };
 use crate::wake_enroll::WakeEnrollController;
 
@@ -225,8 +225,8 @@ pub struct QuackApplianceController {
     characters_dir: PathBuf,
     packs_dir: PathBuf,
     airplay_device_name: String,
+    airplay_duck: f32,
     airplay_hls_enabled: bool,
-    web_enabled: bool,
     ui_dirty: UiDirtyWake,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     active_lyrics: Mutex<Option<ActiveLyricsState>>,
@@ -237,6 +237,8 @@ pub struct QuackApplianceController {
     camera: Option<CameraPrivacyMonitor>,
     voice_sound_boundary: Arc<AtomicU64>,
     dial: Arc<Mutex<Option<crate::dial::DialServer>>>,
+    youtube_player: Mutex<Option<crate::youtube_player::YouTubePlayer>>,
+    youtube_lounge: Mutex<Option<Arc<crate::youtube_lounge::YouTubeLounge>>>,
     spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
     camera_touch: Mutex<HashMap<String, bool>>,
     active_home_sheet: Mutex<Option<String>>,
@@ -513,9 +515,9 @@ impl QuackApplianceController {
             characters_dir,
             packs_dir,
             airplay_device_name: cfg.satellite.name.clone(),
+            airplay_duck: cfg.airplay.duck,
             airplay_hls_enabled: cfg.airplay.enabled
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
-            web_enabled: cfg.web.enabled,
             ui_dirty,
             touch_tx,
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
@@ -556,6 +558,8 @@ impl QuackApplianceController {
             voice_tool_pill: Arc::new(Mutex::new(None)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
             dial: Arc::new(Mutex::new(None)),
+            youtube_player: Mutex::new(None),
+            youtube_lounge: Mutex::new(None),
             spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
             active_home_sheet: Mutex::new(None),
@@ -611,29 +615,6 @@ impl QuackApplianceController {
         }
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
-        if cfg.web.enabled
-            && controller.runtime.ctx.youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
-        {
-            controller
-                .runtime
-                .ctx
-                .youtube
-                .set_viewer_ready(crate::ui::webview::youtube_available());
-            let mut rx = crate::ui::webview::youtube_availability();
-            let yt_rt = Arc::downgrade(&controller.runtime);
-            controller.tokio_rt.spawn(async move {
-                loop {
-                    let ready = *rx.borrow_and_update();
-                    let Some(rt) = yt_rt.upgrade() else {
-                        break;
-                    };
-                    rt.ctx.youtube.set_viewer_ready(ready);
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
         if (std::env::var_os("QUACK_QA_FIXTURES").is_some()
             || std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some()
             || cfg!(feature = "simulator"))
@@ -759,34 +740,117 @@ impl QuackApplianceController {
         });
     }
 
-    pub fn start_dial(&self, cfg: &Config) {
+    pub(crate) fn ensure_youtube_player(&self, audio: Option<Player>) -> crate::youtube_player::YouTubePlayer {
+        let mut slot = self.youtube_player.lock().unwrap();
+        if let Some(ref player) = *slot {
+            if let Some(a) = audio {
+                player.set_audio_player(a);
+            }
+            return player.clone();
+        }
+        let dirty = self.ui_dirty.clone();
+        let player = crate::youtube_player::YouTubePlayer::new(
+            self.state_dir.clone(),
+            Arc::clone(&self.runtime.ctx.youtube),
+            audio,
+            self.tokio_rt.handle().clone(),
+            self.airplay_duck,
+            Arc::new(move || dirty.mark()),
+        );
+        *slot = Some(player.clone());
+        player
+    }
+
+    fn stop_competing_media_callback(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let c = Arc::downgrade(self);
+        Arc::new(move || {
+            let Some(ctrl) = c.upgrade() else {
+                return;
+            };
+            ctrl.runtime.ctx.sounds.close();
+            ctrl.runtime.ctx.music.stop_local();
+            ctrl.runtime.ctx.music.set_external_session(None);
+            *ctrl.airplay_music.lock().unwrap() = None;
+            *ctrl.active_lyrics.lock().unwrap() = None;
+            let _ = ctrl.runtime.ctx.settings.set_active_app("youtube");
+            ctrl.mark_ui_dirty();
+        })
+    }
+
+    pub(crate) fn ensure_youtube_lounge(self: &Arc<Self>) -> Arc<crate::youtube_lounge::YouTubeLounge> {
+        let mut slot = self.youtube_lounge.lock().unwrap();
+        if let Some(ref lounge) = *slot {
+            return Arc::clone(lounge);
+        }
+        let yt_player = self.ensure_youtube_player(None);
+        let device_id = std::fs::read_to_string(self.state_dir.join("dial-device-id"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "quack-lounge-device".to_string());
+        let dirty = self.ui_dirty.clone();
+        let lounge = crate::youtube_lounge::YouTubeLounge::start(
+            self.state_dir.clone(),
+            device_id,
+            self.airplay_device_name.clone(),
+            self.tokio_rt.handle(),
+            Arc::clone(&self.runtime.ctx.youtube),
+            yt_player,
+            Arc::clone(&self.dial),
+            self.stop_competing_media_callback(),
+            Arc::new(move || dirty.mark()),
+        );
+        *slot = Some(Arc::clone(&lounge));
+        lounge
+    }
+
+    /// Start DIAL + YouTube Lounge discovery unconditionally whenever `dial_port != 0`,
+    /// retrying LAN IP detection cleanly if Wi-Fi comes up after boot.
+    pub fn start_dial(self: &Arc<Self>, cfg: &Config) {
         let port = cfg.quack.dial_port;
-        if port == 0 || !cfg.web.enabled || self.runtime.ctx.youtube.viewer_backend() != YouTubeViewerBackend::WpeTv {
+        if port == 0 {
             return;
         }
+        let lounge = self.ensure_youtube_lounge();
+        let yt_player = self.ensure_youtube_player(None);
+        let stop_competing = self.stop_competing_media_callback();
+        let youtube = Arc::clone(&self.runtime.ctx.youtube);
         let name = self.airplay_device_name.clone();
         let state_dir = cfg.state_dir();
         let dirty = self.ui_dirty.clone();
         let dial = Arc::downgrade(&self.dial);
+        let tokio_rt = self.tokio_rt.handle().clone();
         self.tokio_rt.spawn(async move {
-            let config = match tokio::task::spawn_blocking(move || crate::dial::device_config(name, port, &state_dir)).await {
-                Ok(Ok(config)) => config,
-                Ok(Err(err)) => {
-                    log::warn!("DIAL unavailable: {err}");
+            let mut retry_delay = Duration::from_secs(2);
+            let config = loop {
+                if dial.upgrade().is_none() {
                     return;
                 }
-                Err(err) => {
-                    log::warn!("DIAL startup worker: {err}");
-                    return;
+                let n = name.clone();
+                let d = state_dir.clone();
+                match tokio::task::spawn_blocking(move || crate::dial::device_config(n, port, &d)).await {
+                    Ok(Ok(cfg)) => break cfg,
+                    Ok(Err(err)) => {
+                        log::debug!("DIAL waiting for LAN IPv4 interface: {err}");
+                    }
+                    Err(err) => {
+                        log::warn!("DIAL startup worker failed: {err}");
+                        return;
+                    }
                 }
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(10));
             };
-            let (server, mut events) = match crate::dial::DialServer::start(config, crate::ui::webview::youtube_availability()).await {
+
+            let (_avail_tx, avail_rx) = tokio::sync::watch::channel(true);
+            let (server, mut events) = match crate::dial::DialServer::start(config, avail_rx).await {
                 Ok(started) => started,
                 Err(err) => {
                     log::warn!("DIAL unavailable: {err}");
                     return;
                 }
             };
+            server.set_lounge_screen_id(lounge.screen_id());
             if let Some(owner) = dial.upgrade() {
                 *owner.lock().unwrap() = Some(server);
             } else {
@@ -794,17 +858,31 @@ impl QuackApplianceController {
             }
             while let Some(event) = events.recv().await {
                 let Some(owner) = dial.upgrade() else { break };
-                let owner = owner.lock().unwrap();
-                let Some(server) = owner.as_ref() else { break };
-                if !server.event_is_current(&event) {
+                let is_current = {
+                    let guard = owner.lock().unwrap();
+                    let Some(server) = guard.as_ref() else { break };
+                    server.event_is_current(&event)
+                };
+                if !is_current {
                     continue;
                 }
                 match event {
                     crate::dial::DialEvent::LaunchYouTube(url) => {
-                        crate::ui::webview::request_youtube(url);
+                        let params = crate::dial::parse_launch_params(&url);
+                        let ui_wake_dirty = dirty.clone();
+                        crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+                            params,
+                            &tokio_rt,
+                            &youtube,
+                            &yt_player,
+                            &owner,
+                            Arc::clone(&stop_competing),
+                            Arc::new(move || ui_wake_dirty.mark()),
+                        );
                     }
                     crate::dial::DialEvent::StopYouTube => {
-                        crate::ui::webview::request_close_youtube();
+                        let _ = youtube.control("stop", None);
+                        yt_player.stop();
                     }
                 }
                 dirty.mark();
@@ -816,6 +894,7 @@ impl QuackApplianceController {
     /// Audio streams into Quack's single `audio::Player` mixer; `--onevent` metadata feeds
     /// `MusicService` and wakes the UI immediately.
     pub fn start_spotify_connect(&self, cfg: &Config, player: Player) {
+        let _ = self.ensure_youtube_player(Some(player.clone()));
         let Some(source) = cfg
             .quack
             .music
@@ -1232,6 +1311,10 @@ impl QuackApplianceController {
         if let Some(server) = dial.as_ref() {
             server.mark_youtube_stopped();
         }
+        drop(dial);
+        if let Some(ref yt_player) = *self.youtube_player.lock().unwrap() {
+            yt_player.stop();
+        }
         crate::ui::webview::request_close_youtube();
     }
 
@@ -1443,6 +1526,12 @@ impl Drop for QuackApplianceController {
     fn drop(&mut self) {
         self.home_ws_stop.store(true, Ordering::Release);
         self.stop_mcp_http();
+        if let Some(lounge) = self.youtube_lounge.lock().unwrap().take() {
+            lounge.shutdown();
+        }
+        if let Some(player) = self.youtube_player.lock().unwrap().take() {
+            player.shutdown();
+        }
         if let Some(handle) = self.family_link_sync_task.lock().unwrap().take() {
             handle.abort();
         }

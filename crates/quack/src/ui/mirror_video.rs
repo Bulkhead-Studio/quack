@@ -284,6 +284,8 @@ pub struct Mirror {
     gpu_unavailable: bool,
     frames: u64,
     started: Option<Instant>,
+    last_frame_at: Option<Instant>,
+    paused: bool,
     /// The sender's picture's aspect ratio (None: the frame as it is).
     aspect: Option<f32>,
     range_override: Option<YuvRange>,
@@ -322,6 +324,8 @@ impl Mirror {
             gpu_unavailable: false,
             frames: 0,
             started: None,
+            last_frame_at: None,
+            paused: false,
             aspect: None,
             range_override: None,
             caps_range: None,
@@ -350,10 +354,31 @@ impl Mirror {
         self.frames
     }
 
+    /// Inform the stall watchdog whether video playback is intentionally paused.
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused && !paused && self.frames > 0 {
+            self.last_frame_at = Some(Instant::now());
+        }
+        self.paused = paused;
+    }
+
     /// Connected this long and not one frame: the decoder is stuck (seen when a sender starts
     /// right after another one's session); the session has to be started again.
     pub fn stuck(&self, after: Duration) -> bool {
         self.frames == 0 && self.started.is_some_and(|t| t.elapsed() > after)
+    }
+
+    /// True if at least one frame was drawn, playback is not paused, and no new frame arrived within `after`.
+    pub fn frames_stalled(&self, after: Duration) -> bool {
+        self.frames_stalled_at(Instant::now(), after)
+    }
+
+    fn frames_stalled_at(&self, now: Instant, after: Duration) -> bool {
+        self.frames > 0
+            && !self.paused
+            && self
+                .last_frame_at
+                .is_some_and(|t| now.saturating_duration_since(t) > after)
     }
 
     /// Mirroring is on: connect (again every 20 ms until UxPlay's sink listens), take the
@@ -375,6 +400,8 @@ impl Mirror {
                     self.sock = Some(s);
                     self.frames = 0;
                     self.started = Some(Instant::now());
+                    self.last_frame_at = None;
+                    self.paused = false;
                 }
                 Err(_) => return None,
             }
@@ -475,6 +502,7 @@ impl Mirror {
                     return match converter.convert(l, fds, vw, vh, range) {
                         Ok(img) => {
                             self.frames += 1;
+                            self.last_frame_at = Some(Instant::now());
                             if self.frames == 1 {
                                 log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
                             }
@@ -490,6 +518,7 @@ impl Mirror {
         }
         let img = cpu::convert(l, fds, vw, vh, range)?;
         self.frames += 1;
+        self.last_frame_at = Some(Instant::now());
         if self.frames == 1 {
             log::info!(event = "mirror", width = l.width, height = l.height; "mirroring: first frame {}x{}", l.width, l.height);
         }
@@ -508,6 +537,8 @@ impl Mirror {
     /// Mirroring is over (or the socket broke).
     pub fn disconnect(&mut self, why: &str) {
         self.caps_range = None;
+        self.last_frame_at = None;
+        self.paused = false;
         #[cfg(feature = "qa")]
         {
             self.packed_nv12 = None;
@@ -1350,5 +1381,23 @@ mod tests {
         assert_eq!(scm_rights_fd_count(hdr.saturating_sub(1), hdr), 0);
         assert_eq!(scm_rights_fd_count(hdr, hdr), 0);
         assert_eq!(scm_rights_fd_count(hdr + 8, hdr), 2);
+    }
+
+    #[test]
+    fn frames_stalled_detects_mid_stream_freeze_when_not_paused() {
+        let mut m = Mirror::new(PathBuf::from("/tmp/nonexistent-mirror.sock"));
+        let t0 = Instant::now();
+        assert!(!m.frames_stalled_at(t0 + Duration::from_secs(10), Duration::from_secs(3)));
+
+        m.frames = 1;
+        m.last_frame_at = Some(t0);
+        assert!(!m.frames_stalled_at(t0 + Duration::from_secs(2), Duration::from_secs(3)));
+        assert!(m.frames_stalled_at(t0 + Duration::from_secs(4), Duration::from_secs(3)));
+
+        m.set_paused(true);
+        assert!(!m.frames_stalled_at(t0 + Duration::from_secs(20), Duration::from_secs(3)));
+
+        m.set_paused(false);
+        assert!(!m.frames_stalled(Duration::from_secs(3)));
     }
 }

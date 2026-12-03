@@ -266,7 +266,7 @@ impl QuackApplianceController {
             self.stop_local_music();
             self.runtime.ctx.sounds.close();
             let _ = self.runtime.ctx.youtube.stop();
-            crate::ui::webview::request_close_youtube();
+            self.stop_youtube_receiver();
         }
         self.runtime.ctx.music.set_external_session(ext);
         *self.airplay_music.lock().unwrap() = music;
@@ -427,7 +427,7 @@ impl QuackUiDriver {
             }
             self.controller.runtime.ctx.sounds.close();
             let _ = self.controller.runtime.ctx.youtube.stop();
-            crate::ui::webview::request_close_youtube();
+            self.controller.stop_youtube_receiver();
         }
         self.last_mirror_active = mirror_active;
 
@@ -493,7 +493,7 @@ impl QuackUiDriver {
             }
             self.controller.runtime.ctx.sounds.close();
             let _ = self.controller.runtime.ctx.youtube.stop();
-            crate::ui::webview::request_close_youtube();
+            self.controller.stop_youtube_receiver();
         }
 
         let provider = self.controller.runtime.ctx.music.now_playing();
@@ -532,7 +532,7 @@ impl QuackUiDriver {
                 });
             if !paired_youtube_wpe {
                 let _ = self.controller.runtime.ctx.youtube.stop();
-                crate::ui::webview::request_close_youtube();
+                self.controller.stop_youtube_receiver();
             }
             if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
                 let _ = self.core_tx.send(CoreEvent::Ui(
@@ -787,6 +787,8 @@ impl QuackUiDriver {
     }
 
     pub(super) fn project_cameras(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
+        self.sync_native_youtube_fast(screen);
+
         let ctx = &self.controller.runtime.ctx;
         let mut state = ctx.cameras.lock().unwrap();
         screen.set_cameras_available(state.has_cameras());
@@ -842,6 +844,111 @@ impl QuackUiDriver {
         let _ = phase;
     }
 
+    pub(super) fn sync_native_youtube_fast(&mut self, screen: &impl Screen) {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct NativeYouTubeUiSync {
+            video: Option<crate::youtube_player::UiYouTubeVideo>,
+            control_rev: u64,
+            seek_rev: u64,
+            last_browse_sig: Option<(String, Vec<String>)>,
+        }
+
+        thread_local! {
+            static NATIVE_YT_UI: RefCell<NativeYouTubeUiSync> = RefCell::new(NativeYouTubeUiSync::default());
+        }
+
+        let yt_player = self
+            .controller
+            .ensure_youtube_player(Some(self.player.clone()));
+        yt_player.set_duck(self.controller.is_voice_speaking());
+
+        let youtube = &self.controller.runtime.ctx.youtube;
+        if crate::youtube_player::take_stop_requested() {
+            yt_player.stop();
+            if youtube.playback_state().status != YouTubeStatus::Idle {
+                let _ = youtube.stop();
+            }
+        }
+        let pb = youtube.playback_state();
+        let seek_rev = youtube.seek_revision();
+        let control_rev = youtube.control_revision();
+
+        let (frame, browse_changed) = NATIVE_YT_UI.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if control_rev != st.control_rev {
+                st.control_rev = control_rev;
+                if seek_rev != st.seek_rev {
+                    st.seek_rev = seek_rev;
+                    yt_player.seek(pb.position_secs);
+                } else {
+                    match pb.status {
+                        YouTubeStatus::Paused => yt_player.pause(),
+                        YouTubeStatus::Playing => yt_player.resume(),
+                        YouTubeStatus::Idle | YouTubeStatus::Browsing => yt_player.stop(),
+                    }
+                }
+            } else if seek_rev != st.seek_rev {
+                st.seek_rev = seek_rev;
+                yt_player.seek(pb.position_secs);
+            }
+
+            let video_sock = yt_player.video_sock();
+            let frame = st
+                .video
+                .get_or_insert_with(|| crate::youtube_player::UiYouTubeVideo::new(video_sock))
+                .poll_frame(crate::youtube_player::is_visible());
+            let results = youtube.last_results();
+            let category = youtube.browse_category();
+            let sig = (
+                category.clone(),
+                results.iter().map(|v| v.video_id.clone()).collect::<Vec<_>>(),
+            );
+            let changed = if st.last_browse_sig.as_ref() != Some(&sig) {
+                st.last_browse_sig = Some(sig);
+                Some((results, category))
+            } else {
+                None
+            };
+            (frame, changed)
+        });
+
+        if let Some((results, category)) = browse_changed {
+            let rows: Vec<YouTubeVideoView> = results
+                .into_iter()
+                .map(|v| YouTubeVideoView {
+                    id: v.video_id,
+                    title: v.title,
+                    channel: v.channel,
+                    duration: fmt_mmss(v.duration_secs),
+                    thumb: Image::default(),
+                })
+                .collect();
+            screen.set_youtube_browse(&rows, &category);
+        }
+
+        if let Some((img, _, _)) = frame {
+            let yt_playing = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
+            let yt_paused = pb.status == YouTubeStatus::Paused;
+            let yt_progress = if pb.duration_secs > 0 {
+                (pb.position_secs as f32 / pb.duration_secs as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            screen.set_youtube_playback(
+                yt_playing,
+                img,
+                pb.title.as_deref().unwrap_or(""),
+                pb.channel.as_deref().unwrap_or(""),
+                &fmt_mmss(pb.position_secs),
+                &fmt_mmss(pb.duration_secs),
+                yt_progress,
+                yt_paused,
+            );
+        }
+    }
+
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
         use quack_agent::music::MusicProviderKind;
 
@@ -851,11 +958,7 @@ impl QuackUiDriver {
             self.last_youtube_stop_revision = revision;
             self.controller.stop_youtube_receiver();
         }
-        let helper_online = youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
-            && crate::ui::webview::youtube_available();
-        if self.controller.web_enabled && youtube.viewer_backend() == YouTubeViewerBackend::WpeTv {
-            youtube.set_viewer_ready(helper_online);
-        }
+
         let launch_rev = youtube.launch_revision();
         let just_launched = launch_rev != self.last_youtube_launch_revision;
         if just_launched {
@@ -898,13 +1001,22 @@ impl QuackUiDriver {
                         .core_tx
                         .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
                 }
-            }
-            if helper_online && let Some(url) = state.viewer_url {
-                crate::ui::webview::request_youtube_url(url);
+                if state.viewer_backend == YouTubeViewerBackend::NativeGStreamer
+                    && matches!(state.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+                    && let Some(ref vid) = state.video_id
+                {
+                    let yt_player = self
+                        .controller
+                        .ensure_youtube_player(Some(self.player.clone()));
+                    yt_player.play(vid.clone(), state.position_secs, false);
+                    if let Some(ref srv) = *self.controller.dial.lock().unwrap() {
+                        srv.mark_youtube_running(vid);
+                    }
+                }
             }
         }
-        let webview_active = crate::ui::webview::youtube_active();
-        if self.last_youtube_webview_active && !webview_active && !just_launched {
+        let receiver_active = crate::ui::webview::youtube_active();
+        if self.last_youtube_webview_active && !receiver_active && !just_launched {
             let state = youtube.playback_state();
             if state.status != YouTubeStatus::Idle {
                 let np = self.controller.runtime.ctx.music.now_playing();
@@ -919,13 +1031,10 @@ impl QuackUiDriver {
                 }
             }
         }
-        self.last_youtube_webview_active = webview_active;
+        self.last_youtube_webview_active = receiver_active;
         let dial = self.controller.dial.lock().unwrap();
-        if let Some(server) = dial.as_ref().filter(|_| !helper_online) {
-            server.mark_youtube_stopped();
-        }
-        screen.set_youtube_receiver_available(helper_online, dial.is_some() && helper_online);
-        screen.set_youtube_receiver_active(webview_active);
+        screen.set_youtube_receiver_available(true, dial.is_some());
+        screen.set_youtube_receiver_active(receiver_active);
     }
 
     pub(super) fn prepare_sound(&mut self) {

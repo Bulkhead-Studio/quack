@@ -124,7 +124,7 @@ pub struct QuackCfg {
     pub focus: FocusCfg,
     /// Runtime UI and spoken language configuration (`[quack.locale]`).
     pub locale: LocaleConfig,
-    /// YouTube TV viewer backend: `wpe_tv` | `cattube` | `mpv_ytdlp`.
+    /// YouTube viewer backend: `native_gstreamer` (default) | `wpe_tv` (legacy alias) | `cattube` | `mpv_ytdlp`.
     pub youtube_viewer: String,
     /// DIAL HTTP port. Zero disables LAN discovery.
     pub dial_port: u16,
@@ -231,7 +231,7 @@ impl Default for QuackCfg {
             presence: crate::presence::PresenceConfig::default(),
             focus: FocusCfg::default(),
             locale: LocaleConfig::default(),
-            youtube_viewer: "wpe_tv".into(),
+            youtube_viewer: "native_gstreamer".into(),
             dial_port: crate::dial::DEFAULT_DIAL_PORT,
             cameras: quack_agent::cameras::CamerasConfig::default(),
             go2rtc: None,
@@ -991,7 +991,7 @@ impl Config {
         one_of(
             "quack.youtube_viewer",
             &self.quack.youtube_viewer,
-            &["wpe_tv", "cattube", "mpv_ytdlp"],
+            &["native_gstreamer", "wpe_tv", "cattube", "mpv_ytdlp"],
         )?;
         for ip in &self.quack.mcp_allow_ips {
             ip.parse::<std::net::IpAddr>()
@@ -1438,7 +1438,7 @@ mod tests {
         );
         let (c, _) = load(Some(&p), false).unwrap();
         assert_eq!(c.quack.model, quack_agent::voice::DEFAULT_GEMINI_LIVE_MODEL);
-        assert_eq!(c.quack.model, "models/gemini-3.8-live");
+        assert_eq!(c.quack.model, "models/gemini-4-live");
         assert_eq!(c.quack.api_key_env, "GEMINI_API_KEY");
         assert_eq!(c.quack.mcp_bind, "127.0.0.1:8765");
         assert_eq!(c.quack.youtube_viewer, "wpe_tv");
@@ -1452,6 +1452,7 @@ mod tests {
         assert!(c.quack.calendar_ics_url.is_empty());
 
         let def = Config::default();
+        assert_eq!(def.quack.youtube_viewer, "native_gstreamer");
         assert_eq!(def.quack.locale.ui_language, "en");
         assert_eq!(def.quack.locale.spoken_languages, vec!["en".to_string()]);
         assert!(def.quack.locale.follow_spoken_language);

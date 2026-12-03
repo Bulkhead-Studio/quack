@@ -87,6 +87,7 @@ component VoiceAction inherits Rectangle {
     in property <bool> selected;
     in property <length> font-size: 22px;
     callback clicked();
+    preferred-width: max(88px, label.preferred-width + 28px);
     height: 56px;
     border-radius: 12px;
     background: action.pressed ? Theme.surface-3
@@ -94,7 +95,7 @@ component VoiceAction inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => { root.clicked(); }
-    Text {
+    label := Text {
         width: parent.width - 12px;
         x: 6px;
         text: root.text;
@@ -3079,17 +3080,17 @@ export component CompanionWindow inherits Window {
         property <length> margin: 48px;
         property <length> column-width: parent.width - 2 * self.margin;
         property <length> middle-slot: (parent.width - Grid.slot-width) / 2;
-        property <length> list-y: Grid.page-y;
-        property <length> band-y: root.portrait ? (parent.height - 152px) : min(Grid.band-y, parent.height - 152px);
-        property <length> list-height: self.band-y - self.list-y - 20px;
         property <bool> has-sessions: root.chat.length > 0 && root.chat[0].kind == "card";
         property <bool> viewing-session: self.has-sessions && root.chat-open-session-id != "";
         property <bool> legacy-flat: root.chat.length > 0 && !self.has-sessions;
+        property <bool> show-session-strip: self.viewing-session && root.chat-open-session-title != "";
+        property <length> list-y: Grid.page-y + (self.show-session-strip ? 42px : 0px);
+        property <length> pill-lift: root.now-playing-mini-pill-visible ? 48px : 0px;
+        property <length> band-y: (root.portrait ? (parent.height - 152px) : min(Grid.band-y, parent.height - 152px)) - self.pill-lift;
+        property <length> list-height: self.band-y - self.list-y - 20px;
 
         QuackPageHeader {
-            title: chat-page.viewing-session && root.chat-open-session-title != ""
-                ? root.chat-open-session-title
-                : root.t.conversations;
+            title: root.t.conversations;
             still: root.is-night || root.still;
             back => {
                 if (chat-page.viewing-session) {
@@ -3100,15 +3101,16 @@ export component CompanionWindow inherits Window {
             }
             if root.save-chat && !chat-page.viewing-session: Rectangle {
                 height: 52px;
-                width: history-pill.preferred-width + 20px;
+                width: min(210px, history-pill.preferred-width);
                 border-radius: 26px;
                 background: Theme.surface;
                 border-width: 1px;
                 border-color: Theme.line;
                 history-pill := HorizontalLayout {
-                    x: 16px;
+                    padding-left: 14px;
+                    padding-right: 10px;
                     height: parent.height;
-                    spacing: 4px;
+                    spacing: 6px;
                     alignment: center;
                     Text {
                         text: "History";
@@ -3139,10 +3141,42 @@ export component CompanionWindow inherits Window {
                 }
             }
             if chat-page.viewing-session && root.chat-open-session-meta != "": Text {
+                max-width: root.portrait ? 200px : 340px;
                 text: root.chat-open-session-meta;
                 font-size: 17px;
                 color: Theme.text-3;
+                horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
                 vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Dedicated session prompt sub-header bar so long titles never crowd QuackPageHeader in portrait.
+        if chat-page.show-session-strip: Rectangle {
+            x: chat-page.margin;
+            y: Grid.page-y - 4px;
+            width: chat-page.column-width;
+            height: 36px;
+
+            Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 30px;
+                text: root.chat-open-session-title;
+                font-size: 20px;
+                font-weight: 500;
+                color: Theme.text-2;
+                horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Rectangle {
+                x: 0px;
+                y: 35px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line;
             }
         }
 
@@ -3253,146 +3287,253 @@ export component CompanionWindow inherits Window {
         }
 
         // Distinct conversation session list (newest session at the top).
-        if chat-page.has-sessions && !chat-page.viewing-session: session-list := Flickable {
+        if chat-page.has-sessions && !chat-page.viewing-session: Rectangle {
             x: chat-page.margin;
             y: chat-page.list-y;
             width: chat-page.column-width;
             height: chat-page.list-height;
-            content-height: max(self.height, session-cards.preferred-height + 16px);
-            session-cards := VerticalLayout {
-                width: session-list.width;
-                spacing: 0px;
-                padding-top: 4px;
-                padding-bottom: 12px;
-                for line[i] in root.chat: Rectangle {
-                    visible: line.kind == "card";
-                    height: line.kind == "card" ? 128px : 0px;
-                    if line.kind == "card": Rectangle {
-                        width: parent.width;
-                        height: 114px;
-                        border-radius: 16px;
-                        background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.line;
-                        HorizontalLayout {
-                            x: 22px;
-                            y: 18px;
-                            width: parent.width - 74px;
-                            height: 32px;
-                            spacing: 16px;
+            clip: true;
+
+            session-list := Flickable {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.width;
+                content-height: max(self.height, session-cards.preferred-height + 16px);
+                session-cards := VerticalLayout {
+                    width: session-list.width;
+                    spacing: 0px;
+                    padding-top: 4px;
+                    padding-bottom: 12px;
+                    for line[i] in root.chat: Rectangle {
+                        visible: line.kind == "card";
+                        height: line.kind == "card" ? 128px : 0px;
+                        if line.kind == "card": Rectangle {
+                            width: parent.width - 10px;
+                            height: 114px;
+                            border-radius: 16px;
+                            background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            HorizontalLayout {
+                                x: 22px;
+                                y: 18px;
+                                width: parent.width - 74px;
+                                height: 32px;
+                                spacing: 16px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: line.text;
+                                    accessible-role: text;
+                                    accessible-label: line.text;
+                                    font-size: 22px;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: i + 1 < root.chat.length ? root.chat[i + 1].text : "";
+                                    accessible-role: text;
+                                    accessible-label: self.text;
+                                    font-size: 16px;
+                                    color: Theme.text-3;
+                                    vertical-alignment: center;
+                                }
+                            }
                             Text {
-                                horizontal-stretch: 1;
-                                text: line.text;
+                                x: 22px;
+                                y: 56px;
+                                width: parent.width - 74px;
+                                height: 40px;
+                                text: i + 2 < root.chat.length ? root.chat[i + 2].text : "";
                                 accessible-role: text;
-                                accessible-label: line.text;
-                                font-size: 22px;
-                                font-weight: 600;
-                                color: Theme.text;
+                                accessible-label: self.text;
+                                font-size: 19px;
+                                color: Theme.text-2;
+                                horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            Text {
-                                text: i + 1 < root.chat.length ? root.chat[i + 1].text : "";
-                                accessible-role: text;
-                                accessible-label: self.text;
-                                font-size: 16px;
+                            Icon {
+                                x: parent.width - 44px;
+                                y: (parent.height - 28px) / 2;
+                                width: 28px;
+                                height: 28px;
+                                source: Icons.chevron-right-28;
                                 color: Theme.text-3;
-                                vertical-alignment: center;
                             }
-                        }
-                        Text {
-                            x: 22px;
-                            y: 56px;
-                            width: parent.width - 74px;
-                            height: 40px;
-                            text: i + 2 < root.chat.length ? root.chat[i + 2].text : "";
-                            accessible-role: text;
-                            accessible-label: self.text;
-                            font-size: 19px;
-                            color: Theme.text-2;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Icon {
-                            x: parent.width - 44px;
-                            y: (parent.height - 28px) / 2;
-                            width: 28px;
-                            height: 28px;
-                            source: Icons.chevron-right-28;
-                            color: Theme.text-3;
-                        }
-                        card-touch := TouchArea {
-                            accessible-role: button;
-                            accessible-label: "Open conversation " + line.text;
-                            clicked => {
-                                Feedback.tap();
-                                root.chat-open-session-title = line.text;
-                                root.chat-open-session-meta = i + 1 < root.chat.length ? root.chat[i + 1].text : "";
-                                root.chat-open-session-id = i + 3 < root.chat.length ? root.chat[i + 3].text : "";
+                            card-touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Open conversation " + line.text;
+                                clicked => {
+                                    Feedback.tap();
+                                    root.chat-open-session-title = line.text;
+                                    root.chat-open-session-meta = i + 1 < root.chat.length ? root.chat[i + 1].text : "";
+                                    root.chat-open-session-id = i + 3 < root.chat.length ? root.chat[i + 3].text : "";
+                                }
                             }
                         }
                     }
+                }
+            }
+            if session-list.content-y < -4px: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 20px;
+                background: @linear-gradient(180deg, Theme.bg 0%, Theme.bg.with-alpha(0) 100%);
+            }
+            if session-list.content-height > session-list.height + 2px
+                && session-list.content-y > session-list.height - session-list.content-height + 4px: Rectangle {
+                x: 0px;
+                y: parent.height - 20px;
+                width: parent.width;
+                height: 20px;
+                background: @linear-gradient(0deg, Theme.bg 0%, Theme.bg.with-alpha(0) 100%);
+            }
+            if session-list.content-height > session-list.height + 2px: Rectangle {
+                x: parent.width - 3px;
+                y: 4px;
+                width: 3px;
+                height: parent.height - 8px;
+                border-radius: 1.5px;
+                background: Theme.line.with-alpha(0.5);
+                Rectangle {
+                    property <length> track-h: parent.height;
+                    property <length> thumb-h: max(28px, self.track-h * session-list.height / max(1px, session-list.content-height));
+                    property <length> max-scroll: max(1px, session-list.content-height - session-list.height);
+                    x: 0px;
+                    y: clamp(-session-list.content-y / self.max-scroll, 0, 1) * (self.track-h - self.thumb-h);
+                    width: parent.width;
+                    height: self.thumb-h;
+                    border-radius: 1.5px;
+                    background: Theme.text-3.with-alpha(0.55);
                 }
             }
         }
 
         // Single open session thread (or legacy flat rows for direct BiDi rendering tests).
-        if chat-page.viewing-session || chat-page.legacy-flat: chat-list := Flickable {
-            x: chat-page.margin;
-            y: chat-page.list-y;
-            width: chat-page.column-width;
-            height: chat-page.list-height;
-            content-height: max(self.height, lines.preferred-height);
-            // Newest at the bottom: starts scrolled to the end (a flick replaces this binding).
-            content-y: min(0px, self.height - self.content-height);
-            lines := VerticalLayout {
-                y: max(0px, chat-list.height - self.preferred-height);
-                width: chat-list.width;
-                spacing: 0px;
-                for line in root.chat: Rectangle {
-                    property <bool> is-hdr: chat-page.viewing-session
-                        ? (line.kind == "hdr:" + root.chat-open-session-id)
-                        : (line.kind == "sep");
-                    property <bool> is-usr: chat-page.viewing-session
-                        ? (line.kind == "usr:" + root.chat-open-session-id)
-                        : (line.kind == "user");
-                    property <bool> is-bot: chat-page.viewing-session
-                        ? (line.kind == "bot:" + root.chat-open-session-id)
-                        : (line.kind == "character");
-                    property <bool> shown: self.is-hdr || self.is-usr || self.is-bot;
-                    visible: self.shown;
-                    height: !self.shown ? 0px : (self.is-hdr ? 40px : self.is-usr ? user.height : char.height) + 16px;
-                    if self.shown: Rectangle {
-                        width: parent.width;
-                        height: parent.height - 16px;
-                        accessible-role: text;
-                        accessible-label: line.text;
-                    }
-                    if self.is-hdr: ChatSeparator {
-                        width: parent.width;
-                        text: line.text;
-                    }
-                    user := ChatUser {
-                        width: parent.width;
-                        visible: parent.is-usr;
-                        text: parent.is-usr ? line.text : "";
-                    }
-                    char := ChatCharacter {
-                        width: parent.width;
-                        visible: parent.is-bot;
-                        text: parent.is-bot ? line.text : "";
-                    }
-                }
-            }
-        }
-
-        // Older lines fade out under the header when reading a thread.
         if chat-page.viewing-session || chat-page.legacy-flat: Rectangle {
             x: chat-page.margin;
             y: chat-page.list-y;
             width: chat-page.column-width;
-            height: 28px;
-            background: @linear-gradient(180deg, #000000 0%, #00000000 100%);
+            height: chat-page.list-height;
+            clip: true;
+
+            chat-list := Flickable {
+                width: parent.width - 10px;
+                height: parent.height;
+                content-width: self.width;
+                property <length> tracked-content-h: max(self.height, lines.preferred-height);
+                property <bool> is-single-turn: chat-page.viewing-session
+                    && (root.chat-open-session-meta.ends-with(" · 1 turn")
+                        || root.chat-open-session-meta.ends-with(" · 1 turn\u{2069}"));
+                property <bool> auto-follow: !(self.is-single-turn && self.tracked-content-h > self.height);
+                property <length> last-auto-y: 0px;
+                content-height: self.tracked-content-h;
+                function sync-viewport(initial: bool) {
+                    if (initial && self.is-single-turn && self.tracked-content-h > self.height) {
+                        self.auto-follow = false;
+                        self.last-auto-y = 0px;
+                        self.content-y = 0px;
+                    } else if (initial || self.auto-follow) {
+                        self.auto-follow = true;
+                        let target-y = min(0px, self.height - self.tracked-content-h);
+                        self.last-auto-y = target-y;
+                        self.content-y = target-y;
+                    }
+                }
+                init => { self.sync-viewport(true); }
+                changed tracked-content-h => { self.sync-viewport(false); }
+                changed is-single-turn => {
+                    if (!self.is-single-turn) {
+                        self.auto-follow = true;
+                        self.sync-viewport(false);
+                    }
+                }
+                changed content-y => {
+                    if (abs(self.content-y - self.last-auto-y) > 2px) {
+                        self.auto-follow = self.tracked-content-h <= self.height
+                            || self.content-y <= (self.height - self.tracked-content-h) + 24px;
+                    }
+                }
+                flicked => {
+                    self.auto-follow = self.tracked-content-h <= self.height
+                        || self.content-y <= (self.height - self.tracked-content-h) + 24px;
+                }
+                lines := VerticalLayout {
+                    y: max(0px, chat-list.height - self.preferred-height);
+                    width: chat-list.width;
+                    spacing: 0px;
+                    for line in root.chat: VerticalLayout {
+                        property <bool> is-hdr: chat-page.viewing-session
+                            ? (line.kind == "hdr:" + root.chat-open-session-id)
+                            : (line.kind == "sep");
+                        property <bool> is-usr: chat-page.viewing-session
+                            ? (line.kind == "usr:" + root.chat-open-session-id)
+                            : (line.kind == "user");
+                        property <bool> is-bot: chat-page.viewing-session
+                            ? (line.kind == "bot:" + root.chat-open-session-id)
+                            : (line.kind == "character");
+                        property <bool> shown: self.is-hdr || self.is-usr || self.is-bot;
+                        visible: self.shown;
+                        padding-bottom: self.shown ? 16px : 0px;
+                        if self.is-hdr: ChatSeparator {
+                            width: parent.width;
+                            text: line.text;
+                            accessible-role: text;
+                            accessible-label: line.text;
+                        }
+                        if self.is-usr: ChatUser {
+                            width: parent.width;
+                            text: line.text;
+                            accessible-role: text;
+                            accessible-label: line.text;
+                        }
+                        if self.is-bot: ChatCharacter {
+                            width: parent.width;
+                            text: line.text;
+                            accessible-role: text;
+                            accessible-label: line.text;
+                        }
+                    }
+                }
+            }
+            if chat-list.content-y < -4px: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 24px;
+                background: @linear-gradient(180deg, Theme.bg 0%, Theme.bg.with-alpha(0) 100%);
+            }
+            if chat-list.tracked-content-h > chat-list.height + 2px
+                && chat-list.content-y > chat-list.height - chat-list.tracked-content-h + 4px: Rectangle {
+                x: 0px;
+                y: parent.height - 24px;
+                width: parent.width;
+                height: 24px;
+                background: @linear-gradient(0deg, Theme.bg 0%, Theme.bg.with-alpha(0) 100%);
+            }
+            if chat-list.tracked-content-h > chat-list.height + 2px: Rectangle {
+                x: parent.width - 3px;
+                y: 4px;
+                width: 3px;
+                height: parent.height - 8px;
+                border-radius: 1.5px;
+                background: Theme.line.with-alpha(0.5);
+                Rectangle {
+                    property <length> track-h: parent.height;
+                    property <length> thumb-h: max(28px, self.track-h * chat-list.height / max(1px, chat-list.tracked-content-h));
+                    property <length> max-scroll: max(1px, chat-list.tracked-content-h - chat-list.height);
+                    x: 0px;
+                    y: clamp(-chat-list.content-y / self.max-scroll, 0, 1) * (self.track-h - self.thumb-h);
+                    width: parent.width;
+                    height: self.thumb-h;
+                    border-radius: 1.5px;
+                    background: Theme.text-3.with-alpha(0.55);
+                }
+            }
         }
 
         if root.save-chat: BareButton {
@@ -5646,10 +5787,11 @@ export component CompanionWindow inherits Window {
         property <bool> moved-away: false;
         property <length> last-distance: 0px;
         property <length> last-cross: 0px;
-        enabled: root.shell-gestures-enabled && !root.control-open;
+        enabled: root.shell-gestures-enabled && !root.control-open
+            && !(direction == 1 && root.norm-page == "chat" && root.chat-open-session-id != "");
         x: direction == -1 ? 0px : root.width - self.width;
         y: direction == -1 ? max(28px, root.voice-bar-height) : max(88px, root.voice-bar-height);
-        width: 64px;
+        width: root.norm-page == "chat" ? 28px : 64px;
         height: root.height - self.y - 52px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
@@ -5903,7 +6045,7 @@ export component CompanionWindow inherits Window {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            if root.voice-preview != "": Rectangle {
+            if root.voice-preview != "" && root.state == "error": Rectangle {
                 x: 84px;
                 y: 0px;
                 width: parent.width - 108px;
@@ -5932,6 +6074,40 @@ export component CompanionWindow inherits Window {
                     overflow: elide;
                     accessible-role: text;
                     accessible-label: self.text;
+                }
+            }
+            if root.voice-preview != "" && root.state != "error": Rectangle {
+                x: 84px;
+                y: 8px;
+                width: parent.width - 108px;
+                height: 54px;
+                clip: true;
+
+                caption-text := Text {
+                    property <bool> rtl: root.voice-preview.starts-with("\u{2067}");
+                    x: 0px;
+                    width: parent.width;
+                    y: self.preferred-height <= parent.height
+                        ? (parent.height - self.preferred-height) / 2
+                        : parent.height - self.preferred-height;
+                    animate y {
+                        duration: (root.is-night || root.still || root.orient-snapping) ? 0ms : 160ms;
+                        easing: ease-out;
+                    }
+                    text: root.voice-preview;
+                    font-size: 19px;
+                    color: Theme.text;
+                    horizontal-alignment: self.rtl ? right : left;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                if caption-text.preferred-height > parent.height: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 14px;
+                    background: @linear-gradient(180deg, Theme.surface 0%, Theme.surface.with-alpha(0) 100%);
                 }
             }
 
@@ -6066,58 +6242,122 @@ export component CompanionWindow inherits Window {
                     }
                 }
             }
-            live-list := Flickable {
+            Rectangle {
                 x: 28px;
                 y: 112px;
                 width: parent.width - 56px;
                 height: parent.height - 224px;
-                content-height: max(self.height, live-lines.preferred-height);
-                content-y: min(0px, self.height - self.content-height);
-                live-lines := VerticalLayout {
-                    width: live-list.width;
-                    spacing: 18px;
-                    for line in root.dialogue-thread: Rectangle {
-                        height: line.kind == "user" ? live-user.height : live-reply.height;
-                        accessible-role: text;
-                        accessible-label: line.text;
-                        live-user := ChatUser {
-                            width: parent.width;
-                            visible: line.kind == "user";
-                            text: line.kind == "user" ? line.text : "";
+                clip: true;
+
+                live-list := Flickable {
+                    width: parent.width - 10px;
+                    height: parent.height;
+                    content-width: self.width;
+                    property <length> tracked-content-h: max(self.height, live-lines.preferred-height);
+                    property <bool> auto-follow: true;
+                    property <length> last-auto-y: 0px;
+                    content-height: self.tracked-content-h;
+                    function sync-viewport() {
+                        if (self.auto-follow) {
+                            let target-y = min(0px, self.height - self.tracked-content-h);
+                            self.last-auto-y = target-y;
+                            self.content-y = target-y;
                         }
-                        live-reply := ChatCharacter {
-                            width: parent.width;
-                            visible: line.kind == "character";
-                            text: line.kind == "character" ? line.text : "";
+                    }
+                    init => { self.sync-viewport(); }
+                    changed tracked-content-h => { self.sync-viewport(); }
+                    changed content-y => {
+                        if (abs(self.content-y - self.last-auto-y) > 2px) {
+                            self.auto-follow = self.tracked-content-h <= self.height
+                                || self.content-y <= (self.height - self.tracked-content-h) + 24px;
+                        }
+                    }
+                    flicked => {
+                        self.auto-follow = self.tracked-content-h <= self.height
+                            || self.content-y <= (self.height - self.tracked-content-h) + 24px;
+                    }
+                    live-lines := VerticalLayout {
+                        width: live-list.width;
+                        spacing: 18px;
+                        for line in root.dialogue-thread: VerticalLayout {
+                            property <bool> shown: line.kind == "user" || line.kind == "character";
+                            visible: self.shown;
+                            if line.kind == "user": ChatUser {
+                                width: parent.width;
+                                text: line.text;
+                                accessible-role: text;
+                                accessible-label: line.text;
+                            }
+                            if line.kind == "character": ChatCharacter {
+                                width: parent.width;
+                                text: line.text;
+                                accessible-role: text;
+                                accessible-label: line.text;
+                            }
                         }
                     }
                 }
+                if live-list.content-y < -4px: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 18px;
+                    background: @linear-gradient(180deg, Theme.surface 0%, Theme.surface.with-alpha(0) 100%);
+                }
+                if live-list.tracked-content-h > live-list.height + 2px
+                    && live-list.content-y > live-list.height - live-list.tracked-content-h + 4px: Rectangle {
+                    x: 0px;
+                    y: parent.height - 18px;
+                    width: parent.width;
+                    height: 18px;
+                    background: @linear-gradient(0deg, Theme.surface 0%, Theme.surface.with-alpha(0) 100%);
+                }
+                if live-list.tracked-content-h > live-list.height + 2px: Rectangle {
+                    x: parent.width - 3px;
+                    y: 4px;
+                    width: 3px;
+                    height: parent.height - 8px;
+                    border-radius: 1.5px;
+                    background: Theme.line.with-alpha(0.5);
+                    Rectangle {
+                        property <length> track-h: parent.height;
+                        property <length> thumb-h: max(28px, self.track-h * live-list.height / max(1px, live-list.tracked-content-h));
+                        property <length> max-scroll: max(1px, live-list.tracked-content-h - live-list.height);
+                        x: 0px;
+                        y: clamp(-live-list.content-y / self.max-scroll, 0, 1) * (self.track-h - self.thumb-h);
+                        width: parent.width;
+                        height: self.thumb-h;
+                        border-radius: 1.5px;
+                        background: Theme.text-3.with-alpha(0.55);
+                    }
+                }
             }
-            if root.conversation && root.state != "error": VoiceAction {
+            HorizontalLayout {
                 x: 28px;
                 y: parent.height - 84px;
-                width: 196px;
-                text: root.t.keep-reading;
-                selected: root.voice-keep-reading;
-                accessible-checkable: true;
-                accessible-checked: root.voice-keep-reading;
-                clicked => { root.voice-keep-reading = !root.voice-keep-reading; }
-            }
-            if root.conversation && root.state != "error": VoiceAction {
-                x: parent.width - 222px;
-                y: parent.height - 84px;
-                width: 88px;
-                text: root.t.stop;
-                clicked => { root.dismiss-voice(); }
-            }
-            VoiceAction {
-                x: parent.width - 124px;
-                y: parent.height - 84px;
-                width: 96px;
-                text: root.t.close;
-                clicked => {
-                    root.voice-thread-open = false;
-                    root.voice-keep-reading = false;
+                width: parent.width - 56px;
+                height: 56px;
+                spacing: 10px;
+                if root.conversation && root.state != "error": VoiceAction {
+                    text: root.t.keep-reading;
+                    selected: root.voice-keep-reading;
+                    accessible-checkable: true;
+                    accessible-checked: root.voice-keep-reading;
+                    clicked => { root.voice-keep-reading = !root.voice-keep-reading; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                if root.conversation && root.state != "error": VoiceAction {
+                    text: root.t.stop;
+                    clicked => { root.dismiss-voice(); }
+                }
+                VoiceAction {
+                    text: root.t.close;
+                    clicked => {
+                        root.voice-thread-open = false;
+                        root.voice-keep-reading = false;
+                    }
                 }
             }
         }

@@ -33,6 +33,8 @@ pub mod volume;
 pub mod wake_enroll;
 pub mod wake_models;
 pub mod wake_thread;
+pub mod youtube_lounge;
+pub mod youtube_player;
 
 pub mod signals {
     //! SIGINT, SIGTERM and SIGHUP only set a flag; every loop checks it and leaves normally,

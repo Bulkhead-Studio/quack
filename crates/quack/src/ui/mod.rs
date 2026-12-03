@@ -1615,10 +1615,10 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_night_alarm(self, alarm);
             }
             fn set_heard(&self, s: &str) {
-                $m::CompanionWindow::set_heard(self, s.into())
+                $m::CompanionWindow::set_heard(self, format_voice_bar_preview(s).into())
             }
             fn set_answer(&self, s: &str) {
-                $m::CompanionWindow::set_answer(self, s.into())
+                $m::CompanionWindow::set_answer(self, format_voice_bar_preview(s).into())
             }
             fn set_wave(&self, bars: &[f32]) {
                 // Update the existing model row by row (only the bars redraw); replace it when
@@ -1652,24 +1652,56 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_stop_word_enabled(self, enabled);
             }
             fn set_chat(&self, rows: &[(String, String)]) {
-                let v: Vec<$m::ChatRow> = rows
+                let open_id = $m::CompanionWindow::get_chat_open_session_id(self);
+                if !open_id.is_empty() && rows.first().is_some_and(|(k, _)| k == "card") {
+                    let matched_meta = rows
+                        .chunks(4)
+                        .take_while(|chunk| chunk.len() == 4 && chunk[0].0 == "card")
+                        .find(|chunk| chunk[3].0 == "card-id" && chunk[3].1 == open_id.as_str())
+                        .map(|chunk| chunk[1].1.as_str());
+                    if let Some(meta) = matched_meta {
+                        $m::CompanionWindow::set_chat_open_session_meta(
+                            self,
+                            format_thread_text(meta).into(),
+                        );
+                    } else {
+                        $m::CompanionWindow::set_chat_open_session_id(self, "".into());
+                        $m::CompanionWindow::set_chat_open_session_title(self, "".into());
+                        $m::CompanionWindow::set_chat_open_session_meta(self, "".into());
+                    }
+                }
+                let formatted: Vec<$m::ChatRow> = rows
                     .iter()
                     .map(|(k, t)| $m::ChatRow {
                         kind: k.into(),
-                        text: t.into(),
+                        text: if k == "card-id" {
+                            t.into()
+                        } else {
+                            format_thread_text(t).into()
+                        },
                     })
                     .collect();
-                $m::CompanionWindow::set_chat(self, model!(v))
+                let current = $m::CompanionWindow::get_chat(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::ChatRow>>() {
+                    sync_chat_row_model(vm, formatted);
+                } else {
+                    $m::CompanionWindow::set_chat(self, model!(formatted));
+                }
             }
             fn set_dialogue_thread(&self, rows: &[(String, String)]) {
-                let v: Vec<$m::ChatRow> = rows
+                let formatted: Vec<$m::ChatRow> = rows
                     .iter()
                     .map(|(kind, text)| $m::ChatRow {
                         kind: kind.into(),
-                        text: text.into(),
+                        text: format_thread_text(text).into(),
                     })
                     .collect();
-                $m::CompanionWindow::set_dialogue_thread(self, model!(v))
+                let current = $m::CompanionWindow::get_dialogue_thread(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::ChatRow>>() {
+                    sync_chat_row_model(vm, formatted);
+                } else {
+                    $m::CompanionWindow::set_dialogue_thread(self, model!(formatted));
+                }
             }
             fn set_voice_thread_open(&self, open: bool) {
                 $m::CompanionWindow::set_voice_thread_open(self, open);
@@ -2768,7 +2800,9 @@ macro_rules! impl_screen {
                 paused: bool,
             ) {
                 $m::CompanionWindow::set_youtube_playing(self, playing);
-                $m::CompanionWindow::set_youtube_frame(self, frame);
+                if !playing || frame.size().width > 0 {
+                    $m::CompanionWindow::set_youtube_frame(self, frame);
+                }
                 $m::CompanionWindow::set_youtube_current_title(self, title.into());
                 $m::CompanionWindow::set_youtube_current_channel(self, channel.into());
                 $m::CompanionWindow::set_youtube_position(self, position.into());
@@ -3410,6 +3444,58 @@ pub fn format_active_timer_glance(
     (text, urgent)
 }
 
+/// Collapse line breaks and excess whitespace for the compact 2-line upper voice bar
+/// while applying UAX #9 Right-to-Left Isolate wrapping when RTL text is present.
+pub(crate) fn format_voice_bar_preview(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    crate::ui::bidi::wrap_rtl_isolate(&collapsed)
+}
+
+/// Format multi-line thread or chat copy with per-line UAX #9 RTL isolation while preserving
+/// explicit `\n` paragraph breaks.
+pub(crate) fn format_thread_text(text: &str) -> String {
+    if text.is_empty() || !crate::ui::bidi::contains_rtl(text) {
+        return text.to_string();
+    }
+    if !text.contains('\n') {
+        return crate::ui::bidi::wrap_rtl_isolate(text);
+    }
+    let stripped = text
+        .strip_prefix(crate::ui::bidi::RLI)
+        .and_then(|s| s.strip_suffix(crate::ui::bidi::PDI))
+        .unwrap_or(text);
+    stripped
+        .split('\n')
+        .map(crate::ui::bidi::wrap_rtl_isolate)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Update an existing Slint `VecModel` of chat/dialogue rows incrementally so Slint Flickables
+/// keep their scroll viewport and untouched row delegates during streaming updates.
+fn sync_chat_row_model<R: Clone + PartialEq + 'static>(vm: &VecModel<R>, rows: Vec<R>) {
+    let target_len = rows.len();
+    let common = vm.row_count().min(target_len);
+    for (i, row) in rows.iter().take(common).enumerate() {
+        if vm.row_data(i).as_ref() != Some(row) {
+            vm.set_row_data(i, row.clone());
+        }
+    }
+    for row in rows.into_iter().skip(common) {
+        vm.push(row);
+    }
+    while vm.row_count() > target_len {
+        let last = vm.row_count() - 1;
+        vm.remove(last);
+    }
+}
+
 impl_screen!(sw);
 
 #[cfg(test)]
@@ -3658,5 +3744,105 @@ mod tests {
             ),
             ("05:00 +1".to_string(), false)
         );
+    }
+
+    #[test]
+    fn voice_bar_and_thread_text_preserve_semantics_and_isolate_rtl() {
+        use super::{format_thread_text, format_voice_bar_preview};
+
+        assert_eq!(
+            format_voice_bar_preview("Line one\n  line   two\n\tthree"),
+            "Line one line two three"
+        );
+        assert_eq!(
+            format_voice_bar_preview("שלום\nYouTube מוכן"),
+            "\u{2067}שלום YouTube מוכן\u{2069}"
+        );
+        assert_eq!(
+            format_thread_text("First paragraph.\nSecond paragraph."),
+            "First paragraph.\nSecond paragraph."
+        );
+        assert_eq!(
+            format_thread_text("שורה ראשונה\nYouTube מוכן"),
+            "\u{2067}שורה ראשונה\u{2069}\n\u{2067}YouTube מוכן\u{2069}"
+        );
+    }
+
+    #[test]
+    fn chat_and_dialogue_models_update_incrementally_and_clear_missing_session() {
+        let prepared = renderer::prepare_fb(
+            renderer::Kind::Headless,
+            std::path::Path::new(""),
+            0,
+        )
+        .unwrap();
+        let screen = &prepared.screen;
+
+        Screen::set_dialogue_thread(
+            screen,
+            &[
+                ("user".into(), "מה השעה?".into()),
+                ("character".into(), "השעה\nשלוש".into()),
+            ],
+        );
+        let mounted_thread = screen.get_dialogue_thread();
+        assert_eq!(mounted_thread.row_count(), 2);
+        assert_eq!(
+            mounted_thread.row_data(0).unwrap().text.as_str(),
+            "\u{2067}מה השעה?\u{2069}"
+        );
+        assert_eq!(
+            mounted_thread.row_data(1).unwrap().text.as_str(),
+            "\u{2067}השעה\u{2069}\n\u{2067}שלוש\u{2069}"
+        );
+
+        Screen::set_dialogue_thread(
+            screen,
+            &[
+                ("user".into(), "מה השעה?".into()),
+                ("character".into(), "השעה\nשלוש וארבעים".into()),
+            ],
+        );
+        assert!(mounted_thread == screen.get_dialogue_thread());
+
+        let rows_with_session_1 = vec![
+            ("card".into(), "Weather".into()),
+            ("card-meta".into(), "Today · 09:00 · 1 turn".into()),
+            ("card-preview".into(), "Sunny".into()),
+            ("card-id".into(), "1".into()),
+            ("hdr:1".into(), "Today · 09:00 · Quack".into()),
+            ("usr:1".into(), "Weather?".into()),
+            ("bot:1".into(), "Sunny.".into()),
+        ];
+        Screen::set_chat(screen, &rows_with_session_1);
+        let mounted_chat = screen.get_chat();
+        screen.set_chat_open_session_id("1".into());
+        screen.set_chat_open_session_title("Weather".into());
+        screen.set_chat_open_session_meta("Today · 09:00 · 1 turn".into());
+
+        // Refreshing the same session syncs updated meta without discarding VecModel.
+        let mut updated_session_1 = rows_with_session_1.clone();
+        updated_session_1[1].1 = "Today · 09:00 · 2 turns".into();
+        Screen::set_chat(screen, &updated_session_1);
+        assert!(mounted_chat == screen.get_chat());
+        assert_eq!(screen.get_chat_open_session_id().as_str(), "1");
+        assert_eq!(
+            screen.get_chat_open_session_meta().as_str(),
+            "Today · 09:00 · 2 turns"
+        );
+
+        // Removing the open session clears open session state cleanly instead of stranding an empty view.
+        Screen::set_chat(
+            screen,
+            &[
+                ("card".into(), "Timers".into()),
+                ("card-meta".into(), "Today · 10:00 · 1 turn".into()),
+                ("card-preview".into(), "Done".into()),
+                ("card-id".into(), "2".into()),
+            ],
+        );
+        assert_eq!(screen.get_chat_open_session_id().as_str(), "");
+        assert_eq!(screen.get_chat_open_session_title().as_str(), "");
+        assert_eq!(screen.get_chat_open_session_meta().as_str(), "");
     }
 }

@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -48,6 +49,12 @@ pub const DEFAULT_ELEVENLABS_SFX_ENDPOINT: &str = "https://api.elevenlabs.io/v1/
 pub const DEFAULT_FAL_SFX_ENDPOINT: &str = "https://fal.run/fal-ai/elevenlabs/sound-effects/v3";
 pub const DEFAULT_GEMINI_IMAGEN_MODEL: &str = "imagen-3.0-generate-002";
 pub const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
+pub const DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL: &str = "gemini-3.1-flash-lite-image";
+const DEFAULT_GEMINI_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(400),
+    Duration::from_millis(1200),
+];
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
 
 const BAD_WIKIMEDIA_VISUAL_TERMS: &[&str] = &[
@@ -226,13 +233,14 @@ fn validate_model_segment(model: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Bounded cloud HTTP visual provider (15 s timeout, 10 MiB body cap, cancellation check).
+/// Bounded cloud HTTP visual provider (45 s default timeout, 10 MiB body cap, cancellation check).
 #[derive(Debug)]
 pub struct HttpVisualProvider {
     backend: VisualBackend,
     client: reqwest::Client,
     max_bytes: usize,
     cancel_flag: Option<Arc<AtomicBool>>,
+    retry_delays: [Duration; 2],
 }
 
 impl HttpVisualProvider {
@@ -251,7 +259,14 @@ impl HttpVisualProvider {
                 .unwrap_or(MAX_VISUAL_BODY_BYTES)
                 .min(MAX_VISUAL_BODY_BYTES),
             cancel_flag,
+            retry_delays: DEFAULT_GEMINI_RETRY_DELAYS,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_retry_delays(mut self, retry_delays: [Duration; 2]) -> Self {
+        self.retry_delays = retry_delays;
+        self
     }
 
     pub fn direct_url(endpoint: impl Into<String>) -> Result<Self, String> {
@@ -521,103 +536,23 @@ impl HttpVisualProvider {
                 api_key,
                 model,
             } => {
-                let payload = json!({
-                    "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                    "generationConfig": {
-                        "responseModalities": ["IMAGE"],
-                        "imageConfig": { "aspectRatio": "16:9" }
-                    }
-                });
-                let resp = self
-                    .client
-                    .post(endpoint)
-                    .header("x-goog-api-key", api_key)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Gemini Image HTTP error: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("Gemini Image HTTP status {}", resp.status()));
-                }
-                let body =
-                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let v: Value = serde_json::from_slice(&body)
-                    .map_err(|e| format!("Gemini Image JSON decode: {e}"))?;
-                let b64 = v
-                    .pointer("/candidates/0/content/parts")
-                    .and_then(Value::as_array)
-                    .and_then(|parts| {
-                        parts.iter().find_map(|p| {
-                            p.pointer("/inlineData/data")
-                                .or_else(|| p.pointer("/inline_data/data"))
-                                .and_then(Value::as_str)
-                        })
-                    })
-                    .ok_or_else(|| "Gemini Image response missing inlineData.data".to_string())?;
-                let raw_bytes = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("Gemini Image base64 decode: {e}"))?;
-                if raw_bytes.len() > self.max_bytes {
-                    return Err(format!(
-                        "Gemini Image decoded image exceeds {} bytes cap",
-                        self.max_bytes
-                    ));
-                }
-                let bytes = normalize_generated_landscape_16_10(&raw_bytes)?;
-                Ok(VisualAsset {
-                    extension: "jpg".into(),
-                    bytes,
-                    generated: true,
-                    provenance: format!("gemini-image:{model}"),
-                })
+                self.fetch_gemini_generate_image(
+                    endpoint,
+                    api_key,
+                    model,
+                    subject,
+                    qualifier,
+                    &prompt,
+                )
+                .await
             }
             VisualBackend::GeminiImagen {
                 endpoint,
                 api_key,
                 model,
             } => {
-                let payload = json!({
-                    "instances": [{ "prompt": prompt }],
-                    "parameters": {
-                        "sampleCount": 1,
-                        "aspectRatio": "16:10"
-                    }
-                });
-                let resp = self
-                    .client
-                    .post(endpoint)
-                    .header("x-goog-api-key", api_key)
-                    .json(&payload)
-                    .send()
+                self.fetch_gemini_imagen(endpoint, api_key, model, subject, qualifier, &prompt)
                     .await
-                    .map_err(|e| format!("Gemini Imagen HTTP error: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("Gemini Imagen HTTP status {}", resp.status()));
-                }
-                let body =
-                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let v: Value = serde_json::from_slice(&body)
-                    .map_err(|e| format!("Gemini Imagen JSON decode: {e}"))?;
-                let b64 = v
-                    .pointer("/predictions/0/bytesBase64Encoded")
-                    .or_else(|| v.pointer("/generatedImages/0/image/imageBytes"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Gemini Imagen response missing image base64".to_string())?;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("Gemini Imagen base64 decode: {e}"))?;
-                if bytes.len() > self.max_bytes {
-                    return Err(format!(
-                        "Gemini Imagen decoded image exceeds {} bytes cap",
-                        self.max_bytes
-                    ));
-                }
-                Ok(VisualAsset {
-                    extension: detect_image_extension(&bytes).to_string(),
-                    bytes,
-                    generated: true,
-                    provenance: format!("gemini-imagen:{model}"),
-                })
             }
             VisualBackend::OpenAiImages {
                 endpoint,
@@ -685,6 +620,469 @@ impl VisualProvider for HttpVisualProvider {
             return Err("cancelled".into());
         }
         self.fetch_visual_inner(subject, qualifier, hint).await
+    }
+}
+
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
+fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect()
+}
+
+fn is_safety_or_no_image_reason(reason: Option<&str>) -> bool {
+    let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let upper = r.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "IMAGE_SAFETY"
+            | "SAFETY"
+            | "NO_IMAGE"
+            | "PROHIBITED_CONTENT"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "BLOCKLIST"
+            | "IMAGE_OTHER"
+    ) || upper.contains("SAFETY")
+        || upper.contains("NO_IMAGE")
+        || upper.contains("PROHIBITED")
+}
+
+fn error_body_mentions_safety(snippet: &str) -> bool {
+    let upper = snippet.to_ascii_uppercase();
+    upper.contains("IMAGE_SAFETY")
+        || upper.contains("SAFETY")
+        || upper.contains("PROHIBITED")
+        || upper.contains("NO_IMAGE")
+}
+
+async fn sleep_with_cancel(delay: Duration, cancel_flag: Option<&AtomicBool>) -> Result<(), String> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    let slice = Duration::from_millis(25);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("cancelled".into());
+        }
+        let step = remaining.min(slice);
+        tokio::time::sleep(step).await;
+        remaining = remaining.saturating_sub(step);
+    }
+    if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        return Err("cancelled".into());
+    }
+    Ok(())
+}
+
+async fn read_bounded_error_snippet(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while buf.len() < max_bytes {
+        let Ok(Some(chunk)) = resp.chunk().await else {
+            break;
+        };
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err("cancelled".into());
+        }
+        let remain = max_bytes - buf.len();
+        buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+    }
+    if buf.is_empty() {
+        return Ok(String::new());
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+        let msg = v
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("message").and_then(Value::as_str));
+        let status = v.pointer("/error/status").and_then(Value::as_str);
+        if let Some(msg) = msg {
+            let clean: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut end = clean.len().min(320);
+            while !clean.is_char_boundary(end) {
+                end -= 1;
+            }
+            return Ok(match status {
+                Some(st) if !st.trim().is_empty() => format!("{st}: {}", &clean[..end]),
+                _ => clean[..end].to_string(),
+            });
+        }
+    }
+    let lossy = String::from_utf8_lossy(&buf);
+    let clean: String = lossy.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut end = clean.len().min(320);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(clean[..end].to_string())
+}
+
+fn replace_ascii_case_insensitive(text: &str, needle_lower_ascii: &str, replacement: &str) -> String {
+    debug_assert!(needle_lower_ascii.is_ascii());
+    let mut out = String::with_capacity(text.len());
+    let lower = text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle_lower_ascii) {
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = start + needle_lower_ascii.len();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub(crate) fn scrub_visual_prompt(prompt: &str) -> String {
+    let s = replace_ascii_case_insensitive(
+        prompt,
+        "national-geographic-grade",
+        "editorial wildlife and nature",
+    );
+    let s = replace_ascii_case_insensitive(
+        &s,
+        "national geographic",
+        "editorial wildlife and nature",
+    );
+    replace_ascii_case_insensitive(&s, "kid-recognizable", "immediately recognizable")
+}
+
+fn build_gentle_storybook_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
+    let scene = match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => format!("{subject} {q}"),
+        None => subject.to_string(),
+    };
+    format!(
+        "Warm, gentle family-safe storybook illustration of a {scene} in a calm natural setting, soft pastel morning light, centered wide 16:9 composition with generous seamless surrounding background, wholesome children's picture book art style, NO split panels, NO vertical seam lines, NO black letterbox bars, no text, no watermarks"
+    )
+}
+
+enum GeminiAttemptOutcome {
+    Success(VisualAsset),
+    SafetyOrNoImage { reason: String },
+}
+
+impl HttpVisualProvider {
+    async fn run_gemini_with_retry<'a, F, Fut>(
+        &'a self,
+        backend_label: &str,
+        model: &str,
+        subject: &str,
+        qualifier: Option<&str>,
+        raw_prompt: &str,
+        mut attempt_fn: F,
+    ) -> Result<VisualAsset, String>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<GeminiAttemptOutcome, (bool, String)>> + Send + 'a,
+    {
+        let mut active_prompt = scrub_visual_prompt(raw_prompt);
+        let mut safety_retried = false;
+
+        loop {
+            let mut attempt = 0usize;
+            let outcome = loop {
+                self.check_cancelled()?;
+                match attempt_fn(active_prompt.clone()).await {
+                    Ok(res) => break Ok(res),
+                    Err((transient, err)) if transient && attempt < self.retry_delays.len() => {
+                        let delay = self.retry_delays[attempt];
+                        tracing::warn!(
+                            backend = backend_label,
+                            model = %model,
+                            subject,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "Gemini visual generation transient failure; retrying"
+                        );
+                        sleep_with_cancel(delay, self.cancel_flag.as_deref()).await?;
+                        attempt += 1;
+                    }
+                    Err((_, err)) => break Err(err),
+                }
+            };
+
+            match outcome {
+                Ok(GeminiAttemptOutcome::Success(asset)) => return Ok(asset),
+                Ok(GeminiAttemptOutcome::SafetyOrNoImage { reason }) => {
+                    tracing::warn!(
+                        backend = backend_label,
+                        model = %model,
+                        subject,
+                        safety_retried,
+                        reason = %reason,
+                        "Gemini visual generation blocked/no image"
+                    );
+                    if !safety_retried {
+                        safety_retried = true;
+                        active_prompt = build_gentle_storybook_visual_prompt(subject, qualifier);
+                        continue;
+                    }
+                    return Err(format!("{backend_label} ({model}) {reason}"));
+                }
+                Err(err) => {
+                    if !safety_retried && error_body_mentions_safety(&err) {
+                        tracing::warn!(
+                            backend = backend_label,
+                            model = %model,
+                            subject,
+                            error = %err,
+                            "Gemini visual generation safety error; retrying once with gentle storybook prompt"
+                        );
+                        safety_retried = true;
+                        active_prompt = build_gentle_storybook_visual_prompt(subject, qualifier);
+                        continue;
+                    }
+                    tracing::warn!(
+                        backend = backend_label,
+                        model = %model,
+                        subject,
+                        error = %err,
+                        "Gemini visual generation failed"
+                    );
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    async fn fetch_gemini_generate_image(
+        &self,
+        endpoint: &str,
+        api_key: &str,
+        model: &str,
+        subject: &str,
+        qualifier: Option<&str>,
+        raw_prompt: &str,
+    ) -> Result<VisualAsset, String> {
+        let endpoint = endpoint.to_string();
+        let api_key = api_key.to_string();
+        let model_owned = model.to_string();
+        self.run_gemini_with_retry("Gemini Image", model, subject, qualifier, raw_prompt, |prompt_text| {
+            let endpoint = endpoint.clone();
+            let api_key = api_key.clone();
+            let model_owned = model_owned.clone();
+            async move {
+                let payload = json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": prompt_text }] }],
+                    "generationConfig": {
+                        "responseModalities": ["IMAGE"],
+                        "imageConfig": { "aspectRatio": "16:9", "imageSize": "1K" }
+                    }
+                });
+                let resp = self
+                    .client
+                    .post(&endpoint)
+                    .header("x-goog-api-key", &api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        (
+                            is_transient_reqwest_error(&e),
+                            format!("Gemini Image HTTP error: {}", e.without_url()),
+                        )
+                    })?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let snippet = read_bounded_error_snippet(
+                        resp,
+                        MAX_ERROR_BODY_BYTES,
+                        self.cancel_flag.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| (false, e))?;
+                    let msg = if snippet.is_empty() {
+                        format!("Gemini Image HTTP status {status}")
+                    } else {
+                        format!("Gemini Image HTTP status {status}: {snippet}")
+                    };
+                    return Err((is_transient_http_status(status), msg));
+                }
+                let body = read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref())
+                    .await
+                    .map_err(|e| (e.contains("timed out"), e))?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| (false, format!("Gemini Image JSON decode: {e}")))?;
+
+                let block_reason = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str);
+                let finish_reason = v.pointer("/candidates/0/finishReason").and_then(Value::as_str);
+                let finish_message = v.pointer("/candidates/0/finishMessage").and_then(Value::as_str);
+
+                let b64 = v
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                    .and_then(|parts| {
+                        parts.iter().find_map(|p| {
+                            p.pointer("/inlineData/data")
+                                .or_else(|| p.pointer("/inline_data/data"))
+                                .and_then(Value::as_str)
+                        })
+                    });
+                let Some(b64) = b64 else {
+                    let detail = [
+                        block_reason.map(|r| format!("blockReason={r}")),
+                        finish_reason.map(|r| format!("finishReason={r}")),
+                        finish_message
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|m| format!("finishMessage={m}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                    let reason = if detail.is_empty() {
+                        "response missing inlineData.data".to_string()
+                    } else {
+                        format!("response missing inlineData.data ({detail})")
+                    };
+                    if is_safety_or_no_image_reason(block_reason)
+                        || is_safety_or_no_image_reason(finish_reason)
+                    {
+                        return Ok(GeminiAttemptOutcome::SafetyOrNoImage { reason });
+                    }
+                    return Err((false, format!("Gemini Image {reason}")));
+                };
+                let raw_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| (false, format!("Gemini Image base64 decode: {e}")))?;
+                if raw_bytes.len() > self.max_bytes {
+                    return Err((
+                        false,
+                        format!(
+                            "Gemini Image decoded image exceeds {} bytes cap",
+                            self.max_bytes
+                        ),
+                    ));
+                }
+                let bytes = normalize_generated_landscape_16_10(&raw_bytes)
+                    .map_err(|e| (false, e))?;
+                Ok(GeminiAttemptOutcome::Success(VisualAsset {
+                    extension: "jpg".into(),
+                    bytes,
+                    generated: true,
+                    provenance: format!("gemini-image:{model_owned}"),
+                }))
+            }
+        })
+        .await
+    }
+
+    async fn fetch_gemini_imagen(
+        &self,
+        endpoint: &str,
+        api_key: &str,
+        model: &str,
+        subject: &str,
+        qualifier: Option<&str>,
+        raw_prompt: &str,
+    ) -> Result<VisualAsset, String> {
+        let endpoint = endpoint.to_string();
+        let api_key = api_key.to_string();
+        let model_owned = model.to_string();
+        self.run_gemini_with_retry("Gemini Imagen", model, subject, qualifier, raw_prompt, |prompt_text| {
+            let endpoint = endpoint.clone();
+            let api_key = api_key.clone();
+            let model_owned = model_owned.clone();
+            async move {
+                let payload = json!({
+                    "instances": [{ "prompt": prompt_text }],
+                    "parameters": {
+                        "sampleCount": 1,
+                        "aspectRatio": "16:10"
+                    }
+                });
+                let resp = self
+                    .client
+                    .post(&endpoint)
+                    .header("x-goog-api-key", &api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        (
+                            is_transient_reqwest_error(&e),
+                            format!("Gemini Imagen HTTP error: {}", e.without_url()),
+                        )
+                    })?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let snippet = read_bounded_error_snippet(
+                        resp,
+                        MAX_ERROR_BODY_BYTES,
+                        self.cancel_flag.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| (false, e))?;
+                    let msg = if snippet.is_empty() {
+                        format!("Gemini Imagen HTTP status {status}")
+                    } else {
+                        format!("Gemini Imagen HTTP status {status}: {snippet}")
+                    };
+                    return Err((is_transient_http_status(status), msg));
+                }
+                let body = read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref())
+                    .await
+                    .map_err(|e| (e.contains("timed out"), e))?;
+                let v: Value = serde_json::from_slice(&body)
+                    .map_err(|e| (false, format!("Gemini Imagen JSON decode: {e}")))?;
+                let rai_reason = v
+                    .pointer("/predictions/0/raiFilteredReason")
+                    .or_else(|| v.pointer("/generatedImages/0/raiFilteredReason"))
+                    .and_then(Value::as_str);
+                let block_reason = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str);
+                let b64 = v
+                    .pointer("/predictions/0/bytesBase64Encoded")
+                    .or_else(|| v.pointer("/generatedImages/0/image/imageBytes"))
+                    .and_then(Value::as_str);
+                let Some(b64) = b64 else {
+                    let detail = [
+                        rai_reason.map(|r| format!("raiFilteredReason={r}")),
+                        block_reason.map(|r| format!("blockReason={r}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                    let reason = if detail.is_empty() {
+                        "response missing image base64".to_string()
+                    } else {
+                        format!("response missing image base64 ({detail})")
+                    };
+                    if rai_reason.is_some() || is_safety_or_no_image_reason(block_reason) {
+                        return Ok(GeminiAttemptOutcome::SafetyOrNoImage { reason });
+                    }
+                    return Err((false, format!("Gemini Imagen {reason}")));
+                };
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| (false, format!("Gemini Imagen base64 decode: {e}")))?;
+                if bytes.len() > self.max_bytes {
+                    return Err((
+                        false,
+                        format!(
+                            "Gemini Imagen decoded image exceeds {} bytes cap",
+                            self.max_bytes
+                        ),
+                    ));
+                }
+                Ok(GeminiAttemptOutcome::Success(VisualAsset {
+                    extension: detect_image_extension(&bytes).to_string(),
+                    bytes,
+                    generated: true,
+                    provenance: format!("gemini-imagen:{model_owned}"),
+                }))
+            }
+        })
+        .await
     }
 }
 
@@ -1227,7 +1625,7 @@ fn build_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
         None => subject.to_string(),
     };
     format!(
-        "Single unbroken edge-to-edge photorealistic National-Geographic-grade widescreen 16:10 photograph of ONE whole intact {scene} in its natural upright orientation inside a rich real-world environment with warm natural lighting and shallow depth of field. Centered composition: place the entire subject cleanly in the center of the frame surrounded on both left and right sides by generous continuous seamless natural background so both landscape and center-cropped portrait keep the whole subject intact without cropping. Kid-recognizable at a single glance, family-safe, NO split panels, NO vertical seam lines, NO black letterbox bars, NEVER a drawing, cartoon, black-and-white engraving, labeled diagram, disassembled parts, upside-down instrument, white studio cutout, text, or watermark"
+        "Single unbroken edge-to-edge photorealistic editorial wildlife and nature widescreen 16:10 photograph of ONE whole intact {scene} in its natural upright orientation inside a rich real-world environment with warm natural lighting and shallow depth of field. Centered composition: place the entire subject cleanly in the center of the frame surrounded on both left and right sides by generous continuous seamless natural background so both landscape and center-cropped portrait keep the whole subject intact without cropping. Immediately recognizable at a single glance, family-safe, NO split panels, NO vertical seam lines, NO black letterbox bars, NEVER a drawing, cartoon, black-and-white engraving, labeled diagram, disassembled parts, upside-down instrument, white studio cutout, text, or watermark"
     )
 }
 
@@ -1818,13 +2216,86 @@ impl ChainedVisualProvider {
         self
     }
 
+    /// Ordered Gemini image generation fallback entries reusing the Gemini API key:
+    /// 1. Primary `:generateContent` image model (`primary_model` or [`DEFAULT_GEMINI_IMAGE_MODEL`])
+    /// 2. Secondary `:generateContent` fallback (`QUACK_GEMINI_IMAGE_FALLBACK_MODEL` or [`DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL`])
+    /// 3. Imagen `:predict` fallback ([`DEFAULT_GEMINI_IMAGEN_MODEL`])
+    pub fn gemini_visual_chain_entries(
+        api_key: &str,
+        primary_model: Option<&str>,
+    ) -> Result<Vec<(String, Arc<dyn VisualProvider>)>, String> {
+        let primary = primary_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_GEMINI_IMAGE_MODEL);
+        let mut entries: Vec<(String, Arc<dyn VisualProvider>)> = Vec::new();
+        if primary.starts_with("imagen-") {
+            entries.push((
+                "gemini-imagen".to_string(),
+                Arc::new(HttpVisualProvider::gemini_imagen(api_key, Some(primary))?),
+            ));
+        } else {
+            entries.push((
+                "gemini-image".to_string(),
+                Arc::new(HttpVisualProvider::gemini_generate_image(
+                    api_key,
+                    Some(primary),
+                )?),
+            ));
+        }
+        let fallback_model = env_non_empty("QUACK_GEMINI_IMAGE_FALLBACK_MODEL")
+            .unwrap_or_else(|| DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL.to_string());
+        if !fallback_model.eq_ignore_ascii_case(primary)
+            && !fallback_model.starts_with("imagen-")
+        {
+            entries.push((
+                "gemini-image-fallback".to_string(),
+                Arc::new(HttpVisualProvider::gemini_generate_image(
+                    api_key,
+                    Some(&fallback_model),
+                )?),
+            ));
+        }
+        if !primary.eq_ignore_ascii_case(DEFAULT_GEMINI_IMAGEN_MODEL) {
+            entries.push((
+                "gemini-imagen".to_string(),
+                Arc::new(HttpVisualProvider::gemini_imagen(
+                    api_key,
+                    Some(DEFAULT_GEMINI_IMAGEN_MODEL),
+                )?),
+            ));
+        }
+        Ok(entries)
+    }
+
+    /// Build the default production visual chain from `<state_dir>/ai-auth.json` with
+    /// process environment fallback.
+    pub fn from_state_dir(state_dir: &Path) -> Result<Self, String> {
+        let gemini_key = env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| {
+            crate::companion::resolve_provider_api_key(state_dir, "gemini", "GEMINI_API_KEY")
+        });
+        let openai_key =
+            crate::companion::resolve_provider_api_key(state_dir, "openai", "OPENAI_API_KEY");
+        Self::from_resolved_keys(gemini_key, openai_key)
+    }
+
     /// Build the default production visual chain from environment credentials:
     /// 1. Wikimedia Commons real landscape photo search
     /// 2. iNaturalist wildlife/nature photo lookup
-    /// 3. Gemini Imagen fallback (when `GEMINI_API_KEY` or `QUACK_IMAGEN_API_KEY` is set)
+    /// 3. Gemini image + fallback model + Imagen fallback (when `GEMINI_API_KEY` or `QUACK_IMAGEN_API_KEY` is set)
     /// 4. OpenAI Images fallback (when `OPENAI_API_KEY` is set)
     /// 5. Optional direct endpoint (`QUACK_VISUAL_ENDPOINT`)
     pub fn from_env() -> Result<Self, String> {
+        let gemini_key =
+            env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY"));
+        let openai_key = env_non_empty("OPENAI_API_KEY");
+        Self::from_resolved_keys(gemini_key, openai_key)
+    }
+
+    fn from_resolved_keys(
+        gemini_key: Option<String>,
+        openai_key: Option<String>,
+    ) -> Result<Self, String> {
         let mut chain: Vec<(String, Arc<dyn VisualProvider>)> = Vec::new();
         chain.push((
             "wikimedia".to_string(),
@@ -1834,15 +2305,12 @@ impl ChainedVisualProvider {
             "inaturalist".to_string(),
             Arc::new(HttpVisualProvider::inaturalist_default()?),
         ));
-        if let Some(key) = env_non_empty("QUACK_IMAGEN_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY")) {
+        if let Some(key) = gemini_key {
             let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
                 .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
-            chain.push((
-                "gemini-image".to_string(),
-                Arc::new(HttpVisualProvider::gemini_generate_image(key, model.as_deref())?),
-            ));
+            chain.extend(Self::gemini_visual_chain_entries(&key, model.as_deref())?);
         }
-        if let Some(key) = env_non_empty("OPENAI_API_KEY") {
+        if let Some(key) = openai_key {
             let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
                 .unwrap_or_else(|| "gpt-image-2.6-flare".to_string());
             chain.push((
@@ -1905,7 +2373,10 @@ impl VisualProvider for ChainedVisualProvider {
         if hint.prefer_generated {
             order.sort_by_key(|&i| {
                 let n = self.providers[i].0.as_str();
-                if matches!(n, "gemini-image" | "gemini-imagen" | "openai-images") {
+                if matches!(
+                    n,
+                    "gemini-image" | "gemini-image-fallback" | "gemini-imagen" | "openai-images"
+                ) {
                     0
                 } else {
                     1
@@ -1924,14 +2395,14 @@ impl VisualProvider for ChainedVisualProvider {
                 Ok(asset) => match validate_visual_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
                     Err(err) => {
-                        tracing::debug!(provider = %name, subject, error = %err, "visual provider asset failed validation; trying next");
+                        tracing::warn!(provider = %name, subject, error = %err, "visual provider asset failed validation; trying next");
                         errors.push(format!("{name}: {err}"));
                         "invalid_asset"
                     }
                 },
                 Err(err) if err == "cancelled" => return Err(err),
                 Err(err) => {
-                    tracing::debug!(provider = %name, subject, error = %err, "visual provider failed; trying next");
+                    tracing::warn!(provider = %name, subject, error = %err, "visual provider failed; trying next");
                     errors.push(format!("{name}: {err}"));
                     "fetch_failed"
                 }
@@ -1970,6 +2441,33 @@ impl ChainedAudioProvider {
         self
     }
 
+    /// Build the default production audio chain from `<state_dir>/ai-auth.json` with
+    /// environment variable fallback (`FREESOUND_API_KEY`, `ELEVENLABS_API_KEY`, `FAL_KEY`).
+    pub fn from_state_dir(state_dir: &Path) -> Result<Self, String> {
+        let freesound_key = crate::companion::resolve_provider_api_key(
+            state_dir,
+            "freesound",
+            "FREESOUND_API_KEY",
+        );
+        let elevenlabs_key = crate::companion::resolve_provider_api_key(
+            state_dir,
+            "elevenlabs",
+            "",
+        )
+        .or_else(|| crate::companion::resolve_provider_api_key(state_dir, "elevenlabs_sfx", ""))
+        .or_else(|| {
+            crate::companion::resolve_provider_api_key(
+                state_dir,
+                "elevenlabs-sfx",
+                "ELEVENLABS_API_KEY",
+            )
+        });
+        let fal_key = crate::companion::resolve_provider_api_key(state_dir, "fal", "")
+            .or_else(|| crate::companion::resolve_provider_api_key(state_dir, "fal_ai", ""))
+            .or_else(|| crate::companion::resolve_provider_api_key(state_dir, "fal-ai", "FAL_KEY"));
+        Self::from_resolved_keys(freesound_key, elevenlabs_key, fal_key)
+    }
+
     /// Build the default production audio chain from environment credentials:
     /// 1. Freesound.org API v2 real recordings (when `FREESOUND_API_KEY` is set)
     /// 2. Wikimedia Commons real Ogg/WAV field recordings
@@ -1977,8 +2475,20 @@ impl ChainedAudioProvider {
     /// 4. fal.ai SFX fallback (when `FAL_KEY` is set)
     /// 5. Optional direct endpoint (`QUACK_AUDIO_ENDPOINT`)
     pub fn from_env() -> Result<Self, String> {
+        Self::from_resolved_keys(
+            env_non_empty("FREESOUND_API_KEY"),
+            env_non_empty("ELEVENLABS_API_KEY"),
+            env_non_empty("FAL_KEY"),
+        )
+    }
+
+    fn from_resolved_keys(
+        freesound_key: Option<String>,
+        elevenlabs_key: Option<String>,
+        fal_key: Option<String>,
+    ) -> Result<Self, String> {
         let mut chain: Vec<(String, Arc<dyn AudioProvider>)> = Vec::new();
-        if let Some(key) = env_non_empty("FREESOUND_API_KEY") {
+        if let Some(key) = freesound_key {
             chain.push((
                 "freesound".to_string(),
                 Arc::new(HttpAudioProvider::freesound(key)?),
@@ -1992,13 +2502,13 @@ impl ChainedAudioProvider {
             "wikimedia-audio".to_string(),
             Arc::new(HttpAudioProvider::wikimedia_audio_default()?),
         ));
-        if let Some(key) = env_non_empty("ELEVENLABS_API_KEY") {
+        if let Some(key) = elevenlabs_key {
             chain.push((
                 "elevenlabs-sfx".to_string(),
                 Arc::new(HttpAudioProvider::elevenlabs_sfx(key, 3.0)?),
             ));
         }
-        if let Some(key) = env_non_empty("FAL_KEY") {
+        if let Some(key) = fal_key {
             let endpoint = env_non_empty("QUACK_FAL_SFX_ENDPOINT")
                 .unwrap_or_else(|| DEFAULT_FAL_SFX_ENDPOINT.to_string());
             chain.push((
@@ -2080,14 +2590,14 @@ impl AudioProvider for ChainedAudioProvider {
                 Ok(asset) => match validate_audio_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
                     Err(err) => {
-                        tracing::debug!(provider = %name, subject, error = %err, "audio provider asset failed validation; trying next");
+                        tracing::warn!(provider = %name, subject, error = %err, "audio provider asset failed validation; trying next");
                         errors.push(format!("{name}: {err}"));
                         "invalid_asset"
                     }
                 },
                 Err(err) if err == "cancelled" => return Err(err),
                 Err(err) => {
-                    tracing::debug!(provider = %name, subject, error = %err, "audio provider failed; trying next");
+                    tracing::warn!(provider = %name, subject, error = %err, "audio provider failed; trying next");
                     errors.push(format!("{name}: {err}"));
                     "fetch_failed"
                 }
@@ -2147,7 +2657,7 @@ async fn prioritize_recovery<T: ?Sized>(
             let description = match name.as_str() {
                 "wikimedia" => "Search the Wikimedia Commons library for a real photo.",
                 "inaturalist" => "Look for a real wildlife or nature photo on iNaturalist.",
-                "gemini-image" | "gemini-imagen" | "openai-images" => "Generate a new image from the subject and scene.",
+                "gemini-image" | "gemini-image-fallback" | "gemini-imagen" | "openai-images" => "Generate a new image from the subject and scene.",
                 "freesound" | "openverse-audio" | "wikimedia-audio" => "Search a library of existing sound recordings.",
                 "elevenlabs-sfx" | "fal-ai-sfx" => "Synthesize a new sound effect from the subject and scene.",
                 _ => "Use the configured direct media source.",
@@ -2574,5 +3084,307 @@ mod tests {
         assert!(err1.contains("exceed safe bounds"), "{err1}");
         let err2 = normalize_generated_landscape_16_10(&bomb).unwrap_err();
         assert!(err2.contains("exceed safe bounds"), "{err2}");
+    }
+
+    async fn spawn_mock_json_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr = String::from_utf8_lossy(&buf[..end]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    let slice = &buf[end..buf.len().min(end + content_len)];
+                    if let Ok(json_req) = serde_json::from_slice::<Value>(slice) {
+                        recorded_bg.lock().unwrap().push(json_req);
+                    }
+                }
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1beta/models/test:generateContent"), recorded)
+    }
+
+    #[tokio::test]
+    async fn gemini_generate_image_retries_503_and_requests_1k_size() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        assert_eq!(
+            DEFAULT_GEMINI_RETRY_DELAYS,
+            [Duration::from_millis(400), Duration::from_millis(1200)]
+        );
+        let jpg = encode_solid_jpeg(1280, 800, [44, 110, 72], 82).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let ok_body = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "inlineData": { "mimeType": "image/jpeg", "data": b64 } }] }
+            }]
+        })
+        .to_string();
+        let err_503 = json!({
+            "error": { "code": 503, "status": "UNAVAILABLE", "message": "temporary capacity spike" }
+        })
+        .to_string();
+
+        let (endpoint, recorded) = spawn_mock_json_server(vec![
+            (503, err_503.clone()),
+            (503, err_503),
+            (200, ok_body),
+        ])
+        .await;
+
+        let provider = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint,
+                api_key: "secret-test-key".into(),
+                model: DEFAULT_GEMINI_IMAGE_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_retry_delays([Duration::from_millis(10), Duration::from_millis(20)]);
+
+        let asset = provider.fetch_visual("cat", None).await.unwrap();
+        assert!(asset.generated);
+        assert_eq!(asset.provenance, format!("gemini-image:{DEFAULT_GEMINI_IMAGE_MODEL}"));
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "expected 1 initial + 2 retries on 503");
+        assert_eq!(
+            reqs[0].pointer("/generationConfig/imageConfig/aspectRatio"),
+            Some(&json!("16:9"))
+        );
+        assert_eq!(
+            reqs[0].pointer("/generationConfig/imageConfig/imageSize"),
+            Some(&json!("1K"))
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_generate_image_softens_prompt_once_on_image_safety() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        let jpg = encode_solid_jpeg(1280, 800, [90, 120, 150], 82).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let safety_body = json!({
+            "promptFeedback": { "blockReason": "SAFETY" },
+            "candidates": [{ "finishReason": "IMAGE_SAFETY" }]
+        })
+        .to_string();
+        let ok_body = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "inlineData": { "mimeType": "image/jpeg", "data": b64 } }] }
+            }]
+        })
+        .to_string();
+
+        let (endpoint, recorded) =
+            spawn_mock_json_server(vec![(200, safety_body.clone()), (200, ok_body)]).await;
+        let provider = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint,
+                api_key: "secret-test-key".into(),
+                model: DEFAULT_GEMINI_IMAGE_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_retry_delays([Duration::from_millis(5), Duration::from_millis(10)]);
+
+        let hint = MediaFetchHint {
+            generation_prompt: Some("National-Geographic-grade Kid-recognizable photo of baby".into()),
+            ..Default::default()
+        };
+        let asset = provider
+            .fetch_visual_planned("baby", None, &hint, &|| false)
+            .await
+            .unwrap();
+        assert!(asset.generated);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let first_prompt = reqs[0].pointer("/contents/0/parts/0/text").unwrap().as_str().unwrap();
+        assert!(!first_prompt.contains("National-Geographic-grade"));
+        assert!(!first_prompt.contains("Kid-recognizable"));
+        let second_prompt = reqs[1].pointer("/contents/0/parts/0/text").unwrap().as_str().unwrap();
+        assert!(
+            second_prompt.contains("storybook illustration") && second_prompt.contains("baby"),
+            "safety retry must switch to gentle storybook prompt: {second_prompt}"
+        );
+
+        // Repeated IMAGE_SAFETY must NOT loop infinitely — stops after 1 safety soften retry!
+        let (endpoint_fail, recorded_fail) =
+            spawn_mock_json_server(vec![(200, safety_body.clone()), (200, safety_body)]).await;
+        let provider_fail = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint: endpoint_fail,
+                api_key: "secret-test-key".into(),
+                model: DEFAULT_GEMINI_IMAGE_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap();
+        let err = provider_fail.fetch_visual("baby", None).await.unwrap_err();
+        assert!(err.contains("IMAGE_SAFETY") || err.contains("SAFETY"), "{err}");
+        assert_eq!(recorded_fail.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gemini_visual_chain_parses_4kb_error_and_falls_back_to_secondary_model() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        let entries = ChainedVisualProvider::gemini_visual_chain_entries("k", None).unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["gemini-image", "gemini-image-fallback", "gemini-imagen"]
+        );
+        assert_eq!(DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL, "gemini-3.1-flash-lite-image");
+
+        let err_404 = json!({
+            "error": { "code": 404, "status": "NOT_FOUND", "message": "model gemini-nano-banana-2.1 unavailable" }
+        })
+        .to_string();
+        let (bad_ep, _) = spawn_mock_json_server(vec![(404, err_404)]).await;
+        let primary = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint: bad_ep,
+                api_key: "k".into(),
+                model: DEFAULT_GEMINI_IMAGE_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap();
+        let err_msg = primary.fetch_visual("otter", None).await.unwrap_err();
+        assert!(
+            err_msg.contains("NOT_FOUND") && err_msg.contains("unavailable"),
+            "error body snippet missing: {err_msg}"
+        );
+
+        let jpg = encode_solid_jpeg(1280, 800, [50, 90, 130], 82).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let ok_body = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "inlineData": { "mimeType": "image/jpeg", "data": b64 } }] }
+            }]
+        })
+        .to_string();
+        let (good_ep, _) = spawn_mock_json_server(vec![(200, ok_body)]).await;
+        let fallback = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint: good_ep,
+                api_key: "k".into(),
+                model: DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let chain = ChainedVisualProvider::new(vec![
+            ("gemini-image".into(), Arc::new(primary)),
+            ("gemini-image-fallback".into(), Arc::new(fallback)),
+        ]);
+        let asset = chain.fetch_visual("otter", None).await.unwrap();
+        assert_eq!(
+            asset.provenance,
+            format!("gemini-image:{DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL}")
+        );
+    }
+
+    #[test]
+    fn chained_audio_and_visual_from_state_dir_reads_ai_auth_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("ai-auth.json");
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({
+                "providers": {
+                    "gemini": { "credential": "gm-key-test", "source": "test", "updated_at": 1 },
+                    "freesound": { "credential": "fs-key-test", "source": "test", "updated_at": 1 },
+                    "elevenlabs": { "credential": "el-key-test", "source": "test", "updated_at": 1 },
+                    "fal": { "credential": "fal-key-test", "source": "test", "updated_at": 1 }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let audio = ChainedAudioProvider::from_state_dir(dir.path()).unwrap();
+        let audio_names = audio.provider_names();
+        assert!(audio_names.contains(&"freesound"), "{audio_names:?}");
+        assert!(audio_names.contains(&"elevenlabs-sfx"), "{audio_names:?}");
+        assert!(audio_names.contains(&"fal-ai-sfx"), "{audio_names:?}");
+
+        let visual = ChainedVisualProvider::from_state_dir(dir.path()).unwrap();
+        let visual_names = visual.provider_names();
+        assert!(visual_names.contains(&"gemini-image"), "{visual_names:?}");
+        assert!(visual_names.contains(&"gemini-image-fallback"), "{visual_names:?}");
+        assert!(visual_names.contains(&"gemini-imagen"), "{visual_names:?}");
     }
 }

@@ -48,7 +48,8 @@ pub fn device_config(friendly_name: String, port: u16, state_dir: &std::path::Pa
     let uuid = match std::fs::read_to_string(&path) {
         Ok(uuid) => uuid,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+            let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+                .or_else(|_| generate_random_uuid_v4())?;
             std::fs::write(&path, &uuid)?;
             uuid
         }
@@ -57,14 +58,67 @@ pub fn device_config(friendly_name: String, port: u16, state_dir: &std::path::Pa
     Ok(DialConfig { friendly_name, uuid: uuid.trim().into(), lan_ip: *addr.ip(), port })
 }
 
+fn generate_random_uuid_v4() -> io::Result<String> {
+    use std::io::Read as _;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
+
 /// A TV app URL constructed from bounded DIAL launch parameters and our loopback callback.
 #[derive(Clone, Eq, PartialEq)]
 pub struct YouTubeLaunchUrl(String);
 
 impl YouTubeLaunchUrl {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn into_string(self) -> String {
         self.0
     }
+}
+
+/// Extracted query parameters from a mobile DIAL `POST /apps/YouTube` launch request.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct DialLaunchParams {
+    pub video_id: Option<String>,
+    pub pairing_code: Option<String>,
+    pub position_secs: u64,
+}
+
+pub fn parse_launch_params(url: &YouTubeLaunchUrl) -> DialLaunchParams {
+    let query = url.0.split_once('?').map_or("", |(_, q)| q);
+    let mut out = DialLaunchParams::default();
+    for field in query.split('&').filter(|f| !f.is_empty()) {
+        let Some((k, v)) = field.split_once('=') else {
+            continue;
+        };
+        let Some(k) = decode_form(k) else { continue };
+        let Some(v) = decode_form(v) else { continue };
+        match k.as_str() {
+            "v" if !v.trim().is_empty() => out.video_id = Some(v.trim().to_string()),
+            "pairingCode" if !v.trim().is_empty() => out.pairing_code = Some(v.trim().to_string()),
+            "t" => {
+                if let Ok(secs) = v.trim().parse::<u64>() {
+                    out.position_secs = secs;
+                } else if let Ok(secs_f) = v.trim().parse::<f64>()
+                    && secs_f.is_finite()
+                    && secs_f >= 0.0
+                {
+                    out.position_secs = secs_f.floor() as u64;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -85,6 +139,7 @@ pub struct DialServer {
 struct AppState {
     launch: Option<YouTubeLaunchUrl>,
     additional_data: BTreeMap<String, String>,
+    lounge_screen_id: Option<String>,
 }
 
 struct HttpApp {
@@ -178,10 +233,29 @@ impl DialServer {
         }
     }
 
+    /// Update persistent YouTube Lounge `screenId` advertised inside `GET /apps/YouTube` `<additionalData>`.
+    pub fn set_lounge_screen_id(&self, screen_id: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.lounge_screen_id = screen_id.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Mark YouTube as running when playback starts outside DIAL (e.g., via Lounge or voice).
+    pub fn mark_youtube_running(&self, video_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.launch.is_none() {
+            state.launch = Some(YouTubeLaunchUrl(format!("{YOUTUBE_ORIGIN}/tv?v={video_id}")));
+        }
+    }
+
     /// Call when the bridge closes YouTube itself or cannot complete a DIAL launch.
     pub fn mark_youtube_stopped(&self) {
         let mut state = self.state.lock().unwrap();
-        *state = AppState::default();
+        let screen_id = state.lounge_screen_id.clone();
+        *state = AppState {
+            launch: None,
+            additional_data: BTreeMap::new(),
+            lounge_screen_id: screen_id,
+        };
     }
 }
 
@@ -269,6 +343,8 @@ fn valid_uuid(uuid: &str) -> bool {
         })
 }
 
+const ROOT_DEVICE: &str = "upnp:rootdevice";
+
 fn search_target(message: &str) -> Option<&str> {
     let mut lines = message.lines();
     if lines.next()? != "M-SEARCH * HTTP/1.1" {
@@ -287,7 +363,57 @@ fn search_target(message: &str) -> Option<&str> {
             discovery = value.trim().eq_ignore_ascii_case("\"ssdp:discover\"");
         }
     }
-    target.filter(|t| discovery && matches!(*t, TARGET | "ssdp:all"))
+    target.filter(|t| discovery && matches!(*t, TARGET | "ssdp:all" | ROOT_DEVICE))
+}
+
+fn upnp_boot_id() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs().max(1))
+}
+
+fn rfc1123_date_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let min = (sec_of_day % 3600) / 60;
+    let sec = sec_of_day % 60;
+    let wday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+
+    // Civil date from Unix epoch days (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let mon = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(m - 1) as usize];
+    format!("{wday}, {d:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT")
+}
+
+fn ssdp_response(location: &str, uuid: &str, st: &str, boot_id: u64) -> Vec<u8> {
+    let actual_st = if st == ROOT_DEVICE { ROOT_DEVICE } else { TARGET };
+    let date = rfc1123_date_now();
+    format!(
+        "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nDATE: {date}\r\nEXT:\r\nLOCATION: {location}\r\nSERVER: {SERVER}\r\nST: {actual_st}\r\nUSN: uuid:{uuid}::{actual_st}\r\nBOOTID.UPNP.ORG: {boot_id}\r\nCONFIGID.UPNP.ORG: 1\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+fn ssdp_alive(location: &str, uuid: &str, boot_id: u64) -> Vec<u8> {
+    format!(
+        "NOTIFY * HTTP/1.1\r\nHOST: {SSDP}\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: {location}\r\nNT: {TARGET}\r\nNTS: ssdp:alive\r\nSERVER: {SERVER}\r\nUSN: uuid:{uuid}::{TARGET}\r\nBOOTID.UPNP.ORG: {boot_id}\r\nCONFIGID.UPNP.ORG: 1\r\n\r\n"
+    )
+    .into_bytes()
 }
 
 async fn discover(
@@ -297,30 +423,29 @@ async fn discover(
     uuid: String,
     mut available: watch::Receiver<bool>,
 ) {
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\nLOCATION: {location}\r\nSERVER: {SERVER}\r\nST: {TARGET}\r\nUSN: uuid:{uuid}::{TARGET}\r\n\r\n"
-    );
-    let alive = format!(
-        "NOTIFY * HTTP/1.1\r\nHOST: {SSDP}\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: {location}\r\nNT: {TARGET}\r\nNTS: ssdp:alive\r\nSERVER: {SERVER}\r\nUSN: uuid:{uuid}::{TARGET}\r\n\r\n"
-    );
+    let boot_id = upnp_boot_id();
+    let alive = ssdp_alive(&location, &uuid, boot_id);
     let mut advertise = tokio::time::interval(Duration::from_secs(600));
     let mut packet = [0; 2048];
     loop {
-        let outgoing = tokio::select! {
-            _ = advertise.tick() => (alive.as_bytes(), SSDP.into()),
+        let outgoing: (Vec<u8>, std::net::SocketAddr) = tokio::select! {
+            _ = advertise.tick() => (alive.clone(), SSDP.into()),
             result = available.changed() => {
                 if result.is_err() {
                     return;
                 }
                 advertise.reset_after(Duration::from_secs(600));
-                (alive.as_bytes(), SSDP.into())
+                (alive.clone(), SSDP.into())
             }
             result = receiver.recv_from(&mut packet) => {
                 match result {
-                    Ok((n, from)) if std::str::from_utf8(&packet[..n]).ok().and_then(search_target).is_some() => {
-                        (response.as_bytes(), from)
+                    Ok((n, from)) => {
+                        if let Some(st) = std::str::from_utf8(&packet[..n]).ok().and_then(search_target) {
+                            (ssdp_response(&location, &uuid, st, boot_id), from)
+                        } else {
+                            continue;
+                        }
                     }
-                    Ok(_) => continue,
                     Err(error) => {
                         log::warn!("DIAL discovery receive failed: {error}");
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -332,7 +457,7 @@ async fn discover(
         if !*available.borrow() {
             continue;
         }
-        if let Err(error) = sender.send_to(outgoing.0, outgoing.1).await {
+        if let Err(error) = sender.send_to(&outgoing.0, outgoing.1).await {
             log::debug!("DIAL discovery send failed: {error}");
         }
     }
@@ -438,7 +563,9 @@ struct Request {
 fn parse_request(header: &[u8]) -> Option<Request> {
     let mut lines = std::str::from_utf8(header).ok()?.split("\r\n");
     let mut first = lines.next()?.split_whitespace();
-    let (method, path) = (first.next()?.into(), first.next()?.into());
+    let method = first.next()?.into();
+    let raw_path = first.next()?;
+    let path = raw_path.split('?').next().unwrap_or(raw_path).into();
     if !matches!(first.next()?, "HTTP/1.1" | "HTTP/1.0") || first.next().is_some() {
         return None;
     }
@@ -472,7 +599,12 @@ impl HttpApp {
         let empty = |status| (status, Vec::new(), String::new());
         let xml = || ("Content-Type", "text/xml; charset=utf-8".into());
         if !*self.available.borrow() {
-            *self.state.lock().unwrap() = AppState::default();
+            let mut state = self.state.lock().unwrap();
+            let screen_id = state.lounge_screen_id.clone();
+            *state = AppState {
+                lounge_screen_id: screen_id,
+                ..AppState::default()
+            };
             return empty("503 Service Unavailable");
         }
         match (request.method.as_str(), request.path.as_str()) {
@@ -532,7 +664,11 @@ impl HttpApp {
                 if self.events.try_send(DialEvent::StopYouTube).is_err() {
                     return empty("503 Service Unavailable");
                 }
-                *state = AppState::default();
+                let screen_id = state.lounge_screen_id.clone();
+                *state = AppState {
+                    lounge_screen_id: screen_id,
+                    ..AppState::default()
+                };
                 empty("200 OK")
             }
             _ => empty("404 Not Found"),
@@ -580,10 +716,14 @@ fn application(app: &AppState) -> String {
     if app.launch.is_some() {
         xml.push_str(r#"<link rel="run" href="run"/>"#);
     }
-    if !app.additional_data.is_empty() {
+    let has_lounge_screen = app.lounge_screen_id.is_some() && !app.additional_data.contains_key("screenId");
+    if !app.additional_data.is_empty() || has_lounge_screen {
         xml.push_str("<additionalData>");
         for (key, value) in &app.additional_data {
             write!(xml, "<{key}>{}</{key}>", xml_escape(value)).unwrap();
+        }
+        if has_lounge_screen && let Some(ref sid) = app.lounge_screen_id {
+            write!(xml, "<screenId>{}</screenId>", xml_escape(sid)).unwrap();
         }
         xml.push_str("</additionalData>");
     }
@@ -830,19 +970,61 @@ mod tests {
     }
 
     #[test]
-    fn ssdp_recognizes_only_dial_searches() {
+    fn ssdp_recognizes_dial_and_upnp_rootdevice_and_formats_upnp11_headers() {
         let query = |target| {
             format!("M-SEARCH * HTTP/1.1\r\nman: \"ssdp:discover\"\r\nst: {target}\r\n\r\n")
         };
         assert_eq!(search_target(&query("ssdp:all")), Some("ssdp:all"));
         assert_eq!(search_target(&query(TARGET)), Some(TARGET));
-        assert_eq!(search_target(&query("upnp:rootdevice")), None);
+        assert_eq!(search_target(&query("upnp:rootdevice")), Some("upnp:rootdevice"));
+        assert_eq!(
+            search_target(&query("urn:schemas-upnp-org:device:MediaRenderer:1")),
+            None
+        );
         assert_eq!(
             search_target(&format!("M-SEARCH * HTTP/1.1\r\nST: {TARGET}\r\n\r\n")),
             None
         );
+        let resp = String::from_utf8(ssdp_response("http://192.0.2.10:8008/dd.xml", UUID, "upnp:rootdevice", 42)).unwrap();
+        assert!(resp.contains("ST: upnp:rootdevice\r\n"));
+        assert!(resp.contains("BOOTID.UPNP.ORG: 42\r\n"));
+        assert!(resp.contains("CONFIGID.UPNP.ORG: 1\r\n"));
+        assert!(resp.contains("DATE: "));
         assert!(valid_uuid(UUID));
         assert!(!valid_uuid("wrong"));
+    }
+
+    #[tokio::test]
+    async fn dial_handles_query_string_client_dial_ver_and_lounge_screen_id() {
+        let (server, mut events) = DialServer::start(config(), watch::channel(true).1).await.unwrap();
+        server.set_lounge_screen_id(Some("lounge-screen-42".into()));
+
+        let res = request(&server, "GET", "/apps/YouTube?clientDialVer=2.1", "", "").await;
+        assert!(res.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {res}");
+        assert!(res.contains("<state>stopped</state>"));
+        assert!(res.contains("<additionalData><screenId>lounge-screen-42</screenId></additionalData>"));
+
+        let post_res = request(
+            &server,
+            "POST",
+            "/apps/YouTube?clientDialVer=2.1",
+            "Content-Type: text/plain\r\n",
+            "v=dQw4w9WgXcQ&t=42&pairingCode=pair-99",
+        )
+        .await;
+        assert!(post_res.starts_with("HTTP/1.1 201 Created\r\n"));
+        let DialEvent::LaunchYouTube(url) = events.try_recv().unwrap() else {
+            panic!("expected launch event");
+        };
+        let params = parse_launch_params(&url);
+        assert_eq!(params.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(params.pairing_code.as_deref(), Some("pair-99"));
+        assert_eq!(params.position_secs, 42);
+
+        server.mark_youtube_stopped();
+        let after_stop = request(&server, "GET", "/apps/YouTube?clientDialVer=2.1", "", "").await;
+        assert!(after_stop.contains("<state>stopped</state>"));
+        assert!(after_stop.contains("<screenId>lounge-screen-42</screenId>"));
     }
 
     #[tokio::test]

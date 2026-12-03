@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 /// Default maximum age for a saved Gemini Live resumption handle before starting fresh
-/// (15 min: well inside provider limits while avoiding wasted retries on stale handles).
-pub const DEFAULT_RESUME_TOKEN_MAX_AGE_SECS: u64 = 15 * 60;
+/// (45 s: preserves immediate in-thread follow-ups while preventing cross-wake accent/context bleed).
+pub const DEFAULT_RESUME_TOKEN_MAX_AGE_SECS: u64 = 45;
 
 fn default_resume_token_max_age_secs() -> u64 {
     DEFAULT_RESUME_TOKEN_MAX_AGE_SECS
@@ -31,7 +31,7 @@ pub struct SessionLifecycleConfig {
     pub max_session_age_secs: u64,
     /// Close an idle session after this many seconds without user/model activity.
     pub idle_close_after_secs: u64,
-    /// Maximum age in seconds for reusing a saved resumption token (default: 15 min).
+    /// Maximum age in seconds for reusing a saved resumption token (default: 45 s).
     #[serde(default = "default_resume_token_max_age_secs")]
     pub resume_token_max_age_secs: u64,
 }
@@ -76,6 +76,7 @@ struct InnerState {
     last_activity_at: Option<Instant>,
     resume_token: Option<String>,
     resume_token_saved_at: Option<Instant>,
+    resume_language: Option<String>,
     reconnect_count: u64,
     conversation_ended_turn_id: u64,
     conversation_ended_preserve_resume: bool,
@@ -101,6 +102,7 @@ impl SessionManager {
                 last_activity_at: None,
                 resume_token: None,
                 resume_token_saved_at: None,
+                resume_language: None,
                 reconnect_count: 0,
                 conversation_ended_turn_id: 0,
                 conversation_ended_preserve_resume: false,
@@ -197,19 +199,41 @@ impl SessionManager {
 
     /// Record latest Gemini/provider resumption token.
     pub fn set_resume_token(&self, token: impl Into<String>) {
-        self.set_resume_token_at(token, Instant::now());
+        self.set_resume_token_with_language(token, None);
     }
 
     pub fn set_resume_token_at(&self, token: impl Into<String>, now: Instant) {
+        self.set_resume_token_with_language_at(token, None, now);
+    }
+
+    /// Record latest Gemini/provider resumption token scoped to a normalized language key.
+    pub fn set_resume_token_with_language(
+        &self,
+        token: impl Into<String>,
+        language_key: Option<&str>,
+    ) {
+        self.set_resume_token_with_language_at(token, language_key, Instant::now());
+    }
+
+    pub fn set_resume_token_with_language_at(
+        &self,
+        token: impl Into<String>,
+        language_key: Option<&str>,
+        now: Instant,
+    ) {
         let mut g = self.inner.lock().unwrap();
         g.resume_token = Some(token.into());
         g.resume_token_saved_at = Some(now);
+        g.resume_language = language_key
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
     }
 
     pub fn clear_resume_token(&self) {
         let mut state = self.inner.lock().unwrap();
         state.resume_token = None;
         state.resume_token_saved_at = None;
+        state.resume_language = None;
         state.connected = false;
     }
 
@@ -224,6 +248,7 @@ impl SessionManager {
         if !preserve_resume {
             state.resume_token = None;
             state.resume_token_saved_at = None;
+            state.resume_language = None;
         }
         state.conversation_ended_turn_id = tid.max(1);
         state.conversation_ended_preserve_resume = preserve_resume;
@@ -258,6 +283,44 @@ impl SessionManager {
         {
             g.resume_token = None;
             g.resume_token_saved_at = None;
+            g.resume_language = None;
+            return None;
+        }
+        Some(token.clone())
+    }
+
+    /// Retrieve current resumption token only if fresh AND compatible with `language_key`.
+    /// When the saved token belongs to a different language key, clears it and returns `None`
+    /// so cross-wake accent/language context cannot bleed into a new session.
+    pub fn resume_token_for_language(&self, language_key: Option<&str>) -> Option<String> {
+        self.resume_token_for_language_at(language_key, Instant::now())
+    }
+
+    pub fn resume_token_for_language_at(
+        &self,
+        language_key: Option<&str>,
+        now: Instant,
+    ) -> Option<String> {
+        let normalized_cur = language_key
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
+        let mut g = self.inner.lock().unwrap();
+        let token = g.resume_token.as_ref()?;
+        if let Some(saved_at) = g.resume_token_saved_at
+            && now.saturating_duration_since(saved_at)
+                >= Duration::from_secs(self.config.resume_token_max_age_secs)
+        {
+            g.resume_token = None;
+            g.resume_token_saved_at = None;
+            g.resume_language = None;
+            return None;
+        }
+        if let Some(saved_lang) = g.resume_language.as_deref()
+            && normalized_cur.as_deref() != Some(saved_lang)
+        {
+            g.resume_token = None;
+            g.resume_token_saved_at = None;
+            g.resume_language = None;
             return None;
         }
         Some(token.clone())
@@ -406,5 +469,31 @@ mod tests {
         assert!(sm.is_conversation_ended(t2));
         assert!(!sm.conversation_ended_preserves_resume(t2));
         assert!(sm.resume_token().is_none());
+    }
+
+    #[test]
+    fn default_resume_token_expires_after_45s_and_clears_on_language_change() {
+        let sm = SessionManager::default();
+        assert_eq!(DEFAULT_RESUME_TOKEN_MAX_AGE_SECS, 45);
+        let t0 = Instant::now();
+        sm.set_resume_token_with_language_at("tok_en", Some("en"), t0);
+        assert_eq!(
+            sm.resume_token_for_language_at(Some("EN"), t0 + Duration::from_secs(30))
+                .as_deref(),
+            Some("tok_en")
+        );
+        // Switching active language clears stale token instead of bleeding prior accent/context.
+        assert_eq!(
+            sm.resume_token_for_language_at(Some("he"), t0 + Duration::from_secs(5)),
+            None
+        );
+        assert!(sm.resume_token_at(t0 + Duration::from_secs(5)).is_none());
+
+        // Same-language token expires cleanly once the 45 s follow-up window closes.
+        sm.set_resume_token_with_language_at("tok_he", Some("he"), t0);
+        assert_eq!(
+            sm.resume_token_for_language_at(Some("he"), t0 + Duration::from_secs(46)),
+            None
+        );
     }
 }

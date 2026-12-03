@@ -851,7 +851,7 @@ impl QuackRuntime {
             .audio_provider
             .unwrap_or_else(|| Arc::new(FixtureAudioProvider::default()));
         let system2 = Arc::new(
-            System2Router::from_config(&cfg.system2_config)
+            System2Router::from_config_with_state_dir(&cfg.system2_config, Some(&cfg.data_dir))
                 .unwrap_or_else(|_| System2Router::with_providers(Vec::new(), 2, 25)),
         );
         let sounds_pipeline = Arc::new(
@@ -3937,16 +3937,19 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 26. youtube.open (open WPE YouTube TV / CatTube / mpv_ytdlp viewer)
+    // 26. youtube.open (open native 30 fps YouTube player / CatTube / mpv_ytdlp viewer)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "youtube.open",
-            "Open the YouTube TV viewer (WPE WebKit youtube.com/tv, CatTube, or mpv+yt-dlp) optionally prefilled with a search query.",
+            "Open the YouTube browser/player view optionally prefilled with a search query.",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
                     let query = args.get("query").and_then(Value::as_str);
+                    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                        let _ = c.youtube.search(q, 8).await;
+                    }
                     let _ = c.sounds.stop();
                     let _ = c.music.stop_local();
                     let playback = c.youtube.open(query);
@@ -3961,7 +3964,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Optional search query to open YouTube TV directly on." }
+                "query": { "type": "string", "description": "Optional search query to open YouTube directly on." }
             }
         })));
     }
@@ -4253,10 +4256,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                         Err(err) => return Err(tool_err(err.to_string())),
                     };
-                    // Single-mixer handoff: stop active Sounds; hand off YouTube TV when YouTube Music uses youtube_wpe.
+                    // Single-mixer handoff: stop active Sounds; hand off to YouTube player when YouTube Music dispatches playback.
                     let _ = c.sounds.stop();
                     if dispatch.mode == "youtube_wpe" && !track.track_id.trim().is_empty() {
-                        let _ = c.youtube.play(Some(&track.track_id), None).await;
+                        c.youtube
+                            .play(Some(&track.track_id), None)
+                            .await
+                            .map_err(|e| tool_err(format!("YouTube playback failed: {e}")))?;
                         let _ = c.settings.set_active_app("youtube");
                     } else {
                         let _ = c.youtube.stop();

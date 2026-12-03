@@ -202,12 +202,8 @@ pub fn hass_tokens(url: &str, token: &str) -> Result<String, String> {
     .to_string())
 }
 
-static YOUTUBE_VISIBLE: AtomicBool = AtomicBool::new(false);
-static YOUTUBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "qa")]
 static QA_YOUTUBE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static YOUTUBE_AVAILABLE: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static HOME_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LOGIN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -235,21 +231,17 @@ pub fn visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
 
-fn idle_return_due(youtube: bool, timeout_seconds: f32, untouched: Duration) -> bool {
-    !youtube && timeout_seconds > 0.0 && untouched.as_secs_f32() >= timeout_seconds
+fn idle_return_due(timeout_seconds: f32, untouched: Duration) -> bool {
+    timeout_seconds > 0.0 && untouched.as_secs_f32() >= timeout_seconds
 }
 
-#[cfg(test)]
-#[test]
-fn youtube_stays_open_past_the_webview_idle_timeout() {
-    let untouched = Duration::from_secs(24 * 60 * 60);
-    assert!(!idle_return_due(true, 60.0, untouched));
-    assert!(idle_return_due(false, 60.0, untouched));
-    assert!(!idle_return_due(false, 0.0, untouched));
-}
-
+/// True when native GStreamer YouTube video is on screen (keeps display awake).
 pub fn youtube_visible() -> bool {
-    YOUTUBE_VISIBLE.load(Ordering::Relaxed)
+    #[cfg(feature = "qa")]
+    if QA_YOUTUBE_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    crate::youtube_player::is_visible()
 }
 
 /// Back home from "Casa" (from any thread: Vol+ and Vol− together, keycombo.rs). Works even
@@ -270,29 +262,18 @@ pub fn request_open() {
     OPEN_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-enum YouTubeRequest {
-    Launch(crate::dial::YouTubeLaunchUrl),
-    LaunchUrl(String),
-    Open,
-    Stop,
-}
-
-static YOUTUBE_REQUESTED: std::sync::Mutex<Option<YouTubeRequest>> = std::sync::Mutex::new(None);
-
+/// WPE YouTube TV has been removed in favor of native 30 fps GStreamer playback (`youtube_player`).
 pub fn youtube_available() -> bool {
-    *YOUTUBE_AVAILABLE.borrow()
+    false
 }
 
-pub fn youtube_availability() -> tokio::sync::watch::Receiver<bool> {
-    YOUTUBE_AVAILABLE.subscribe()
-}
-
+/// True when native YouTube playback (or QA simulation) is active.
 pub fn youtube_active() -> bool {
     #[cfg(feature = "qa")]
     if QA_YOUTUBE_ACTIVE.load(Ordering::Acquire) {
         return true;
     }
-    YOUTUBE_ACTIVE.load(Ordering::Acquire)
+    crate::youtube_player::is_active()
 }
 
 #[cfg(feature = "qa")]
@@ -300,38 +281,13 @@ pub fn qa_set_youtube_active(active: bool) {
     QA_YOUTUBE_ACTIVE.store(active, Ordering::Release);
 }
 
-pub fn request_youtube(url: crate::dial::YouTubeLaunchUrl) {
-    *YOUTUBE_REQUESTED.lock().unwrap() = Some(YouTubeRequest::Launch(url));
-}
-
-pub fn request_youtube_url(url: String) {
-    let trimmed = url.trim();
-    if !trimmed.starts_with(quack_agent::youtube::YOUTUBE_TV_URL)
-        || trimmed.chars().any(char::is_control)
-    {
-        log::warn!("rejecting invalid YouTube TV launch URL");
-        return;
-    }
-    let suffix = &trimmed[quack_agent::youtube::YOUTUBE_TV_URL.len()..];
-    if !suffix.is_empty()
-        && !suffix.starts_with('?')
-        && !suffix.starts_with('#')
-        && !suffix.starts_with('/')
-    {
-        log::warn!("rejecting invalid YouTube TV launch URL suffix");
-        return;
-    }
-    *YOUTUBE_REQUESTED.lock().unwrap() = Some(YouTubeRequest::LaunchUrl(trimmed.to_string()));
-}
-
-pub fn request_open_youtube() {
-    YOUTUBE_REQUESTED.lock().unwrap().get_or_insert(YouTubeRequest::Open);
-}
-
+/// Signal active native YouTube playback to stop and clear QA overlay state.
 pub fn request_close_youtube() {
     #[cfg(feature = "qa")]
     QA_YOUTUBE_ACTIVE.store(false, Ordering::Release);
-    *YOUTUBE_REQUESTED.lock().unwrap() = Some(YouTubeRequest::Stop);
+    if crate::youtube_player::is_active() {
+        crate::youtube_player::request_stop();
+    }
 }
 
 /// The words of "Casa" in the user's language.
@@ -678,7 +634,6 @@ struct Inner {
     frame_size: Option<(u32, u32)>,
     /// Hidden by a long answer or a ringing timer: shown again once back home.
     reopen: bool,
-    youtube: bool,
 }
 
 /// During "Okay Alfred" over the view, frames are imported at most this often (the CPU is for
@@ -859,7 +814,6 @@ impl<S: Screen> Casa<S> {
                 viewport,
                 frame_size: None,
                 reopen: false,
-                youtube: false,
             }),
             cfg: opts.cfg,
             page: opts.page,
@@ -984,9 +938,6 @@ impl<S: Screen> Casa<S> {
 
     /// The first opening with a helper waiting on the idle page: the dashboard now.
     fn load_page(&self) {
-        if self.page == quack_agent::youtube::YOUTUBE_TV_URL {
-            return;
-        }
         let first = {
             let mut i = self.inner.borrow_mut();
             let first = !i.page_loaded && i.conn.is_some();
@@ -1035,7 +986,6 @@ impl<S: Screen> Casa<S> {
             (hidden_for, was_paused)
         };
         VISIBLE.store(true, Ordering::Relaxed);
-        YOUTUBE_VISIBLE.store(self.inner.borrow().youtube, Ordering::Relaxed);
         log::info!(
             event = "casa_show", hidden_s = hidden_for.as_secs_f64();
             "casa: shown (hidden for {:.0} s)", hidden_for.as_secs_f64()
@@ -1109,7 +1059,6 @@ impl<S: Screen> Casa<S> {
         };
         self.ui.screen.casa_set_sync("", "", 0.0);
         VISIBLE.store(false, Ordering::Relaxed);
-        YOUTUBE_VISIBLE.store(false, Ordering::Relaxed);
         log::info!(event = "casa_hide", reason = why; "casa: hidden ({why})");
         if touching {
             self.send_touch(WebTouch::Cancel, 0.0, 0.0);
@@ -1124,10 +1073,7 @@ impl<S: Screen> Casa<S> {
             });
         }
         // Closed before the preload got ready: the helper keeps drawing it (end_warm hides it).
-        let inner = self.inner.borrow();
-        let hide = inner.warming.is_none() && !inner.youtube;
-        drop(inner);
-        // The official TV app still handles phone commands and plays while Quack is visible.
+        let hide = self.inner.borrow().warming.is_none();
         if hide {
             self.send(Message::Hide);
         }
@@ -1141,50 +1087,6 @@ impl<S: Screen> Casa<S> {
         self.show_button(None);
         self.update_controls(Instant::now());
         self.ui.wake(WakeSource::Touch);
-    }
-
-    fn launch_youtube(&self, url: String) {
-        if !youtube_available() {
-            return;
-        }
-        if let Some(audio) = &self.audio {
-            audio.enable(false);
-        }
-        self.end_warm("YouTube opened");
-        {
-            let mut i = self.inner.borrow_mut();
-            i.youtube = true;
-            i.page_loaded = true;
-            i.open_wanted = None;
-            i.reopen = false;
-            i.status = Status::Loading;
-            i.progress = 0.0;
-            i.message.clear();
-        }
-        YOUTUBE_ACTIVE.store(true, Ordering::Release);
-        self.show_status();
-        self.open();
-        self.clear_frame();
-        YOUTUBE_VISIBLE.store(true, Ordering::Relaxed);
-        self.send(Message::Load { url });
-    }
-
-    fn stop_youtube(&self) {
-        if !std::mem::take(&mut self.inner.borrow_mut().youtube) {
-            return;
-        }
-        YOUTUBE_ACTIVE.store(false, Ordering::Release);
-        if let Some(audio) = &self.audio {
-            audio.enable(false);
-        }
-        self.close("YouTube stopped");
-        let standalone = self.page == quack_agent::youtube::YOUTUBE_TV_URL;
-        self.inner.borrow_mut().page_loaded = !standalone;
-        self.send(Message::Hide);
-        self.send(Message::Load {
-            url: if standalone { "about:blank".into() } else { self.page.clone() },
-        });
-        self.clear_frame();
     }
 
     fn active_viewport(&self) -> (u32, u32) {
@@ -1334,7 +1236,7 @@ impl<S: Screen> Casa<S> {
                 pausable: hello.version >= 2,
                 paused: false,
             });
-            let preload = self.cfg.preload && self.page != quack_agent::youtube::YOUTUBE_TV_URL;
+            let preload = self.cfg.preload;
             i.page_loaded = preload;
             i.warming = (preload && !i.visible).then(Instant::now);
             // A new helper has been hidden for no time: the old one's hidden time would freeze it
@@ -1345,7 +1247,6 @@ impl<S: Screen> Casa<S> {
             i.message.clear();
             i.visible
         };
-        YOUTUBE_AVAILABLE.send_replace(self.audio.is_some());
         self.show_status();
         // Always sync active display viewport on connect so portrait/landscape matches immediately.
         self.sync_viewport(true);
@@ -1373,14 +1274,8 @@ impl<S: Screen> Casa<S> {
         let Some(conn) = self.inner.borrow_mut().conn.take() else {
             return;
         };
-        YOUTUBE_AVAILABLE.send_replace(false);
         if let Some(audio) = &self.audio {
             audio.enable(false);
-        }
-        let stopped_youtube = std::mem::take(&mut self.inner.borrow_mut().youtube);
-        if stopped_youtube {
-            YOUTUBE_ACTIVE.store(false, Ordering::Release);
-            YOUTUBE_VISIBLE.store(false, Ordering::Relaxed);
         }
         // SAFETY: shutdown on our own socket: the link thread's reads end (EOF).
         unsafe { libc::shutdown(conn.sock.as_raw_fd(), libc::SHUT_RDWR) };
@@ -1407,9 +1302,6 @@ impl<S: Screen> Casa<S> {
         self.ui.screen.casa_set_confirm(None);
         self.clear_frame();
         self.show_status();
-        if stopped_youtube {
-            self.close("YouTube receiver disconnected");
-        }
     }
 
     fn send(&self, m: Message) {
@@ -1482,10 +1374,7 @@ impl<S: Screen> Casa<S> {
             Message::Drop { buffer } => self.on_drop(buffer),
             Message::State(s) => {
                 // The dashboard is there: its endless animations off the screen stop drawing.
-                if s.state == LoadState::Ready && {
-                    let i = self.inner.borrow();
-                    i.page_loaded && !i.youtube
-                } {
+                if s.state == LoadState::Ready && self.inner.borrow().page_loaded {
                     self.send(Message::Load {
                         url: javascript_url(OFFSCREEN_JS),
                     });
@@ -1501,29 +1390,18 @@ impl<S: Screen> Casa<S> {
                     let mut i = self.inner.borrow_mut();
                     match s.state {
                         LoadState::Loading => {
-                            if i.youtube && let Some(audio) = &self.audio {
-                                audio.enable(false);
-                            }
                             i.status = Status::Loading;
                             i.progress = s.progress_milli as f32 / 1000.0;
                         }
                         LoadState::Ready => {
-                            if i.youtube && let Some(audio) = &self.audio {
-                                audio.enable(true);
-                            }
                             i.status = Status::Ok;
                             i.progress = 1.0;
                         }
                         LoadState::Error => {
-                            if i.youtube && let Some(audio) = &self.audio {
-                                audio.enable(false);
-                            }
                             i.status = Status::Error;
                             // The helper's text is English and technical: logged, not shown.
                             log::warn!(event = "casa_error"; "web view: {}", s.message);
-                            i.message = if i.youtube {
-                                "YouTube TV couldn't open. Check the network and retry.".into()
-                            } else if s.message.contains("did not show its content") {
+                            i.message = if s.message.contains("did not show its content") {
                                 i.labels.page_timeout.clone()
                             } else {
                                 i.labels.page_error.clone()
@@ -2236,27 +2114,10 @@ impl<S: Screen> Casa<S> {
             self.ui.home_sound();
             self.close("volume keys together");
         }
-        if !self.inner.borrow().youtube && LOGIN_REQUESTED.swap(false, Ordering::Relaxed) {
+        if LOGIN_REQUESTED.swap(false, Ordering::Relaxed) {
             self.login_again();
         }
-        let youtube_request = YOUTUBE_REQUESTED.lock().unwrap().take();
-        match youtube_request {
-            Some(YouTubeRequest::Launch(url)) => self.launch_youtube(url.into_string()),
-            Some(YouTubeRequest::LaunchUrl(url)) => self.launch_youtube(url),
-            Some(YouTubeRequest::Open) => {
-                if self.inner.borrow().youtube {
-                    self.open();
-                } else {
-                    self.launch_youtube(quack_agent::youtube::YOUTUBE_TV_URL.into());
-                }
-            }
-            Some(YouTubeRequest::Stop) => self.stop_youtube(),
-            None => {}
-        }
-        if OPEN_REQUESTED.swap(false, Ordering::Relaxed)
-            && self.page != quack_agent::youtube::YOUTUBE_TV_URL
-            && !self.inner.borrow().youtube
-        {
+        if OPEN_REQUESTED.swap(false, Ordering::Relaxed) {
             self.inner.borrow_mut().open_wanted = Some(Instant::now());
         }
         let open_now = {
@@ -2282,9 +2143,9 @@ impl<S: Screen> Casa<S> {
             self.end_warm("not ready in time");
         }
         let now = Instant::now();
-        let (visible, youtube, last_touch, hidden_since) = {
+        let (visible, last_touch, hidden_since) = {
             let i = self.inner.borrow();
-            (i.visible, i.youtube, i.last_touch, i.hidden_since)
+            (i.visible, i.last_touch, i.hidden_since)
         };
         let note_over = self.inner.borrow().note_until.is_some_and(|t| now >= t);
         if note_over {
@@ -2317,20 +2178,20 @@ impl<S: Screen> Casa<S> {
                 self.set_frame(f);
             }
             // Voice stays over the view. A ringing timer or reminder takes priority.
-            let takeover = !youtube && (phase == Phase::Ringing
-                || (matches!(phase, Phase::Home | Phase::Offline) && self.ui.noticing()));
+            let takeover = phase == Phase::Ringing
+                || (matches!(phase, Phase::Home | Phase::Offline) && self.ui.noticing());
             if takeover {
                 self.close("a timer or a reminder");
                 self.inner.borrow_mut().reopen = true;
             } else if phase.in_conversation() || phase == Phase::Error {
                 // Nobody touches the page while talking: not "left alone".
                 self.inner.borrow_mut().last_touch = now;
-            } else if idle_return_due(youtube, self.cfg.idle_return_seconds, now.duration_since(last_touch)) {
+            } else if idle_return_due(self.cfg.idle_return_seconds, now.duration_since(last_touch)) {
                 self.close("nobody touched it");
             }
             return;
         }
-        if youtube || self.cfg.freeze_after_seconds <= 0.0 {
+        if self.cfg.freeze_after_seconds <= 0.0 {
             return;
         }
         let hidden = now.duration_since(hidden_since).as_secs_f32();
@@ -2401,9 +2262,6 @@ fn queue(out: &mut VecDeque<Message>, m: Message) {
 /// itself; else the long-lived token of `[home_assistant] token_file`. Printed to standard
 /// output only (a pipe to the helper), never logged.
 pub fn login_line(cfg: &crate::config::Config) -> Result<String, String> {
-    if quack_youtube_only(cfg) {
-        return Ok("null".into());
-    }
     let ha = &cfg.home_assistant;
     match cfg.ha_auth().linked_tokens() {
         Ok(Some(t)) => return linked_hass_tokens(&ha.url, &t),
@@ -2416,15 +2274,7 @@ pub fn login_line(cfg: &crate::config::Config) -> Result<String, String> {
 }
 
 pub fn configured_page(cfg: &crate::config::Config) -> Result<String, String> {
-    if cfg.web.enabled && quack_youtube_only(cfg) {
-        return Ok(quack_agent::youtube::YOUTUBE_TV_URL.into());
-    }
     url_line(&cfg.home_assistant, &cfg.web)
-}
-
-fn quack_youtube_only(cfg: &crate::config::Config) -> bool {
-    cfg.home_assistant.url.trim().is_empty()
-        && matches!(cfg.quack.youtube_viewer.trim().to_ascii_lowercase().as_str(), "" | "wpe_tv")
 }
 
 /// hassTokens of linked tokens (Home Assistant's frontend: `expires` in milliseconds).

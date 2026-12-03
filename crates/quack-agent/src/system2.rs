@@ -1249,8 +1249,31 @@ impl fmt::Debug for System2Router {
     }
 }
 
+fn resolve_api_key_or_state(
+    provider_id: &str,
+    spec: &str,
+    state_dir: Option<&std::path::Path>,
+) -> Result<String, System2Error> {
+    if let Ok(env_val) = resolve_api_key_env(spec) {
+        return Ok(env_val);
+    }
+    if let Some(dir) = state_dir
+        && let Some(saved) = crate::companion::resolve_provider_api_key(dir, provider_id, spec)
+    {
+        return Ok(saved);
+    }
+    resolve_api_key_env(spec)
+}
+
 impl System2Router {
     pub fn from_config(cfg: &System2Config) -> Result<Self, System2Error> {
+        Self::from_config_with_state_dir(cfg, None)
+    }
+
+    pub fn from_config_with_state_dir(
+        cfg: &System2Config,
+        state_dir: Option<&std::path::Path>,
+    ) -> Result<Self, System2Error> {
         let concurrency = cfg.max_concurrent_jobs.clamp(1, MAX_CONCURRENT_JOBS_CAP);
         let default_timeout = cfg.default_timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
         if !cfg.enabled {
@@ -1294,7 +1317,7 @@ impl System2Router {
                             src.id
                         ))
                     })?;
-                    let key = resolve_api_key_env(key_env)?;
+                    let key = resolve_api_key_or_state("gemini", key_env, state_dir)?;
                     Arc::new(GeminiSystem2Provider::new(
                         &src.id,
                         &src.model,
@@ -1309,7 +1332,7 @@ impl System2Router {
                     let key = src
                         .api_key_env
                         .as_deref()
-                        .map(resolve_api_key_env)
+                        .map(|env_name| resolve_api_key_or_state("openai", env_name, state_dir))
                         .transpose()?;
                     Arc::new(OpenAiCompatibleSystem2Provider::new(
                         &src.id,
@@ -1328,7 +1351,7 @@ impl System2Router {
                             src.id
                         ))
                     })?;
-                    let key = resolve_api_key_env(key_env)?;
+                    let key = resolve_api_key_or_state("anthropic", key_env, state_dir)?;
                     Arc::new(AnthropicSystem2Provider::new(
                         &src.id,
                         &src.model,

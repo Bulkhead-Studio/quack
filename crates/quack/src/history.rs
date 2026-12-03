@@ -26,10 +26,15 @@ pub struct Exchange {
     /// "Da capo": the next exchange starts a new session whatever the time.
     #[serde(default)]
     pub new_session: bool,
+    /// Stable monotonic session ID preserved across pruning and deletions.
+    #[serde(default)]
+    pub session_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
+    /// Stable monotonic session identifier (`hdr:<id>`, `usr:<id>`, `bot:<id>`).
+    pub id: u64,
     /// 0-based chronological session index (0 = oldest, last = newest).
     pub index: usize,
     /// Epoch seconds of the first exchange in this session.
@@ -53,6 +58,8 @@ pub struct History {
     keep: bool,
     /// The next exchange starts a new session ("Da capo").
     fresh: bool,
+    /// Monotonic counter for assigning non-shifting session IDs.
+    next_session_id: u64,
 }
 
 /// Persist only the latest bounded snapshot. A slow disk never queues additional copies or
@@ -182,6 +189,7 @@ impl History {
             writer: Some(HistoryWriter::new(path.to_path_buf(), keep)),
             keep,
             fresh: false,
+            next_session_id: 0,
         };
         if let Err(err) = remove_history_scratch(path) {
             log::warn!(
@@ -195,6 +203,7 @@ impl History {
                     log::warn!("Invalid conversation history at line {}", e.line());
                     Vec::new()
                 });
+                h.reconcile_session_ids();
                 // Migrate older file permissions and remove expired exchanges from disk too.
                 h.prune(now);
                 h.save();
@@ -205,6 +214,25 @@ impl History {
             }
         }
         h
+    }
+
+    fn reconcile_session_ids(&mut self) {
+        let max_existing = self.list.iter().filter_map(|e| e.session_id).max();
+        let mut fallback = max_existing.map_or(0, |m| m.saturating_add(1));
+        for range in self.session_ranges() {
+            let assigned = self.list[range.clone()]
+                .iter()
+                .find_map(|e| e.session_id)
+                .unwrap_or_else(|| {
+                    let id = fallback;
+                    fallback = fallback.saturating_add(1);
+                    id
+                });
+            for e in &mut self.list[range] {
+                e.session_id = Some(assigned);
+            }
+        }
+        self.next_session_id = self.next_session_id.max(fallback);
     }
 
     pub fn exchanges(&self) -> &[Exchange] {
@@ -228,12 +256,30 @@ impl History {
         if !self.keep || (said.trim().is_empty() && answer.trim().is_empty()) {
             return;
         }
+        let new_session = std::mem::take(&mut self.fresh);
+        let starts_new = match self.list.last() {
+            None => true,
+            Some(prev) => new_session || at - prev.at > SESSION_GAP || brain != prev.brain,
+        };
+        let session_id = if starts_new {
+            let id = self.next_session_id;
+            self.next_session_id = self.next_session_id.saturating_add(1);
+            id
+        } else if let Some(prev_id) = self.list.last().and_then(|prev| prev.session_id) {
+            self.next_session_id = self.next_session_id.max(prev_id.saturating_add(1));
+            prev_id
+        } else {
+            let id = self.next_session_id;
+            self.next_session_id = self.next_session_id.saturating_add(1);
+            id
+        };
         self.list.push(Exchange {
             at,
             brain: brain.to_string(),
             said: said.trim().to_string(),
             answer: answer.trim().to_string(),
-            new_session: std::mem::take(&mut self.fresh),
+            new_session,
+            session_id: Some(session_id),
         });
         self.prune(at);
         self.save();
@@ -250,7 +296,7 @@ impl History {
     }
 
     /// Chronological index ranges of distinct conversation sessions (split on `new_session`,
-    /// a pause longer than [`SESSION_GAP`], or a change in assistant brain).
+    /// distinct assigned `session_id`, a pause longer than [`SESSION_GAP`], or a change in assistant brain).
     pub fn session_ranges(&self) -> Vec<std::ops::Range<usize>> {
         let mut ranges = Vec::new();
         let mut start = 0usize;
@@ -259,7 +305,10 @@ impl History {
                 continue;
             }
             let prev = &self.list[i - 1];
-            if e.new_session || e.at - prev.at > SESSION_GAP || e.brain != prev.brain {
+            let id_changed =
+                e.session_id.is_some() && prev.session_id.is_some() && e.session_id != prev.session_id;
+            if e.new_session || id_changed || e.at - prev.at > SESSION_GAP || e.brain != prev.brain
+            {
                 ranges.push(start..i);
                 start = i;
             }
@@ -272,6 +321,12 @@ impl History {
 
     /// Chronological summaries of each distinct conversation session.
     pub fn session_summaries(&self) -> Vec<SessionSummary> {
+        let mut fallback = self
+            .list
+            .iter()
+            .filter_map(|e| e.session_id)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
         self.session_ranges()
             .into_iter()
             .enumerate()
@@ -279,6 +334,14 @@ impl History {
                 let slice = &self.list[range];
                 let first = &slice[0];
                 let last = &slice[slice.len() - 1];
+                let id = slice
+                    .iter()
+                    .find_map(|e| e.session_id)
+                    .unwrap_or_else(|| {
+                        let next = fallback;
+                        fallback = fallback.saturating_add(1);
+                        next
+                    });
                 let title = slice
                     .iter()
                     .find_map(|e| (!e.said.is_empty()).then(|| e.said.clone()))
@@ -300,6 +363,7 @@ impl History {
                     })
                     .unwrap_or_default();
                 SessionSummary {
+                    id,
                     index,
                     started_at: first.at,
                     ended_at: last.at,
@@ -326,6 +390,18 @@ impl History {
         }
         self.save();
         true
+    }
+
+    /// Deletes one conversation session by its stable monotonic [`SessionSummary::id`].
+    pub fn delete_session_by_id(&mut self, session_id: u64) -> bool {
+        let Some(pos) = self
+            .session_summaries()
+            .iter()
+            .position(|s| s.id == session_id)
+        else {
+            return false;
+        };
+        self.delete_session(pos)
     }
 
     fn prune(&mut self, now: i64) {
@@ -356,21 +432,22 @@ impl History {
             out.push(("card".into(), summary.title.clone()));
             out.push(("card-meta".into(), meta));
             out.push(("card-preview".into(), summary.preview.clone()));
-            out.push(("card-id".into(), summary.index.to_string()));
+            out.push(("card-id".into(), summary.id.to_string()));
         }
-        for (idx, range) in ranges.into_iter().enumerate() {
+        for (summary, range) in summaries.iter().zip(ranges.into_iter()) {
+            let id = summary.id;
             let slice = &self.list[range];
             let first = &slice[0];
             out.push((
-                format!("hdr:{idx}"),
+                format!("hdr:{id}"),
                 format!("{} · {}", when(first.at), first.brain),
             ));
             for e in slice {
                 if !e.said.is_empty() {
-                    out.push((format!("usr:{idx}"), e.said.clone()));
+                    out.push((format!("usr:{id}"), e.said.clone()));
                 }
                 if !e.answer.is_empty() {
-                    out.push((format!("bot:{idx}"), e.answer.clone()));
+                    out.push((format!("bot:{id}"), e.answer.clone()));
                 }
             }
         }
@@ -487,6 +564,7 @@ mod tests {
             said: "expired".into(),
             answer: "".into(),
             new_session: false,
+            session_id: None,
         };
         std::fs::write(&path, serde_json::to_vec(&[old]).unwrap()).unwrap();
         drop(History::load(&path, true, KEEP_SECONDS + 1));
@@ -541,12 +619,49 @@ mod tests {
         assert!(rows.iter().any(|(k, v)| k == "usr:0" && v == "What's the weather?"));
         assert!(rows.iter().any(|(k, v)| k == "bot:2" && v == "The moon reflects sunlight."));
 
-        // Deleting the middle session preserves the boundary between sessions 0 and 2.
+        // Deleting the middle session preserves the boundary between sessions 0 and 2 AND keeps
+        // monotonic session IDs stable (session 2 keeps id=2 rather than shifting to 1).
         assert!(h.delete_session(1));
         let after = h.session_summaries();
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].title, "What's the weather?");
+        assert_eq!(after[0].id, 0);
         assert_eq!(after[1].title, "Why can we see the moon?");
+        assert_eq!(after[1].id, 2);
         assert!(!h.delete_session(9));
+
+        // Deleting by stable id and pruning past KEEP_EXCHANGES never shifts surviving IDs or
+        // reuses previously allocated session IDs.
+        assert!(h.delete_session_by_id(0));
+        let remaining = h.session_summaries();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 2);
+        let rows_after_delete = h.grouped_rows(|t| format!("t{t}"));
+        assert!(rows_after_delete.iter().any(|(k, _)| k == "hdr:2"));
+        assert!(!rows_after_delete.iter().any(|(k, _)| k == "hdr:0"));
+
+        h.start_over();
+        h.push(160 + SESSION_GAP + 40, "Quack", "Next session", "Fresh reply");
+        let after_new = h.session_summaries();
+        assert_eq!(after_new.len(), 2);
+        assert_eq!(after_new[0].id, 2);
+        assert_eq!(after_new[1].id, 3);
+    }
+
+    #[test]
+    fn pruning_oldest_exchanges_keeps_remaining_session_ids_monotonic() {
+        let mut h = History::in_memory();
+        h.push(100, "Quack", "Old session", "Old reply");
+        h.start_over();
+        h.push(200, "Quack", "Surviving session", "Surviving reply");
+        let mid_id = h.session_summaries()[1].id;
+        assert_eq!(mid_id, 1);
+
+        h.start_over();
+        for i in 0..KEEP_EXCHANGES as i64 {
+            h.push(300 + i, "Quack", &format!("q{i}"), "a");
+        }
+        let summaries = h.session_summaries();
+        assert!(summaries.iter().all(|s| s.id > 1));
     }
 }

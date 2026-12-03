@@ -182,25 +182,19 @@ export component QuackYouTubeApp inherits Rectangle {
             still: root.still;
             back => { root.back(); }
 
-            if root.receiver-active && root.videos.length > 0: GlassActionButton {
+            if root.receiver-active: GlassActionButton {
                 icon: QuackIcons.stop-square;
                 accessible-role: button;
                 accessible-label: "Stop YouTube";
                 clicked => { root.stop(); }
             }
-            if root.receiver-available && root.videos.length > 0: GlassActionButton {
-                icon: QuackIcons.youtube-play;
-                accessible-role: button;
-                accessible-label: "Open YouTube on TV";
-                clicked => { root.viewer-clicked(); }
-            }
         }
 
         if root.videos.length == 0: Rectangle {
             x: (parent.width - self.width) / 2;
-            y: 96px + (parent.height - 96px - self.height) / 2;
+            y: 152px + (parent.height - 152px - self.height) / 2;
             width: min(760px, parent.width - 64px);
-            height: 336px;
+            height: 280px;
             background: Theme.surface;
             border-width: 0px;
             border-radius: 20px;
@@ -209,9 +203,9 @@ export component QuackYouTubeApp inherits Rectangle {
                 padding-left: 32px;
                 padding-right: 32px;
                 alignment: center;
-                spacing: 18px;
+                spacing: 16px;
                 Text {
-                    text: root.receiver-active ? "YouTube on TV" : root.discoverable ? "Cast from YouTube" : root.receiver-available ? "Link your phone" : "YouTube receiver unavailable";
+                    text: root.discoverable ? "Cast or ask Quack" : "Ask Quack to play YouTube";
                     font-size: 32px;
                     font-weight: 600;
                     color: Theme.text;
@@ -220,45 +214,17 @@ export component QuackYouTubeApp inherits Rectangle {
                 }
                 Text {
                     text: root.discoverable
-                        ? "On the same Wi-Fi, open YouTube on your phone, tap Cast and choose " + root.dial-name + "."
-                        : root.receiver-available ? "In YouTube on TV, open Settings and choose Link with TV code."
-                        : "The TV receiver must be running to connect a phone.";
+                        ? "Open YouTube on your phone, tap Cast and choose " + root.dial-name + ", or tap a category above."
+                        : "Tap a category above or say \"Hey Quack, play kids songs on YouTube\".";
                     font-size: 21px;
                     color: Theme.text-2;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-                if root.receiver-available: HorizontalLayout {
+                if root.receiver-active: HorizontalLayout {
                     alignment: center;
                     padding-top: 8px;
-                    spacing: 14px;
-                    Rectangle {
-                        width: max(156px, empty-link-txt.preferred-width + 44px);
-                        height: 48px;
-                        border-radius: 10px;
-                        background: empty-link-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent;
-
-                        empty-link-txt := Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: root.receiver-active ? "Return to YouTube" : "Open YouTube on TV";
-                            font-size: 20px;
-                            font-weight: 600;
-                            color: Theme.on-accent;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        empty-link-touch := TouchArea {
-                            accessible-role: button;
-                            accessible-label: root.receiver-active ? "Return to YouTube" : "Open YouTube on TV";
-                            clicked => {
-                                Feedback.tap();
-                                root.viewer-clicked();
-                            }
-                        }
-                    }
-                    if root.receiver-active: GlassActionButton {
+                    GlassActionButton {
                         icon: QuackIcons.stop-square;
                         diameter: 48px;
                         accessible-role: button;
@@ -269,8 +235,8 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        // Underlined category tabs inside a horizontal Flickable (zero pill chain).
-        if root.videos.length > 0: Flickable {
+        // Underlined category tabs inside a horizontal Flickable (always accessible to populate videos).
+        Flickable {
             x: root.grid-x;
             y: 94px;
             width: root.grid-w;

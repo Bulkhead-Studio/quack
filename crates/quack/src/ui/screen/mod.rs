@@ -1373,7 +1373,7 @@ impl<S: Screen> Ui<S> {
             .mirror
             .borrow()
             .as_ref()
-            .is_some_and(|m| m.stuck(MIRROR_NO_FRAME));
+            .is_some_and(|m| m.stuck(MIRROR_NO_FRAME) || m.frames_stalled(MIRROR_NO_FRAME));
         if stuck {
             log::warn!(event = "mirror", state = "stuck"; "mirroring: no frame in {} s, the session is closed (the sender can start again)", MIRROR_NO_FRAME.as_secs());
             if let Some(mut m) = self.mirror.borrow_mut().take() {

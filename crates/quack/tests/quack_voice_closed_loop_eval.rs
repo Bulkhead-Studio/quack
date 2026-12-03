@@ -2010,7 +2010,7 @@ fn closed_loop_writes_bakeoff_compatible_turns_json_and_wavs() {
 
     // Verify turns.json matches `tools/quack-voice-bakeoff.py --score-dir` contract.
     let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&turns_path).unwrap()).unwrap();
-    assert_eq!(parsed["voice"], "Aoede");
+    assert_eq!(parsed["voice"], DEFAULT_GEMINI_LIVE_VOICE);
     let arr = parsed["turns"].as_array().unwrap();
     assert_eq!(arr.len(), 2);
     for required_key in [
@@ -5236,8 +5236,8 @@ fn live_closed_loop_voice_eval() {
         .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string());
 
     assert_eq!(
-        DEFAULT_GEMINI_LIVE_VOICE, "Aoede",
-        "production default Gemini Live voice must be Aoede"
+        DEFAULT_GEMINI_LIVE_VOICE, "Kore",
+        "production default Gemini Live voice must be Kore"
     );
     assert_eq!(
         VoiceVadConfig::default(),

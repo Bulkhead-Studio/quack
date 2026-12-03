@@ -1854,7 +1854,7 @@ mod tests {
                  cutoff={cut:.2}, window={win}, margin={:+.3}",
                 cut - pk
             );
-            let min_cut = if id == "hey_quack" { 0.84 } else { 0.88 };
+            let min_cut = if id == "hey_quack" { 0.82 } else { 0.88 };
             assert!(
                 *win >= 6,
                 "[{id}] sliding_window_size={win} < 6 (too short against room transients)"

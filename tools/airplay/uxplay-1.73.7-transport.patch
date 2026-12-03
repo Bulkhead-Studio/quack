@@ -1,3 +1,91 @@
+diff --git a/lib/dnssd.c b/lib/dnssd.c
+index d041ee7..ff4c075 100644
+--- a/lib/dnssd.c
++++ b/lib/dnssd.c
+@@ -301,7 +301,8 @@ dnssd_register_raop(dnssd_t *dnssd, unsigned short port)
+     dnssd->TXTRecordSetValue(&dnssd->raop_record, "et", strlen(RAOP_ET), RAOP_ET);
+     dnssd->TXTRecordSetValue(&dnssd->raop_record, "vv", strlen(RAOP_VV), RAOP_VV);
+     dnssd->TXTRecordSetValue(&dnssd->raop_record, "ft", strlen(features), features);
+-    dnssd->TXTRecordSetValue(&dnssd->raop_record, "am", strlen(GLOBAL_MODEL), GLOBAL_MODEL);
++    const char *model_str = QUACK_AIRPLAY_MODEL;
++    dnssd->TXTRecordSetValue(&dnssd->raop_record, "am", strlen(model_str), model_str);
+     dnssd->TXTRecordSetValue(&dnssd->raop_record, "md", strlen(RAOP_MD), RAOP_MD);
+     dnssd->TXTRecordSetValue(&dnssd->raop_record, "rhd", strlen(RAOP_RHD), RAOP_RHD);
+     switch (dnssd->pin_pw) {
+@@ -391,9 +392,11 @@ dnssd_register_airplay(dnssd_t *dnssd, unsigned short port)
+         dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
+         break;
+     }
+-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "model", strlen(GLOBAL_MODEL), GLOBAL_MODEL);
++    const char *model_str = QUACK_AIRPLAY_MODEL;
++    const char *pi_str = QUACK_AIRPLAY_PI;
++    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "model", strlen(model_str), model_str);
+     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pk", strlen(dnssd->pk), dnssd->pk);
+-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pi", strlen(AIRPLAY_PI), AIRPLAY_PI);
++    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pi", strlen(pi_str), pi_str);
+     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "srcvers", strlen(AIRPLAY_SRCVERS), AIRPLAY_SRCVERS);
+     dnssd->TXTRecordSetValue(&dnssd->airplay_record, "vv", strlen(AIRPLAY_VV), AIRPLAY_VV);
+ 
+diff --git a/lib/dnssdint.h b/lib/dnssdint.h
+index b1478ea..d7aa994 100644
+--- a/lib/dnssdint.h
++++ b/lib/dnssdint.h
+@@ -47,5 +47,7 @@
+ #define AIRPLAY_FLAGS "0x84"
+ #define AIRPLAY_VV "2"
+ #define AIRPLAY_PI "2e388006-13ba-4041-9a67-25dd4a43d536"
++#define QUACK_AIRPLAY_MODEL quack_uxplay_env_or("QUACK_UXPLAY_MODEL", GLOBAL_MODEL, 64)
++#define QUACK_AIRPLAY_PI quack_uxplay_env_or("QUACK_UXPLAY_PI", AIRPLAY_PI, 64)
+ 
+ #endif
+diff --git a/lib/global.h b/lib/global.h
+index 03f2dcb..ee49722 100644
+--- a/lib/global.h
++++ b/lib/global.h
+@@ -18,9 +18,30 @@
+ #ifndef GLOBAL_H
+ #define GLOBAL_H
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #define GLOBAL_MODEL    "AppleTV3,2"
+ #define GLOBAL_VERSION  "220.68"
+ 
++static inline const char *quack_uxplay_env_or(const char *env_name, const char *fallback, size_t max_len) {
++    const char *v = getenv(env_name);
++    if (!v || !*v) {
++        return fallback;
++    }
++    size_t len = strlen(v);
++    if (len > max_len) {
++        return fallback;
++    }
++    for (size_t i = 0; i < len; ++i) {
++        unsigned char ch = (unsigned char)v[i];
++        if (ch < 0x20 || ch >= 0x7f) {
++            return fallback;
++        }
++    }
++    return v;
++}
++
+ /* use old protocol for audio AES key if client's User-Agent string is contained in these strings */
+ /* replace xxx by any new User-Agent string as needed */
+ #define OLD_PROTOCOL_CLIENT_USER_AGENT_LIST "AirMyPC/2.0;xxx"
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index 7984be8..00e5772 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -70,7 +70,7 @@ http_handler_server_info(raop_conn_t *conn, http_request_t *request, http_respon
+     plist_t mac_address_node = plist_new_string(hw_addr);
+     plist_dict_set_item(r_node, "macAddress", mac_address_node);
+ 
+-    plist_t model_node = plist_new_string(GLOBAL_MODEL);
++    plist_t model_node = plist_new_string(QUACK_AIRPLAY_MODEL);
+     plist_dict_set_item(r_node, "model", model_node);
+ 
+     plist_t os_build_node = plist_new_string("12B435");
 diff --git a/lib/httpd.c b/lib/httpd.c
 index 56a3742..c1df842 100644
 --- a/lib/httpd.c
@@ -34,6 +122,28 @@ index 56a3742..c1df842 100644
          tv.tv_usec = 5000;
  
          /* Get the correct nfds value and set rfds */
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index 5037e68..6e1ac73 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -139,7 +139,7 @@ raop_handler_info(raop_conn_t *conn,
+     plist_t name_node = plist_new_string(name);
+     plist_dict_set_item(res_node, "name", name_node);
+ 
+-    plist_t pi_node = plist_new_string(AIRPLAY_PI);
++    plist_t pi_node = plist_new_string(QUACK_AIRPLAY_PI);
+     plist_dict_set_item(res_node, "pi", pi_node);
+ 
+     plist_t vv_node = plist_new_uint(strtol(AIRPLAY_VV, NULL, 10));
+@@ -157,7 +157,7 @@ raop_handler_info(raop_conn_t *conn,
+     plist_t keep_alive_send_stats_as_body_node = plist_new_bool(1);
+     plist_dict_set_item(res_node, "keepAliveSendStatsAsBody", keep_alive_send_stats_as_body_node);
+ 
+-    plist_t model_node = plist_new_string(GLOBAL_MODEL);
++    plist_t model_node = plist_new_string(QUACK_AIRPLAY_MODEL);
+     plist_dict_set_item(res_node, "model", model_node);
+ 
+     /* dont need anything below here in the Bluetooth LE response */
 diff --git a/lib/raop_ntp.c b/lib/raop_ntp.c
 index 7da009d..03be970 100644
 --- a/lib/raop_ntp.c
@@ -126,13 +236,15 @@ index 30c0864..13b21b2 100644
          renderer_type[i]->bus = NULL;
          gst_object_unref (renderer_type[i]->volume);
 diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
-index 8823cdf..996e285 100644
+index 8823cdf..bb7a78a 100644
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
-@@ -53,6 +53,16 @@ static gint64 hls_seek_end = 0;
+@@ -53,6 +53,18 @@ static gint64 hls_seek_end = 0;
  static gint64 hls_duration = 0;
  static gboolean hls_seek_enabled = FALSE;
  static gboolean hls_playing = FALSE;
++static gboolean hls_started_once = FALSE;
++static gboolean hls_buffering_paused = FALSE;
 +/* Distinguish an explicit pause from GStreamer pausing during a buffer refill. */
 +static gint hls_pause_requested = FALSE;
 +/* Optimistic coalesced HLS seek target so rapid +/-10s taps accumulate cleanly across threads. */
@@ -146,7 +258,7 @@ index 8823cdf..996e285 100644
  static gboolean hls_buffer_empty = FALSE;
  static gboolean hls_buffer_full = FALSE;
  static int type_264 = 0;
-@@ -96,6 +106,40 @@ struct video_renderer_s {
+@@ -96,6 +108,40 @@ struct video_renderer_s {
  };
  
  static video_renderer_t *renderer = NULL;
@@ -187,16 +299,18 @@ index 8823cdf..996e285 100644
  static video_renderer_t *renderer_type[NCODECS] = {0};
  static int n_renderers = NCODECS;
  static char h264[] = "h264";
-@@ -341,6 +385,8 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -341,6 +387,10 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
      logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
      hls_seek_enabled = FALSE;
      hls_playing = FALSE;
++    hls_started_once = FALSE;
++    hls_buffering_paused = FALSE;
 +    g_atomic_int_set(&hls_pause_requested, FALSE);
 +    hls_clear_pending_seek();
      hls_seek_start = -1;
      hls_seek_end = -1;
      hls_duration = -1;
-@@ -422,9 +468,12 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -422,9 +472,12 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
              }
              gint flags = 0;
              g_object_get(renderer_type[i]->pipeline, "flags", &flags, NULL);
@@ -205,13 +319,13 @@ index 8823cdf..996e285 100644
 +            flags &= ~GST_PLAY_FLAG_DOWNLOAD;
 +            flags |= GST_PLAY_FLAG_BUFFERING;
              g_object_set(renderer_type[i]->pipeline, "flags", flags, NULL);
-+            g_object_set(renderer_type[i]->pipeline, "buffer-duration", (gint64)(500 * GST_MSECOND), NULL);
++            g_object_set(renderer_type[i]->pipeline, "buffer-duration", (gint64)(4000 * GST_MSECOND), NULL);
 +            /* Cap HLS adaptive stream bitrate (~3 Mbps) so 1280x800 displays select ~720p30 instead of 1440p60. */
 +            g_object_set(renderer_type[i]->pipeline, "connection-speed", (guint64)3000, NULL);
              //g_object_set (G_OBJECT (renderer_type[i]->pipeline), "uri", uri, NULL);
          } else {
              bool jpeg_pipeline = false;
-@@ -584,6 +633,7 @@ void video_renderer_pause() {
+@@ -584,6 +637,7 @@ void video_renderer_pause() {
      if (!renderer) {
          return;
      }
@@ -219,7 +333,7 @@ index 8823cdf..996e285 100644
      GstStateChangeReturn ret = gst_element_set_state(renderer->pipeline, GST_STATE_PAUSED);
      logger_log(logger, LOGGER_DEBUG, "video renderer pause: %s", gst_element_state_change_return_get_name(ret));
  }
-@@ -592,6 +642,7 @@ void video_renderer_resume() {
+@@ -592,6 +646,7 @@ void video_renderer_resume() {
      if (!renderer) {
          return;
      }
@@ -227,7 +341,7 @@ index 8823cdf..996e285 100644
      gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
      GstState state;
      /* wait with timeout 100 msec for pipeline to change state from PAUSED to PLAYING */
-@@ -607,11 +658,10 @@ void video_renderer_start() {
+@@ -607,11 +662,10 @@ void video_renderer_start() {
      GstState state;
      const gchar *state_name = NULL;
      if (hls_video) {
@@ -241,7 +355,7 @@ index 8823cdf..996e285 100644
          return;
      } 
      /* when not hls, start both h264 and h265 pipelines; will shut down the "wrong" one when we know the codec */
-@@ -775,6 +825,7 @@ void video_renderer_hls_ready() {
+@@ -775,6 +829,7 @@ void video_renderer_hls_ready() {
  }
  
  void video_renderer_stop() {
@@ -249,18 +363,66 @@ index 8823cdf..996e285 100644
      if (renderer) {
          logger_log(logger, LOGGER_DEBUG,"video_renderer_stop");
          if (renderer->appsrc) {
-@@ -995,7 +1046,9 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
-                     gst_element_set_state (renderer->pipeline, GST_STATE_PAUSED);
+@@ -985,17 +1040,39 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+         if (hls_video) {
+             gint percent = -1;
+             gst_message_parse_buffering(message, &percent);
+-            hls_buffer_empty = TRUE;
+-            hls_buffer_full = FALSE;
+-            if (percent > 0) {
+-                hls_buffer_empty = FALSE;
++            if (percent >= 0) {
+                 renderer->buffering_level = percent;
+                 logger_log(logger, LOGGER_DEBUG, "Buffering :%d percent done", percent);
+-                if (percent < 100) {
+-                    gst_element_set_state (renderer->pipeline, GST_STATE_PAUSED);
++                hls_buffer_empty = (percent == 0);
++                if (!hls_started_once) {
++                    if (percent < 100) {
++                        hls_buffer_full = FALSE;
++                        if (!hls_buffering_paused) {
++                            hls_buffering_paused = TRUE;
++                            gst_element_set_state(renderer->pipeline, GST_STATE_PAUSED);
++                        }
++                    } else {
++                        hls_buffer_full = TRUE;
++                        hls_buffering_paused = FALSE;
++                        if (!g_atomic_int_get(&hls_pause_requested)) {
++                            gst_element_set_state(renderer->pipeline, GST_STATE_PLAYING);
++                        }
++                    }
                  } else {
-                     hls_buffer_full = TRUE;
+-                    hls_buffer_full = TRUE;
 -                    gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
-+                    if (!g_atomic_int_get(&hls_pause_requested)) {
-+                        gst_element_set_state(renderer->pipeline, GST_STATE_PLAYING);
++                    /* Once playback has started, use wide hysteresis so transient <100% ticks do not toggle PAUSED/PLAYING at 30fps. */
++                    if (percent <= 5 && !hls_buffering_paused) {
++                        hls_buffer_full = FALSE;
++                        hls_buffering_paused = TRUE;
++                        gst_element_set_state(renderer->pipeline, GST_STATE_PAUSED);
++                    } else if (percent >= 75 && hls_buffering_paused) {
++                        hls_buffer_full = TRUE;
++                        hls_buffering_paused = FALSE;
++                        if (!g_atomic_int_get(&hls_pause_requested)) {
++                            gst_element_set_state(renderer->pipeline, GST_STATE_PLAYING);
++                        }
++                    } else if (percent >= 100) {
++                        hls_buffer_full = TRUE;
 +                    }
                  }
              }
          }
-@@ -1228,6 +1281,24 @@ bool video_get_playback_info(double *duration, double *position, double *seek_st
+@@ -1053,8 +1130,9 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+             if (new_state != GST_STATE_PLAYING) {
+                 hls_playing = FALSE;
+                 break;
+-            } 
++            }
+             hls_playing = TRUE;
++            hls_started_once = TRUE;
+             GstQuery *query = NULL;
+             query = gst_query_new_seeking(GST_FORMAT_TIME);
+                 if (gst_element_query(renderer->pipeline, query)) {
+@@ -1228,6 +1306,24 @@ bool video_get_playback_info(double *duration, double *position, double *seek_st
              *position = ((double) pos) / GST_SECOND;
          }
      }
@@ -285,7 +447,7 @@ index 8823cdf..996e285 100644
  
      logger_log(logger, LOGGER_DEBUG, "******* video_get_playback_info: position %" GST_TIME_FORMAT " duration %" GST_TIME_FORMAT " %s rate %f *****",
                 GST_TIME_ARGS (pos), GST_TIME_ARGS (hls_duration), gst_element_state_get_name(state), *rate);
-@@ -1243,6 +1314,7 @@ void video_renderer_set_start(float position) {
+@@ -1243,6 +1339,7 @@ void video_renderer_set_start(float position) {
  }
  
  void video_renderer_seek(float position) {
@@ -293,7 +455,7 @@ index 8823cdf..996e285 100644
      int pos_in_micros = (int) (position * SECOND_IN_MICROSECS);
      gint64 seek_position = (gint64) (pos_in_micros * GST_USECOND);
      /* don't seek to within 1  microsecond  of beginning or end of video */
-@@ -1255,6 +1327,7 @@ void video_renderer_seek(float position) {
+@@ -1255,6 +1352,7 @@ void video_renderer_seek(float position) {
                                                (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT),
                                                seek_position);
      if (result) {
@@ -301,7 +463,7 @@ index 8823cdf..996e285 100644
          g_print("seek succeeded\n");
          gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);	
      } else {
-@@ -1262,6 +1335,55 @@ void video_renderer_seek(float position) {
+@@ -1262,6 +1360,55 @@ void video_renderer_seek(float position) {
      }
  }
  
@@ -358,7 +520,7 @@ index 8823cdf..996e285 100644
      g_assert(id >= 0 && id < n_renderers);
      g_assert (renderer_type[id] && renderer_type[id]->bus);
 diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
-index 6c4d23e..489a39d 100644
+index 6c4d23e..c9d5911 100644
 --- a/renderers/video_renderer.h
 +++ b/renderers/video_renderer.h
 @@ -59,6 +59,8 @@ void video_renderer_pause ();
@@ -371,7 +533,7 @@ index 6c4d23e..489a39d 100644
  void video_renderer_resume ();
  int video_renderer_cycle ();
 diff --git a/uxplay.cpp b/uxplay.cpp
-index a0a4004..f59f929 100644
+index a0a4004..25e9042 100644
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
 @@ -172,7 +172,21 @@ static std::string dacpfile = "";
@@ -417,14 +579,14 @@ index a0a4004..f59f929 100644
 +    const uint32_t duration_samples = end - start;
 +    const uint32_t position_samples = curr - start;
 +    if (duration_samples == 0 || position_samples > duration_samples) {
-+        return;
-+    }
-+    if (hc_events) {
-+        hc_event("progress %u %u %u", start, position_samples, duration_samples);
          return;
      }
 -    int duration = (int)  (end  - start)/44100;
 -    int position = (int)  (curr - start)/44100;
++    if (hc_events) {
++        hc_event("progress %u %u %u", start, position_samples, duration_samples);
++        return;
++    }
 +    int duration = duration_samples / 44100;
 +    int position = position_samples / 44100;
      int remain = duration - position;

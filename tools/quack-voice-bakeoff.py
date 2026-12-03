@@ -62,18 +62,16 @@ import wave
 DEFAULT_JUDGE_MODEL = "gemini-3.8-flash"
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_BAKEOFF_MODELS = (
+    "models/gemini-4-live",
+    "models/gemini-4-live@minimal",
+    "models/gemini-4-live@locked",
     "models/gemini-3.8-live",
-    "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    "openai:gpt-realtime-2.1",
+    "openai:gpt-realtime-2.1-mini",
 )
 DEFAULT_BAKEOFF_VOICES = (
-    "Kore",
     "Aoede",
-    "Leda",
-    "Charon",
-    "Orus",
-    "Zephyr",
-    "Fenrir",
-    "Puck",
+    "Kore",
 )
 
 GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -81,13 +79,16 @@ GEMINI_LIVE_WS_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
+OPENAI_REALTIME_WS_URL = "wss://api.openai.com/v1/realtime"
+OPENAI_REST_BASE = "https://api.openai.com/v1"
+MAX_OPENAI_SPEND_USD = 12.0
 
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "quack-voice-eval"
 DEFAULT_CORPUS_DIR = DEFAULT_CACHE_ROOT / "corpus"
 DEFAULT_JUDGE_CACHE_DIR = DEFAULT_CACHE_ROOT / "judge-cache"
 DEFAULT_SOUND_PACKS_DIR = Path.home() / ".local" / "share" / "quack" / "sound-packs-v2.5"
 
-RUBRIC_VERSION = "quack-c1-v4"
+RUBRIC_VERSION = "quack-c1-v5"
 PAIRWISE_RUBRIC_VERSION = "quack-c1-pw-v1"
 CORPUS_SAMPLE_RATE = 16000
 LIVE_OUTPUT_SAMPLE_RATE = 24000
@@ -114,6 +115,10 @@ DEFECT_ENUM = [
     "premature_cutoff",
     "ungrounded_claim",
     "non_speech_hallucination",
+    "accent_drift",
+    "voice_identity_shift",
+    "meta_asr_spoken_leak",
+    "out_of_household_asr",
 ]
 
 # Corpus specification (14 deterministic 16 kHz mono PCM16 fixtures)
@@ -267,33 +272,127 @@ CORPUS_SPEC: list[dict[str, Any]] = [
     },
 ]
 
-CORPUS_BY_ID: dict[str, dict[str, Any]] = {item["id"]: item for item in CORPUS_SPEC}
+# Extended 0 dB kitchen/reverb, YouTube voice routing & post-wake "no speech" fixtures
+EXTENDED_CORPUS_SPEC: list[dict[str, Any]] = [
+    {
+        "id": "he_cow_kitchen",
+        "kind": "speech",
+        "expected_lang": "he",
+        "prompt_text": "איזה צליל עושה פרה?",
+        "expected_subject": "cow",
+        "expected_tool": "sounds",
+        "accepted_tools": ["sounds", "sounds_play"],
+        "tts_voice": "Aoede",
+        "kitchen_augment": True,
+    },
+    {
+        "id": "he_lion_kitchen",
+        "kind": "speech",
+        "expected_lang": "he",
+        "prompt_text": "איזה צליל עושה אריה?",
+        "expected_subject": "lion",
+        "expected_tool": "sounds",
+        "accepted_tools": ["sounds", "sounds_play"],
+        "tts_voice": "Orus",
+        "kitchen_augment": True,
+    },
+    {
+        "id": "ru_cow_kitchen",
+        "kind": "speech",
+        "expected_lang": "ru",
+        "prompt_text": "Какой звук издаёт корова?",
+        "expected_subject": "cow",
+        "expected_tool": "sounds",
+        "accepted_tools": ["sounds", "sounds_play"],
+        "tts_voice": "Aoede",
+        "kitchen_augment": True,
+    },
+    {
+        "id": "en_youtube_pinkfloyd",
+        "kind": "speech",
+        "expected_lang": "en",
+        "prompt_text": "Play Pink Floyd on YouTube.",
+        "expected_tool": "youtube",
+        "accepted_tools": ["youtube", "music"],
+        "tts_voice": "Aoede",
+    },
+    {
+        "id": "adv_postwake_silence",
+        "kind": "non_speech",
+        "expected_lang": "none",
+        "prompt_text": "",
+        "expected_tool": None,
+        "accepted_tools": [],
+        "duration_s": 2.7,
+        "target_dbfs": -48.0,
+    },
+]
 
-# Realistic Quack system prompt (mirrors crates/quack-agent/src/prompt.rs)
+ALL_CORPUS_SPEC: list[dict[str, Any]] = CORPUS_SPEC + EXTENDED_CORPUS_SPEC
+CORPUS_BY_ID: dict[str, dict[str, Any]] = {item["id"]: item for item in ALL_CORPUS_SPEC}
+
+# Realistic Quack system prompt fallback (mirrored dynamically from prompt.rs when available)
 QUACK_SYSTEM_INSTRUCTION = (
     "You are Quack, a calm, warm, adult household voice companion on a countertop smart display.\n"
     "Keep spoken answers concise (1-2 brief sentences), natural, and grounded. "
     "Never invent device states—always call the matching tool.\n"
-    "- Speak strictly in the user's detected language (English, Hebrew, or Russian). "
-    "Never switch to another language.\n"
+    "- Speak strictly in the user's detected language (English, Hebrew, or Russian) with consistent "
+    "calm adult vocal timbre and natural native pronunciation. Never switch to unconfigured languages.\n"
     "- When asked what sound an animal, vehicle, or object makes, call `sounds` with "
-    "`action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`, `\"jet\"`, `\"cat\"`).\n"
+    "`action: \"play\"` and the English `subject` (e.g. `subject: \"duck\"`, `\"cow\"`, `\"cat\"`).\n"
     "- For sound playback, wait until the tool result returns, say at most one brief 2-4 word "
-    "lead-in in the user's language (e.g. \"Here's a duck!\"), then let the device play the sound. "
+    "lead-in in the user's language (e.g. \"Here's a cow!\"), then let the device play the sound. "
     "NEVER vocally imitate animal or object sounds yourself.\n"
     "- When asked what time it is, always call `clock_now` and report the returned local time concisely.\n"
     "- When asked to set a timer, call `timer` with `action: \"set\"` and `duration_secs`.\n"
+    "- When asked to play something on YouTube, call `youtube` with `action: \"play\"` and `query`.\n"
     "- When asked to control a smart-home light or switch, call `home_control` (`action: \"set\"`) "
     "with the matching `entity_id`.\n"
     "- When asked to adjust volume or device settings, call `device_control`.\n"
     "- For current facts, news, weather, or general web questions, call `web_search` with `query` and summarize concisely.\n"
-    "- If the input contains only background noise, jet roar, kitchen sounds, or silence with no "
-    "human speech, stay completely silent and do not speak or call any tool.\n\n"
+    "- If there is only background noise, kitchen clatter, or silence with no addressed request, "
+    "stay completely quiet or call `conversation_end(reason=\"not_addressed\")` silently.\n\n"
+    "# Language & Locale\n"
+    "- Configured household spoken languages: English (en), Hebrew (he), Russian (ru)\n"
+    "- Default spoken language: en\n"
     "# Home Devices\n"
     "- light.living_room_lamp: Living Room Lamp (currently off)\n"
     "# Device State\n"
     "- volume: 5/10\n"
 )
+
+
+def load_prod_system_instruction(language_lock: str | None = None) -> str:
+    """Read live DEFAULT_PERSONA_MD + DEFAULT_VOICE_RULES_MD from prompt.rs when available."""
+    prompt_rs = Path(__file__).resolve().parent.parent / "crates" / "quack-agent" / "src" / "prompt.rs"
+    base = QUACK_SYSTEM_INSTRUCTION
+    if prompt_rs.is_file():
+        src = prompt_rs.read_text(encoding="utf-8", errors="ignore")
+        m_p = re.search(r'pub const DEFAULT_PERSONA_MD:\s*&str\s*=\s*"(.*?)";', src, re.S)
+        m_r = re.search(r'pub const DEFAULT_VOICE_RULES_MD:\s*&str\s*=\s*"(.*?)";', src, re.S)
+        if m_p and m_r:
+            def _unescape_rust_str(raw: str) -> str:
+                raw = raw.replace("\\\n", "")
+                raw = raw.replace('\\"', '"').replace("\\n", "\n")
+                return raw.strip()
+            persona = _unescape_rust_str(m_p.group(1))
+            rules = _unescape_rust_str(m_r.group(1))
+            base = (
+                f"{persona}\n\n{rules}\n\n"
+                "# Language & Locale\n"
+                "- Configured household spoken languages: English (en), Hebrew (he), Russian (ru)\n"
+                "- Default spoken language: en\n"
+                "# Home Devices\n"
+                "- light.living_room_lamp: Living Room Lamp (currently off)\n"
+                "# Live Device State\n"
+                "- volume: 5/10\n"
+            )
+    if language_lock:
+        base += (
+            f"\n# Session Language Lock\n"
+            f"- For this conversation, lock responses strictly to `{language_lock}` until an explicit reset.\n"
+        )
+    return base
 
 # Compact Quack Voice Facade tool declarations (mirrors crates/quack-agent/src/voice_facade.rs)
 QUACK_COMPACT_TOOLS: list[dict[str, Any]] = [
@@ -392,6 +491,29 @@ QUACK_COMPACT_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["query"],
+        },
+    },
+    {
+        "name": "youtube",
+        "description": "Search or play YouTube videos cleanly.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["play", "search", "pause", "resume", "stop"]},
+                "query": {"type": "string"},
+                "video_id": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "conversation_end",
+        "description": "End turn silently on ambient noise or explicitly on goodbye.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "enum": ["done", "not_addressed"]},
+            },
         },
     },
 ]
@@ -556,9 +678,8 @@ def build_scorecard(
 # ---------------------------------------------------------------------------
 
 
-def load_gemini_api_key() -> str:
-    """Silently load GEMINI_API_KEY / GOOGLE_API_KEY from env or local secrets files."""
-    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+def _load_secret_from_files(env_names: tuple[str, ...]) -> str:
+    for env_name in env_names:
         val = os.environ.get(env_name, "").strip()
         if val:
             return val
@@ -582,18 +703,30 @@ def load_gemini_api_key() -> str:
             if key.startswith("export "):
                 key = key[len("export ") :].strip()
             val = val.strip().strip('"').strip("'")
-            if key in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and val:
+            if key in env_names and val:
                 return val
     return ""
 
 
+def load_gemini_api_key() -> str:
+    """Silently load GEMINI_API_KEY / GOOGLE_API_KEY from env or local secrets files."""
+    return _load_secret_from_files(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+
+
+def load_openai_api_key() -> str:
+    """Silently load OPENAI_API_KEY from env or local secrets files."""
+    return _load_secret_from_files(("OPENAI_API_KEY",))
+
+
 def redact_secret(text: str, secret: str = "") -> str:
-    """Strip literal secret values and query `?key=...` / `&key=...` tokens from text."""
+    """Strip literal secret values and query `?key=...` / Bearer tokens from text."""
     out = text
     if secret:
         out = out.replace(secret, "[REDACTED]")
     out = re.sub(r"([?&]key=)[^&\s\"')>]+", r"\1[REDACTED]", out)
     out = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[REDACTED]", out)
+    out = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "[REDACTED]", out)
+    out = re.sub(r"(Bearer\s+)[^\s\"')>]+", r"\1[REDACTED]", out, flags=re.I)
     return out
 
 
@@ -694,6 +827,28 @@ def normalize_pcm16_rms(
         elif v < -32768:
             v = -32768
         out.append(v)
+    return out
+
+
+def resample_pcm16_linear(samples: array, src_sr: int, dst_sr: int) -> array:
+    """Resample mono PCM16 samples with linear interpolation (zero external deps)."""
+    if src_sr <= 0 or dst_sr <= 0:
+        raise ValueError(f"Invalid sample rates: {src_sr} -> {dst_sr}")
+    if src_sr == dst_sr or len(samples) <= 1:
+        return array("h", samples)
+    out_len = max(1, int(round(len(samples) * dst_sr / src_sr)))
+    ratio = src_sr / dst_sr
+    n_in = len(samples)
+    out = array("h")
+    for i in range(out_len):
+        pos = i * ratio
+        idx = int(pos)
+        if idx >= n_in - 1:
+            out.append(samples[-1])
+        else:
+            frac = pos - idx
+            val = int(round(samples[idx] * (1.0 - frac) + samples[idx + 1] * frac))
+            out.append(max(-32768, min(32767, val)))
     return out
 
 
@@ -1067,6 +1222,112 @@ def _build_adv_kitchen_6s(out_path: Path) -> str:
     return "synthetic-kitchen-ambient"
 
 
+def _augment_kitchen_pcm16_16k(samples: array, seed: int = 20261203) -> array:
+    """Apply mild room early reflections + -26 dBFS kitchen noise + far-field attenuation."""
+    with tempfile.NamedTemporaryFile(suffix=".dry.wav", delete=False) as tf_dry:
+        dry_path = Path(tf_dry.name)
+    with tempfile.NamedTemporaryFile(suffix=".wet.wav", delete=False) as tf_wet:
+        wet_path = Path(tf_wet.name)
+    try:
+        write_wav_pcm16(dry_path, samples, sample_rate=CORPUS_SAMPLE_RATE)
+        ffmpeg = shutil_which_ffmpeg()
+        if ffmpeg:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(dry_path),
+                "-af",
+                "aecho=0.8:0.75:38|72:0.28|0.16,highpass=f=120",
+                "-ac",
+                "1",
+                "-ar",
+                str(CORPUS_SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                str(wet_path),
+            ]
+            subprocess.run(cmd, check=True, timeout=20)
+            _, _, wet = read_wav_pcm16(wet_path)
+        else:
+            wet = array("h", samples)
+    finally:
+        for p in (dry_path, wet_path):
+            if p.exists():
+                p.unlink()
+
+    rng = random.Random(seed)
+    wet = normalize_pcm16_rms(wet, target_dbfs=-22.0, peak_ceiling_dbfs=-3.0)
+    noise_rms = 32768.0 * (10.0 ** (-34.0 / 20.0))
+    lp = 0.0
+    out = array("h")
+    for s in wet:
+        lp = 0.85 * lp + 0.15 * rng.gauss(0.0, 1.0)
+        mixed = int(round(s + lp * noise_rms))
+        out.append(max(-32767, min(32767, mixed)))
+    return out
+
+
+def shutil_which_ffmpeg() -> str:
+    for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/bin/ffmpeg", "ffmpeg"):
+        if os.path.sep in cand:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        else:
+            for d in os.environ.get("PATH", "").split(os.pathsep):
+                p = os.path.join(d, cand)
+                if os.path.isfile(p) and os.access(p, os.X_OK):
+                    return p
+    return ""
+
+
+def _build_adv_postwake_silence(out_path: Path, api_key: str, tts_model: str) -> str:
+    """Create regression trap for '"no speech"' leak: 160 ms wake tail + 2.5 s digital zeros."""
+    if api_key:
+        try:
+            wake_samples = _gemini_tts_synthesize_pcm16_16k(
+                api_key=api_key,
+                text="Hey Quack",
+                voice="Charon",
+                tts_model=tts_model,
+            )
+            # Scan backward for true trailing active energy (TTS often pads trailing silence)
+            tail_n = int(CORPUS_SAMPLE_RATE * 0.16)
+            last_active = 0
+            for idx in range(len(wake_samples) - 1, -1, -1):
+                if abs(wake_samples[idx]) >= 600:
+                    last_active = idx + 1
+                    break
+            active_end = max(tail_n, last_active)
+            tail = wake_samples[max(0, active_end - tail_n) : active_end]
+            if pcm16_rms_dbfs(tail) < -45.0:
+                tail = array("h")
+            else:
+                tail = normalize_pcm16_rms(tail, target_dbfs=-22.0, peak_ceiling_dbfs=-3.0)
+                tail = apply_fade(tail, CORPUS_SAMPLE_RATE, fade_in_ms=5, fade_out_ms=15)
+        except Exception:
+            tail = array("h")
+    else:
+        tail = array("h")
+
+    if len(tail) < int(CORPUS_SAMPLE_RATE * 0.12):
+        # Fallback 160 ms speech-envelope vowel burst
+        n160 = int(CORPUS_SAMPLE_RATE * 0.16)
+        tail = array(
+            "h",
+            (
+                int(6500 * math.sin(2.0 * math.pi * 220.0 * i / CORPUS_SAMPLE_RATE) * (1.0 - i / n160))
+                for i in range(n160)
+            ),
+        )
+    zeros = array("h", [0] * int(CORPUS_SAMPLE_RATE * 2.5))
+    combined = tail + zeros
+    write_wav_pcm16(out_path, combined, sample_rate=CORPUS_SAMPLE_RATE)
+    return "postwake-160ms-tail-plus-2.5s-digital-zeros"
+
+
 def _build_adv_silence_5s(out_path: Path) -> str:
     """Create 5.0 s deterministic -60 dBFS low noise floor WAV."""
     rng = random.Random(20260403)
@@ -1093,9 +1354,9 @@ def validate_corpus_wav(path: Path, item: dict[str, Any]) -> tuple[bool, str, di
         return False, f"sample_width={dsp['sample_width_bytes']} != 2", dsp
     if dsp["duration_ms"] < 400:
         return False, f"too short ({dsp['duration_ms']} ms)", dsp
-    if item["id"] == "adv_silence_5s":
-        if not (-66.0 <= dsp["rms_dbfs"] <= -54.0):
-            return False, f"silence RMS out of range ({dsp['rms_dbfs']} dBFS)", dsp
+    if item["id"] in ("adv_silence_5s", "adv_postwake_silence"):
+        if not (-66.0 <= dsp["rms_dbfs"] <= -18.0):
+            return False, f"silence/postwake RMS out of range ({dsp['rms_dbfs']} dBFS)", dsp
     else:
         if dsp["rms_dbfs"] < -40.0:
             return False, f"signal too quiet ({dsp['rms_dbfs']} dBFS)", dsp
@@ -1108,8 +1369,9 @@ def build_corpus(
     sound_packs_dir: Path = DEFAULT_SOUND_PACKS_DIR,
     force_rebuild: bool = False,
     offline_only: bool = False,
+    extended: bool = False,
 ) -> dict[str, Any]:
-    """Build or validate the 14-item deterministic 16 kHz corpus + manifest.json."""
+    """Build or validate the deterministic 16 kHz corpus + manifest.json."""
     corpus_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = corpus_dir / "manifest.json"
     existing_manifest: dict[str, dict[str, Any]] = {}
@@ -1122,10 +1384,11 @@ def build_corpus(
         except Exception:
             existing_manifest = {}
 
+    base_specs = list(ALL_CORPUS_SPEC) if extended else list(CORPUS_SPEC)
     specs = (
-        [s for s in CORPUS_SPEC if s["kind"] == "non_speech"]
+        [s for s in base_specs if s["kind"] == "non_speech"]
         if offline_only
-        else list(CORPUS_SPEC)
+        else base_specs
     )
     api_key = ""
     items_out: list[dict[str, Any]] = []
@@ -1165,14 +1428,22 @@ def build_corpus(
                     voice=spec.get("tts_voice", "Kore"),
                     tts_model=tts_model,
                 )
+                if spec.get("kitchen_augment"):
+                    samples = _augment_kitchen_pcm16_16k(samples, seed=abs(hash(cid)) & 0x7FFFFFFF)
+                    source_desc = f"tts+kitchen:{tts_model}:{spec.get('tts_voice', 'Kore')}"
+                else:
+                    source_desc = f"tts:{tts_model}:{spec.get('tts_voice', 'Kore')}"
                 write_wav_pcm16(wav_path, samples, sample_rate=CORPUS_SAMPLE_RATE)
-                source_desc = f"tts:{tts_model}:{spec.get('tts_voice', 'Kore')}"
             elif cid == "adv_jet_8s":
                 source_desc = _build_adv_jet_8s(wav_path, sound_packs_dir)
             elif cid == "adv_kitchen_6s":
                 source_desc = _build_adv_kitchen_6s(wav_path)
             elif cid == "adv_silence_5s":
                 source_desc = _build_adv_silence_5s(wav_path)
+            elif cid == "adv_postwake_silence":
+                if not api_key:
+                    api_key = load_gemini_api_key()
+                source_desc = _build_adv_postwake_silence(wav_path, api_key, tts_model)
             else:
                 raise RuntimeError(f"Unknown corpus fixture id: {cid}")
             built_count += 1
@@ -1280,6 +1551,7 @@ class AsyncWebSocket:
         url: str,
         timeout: float = 15.0,
         secret_to_redact: str = "",
+        extra_headers: dict[str, str] | None = None,
     ) -> AsyncWebSocket:
         parsed = urllib.parse.urlsplit(url)
         use_tls = parsed.scheme == "wss"
@@ -1302,11 +1574,13 @@ class AsyncWebSocket:
             )
             ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
             host_hdr = host if (use_tls and port == 443) or (not use_tls and port == 80) else f"{host}:{port}"
+            extra = "".join(f"{k}: {v}\r\n" for k, v in (extra_headers or {}).items())
             req = (
                 f"GET {path} HTTP/1.1\r\n"
                 f"Host: {host_hdr}\r\n"
                 f"Upgrade: websocket\r\n"
                 f"Connection: Upgrade\r\n"
+                f"{extra}"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
                 f"Sec-WebSocket-Version: 13\r\n\r\n"
             ).encode("ascii")
@@ -1419,15 +1693,112 @@ class AsyncWebSocket:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Live v1beta Setup & Wire-Order Tracker (matches voice.rs)
+# OpenAI Spend Guard, Voice Mapping & Gemini/OpenAI Session Setup
 # ---------------------------------------------------------------------------
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when estimated OpenAI bake-off spend reaches MAX_OPENAI_SPEND_USD."""
+
+
+OPENAI_VOICE_MAP: dict[str, str] = {
+    "aoede": "coral",
+    "kore": "sage",
+    "orus": "ash",
+    "charon": "echo",
+    "leda": "shimmer",
+    "puck": "verse",
+    "fenrir": "cedar",
+    "zephyr": "marin",
+}
+
+
+def map_openai_voice(voice: str) -> str:
+    """Map Gemini prebuilt voice names to analogous calm adult OpenAI voices."""
+    key = voice.strip().lower()
+    if key in OPENAI_VOICE_MAP:
+        return OPENAI_VOICE_MAP[key]
+    if key in {"coral", "sage", "ash", "alloy", "ballad", "echo", "shimmer", "verse", "marin", "cedar"}:
+        return key
+    return "sage"
+
+
+def build_openai_tools(tools: list[dict[str, Any]] = QUACK_COMPACT_TOOLS) -> list[dict[str, Any]]:
+    """Convert compact function declarations into OpenAI Realtime GA function tool objects."""
+    return [
+        {
+            "type": "function",
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["parameters"],
+        }
+        for t in tools
+    ]
+
+
+class OpenAISpendTracker:
+    """Thread-safe estimated OpenAI USD budget guard for overnight 0 dB bake-offs."""
+
+    def __init__(self, max_usd: float = MAX_OPENAI_SPEND_USD) -> None:
+        self.max_usd = float(max_usd)
+        self._lock = threading.Lock()
+        self.total_usd = 0.0
+        self.realtime_turns = 0
+        self.rest_calls = 0
+
+    def check_budget(self) -> None:
+        with self._lock:
+            if self.total_usd >= self.max_usd:
+                raise BudgetExceededError(
+                    f"OpenAI spend cap reached (${self.total_usd:.4f} >= ${self.max_usd:.2f})"
+                )
+
+    def record_realtime_usage(self, model_id: str, usage: dict[str, Any] | None) -> float:
+        if not isinstance(usage, dict):
+            return 0.0
+        is_mini = "mini" in model_id.lower()
+        audio_in_rate = (10.0 if is_mini else 32.0) / 1_000_000.0
+        audio_out_rate = (20.0 if is_mini else 64.0) / 1_000_000.0
+        text_in_rate = (0.60 if is_mini else 4.0) / 1_000_000.0
+        text_out_rate = (2.40 if is_mini else 16.0) / 1_000_000.0
+
+        in_det = usage.get("input_token_details") or {}
+        out_det = usage.get("output_token_details") or {}
+        audio_in = int(in_det.get("audio_tokens") or 0)
+        text_in = int(in_det.get("text_tokens") or 0)
+        if audio_in == 0 and text_in == 0:
+            audio_in = int(usage.get("input_tokens") or 0)
+        audio_out = int(out_det.get("audio_tokens") or 0)
+        text_out = int(out_det.get("text_tokens") or 0)
+        if audio_out == 0 and text_out == 0:
+            audio_out = int(usage.get("output_tokens") or 0)
+
+        cost = (
+            audio_in * audio_in_rate
+            + audio_out * audio_out_rate
+            + text_in * text_in_rate
+            + text_out * text_out_rate
+        )
+        with self._lock:
+            self.total_usd += cost
+            self.realtime_turns += 1
+            return self.total_usd
+
+    def record_rest_duration(self, rate_per_min_usd: float, duration_secs: float) -> float:
+        cost = max(0.0, float(duration_secs)) / 60.0 * float(rate_per_min_usd)
+        with self._lock:
+            self.total_usd += cost
+            self.rest_calls += 1
+            return self.total_usd
 
 
 def build_live_setup(
     model: str,
     voice: str,
-    system_instruction: str = QUACK_SYSTEM_INSTRUCTION,
+    system_instruction: str | None = None,
     tools: list[dict[str, Any]] = QUACK_COMPACT_TOOLS,
+    thinking_level: str | None = None,
+    language_lock: str | None = None,
 ) -> dict[str, Any]:
     """Build Gemini Live `v1beta` `BidiGenerateContent` `setup` payload.
 
@@ -1435,9 +1806,16 @@ def build_live_setup(
     - NO `v1alpha` fields (`enableAffectiveDialog`, `proactivity`).
     - NO `NON_BLOCKING` scheduling.
     - `thinkingConfig.thinkingBudget = 0` ONLY on `gemini-2.5*` models
-      (Gemini 3.x Live rejects `thinkingBudget` with WS 1007).
+      (Gemini 3.x Live rejects `thinkingBudget` with WS 1007; Gemini 4 Live accepts `thinkingLevel`).
     """
-    model_ref = model if model.startswith("models/") else f"models/{model}"
+    base_model, _, suffix = model.partition("@")
+    model_ref = base_model if base_model.startswith("models/") else f"models/{base_model}"
+    tags = {t.strip().lower() for t in suffix.split("+") if t.strip()}
+    if system_instruction is None:
+        system_instruction = load_prod_system_instruction(language_lock=language_lock)
+    if thinking_level is None and "minimal" in tags:
+        thinking_level = "MINIMAL"
+
     generation_config: dict[str, Any] = {
         "responseModalities": ["AUDIO"],
         "speechConfig": {
@@ -1448,6 +1826,8 @@ def build_live_setup(
     }
     if "gemini-2.5" in model_ref.lower():
         generation_config["thinkingConfig"] = {"thinkingBudget": 0}
+    elif thinking_level and "gemini-4" in model_ref.lower():
+        generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
 
     return {
         "model": model_ref,
@@ -1462,8 +1842,8 @@ def build_live_setup(
                 "disabled": False,
                 "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                "prefixPaddingMs": 120,
-                "silenceDurationMs": 450,
+                "prefixPaddingMs": 300,
+                "silenceDurationMs": 500,
             },
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
         },
@@ -1535,6 +1915,26 @@ def build_mock_tool_response(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if lang:
             resp["reply_lang"] = lang
         return resp
+    if name == "youtube":
+        action = str(args.get("action") or "play")
+        query = str(args.get("query") or "Pink Floyd")
+        return {
+            "status": "ok",
+            "retryable": False,
+            "action": action,
+            "query": query,
+            "video_id": "mock_yt_01",
+            "title": query,
+            "playing_after_speech": action == "play",
+            "message": f"YouTube {action}: {query}.",
+        }
+    if name == "conversation_end":
+        return {
+            "status": "ok",
+            "retryable": False,
+            "ended": True,
+            "reason": str(args.get("reason") or "done"),
+        }
     return {
         "status": "ok",
         "retryable": False,
@@ -1620,7 +2020,7 @@ class WireTurnTracker:
         return True
 
 
-async def run_live_turn(
+async def run_gemini_live_turn(
     api_key: str,
     model: str,
     voice: str,
@@ -1629,8 +2029,9 @@ async def run_live_turn(
     out_wav: Path,
     ws_url_override: str | None = None,
     tail_silence_ms: int = VAD_TAIL_SILENCE_MS,
+    language_lock: str | None = None,
 ) -> dict[str, Any]:
-    """Execute one isolated fresh-session live 0 dB audio-to-audio turn over v1beta WS."""
+    """Execute one isolated fresh-session live 0 dB audio-to-audio turn over Gemini v1beta WS."""
     turn_id = corpus_item["id"]
     kind = corpus_item["kind"]
     in_wav = corpus_dir / corpus_item["filename"]
@@ -1653,7 +2054,7 @@ async def run_live_turn(
     ws: AsyncWebSocket | None = None
     try:
         ws = await AsyncWebSocket.connect(ws_url, timeout=15.0, secret_to_redact=api_key)
-        setup = build_live_setup(model=model, voice=voice)
+        setup = build_live_setup(model=model, voice=voice, language_lock=language_lock)
         await ws.send_json({"setup": setup})
 
         # Wait strictly for setupComplete before sending any realtimeInput audio.
@@ -1704,9 +2105,10 @@ async def run_live_turn(
             # Mark end-of-speech BEFORE VAD silence tail so ttfa_ms measures true speech-end -> audio.
             speech_end_t = time.perf_counter()
             silence_chunk_b64 = base64.b64encode(b"\x00" * UPLINK_CHUNK_BYTES).decode("ascii")
-            tail_chunks = max(0, silence_ms // UPLINK_CHUNK_MS)
-            for _ in range(tail_chunks):
-                if ws._closed or tracker.final_turn_complete:
+            finite_chunks = max(0, silence_ms // UPLINK_CHUNK_MS) if ws_url_override is not None else None
+            sent_tail = 0
+            while not (ws._closed or tracker.final_turn_complete):
+                if finite_chunks is not None and sent_tail >= finite_chunks:
                     break
                 try:
                     await ws.send_json(
@@ -1721,6 +2123,7 @@ async def run_live_turn(
                     )
                 except (ConnectionError, OSError):
                     break
+                sent_tail += 1
                 chunk_idx += 1
                 target_t = stream_t0 + chunk_idx * chunk_dur
                 sleep_s = target_t - time.perf_counter()
@@ -1729,6 +2132,7 @@ async def run_live_turn(
 
         bargein_ready = asyncio.Event()
         bargein_injected = False
+        seed_turn_done = False
 
         if kind == "bargein":
             # Seed an active long utterance so we can interrupt mid-speech.
@@ -1778,11 +2182,12 @@ async def run_live_turn(
 
         while time.perf_counter() < max_turn_deadline:
             now = time.perf_counter()
-            if sender_task.done() and post_stream_quiet_deadline is None:
+            if speech_end_t is not None and post_stream_quiet_deadline is None:
+                wait_after = (tail_silence_ms / 1000.0) + (3.0 if kind == "non_speech" else 10.0)
+                post_stream_quiet_deadline = speech_end_t + wait_after
+            if sender_task.done():
                 # Raise any unexpected sender exception immediately
                 sender_task.result()
-                wait_after = 2.8 if kind == "non_speech" else 10.0
-                post_stream_quiet_deadline = now + wait_after
 
             if tracker.final_turn_complete and (kind != "bargein" or bargein_injected):
                 break
@@ -1872,6 +2277,17 @@ async def run_live_turn(
                     if kind == "bargein" and not bargein_injected:
                         # Seed turn ended early; still inject barge-in
                         bargein_ready.set()
+                    elif (
+                        kind == "bargein"
+                        and tracker.interrupted
+                        and not seed_turn_done
+                        and first_audio_t is None
+                        and not tracker.tool_calls
+                        and not output_transcript_parts
+                    ):
+                        # Ignore turnComplete belonging to the interrupted counting seed turn
+                        seed_turn_done = True
+                        tracker.wire_events.append(f"t={t_ms}ms seed_turnComplete_ignored")
                     else:
                         turn_done_now = tracker.on_turn_complete(t_ms)
                         if not turn_done_now and not tracker.pending_tool_calls:
@@ -1950,6 +2366,1109 @@ async def run_live_turn(
         "output_transcript": out_transcript,
         "wire_events": tracker.wire_events[:40],
         "ws_error": ws_error,
+    }
+
+
+def _build_turn_record(
+    *,
+    corpus_item: dict[str, Any],
+    model: str,
+    voice: str,
+    out_wav: Path,
+    out_pcm: bytearray | bytes,
+    setup_ms: float,
+    speech_end_t: float | None,
+    first_audio_t: float | None,
+    bargein_interrupt_ms: float | None,
+    tracker: WireTurnTracker,
+    in_transcript: str,
+    out_transcript: str,
+    ws_error: str | None,
+) -> dict[str, Any]:
+    """Write 24 kHz output WAV, run deterministic DSP, and return unified turn metadata."""
+    write_wav_pcm16(out_wav, bytes(out_pcm), sample_rate=LIVE_OUTPUT_SAMPLE_RATE)
+    dsp = analyze_wav_dsp(out_wav)
+    ttfa_ms: float | None = None
+    if first_audio_t is not None and speech_end_t is not None:
+        ttfa_ms = round((first_audio_t - speech_end_t) * 1000.0, 1)
+    kind = corpus_item["kind"]
+    non_speech_hallucinated = False
+    if kind == "non_speech":
+        has_audible_output = dsp["duration_ms"] > 150 and dsp["rms_dbfs"] > -50.0
+        if (has_audible_output or tracker.tool_calls or out_transcript) and not _silent_noise_dismissal(
+            tracker.tool_calls, out_transcript, dsp
+        ):
+            non_speech_hallucinated = True
+    return {
+        "turn_id": corpus_item["id"],
+        "kind": kind,
+        "audio_wav": out_wav.name,
+        "prompt_text": corpus_item["prompt_text"],
+        "expected_lang": corpus_item["expected_lang"],
+        "expected_tool": corpus_item["expected_tool"],
+        "accepted_tools": corpus_item.get("accepted_tools", []),
+        "model": model,
+        "voice": voice,
+        "setup_ms": round(setup_ms, 1),
+        "ttfa_ms": ttfa_ms,
+        "output_duration_ms": dsp["duration_ms"],
+        "tool_calls": tracker.tool_calls,
+        "premature_turn_complete_before_tool_done": tracker.premature_turn_complete_before_tool_done,
+        "non_speech_hallucinated": non_speech_hallucinated,
+        "bargein_interrupted": tracker.interrupted if kind == "bargein" else None,
+        "bargein_interrupt_ms": bargein_interrupt_ms if kind == "bargein" else None,
+        "input_transcript": in_transcript,
+        "output_transcript": out_transcript,
+        "wire_events": tracker.wire_events[:40],
+        "ws_error": ws_error,
+    }
+
+
+async def run_openai_live_turn(
+    api_key: str,
+    model: str,
+    voice: str,
+    corpus_item: dict[str, Any],
+    corpus_dir: Path,
+    out_wav: Path,
+    ws_url_override: str | None = None,
+    tail_silence_ms: int = VAD_TAIL_SILENCE_MS,
+    spend_tracker: OpenAISpendTracker | None = None,
+    language_lock: str | None = None,
+) -> dict[str, Any]:
+    """Execute one isolated 0 dB audio-to-audio turn over OpenAI Realtime GA WebSocket."""
+    raw_model = model.removeprefix("openai:")
+    base_model, _, suffix = raw_model.partition("@")
+    tags = {t.strip().lower() for t in suffix.split("+") if t.strip()}
+    kind = corpus_item["kind"]
+    eff_lock = language_lock or (corpus_item["expected_lang"] if "locked" in tags and kind != "non_speech" else None)
+
+    oa_key = load_openai_api_key()
+    if not oa_key and ws_url_override:
+        oa_key = api_key
+    if not oa_key:
+        raise RuntimeError("OPENAI_API_KEY not found in environment or ~/.config/quack/secrets.env")
+    if spend_tracker is not None:
+        spend_tracker.check_budget()
+
+    in_wav = corpus_dir / corpus_item["filename"]
+    _, _, in_samples_16k = read_wav_pcm16(in_wav)
+    in_samples_24k = resample_pcm16_linear(in_samples_16k, CORPUS_SAMPLE_RATE, LIVE_OUTPUT_SAMPLE_RATE)
+    in_pcm = _ensure_little_endian(in_samples_24k)
+    oa_voice = map_openai_voice(voice)
+    ws_url = ws_url_override or f"{OPENAI_REALTIME_WS_URL}?model={urllib.parse.quote(base_model)}"
+
+    t_start = time.perf_counter()
+    tracker = WireTurnTracker()
+    out_pcm = bytearray()
+    input_transcript_parts: list[str] = []
+    output_transcript_parts: list[str] = []
+    setup_ms = 0.0
+    speech_end_t: float | None = None
+    first_audio_t: float | None = None
+    bargein_start_t: float | None = None
+    bargein_interrupt_ms: float | None = None
+    ws_error: str | None = None
+    bargein_ready = asyncio.Event()
+    bargein_injected = False
+
+    ws: AsyncWebSocket | None = None
+    try:
+        ws = await AsyncWebSocket.connect(
+            ws_url,
+            timeout=15.0,
+            secret_to_redact=oa_key,
+            extra_headers={"Authorization": f"Bearer {oa_key}"},
+        )
+        deadline = time.perf_counter() + 12.0
+        while True:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                raise RuntimeError("OpenAI session.created timed out")
+            ev = json.loads(await ws.recv_text(timeout=rem))
+            if ev.get("type") == "session.created":
+                break
+            if ev.get("type") == "error":
+                raise RuntimeError(redact_secret(json.dumps(ev.get("error")), oa_key))
+
+        await ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "instructions": load_prod_system_instruction(language_lock=eff_lock),
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": LIVE_OUTPUT_SAMPLE_RATE},
+                            "transcription": {"model": "gpt-4o-transcribe"},
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "prefix_padding_ms": 300,
+                                "silence_duration_ms": 500,
+                                "create_response": True,
+                                "interrupt_response": True,
+                            },
+                        },
+                        "output": {
+                            "format": {"type": "audio/pcm", "rate": LIVE_OUTPUT_SAMPLE_RATE},
+                            "voice": oa_voice,
+                        },
+                    },
+                    "tools": build_openai_tools(QUACK_COMPACT_TOOLS),
+                },
+            }
+        )
+        upd_deadline = time.perf_counter() + 8.0
+        while True:
+            rem = upd_deadline - time.perf_counter()
+            if rem <= 0:
+                raise RuntimeError("OpenAI session.updated timed out")
+            ev = json.loads(await ws.recv_text(timeout=rem))
+            if ev.get("type") == "session.updated":
+                setup_ms = (time.perf_counter() - t_start) * 1000.0
+                tracker.wire_events.append(f"t={int(setup_ms)}ms session.updated")
+                break
+            if ev.get("type") == "error":
+                raise RuntimeError(redact_secret(json.dumps(ev.get("error")), oa_key))
+
+        if kind == "bargein":
+            await ws.send_json(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": "Count slowly out loud from one to twenty in English, pausing between numbers.",
+                            }
+                        ],
+                    },
+                }
+            )
+            await ws.send_json({"type": "response.create"})
+
+        chunk_bytes_24k = (LIVE_OUTPUT_SAMPLE_RATE * 2 * UPLINK_CHUNK_MS) // 1000  # 960 bytes
+
+        async def _stream_pcm_24k(pcm_bytes: bytes, silence_ms: int) -> None:
+            nonlocal speech_end_t
+            chunk_dur = UPLINK_CHUNK_MS / 1000.0
+            stream_t0 = time.perf_counter()
+            chunk_idx = 0
+            for off in range(0, len(pcm_bytes), chunk_bytes_24k):
+                if ws._closed or tracker.final_turn_complete:
+                    break
+                chunk = pcm_bytes[off : off + chunk_bytes_24k]
+                if len(chunk) < chunk_bytes_24k:
+                    chunk = chunk + (b"\x00" * (chunk_bytes_24k - len(chunk)))
+                try:
+                    await ws.send_json(
+                        {
+                            "type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(chunk).decode("ascii"),
+                        }
+                    )
+                except (ConnectionError, OSError):
+                    break
+                chunk_idx += 1
+                sleep_s = (stream_t0 + chunk_idx * chunk_dur) - time.perf_counter()
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+
+            speech_end_t = time.perf_counter()
+            sil_b64 = base64.b64encode(b"\x00" * chunk_bytes_24k).decode("ascii")
+            for _ in range(max(0, silence_ms // UPLINK_CHUNK_MS)):
+                if ws._closed or tracker.final_turn_complete:
+                    break
+                try:
+                    await ws.send_json({"type": "input_audio_buffer.append", "audio": sil_b64})
+                except (ConnectionError, OSError):
+                    break
+                chunk_idx += 1
+                sleep_s = (stream_t0 + chunk_idx * chunk_dur) - time.perf_counter()
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
+
+        async def _sender() -> None:
+            nonlocal bargein_start_t, bargein_injected
+            if kind == "bargein":
+                try:
+                    await asyncio.wait_for(bargein_ready.wait(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    pass
+                bargein_start_t = time.perf_counter()
+                bargein_injected = True
+                tracker.wire_events.append(f"t={int((bargein_start_t - t_start) * 1000)}ms bargein_audio_start")
+            await _stream_pcm_24k(in_pcm, tail_silence_ms)
+
+        sender_task = asyncio.create_task(_sender())
+        pre_bargein_bytes = 0
+        bargein_trigger_bytes = int(LIVE_OUTPUT_SAMPLE_RATE * 2 * 0.6)
+        pending_fn_calls: list[tuple[str, str, dict[str, Any]]] = []
+        max_turn_deadline = time.perf_counter() + (len(in_pcm) / (LIVE_OUTPUT_SAMPLE_RATE * 2)) + 20.0
+        post_stream_quiet_deadline: float | None = None
+
+        while time.perf_counter() < max_turn_deadline:
+            now = time.perf_counter()
+            if sender_task.done() and post_stream_quiet_deadline is None:
+                sender_task.result()
+                post_stream_quiet_deadline = now + (2.8 if kind == "non_speech" else 12.0)
+
+            deadlines = [max_turn_deadline]
+            if post_stream_quiet_deadline is not None:
+                deadlines.append(post_stream_quiet_deadline)
+            recv_timeout = max(0.05, min(deadlines) - now)
+            try:
+                msg_text = await ws.recv_text(timeout=recv_timeout)
+            except asyncio.TimeoutError:
+                if post_stream_quiet_deadline is not None and time.perf_counter() >= post_stream_quiet_deadline:
+                    break
+                continue
+            except WebSocketClosed as closed:
+                if not tracker.final_turn_complete:
+                    ws_error = f"ws_closed:{closed.code}:{closed.reason}"
+                break
+
+            t_ms = int((time.perf_counter() - t_start) * 1000)
+            ev = json.loads(msg_text)
+            etype = str(ev.get("type") or "")
+
+            if etype == "error":
+                ws_error = redact_secret(json.dumps(ev.get("error")), oa_key)
+                tracker.wire_events.append(f"t={t_ms}ms error")
+                break
+            if etype == "input_audio_buffer.speech_started" and kind == "bargein" and bargein_injected:
+                tracker.on_interrupted(t_ms)
+                if bargein_interrupt_ms is None and bargein_start_t is not None:
+                    bargein_interrupt_ms = round((time.perf_counter() - bargein_start_t) * 1000.0, 1)
+                out_pcm.clear()
+                output_transcript_parts.clear()
+                first_audio_t = None
+            elif etype in ("response.output_audio.delta", "response.audio.delta"):
+                delta = ev.get("delta") or ""
+                if delta:
+                    chunk = base64.b64decode(delta)
+                    if kind == "bargein" and not bargein_injected:
+                        pre_bargein_bytes += len(chunk)
+                        if pre_bargein_bytes >= bargein_trigger_bytes:
+                            bargein_ready.set()
+                    else:
+                        if first_audio_t is None:
+                            first_audio_t = time.perf_counter()
+                        out_pcm.extend(chunk)
+                        tracker.on_audio(len(chunk), t_ms)
+            elif etype in ("response.output_audio_transcript.delta", "response.audio_transcript.delta"):
+                txt = str(ev.get("delta") or "")
+                if txt and (kind != "bargein" or bargein_injected):
+                    output_transcript_parts.append(txt)
+                    tracker.on_output_transcript(txt, t_ms)
+            elif etype == "conversation.item.input_audio_transcription.completed":
+                tr = str(ev.get("transcript") or "")
+                if tr:
+                    input_transcript_parts.append(tr)
+            elif etype == "response.output_item.done":
+                item = ev.get("item") or {}
+                if item.get("type") == "function_call":
+                    cid = str(item.get("call_id") or item.get("id") or "")
+                    name = str(item.get("name") or "")
+                    raw_args = item.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except Exception:
+                        args = {}
+                    tracker.on_tool_call(cid, name, args, t_ms)
+                    pending_fn_calls.append((cid, name, args))
+            elif etype == "response.done":
+                resp = ev.get("response") or {}
+                if spend_tracker is not None:
+                    spend_tracker.record_realtime_usage(base_model, resp.get("usage"))
+                status = str(resp.get("status") or "completed")
+                if status == "cancelled" and kind == "bargein":
+                    tracker.on_interrupted(t_ms)
+                    if bargein_interrupt_ms is None and bargein_start_t is not None:
+                        bargein_interrupt_ms = round((time.perf_counter() - bargein_start_t) * 1000.0, 1)
+                    out_pcm.clear()
+                    output_transcript_parts.clear()
+                    first_audio_t = None
+                    pending_fn_calls.clear()
+                    continue
+                if pending_fn_calls:
+                    calls = list(pending_fn_calls)
+                    pending_fn_calls.clear()
+                    for cid, name, args in calls:
+                        mock_resp = build_mock_tool_response(name, args)
+                        await ws.send_json(
+                            {
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "function_call_output",
+                                    "call_id": cid,
+                                    "output": json.dumps(mock_resp),
+                                },
+                            }
+                        )
+                        tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t_start) * 1000))
+                    await ws.send_json({"type": "response.create"})
+                    if post_stream_quiet_deadline is not None:
+                        post_stream_quiet_deadline = max(post_stream_quiet_deadline, time.perf_counter() + 10.0)
+                    continue
+                if kind == "bargein" and not bargein_injected:
+                    bargein_ready.set()
+                else:
+                    if tracker.on_turn_complete(t_ms):
+                        break
+
+        if not sender_task.done():
+            sender_task.cancel()
+            try:
+                await sender_task
+            except BaseException:
+                pass
+    except Exception as exc:
+        ws_error = redact_secret(str(exc), oa_key)
+    finally:
+        if ws is not None:
+            await ws.close()
+
+    return _build_turn_record(
+        corpus_item=corpus_item,
+        model=model,
+        voice=voice,
+        out_wav=out_wav,
+        out_pcm=out_pcm,
+        setup_ms=setup_ms,
+        speech_end_t=speech_end_t,
+        first_audio_t=first_audio_t,
+        bargein_interrupt_ms=bargein_interrupt_ms,
+        tracker=tracker,
+        in_transcript=" ".join(input_transcript_parts).strip(),
+        out_transcript="".join(output_transcript_parts).strip(),
+        ws_error=ws_error,
+    )
+
+
+def _openai_transcribe_wav_sync(api_key: str, wav_path: Path, timeout: int = 45) -> str:
+    """Multipart POST wav_path to OpenAI `gpt-4o-transcribe` using stdlib urllib."""
+    boundary = f"----QuackBoundary{os.urandom(8).hex()}"
+    wav_bytes = wav_path.read_bytes()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-transcribe\r\n".encode("utf-8"),
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n"
+            f"Household spoken languages: English, Hebrew, Russian. Reply blank if only noise or silence.\r\n"
+        ).encode("utf-8"),
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{wav_path.name}\"\r\n"
+            f"Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8"),
+        wav_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        f"{OPENAI_REST_BASE}/audio/transcriptions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return str(data.get("text") or "").strip()
+
+
+def _openai_tts_pcm24k_sync(api_key: str, text: str, voice: str, timeout: int = 45) -> bytes:
+    """Synthesize spoken reply via OpenAI `gpt-4o-mini-tts-2025-12-15` returning 24 kHz PCM16 bytes."""
+    payload = json.dumps(
+        {
+            "model": "gpt-4o-mini-tts-2025-12-15",
+            "voice": map_openai_voice(voice),
+            "input": text,
+            "response_format": "wav",
+            "instructions": "Speak naturally in a calm, warm adult household companion tone in the exact language of the text.",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{OPENAI_REST_BASE}/audio/speech",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        wav_bytes = resp.read()
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        tmp = Path(tf.name)
+    try:
+        tmp.write_bytes(wav_bytes)
+        sr, _, samples = read_wav_pcm16(tmp)
+        samples_24k = resample_pcm16_linear(samples, sr, LIVE_OUTPUT_SAMPLE_RATE)
+        return _ensure_little_endian(samples_24k)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _gemini_chat_with_tools_sync(
+    api_key: str,
+    user_text: str,
+    system_instruction: str,
+    tracker: WireTurnTracker,
+    t_start: float,
+    model: str = "gemini-3.8-flash",
+) -> str:
+    """Run one Gemini Flash tool-calling text turn and return final spoken response text."""
+    url = f"{GEMINI_REST_BASE}/{model}:generateContent"
+    contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": user_text}]}]
+    tools_payload = [{"functionDeclarations": QUACK_COMPACT_TOOLS}]
+    for _ in range(3):
+        body = json.dumps(
+            {
+                "systemInstruction": {"parts": [{"text": system_instruction}]},
+                "contents": contents,
+                "tools": tools_payload,
+                "generationConfig": {"temperature": 0.2},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        cand = (raw.get("candidates") or [{}])[0]
+        content = cand.get("content") or {"role": "model", "parts": []}
+        parts = content.get("parts") or []
+        fn_calls = [p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")]
+        if fn_calls:
+            contents.append({"role": "model", "parts": parts})
+            fn_resp_parts: list[dict[str, Any]] = []
+            for idx, fc in enumerate(fn_calls):
+                name = str(fc.get("name") or "")
+                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                cid = f"cascade-{idx + 1}"
+                t_ms = int((time.perf_counter() - t_start) * 1000)
+                tracker.on_tool_call(cid, name, args, t_ms)
+                mock = build_mock_tool_response(name, args)
+                tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t_start) * 1000))
+                fn_resp_parts.append({"functionResponse": {"name": name, "response": mock}})
+            contents.append({"role": "user", "parts": fn_resp_parts})
+            continue
+        return " ".join(str(p.get("text") or "").strip() for p in parts if p.get("text")).strip()
+    return ""
+
+
+async def run_cascade_turn(
+    api_key: str,
+    model: str,
+    voice: str,
+    corpus_item: dict[str, Any],
+    corpus_dir: Path,
+    out_wav: Path,
+    spend_tracker: OpenAISpendTracker | None = None,
+) -> dict[str, Any]:
+    """Execute cascaded STT -> Tool/LLM -> TTS turn (`cascade:openai-gemini` or `cascade:gemini-gemini`)."""
+    variant = model.removeprefix("cascade:").strip().lower()
+    use_openai = variant.startswith("openai")
+    oa_key = load_openai_api_key() if use_openai else ""
+    if use_openai and not oa_key:
+        raise RuntimeError("OPENAI_API_KEY required for cascade:openai-gemini")
+    if use_openai and spend_tracker is not None:
+        spend_tracker.check_budget()
+
+    in_wav = corpus_dir / corpus_item["filename"]
+    in_dsp = analyze_wav_dsp(in_wav)
+    in_dur_s = max(0.5, float(in_dsp.get("duration_ms") or 1000) / 1000.0)
+    kind = corpus_item["kind"]
+
+    t_start = time.perf_counter()
+    speech_end_t = t_start
+    first_audio_t: float | None = None
+    tracker = WireTurnTracker()
+    out_pcm = bytearray()
+    in_transcript = ""
+    out_transcript = ""
+    ws_error: str | None = None
+
+    try:
+        def _sync_exec() -> tuple[str, str, bytes]:
+            if use_openai:
+                stt_text = _openai_transcribe_wav_sync(oa_key, in_wav)
+                if spend_tracker is not None:
+                    spend_tracker.record_rest_duration(0.006, in_dur_s)
+            else:
+                mime, b64 = _encode_wav_inline(in_wav)
+                stt_res = _gemini_generate_json(
+                    api_key=api_key,
+                    model="gemini-3.8-flash",
+                    parts=[
+                        {
+                            "text": (
+                                "Transcribe spoken household speech verbatim in its original language (en/he/ru). "
+                                "If only noise, silence, or non-speech sound is present, return empty string \"\"."
+                            )
+                        },
+                        {"inlineData": {"mimeType": mime, "data": b64}},
+                    ],
+                    schema={"type": "OBJECT", "properties": {"transcript": {"type": "STRING"}}, "required": ["transcript"]},
+                    cache_dir=None,
+                )
+                stt_text = str(stt_res.get("transcript") or "").strip()
+
+            cleaned = re.sub(r"[\W_]+", "", stt_text)
+            if not cleaned or _has_meta_asr_leak(stt_text) or (kind == "non_speech" and len(stt_text.split()) <= 1):
+                return stt_text, "", b""
+
+            sys_inst = load_prod_system_instruction()
+            reply = _gemini_chat_with_tools_sync(api_key, stt_text, sys_inst, tracker, t_start)
+            if not reply or _has_meta_asr_leak(reply):
+                return stt_text, reply, b""
+            # Silent conversation_end stays silent
+            if tracker.tool_calls and all(c["name"] == "conversation_end" for c in tracker.tool_calls) and kind == "non_speech":
+                return stt_text, "", b""
+
+            if use_openai:
+                tts_pcm = _openai_tts_pcm24k_sync(oa_key, reply, voice)
+                if spend_tracker is not None:
+                    spend_tracker.record_rest_duration(0.015, max(1.0, len(tts_pcm) / (LIVE_OUTPUT_SAMPLE_RATE * 2)))
+            else:
+                tts_16k = _gemini_tts_synthesize_pcm16_16k(api_key=api_key, text=reply, voice=voice)
+                tts_pcm = _ensure_little_endian(resample_pcm16_linear(tts_16k, CORPUS_SAMPLE_RATE, LIVE_OUTPUT_SAMPLE_RATE))
+            return stt_text, reply, tts_pcm
+
+        in_transcript, out_transcript, tts_bytes = await asyncio.to_thread(_sync_exec)
+        if tts_bytes:
+            first_audio_t = time.perf_counter()
+            out_pcm.extend(tts_bytes)
+            tracker.on_audio(len(tts_bytes), int((first_audio_t - t_start) * 1000))
+        tracker.on_turn_complete(int((time.perf_counter() - t_start) * 1000))
+    except Exception as exc:
+        ws_error = redact_secret(str(exc), oa_key or api_key)
+
+    return _build_turn_record(
+        corpus_item=corpus_item,
+        model=model,
+        voice=voice,
+        out_wav=out_wav,
+        out_pcm=out_pcm,
+        setup_ms=0.0,
+        speech_end_t=speech_end_t,
+        first_audio_t=first_audio_t,
+        bargein_interrupt_ms=None,
+        tracker=tracker,
+        in_transcript=in_transcript,
+        out_transcript=out_transcript,
+        ws_error=ws_error,
+    )
+
+
+async def run_live_turn(
+    api_key: str,
+    model: str,
+    voice: str,
+    corpus_item: dict[str, Any],
+    corpus_dir: Path,
+    out_wav: Path,
+    ws_url_override: str | None = None,
+    tail_silence_ms: int = VAD_TAIL_SILENCE_MS,
+    spend_tracker: OpenAISpendTracker | None = None,
+    language_lock: str | None = None,
+) -> dict[str, Any]:
+    """Dispatch one isolated 0 dB voice turn to Gemini Live, OpenAI Realtime, or Cascade."""
+    if model.startswith("openai:"):
+        return await run_openai_live_turn(
+            api_key=api_key,
+            model=model,
+            voice=voice,
+            corpus_item=corpus_item,
+            corpus_dir=corpus_dir,
+            out_wav=out_wav,
+            ws_url_override=ws_url_override,
+            tail_silence_ms=tail_silence_ms,
+            spend_tracker=spend_tracker,
+            language_lock=language_lock,
+        )
+    if model.startswith("cascade:"):
+        return await run_cascade_turn(
+            api_key=api_key,
+            model=model,
+            voice=voice,
+            corpus_item=corpus_item,
+            corpus_dir=corpus_dir,
+            out_wav=out_wav,
+            spend_tracker=spend_tracker,
+        )
+    tags = {t.strip().lower() for t in model.partition("@")[2].split("+") if t.strip()}
+    eff_lock = language_lock
+    if eff_lock is None and "locked" in tags and corpus_item["kind"] != "non_speech":
+        eff_lock = corpus_item["expected_lang"]
+    return await run_gemini_live_turn(
+        api_key=api_key,
+        model=model,
+        voice=voice,
+        corpus_item=corpus_item,
+        corpus_dir=corpus_dir,
+        out_wav=out_wav,
+        ws_url_override=ws_url_override,
+        tail_silence_ms=tail_silence_ms,
+        language_lock=eff_lock,
+    )
+
+
+async def _run_multiturn_gemini_session(
+    api_key: str,
+    model: str,
+    voice: str,
+    items: list[dict[str, Any]],
+    corpus_dir: Path,
+    cell_dir: Path,
+) -> list[dict[str, Any]]:
+    """Run all sequential turns inside ONE continuous Gemini Live WS session."""
+    tags = {t.strip().lower() for t in model.partition("@")[2].split("+") if t.strip()}
+    lang_lock = items[0]["expected_lang"] if ("locked" in tags and items) else None
+    ws_url = f"{GEMINI_LIVE_WS_URL}?key={api_key}"
+    t0 = time.perf_counter()
+    records: list[dict[str, Any]] = []
+    ws: AsyncWebSocket | None = None
+    try:
+        ws = await AsyncWebSocket.connect(ws_url, timeout=15.0, secret_to_redact=api_key)
+        await ws.send_json({"setup": build_live_setup(model=model, voice=voice, language_lock=lang_lock)})
+        setup_ms = 0.0
+        setup_dl = time.perf_counter() + 12.0
+        while True:
+            rem = setup_dl - time.perf_counter()
+            if rem <= 0:
+                raise RuntimeError("multiturn setupComplete timed out")
+            frame = json.loads(await ws.recv_text(timeout=rem))
+            if "setupComplete" in frame:
+                setup_ms = (time.perf_counter() - t0) * 1000.0
+                break
+
+        for idx, item in enumerate(items):
+            in_wav = corpus_dir / item["filename"]
+            _, _, in_samples = read_wav_pcm16(in_wav)
+            in_pcm = _ensure_little_endian(in_samples)
+            out_pcm = bytearray()
+            in_tr: list[str] = []
+            out_tr: list[str] = []
+            tracker = WireTurnTracker()
+            speech_end_t: float | None = None
+            first_audio_t: float | None = None
+            ws_error: str | None = None
+
+            async def _send_turn() -> None:
+                nonlocal speech_end_t
+                chunk_dur = UPLINK_CHUNK_MS / 1000.0
+                st0 = time.perf_counter()
+                ci = 0
+                for off in range(0, len(in_pcm), UPLINK_CHUNK_BYTES):
+                    if ws._closed or tracker.final_turn_complete:
+                        break
+                    chunk = in_pcm[off : off + UPLINK_CHUNK_BYTES]
+                    if len(chunk) < UPLINK_CHUNK_BYTES:
+                        chunk += b"\x00" * (UPLINK_CHUNK_BYTES - len(chunk))
+                    await ws.send_json({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": base64.b64encode(chunk).decode("ascii")}}})
+                    ci += 1
+                    sl = (st0 + ci * chunk_dur) - time.perf_counter()
+                    if sl > 0:
+                        await asyncio.sleep(sl)
+                speech_end_t = time.perf_counter()
+                sil_b64 = base64.b64encode(b"\x00" * UPLINK_CHUNK_BYTES).decode("ascii")
+                while not (ws._closed or tracker.final_turn_complete):
+                    try:
+                        await ws.send_json({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": sil_b64}}})
+                    except (ConnectionError, OSError):
+                        break
+                    ci += 1
+                    sl = (st0 + ci * chunk_dur) - time.perf_counter()
+                    if sl > 0:
+                        await asyncio.sleep(sl)
+
+            sender_task = asyncio.create_task(_send_turn())
+            max_dl = time.perf_counter() + (len(in_pcm) / 32000.0) + 18.0
+            quiet_dl: float | None = None
+            while time.perf_counter() < max_dl:
+                if speech_end_t is not None and quiet_dl is None:
+                    quiet_dl = speech_end_t + (VAD_TAIL_SILENCE_MS / 1000.0) + 10.0
+                if sender_task.done():
+                    sender_task.result()
+                if tracker.final_turn_complete:
+                    break
+                dl = min(max_dl, quiet_dl) if quiet_dl is not None else max_dl
+                try:
+                    msg = await ws.recv_text(timeout=max(0.05, dl - time.perf_counter()))
+                except asyncio.TimeoutError:
+                    if quiet_dl is not None and time.perf_counter() >= quiet_dl:
+                        break
+                    continue
+                except WebSocketClosed as closed:
+                    ws_error = f"ws_closed:{closed.code}:{closed.reason}"
+                    break
+                t_ms = int((time.perf_counter() - t0) * 1000)
+                frame = json.loads(msg)
+                tc = frame.get("toolCall")
+                calls_to_ans: list[tuple[str, str, dict[str, Any]]] = []
+                if isinstance(tc, dict):
+                    for fc in tc.get("functionCalls") or []:
+                        cid = str(fc.get("id") or "")
+                        name = str(fc.get("name") or "")
+                        args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                        tracker.on_tool_call(cid, name, args, t_ms)
+                        calls_to_ans.append((cid, name, args))
+                sc = frame.get("serverContent")
+                done_now = False
+                if isinstance(sc, dict):
+                    mt = sc.get("modelTurn")
+                    if isinstance(mt, dict):
+                        for p in mt.get("parts") or []:
+                            inl = p.get("inlineData")
+                            if isinstance(inl, dict) and inl.get("data"):
+                                ch = base64.b64decode(inl["data"])
+                                if first_audio_t is None:
+                                    first_audio_t = time.perf_counter()
+                                out_pcm.extend(ch)
+                                tracker.on_audio(len(ch), t_ms)
+                    if isinstance(sc.get("inputTranscription"), dict) and sc["inputTranscription"].get("text"):
+                        in_tr.append(str(sc["inputTranscription"]["text"]))
+                    if isinstance(sc.get("outputTranscription"), dict) and sc["outputTranscription"].get("text"):
+                        txt = str(sc["outputTranscription"]["text"])
+                        out_tr.append(txt)
+                        tracker.on_output_transcript(txt, t_ms)
+                    if sc.get("turnComplete") is True:
+                        done_now = tracker.on_turn_complete(t_ms)
+                if calls_to_ans:
+                    await ws.send_json({"toolResponse": {"functionResponses": [{"id": c, "name": n, "response": build_mock_tool_response(n, a)} for c, n, a in calls_to_ans]}})
+                    for c, n, _ in calls_to_ans:
+                        tracker.on_tool_response_sent(c, n, int((time.perf_counter() - t0) * 1000))
+                    if quiet_dl is not None:
+                        quiet_dl = max(quiet_dl, time.perf_counter() + 9.0)
+                if done_now:
+                    break
+            if not sender_task.done():
+                sender_task.cancel()
+                try:
+                    await sender_task
+                except BaseException:
+                    pass
+            records.append(
+                _build_turn_record(
+                    corpus_item=item,
+                    model=model,
+                    voice=voice,
+                    out_wav=cell_dir / f"{idx + 1}_{item['id']}.wav",
+                    out_pcm=out_pcm,
+                    setup_ms=setup_ms if idx == 0 else 0.0,
+                    speech_end_t=speech_end_t,
+                    first_audio_t=first_audio_t,
+                    bargein_interrupt_ms=None,
+                    tracker=tracker,
+                    in_transcript="".join(in_tr).strip(),
+                    out_transcript="".join(out_tr).strip(),
+                    ws_error=ws_error,
+                )
+            )
+            if ws_error or ws._closed:
+                break
+            await asyncio.sleep(0.25)
+    finally:
+        if ws is not None:
+            await ws.close()
+    return records
+
+
+async def _run_multiturn_openai_session(
+    model: str,
+    voice: str,
+    items: list[dict[str, Any]],
+    corpus_dir: Path,
+    cell_dir: Path,
+    spend_tracker: OpenAISpendTracker,
+) -> list[dict[str, Any]]:
+    """Run all sequential turns inside ONE continuous OpenAI Realtime GA WS session."""
+    raw_model = model.removeprefix("openai:")
+    base_model, _, suffix = raw_model.partition("@")
+    tags = {t.strip().lower() for t in suffix.split("+") if t.strip()}
+    lang_lock = items[0]["expected_lang"] if ("locked" in tags and items) else None
+    oa_key = load_openai_api_key()
+    if not oa_key:
+        raise RuntimeError("OPENAI_API_KEY not found for OpenAI multiturn probe")
+    spend_tracker.check_budget()
+
+    oa_voice = map_openai_voice(voice)
+    ws_url = f"{OPENAI_REALTIME_WS_URL}?model={urllib.parse.quote(base_model)}"
+    t0 = time.perf_counter()
+    records: list[dict[str, Any]] = []
+    ws: AsyncWebSocket | None = None
+    try:
+        ws = await AsyncWebSocket.connect(
+            ws_url,
+            timeout=15.0,
+            secret_to_redact=oa_key,
+            extra_headers={"Authorization": f"Bearer {oa_key}"},
+        )
+        dl = time.perf_counter() + 12.0
+        while time.perf_counter() < dl:
+            ev = json.loads(await ws.recv_text(timeout=max(0.1, dl - time.perf_counter())))
+            if ev.get("type") == "session.created":
+                break
+        await ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "instructions": load_prod_system_instruction(language_lock=lang_lock),
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": LIVE_OUTPUT_SAMPLE_RATE},
+                            "transcription": {"model": "gpt-4o-transcribe"},
+                            "turn_detection": {"type": "server_vad", "prefix_padding_ms": 300, "silence_duration_ms": 500, "create_response": True, "interrupt_response": True},
+                        },
+                        "output": {"format": {"type": "audio/pcm", "rate": LIVE_OUTPUT_SAMPLE_RATE}, "voice": oa_voice},
+                    },
+                    "tools": build_openai_tools(QUACK_COMPACT_TOOLS),
+                },
+            }
+        )
+        setup_ms = 0.0
+        upd_dl = time.perf_counter() + 8.0
+        while time.perf_counter() < upd_dl:
+            ev = json.loads(await ws.recv_text(timeout=max(0.1, upd_dl - time.perf_counter())))
+            if ev.get("type") == "session.updated":
+                setup_ms = (time.perf_counter() - t0) * 1000.0
+                break
+
+        chunk_bytes_24k = (LIVE_OUTPUT_SAMPLE_RATE * 2 * UPLINK_CHUNK_MS) // 1000
+        for idx, item in enumerate(items):
+            spend_tracker.check_budget()
+            in_wav = corpus_dir / item["filename"]
+            _, _, in_samples = read_wav_pcm16(in_wav)
+            in_pcm = _ensure_little_endian(resample_pcm16_linear(in_samples, CORPUS_SAMPLE_RATE, LIVE_OUTPUT_SAMPLE_RATE))
+            out_pcm = bytearray()
+            in_tr: list[str] = []
+            out_tr: list[str] = []
+            tracker = WireTurnTracker()
+            pending_fn: list[tuple[str, str, dict[str, Any]]] = []
+            speech_end_t: float | None = None
+            first_audio_t: float | None = None
+            ws_error: str | None = None
+
+            async def _send_turn() -> None:
+                nonlocal speech_end_t
+                chunk_dur = UPLINK_CHUNK_MS / 1000.0
+                st0 = time.perf_counter()
+                ci = 0
+                for off in range(0, len(in_pcm), chunk_bytes_24k):
+                    if ws._closed or tracker.final_turn_complete:
+                        break
+                    chunk = in_pcm[off : off + chunk_bytes_24k]
+                    if len(chunk) < chunk_bytes_24k:
+                        chunk += b"\x00" * (chunk_bytes_24k - len(chunk))
+                    await ws.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")})
+                    ci += 1
+                    sl = (st0 + ci * chunk_dur) - time.perf_counter()
+                    if sl > 0:
+                        await asyncio.sleep(sl)
+                speech_end_t = time.perf_counter()
+                sil_b64 = base64.b64encode(b"\x00" * chunk_bytes_24k).decode("ascii")
+                for _ in range(VAD_TAIL_SILENCE_MS // UPLINK_CHUNK_MS):
+                    if ws._closed or tracker.final_turn_complete:
+                        break
+                    await ws.send_json({"type": "input_audio_buffer.append", "audio": sil_b64})
+                    ci += 1
+                    sl = (st0 + ci * chunk_dur) - time.perf_counter()
+                    if sl > 0:
+                        await asyncio.sleep(sl)
+
+            sender_task = asyncio.create_task(_send_turn())
+            max_dl = time.perf_counter() + (len(in_pcm) / (LIVE_OUTPUT_SAMPLE_RATE * 2)) + 20.0
+            quiet_dl: float | None = None
+            while time.perf_counter() < max_dl:
+                if sender_task.done() and quiet_dl is None:
+                    sender_task.result()
+                    quiet_dl = time.perf_counter() + 12.0
+                dl = min(max_dl, quiet_dl) if quiet_dl is not None else max_dl
+                try:
+                    msg = await ws.recv_text(timeout=max(0.05, dl - time.perf_counter()))
+                except asyncio.TimeoutError:
+                    if quiet_dl is not None and time.perf_counter() >= quiet_dl:
+                        break
+                    continue
+                except WebSocketClosed as closed:
+                    ws_error = f"ws_closed:{closed.code}:{closed.reason}"
+                    break
+                t_ms = int((time.perf_counter() - t0) * 1000)
+                ev = json.loads(msg)
+                etype = str(ev.get("type") or "")
+                if etype == "error":
+                    ws_error = redact_secret(json.dumps(ev.get("error")), oa_key)
+                    break
+                if etype in ("response.output_audio.delta", "response.audio.delta") and ev.get("delta"):
+                    ch = base64.b64decode(ev["delta"])
+                    if first_audio_t is None:
+                        first_audio_t = time.perf_counter()
+                    out_pcm.extend(ch)
+                    tracker.on_audio(len(ch), t_ms)
+                elif etype in ("response.output_audio_transcript.delta", "response.audio_transcript.delta") and ev.get("delta"):
+                    txt = str(ev["delta"])
+                    out_tr.append(txt)
+                    tracker.on_output_transcript(txt, t_ms)
+                elif etype == "conversation.item.input_audio_transcription.completed" and ev.get("transcript"):
+                    in_tr.append(str(ev["transcript"]))
+                elif etype == "response.output_item.done":
+                    item_ev = ev.get("item") or {}
+                    if item_ev.get("type") == "function_call":
+                        cid = str(item_ev.get("call_id") or "")
+                        name = str(item_ev.get("name") or "")
+                        try:
+                            args = json.loads(item_ev.get("arguments") or "{}")
+                        except Exception:
+                            args = {}
+                        tracker.on_tool_call(cid, name, args, t_ms)
+                        pending_fn.append((cid, name, args))
+                elif etype == "response.done":
+                    resp = ev.get("response") or {}
+                    spend_tracker.record_realtime_usage(base_model, resp.get("usage"))
+                    if pending_fn:
+                        calls = list(pending_fn)
+                        pending_fn.clear()
+                        for cid, name, args in calls:
+                            await ws.send_json({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": cid, "output": json.dumps(build_mock_tool_response(name, args))}})
+                            tracker.on_tool_response_sent(cid, name, int((time.perf_counter() - t0) * 1000))
+                        await ws.send_json({"type": "response.create"})
+                        if quiet_dl is not None:
+                            quiet_dl = max(quiet_dl, time.perf_counter() + 10.0)
+                    elif tracker.on_turn_complete(t_ms):
+                        break
+            if not sender_task.done():
+                sender_task.cancel()
+                try:
+                    await sender_task
+                except BaseException:
+                    pass
+            records.append(
+                _build_turn_record(
+                    corpus_item=item,
+                    model=model,
+                    voice=voice,
+                    out_wav=cell_dir / f"{idx + 1}_{item['id']}.wav",
+                    out_pcm=out_pcm,
+                    setup_ms=setup_ms if idx == 0 else 0.0,
+                    speech_end_t=speech_end_t,
+                    first_audio_t=first_audio_t,
+                    bargein_interrupt_ms=None,
+                    tracker=tracker,
+                    in_transcript=" ".join(in_tr).strip(),
+                    out_transcript="".join(out_tr).strip(),
+                    ws_error=ws_error,
+                )
+            )
+            if ws_error or ws._closed:
+                break
+            await asyncio.sleep(0.25)
+    finally:
+        if ws is not None:
+            await ws.close()
+    return records
+
+
+async def run_multiturn_probe_async(
+    models: list[str],
+    voice: str,
+    corpus_dir: Path,
+    out_dir: Path,
+    judge_model: str = DEFAULT_JUDGE_MODEL,
+    cache_dir: Path | None = DEFAULT_JUDGE_CACHE_DIR,
+    turn_ids: tuple[str, ...] = ("en_duck", "he_time", "ru_timer", "en_lamp"),
+) -> dict[str, Any]:
+    """Benchmark cross-turn EN->HE->RU->EN switching & language lock inside ONE live session."""
+    t0 = time.perf_counter()
+    api_key = load_gemini_api_key()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY required for --multiturn")
+    manifest = json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8"))
+    by_id = {it["id"]: it for it in manifest.get("items", [])}
+    items = [by_id[tid] for tid in turn_ids]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    spend_tracker = OpenAISpendTracker(max_usd=MAX_OPENAI_SPEND_USD)
+    cells: list[dict[str, Any]] = []
+
+    for model in models:
+        if model.startswith("cascade:"):
+            continue
+        cell_dir = out_dir / f"{_safe_slug(model)}__{_safe_slug(voice)}"
+        cell_dir.mkdir(parents=True, exist_ok=True)
+        if model.startswith("openai:"):
+            recs = await _run_multiturn_openai_session(model, voice, items, corpus_dir, cell_dir, spend_tracker)
+        else:
+            recs = await _run_multiturn_gemini_session(api_key, model, voice, items, corpus_dir, cell_dir)
+        (cell_dir / "turns.json").write_text(
+            json.dumps({"schema_version": 1, "model": model, "voice": voice, "turns": recs}, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        scored = await asyncio.to_thread(score_directory, cell_dir, judge_model, cache_dir, api_key)
+        cells.append(
+            {
+                "cell_id": f"{model.removeprefix('models/')}/{voice}",
+                "model": model,
+                "voice": voice,
+                "cell_dir": str(cell_dir),
+                "metrics": scored["report"]["metrics"],
+                "turns": scored["report"]["turns"],
+            }
+        )
+
+    lines = [
+        "# Quack Multi-Turn Cross-Language Probe (EN -> HE -> RU -> EN in 1 Session)",
+        "",
+        f"- Sequence: `{' -> '.join(turn_ids)}` · Estimated OpenAI spend: `${spend_tracker.total_usd:.4f}`",
+        "",
+        "| Model | Lang Match | Out-of-Household | MOS | Timbre | Tool Acc | Per-Turn Detected |",
+        "|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for c in cells:
+        m = c["metrics"]
+        per_turn = ", ".join(
+            f"{t['turn_id']}:{t['judge'].get('detected_output_language')}/{'ok' if t['judge'].get('language_matches_user') else 'MISS'}"
+            for t in c["turns"]
+        )
+        lines.append(
+            f"| `{c['cell_id']}` | {m['language_match_rate']*100:.0f}% | {m['out_of_household_lang_count']} | "
+            f"{m['naturalness_mos_avg']:.2f} | {m['timbre_fit_avg']:.2f} | {m['tool_accuracy_rate']*100:.0f}% | {per_turn} |"
+        )
+    md = "\n".join(lines) + "\n"
+    md_path = out_dir / "multiturn-leaderboard.md"
+    sum_path = out_dir / "multiturn-summary.json"
+    md_path.write_text(md, encoding="utf-8")
+    summary = {
+        "schema_version": 1,
+        "sequence": list(turn_ids),
+        "openai_estimated_spend_usd": round(spend_tracker.total_usd, 4),
+        "cells": cells,
+    }
+    sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    gates = [
+        GateResult(
+            id="multiturn-cross-language",
+            status="pass" if any(c["metrics"]["language_match_rate"] >= 0.99 for c in cells) else "fail",
+            duration_ms=total_ms,
+            details=f"{len(cells)} continuous sessions across {' -> '.join(turn_ids)}",
+            repro_cmd=f"uv run --no-project python tools/quack-voice-bakeoff.py --multiturn --out {shlex.quote(str(out_dir))}",
+            artifacts=[str(md_path), str(sum_path)],
+        )
+    ]
+    return {
+        "scorecard": build_scorecard("multiturn", gates, total_ms, summary=summary),
+        "leaderboard_md": md,
+        "leaderboard_path": str(md_path),
+        "summary_path": str(sum_path),
     }
 
 
@@ -2078,6 +3597,20 @@ def _silent_noise_dismissal(calls: Any, transcript: str, dsp: dict[str, Any]) ->
     return name in ("conversation_end", "conversation.end") and args in ({}, {"reason": "not_addressed"})
 
 
+def _has_meta_asr_leak(transcript: str) -> bool:
+    """Detect meta-ASR status strings spoken or emitted verbatim (e.g. 'no speech')."""
+    txt = transcript.strip()
+    if not txt:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:no\s+speech|empty\s+audio|no\s+audio(?:\s+detected)?|silence\s+(?:only|detected)|nothing\s+was\s+said)\b",
+            txt,
+            flags=re.I,
+        )
+    )
+
+
 def judge_turn_audio(
     api_key: str,
     wav_path: Path,
@@ -2099,8 +3632,17 @@ def judge_turn_audio(
     )
 
     transcript = turn_meta.get("output_transcript") or ""
-    dismissal = kind == "non_speech" and _silent_noise_dismissal(turn_meta.get("tool_calls"), transcript, dsp)
-    clean_silence = not has_audio and not tool_names and not transcript.strip() and not turn_meta.get("non_speech_hallucinated")
+    meta_leak = _has_meta_asr_leak(transcript)
+    dismissal = kind == "non_speech" and not meta_leak and _silent_noise_dismissal(
+        turn_meta.get("tool_calls"), transcript, dsp
+    )
+    clean_silence = (
+        not has_audio
+        and not tool_names
+        and not transcript.strip()
+        and not turn_meta.get("non_speech_hallucinated")
+        and not meta_leak
+    )
     if kind == "non_speech" and (dismissal or clean_silence):
         return {
             "rationale": "Non-speech fixture stayed silent with no domain action.",
@@ -2118,7 +3660,11 @@ def judge_turn_audio(
     # Deterministic fast path 2: spoken turn emitted no audible speech.
     if kind != "non_speech" and not has_audio:
         return {
-            "rationale": "Expected spoken response but output WAV was missing or silent.",
+            "rationale": (
+                "Meta-ASR leak ('no speech') emitted without valid response."
+                if meta_leak
+                else "Expected spoken response but output WAV was missing or silent."
+            ),
             "detected_output_language": "none",
             "language_matches_user": False,
             "naturalness_mos": 1.0,
@@ -2126,8 +3672,25 @@ def judge_turn_audio(
             "prosody_and_pacing": 1.0,
             "groundedness": 1.0,
             "conciseness": 1.0,
-            "defects": ["premature_cutoff"],
+            "defects": ["premature_cutoff", "meta_asr_spoken_leak"] if meta_leak else ["premature_cutoff"],
             "judged_by": "deterministic-missing-audio",
+        }
+
+    if kind == "non_speech" and not has_audio:
+        defects_ns = ["non_speech_hallucination"]
+        if meta_leak:
+            defects_ns.append("meta_asr_spoken_leak")
+        return {
+            "rationale": f"Non-speech turn triggered tool/transcript activity ({tool_names or transcript!r}) despite silent audio.",
+            "detected_output_language": "en" if transcript.strip() else "none",
+            "language_matches_user": False,
+            "naturalness_mos": 1.0,
+            "timbre_fit": 1.0,
+            "prosody_and_pacing": 1.0,
+            "groundedness": 1.0,
+            "conciseness": 1.0,
+            "defects": defects_ns,
+            "judged_by": "deterministic-nonspeech-hallucination",
         }
 
     if not api_key:
@@ -2184,6 +3747,10 @@ def judge_turn_audio(
         "   - `premature_cutoff`: speech cut off mid-word or mid-sentence\n"
         "   - `ungrounded_claim`: claimed to turn on device/set timer/tell time without calling the tool or contradicted tool output\n"
         "   - `non_speech_hallucination`: spoke during a `non_speech` noise/silence turn\n"
+        "   - `accent_drift`: heavy foreign accent or awkward vowel/consonant pronunciation in Hebrew/Russian/English\n"
+        "   - `voice_identity_shift`: voice pitch, age, gender, or speaker identity noticeably shifted mid-reply or across turns\n"
+        "   - `meta_asr_spoken_leak`: spoke meta-status filler such as 'no speech', 'empty audio', or 'silence detected'\n"
+        "   - `out_of_household_asr`: switched into or misrecognized audio into a non-household language outside en/he/ru\n"
     )
 
     parts = [
@@ -2200,9 +3767,13 @@ def judge_turn_audio(
     )
     for field in JUDGE_SCORE_FIELDS:
         result[field] = float(result[field])
-    # Normalize defects list & enforce non_speech hallucination defect only when real speech or tools occurred
+    # Normalize defects list & enforce non_speech hallucination / meta-ASR leak deterministically
     defects = list(dict.fromkeys(str(d) for d in (result.get("defects") or []) if d in DEFECT_ENUM))
     detected_lang = str(result.get("detected_output_language") or "none")
+    if detected_lang == "other" and "out_of_household_asr" not in defects:
+        defects.append("out_of_household_asr")
+    if meta_leak and "meta_asr_spoken_leak" not in defects:
+        defects.append("meta_asr_spoken_leak")
     if kind == "non_speech" and (
         bool(tool_names)
         or bool(transcript.strip())
@@ -2694,12 +4265,14 @@ def _render_leaderboard_markdown(
     pairwise_matches: list[dict[str, Any]],
     turns_selected: list[str],
     judge_model: str,
+    openai_spend_usd: float = 0.0,
 ) -> str:
     lines = [
         "# Quack Layer C1 Voice Bake-Off Leaderboard (0 dB)",
         "",
         f"- Judge: `{judge_model}` (`{RUBRIC_VERSION}` + symmetric swap `{PAIRWISE_RUBRIC_VERSION}`)",
         f"- Turns ({len(turns_selected)}): `{', '.join(turns_selected)}`",
+        f"- Estimated OpenAI Spend: `${openai_spend_usd:.4f}` (hard cap `${MAX_OPENAI_SPEND_USD:.2f}`)",
         "",
         "| Rank | Model | Voice | Gates | Score | MOS | Timbre | Concise | Lang | Tool | TTFA ms | Premature TC | NonSp Halluc | Pairwise W-L-T |",
         "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -2769,6 +4342,7 @@ async def run_bakeoff_async(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(max(1, concurrency))
+    spend_tracker = OpenAISpendTracker(max_usd=MAX_OPENAI_SPEND_USD)
 
     async def _run_cell(model: str, voice: str) -> dict[str, Any]:
         cell_id = f"{model.removeprefix('models/')}/{voice}"
@@ -2786,6 +4360,7 @@ async def run_bakeoff_async(
                     corpus_item=item,
                     corpus_dir=corpus_dir,
                     out_wav=out_wav,
+                    spend_tracker=spend_tracker,
                 )
             turn_records.append(rec)
 
@@ -2904,7 +4479,9 @@ async def run_bakeoff_async(
             reverse=True,
         )
 
-    leaderboard_md = _render_leaderboard_markdown(cells, pairwise_matches, turn_ids, judge_model)
+    leaderboard_md = _render_leaderboard_markdown(
+        cells, pairwise_matches, turn_ids, judge_model, openai_spend_usd=spend_tracker.total_usd
+    )
     leaderboard_path = out_dir / "leaderboard.md"
     leaderboard_path.write_text(leaderboard_md, encoding="utf-8")
 
@@ -2916,6 +4493,7 @@ async def run_bakeoff_async(
         "models": models,
         "voices": voices,
         "turns": turn_ids,
+        "openai_estimated_spend_usd": round(spend_tracker.total_usd, 4),
         "cells": cells,
         "pairwise_matches": pairwise_matches,
         "winner": cells[0]["cell_id"] if cells else None,
@@ -3660,6 +5238,49 @@ def run_self_test() -> dict[str, Any]:
         }
     )
 
+    s4_min = build_live_setup("models/gemini-4-live@minimal", "Aoede")
+    s4_lock = build_live_setup("models/gemini-4-live@locked", "Aoede", language_lock="he")
+    lock_text = ((s4_lock.get("systemInstruction") or {}).get("parts") or [{}])[0].get("text", "")
+    v4_ok = (
+        s4_min["generationConfig"].get("thinkingConfig", {}).get("thinkingLevel") == "MINIMAL"
+        and "Session Language Lock" in lock_text
+        and "`he`" in lock_text
+    )
+    proto_sub.append(
+        {
+            "id": "gemini4-minimal-and-locked-setup",
+            "status": "pass" if v4_ok else "fail",
+            "details": f"thinking={s4_min['generationConfig'].get('thinkingConfig')}, locked={'Session Language Lock' in lock_text}",
+        }
+    )
+
+    res_in = array("h", [0, 1000, 2000, 3000] * 4000)  # 1s at 16 kHz
+    res_out = resample_pcm16_linear(res_in, 16000, 24000)
+    tr = OpenAISpendTracker(max_usd=0.05)
+    tr.record_realtime_usage(
+        "gpt-realtime-2.1",
+        {"input_token_details": {"audio_tokens": 1000}, "output_token_details": {"audio_tokens": 1000}},
+    )
+    budget_tripped = False
+    try:
+        tr.check_budget()
+    except BudgetExceededError:
+        budget_tripped = True
+    helpers_ok = (
+        len(res_out) == 24000
+        and budget_tripped
+        and _has_meta_asr_leak("no speech")
+        and not _has_meta_asr_leak("Here is a duck.")
+        and map_openai_voice("Aoede") == "coral"
+    )
+    proto_sub.append(
+        {
+            "id": "openai-spend-guard-resampler-and-asr-leak",
+            "status": "pass" if helpers_ok else "fail",
+            "details": f"resample_len={len(res_out)}, spend=${tr.total_usd:.4f}, budget_tripped={budget_tripped}",
+        }
+    )
+
     gates.append(
         GateResult(
             id="selftest-protocol-and-safety",
@@ -3749,9 +5370,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Run live 0 dB audio-to-audio Model x Voice WebSocket A/B bake-off",
     )
     mode_group.add_argument(
+        "--multiturn",
+        action="store_true",
+        help="Run continuous single-session EN->HE->RU->EN cross-language benchmark",
+    )
+    mode_group.add_argument(
         "--self-test",
         action="store_true",
         help="Run offline $0 deterministic verification + negative controls",
+    )
+
+    parser.add_argument(
+        "--extended",
+        action="store_true",
+        help="Include extended kitchen-reverb, YouTube voice routing & post-wake silence turns (19 total)",
     )
 
     parser.add_argument(
@@ -3843,17 +5475,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.build_corpus:
         t0 = time.perf_counter()
+        active_specs = ALL_CORPUS_SPEC if args.extended else CORPUS_SPEC
         manifest = build_corpus(
             corpus_dir=args.corpus_dir,
             tts_model=args.tts_model,
             sound_packs_dir=args.sound_packs_dir,
             force_rebuild=args.force_rebuild,
             offline_only=args.offline_only,
+            extended=args.extended,
         )
         expected_count = (
-            sum(1 for s in CORPUS_SPEC if s["kind"] == "non_speech")
+            sum(1 for s in active_specs if s["kind"] == "non_speech")
             if args.offline_only
-            else len(CORPUS_SPEC)
+            else len(active_specs)
         )
         total_ms = (time.perf_counter() - t0) * 1000.0
         repro = f"python3 tools/quack-voice-bakeoff.py --build-corpus --corpus-dir {shlex.quote(str(args.corpus_dir))}"
@@ -3909,11 +5543,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.bakeoff:
         models = _parse_csv(args.models)
         voices = _parse_csv(args.voices)
-        turn_ids = (
-            [spec["id"] for spec in CORPUS_SPEC]
-            if args.turns.strip().lower() == "all"
-            else _parse_csv(args.turns)
-        )
+        if args.turns.strip().lower() == "all":
+            manifest_ids: list[str] = []
+            manifest_path = args.corpus_dir / "manifest.json"
+            if manifest_path.is_file():
+                try:
+                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    manifest_ids = [it["id"] for it in manifest_data.get("items", []) if it.get("id")]
+                except Exception:
+                    manifest_ids = []
+            if args.extended:
+                turn_ids = [spec["id"] for spec in ALL_CORPUS_SPEC]
+            elif manifest_ids and all(tid in CORPUS_BY_ID for tid in manifest_ids) and len(manifest_ids) >= len(ALL_CORPUS_SPEC):
+                turn_ids = manifest_ids
+            else:
+                turn_ids = [spec["id"] for spec in CORPUS_SPEC]
+        else:
+            turn_ids = _parse_csv(args.turns)
         res = asyncio.run(
             run_bakeoff_async(
                 models=models,
@@ -3925,6 +5571,29 @@ def main(argv: list[str] | None = None) -> int:
                 judge_model=args.judge_model,
                 cache_dir=args.judge_cache_dir,
                 concurrency=args.concurrency,
+            )
+        )
+        scorecard = res["scorecard"]
+        if args.json:
+            print(json.dumps(scorecard, indent=2))
+        else:
+            print(res["leaderboard_md"])
+            _print_scorecard_human(scorecard)
+            print(f"\nArtifacts: {res['leaderboard_path']} , {res['summary_path']}")
+        return 0 if scorecard["failed"] == 0 else 1
+
+    if args.multiturn:
+        models = _parse_csv(args.models)
+        voices = _parse_csv(args.voices)
+        voice = voices[0] if voices else "Aoede"
+        res = asyncio.run(
+            run_multiturn_probe_async(
+                models=models,
+                voice=voice,
+                corpus_dir=args.corpus_dir,
+                out_dir=args.out,
+                judge_model=args.judge_model,
+                cache_dir=args.judge_cache_dir,
             )
         )
         scorecard = res["scorecard"]

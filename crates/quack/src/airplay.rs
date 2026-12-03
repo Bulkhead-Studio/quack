@@ -154,6 +154,8 @@ pub struct AirplayCfg {
     pub duck: f32,
     /// UxPlay `-hls` / `-hls <n>` for direct video from the YouTube iOS app (on by default).
     pub hls: HlsMode,
+    /// Optional AirPlay model identifier advertised in mDNS & RTSP `/info` (defaults to `AppleTV3,2`).
+    pub model: Option<String>,
 }
 
 impl Default for AirplayCfg {
@@ -165,6 +167,7 @@ impl Default for AirplayCfg {
             port: 6010,
             duck: 0.15,
             hls: HlsMode::Default,
+            model: None,
         }
     }
 }
@@ -901,6 +904,7 @@ impl Music {
         }
         let mut c = Command::new(&self.0.cfg.uxplay);
         apply_safe_subprocess_env(&mut c, &["UXPLAY_"]);
+        let pi_uuid = ensure_airplay_pi_uuid(&self.0.dir);
         c.args(&args)
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
             .env("GST_DEBUG", "2")
@@ -909,10 +913,16 @@ impl Music {
             // while keeping flaky V4L2 codecs (such as `v4l2vp9dec`, which wedges Venus with -110)
             // disabled. Cleanly falls back to `avdec_h264` when no V4L2 H.264 decoder is present.
             .env("GST_PLUGIN_FEATURE_RANK", UXPLAY_GST_PLUGIN_FEATURE_RANK)
+            .env("QUACK_UXPLAY_PI", &pi_uuid)
             .env("QUACK_UXPLAY_HLS_KEY", &transport_key)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(model) = sanitize_airplay_model(self.0.cfg.model.as_deref())
+            .or_else(|| sanitize_airplay_model(std::env::var("QUACK_UXPLAY_MODEL").ok().as_deref()))
+        {
+            c.env("QUACK_UXPLAY_MODEL", model);
+        }
         let w = wr.as_raw_fd();
         use std::os::unix::process::CommandExt;
         unsafe {
@@ -1066,14 +1076,45 @@ impl Music {
     }
 
     fn watch_idle(&self) {
+        let mut last_hls_pos: Option<(u64, i64, Instant)> = None;
         while !self.0.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(250));
-            let idle = {
+            let (idle, hls_stalled) = {
                 let st = lock(&self.0.state);
-                st.stream.is_some() && st.last_data.is_none_or(|t| t.elapsed() >= IDLE_CLOSE)
+                let idle =
+                    st.stream.is_some() && st.last_data.is_none_or(|t| t.elapsed() >= IDLE_CLOSE);
+                let stalled = match (st.mirroring, st.video_transport) {
+                    (true, Some(vt)) if vt.playing && vt.session > 0 => {
+                        let quantized_tenths = (vt.position * 10.0).round() as i64;
+                        match last_hls_pos {
+                            Some((sess, pos, since))
+                                if sess == vt.session && pos == quantized_tenths =>
+                            {
+                                since.elapsed() >= Duration::from_secs(12)
+                            }
+                            _ => {
+                                last_hls_pos = Some((vt.session, quantized_tenths, Instant::now()));
+                                false
+                            }
+                        }
+                    }
+                    _ => {
+                        last_hls_pos = None;
+                        false
+                    }
+                };
+                (idle, stalled)
             };
             if idle {
                 self.close_stream();
+            }
+            if hls_stalled {
+                last_hls_pos = None;
+                log::warn!(
+                    event = "airplay_hls_stall";
+                    "AirPlay HLS playback stalled mid-stream for >12s; dropping session to recover"
+                );
+                self.drop_session();
             }
         }
     }
@@ -1678,6 +1719,52 @@ pub fn http_status(head: &[u8]) -> Option<u16> {
     parts.next()?.parse().ok()
 }
 
+/// Load or generate a persistent per-unit UUID v4 (`pi`) stored in `<dir>/airplay-pi-uuid`.
+pub fn ensure_airplay_pi_uuid(dir: &Path) -> String {
+    let path = dir.join("airplay-pi-uuid");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 36
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return trimmed.to_string();
+        }
+    }
+    let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 36)
+        .unwrap_or_else(|| {
+            let mut b = [0u8; 16];
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let _ = f.read_exact(&mut b);
+            }
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+            )
+        });
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, &uuid);
+    uuid
+}
+
+fn sanitize_airplay_model(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|b| (0x20..0x7f).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2128,5 +2215,24 @@ mod tests {
         assert_eq!(vt.duration, 240.0);
         assert!(vt.seekable);
         assert!(vt.playing);
+    }
+
+    #[test]
+    fn generates_and_persists_unique_airplay_pi_uuid_and_sanitizes_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u1 = ensure_airplay_pi_uuid(dir.path());
+        assert_eq!(u1.len(), 36);
+        let u2 = ensure_airplay_pi_uuid(dir.path());
+        assert_eq!(u1, u2);
+        assert!(dir.path().join("airplay-pi-uuid").is_file());
+
+        let cfg: AirplayCfg = toml::from_str("model = \"AudioAccessory5,1\"").unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("AudioAccessory5,1"));
+        assert_eq!(
+            sanitize_airplay_model(cfg.model.as_deref()).as_deref(),
+            Some("AudioAccessory5,1")
+        );
+        assert_eq!(sanitize_airplay_model(Some("bad\nmodel")), None);
+        assert_eq!(sanitize_airplay_model(Some("")), None);
     }
 }

@@ -67,6 +67,9 @@ pub struct VadConfig {
     /// Trailing hangover duration (ms) keeping [`VadFrameUpdate::voice_active`] true across
     /// brief trailing dips (default `250` ms).
     pub hangover_ms: u32,
+    /// Required SNR margin above the adaptive ambient noise floor (dB) for general voiced speech
+    /// classification (default `4.5` dB).
+    pub voiced_margin_db: f32,
 }
 
 impl Default for VadConfig {
@@ -77,11 +80,22 @@ impl Default for VadConfig {
             barge_in_min_rms_dbfs: -34.0,
             followup_min_speech_ms: 320,
             hangover_ms: 250,
+            voiced_margin_db: ADAPTIVE_VOICED_MARGIN_DB,
         }
     }
 }
 
 impl VadConfig {
+    /// Profile for `WakeVadGate` (`hangover_ms = 0`, relaxed `2.5 dB` SNR margin above ambient
+    /// floor so kitchen-noise far-field wake words stay reliable while keeping `-42 dBFS` quiet
+    /// floor and stationary-noise protection intact).
+    pub fn for_wake_gate() -> Self {
+        Self {
+            hangover_ms: 0,
+            voiced_margin_db: 2.5,
+            ..Self::default()
+        }
+    }
     /// Profile for local post-AEC3 barge-in during Gemini TTS playback (`>= 220 ms`, `>= -32 dBFS`,
     /// `prob >= 0.62`): detects crisp short-word human interruptions ("Stop!") reliably under AEC3.
     pub fn for_speaking_barge_in() -> Self {
@@ -214,6 +228,8 @@ impl NeuralVad {
     /// Feeds an arbitrary slice of 16 kHz mono PCM16 samples with zero heap allocations.
     pub fn feed(&mut self, mut samples: &[i16]) -> VadFrameUpdate {
         let mut peak_prob = 0.0f32;
+        let mut any_voice_active = false;
+        let mut ran_chunk = false;
         let mut barge_in_triggered = false;
         let mut followup_speech_triggered = false;
 
@@ -228,6 +244,8 @@ impl NeuralVad {
                 self.pending_len = 0;
                 let chunk = self.pending;
                 let (prob, barge_hit, followup_hit) = self.process_chunk(&chunk);
+                ran_chunk = true;
+                any_voice_active |= self.voice_active;
                 peak_prob = peak_prob.max(prob);
                 barge_in_triggered |= barge_hit;
                 followup_speech_triggered |= followup_hit;
@@ -237,6 +255,8 @@ impl NeuralVad {
         while samples.len() >= VAD_FRAME_SAMPLES {
             let (head, tail) = samples.split_at(VAD_FRAME_SAMPLES);
             let (prob, barge_hit, followup_hit) = self.process_chunk(head);
+            ran_chunk = true;
+            any_voice_active |= self.voice_active;
             peak_prob = peak_prob.max(prob);
             barge_in_triggered |= barge_hit;
             followup_speech_triggered |= followup_hit;
@@ -250,7 +270,11 @@ impl NeuralVad {
 
         VadFrameUpdate {
             peak_prob,
-            voice_active: self.voice_active,
+            voice_active: if ran_chunk {
+                any_voice_active
+            } else {
+                self.voice_active
+            },
             sustained_speech_ms: self.sustained_speech_ms,
             barge_in_triggered,
             followup_speech_triggered,
@@ -274,7 +298,7 @@ impl NeuralVad {
         }
         let threshold = self.cfg.speech_threshold.clamp(0.0, 1.0);
         let base_voice_floor = self.cfg.barge_in_min_rms_dbfs.min(DEFAULT_VOICE_FLOOR_DBFS);
-        let voiced_floor = base_voice_floor.max(self.noise_floor_dbfs + ADAPTIVE_VOICED_MARGIN_DB);
+        let voiced_floor = base_voice_floor.max(self.noise_floor_dbfs + self.cfg.voiced_margin_db);
         let barge_in_floor = self
             .cfg
             .barge_in_min_rms_dbfs
@@ -709,5 +733,43 @@ mod tests {
         assert!((vad.noise_floor_dbfs() - (-30.0)).abs() < 0.01);
         vad.seed_noise_floor_dbfs(-90.0);
         assert!((vad.noise_floor_dbfs() - (-65.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn feed_accumulates_voice_active_across_dual_16ms_chunks_in_20ms_frame() {
+        let mut probe = NeuralVad::new(VadConfig::for_wake_gate());
+        assert_eq!(probe.config().hangover_ms, 0);
+        let active_speech = active_real_speech_slice(1_000, -18.0);
+        let silence = vec![0i16; FRAME_SAMPLES];
+
+        // Find the first 256-sample chunk index where NeuralVad reports voice_active == true
+        // with natural stateful earshot context.
+        let mut voiced_idx = None;
+        for (idx, w) in active_speech.chunks_exact(VAD_FRAME_SAMPLES).enumerate() {
+            if probe.feed(w).voice_active {
+                voiced_idx = Some(idx);
+                break;
+            }
+        }
+        let voiced_idx = voiced_idx.expect("expected at least one voiced 256-sample chunk");
+        let prefix_samples = &active_speech[..voiced_idx * VAD_FRAME_SAMPLES + 192];
+        let remaining_64 = &active_speech
+            [voiced_idx * VAD_FRAME_SAMPLES + 192..(voiced_idx + 1) * VAD_FRAME_SAMPLES];
+
+        let mut vad = NeuralVad::new(VadConfig::for_wake_gate());
+        let pre = vad.feed(prefix_samples);
+        assert!(!pre.voice_active);
+
+        // Single 20 ms (320-sample) feed runs chunk 1 (completing the voiced 256-sample chunk -> true)
+        // AND chunk 2 (256 samples of silence -> self.voice_active = false).
+        let mut combined_20ms = Vec::with_capacity(FRAME_SAMPLES);
+        combined_20ms.extend_from_slice(remaining_64);
+        combined_20ms.extend_from_slice(&silence[..256]);
+        assert_eq!(combined_20ms.len(), FRAME_SAMPLES);
+        let upd = vad.feed(&combined_20ms);
+        assert!(
+            upd.voice_active,
+            "voice_active must stay true when chunk 1 of a 20 ms frame is voiced and chunk 2 is silent"
+        );
     }
 }

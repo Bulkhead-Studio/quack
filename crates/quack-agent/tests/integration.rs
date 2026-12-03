@@ -1670,7 +1670,7 @@ async fn youtube_invidious_device_flow_and_single_mixer_with_mock_server() {
         "https://img.example/hd16x9.jpg"
     );
 
-    // Play YouTube video -> stops active Sound Pack cleanly and points WPE TV viewer URL at video!
+    // Play YouTube video -> stops active Sound Pack cleanly and prepares native GStreamer player.
     let play = rt
         .invoke(
             CallerPrincipal::FamilyVoice,
@@ -1682,7 +1682,7 @@ async fn youtube_invidious_device_flow_and_single_mixer_with_mock_server() {
     assert_eq!(play.output["stopped_sound"], true);
     assert_eq!(rt.ctx.sounds.active_decoded_bytes(), 0);
     assert_eq!(play.output["playback"]["status"], "playing");
-    assert_eq!(play.output["playback"]["viewer_backend"], "wpe_tv");
+    assert_eq!(play.output["playback"]["viewer_backend"], "native_gstreamer");
     assert_eq!(
         play.output["playback"]["viewer_url"],
         "https://www.youtube.com/tv?v=inv12345678"

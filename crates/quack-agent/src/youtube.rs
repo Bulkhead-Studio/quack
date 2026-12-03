@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::policy::sanitize_text;
+use crate::security::{is_loopback_host, validate_parsed_ssrf_url, validate_ssrf_url, HttpSchemePolicy, SsrfPolicy};
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
@@ -33,6 +35,14 @@ pub const DEFAULT_YOUTUBE_INNERTUBE_BASE_URL: &str = "https://www.youtube.com";
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_INNERTUBE_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_YOUTUBE_REDIRECTS: usize = 3;
+pub const YOUTUBE_WEB_CLIENT_VERSION: &str = "2.20260601.00.00";
+pub const YOUTUBE_ANDROID_VR_CLIENT_VERSION: &str = "1.60.19";
+pub const YOUTUBE_ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+pub const YOUTUBE_IOS_CLIENT_VERSION: &str = "20.10.4";
+pub const YOUTUBE_IOS_UA: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const YOUTUBE_CONSENT_COOKIE: &str = "CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI";
 const MAX_INNERTUBE_JSON_DEPTH: usize = 48;
 
 pub(crate) fn is_valid_youtube_video_id(id: &str) -> bool {
@@ -78,28 +88,69 @@ pub(crate) async fn read_bounded_json(
     serde_json::from_slice(&buf).map_err(|e| format!("{label} JSON decode: {e}"))
 }
 
-/// Off-the-shelf Linux TV viewer backend reused by Quack (no custom video player).
-/// - `WpeTv`: reuses Alfred's existing WPE WebKit viewer (`crates/quack/src/ui/webview/`)
-///   pointed at `https://www.youtube.com/tv` (native TV-code pairing, search, browse, seek, cast).
+async fn read_bounded_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("{label} response exceeds {max_bytes} byte cap"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{label} body error: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} response exceeds {max_bytes} byte cap"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("{label} UTF-8 decode: {e}"))
+}
+
+/// YouTube viewer backend used by Quack.
+/// - `NativeGStreamer`: native 30 fps hardware-decoded GStreamer pipeline rendered directly over Slint UI.
 /// - `CatTube`: wraps external CatTube TV client.
 /// - `MpvYtDlp`: launches `mpv` with `yt-dlp` stream resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum YouTubeViewerBackend {
     #[default]
-    WpeTv,
+    #[serde(rename = "native_gstreamer", alias = "wpe_tv")]
+    NativeGStreamer,
+    #[serde(rename = "cattube")]
     CatTube,
+    #[serde(rename = "mpv_ytdlp")]
     MpvYtDlp,
 }
 
 impl YouTubeViewerBackend {
+    /// Legacy alias kept so existing config/tests compiling against `WpeTv` bind cleanly to `NativeGStreamer`.
+    #[allow(non_upper_case_globals)]
+    pub const WpeTv: Self = Self::NativeGStreamer;
+
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::WpeTv => "wpe_tv",
+            Self::NativeGStreamer => "native_gstreamer",
             Self::CatTube => "cattube",
             Self::MpvYtDlp => "mpv_ytdlp",
         }
     }
+}
+
+/// Resolved direct CDN playback stream URLs for native GStreamer playback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedYouTubeStreams {
+    pub video_url: Option<String>,
+    pub audio_url: Option<String>,
+    pub muxed_url: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub title: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 /// One searchable/playable YouTube video with 16:9 thumbnail metadata.
@@ -401,6 +452,89 @@ impl HttpYouTubeInnertubeProvider {
     }
 }
 
+fn youtube_ssrf_policy(allow_loopback: bool) -> SsrfPolicy {
+    SsrfPolicy {
+        scheme: if allow_loopback {
+            HttpSchemePolicy::HttpsOrLoopbackHttp
+        } else {
+            HttpSchemePolicy::HttpsOnly
+        },
+        allow_loopback,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: true,
+        block_local_tld: true,
+        block_internal_tld: true,
+        block_env_placeholders: true,
+    }
+}
+
+fn is_youtube_cookie_host(url: &reqwest::Url, allow_loopback: bool) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "youtube.com"
+        || lower.ends_with(".youtube.com")
+        || lower == "youtu.be"
+        || (allow_loopback && is_loopback_host(&lower))
+}
+
+async fn post_json_with_safe_redirects(
+    client: &reqwest::Client,
+    initial_url: &str,
+    body: &Value,
+    user_agent: &str,
+    allow_loopback: bool,
+    label: &str,
+) -> Result<reqwest::Response, String> {
+    let policy = youtube_ssrf_policy(allow_loopback);
+    let mut current_url = validate_ssrf_url(initial_url, policy)
+        .map_err(|e| format!("{label} blocked URL: {e}"))?;
+    let mut use_post = true;
+
+    for hop in 0..=MAX_YOUTUBE_REDIRECTS {
+        let mut req = if use_post {
+            client.post(current_url.clone()).json(body)
+        } else {
+            client.get(current_url.clone())
+        };
+        req = req.header(reqwest::header::USER_AGENT, user_agent);
+        if is_youtube_cookie_host(&current_url, allow_loopback) {
+            req = req.header(reqwest::header::COOKIE, YOUTUBE_CONSENT_COOKIE);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{label} error: {}", e.without_url()))?;
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_YOUTUBE_REDIRECTS {
+                return Err(format!("{label} exceeded {MAX_YOUTUBE_REDIRECTS} redirects"));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("{label} redirect missing Location header"))?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|_| format!("{label} invalid redirect Location"))?;
+            validate_parsed_ssrf_url(&next_url, policy)
+                .map_err(|e| format!("{label} blocked redirect target: {e}"))?;
+            let code = resp.status().as_u16();
+            if code != 307 && code != 308 {
+                use_post = false;
+            }
+            current_url = next_url;
+            continue;
+        }
+        return Ok(resp);
+    }
+
+    Err(format!("{label} exceeded redirect budget"))
+}
+
 pub(crate) async fn query_innertube_search(
     client: &reqwest::Client,
     base_url: &str,
@@ -416,25 +550,31 @@ pub(crate) async fn query_innertube_search(
     if !clean_base.starts_with("http://") && !clean_base.starts_with("https://") {
         return Err("YouTube Innertube base_url must start with http:// or https://".into());
     }
+    let allow_loopback = reqwest::Url::parse(clean_base)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
     let url = format!("{clean_base}/youtubei/v1/search?prettyPrint=false");
     let body = serde_json::json!({
         "context": {
             "client": {
                 "clientName": "WEB",
-                "clientVersion": "2.20250501.00.00",
+                "clientVersion": YOUTUBE_WEB_CLIENT_VERSION,
                 "hl": "en",
                 "gl": "US"
             }
         },
         "query": q
     });
-    let resp = client
-        .post(&url)
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("youtube innertube search error: {}", e.without_url()))?;
+    let resp = post_json_with_safe_redirects(
+        client,
+        &url,
+        &body,
+        "Mozilla/5.0",
+        allow_loopback,
+        "youtube innertube search",
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(format!("youtube innertube search HTTP {}", resp.status()));
     }
@@ -513,6 +653,12 @@ fn extract_innertube_text(val: Option<&Value>) -> String {
     let Some(val) = val else {
         return String::new();
     };
+    if let Some(raw) = val.as_str() {
+        return raw.to_string();
+    }
+    if let Some(content) = val.get("content").and_then(Value::as_str) {
+        return content.to_string();
+    }
     if let Some(simple) = val.get("simpleText").and_then(Value::as_str) {
         return simple.to_string();
     }
@@ -596,8 +742,7 @@ fn is_live_video_renderer(obj: &Value) -> bool {
     false
 }
 
-fn pick_innertube_thumbnail(obj: &Value) -> Option<String> {
-    let thumbs = obj.pointer("/thumbnail/thumbnails")?.as_array()?;
+fn pick_innertube_thumbnail_from_array(thumbs: &[Value]) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
     for t in thumbs {
         let Some(url) = t
@@ -615,6 +760,24 @@ fn pick_innertube_thumbnail(obj: &Value) -> Option<String> {
     best.map(|(_, u)| u)
 }
 
+fn pick_innertube_thumbnail(obj: &Value) -> Option<String> {
+    let thumbs = obj.pointer("/thumbnail/thumbnails")?.as_array()?;
+    pick_innertube_thumbnail_from_array(thumbs)
+}
+
+fn extract_overlay_duration_text(obj: &Value) -> Option<String> {
+    let overlays = obj.get("thumbnailOverlays").and_then(Value::as_array)?;
+    for overlay in overlays {
+        if let Some(t) = overlay.pointer("/thumbnailOverlayTimeStatusRenderer/text") {
+            let txt = extract_innertube_text(Some(t));
+            if !txt.trim().is_empty() {
+                return Some(txt);
+            }
+        }
+    }
+    None
+}
+
 fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     let video_id = obj.get("videoId")?.as_str()?.trim().to_string();
     if !is_valid_youtube_video_id(&video_id) {
@@ -627,16 +790,14 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     if title.trim().is_empty() {
         return None;
     }
-    let duration_secs = match obj.get("lengthText") {
-        Some(lt) => {
-            let raw_dur = extract_innertube_text(Some(lt));
-            if raw_dur.trim().eq_ignore_ascii_case("LIVE") {
-                return None;
-            }
-            parse_duration_hms_or_ms(&raw_dur)?
-        }
-        None => return None,
+    let raw_dur = match obj.get("lengthText") {
+        Some(lt) => extract_innertube_text(Some(lt)),
+        None => extract_overlay_duration_text(obj)?,
     };
+    if raw_dur.trim().eq_ignore_ascii_case("LIVE") {
+        return None;
+    }
+    let duration_secs = parse_duration_hms_or_ms(&raw_dur)?;
     let channel_raw = [
         obj.get("ownerText"),
         obj.get("longBylineText"),
@@ -647,6 +808,83 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     .find(|s| !s.trim().is_empty());
     let channel = channel_raw.unwrap_or_else(|| "YouTube".to_string());
     let thumb_url = pick_innertube_thumbnail(obj)
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+    Some(YouTubeVideo {
+        video_id,
+        title,
+        channel,
+        duration_secs,
+        thumb_url,
+    })
+}
+
+fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
+    let content_type = obj.get("contentType").and_then(Value::as_str).unwrap_or("");
+    if !content_type.is_empty() && content_type != "LOCKUP_CONTENT_TYPE_VIDEO" {
+        return None;
+    }
+    let video_id = obj.get("contentId")?.as_str()?.trim().to_string();
+    if !is_valid_youtube_video_id(&video_id) {
+        return None;
+    }
+    let title = sanitize_text(
+        extract_innertube_text(obj.pointer("/metadata/lockupMetadataViewModel/title")).trim(),
+        160,
+    );
+    if title.trim().is_empty() {
+        return None;
+    }
+    let mut duration_secs: Option<u64> = None;
+    if let Some(overlays) = obj
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)
+    {
+        for overlay in overlays {
+            if let Some(badges) = overlay
+                .pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges")
+                .and_then(Value::as_array)
+            {
+                for badge in badges {
+                    let style = badge
+                        .pointer("/thumbnailBadgeViewModel/badgeStyle")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let txt = extract_innertube_text(badge.pointer("/thumbnailBadgeViewModel/text"));
+                    if style.to_ascii_uppercase().contains("LIVE")
+                        || txt.trim().eq_ignore_ascii_case("LIVE")
+                    {
+                        return None;
+                    }
+                    if duration_secs.is_none()
+                        && let Some(parsed) = parse_duration_hms_or_ms(&txt)
+                    {
+                        duration_secs = Some(parsed);
+                    }
+                }
+            }
+            if let Some(txt) = overlay
+                .pointer("/thumbnailOverlayTimeStatusRenderer/text")
+                .map(|t| extract_innertube_text(Some(t)))
+            {
+                if txt.trim().eq_ignore_ascii_case("LIVE") {
+                    return None;
+                }
+                if duration_secs.is_none() {
+                    duration_secs = parse_duration_hms_or_ms(&txt);
+                }
+            }
+        }
+    }
+    let duration_secs = duration_secs?;
+    let channel_raw = obj
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text")
+        .map(|v| sanitize_text(extract_innertube_text(Some(v)).trim(), 96))
+        .filter(|s| !s.trim().is_empty());
+    let channel = channel_raw.unwrap_or_else(|| "YouTube".to_string());
+    let thumb_url = obj
+        .pointer("/contentImage/thumbnailViewModel/image/sources")
+        .and_then(Value::as_array)
+        .and_then(|arr| pick_innertube_thumbnail_from_array(arr))
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
     Some(YouTubeVideo {
         video_id,
@@ -669,8 +907,19 @@ fn collect_innertube_videos_depth(
     }
     match val {
         Value::Object(map) => {
-            if let Some(renderer) = map.get("videoRenderer")
-                && let Some(video) = parse_innertube_video_renderer(renderer)
+            for renderer_key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer"] {
+                if let Some(renderer) = map.get(renderer_key)
+                    && let Some(video) = parse_innertube_video_renderer(renderer)
+                    && seen.insert(video.video_id.clone())
+                {
+                    out.push(video);
+                    if out.len() >= limit {
+                        return;
+                    }
+                }
+            }
+            if let Some(lockup) = map.get("lockupViewModel")
+                && let Some(video) = parse_innertube_lockup_view_model(lockup)
                 && seen.insert(video.video_id.clone())
             {
                 out.push(video);
@@ -679,7 +928,10 @@ fn collect_innertube_videos_depth(
                 }
             }
             for (k, child) in map {
-                if k == "videoRenderer" {
+                if matches!(
+                    k.as_str(),
+                    "videoRenderer" | "gridVideoRenderer" | "compactVideoRenderer" | "lockupViewModel"
+                ) {
                     continue;
                 }
                 collect_innertube_videos_depth(child, limit, depth + 1, seen, out);
@@ -816,7 +1068,7 @@ impl Default for YouTubePlaybackState {
     fn default() -> Self {
         Self {
             status: YouTubeStatus::Idle,
-            viewer_backend: YouTubeViewerBackend::WpeTv,
+            viewer_backend: YouTubeViewerBackend::NativeGStreamer,
             viewer_url: None,
             video_id: None,
             title: None,
@@ -828,8 +1080,8 @@ impl Default for YouTubePlaybackState {
     }
 }
 
-/// Unified YouTube service: WPE YouTube TV / CatTube / mpv_ytdlp wrapper, search, TV-code OAuth,
-/// and single-mixer playback state.
+/// Unified YouTube service: native 30 fps GStreamer player (plus CatTube / mpv_ytdlp),
+/// catalog search, TV-code OAuth, stream resolution, Lounge cast helpers, and single-mixer state.
 pub struct YouTubeService {
     provider: Arc<dyn YouTubeCatalogProvider>,
     viewer_backend: YouTubeViewerBackend,
@@ -837,9 +1089,13 @@ pub struct YouTubeService {
     playback: Mutex<YouTubePlaybackState>,
     launch_revision: AtomicU64,
     stop_revision: AtomicU64,
+    control_revision: AtomicU64,
+    seek_revision: AtomicU64,
     last_results: Mutex<Vec<YouTubeVideo>>,
+    browse_category: Mutex<String>,
     device_link: Mutex<DeviceLink>,
     device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
+    innertube_base_url: String,
     http: reqwest::Client,
 }
 
@@ -848,7 +1104,11 @@ impl YouTubeService {
         provider: Arc<dyn YouTubeCatalogProvider>,
         device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
     ) -> Result<Self, String> {
-        Self::with_backend(provider, YouTubeViewerBackend::WpeTv, device_flow_cfg)
+        Self::with_backend(
+            provider,
+            YouTubeViewerBackend::NativeGStreamer,
+            device_flow_cfg,
+        )
     }
 
     pub fn with_backend(
@@ -878,15 +1138,29 @@ impl YouTubeService {
             playback: Mutex::new(initial_pb),
             launch_revision: AtomicU64::new(0),
             stop_revision: AtomicU64::new(0),
+            control_revision: AtomicU64::new(0),
+            seek_revision: AtomicU64::new(0),
             last_results: Mutex::new(Vec::new()),
+            browse_category: Mutex::new("Featured".to_string()),
             device_link: Mutex::new(DeviceLink {
                 state: YouTubeLinkState::Unlinked,
                 device_code: None,
                 generation: 0,
             }),
             device_flow_cfg,
+            innertube_base_url: DEFAULT_YOUTUBE_INNERTUBE_BASE_URL.to_string(),
             http,
         })
+    }
+
+    /// Override the Innertube/Lounge base URL (primarily for deterministic loopback tests).
+    pub fn with_innertube_base_url(mut self, base_url: impl Into<String>) -> Result<Self, String> {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Err("innertube base_url must start with http:// or https://".into());
+        }
+        self.innertube_base_url = trimmed;
+        Ok(self)
     }
 
     pub fn unconfigured(
@@ -913,7 +1187,63 @@ impl YouTubeService {
         self.viewer_backend
     }
 
-    /// Open YouTube TV (WPE WebKit `https://www.youtube.com/tv` or configured backend) for browsing.
+    pub fn last_results(&self) -> Vec<YouTubeVideo> {
+        self.last_results.lock().unwrap().clone()
+    }
+
+    pub fn browse_category(&self) -> String {
+        self.browse_category.lock().unwrap().clone()
+    }
+
+    pub fn set_browse_category(&self, category: impl Into<String>) {
+        let cat = sanitize_text(category.into().trim(), 48);
+        if !cat.is_empty() {
+            *self.browse_category.lock().unwrap() = cat;
+        }
+    }
+
+    /// Update live playback telemetry (position, resolved duration/title, or EOS transition to Idle)
+    /// without bumping `launch_revision`.
+    pub fn update_playback_progress(
+        &self,
+        expected_video_id: Option<&str>,
+        position_secs: Option<u64>,
+        duration_secs: Option<u64>,
+        status: Option<YouTubeStatus>,
+        title: Option<&str>,
+    ) {
+        let mut pb = self.playback.lock().unwrap();
+        if let Some(exp) = expected_video_id
+            && pb.video_id.as_deref() != Some(exp)
+        {
+            return;
+        }
+        if let Some(d) = duration_secs.filter(|d| *d > 0) {
+            pb.duration_secs = d;
+        }
+        if let Some(pos) = position_secs {
+            pb.position_secs = if pb.duration_secs > 0 {
+                pos.min(pb.duration_secs)
+            } else {
+                pos
+            };
+        }
+        if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            pb.title = Some(sanitize_text(t, 160));
+        }
+        if let Some(st) = status {
+            if st == YouTubeStatus::Idle {
+                *pb = YouTubePlaybackState {
+                    viewer_backend: self.viewer_backend,
+                    ..YouTubePlaybackState::default()
+                };
+            } else {
+                pb.status = st;
+            }
+        }
+    }
+
+    /// Open YouTube browsing state for the configured backend.
     pub fn open(&self, query: Option<&str>) -> YouTubePlaybackState {
         let viewer_url = match query.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q) => format!("{YOUTUBE_TV_URL}#/search?q={}", pct_encode(q)),
@@ -935,6 +1265,14 @@ impl YouTubeService {
 
     pub fn stop_revision(&self) -> u64 {
         self.stop_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn control_revision(&self) -> u64 {
+        self.control_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn seek_revision(&self) -> u64 {
+        self.seek_revision.load(Ordering::Relaxed)
     }
 
     pub fn playback_state(&self) -> YouTubePlaybackState {
@@ -1129,12 +1467,12 @@ impl YouTubeService {
         Ok((status, v))
     }
 
-    /// Update whether the local WPE YouTube TV viewer helper (`quack-web`) is connected.
+    /// Update whether the local YouTube viewer/player helper is ready.
     pub fn set_viewer_ready(&self, ready: bool) {
         self.viewer_ready.store(ready, Ordering::Release);
     }
 
-    /// True when the local WPE YouTube TV viewer helper is ready (defaults `true` offline/headless).
+    /// True when the local YouTube viewer/player helper is ready (defaults `true`).
     pub fn viewer_ready(&self) -> bool {
         self.viewer_ready.load(Ordering::Acquire)
     }
@@ -1156,10 +1494,9 @@ impl YouTubeService {
         video_id: Option<&str>,
         query: Option<&str>,
     ) -> Result<YouTubePlaybackState, String> {
-        if self.viewer_backend == YouTubeViewerBackend::WpeTv && !self.viewer_ready() {
+        if self.viewer_backend == YouTubeViewerBackend::NativeGStreamer && !self.viewer_ready() {
             return Err(
-                "YouTube viewer helper (quack-web) is offline; cannot start playback right now."
-                    .into(),
+                "YouTube native video player is offline; cannot start playback right now.".into(),
             );
         }
         let video = if let Some(vid) = video_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1190,20 +1527,69 @@ impl YouTubeService {
             return Err("youtube.play requires video_id or query".into());
         };
 
-        let video_id = video.video_id.trim().to_string();
-        if !is_valid_youtube_video_id(&video_id) {
-            return Err(format!("invalid YouTube video_id '{video_id}'"));
+        Ok(self.commit_video_playback(video, 0))
+    }
+
+    /// Start playback immediately from a direct mobile Cast (`DIAL` / `Lounge`) `video_id`
+    /// without failing if catalog search/oEmbed metadata is unavailable offline.
+    pub async fn play_cast_video(
+        &self,
+        video_id: &str,
+        position_secs: u64,
+    ) -> Result<YouTubePlaybackState, String> {
+        let vid = video_id.trim();
+        if !is_valid_youtube_video_id(vid) {
+            return Err(format!("invalid YouTube video_id '{vid}'"));
         }
+        if self.viewer_backend == YouTubeViewerBackend::NativeGStreamer && !self.viewer_ready() {
+            return Err(
+                "YouTube native video player is offline; cannot start playback right now.".into(),
+            );
+        }
+        let cached = self
+            .last_results
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|v| v.video_id == vid)
+            .cloned();
+        let video = if let Some(v) = cached {
+            v
+        } else if let Ok(Some(v)) = self.provider.get_video(vid).await {
+            v
+        } else {
+            YouTubeVideo {
+                video_id: vid.to_string(),
+                title: "YouTube Video".to_string(),
+                channel: "YouTube Cast".to_string(),
+                duration_secs: 0,
+                thumb_url: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+            }
+        };
+        Ok(self.commit_video_playback(video, position_secs))
+    }
+
+    fn commit_video_playback(
+        &self,
+        video: YouTubeVideo,
+        position_secs: u64,
+    ) -> YouTubePlaybackState {
+        let video_id = video.video_id.trim().to_string();
         let thumb_url = sanitize_youtube_thumb_url(&video.thumb_url)
             .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
 
         let viewer_url = match self.viewer_backend {
-            YouTubeViewerBackend::WpeTv | YouTubeViewerBackend::CatTube => {
+            YouTubeViewerBackend::NativeGStreamer | YouTubeViewerBackend::CatTube => {
                 format!("{YOUTUBE_TV_URL}?v={video_id}")
             }
             YouTubeViewerBackend::MpvYtDlp => {
                 format!("https://www.youtube.com/watch?v={video_id}")
             }
+        };
+        let clamped_pos = if video.duration_secs > 0 {
+            position_secs.min(video.duration_secs)
+        } else {
+            position_secs
         };
         let mut pb = self.playback.lock().unwrap();
         *pb = YouTubePlaybackState {
@@ -1214,11 +1600,118 @@ impl YouTubeService {
             title: Some(video.title),
             channel: Some(video.channel),
             duration_secs: video.duration_secs,
-            position_secs: 0,
+            position_secs: clamped_pos,
             thumb_url: Some(thumb_url),
         };
         self.launch_revision.fetch_add(1, Ordering::Relaxed);
-        Ok(pb.clone())
+        if clamped_pos > 0 {
+            self.seek_revision.fetch_add(1, Ordering::Relaxed);
+        }
+        pb.clone()
+    }
+
+    /// Resolve direct CDN streams (`video_url`, `audio_url`, `muxed_url`) for `video_id`
+    /// via Innertube `/youtubei/v1/player` (`ANDROID_VR` -> `IOS`) with optional `yt-dlp` fallback.
+    pub async fn resolve_media_streams(
+        &self,
+        video_id: &str,
+    ) -> Result<ResolvedYouTubeStreams, String> {
+        let vid = video_id.trim();
+        if !is_valid_youtube_video_id(vid) {
+            return Err(format!("invalid YouTube video_id '{vid}'"));
+        }
+
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let allow_loopback = reqwest::Url::parse(clean_base)
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        let policy = youtube_ssrf_policy(allow_loopback);
+        let url = format!("{clean_base}/youtubei/v1/player?prettyPrint=false");
+
+        let mut errors = Vec::new();
+        for profile in INNERTUBE_PLAYER_PROFILES {
+            match self
+                .fetch_innertube_player_streams(&url, vid, profile, allow_loopback, policy)
+                .await
+            {
+                Ok(streams)
+                    if (streams.video_url.is_some() && streams.audio_url.is_some())
+                        || streams.muxed_url.is_some() =>
+                {
+                    return Ok(streams);
+                }
+                Ok(_) => errors.push(format!(
+                    "{}: playability OK but no direct MP4/AAC stream URLs",
+                    profile.client_name
+                )),
+                Err(e) => errors.push(format!("{}: {e}", profile.client_name)),
+            }
+        }
+
+        if clean_base == DEFAULT_YOUTUBE_INNERTUBE_BASE_URL {
+            match resolve_with_yt_dlp(vid, policy).await {
+                Ok(streams)
+                    if (streams.video_url.is_some() && streams.audio_url.is_some())
+                        || streams.muxed_url.is_some() =>
+                {
+                    return Ok(streams);
+                }
+                Ok(_) => errors.push("yt-dlp: no usable stream URLs returned".to_string()),
+                Err(e) => errors.push(format!("yt-dlp: {e}")),
+            }
+        }
+
+        Err(format!(
+            "failed to resolve YouTube media streams for '{vid}': {}",
+            errors.join("; ")
+        ))
+    }
+
+    async fn fetch_innertube_player_streams(
+        &self,
+        player_url: &str,
+        video_id: &str,
+        profile: &InnertubePlayerProfile,
+        allow_loopback: bool,
+        policy: SsrfPolicy,
+    ) -> Result<ResolvedYouTubeStreams, String> {
+        let mut client_obj = serde_json::json!({
+            "clientName": profile.client_name,
+            "clientVersion": profile.client_version,
+            "deviceMake": profile.device_make,
+            "deviceModel": profile.device_model,
+            "osName": profile.os_name,
+            "osVersion": profile.os_version,
+            "hl": "en",
+            "gl": "US"
+        });
+        if let Some(sdk) = profile.android_sdk_version
+            && let Some(map) = client_obj.as_object_mut()
+        {
+            map.insert("androidSdkVersion".to_string(), Value::from(sdk));
+        }
+        let body = serde_json::json!({
+            "context": { "client": client_obj },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+        let resp = post_json_with_safe_redirects(
+            &self.http,
+            player_url,
+            &body,
+            profile.user_agent,
+            allow_loopback,
+            "youtube innertube player",
+        )
+        .await?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let payload =
+            read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube player").await?;
+        parse_innertube_player_streams(&payload, profile.user_agent, policy)
     }
 
     /// Control active YouTube playback (`pause`, `resume`, `seek`, `stop`).
@@ -1234,12 +1727,14 @@ impl YouTubeService {
                     return Err("no active YouTube video to pause".into());
                 }
                 pb.status = YouTubeStatus::Paused;
+                self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
             "resume" | "play" => {
                 if pb.video_id.is_none() {
                     return Err("no active YouTube video to resume".into());
                 }
                 pb.status = YouTubeStatus::Playing;
+                self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
             "seek" => {
                 if pb.video_id.is_none() {
@@ -1258,6 +1753,8 @@ impl YouTubeService {
                 } else {
                     next_pos
                 };
+                self.seek_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
             "stop" => {
                 *pb = YouTubePlaybackState {
@@ -1265,6 +1762,7 @@ impl YouTubeService {
                     ..YouTubePlaybackState::default()
                 };
                 self.stop_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
             other => {
                 return Err(format!(
@@ -1280,6 +1778,7 @@ impl YouTubeService {
     pub fn stop(&self) -> bool {
         let mut pb = self.playback.lock().unwrap();
         self.stop_revision.fetch_add(1, Ordering::Relaxed);
+        self.control_revision.fetch_add(1, Ordering::Relaxed);
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         if pb.status != YouTubeStatus::Idle {
             *pb = YouTubePlaybackState {
@@ -1288,6 +1787,751 @@ impl YouTubeService {
             };
         }
         was_active
+    }
+
+    /// Generate a fresh YouTube Lounge `screenId`.
+    pub async fn lounge_generate_screen_id(&self) -> Result<String, String> {
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let url = format!("{clean_base}/api/lounge/pairing/generate_screen_id");
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await
+            .map_err(|e| format!("lounge generate_screen_id error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge generate_screen_id HTTP {}", resp.status()));
+        }
+        let body = read_bounded_text(resp, 4096, "lounge generate_screen_id").await?;
+        let screen_id = body.trim().to_string();
+        if !is_valid_lounge_token(&screen_id) {
+            return Err("invalid lounge screen_id returned".into());
+        }
+        Ok(screen_id)
+    }
+
+    /// Fetch or refresh a `loungeToken` for `screen_id`.
+    pub async fn lounge_get_lounge_token(
+        &self,
+        screen_id: &str,
+    ) -> Result<(String, Option<u64>), String> {
+        let sid = screen_id.trim();
+        if !is_valid_lounge_token(sid) {
+            return Err("invalid lounge screen_id".into());
+        }
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let url = format!("{clean_base}/api/lounge/pairing/get_lounge_token_batch");
+        let body = form_encode(&[("screen_ids", sid)]);
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("lounge get_lounge_token error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge get_lounge_token HTTP {}", resp.status()));
+        }
+        let val = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "lounge get_lounge_token").await?;
+        let screens = val
+            .get("screens")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "lounge token response missing screens array".to_string())?;
+        let entry = screens
+            .iter()
+            .find(|s| s.get("screenId").and_then(Value::as_str) == Some(sid))
+            .or_else(|| screens.first())
+            .ok_or_else(|| "lounge token response empty".to_string())?;
+        let token = entry
+            .get("loungeToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| is_valid_lounge_token(t))
+            .ok_or_else(|| "lounge token response missing loungeToken".to_string())?
+            .to_string();
+        let expiration = entry.get("expiration").and_then(Value::as_u64);
+        Ok((token, expiration))
+    }
+
+    /// Resolve a mobile DIAL `pairingCode` via `/api/lounge/pairing/get_screen`.
+    pub async fn lounge_get_screen_by_pairing_code(
+        &self,
+        pairing_code: &str,
+    ) -> Result<Option<String>, String> {
+        let code: String = pairing_code
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if code.is_empty() {
+            return Ok(None);
+        }
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let url = format!("{clean_base}/api/lounge/pairing/get_screen");
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .body(form_encode(&[("pairing_code", &code)]))
+            .send()
+            .await
+            .map_err(|e| format!("lounge get_screen error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let val = read_bounded_json(resp, MAX_YOUTUBE_JSON_BYTES, "lounge get_screen").await?;
+        Ok(val
+            .pointer("/screen/screenId")
+            .or_else(|| val.get("screenId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_lounge_token(s))
+            .map(ToString::to_string))
+    }
+
+    /// Open a YouTube Lounge BrowserChannel bind session (`POST /api/lounge/bc/bind`).
+    pub async fn lounge_bind_open(
+        &self,
+        screen_id: &str,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+    ) -> Result<(YouTubeLoungeBindSession, Vec<YouTubeLoungeCommand>), String> {
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let query = form_encode(&[
+            ("device", "LOUNGE_SCREEN"),
+            ("id", device_id),
+            ("name", screen_name),
+            ("mdx-version", "3"),
+            ("loungeIdToken", lounge_token),
+            ("VER", "8"),
+            ("v", "2"),
+            ("RID", "1"),
+            ("CVER", "1"),
+            ("capabilities", "que,mus,dsp"),
+            ("t", "1"),
+        ]);
+        let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .body("count=0")
+            .send()
+            .await
+            .map_err(|e| format!("lounge bc/bind open error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge bc/bind open HTTP {}", resp.status()));
+        }
+        let _ = screen_id;
+        let text = read_bounded_text(resp, MAX_YOUTUBE_JSON_BYTES, "lounge bc/bind open").await?;
+        let (max_aid, cmds) = parse_lounge_payload(&text);
+        let mut sid = None;
+        let mut gsessionid = None;
+        for cmd in &cmds {
+            match cmd {
+                YouTubeLoungeCommand::SessionInit { sid: s } => sid = Some(s.clone()),
+                YouTubeLoungeCommand::GSessionId { gsessionid: g } => {
+                    gsessionid = Some(g.clone())
+                }
+                _ => {}
+            }
+        }
+        let sid = sid.ok_or_else(|| "lounge bc/bind open missing SID".to_string())?;
+        let gsessionid = gsessionid.unwrap_or_default();
+        Ok((
+            YouTubeLoungeBindSession {
+                sid,
+                gsessionid,
+                next_aid: max_aid,
+                rid: 2,
+            },
+            cmds,
+        ))
+    }
+
+    /// Perform one bounded BrowserChannel long-poll (`GET /api/lounge/bc/bind`) and parse commands.
+    pub async fn lounge_bind_poll(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        poll_timeout: Duration,
+    ) -> Result<Vec<YouTubeLoungeCommand>, String> {
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let aid_str = session.next_aid.to_string();
+        let query = form_encode(&[
+            ("device", "LOUNGE_SCREEN"),
+            ("id", device_id),
+            ("name", screen_name),
+            ("mdx-version", "3"),
+            ("loungeIdToken", lounge_token),
+            ("VER", "8"),
+            ("v", "2"),
+            ("RID", "rpc"),
+            ("SID", &session.sid),
+            ("CI", "0"),
+            ("AID", &aid_str),
+            ("gsessionid", &session.gsessionid),
+            ("TYPE", "xmlhttp"),
+            ("t", "1"),
+        ]);
+        let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(poll_timeout)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await
+            .map_err(|e| format!("lounge bc/bind poll error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge bc/bind poll HTTP {}", resp.status()));
+        }
+        let text = read_bounded_text(resp, MAX_YOUTUBE_JSON_BYTES, "lounge bc/bind poll").await?;
+        let (max_aid, cmds) = parse_lounge_payload(&text);
+        if max_aid > session.next_aid {
+            session.next_aid = max_aid;
+        }
+        for cmd in &cmds {
+            if let YouTubeLoungeCommand::GSessionId { gsessionid } = cmd
+                && !gsessionid.is_empty()
+            {
+                session.gsessionid = gsessionid.clone();
+            }
+        }
+        Ok(cmds)
+    }
+
+    /// Post `nowPlaying` / `onStateChange` acknowledgment back to the mobile YouTube Lounge session.
+    pub async fn lounge_post_now_playing(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        state: &YouTubePlaybackState,
+    ) -> Result<(), String> {
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let rid_str = session.rid.to_string();
+        session.rid = session.rid.saturating_add(1);
+        let query = form_encode(&[
+            ("device", "LOUNGE_SCREEN"),
+            ("id", device_id),
+            ("name", screen_name),
+            ("mdx-version", "3"),
+            ("loungeIdToken", lounge_token),
+            ("VER", "8"),
+            ("v", "2"),
+            ("RID", &rid_str),
+            ("SID", &session.sid),
+            ("gsessionid", &session.gsessionid),
+            ("CVER", "1"),
+            ("t", "1"),
+        ]);
+        let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
+        let state_code = match state.status {
+            YouTubeStatus::Playing => "1",
+            YouTubeStatus::Paused => "2",
+            YouTubeStatus::Idle | YouTubeStatus::Browsing => "0",
+        };
+        let pos_str = state.position_secs.to_string();
+        let dur_str = state.duration_secs.to_string();
+        let vid_str = state.video_id.as_deref().unwrap_or("");
+        let body = form_encode(&[
+            ("count", "1"),
+            ("ofs", "0"),
+            ("req0__sc", "onStateChange"),
+            ("req0_videoId", vid_str),
+            ("req0_currentTime", &pos_str),
+            ("req0_duration", &dur_str),
+            ("req0_state", state_code),
+        ]);
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("lounge post state error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge post state HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+}
+
+struct InnertubePlayerProfile {
+    client_name: &'static str,
+    client_version: &'static str,
+    device_make: &'static str,
+    device_model: &'static str,
+    os_name: &'static str,
+    os_version: &'static str,
+    android_sdk_version: Option<u32>,
+    user_agent: &'static str,
+}
+
+const INNERTUBE_PLAYER_PROFILES: &[InnertubePlayerProfile] = &[
+    InnertubePlayerProfile {
+        client_name: "ANDROID_VR",
+        client_version: YOUTUBE_ANDROID_VR_CLIENT_VERSION,
+        device_make: "Oculus",
+        device_model: "Quest 3",
+        os_name: "Android",
+        os_version: "12L",
+        android_sdk_version: Some(32),
+        user_agent: YOUTUBE_ANDROID_VR_UA,
+    },
+    InnertubePlayerProfile {
+        client_name: "IOS",
+        client_version: YOUTUBE_IOS_CLIENT_VERSION,
+        device_make: "Apple",
+        device_model: "iPhone16,2",
+        os_name: "iPhone",
+        os_version: "18.3.2.22D82",
+        android_sdk_version: None,
+        user_agent: YOUTUBE_IOS_UA,
+    },
+];
+
+fn parse_innertube_player_streams(
+    val: &Value,
+    user_agent: &str,
+    policy: SsrfPolicy,
+) -> Result<ResolvedYouTubeStreams, String> {
+    let status = val
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        let reason = val
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or(status);
+        return Err(format!("playabilityStatus={status} ({reason})"));
+    }
+
+    let title = val
+        .pointer("/videoDetails/title")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s.trim(), 160))
+        .filter(|s| !s.is_empty());
+    let duration_secs = val
+        .pointer("/videoDetails/lengthSeconds")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+
+    let mut best_video: Option<(i32, u64, String)> = None;
+    let mut best_audio: Option<(i32, u64, String)> = None;
+    if let Some(adaptive) = val
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+    {
+        for fmt in adaptive {
+            let Some(raw_url) = fmt.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_ssrf_url(raw_url, policy).is_err() {
+                continue;
+            }
+            let mime = fmt
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            if mime.starts_with("video/") {
+                let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0);
+                let fps = fmt.get("fps").and_then(Value::as_u64).unwrap_or(30);
+                let is_h264 = mime.contains("avc1");
+                // ThinkSmart View Venus hardware decoder handles H.264 up to 720p30.
+                let tier_score = match (is_h264, height <= 720, fps <= 30) {
+                    (true, true, true) => 40_000 + height as i32 * 10,
+                    (true, true, false) => 30_000 + height as i32 * 10,
+                    (true, false, _) => 20_000 - height as i32,
+                    (false, true, _) => 10_000 + height as i32 * 10,
+                    (false, false, _) => 1_000,
+                };
+                if best_video
+                    .as_ref()
+                    .is_none_or(|(s, br, _)| (tier_score, bitrate) > (*s, *br))
+                {
+                    best_video = Some((tier_score, bitrate, raw_url.to_string()));
+                }
+            } else if mime.starts_with("audio/") {
+                let is_aac = mime.contains("audio/mp4") || mime.contains("mp4a");
+                let tier_score = if is_aac { 20_000 } else { 10_000 };
+                if best_audio
+                    .as_ref()
+                    .is_none_or(|(s, br, _)| (tier_score, bitrate) > (*s, *br))
+                {
+                    best_audio = Some((tier_score, bitrate, raw_url.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut best_muxed: Option<(i32, u64, String)> = None;
+    if let Some(formats) = val.pointer("/streamingData/formats").and_then(Value::as_array) {
+        for fmt in formats {
+            let Some(raw_url) = fmt.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_ssrf_url(raw_url, policy).is_err() {
+                continue;
+            }
+            let mime = fmt
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let is_mp4 = mime.contains("video/mp4");
+            let score = if is_mp4 && height <= 720 {
+                20_000 + height as i32 * 10
+            } else if height <= 720 {
+                10_000 + height as i32 * 10
+            } else {
+                5_000
+            };
+            if best_muxed
+                .as_ref()
+                .is_none_or(|(s, br, _)| (score, bitrate) > (*s, *br))
+            {
+                best_muxed = Some((score, bitrate, raw_url.to_string()));
+            }
+        }
+    }
+
+    let hls_fallback = if best_video.is_none() && best_audio.is_none() && best_muxed.is_none() {
+        val.pointer("/streamingData/hlsManifestUrl")
+            .and_then(Value::as_str)
+            .filter(|u| validate_ssrf_url(u, policy).is_ok())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
+    Ok(ResolvedYouTubeStreams {
+        video_url: best_video.map(|(_, _, u)| u),
+        audio_url: best_audio.map(|(_, _, u)| u),
+        muxed_url: best_muxed.map(|(_, _, u)| u).or(hls_fallback),
+        duration_secs,
+        title,
+        user_agent: Some(user_agent.to_string()),
+    })
+}
+
+async fn resolve_with_yt_dlp(
+    video_id: &str,
+    policy: SsrfPolicy,
+) -> Result<ResolvedYouTubeStreams, String> {
+    let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.env_clear();
+    for key in ["PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.args([
+        "-J",
+        "--no-playlist",
+        "--no-warnings",
+        "-f",
+        "bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio[acodec^=mp4a]/best[ext=mp4][height<=720]/best",
+        &watch_url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp timed out after 12s".to_string())?
+        .map_err(|e| format!("yt-dlp spawn failed: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr.trim().chars().take(160).collect();
+        return Err(format!("exit {}: {snippet}", output.status));
+    }
+    if output.stdout.len() > MAX_INNERTUBE_JSON_BYTES {
+        return Err("yt-dlp JSON output exceeded byte cap".into());
+    }
+    let val: Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("yt-dlp JSON decode: {e}"))?;
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s.trim(), 160))
+        .filter(|s| !s.is_empty());
+    let duration_secs = val
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round().max(0.0) as u64)));
+
+    let mut video_url = None;
+    let mut audio_url = None;
+    let mut muxed_url = None;
+    if let Some(req_fmts) = val.get("requested_formats").and_then(Value::as_array) {
+        for fmt in req_fmts {
+            let Some(u) = fmt.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_ssrf_url(u, policy).is_err() {
+                continue;
+            }
+            let vcodec = fmt.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+            let acodec = fmt.get("acodec").and_then(Value::as_str).unwrap_or("none");
+            if vcodec != "none" && video_url.is_none() {
+                video_url = Some(u.to_string());
+            } else if acodec != "none" && audio_url.is_none() {
+                audio_url = Some(u.to_string());
+            }
+        }
+    }
+    if video_url.is_none() && audio_url.is_none()
+        && let Some(u) = val.get("url").and_then(Value::as_str)
+        && validate_ssrf_url(u, policy).is_ok()
+    {
+        muxed_url = Some(u.to_string());
+    }
+
+    Ok(ResolvedYouTubeStreams {
+        video_url,
+        audio_url,
+        muxed_url,
+        duration_secs,
+        title,
+        user_agent: Some("Mozilla/5.0".to_string()),
+    })
+}
+
+/// Persisted YouTube Lounge screen registration state (`<state_dir>/youtube-lounge.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YouTubeLoungeScreenCredentials {
+    pub screen_id: String,
+    pub lounge_token: String,
+    pub pairing_code: Option<String>,
+    pub expiration_unix_ms: Option<u64>,
+}
+
+/// Active BrowserChannel session state for YouTube Lounge long-polling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YouTubeLoungeBindSession {
+    pub sid: String,
+    pub gsessionid: String,
+    pub next_aid: i64,
+    pub rid: u64,
+}
+
+/// Decoded remote-control command arriving from a paired mobile YouTube app over Lounge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YouTubeLoungeCommand {
+    SessionInit { sid: String },
+    GSessionId { gsessionid: String },
+    SetPlaylist {
+        video_id: String,
+        current_time_secs: u64,
+        list_id: Option<String>,
+    },
+    Play,
+    Pause,
+    SeekTo { position_secs: u64 },
+    StopVideo,
+    Next,
+    Previous,
+    GetNowPlaying,
+    Noop,
+}
+
+fn is_valid_lounge_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Parse YouTube BrowserChannel chunked frames (`<len>\n<json>` or standalone JSON arrays)
+/// into `(next_aid, decoded_commands)`.
+pub fn parse_lounge_payload(raw: &str) -> (i64, Vec<YouTubeLoungeCommand>) {
+    let mut cmds = Vec::new();
+    let mut next_aid = 0i64;
+    let mut idx = 0usize;
+    let bytes = raw.as_bytes();
+
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        if bytes[idx] == b'[' {
+            let remaining = &raw[idx..];
+            let mut de = serde_json::Deserializer::from_str(remaining).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next() {
+                next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
+                let consumed = de.byte_offset();
+                if consumed == 0 {
+                    break;
+                }
+                idx += consumed;
+                continue;
+            }
+        }
+        if bytes[idx].is_ascii_digit() {
+            if let Some(nl_rel) = raw[idx..].find('\n') {
+                let len_str = raw[idx..idx + nl_rel].trim();
+                let payload_start = idx + nl_rel + 1;
+                if let Ok(frame_len) = len_str.parse::<usize>()
+                    && frame_len > 0
+                    && frame_len <= MAX_YOUTUBE_JSON_BYTES
+                {
+                    // YouTube BrowserChannel byte/char framing: try byte length slice, falling back to full remaining JSON parse.
+                    let slice = raw
+                        .get(payload_start..payload_start.saturating_add(frame_len))
+                        .unwrap_or(&raw[payload_start..]);
+                    if let Ok(val) = serde_json::from_str::<Value>(slice.trim()) {
+                        next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
+                        idx = payload_start.saturating_add(frame_len).min(raw.len());
+                        continue;
+                    }
+                    let mut de = serde_json::Deserializer::from_str(&raw[payload_start..])
+                        .into_iter::<Value>();
+                    if let Some(Ok(val)) = de.next() {
+                        next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
+                        idx = payload_start + de.byte_offset().max(1);
+                        continue;
+                    }
+                }
+                idx = payload_start;
+                continue;
+            }
+        }
+        if let Some(nl_rel) = raw[idx..].find('\n') {
+            idx += nl_rel + 1;
+        } else {
+            break;
+        }
+    }
+
+    (next_aid, cmds)
+}
+
+fn collect_lounge_array(
+    val: &Value,
+    mut max_aid: i64,
+    out: &mut Vec<YouTubeLoungeCommand>,
+) -> i64 {
+    let Some(outer) = val.as_array() else {
+        return max_aid;
+    };
+    for entry in outer {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() < 2 {
+            continue;
+        }
+        if let Some(aid) = pair[0].as_i64() {
+            max_aid = max_aid.max(aid);
+        }
+        if let Some(cmd_arr) = pair[1].as_array()
+            && let Some(cmd) = parse_lounge_command_array(cmd_arr)
+        {
+            out.push(cmd);
+        }
+    }
+    max_aid
+}
+
+fn parse_lounge_command_array(cmd_arr: &[Value]) -> Option<YouTubeLoungeCommand> {
+    let name = cmd_arr.first()?.as_str()?.trim();
+    let payload = cmd_arr.get(1);
+    match name {
+        "c" => payload
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_lounge_token(s))
+            .map(|s| YouTubeLoungeCommand::SessionInit {
+                sid: s.to_string(),
+            }),
+        "S" => payload
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_lounge_token(s))
+            .map(|s| YouTubeLoungeCommand::GSessionId {
+                gsessionid: s.to_string(),
+            }),
+        "setPlaylist" | "setVideo" => {
+            let obj = payload?.as_object()?;
+            let vid = obj
+                .get("videoId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| is_valid_youtube_video_id(v))?
+                .to_string();
+            let current_time_secs = obj
+                .get("currentTime")
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+                .map(|t| t.max(0.0).floor() as u64)
+                .unwrap_or(0);
+            let list_id = obj
+                .get("listId")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_text(s.trim(), 64))
+                .filter(|s| !s.is_empty());
+            Some(YouTubeLoungeCommand::SetPlaylist {
+                video_id: vid,
+                current_time_secs,
+                list_id,
+            })
+        }
+        "play" => Some(YouTubeLoungeCommand::Play),
+        "pause" => Some(YouTubeLoungeCommand::Pause),
+        "seekTo" => {
+            let pos = payload
+                .and_then(|p| p.get("newTime").or_else(|| p.get("position")))
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+                .map(|t| t.max(0.0).floor() as u64)
+                .unwrap_or(0);
+            Some(YouTubeLoungeCommand::SeekTo { position_secs: pos })
+        }
+        "stopVideo" => Some(YouTubeLoungeCommand::StopVideo),
+        "next" => Some(YouTubeLoungeCommand::Next),
+        "previous" => Some(YouTubeLoungeCommand::Previous),
+        "getNowPlaying" => Some(YouTubeLoungeCommand::GetNowPlaying),
+        "noop" => Some(YouTubeLoungeCommand::Noop),
+        _ => None,
     }
 }
 
@@ -1715,16 +2959,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wpe_tv_play_fails_truthfully_when_viewer_helper_offline() {
+    async fn native_gstreamer_play_fails_truthfully_when_player_offline() {
         let yt = YouTubeService::with_fixture();
         assert!(yt.viewer_ready());
+        assert_eq!(yt.viewer_backend(), YouTubeViewerBackend::NativeGStreamer);
         yt.set_viewer_ready(false);
         let err = yt
             .play(None, Some("lullaby"))
             .await
-            .expect_err("offline WpeTv viewer helper must reject youtube.play");
+            .expect_err("offline NativeGStreamer player must reject youtube.play");
         assert!(
-            err.contains("quack-web") && err.contains("offline"),
+            err.contains("offline"),
             "unexpected error message: {err}"
         );
         assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
@@ -1734,5 +2979,229 @@ mod tests {
         let ok = yt.play(None, Some("lullaby")).await.unwrap();
         assert_eq!(ok.status, YouTubeStatus::Playing);
         assert_eq!(yt.launch_revision(), 1);
+    }
+
+    #[test]
+    fn viewer_backend_parses_legacy_wpe_tv_toml_alias_as_native_gstreamer() {
+        let parsed: YouTubeViewerBackend = serde_json::from_str("\"wpe_tv\"").unwrap();
+        assert_eq!(parsed, YouTubeViewerBackend::NativeGStreamer);
+        assert_eq!(parsed.as_str(), "native_gstreamer");
+        assert_eq!(YouTubeViewerBackend::WpeTv, YouTubeViewerBackend::NativeGStreamer);
+        for backend in [
+            YouTubeViewerBackend::NativeGStreamer,
+            YouTubeViewerBackend::CatTube,
+            YouTubeViewerBackend::MpvYtDlp,
+        ] {
+            let encoded = serde_json::to_string(&backend).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", backend.as_str()));
+            let decoded: YouTubeViewerBackend = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, backend);
+        }
+    }
+
+    #[test]
+    fn innertube_parser_supports_grid_compact_and_lockup_renderers() {
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "gridVideoRenderer": {
+                        "videoId": "gridVid1234",
+                        "title": { "simpleText": "Grid Ducks" },
+                        "shortBylineText": { "runs": [{ "text": "Pond Grid" }] },
+                        "lengthText": { "simpleText": "2:05" }
+                    }
+                },
+                {
+                    "compactVideoRenderer": {
+                        "videoId": "compVid1234",
+                        "title": { "runs": [{ "text": "Compact Duck" }] },
+                        "longBylineText": { "runs": [{ "text": "Small Stream" }] },
+                        "thumbnailOverlays": [{
+                            "thumbnailOverlayTimeStatusRenderer": {
+                                "text": { "simpleText": "4:12" }
+                            }
+                        }]
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentId": "lockVid1234",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Lockup Lullaby" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [{
+                                            "metadataParts": [{ "text": { "content": "Calm Pond" } }]
+                                        }]
+                                    }
+                                }
+                            }
+                        },
+                        "contentImage": {
+                            "thumbnailViewModel": {
+                                "image": {
+                                    "sources": [{ "url": "https://i.ytimg.com/vi/lockVid1234/hqdefault.jpg", "width": 480 }]
+                                },
+                                "overlays": [{
+                                    "thumbnailOverlayBadgeViewModel": {
+                                        "thumbnailBadges": [{
+                                            "thumbnailBadgeViewModel": { "text": "7:30" }
+                                        }]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        collect_innertube_videos_depth(&payload, 10, 0, &mut seen, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].video_id, "gridVid1234");
+        assert_eq!(out[0].duration_secs, 125);
+        assert_eq!(out[1].video_id, "compVid1234");
+        assert_eq!(out[1].duration_secs, 252);
+        assert_eq!(out[2].video_id, "lockVid1234");
+        assert_eq!(out[2].title, "Lockup Lullaby");
+        assert_eq!(out[2].channel, "Calm Pond");
+        assert_eq!(out[2].duration_secs, 450);
+    }
+
+    #[tokio::test]
+    async fn resolve_media_streams_prefers_android_vr_falls_back_to_ios_and_prefers_720p_h264() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_json = if req.contains("\"ANDROID_VR\"") {
+                        serde_json::json!({
+                            "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in required" }
+                        })
+                    } else if req.contains("\"IOS\"") {
+                        serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "title": "Duck Symphony",
+                                "lengthSeconds": "245"
+                            },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 248,
+                                        "mimeType": "video/webm; codecs=\"vp9\"",
+                                        "height": 1080,
+                                        "fps": 30,
+                                        "bitrate": 2_500_000,
+                                        "url": "https://rr1.googlevideo.com/vp9-1080"
+                                    },
+                                    {
+                                        "itag": 136,
+                                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                        "height": 720,
+                                        "fps": 30,
+                                        "bitrate": 1_200_000,
+                                        "url": "https://rr1.googlevideo.com/h264-720p30"
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 128_000,
+                                        "url": "https://rr1.googlevideo.com/aac-128"
+                                    },
+                                    {
+                                        "itag": 999,
+                                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                        "height": 720,
+                                        "fps": 30,
+                                        "bitrate": 9_000_000,
+                                        "url": "https://metadata.google.internal/evil-ssrf"
+                                    }
+                                ],
+                                "formats": [
+                                    {
+                                        "itag": 18,
+                                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                                        "height": 360,
+                                        "bitrate": 400_000,
+                                        "url": "https://rr1.googlevideo.com/muxed-360"
+                                    }
+                                ]
+                            }
+                        })
+                    } else {
+                        serde_json::json!({ "playabilityStatus": { "status": "ERROR" } })
+                    };
+                    let bytes = serde_json::to_vec(&body_json).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(&base_url)
+            .unwrap();
+        let resolved = yt.resolve_media_streams("dQw4w9WgXcQ").await.unwrap();
+        assert_eq!(
+            resolved.video_url.as_deref(),
+            Some("https://rr1.googlevideo.com/h264-720p30")
+        );
+        assert_eq!(
+            resolved.audio_url.as_deref(),
+            Some("https://rr1.googlevideo.com/aac-128")
+        );
+        assert_eq!(
+            resolved.muxed_url.as_deref(),
+            Some("https://rr1.googlevideo.com/muxed-360")
+        );
+        assert_eq!(resolved.duration_secs, Some(245));
+        assert_eq!(resolved.title.as_deref(), Some("Duck Symphony"));
+        assert_eq!(resolved.user_agent.as_deref(), Some(YOUTUBE_IOS_UA));
+    }
+
+    #[test]
+    fn lounge_payload_parser_extracts_browserchannel_commands() {
+        let frame1 = "[[0,[\"c\",\"sid-abc123\",\"\",8]],[1,[\"S\",\"gsess-xyz\"]]]";
+        let frame2 = "[[2,[\"setPlaylist\",{\"videoId\":\"dQw4w9WgXcQ\",\"currentTime\":\"15.8\",\"listId\":\"PL123\"}]],[3,[\"seekTo\",{\"newTime\":42}]],[4,[\"pause\"]],[5,[\"play\"]],[6,[\"stopVideo\"]]]";
+        let payload = format!("{}\n{}{}\n{}", frame1.len(), frame1, frame2.len(), frame2);
+        let (aid, cmds) = parse_lounge_payload(&payload);
+        assert_eq!(aid, 6);
+        assert_eq!(
+            cmds,
+            vec![
+                YouTubeLoungeCommand::SessionInit {
+                    sid: "sid-abc123".into()
+                },
+                YouTubeLoungeCommand::GSessionId {
+                    gsessionid: "gsess-xyz".into()
+                },
+                YouTubeLoungeCommand::SetPlaylist {
+                    video_id: "dQw4w9WgXcQ".into(),
+                    current_time_secs: 15,
+                    list_id: Some("PL123".into()),
+                },
+                YouTubeLoungeCommand::SeekTo { position_secs: 42 },
+                YouTubeLoungeCommand::Pause,
+                YouTubeLoungeCommand::Play,
+                YouTubeLoungeCommand::StopVideo,
+            ]
+        );
     }
 }

@@ -1095,7 +1095,8 @@ export component AlarmLine inherits Rectangle {
 // its text (at most 512 px), as tall as its lines.
 export component ChatUser inherits Rectangle {
     in property <string> text;
-    property <length> max-text: 468px;
+    in property <bool> rtl: self.text.starts-with("\u{2067}");
+    property <length> max-text: min(520px, max(120px, root.width * 0.72));
     measure := Text {
         visible: false;
         text: root.text;
@@ -1119,31 +1120,42 @@ export component ChatUser inherits Rectangle {
             text: root.text;
             font-size: 24px;
             color: Theme.text;
+            horizontal-alignment: root.rtl ? right : left;
             wrap: word-wrap;
         }
     }
 }
 
-// What the character answered: plain text on the left (towards the character), a gold rule.
+// What the character answered: calm reading column with subtle card framing and a gold rule.
 export component ChatCharacter inherits Rectangle {
     in property <string> text;
-    height: body.preferred-height + 8px;
+    in property <bool> rtl: self.text.starts-with("\u{2067}");
+    property <length> max-text: min(680px, max(120px, root.width - 48px));
+    height: body.preferred-height + 24px;
     Rectangle {
-        x: 0;
-        y: 4px;
-        width: 3px;
-        height: parent.height - 8px;
-        border-radius: 1.5px;
-        background: Theme.accent.with-alpha(0.7);
-    }
-    body := Text {
-        x: 24px;
-        y: 4px;
-        width: parent.width - 96px;
-        text: root.text;
-        font-size: 24px;
-        color: Theme.text;
-        wrap: word-wrap;
+        x: root.rtl ? parent.width - self.width : 0px;
+        width: min(parent.width, root.max-text + 40px);
+        height: parent.height;
+        border-radius: 16px;
+        background: Theme.surface.with-alpha(0.72);
+        Rectangle {
+            x: root.rtl ? parent.width - 15px : 12px;
+            y: 12px;
+            width: 3px;
+            height: min(parent.height - 24px, body.preferred-height);
+            border-radius: 1.5px;
+            background: Theme.accent.with-alpha(0.75);
+        }
+        body := Text {
+            x: root.rtl ? 14px : 26px;
+            y: 12px;
+            width: parent.width - 40px;
+            text: root.text;
+            font-size: 24px;
+            color: Theme.text;
+            horizontal-alignment: root.rtl ? right : left;
+            wrap: word-wrap;
+        }
     }
 }
 

@@ -279,7 +279,7 @@ fn render_all<S: Screen>(w: &S) {
     w.set_clock("07:24");
     w.set_clock_face("flip");
 
-    // 5. 05-voice-listening.png (#000000, cyan wave centered at x=640, thin cyan-ring Stop)
+    // 5. 05-voice-listening.png (docked top voice bar Theme.surface #(16,17,22), cyan wave + status)
     w.set_character_visible(false);
     w.set_wave(&tapered_wave(55, 0.78));
     w.set_heard("");
@@ -288,13 +288,13 @@ fn render_all<S: Screen>(w: &S) {
     w.set_state("listening");
     let s5 = render_and_save(w, &out_dir, "05-voice-listening.png");
     let bg5 = pixel_at(&s5, 16, 16);
-    assert_eq!((bg5.r, bg5.g, bg5.b), (0, 0, 0));
+    assert_eq!((bg5.r, bg5.g, bg5.b), (16, 17, 22));
     assert!(
-        count_bright_pixels(&s5, 340, 140, 940, 320, 140) > 1500,
-        "Listening cyan sound waves must render visibly"
+        count_bright_pixels(&s5, 16, 8, 1260, 72, 140) > 250,
+        "Docked voice bar waveform and listening status must render visibly"
     );
 
-    // 6. 06-voice-hebrew-tool.png (#000000, Hebrew RTL utterance/reply + green-dot Undo pill)
+    // 6. 06-voice-hebrew-tool.png (docked top voice bar, Hebrew RTL preview + green-dot Undo pill)
     w.set_character_visible(false);
     w.set_wave(&tapered_wave(55, 0.85));
     w.set_heard(&wrap_rtl_isolate("כבה את האור במטבח"));
@@ -302,9 +302,12 @@ fn render_all<S: Screen>(w: &S) {
     w.set_voice_tool_pill("Kitchen light · Off", true, true);
     w.set_state("speaking");
     let s6 = render_and_save(w, &out_dir, "06-voice-hebrew-tool.png");
-    assert!(count_bright_pixels(&s6, 260, 300, 1020, 560, 140) > 2000);
+    assert!(
+        count_bright_pixels(&s6, 16, 4, 1260, 116, 140) > 800,
+        "Hebrew voice preview and tool pill must render inside docked top bar"
+    );
 
-    // 7. 07-voice-russian-creating.png (Cyrillic transcript and creating pill)
+    // 7. 07-voice-russian-creating.png (docked top voice bar, Cyrillic transcript and creating pill)
     w.set_wave(&tapered_wave(55, 0.82));
     w.set_heard("Покажи утку в пещере");
     w.set_answer("Хорошо, создаю утку в пещере…");
@@ -312,8 +315,11 @@ fn render_all<S: Screen>(w: &S) {
     w.set_state("speaking");
     let s7 = render_and_save(w, &out_dir, "07-voice-russian-creating.png");
     let bg7 = pixel_at(&s7, 4, 4);
-    assert_eq!((bg7.r, bg7.g, bg7.b), (0, 0, 0));
-    assert!(count_bright_pixels(&s7, 240, 300, 1040, 560, 140) > 2000);
+    assert_eq!((bg7.r, bg7.g, bg7.b), (16, 17, 22));
+    assert!(
+        count_bright_pixels(&s7, 16, 4, 1260, 116, 140) > 800,
+        "Cyrillic voice preview and creating pill must render inside docked top bar"
+    );
 
     // Return to home state before Sounds overlay tests.
     w.set_state("home");

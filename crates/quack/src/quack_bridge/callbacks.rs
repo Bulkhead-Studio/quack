@@ -439,12 +439,16 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_viewer_clicked(move || {
-                if c.runtime.ctx.youtube.viewer_backend() == YouTubeViewerBackend::WpeTv
-                    && crate::ui::webview::youtube_available()
-                {
-                    crate::ui::webview::request_open_youtube();
-                } else {
-                    c.set_wake_toast("YouTube TV unavailable. Check quack-web.", 4);
+                match c.runtime.ctx.youtube.playback_state().status {
+                    YouTubeStatus::Playing => {
+                        c.invoke_touch("youtube.control", json!({ "action": "pause" }));
+                    }
+                    YouTubeStatus::Paused => {
+                        c.invoke_touch("youtube.control", json!({ "action": "resume" }));
+                    }
+                    YouTubeStatus::Idle | YouTubeStatus::Browsing => {
+                        c.invoke_touch("app.open", json!({ "app": "youtube" }));
+                    }
                 }
             });
         }
@@ -473,7 +477,12 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_category_changed(move |category| {
-                let query = if category == "All" { "" } else { &category };
+                c.runtime.ctx.youtube.set_browse_category(category.clone());
+                let query = if category == "All" {
+                    "popular family music kids".to_string()
+                } else {
+                    category
+                };
                 c.invoke_touch("youtube.open", json!({ "query": query }));
             });
         }

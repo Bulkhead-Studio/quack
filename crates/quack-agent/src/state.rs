@@ -2548,12 +2548,119 @@ impl ActiveDecodedBuffer {
     }
 }
 
+/// Per-pack non-repeating shuffle rings for multi-photo and multi-take Sound Packs.
+#[derive(Debug, Default)]
+struct PackShuffleState {
+    known_images: usize,
+    known_takes: usize,
+    last_image: Option<usize>,
+    last_take: Option<usize>,
+    image_ring: Vec<usize>,
+    take_ring: Vec<usize>,
+}
+
+fn shuffle_indices(indices: &mut [usize]) {
+    if indices.len() <= 1 {
+        return;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seed = u128::from_le_bytes(*uuid::Uuid::new_v4().as_bytes());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut state = (seed as u64)
+        ^ ((seed >> 64) as u64)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if state == 0 {
+        state = 0xA076_1D64_78BD_642F;
+    }
+    for i in (1..indices.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        indices.swap(i, j);
+    }
+}
+
+fn sync_ring_len(ring: &mut Vec<usize>, known_count: &mut usize, count: usize) {
+    if count <= 1 {
+        ring.clear();
+        *known_count = count;
+        return;
+    }
+    if *known_count != count {
+        if *known_count > 0 && count > *known_count {
+            ring.retain(|&idx| idx < count);
+            let mut added: Vec<usize> = (*known_count..count)
+                .filter(|idx| !ring.contains(idx))
+                .collect();
+            shuffle_indices(&mut added);
+            ring.extend(added);
+        } else {
+            ring.clear();
+        }
+        *known_count = count;
+    } else {
+        ring.retain(|&idx| idx < count);
+    }
+}
+
+fn next_from_ring(
+    ring: &mut Vec<usize>,
+    known_count: &mut usize,
+    last: Option<usize>,
+    count: usize,
+) -> usize {
+    if count <= 1 {
+        ring.clear();
+        *known_count = count;
+        return 0;
+    }
+    sync_ring_len(ring, known_count, count);
+    if ring.is_empty() {
+        if last.is_none() {
+            // Keep canonical take/image 0 on the very first play of a fresh catalog so callers
+            // expecting primary take metadata on initial play (e.g. unlabeled default take 0)
+            // stay consistent, while queuing shuffled remaining indices for consecutive plays.
+            let mut rest: Vec<usize> = (1..count).collect();
+            shuffle_indices(&mut rest);
+            *ring = rest;
+            return 0;
+        }
+        *ring = (0..count).collect();
+        shuffle_indices(ring);
+        if let Some(prev) = last
+            && ring.last() == Some(&prev)
+            && ring.len() > 1
+        {
+            let last_pos = ring.len() - 1;
+            ring.swap(0, last_pos);
+        }
+    } else if let Some(prev) = last
+        && ring.last() == Some(&prev)
+    {
+        if let Some(alt_pos) = ring.iter().position(|&idx| idx != prev) {
+            let last_pos = ring.len() - 1;
+            ring.swap(alt_pos, last_pos);
+        } else {
+            // Only the previous index remained in the ring; start a fresh cycle excluding it.
+            *ring = (0..count).collect();
+            shuffle_indices(ring);
+            if ring.last() == Some(&prev) && ring.len() > 1 {
+                let last_pos = ring.len() - 1;
+                ring.swap(0, last_pos);
+            }
+        }
+    }
+    ring.pop().unwrap_or(0)
+}
+
 /// Local Sounds Pack catalog + playback state machine (100% silent metadata/decode tracking).
 pub struct SoundsCatalog {
     packs: Mutex<BTreeMap<String, SoundPackEntry>>,
     packs_revision: AtomicU64,
     active: Mutex<Option<ActiveSoundPresentation>>,
     decoded_ram: Mutex<ActiveDecodedBuffer>,
+    play_history: Mutex<std::collections::HashMap<String, PackShuffleState>>,
 }
 
 impl SoundsCatalog {
@@ -2564,6 +2671,7 @@ impl SoundsCatalog {
             packs_revision: AtomicU64::new(0),
             active: Mutex::new(None),
             decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
+            play_history: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -2643,6 +2751,7 @@ impl SoundsCatalog {
             packs_revision: AtomicU64::new(0),
             active: Mutex::new(None),
             decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
+            play_history: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -2761,6 +2870,87 @@ impl SoundsCatalog {
         self.find_pack_exact(subject, qualifier)
     }
 
+    fn select_indices_for_play(&self, pack: &SoundPackEntry) -> (usize, usize) {
+        let image_count = pack.images.len().max(1);
+        let take_count = pack.takes.len().max(1);
+        let mut history = self.play_history.lock().unwrap();
+        let state = history.entry(pack.id.clone()).or_default();
+        let take_idx = next_from_ring(
+            &mut state.take_ring,
+            &mut state.known_takes,
+            state.last_take,
+            take_count,
+        );
+        let paired_img = if pack.takes.len() > 1 {
+            pack.takes
+                .get(take_idx)
+                .and_then(|t| t.image_id.as_ref())
+                .and_then(|id| pack.images.iter().position(|img| &img.id == id))
+        } else {
+            None
+        };
+        let image_idx = match paired_img {
+            Some(idx) if image_count <= 1 || state.last_image != Some(idx) => {
+                sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
+                if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
+                    state.image_ring.remove(pos);
+                }
+                idx
+            }
+            _ => next_from_ring(
+                &mut state.image_ring,
+                &mut state.known_images,
+                state.last_image,
+                image_count,
+            ),
+        };
+        state.last_take = Some(take_idx);
+        state.last_image = Some(image_idx);
+        (image_idx, take_idx)
+    }
+
+    fn select_indices_for_different(
+        &self,
+        pack: &SoundPackEntry,
+        prev_image: usize,
+        prev_take: usize,
+    ) -> (usize, usize) {
+        let image_count = pack.images.len().max(1);
+        let take_count = pack.takes.len().max(1);
+        let mut history = self.play_history.lock().unwrap();
+        let state = history.entry(pack.id.clone()).or_default();
+        let next_take = next_from_ring(
+            &mut state.take_ring,
+            &mut state.known_takes,
+            Some(prev_take),
+            take_count,
+        );
+        let paired_img = pack
+            .takes
+            .get(next_take)
+            .and_then(|t| t.image_id.as_ref())
+            .and_then(|id| pack.images.iter().position(|img| &img.id == id));
+        let next_image = match paired_img {
+            Some(idx) if image_count <= 1 || idx != prev_image => {
+                sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
+                if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
+                    state.image_ring.remove(pos);
+                }
+                idx
+            }
+            _ if image_count > 1 => next_from_ring(
+                &mut state.image_ring,
+                &mut state.known_images,
+                Some(prev_image),
+                image_count,
+            ),
+            _ => 0,
+        };
+        state.last_take = Some(next_take);
+        state.last_image = Some(next_image);
+        (next_image, next_take)
+    }
+
     /// Play a specific local pack by canonical ID with frame-before-audio readiness and
     /// strict single-active-Pack RAM residency (drops any previous Pack's decoded buffers).
     ///
@@ -2774,12 +2964,13 @@ impl SoundsCatalog {
         parent_surface: &str,
         strict_disk: bool,
     ) -> Result<ActiveSoundPresentation, String> {
-        let visual_path_str = pack.visual_path_for_index(0).to_string();
+        let (image_idx, take_idx) = self.select_indices_for_play(&pack);
+        let visual_path_str = pack.visual_path_for_index(image_idx).to_string();
         let visual_path_obj = Path::new(&visual_path_str);
         let visual_disk = std::fs::read(visual_path_obj).ok();
 
         let take_audio_disk = pack
-            .take_audio_path(0)
+            .take_audio_path(take_idx)
             .and_then(|p| std::fs::read(p).ok().map(|b| (p.to_string(), b)))
             .or_else(|| {
                 visual_path_obj.parent().and_then(|dir| {
@@ -2818,7 +3009,7 @@ impl SoundsCatalog {
                 // In-memory unit-test stub (relative `packs/...` path when `strict_disk == false`).
                 let (ap, abytes) = ab.unwrap_or_else(|| {
                     (
-                        pack.take_audio_path(0).unwrap_or("").to_string(),
+                        pack.take_audio_path(take_idx).unwrap_or("").to_string(),
                         vec![0u8; 2048],
                     )
                 });
@@ -2835,11 +3026,11 @@ impl SoundsCatalog {
 
         let take_id = pack
             .takes
-            .first()
+            .get(take_idx)
             .map(|t| t.id.clone())
-            .unwrap_or_else(|| format!("{}-take-1", pack.id));
+            .unwrap_or_else(|| format!("{}-take-{}", pack.id, take_idx + 1));
         let title = pack.title_for_lang(lang);
-        let subtitle = pack.subtitle_for_take(0, lang);
+        let subtitle = pack.subtitle_for_take(take_idx, lang);
         let image_count = pack.images.len().max(1);
         let take_count = pack.takes.len().max(1);
         let parent = if parent_surface.trim().is_empty() {
@@ -2850,7 +3041,7 @@ impl SoundsCatalog {
 
         let (focal_x, focal_y, portrait_mode, variant_label) = pack
             .images
-            .first()
+            .get(image_idx)
             .map(|img| {
                 (
                     normalize_focal_coord(img.focal_x),
@@ -2874,14 +3065,14 @@ impl SoundsCatalog {
             subtitle,
             variant_label,
             take_id,
-            take_index: 0,
+            take_index: take_idx,
             take_count,
             audio_path,
             visual_path: visual_path_str,
             focal_x,
             focal_y,
             portrait_mode,
-            image_index: 0,
+            image_index: image_idx,
             image_count,
             parent_surface: parent,
             first_frame_ready: true,
@@ -2957,23 +3148,21 @@ impl SoundsCatalog {
         };
         let needs_create = force_new || pack.takes.len() <= 1;
         if pack.takes.len() > 1 && !force_new {
-            let prev_idx = pres.take_index;
-            let next_idx = (prev_idx + 1) % pack.takes.len();
-            debug_assert_ne!(next_idx, prev_idx);
-            pres.take_index = next_idx;
+            let prev_take = pres.take_index;
+            let prev_image = pres.image_index;
+            let (next_image, next_take) =
+                self.select_indices_for_different(pack, prev_image, prev_take);
+            debug_assert_ne!(next_take, prev_take);
+            pres.take_index = next_take;
             let take = &pack.takes[pres.take_index];
             pres.take_id = take.id.clone();
             pres.audio_path = take.path.clone();
             pres.subtitle = pack.subtitle_for_take(pres.take_index, lang);
-            // Pair with the take's explicit image_id if set, else rotate to the next distinct image.
-            if let Some(ref img_id) = take.image_id
-                && let Some(idx) = pack.images.iter().position(|img| &img.id == img_id)
-            {
-                pres.image_index = idx;
-                pres.visual_path = pack.images[idx].path.clone();
-            } else if pack.images.len() > 1 {
-                pres.image_index = (pres.image_index + 1) % pack.images.len();
-                pres.visual_path = pack.images[pres.image_index].path.clone();
+            pres.image_index = next_image;
+            if let Some(img) = pack.images.get(pres.image_index) {
+                pres.visual_path = img.path.clone();
+            } else {
+                pres.visual_path = pack.visual_path_for_index(pres.image_index).to_string();
             }
             pres.take_count = pack.takes.len().max(1);
             pres.image_count = pack.images.len().max(1);
@@ -3844,7 +4033,11 @@ mod tests {
         // play: takes the caller's presentation id.
         let p1 = sounds.play(1, "duck", None).unwrap();
         assert_eq!(p1.presentation_id, 1);
-        assert_eq!(p1.take_id, "duck-take-1");
+        assert!(
+            matches!(p1.take_id.as_str(), "duck-take-1" | "duck-mallard-call"),
+            "unexpected duck take {}",
+            p1.take_id
+        );
         assert!(p1.playing);
 
         // replay: same take, new presentation id (driver re-triggers WAV playback).
@@ -3867,10 +4060,10 @@ mod tests {
         let (p5, needs_create) = sounds.different(5).unwrap();
         assert!(!needs_create);
         assert_eq!(p5.presentation_id, 5);
-        assert_eq!(p5.take_id, "duck-mallard-call");
+        assert_ne!(p5.take_id, p1.take_id);
         let (p6, _) = sounds.different(6).unwrap();
         assert_eq!(p6.presentation_id, 6);
-        assert_eq!(p6.take_id, "duck-take-1");
+        assert_eq!(p6.take_id, p1.take_id);
 
         // Single-take pack: needs_create, and must NOT advance presentation_id (never silently replay same clip).
         let p7 = sounds.play(7, "jet", None).unwrap();
@@ -4075,12 +4268,12 @@ image_id = "duck-img-2"
         assert_eq!(p1.title, "ברווז");
         assert_eq!(p1.subtitle, "", "must NEVER expose raw take_id as subtitle");
         assert_eq!(p1.parent_surface, "sounds");
-        assert_eq!(p1.image_index, 0);
+        assert!(p1.image_index < 2);
 
         let (p2, needs_create) = cat.different_with_options(2, false, "he").unwrap();
         assert!(!needs_create);
-        assert_eq!(p2.take_id, "duck-take-2");
-        assert_eq!(p2.image_index, 1);
+        assert_ne!(p2.take_id, p1.take_id);
+        assert_ne!(p2.image_index, p1.image_index);
         assert_ne!(p2.visual_path, p1.visual_path);
 
         let (was_playing, parent) = cat.close();
@@ -4857,5 +5050,129 @@ path = "take.wav"
         legacy.as_object_mut().unwrap().remove("locale_explicit");
         let parsed: DeviceSettings = serde_json::from_value(legacy).unwrap();
         assert!(!parsed.locale_explicit);
+    }
+
+    #[test]
+    fn cat_and_multivariation_packs_shuffle_without_immediate_repeats() {
+        use std::collections::BTreeSet;
+
+        let dir = tempdir().unwrap();
+        let pack_dir = dir.path().join("cat");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        for idx in 1..=3 {
+            std::fs::write(pack_dir.join(format!("visual-{idx}.jpg")), format!("img-{idx}")).unwrap();
+            std::fs::write(pack_dir.join(format!("take-{idx}.wav")), format!("wav-{idx}")).unwrap();
+        }
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+id = "cat"
+subject = "cat"
+title = "Cat"
+
+[titles]
+en = "Cat"
+he = "חתול"
+ru = "Кот"
+
+[[images]]
+id = "cat-img-1"
+path = "visual-1.jpg"
+
+[[images]]
+id = "cat-img-2"
+path = "visual-2.jpg"
+
+[[images]]
+id = "cat-img-3"
+path = "visual-3.jpg"
+
+[[takes]]
+id = "cat-take-1"
+path = "take-1.wav"
+
+[[takes]]
+id = "cat-take-2"
+path = "take-2.wav"
+
+[[takes]]
+id = "cat-take-3"
+path = "take-3.wav"
+"#,
+        )
+        .unwrap();
+
+        let entry = SoundPackEntry::from_pack_dir(&pack_dir).unwrap();
+        assert_eq!(entry.images.len(), 3);
+        assert_eq!(entry.takes.len(), 3);
+
+        let catalog = SoundsCatalog::empty();
+        catalog.register_pack(entry.clone());
+
+        // 3 consecutive `sounds.play` calls must visit all 3 photos & all 3 takes without repeats.
+        let mut first_cycle_imgs = BTreeSet::new();
+        let mut first_cycle_takes = BTreeSet::new();
+        let mut prev_img = None;
+        let mut prev_take = None;
+        for pid in 1..=6u64 {
+            let pres = catalog.play(pid, "cat", None).expect("cat plays");
+            assert_ne!(
+                Some(pres.image_index),
+                prev_img,
+                "photo index repeated back-to-back on play {pid}"
+            );
+            assert_ne!(
+                Some(pres.take_index),
+                prev_take,
+                "take index repeated back-to-back on play {pid}"
+            );
+            if pid <= 3 {
+                first_cycle_imgs.insert(pres.image_index);
+                first_cycle_takes.insert(pres.take_index);
+            }
+            prev_img = Some(pres.image_index);
+            prev_take = Some(pres.take_index);
+        }
+        // Full second cycle wraps cleanly without immediate repeats and still visits all 3
+        // photos & takes across plays 4..=6.
+        assert_eq!(first_cycle_imgs.len(), 3, "3 plays must visit all 3 cat photos");
+        assert_eq!(first_cycle_takes.len(), 3, "3 plays must visit all 3 cat takes");
+
+        // `different_with_options` after a fresh `play` must step cleanly across unseen variations.
+        let fresh = SoundsCatalog::empty();
+        fresh.register_pack(entry.clone());
+        let p1 = fresh
+            .play_pack_entry_with_options(10, entry.clone(), "en", "sounds", true)
+            .unwrap();
+        let (p2, needs_create_2) = fresh.different_with_options(11, false, "en").unwrap();
+        assert!(!needs_create_2);
+        assert_ne!(p2.take_index, p1.take_index);
+        assert_ne!(p2.image_index, p1.image_index);
+        let (p3, needs_create_3) = fresh.different_with_options(12, false, "en").unwrap();
+        assert!(!needs_create_3);
+        let seen_takes = BTreeSet::from([p1.take_index, p2.take_index, p3.take_index]);
+        let seen_imgs = BTreeSet::from([p1.image_index, p2.image_index, p3.image_index]);
+        assert_eq!(seen_takes.len(), 3, "play + 2 different calls must cover all 3 takes");
+        assert_eq!(seen_imgs.len(), 3, "play + 2 different calls must cover all 3 photos");
+
+        // Consecutive playback order varies randomly across independent sessions (not fixed 0->1->2).
+        let mut second_imgs = BTreeSet::new();
+        let mut second_takes = BTreeSet::new();
+        for trial in 0..24u64 {
+            let restarted = SoundsCatalog::empty();
+            let _first = restarted
+                .play_pack_entry_with_options(trial * 2 + 1, entry.clone(), "en", "clock", true)
+                .unwrap();
+            let second = restarted
+                .play_pack_entry_with_options(trial * 2 + 2, entry.clone(), "en", "clock", true)
+                .unwrap();
+            second_imgs.insert(second.image_index);
+            second_takes.insert(second.take_index);
+        }
+        assert!(
+            second_imgs.len() > 1 && second_takes.len() > 1,
+            "consecutive plays must shuffle unseen photo/take order instead of fixed cycling"
+        );
     }
 }

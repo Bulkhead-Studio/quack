@@ -39,13 +39,14 @@ use crate::tools::{QuackRuntime, QuackRuntimeConfig};
 pub use crate::voice_facade::ToolDefinition;
 
 /// Default Gemini Live native-audio model (`v1beta` `BidiGenerateContent`).
-pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-3.8-live";
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "models/gemini-4-live";
 
 /// Default fallback prebuilt voice name for Gemini Live sessions.
 ///
-/// Chosen via 0 dB EN/HE/RU evaluation across all 8 Gemini Live voices for a warm, calm,
-/// natural household cadence rather than high-pitched/cartoony `"Puck"`.
-pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Aoede";
+/// Chosen via 0 dB EN/HE/RU bake-off evaluation across candidate Gemini Live voices and
+/// models (`2026-12-03` extended + multi-turn eval) for top tool reliability, natural adult cadence,
+/// and zero non-speech hallucinations.
+pub const DEFAULT_GEMINI_LIVE_VOICE: &str = "Kore";
 
 /// Supported prebuilt voice names for Gemini Live native-audio sessions.
 pub const GEMINI_LIVE_VOICES: &[&str] = &[
@@ -184,8 +185,12 @@ pub struct VoiceConnectOptions {
     /// Uplink batch size in ms for [`VoiceSession::send_pcm16_16k`] (0 = no batching).
     pub uplink_batch_ms: u32,
     /// Gemini Live `generationConfig.thinkingConfig.thinkingBudget`. Defaults to `Some(0)` so
-    /// native-audio voice turns never stall on internal thinking; `None` omits `thinkingConfig`.
+    /// native-audio `gemini-2.5-*` voice turns never stall on internal thinking; `None` omits
+    /// `thinkingConfig`.
     pub thinking_budget: Option<u32>,
+    /// Gemini Live `generationConfig.thinkingConfig.thinkingLevel` (used on `gemini-4*` Live
+    /// models on `v1beta`, e.g. `Some("MINIMAL")`). `None` omits `thinkingLevel`.
+    pub thinking_level: Option<String>,
     /// Tuned server-side VAD (`realtimeInputConfig.automaticActivityDetection`) when
     /// `VoiceSessionConfig::manual_vad` is `false`. Defaults to `Some(VoiceVadConfig::balanced())`;
     /// `None` defers to server defaults.
@@ -198,6 +203,7 @@ impl Default for VoiceConnectOptions {
             resume_handle: None,
             uplink_batch_ms: DEFAULT_UPLINK_BATCH_MS,
             thinking_budget: Some(0),
+            thinking_level: None,
             vad: Some(VoiceVadConfig::balanced()),
         }
     }
@@ -218,6 +224,15 @@ impl VoiceConnectOptions {
     /// Override `generationConfig.thinkingConfig.thinkingBudget` (`None` omits `thinkingConfig`).
     pub fn with_thinking_budget(mut self, budget: Option<u32>) -> Self {
         self.thinking_budget = budget;
+        self
+    }
+
+    /// Override `generationConfig.thinkingConfig.thinkingLevel` for `gemini-4*` Live models.
+    pub fn with_thinking_level(mut self, level: Option<String>) -> Self {
+        self.thinking_level = level.and_then(|l| {
+            let trimmed = l.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
         self
     }
 
@@ -391,10 +406,42 @@ fn match_orphan_closing_control_token(rest: &str) -> Option<usize> {
     is_output_control_name(&rest[..end]).then_some(end + 1)
 }
 
+/// Returns `true` when `text` consists solely of a standalone unbracketed meta-ASR phrase
+/// (`no speech`, `empty audio`, `silence`, `inaudible`) with optional surrounding whitespace or
+/// punctuation. Normal sentences containing those words mid-sentence return `false`.
+pub fn is_standalone_meta_asr_phrase(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | ':' | ';' | '-' | '—' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '*')
+    });
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return false;
+    }
+    let normalized: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "no speech" | "nospeech" | "no_speech" | "no-speech" | "empty audio" | "silence" | "inaudible"
+    )
+}
+
+/// Returns `true` when `text` is a partial prefix of a standalone multi-word meta-ASR phrase
+/// (such as `"no"` before `" speech"` or `"empty"` before `" audio"` arrives in streaming chunks).
+pub fn is_meta_asr_partial_prefix(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "no" | "empty")
+}
+
 /// Strips leaked Gemini Live audio-control tokens (`<no speech>`, `<speech>`, `</speech>`,
-/// `<nospeech>`, `{pause}`, `[speech]`, `(silence)`, `<ctrl46>`, etc., case-insensitive) from
-/// a streaming `OutputTranscript` delta while preserving valid UTF-8 and normal word spacing.
+/// `<nospeech>`, `{pause}`, `[speech]`, `(silence)`, `<ctrl46>`, etc., case-insensitive) and
+/// standalone unbracketed meta-ASR phrases (`no speech`, `empty audio`, `silence`, `inaudible`)
+/// from a streaming `OutputTranscript` delta while preserving valid UTF-8 and normal word spacing.
 pub fn sanitize_output_transcript_delta(delta: &str) -> String {
+    if is_standalone_meta_asr_phrase(delta) {
+        return String::new();
+    }
     if !delta.contains(['<', '{', '[', '(']) {
         return delta.to_string();
     }
@@ -416,7 +463,7 @@ pub fn sanitize_output_transcript_delta(delta: &str) -> String {
         out.push(ch);
         idx += ch.len_utf8();
     }
-    if stripped_any && out.trim().is_empty() {
+    if (stripped_any && out.trim().is_empty()) || is_standalone_meta_asr_phrase(&out) {
         return String::new();
     }
     out
@@ -435,37 +482,56 @@ pub fn sanitize_live_output_caption(assembled: &str) -> String {
             }
         }
     }
+    if is_standalone_meta_asr_phrase(&out) {
+        return String::new();
+    }
     out
 }
 
 /// Strips leaked Gemini Live audio-control tokens (including split/trailing fragments and orphan
-/// closing boundary tokens like `speech>`) from an assembled final transcript and trims cleanly.
+/// closing boundary tokens like `speech>`) and standalone unbracketed meta-ASR phrases/lines
+/// from an assembled final transcript and trims cleanly.
 pub fn sanitize_transcript_text(text: &str) -> String {
     let cleaned = sanitize_live_output_caption(text);
-    if !cleaned.contains(['>', '}', ']']) {
-        return cleaned.trim().to_string();
-    }
-    let mut out = String::with_capacity(cleaned.len());
-    let mut idx = 0usize;
-    while idx < cleaned.len() {
-        let rest = &cleaned[idx..];
-        let at_boundary = out.is_empty()
-            || out
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | ':' | ';'));
-        if at_boundary && let Some(len) = match_orphan_closing_control_token(rest) {
-            idx += len;
-            if out.ends_with(' ') && cleaned[idx..].starts_with(' ') {
-                idx += 1;
+    let mut out = if !cleaned.contains(['>', '}', ']']) {
+        cleaned.trim().to_string()
+    } else {
+        let mut buf = String::with_capacity(cleaned.len());
+        let mut idx = 0usize;
+        while idx < cleaned.len() {
+            let rest = &cleaned[idx..];
+            let at_boundary = buf.is_empty()
+                || buf
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | ':' | ';'));
+            if at_boundary && let Some(len) = match_orphan_closing_control_token(rest) {
+                idx += len;
+                if buf.ends_with(' ') && cleaned[idx..].starts_with(' ') {
+                    idx += 1;
+                }
+                continue;
             }
-            continue;
+            let ch = rest.chars().next().unwrap();
+            buf.push(ch);
+            idx += ch.len_utf8();
         }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        idx += ch.len_utf8();
+        buf.trim().to_string()
+    };
+    if out.contains('\n') {
+        let filtered: Vec<&str> = out
+            .lines()
+            .filter(|line| {
+                let t = line.trim();
+                !t.is_empty() && !is_standalone_meta_asr_phrase(t)
+            })
+            .collect();
+        out = filtered.join("\n").trim().to_string();
     }
-    out.trim().to_string()
+    if is_standalone_meta_asr_phrase(&out) {
+        return String::new();
+    }
+    out
 }
 
 const MAX_VOICE_TOOL_CALL_IDS: usize = 512;
@@ -506,6 +572,17 @@ pub struct VoiceSessionConfig {
 #[async_trait]
 pub trait VoiceSession: Send + Sync {
     fn backend_name(&self) -> &'static str;
+    /// Whether this transport already absorbs Gemini Live's intermediate `turnComplete`
+    /// frame emitted right after a `toolCall` (so downstream callers must not absorb a
+    /// second `TurnComplete` once tools finish).
+    fn absorbs_tool_call_subturn_complete(&self) -> bool {
+        false
+    }
+    /// Returns and clears whether the transport stripped an incoming `outputTranscription` frame
+    /// that contained only meta-ASR tokens/phrases (e.g. `<no speech>` or `"No speech."`).
+    fn take_suppressed_meta_asr_output(&self) -> bool {
+        false
+    }
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String>;
     async fn commit_audio(&self) -> Result<(), String>;
     async fn send_text(&self, text: &str) -> Result<(), String>;
@@ -742,6 +819,7 @@ pub struct TungsteniteGeminiLiveSession {
     manual_vad: bool,
     suppress_tool_call_turn_complete: bool,
     pending_tool_turn_complete: AtomicBool,
+    pending_meta_asr_output: AtomicBool,
     connected: AtomicBool,
     uplink: std::sync::Mutex<PcmUplinkBatcher>,
 }
@@ -757,13 +835,21 @@ pub fn gemini_live_supports_thinking_budget(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("gemini-2.5")
 }
 
+/// Whether `model` accepts `generationConfig.thinkingConfig.thinkingLevel` on Gemini Live `v1beta`.
+///
+/// Empirically verified on `models/gemini-4-live` with `"MINIMAL"`. `gemini-3*` models reject
+/// `thinkingConfig` with WebSocket close `1007`, and `gemini-2.5*` uses `thinkingBudget`.
+pub fn gemini_live_supports_thinking_level(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("gemini-4")
+}
+
 /// Whether a Gemini Live model emits an intermediate `serverContent.turnComplete: true`
 /// immediately after emitting `toolCall` (before receiving `toolResponse` and generating
 /// its post-tool spoken reply).
 ///
-/// Empirically confirmed on `models/gemini-3.8-live` (2 `turnComplete` frames per tool turn:
-/// one for the tool-call sub-turn and one after the post-tool spoken reply), whereas
-/// `gemini-2.5-*` emits only a single `turnComplete` at the very end.
+/// Empirically confirmed on `models/gemini-3.8-live` and `models/gemini-4-live` (2 `turnComplete`
+/// frames per tool turn: one for the tool-call sub-turn and one after the post-tool spoken reply),
+/// whereas `gemini-2.5-*` emits only a single `turnComplete` at the very end.
 pub fn gemini_live_emits_tool_call_turn_complete(model: &str) -> bool {
     !gemini_live_supports_thinking_budget(model)
 }
@@ -837,6 +923,11 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
         && gemini_live_supports_thinking_budget(&cfg.model)
     {
         generation_config["thinkingConfig"] = json!({ "thinkingBudget": budget });
+    } else if let Some(ref level) = opts.thinking_level
+        && !level.trim().is_empty()
+        && gemini_live_supports_thinking_level(&cfg.model)
+    {
+        generation_config["thinkingConfig"] = json!({ "thinkingLevel": level.trim() });
     }
 
     let mut setup = json!({
@@ -1029,7 +1120,7 @@ impl TungsteniteGeminiLiveSession {
                 }
                 None => return Err("tungstenite closed before setupComplete (eof)".into()),
             };
-            let parsed = Self::parse_frame(&text)?;
+            let (parsed, _) = Self::parse_frame_with_meta(&text)?;
             let mut ready = false;
             for ev in parsed {
                 match ev {
@@ -1058,6 +1149,7 @@ impl TungsteniteGeminiLiveSession {
             manual_vad: cfg.manual_vad,
             suppress_tool_call_turn_complete: gemini_live_emits_tool_call_turn_complete(&cfg.model),
             pending_tool_turn_complete: AtomicBool::new(false),
+            pending_meta_asr_output: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
         })
@@ -1086,10 +1178,16 @@ impl TungsteniteGeminiLiveSession {
         self.send_text_frame(val.to_string()).await
     }
 
+    #[cfg(test)]
     fn parse_frame(text: &str) -> Result<Vec<VoiceEvent>, String> {
+        Self::parse_frame_with_meta(text).map(|(events, _)| events)
+    }
+
+    fn parse_frame_with_meta(text: &str) -> Result<(Vec<VoiceEvent>, bool), String> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| format!("gemini json parse: {e}"))?;
         let mut events = Vec::new();
+        let mut stripped_meta_asr_only = false;
         if v.get("setupComplete").is_some() {
             events.push(VoiceEvent::SessionReady);
         }
@@ -1131,6 +1229,8 @@ impl TungsteniteGeminiLiveSession {
                 let clean = sanitize_output_transcript_delta(t);
                 if !clean.is_empty() {
                     events.push(VoiceEvent::OutputTranscript(clean));
+                } else if !t.trim().is_empty() {
+                    stripped_meta_asr_only = true;
                 }
             }
             if let Some(t) = sc
@@ -1202,7 +1302,7 @@ impl TungsteniteGeminiLiveSession {
                 .and_then(parse_go_away_time_left_ms);
             events.push(VoiceEvent::GoAway { time_left_ms });
         }
-        Ok(events)
+        Ok((events, stripped_meta_asr_only))
     }
 }
 
@@ -1210,6 +1310,14 @@ impl TungsteniteGeminiLiveSession {
 impl VoiceSession for TungsteniteGeminiLiveSession {
     fn backend_name(&self) -> &'static str {
         "tungstenite-gemini-live"
+    }
+
+    fn absorbs_tool_call_subturn_complete(&self) -> bool {
+        self.suppress_tool_call_turn_complete
+    }
+
+    fn take_suppressed_meta_asr_output(&self) -> bool {
+        self.pending_meta_asr_output.swap(false, Ordering::AcqRel)
     }
 
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String> {
@@ -1307,7 +1415,10 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 .map_err(|_| "tungstenite next_event timed out".to_string())?;
             match frame {
                 Some(Ok(Message::Text(t))) => {
-                    let parsed = Self::parse_frame(&t)?;
+                    let (parsed, meta_asr_only) = Self::parse_frame_with_meta(&t)?;
+                    if meta_asr_only {
+                        self.pending_meta_asr_output.store(true, Ordering::Release);
+                    }
                     let mut q = self.queue.lock().await;
                     for e in parsed {
                         q.push_back(e);
@@ -1316,7 +1427,10 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 Some(Ok(Message::Binary(b))) => {
                     let t = String::from_utf8(b.to_vec())
                         .map_err(|e| format!("invalid utf8 binary ws frame: {e}"))?;
-                    let parsed = Self::parse_frame(&t)?;
+                    let (parsed, meta_asr_only) = Self::parse_frame_with_meta(&t)?;
+                    if meta_asr_only {
+                        self.pending_meta_asr_output.store(true, Ordering::Release);
+                    }
                     let mut q = self.queue.lock().await;
                     for e in parsed {
                         q.push_back(e);
@@ -2234,7 +2348,7 @@ mod tests {
         assert_eq!(fresh["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
         assert!(fresh.get("enableAffectiveDialog").is_none());
         assert!(fresh.get("proactivity").is_none());
-        assert_eq!(DEFAULT_GEMINI_LIVE_VOICE, "Aoede");
+        assert_eq!(DEFAULT_GEMINI_LIVE_VOICE, "Kore");
         assert_eq!(VoiceVadConfig::default(), VoiceVadConfig::balanced());
         assert_eq!(
             fresh["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
@@ -2310,6 +2424,34 @@ mod tests {
         assert!(gemini_live_supports_thinking_budget(
             "models/gemini-2.5-flash-native-audio-latest"
         ));
+    }
+
+    #[test]
+    fn gemini_4_live_supports_thinking_level_and_subturn_absorption() {
+        let model = "models/gemini-4-live";
+        assert!(!gemini_live_supports_thinking_budget(model));
+        assert!(gemini_live_supports_thinking_level(model));
+        assert!(gemini_live_emits_tool_call_turn_complete(model));
+
+        let cfg = VoiceSessionConfig {
+            model: model.to_string(),
+            system_instruction: "be brief".into(),
+            voice: "Aoede".into(),
+            tools: spike_tool_definitions(),
+            manual_vad: false,
+        };
+        let minimal = build_gemini_live_setup(
+            &cfg,
+            &VoiceConnectOptions::default().with_thinking_level(Some("MINIMAL".into())),
+        );
+        assert_eq!(
+            minimal["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "MINIMAL" })
+        );
+        assert!(minimal["generationConfig"]["thinkingConfig"].get("thinkingBudget").is_none());
+
+        let omitted = build_gemini_live_setup(&cfg, &VoiceConnectOptions::default());
+        assert!(omitted["generationConfig"].get("thinkingConfig").is_none());
     }
 
     #[test]
@@ -3267,6 +3409,57 @@ mod tests {
         assert_eq!(
             sanitize_transcript_text("That was a great speech."),
             "That was a great speech."
+        );
+
+        // Standalone unbracketed meta-ASR phrases strip cleanly without harming real sentences.
+        for leaked in [
+            "No speech",
+            "no speech.",
+            "  NO SPEECH! ",
+            "empty audio",
+            "Empty audio.",
+            "Silence.",
+            "inaudible",
+            "<no speech> No speech.",
+        ] {
+            assert_eq!(
+                sanitize_output_transcript_delta(leaked),
+                "",
+                "expected standalone meta-ASR delta {leaked:?} to strip"
+            );
+            assert_eq!(
+                sanitize_transcript_text(leaked),
+                "",
+                "expected standalone meta-ASR text {leaked:?} to strip"
+            );
+            assert!(is_standalone_meta_asr_phrase(
+                &sanitize_live_output_caption(leaked)
+            ) || sanitize_live_output_caption(leaked).is_empty());
+        }
+        for valid_sentence in [
+            "No speech is needed right now.",
+            "There was silence in the forest.",
+            "The microphone sounded inaudible earlier.",
+            "I cleared empty audio buffers.",
+            "Here's a cow!",
+        ] {
+            assert_eq!(sanitize_transcript_text(valid_sentence), valid_sentence);
+        }
+        assert_eq!(
+            sanitize_transcript_text("No speech.\nHere's a cow!"),
+            "Here's a cow!"
+        );
+
+        // Wire-level parse_frame strips unbracketed standalone meta-ASR phrases too.
+        let bare_meta = json!({
+            "serverContent": {
+                "outputTranscription": { "text": "No speech." }
+            }
+        });
+        assert!(
+            TungsteniteGeminiLiveSession::parse_frame(&bare_meta.to_string())
+                .unwrap()
+                .is_empty()
         );
 
         // Wire-level parse_frame strips control tokens and omits pure-token OutputTranscripts

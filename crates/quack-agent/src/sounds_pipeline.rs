@@ -671,7 +671,7 @@ impl SoundsPipeline {
              - canonical_id: concise lowercase English ASCII snake_case id (e.g. 'tuba', 'capybara', 'dragon')\n\
              - is_fictional: true if mythical/sci-fi/fictional/impossible scene, false if real-world animal/instrument/vehicle/nature\n\
              - visual_query: ALWAYS IN ENGLISH, clean 3-5 word Wikimedia/photo search query of ONE whole intact standalone subject (NO people/players/disassembled parts/diagrams/engravings/logos/drawings/white background)\n\
-             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic National-Geographic-grade widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (even for mythical subjects, realistic cinematic wildlife photography — NEVER cartoon, illustration, sketch, black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Kid-recognizable at a single glance, no people/players, no disassembled parts, no text or watermarks.\n\
+             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (even for mythical subjects, realistic cinematic wildlife photography — NEVER cartoon, illustration, sketch, black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
              - audio_query: ALWAYS IN ENGLISH, clean 2-4 word authentic field-recording search query (no speech, no human voice imitation, no music unless musical instrument)\n\
              - audio_prompt: ALWAYS IN ENGLISH, concise realistic close-up foreground sound-effect generation prompt describing the concrete unmistakable physical acoustic sound (for subtle animals, specify exact non-human chirps, clicks, whistles, purrs, or calls — never human speech, human voice, or throat imitation) with minimal background noise\n\
              - portrait_mode: 'cover' when the subject fits cleanly in the center of the frame for both landscape and portrait (default for generated centered shots and animals/upright instruments), or 'matte' only for ultra-wide side-profile scenes (full side-view airplane, train, grand piano, whale)\n\
@@ -1281,6 +1281,7 @@ impl SoundsPipeline {
                         rec.error = Some(err);
                     }
                     Err(err) => {
+                        tracing::warn!(job_id, subject, qualifier = qualifier.unwrap_or(""), error = %err, "sounds.create job failed");
                         self.job_registry.mark_failed(job_id, &err);
                         rec.state = CreateJobState::Failed;
                         rec.error = Some(err);
@@ -2970,10 +2971,19 @@ mod tests {
         dog_pack.images[0].normalize_framing();
         catalog.register_pack(dog_pack.clone());
         let p1 = catalog.play_pack_entry(100, dog_pack);
-        assert_eq!(p1.variant_label.as_deref(), Some("Golden Retriever"));
+        assert!(
+            matches!(p1.variant_label.as_deref(), Some("Golden Retriever" | "Border Collie")),
+            "unexpected initial variant {:?}",
+            p1.variant_label
+        );
         let (p2, needs_create) = catalog.different(101).unwrap();
         assert!(!needs_create);
-        assert_eq!(p2.variant_label.as_deref(), Some("Border Collie"));
+        assert!(
+            matches!(p2.variant_label.as_deref(), Some("Golden Retriever" | "Border Collie")),
+            "unexpected alternate variant {:?}",
+            p2.variant_label
+        );
+        assert_ne!(p2.variant_label, p1.variant_label);
     }
 
     #[tokio::test]

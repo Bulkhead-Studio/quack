@@ -750,6 +750,9 @@ impl QuackApplianceController {
                 ToolDone(CompletedToolCall),
                 AudioDrained,
                 PlaybackComplete,
+                OpeningGuardTimeout,
+                UplinkFailed(String),
+                UplinkClosed,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
                 InboxWake,
                 LocalBargeIn,
@@ -760,6 +763,8 @@ impl QuackApplianceController {
             let mut timer = ActiveTurnTimer::start(turn_id, presentation_id);
             timer.trace.trigger = Some("live".to_string());
             timer.trace.language_hint = wake_language_hint.clone();
+            let turn_lang_key =
+                effective_turn_language_key(&runtime, wake_language_hint.as_deref());
             let system_instruction =
                 runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint.as_deref());
             let tools = voice_tool_definitions(&runtime);
@@ -775,13 +780,17 @@ impl QuackApplianceController {
             // Strict speaker-isolation privacy fence: when personal voice recognition is enabled,
             // never resume a prior provider session or store a ResumeToken across speakers
             // (even if the memory tool was not invoked on the turn). In room-only household mode
-            // (`allows_shared_history() == true`), preserve ResumeToken cleanly across follow-ups.
+            // (`allows_shared_history() == true`), preserve ResumeToken cleanly across immediate
+            // in-language follow-ups within 45 s.
             let recognition_transport = !memory_request.allows_shared_history();
             let resume_handle = if recognition_transport {
                 runtime.ctx.clear_resume_token();
                 None
             } else {
-                runtime.ctx.sessions.resume_token()
+                runtime
+                    .ctx
+                    .sessions
+                    .resume_token_for_language(Some(&turn_lang_key))
             };
             timer.trace.resumed = resume_handle.is_some();
             let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
@@ -840,7 +849,10 @@ impl QuackApplianceController {
             let uplink_cancel_wake = Arc::clone(&wake_bg);
             let uplink_ready = Arc::clone(&setup_ready);
             let uplink_ready_notify = Arc::clone(&setup_ready_notify);
+            let (uplink_err_tx, uplink_err_rx) = tokio::sync::oneshot::channel::<String>();
+            let mut uplink_err_rx_opt = Some(uplink_err_rx);
             let uplink_task = tokio::spawn(async move {
+                let mut uplink_err_tx = Some(uplink_err_tx);
                 while !uplink_ready.load(Ordering::Acquire) {
                     if uplink_cancel.load(Ordering::Acquire) {
                         return;
@@ -860,9 +872,15 @@ impl QuackApplianceController {
                             Err(_) => break,
                         }
                     }
-                    if uplink_memory_blocked.load(Ordering::Acquire)
-                        || uplink_session.send_pcm16_16k(&chunk).await.is_err()
-                    {
+                    if uplink_memory_blocked.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(err) = uplink_session.send_pcm16_16k(&chunk).await {
+                        if !uplink_cancel.load(Ordering::Acquire)
+                            && let Some(tx) = uplink_err_tx.take()
+                        {
+                            let _ = tx.send(err);
+                        }
                         break;
                     }
                 }
@@ -922,6 +940,8 @@ impl QuackApplianceController {
             let mut saw_user_input_transcript = false;
             let mut spurious_pre_output_interrupt = false;
             let mut resume_unavailable = false;
+            let mut opening_guard = OpeningResponseAudioGuard::default();
+            let mut consecutive_zero_pcm_bytes = 0usize;
 
             let mark_setup_ready = || {
                 if !setup_ready.swap(true, Ordering::AcqRel) {
@@ -938,8 +958,10 @@ impl QuackApplianceController {
                 let turn_idle = !thinking_notified
                     && !speaking_notified
                     && audio_drain_rx.is_none()
-                    && in_flight_tools.is_empty();
+                    && in_flight_tools.is_empty()
+                    && opening_guard.buf.is_empty();
                 let has_pending_inbox = runtime.ctx.voice_inbox.pending_count() > 0;
+                let opening_flush_deadline = opening_guard.flush_deadline();
                 let action = if local_barge_in_bg.load(Ordering::Acquire) {
                     LoopAction::LocalBargeIn
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
@@ -950,9 +972,26 @@ impl QuackApplianceController {
                         biased;
                         _ = wake_bg.notified() => LoopAction::Cancelled,
                         _ = barge_in_wake_bg.notified() => LoopAction::LocalBargeIn,
+                        uplink_res = async {
+                            match uplink_err_rx_opt.as_mut() {
+                                Some(rx) => rx.await,
+                                None => std::future::pending().await,
+                            }
+                        }, if uplink_err_rx_opt.is_some() => {
+                            uplink_err_rx_opt = None;
+                            match uplink_res {
+                                Ok(err) => LoopAction::UplinkFailed(err),
+                                Err(_) => LoopAction::UplinkClosed,
+                            }
+                        }
                         Some(started) = tool_start_rx.recv() => LoopAction::ToolStarted(started),
                         Some(completed) = tool_res_rx.recv() => LoopAction::ToolDone(completed),
                         event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
+                        _ = async {
+                            if let Some(deadline) = opening_flush_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if opening_flush_deadline.is_some() => LoopAction::OpeningGuardTimeout,
                         _ = async {
                             if let Some(rx) = audio_drain_rx.as_mut() {
                                 let _ = rx.await;
@@ -987,10 +1026,75 @@ impl QuackApplianceController {
                 }
                 match action {
                     LoopAction::Cancelled => break,
+                    LoopAction::UplinkClosed => {}
+                    LoopAction::UplinkFailed(err) => {
+                        log::warn!(
+                            event = "quack_voice_uplink_error",
+                            turn_id = turn_id,
+                            error = err.as_str();
+                            "Gemini Live audio uplink failed; closing dead turn cleanly: {err}"
+                        );
+                        timer.trace.ws_close_code = extract_ws_close_code(&err);
+                        timer.trace.error_kind = Some(classify_voice_error(&err));
+                        outcome_ok = false;
+                        abort_playback = true;
+                        opening_guard.reset();
+                        abort_active_voice_playback(
+                            &mut audio_drain_task,
+                            &mut audio_drain_rx,
+                            &mut audio_feeder,
+                            &stream_bg,
+                        );
+                        break;
+                    }
+                    LoopAction::OpeningGuardTimeout => {
+                        let transport_meta = session.take_suppressed_meta_asr_output();
+                        if let Some(flushed) = opening_guard.flush_if_ready(transport_meta)
+                            && !suppress_post_tool_sound_audio
+                            && !suppress_post_tool_chime_audio
+                            && !suppress_post_tool_noise_output
+                        {
+                            provider_responded_in_turn = true;
+                            if tool_completed_in_turn {
+                                timer.trace.audio_chunks_post_tool =
+                                    timer.trace.audio_chunks_post_tool.saturating_add(1);
+                            } else {
+                                timer.trace.audio_chunks_pre_tool =
+                                    timer.trace.audio_chunks_pre_tool.saturating_add(1);
+                            }
+                            if let Some(handle) = audio_drain_task.take() {
+                                handle.abort();
+                            }
+                            let was_draining = audio_drain_rx.take().is_some();
+                            let was_waiting_for_tools = std::mem::take(&mut turn_complete_pending);
+                            if was_draining || was_waiting_for_tools {
+                                dialogue(DialogueUpdate::PlaybackSettled);
+                                next_input_complete = false;
+                                if let Some(stream) = stream_bg.lock().unwrap().take() {
+                                    stream.abort();
+                                }
+                                if let Some(id) = draining_sound.take() {
+                                    runtime.ctx.sounds.stop_audio_for_presentation(id);
+                                    ui_dirty.mark();
+                                }
+                            }
+                            push_voice_pcm_chunk(
+                                &player,
+                                &stream_bg,
+                                &mut audio_feeder,
+                                &core_tx,
+                                &mut speaking_notified,
+                                &mut timer,
+                                flushed,
+                            );
+                        }
+                    }
                     LoopAction::LocalBargeIn => {
                         if !local_barge_in_bg.swap(false, Ordering::AcqRel) {
                             continue;
                         }
+                        opening_guard.reset();
+                        consecutive_zero_pcm_bytes = 0;
                         if let Some(handle) = audio_drain_task.take() {
                             handle.abort();
                         }
@@ -1349,36 +1453,15 @@ impl QuackApplianceController {
                                         ));
                                     }
                                     for bytes in buffered_audio {
-                                        timer.mark_first_audio();
-                                        if !speaking_notified {
-                                            speaking_notified = true;
-                                            let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
-                                        }
-                                        if audio_feeder.is_none() {
-                                            let st =
-                                                Arc::new(player.open_voice_stream(StreamFormat {
-                                                    rate: 24_000,
-                                                    width: 2,
-                                                    channels: 1,
-                                                }));
-                                            *stream_bg.lock().unwrap() = Some(Arc::clone(&st));
-                                            let (tx, mut rx) =
-                                                tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-                                            let task = tokio::task::spawn_blocking(move || {
-                                                while let Some(chunk) = rx.blocking_recv() {
-                                                    if st.push(&chunk).is_err() {
-                                                        break;
-                                                    }
-                                                }
-                                            });
-                                            audio_feeder =
-                                                Some(VoiceAudioFeeder { tx: Some(tx), task });
-                                        }
-                                        if let Some(ref feeder) = audio_feeder
-                                            && let Some(ref tx) = feeder.tx
-                                        {
-                                            let _ = tx.send(bytes);
-                                        }
+                                        push_voice_pcm_chunk(
+                                            &player,
+                                            &stream_bg,
+                                            &mut audio_feeder,
+                                            &core_tx,
+                                            &mut speaking_notified,
+                                            &mut timer,
+                                            bytes,
+                                        );
                                     }
                                 }
                             } else {
@@ -1459,7 +1542,10 @@ impl QuackApplianceController {
                                 && !memory_socket_used
                                 && !memory_request.used_memory()
                             {
-                                runtime.ctx.sessions.set_resume_token(tok);
+                                runtime
+                                    .ctx
+                                    .sessions
+                                    .set_resume_token_with_language(tok, Some(&turn_lang_key));
                             }
                         }
                         Ok(Some(VoiceEvent::ResumeUnavailable)) => {
@@ -1468,7 +1554,11 @@ impl QuackApplianceController {
                             runtime.ctx.clear_resume_token();
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
-                            if !delta.trim().is_empty() {
+                            let spoken_langs = runtime.ctx.locale().spoken_languages;
+                            let delta_safe =
+                                quack_agent::sanitize_input_transcript(&delta, &spoken_langs)
+                                    .unwrap_or_default();
+                            if !delta_safe.trim().is_empty() {
                                 saw_user_input_transcript = true;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
                             }
@@ -1489,10 +1579,13 @@ impl QuackApplianceController {
                             mark_setup_ready();
                             append_live_caption(&mut heard, &delta);
 
-                            let spoken_langs = runtime.ctx.locale().spoken_languages;
                             let safe_heard =
                                 quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                     .unwrap_or_default();
+                            if !saw_user_input_transcript && !safe_heard.trim().is_empty() {
+                                saw_user_input_transcript = true;
+                                let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
+                            }
                             dialogue(DialogueUpdate::Heard(safe_heard));
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
@@ -1517,9 +1610,6 @@ impl QuackApplianceController {
                             }
                             mark_setup_ready();
                             if let Some(transcript) = transcript {
-                                if !transcript.trim().is_empty() {
-                                    saw_user_input_transcript = true;
-                                }
                                 heard.clear();
                                 append_live_caption(&mut heard, &transcript);
 
@@ -1527,6 +1617,9 @@ impl QuackApplianceController {
                                 let safe_heard =
                                     quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                         .unwrap_or_default();
+                                if !safe_heard.trim().is_empty() {
+                                    saw_user_input_transcript = true;
+                                }
                                 dialogue(DialogueUpdate::Heard(safe_heard));
                             }
                             finalized_input = true;
@@ -1556,6 +1649,7 @@ impl QuackApplianceController {
                                 || suppress_post_tool_chime_audio
                                 || suppress_post_tool_noise_output
                             {
+                                opening_guard.suppress_as_meta_asr();
                                 post_tool_output_suppressed = true;
                                 if suppress_post_tool_sound_audio {
                                     timer.trace.duplicate_leadin_suppressed = true;
@@ -1572,6 +1666,27 @@ impl QuackApplianceController {
                                 }
                                 continue;
                             }
+                            let delta = event.spoken_caption_delta().unwrap();
+                            let flushed_opening_pcm = opening_guard.on_output_transcript(
+                                delta,
+                                session.take_suppressed_meta_asr_output(),
+                            );
+                            if opening_guard.suppressed {
+                                if quack_agent::voice::sanitize_transcript_text(&answer).is_empty() {
+                                    answer.clear();
+                                    dialogue(DialogueUpdate::Answer(String::new()));
+                                }
+                                continue;
+                            }
+                            append_live_caption(&mut answer, delta);
+                            let safe_live =
+                                quack_agent::voice::sanitize_live_output_caption(&answer);
+                            if safe_live.trim().is_empty()
+                                || (!opening_guard.released
+                                    && quack_agent::voice::is_meta_asr_partial_prefix(&safe_live))
+                            {
+                                continue;
+                            }
                             provider_responded_in_turn = true;
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
@@ -1581,10 +1696,42 @@ impl QuackApplianceController {
                                 timer.mark_end_of_speech();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
-                            append_live_caption(&mut answer, event.spoken_caption_delta().unwrap());
-                            dialogue(DialogueUpdate::Answer(
-                                quack_agent::voice::sanitize_live_output_caption(&answer),
-                            ));
+                            dialogue(DialogueUpdate::Answer(safe_live));
+                            if let Some(flushed) = flushed_opening_pcm {
+                                if tool_completed_in_turn {
+                                    timer.trace.audio_chunks_post_tool =
+                                        timer.trace.audio_chunks_post_tool.saturating_add(1);
+                                } else {
+                                    timer.trace.audio_chunks_pre_tool =
+                                        timer.trace.audio_chunks_pre_tool.saturating_add(1);
+                                }
+                                if let Some(handle) = audio_drain_task.take() {
+                                    handle.abort();
+                                }
+                                let was_draining = audio_drain_rx.take().is_some();
+                                let was_waiting_for_tools =
+                                    std::mem::take(&mut turn_complete_pending);
+                                if was_draining || was_waiting_for_tools {
+                                    dialogue(DialogueUpdate::PlaybackSettled);
+                                    next_input_complete = false;
+                                    if let Some(stream) = stream_bg.lock().unwrap().take() {
+                                        stream.abort();
+                                    }
+                                    if let Some(id) = draining_sound.take() {
+                                        runtime.ctx.sounds.stop_audio_for_presentation(id);
+                                        ui_dirty.mark();
+                                    }
+                                }
+                                push_voice_pcm_chunk(
+                                    &player,
+                                    &stream_bg,
+                                    &mut audio_feeder,
+                                    &core_tx,
+                                    &mut speaking_notified,
+                                    &mut timer,
+                                    flushed,
+                                );
+                            }
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
                             if !finalized_input {
@@ -1604,6 +1751,7 @@ impl QuackApplianceController {
                                 || suppress_post_tool_chime_audio
                                 || suppress_post_tool_noise_output
                             {
+                                opening_guard.suppress_as_meta_asr();
                                 post_tool_output_suppressed = true;
                                 timer.trace.audio_chunks_post_tool =
                                     timer.trace.audio_chunks_post_tool.saturating_add(1);
@@ -1620,6 +1768,35 @@ impl QuackApplianceController {
                                 }
                                 continue;
                             }
+                            if !bytes.is_empty()
+                                && count_consecutive_zero_pcm_bytes(
+                                    &mut consecutive_zero_pcm_bytes,
+                                    &bytes,
+                                ) > PCM24K_ZERO_DROPOUT_BYTES
+                            {
+                                log::warn!(
+                                    event = "quack_voice_pcm24k_zero_dropout",
+                                    turn_id = turn_id,
+                                    consecutive_zero_bytes = consecutive_zero_pcm_bytes;
+                                    "Detected >1.5 s mid-turn digital-zero PCM24k dropout; aborting and recovering"
+                                );
+                                timer.trace.error_kind = Some("pcm24k_zero_dropout".to_string());
+                                outcome_ok = false;
+                                abort_playback = true;
+                                opening_guard.reset();
+                                abort_active_voice_playback(
+                                    &mut audio_drain_task,
+                                    &mut audio_drain_rx,
+                                    &mut audio_feeder,
+                                    &stream_bg,
+                                );
+                                break;
+                            }
+                            let Some(ready_bytes) = opening_guard
+                                .on_pcm(bytes, session.take_suppressed_meta_asr_output())
+                            else {
+                                continue;
+                            };
                             provider_responded_in_turn = true;
                             if tool_completed_in_turn {
                                 timer.trace.audio_chunks_post_tool =
@@ -1646,34 +1823,15 @@ impl QuackApplianceController {
                                     ui_dirty.mark();
                                 }
                             }
-                            timer.mark_first_audio();
-                            if !speaking_notified {
-                                speaking_notified = true;
-                                let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
-                            }
-                            if audio_feeder.is_none() {
-                                let st = Arc::new(player.open_voice_stream(StreamFormat {
-                                    rate: 24_000,
-                                    width: 2,
-                                    channels: 1,
-                                }));
-                                *stream_bg.lock().unwrap() = Some(Arc::clone(&st));
-                                let (tx, mut rx) =
-                                    tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-                                let task = tokio::task::spawn_blocking(move || {
-                                    while let Some(chunk) = rx.blocking_recv() {
-                                        if st.push(&chunk).is_err() {
-                                            break;
-                                        }
-                                    }
-                                });
-                                audio_feeder = Some(VoiceAudioFeeder { tx: Some(tx), task });
-                            }
-                            if let Some(ref feeder) = audio_feeder
-                                && let Some(ref tx) = feeder.tx
-                            {
-                                let _ = tx.send(bytes);
-                            }
+                            push_voice_pcm_chunk(
+                                &player,
+                                &stream_bg,
+                                &mut audio_feeder,
+                                &core_tx,
+                                &mut speaking_notified,
+                                &mut timer,
+                                ready_bytes,
+                            );
                         }
                         Ok(Some(VoiceEvent::ToolCall {
                             call_id,
@@ -2013,6 +2171,8 @@ impl QuackApplianceController {
                             pill_bridge.clear();
                             local_barge_in_suppress_output = false;
                             sound_boundary.store(0, Ordering::Release);
+                            opening_guard.reset();
+                            consecutive_zero_pcm_bytes = 0;
                             if let Some(id) = voice_sound.take() {
                                 runtime.ctx.sounds.stop_audio_for_presentation(id);
                             }
@@ -2053,12 +2213,15 @@ impl QuackApplianceController {
                             }
                             let awaiting_tool_reply = (!in_flight_tools.is_empty()
                                 || !pending_not_addressed_calls.is_empty()
-                                || (tool_completed_in_turn && !silent_tool_turn_complete_skipped))
+                                || (!session.absorbs_tool_call_subturn_complete()
+                                    && tool_completed_in_turn
+                                    && !silent_tool_turn_complete_skipped))
                                 && (memory_socket_used
                                     || (!speaking_notified
                                         && !post_tool_output_suppressed
                                         && answer.is_empty()
                                         && audio_feeder.is_none()
+                                        && opening_guard.buf.is_empty()
                                         && pending_sound.is_none()
                                         && draining_sound.is_none()));
                             if awaiting_tool_reply {
@@ -2066,12 +2229,36 @@ impl QuackApplianceController {
                                 // pending Sound Packs before in-flight tools finish and deliver
                                 // `toolResponse`, OR when a fast local tool (< 1 ms, e.g.
                                 // `clock_now`/`timer`) finished just before Gemini 3.x Live's
-                                // paired silent sub-turn `turnComplete` arrived.
+                                // paired silent sub-turn `turnComplete` arrived (unless the session
+                                // transport already absorbed the intermediate sub-turn `turnComplete`).
                                 silent_tool_turn_complete_skipped = true;
                                 timer.trace.premature_turn_complete_count =
                                     timer.trace.premature_turn_complete_count.saturating_add(1);
                                 continue;
                             }
+                            let transport_meta_suppressed = session.take_suppressed_meta_asr_output();
+                            if transport_meta_suppressed && !opening_guard.released {
+                                opening_guard.suppress_as_meta_asr();
+                            }
+                            if let Some(flushed) = opening_guard.flush_if_ready(transport_meta_suppressed)
+                                && !suppress_post_tool_sound_audio
+                                && !suppress_post_tool_chime_audio
+                                && !suppress_post_tool_noise_output
+                            {
+                                provider_responded_in_turn = true;
+                                push_voice_pcm_chunk(
+                                    &player,
+                                    &stream_bg,
+                                    &mut audio_feeder,
+                                    &core_tx,
+                                    &mut speaking_notified,
+                                    &mut timer,
+                                    flushed,
+                                );
+                            }
+                            let meta_asr_suppressed_turn = opening_guard.suppressed && !speaking_notified;
+                            opening_guard.reset();
+                            consecutive_zero_pcm_bytes = 0;
                             let turn_had_noise_misfire =
                                 std::mem::take(&mut suppress_post_tool_noise_output);
                             let turn_had_succeeded_domain_tool =
@@ -2129,7 +2316,8 @@ impl QuackApplianceController {
                             let turn_had_chime_ack =
                                 std::mem::take(&mut suppress_post_tool_chime_audio);
                             let turn_output_suppressed =
-                                std::mem::take(&mut post_tool_output_suppressed);
+                                std::mem::take(&mut post_tool_output_suppressed)
+                                    || meta_asr_suppressed_turn;
                             let turn_had_sound =
                                 pending_sound.is_some() || draining_sound.is_some();
                             if std::mem::take(&mut defer_end_until_reply) {
@@ -2353,6 +2541,7 @@ impl QuackApplianceController {
                 sound_boundary.store(0, Ordering::Release);
             }
             runtime.ctx.sessions.mark_closed();
+            uplink_task.abort();
             let _ = session.close().await;
 
             if cancel_bg.load(Ordering::Acquire) || abort_playback {
@@ -2626,13 +2815,208 @@ pub(super) async fn drain_voice_audio(
     }
 }
 
+const OPENING_AUDIO_GUARD_BYTES: usize = 24_000 * 2 * 280 / 1_000;
+const OPENING_AUDIO_GUARD_HOLD: Duration = Duration::from_millis(280);
+const PCM24K_ZERO_DROPOUT_BYTES: usize = 24_000 * 2 * 1_500 / 1_000;
+
+#[derive(Debug, Default)]
+struct OpeningResponseAudioGuard {
+    buf: Vec<u8>,
+    started_at: Option<tokio::time::Instant>,
+    raw_transcript: String,
+    released: bool,
+    suppressed: bool,
+}
+
+impl OpeningResponseAudioGuard {
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.started_at = None;
+        self.raw_transcript.clear();
+        self.released = false;
+        self.suppressed = false;
+    }
+
+    fn suppress_as_meta_asr(&mut self) {
+        self.buf.clear();
+        self.started_at = None;
+        self.suppressed = true;
+    }
+
+    fn on_output_transcript(
+        &mut self,
+        delta: &str,
+        transport_meta_asr_only: bool,
+    ) -> Option<Vec<u8>> {
+        if transport_meta_asr_only && !self.released && self.raw_transcript.trim().is_empty() {
+            self.suppress_as_meta_asr();
+            return None;
+        }
+        if delta.is_empty() || self.released {
+            return None;
+        }
+        append_live_caption(&mut self.raw_transcript, delta);
+        let cleaned = quack_agent::voice::sanitize_transcript_text(&self.raw_transcript);
+        if cleaned.is_empty() || quack_agent::voice::is_standalone_meta_asr_phrase(&cleaned) {
+            if !self.raw_transcript.trim().is_empty() {
+                self.suppress_as_meta_asr();
+            }
+            return None;
+        }
+        if quack_agent::voice::is_meta_asr_partial_prefix(&cleaned) {
+            return None;
+        }
+        // Genuine spoken words confirmed: un-suppress if an earlier empty token preceded text.
+        self.suppressed = false;
+        self.released = true;
+        self.started_at = None;
+        (!self.buf.is_empty()).then(|| std::mem::take(&mut self.buf))
+    }
+
+    fn on_pcm(&mut self, bytes: Vec<u8>, transport_meta_asr_only: bool) -> Option<Vec<u8>> {
+        if transport_meta_asr_only && !self.released && self.raw_transcript.trim().is_empty() {
+            self.suppress_as_meta_asr();
+            return None;
+        }
+        if self.suppressed {
+            return None;
+        }
+        if self.released {
+            return Some(bytes);
+        }
+        self.started_at.get_or_insert_with(tokio::time::Instant::now);
+        self.buf.extend_from_slice(&bytes);
+        if self.buf.len() > OPENING_AUDIO_GUARD_BYTES {
+            self.released = true;
+            self.started_at = None;
+            return Some(std::mem::take(&mut self.buf));
+        }
+        None
+    }
+
+    fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        if !self.released && !self.suppressed && !self.buf.is_empty() {
+            self.started_at.map(|t| t + OPENING_AUDIO_GUARD_HOLD)
+        } else {
+            None
+        }
+    }
+
+    fn flush_if_ready(&mut self, transport_meta_asr_only: bool) -> Option<Vec<u8>> {
+        if transport_meta_asr_only && !self.released && self.raw_transcript.trim().is_empty() {
+            self.suppress_as_meta_asr();
+            return None;
+        }
+        if self.suppressed || self.buf.is_empty() {
+            return None;
+        }
+        self.released = true;
+        self.started_at = None;
+        Some(std::mem::take(&mut self.buf))
+    }
+}
+
+fn count_consecutive_zero_pcm_bytes(counter: &mut usize, bytes: &[u8]) -> usize {
+    for pair in bytes.chunks_exact(2) {
+        if pair == [0, 0] {
+            *counter = counter.saturating_add(2);
+        } else {
+            *counter = 0;
+        }
+    }
+    *counter
+}
+
+fn effective_turn_language_key(
+    runtime: &QuackRuntime,
+    wake_language_hint: Option<&str>,
+) -> String {
+    if let Some(hint) = wake_language_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("hint:{}", hint.to_ascii_lowercase());
+    }
+    let spoken = runtime.ctx.locale().spoken_languages;
+    if spoken.is_empty() {
+        "default".to_string()
+    } else {
+        format!(
+            "spoken:{}",
+            spoken
+                .iter()
+                .map(|l| l.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+fn push_voice_pcm_chunk(
+    player: &audio::Player,
+    stream_bg: &Arc<std::sync::Mutex<Option<Arc<audio::Stream>>>>,
+    audio_feeder: &mut Option<VoiceAudioFeeder>,
+    core_tx: &std::sync::mpsc::Sender<CoreEvent>,
+    speaking_notified: &mut bool,
+    timer: &mut ActiveTurnTimer,
+    bytes: Vec<u8>,
+) {
+    timer.mark_first_audio();
+    if !*speaking_notified {
+        *speaking_notified = true;
+        let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
+    }
+    if audio_feeder.is_none() {
+        let st = Arc::new(player.open_voice_stream(StreamFormat {
+            rate: 24_000,
+            width: 2,
+            channels: 1,
+        }));
+        *stream_bg.lock().unwrap() = Some(Arc::clone(&st));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let task = tokio::task::spawn_blocking(move || {
+            while let Some(chunk) = rx.blocking_recv() {
+                if st.push(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        *audio_feeder = Some(VoiceAudioFeeder { tx: Some(tx), task });
+    }
+    if let Some(feeder) = audio_feeder.as_ref()
+        && let Some(ref tx) = feeder.tx
+    {
+        let _ = tx.send(bytes);
+    }
+}
+
 pub(super) fn resolve_live_voice(runtime: &QuackRuntime) -> String {
     let settings = runtime.ctx.settings.get();
+    let fallback = resolve_configured_assistant_voice(runtime);
+    let lead_id = settings.effective_lead_character_id();
+    if !settings.character_visible
+        || lead_id.trim().is_empty()
+        || settings.disabled_characters.contains(lead_id)
+    {
+        return fallback;
+    }
     runtime.ctx.characters.resolve_voice(
-        settings.effective_lead_character_id(),
+        lead_id,
         quack_agent::voice::GEMINI_LIVE_VOICES,
-        quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE,
+        &fallback,
     )
+}
+
+fn resolve_configured_assistant_voice(runtime: &QuackRuntime) -> String {
+    let saved_voice = crate::settings::Settings::in_dir(&runtime.ctx.data_dir)
+        .assistant()
+        .voice;
+    let trimmed = saved_voice.trim();
+    if !trimmed.is_empty()
+        && let Some(canonical) = quack_agent::voice::GEMINI_LIVE_VOICES
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(trimmed))
+    {
+        return (*canonical).to_string();
+    }
+    quack_agent::voice::DEFAULT_GEMINI_LIVE_VOICE.to_string()
 }
 
 pub(super) fn speech_pace_label(pace: f32) -> &'static str {
@@ -3478,37 +3862,71 @@ mod capture_tests {
         rt_cfg.characters_dir = Some(chars_dir);
         let rt = QuackRuntime::new(rt_cfg).unwrap();
 
-        // Character without `[voice]` falls back to calm default (`Aoede`, never cartoony `Puck`).
-        rt.ctx
-            .settings
-            .patch(quack_agent::state::SettingsPatch {
-                active_character_id: Some("plain".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(resolve_live_voice(&rt), "Aoede");
-        assert_ne!(resolve_live_voice(&rt), "Puck");
-
-        // Character with `[voice] prefer` resolves its matching Gemini Live voice (`Charon`).
+        // Hidden character (`character_visible == false`) MUST NOT pull hidden `"bramble"`/`Charon`:
+        // defaults cleanly to `Kore` (`DEFAULT_GEMINI_LIVE_VOICE`), or configured `[assistant] voice` when valid.
         rt.ctx
             .settings
             .patch(quack_agent::state::SettingsPatch {
                 active_character_id: Some("bramble".into()),
+                character_visible: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Kore");
+        assert_ne!(resolve_live_voice(&rt), "Charon");
+
+        let assistant_settings = crate::settings::Settings::in_dir(&rt.ctx.data_dir);
+        assistant_settings.save_assistant(&crate::ha::setup::Choice {
+            voice: "aoede".into(),
+            ..Default::default()
+        });
+        assert_eq!(resolve_live_voice(&rt), "Aoede");
+        assistant_settings.save_assistant(&crate::ha::setup::Choice::default());
+
+        // Visible character without `[voice]` falls back to calm default (`Kore`, never cartoony `Puck`).
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("plain".into()),
+                character_visible: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Kore");
+        assert_ne!(resolve_live_voice(&rt), "Puck");
+
+        // Visible character with `[voice] prefer` resolves its matching Gemini Live voice (`Charon`).
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                active_character_id: Some("bramble".into()),
+                character_visible: Some(true),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(resolve_live_voice(&rt), "Charon");
 
-        // Explicit `lead_character_id` takes precedence over `active_character_id`.
+        // Explicit `lead_character_id` takes precedence over `active_character_id` when visible.
         rt.ctx
             .settings
             .patch(quack_agent::state::SettingsPatch {
                 active_character_id: Some("plain".into()),
                 lead_character_id: Some("bramble".into()),
+                character_visible: Some(true),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(resolve_live_voice(&rt), "Charon");
+
+        // Disabling/hiding the lead character falls back to user preference / `Kore` rather than `Charon`.
+        rt.ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                disabled_characters: Some(["bramble".to_string()].into_iter().collect()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resolve_live_voice(&rt), "Kore");
     }
 
     #[test]
@@ -3526,6 +3944,10 @@ mod capture_tests {
         tx: tokio::sync::mpsc::UnboundedSender<Result<Option<VoiceEvent>, String>>,
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Result<Option<VoiceEvent>, String>>>,
         closed: AtomicBool,
+        absorbs_subturn: bool,
+        fail_send_pcm_err: std::sync::Mutex<Option<String>>,
+        pending_meta_asr_output: AtomicBool,
+        tool_response_count: std::sync::atomic::AtomicUsize,
     }
 
     #[cfg(feature = "qa")]
@@ -3536,7 +3958,24 @@ mod capture_tests {
                 tx,
                 rx: tokio::sync::Mutex::new(rx),
                 closed: AtomicBool::new(false),
+                absorbs_subturn: false,
+                fail_send_pcm_err: std::sync::Mutex::new(None),
+                pending_meta_asr_output: AtomicBool::new(false),
+                tool_response_count: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn with_absorbs_subturn_complete(mut self) -> Self {
+            self.absorbs_subturn = true;
+            self
+        }
+
+        fn fail_next_pcm_send(&self, err: &str) {
+            *self.fail_send_pcm_err.lock().unwrap() = Some(err.to_string());
+        }
+
+        fn mark_transport_meta_asr_only(&self) {
+            self.pending_meta_asr_output.store(true, Ordering::Release);
         }
 
         fn push_ok(&self, ev: VoiceEvent) {
@@ -3558,7 +3997,16 @@ mod capture_tests {
         fn backend_name(&self) -> &'static str {
             "scripted-result-qa"
         }
+        fn absorbs_tool_call_subturn_complete(&self) -> bool {
+            self.absorbs_subturn
+        }
+        fn take_suppressed_meta_asr_output(&self) -> bool {
+            self.pending_meta_asr_output.swap(false, Ordering::AcqRel)
+        }
         async fn send_pcm16_16k(&self, _pcm: &[u8]) -> Result<(), String> {
+            if let Some(err) = self.fail_send_pcm_err.lock().unwrap().take() {
+                return Err(err);
+            }
             Ok(())
         }
         async fn commit_audio(&self) -> Result<(), String> {
@@ -3573,6 +4021,7 @@ mod capture_tests {
             _name: &str,
             _response: Value,
         ) -> Result<(), String> {
+            self.tool_response_count.fetch_add(1, Ordering::Release);
             Ok(())
         }
         async fn interrupt(&self) -> Result<(), String> {
@@ -4301,5 +4750,331 @@ mod capture_tests {
             controller.runtime().ctx.sessions.resume_token().is_none(),
             "ResumeUnavailable must clear ResumeToken so next turn starts fresh"
         );
+    }
+
+    #[test]
+    fn opening_response_audio_guard_unit_buffers_suppresses_and_flushes() {
+        let mut g = OpeningResponseAudioGuard::default();
+        let small = vec![12u8; 4_800]; // 100 ms (< 280 ms)
+        assert!(g.on_pcm(small.clone(), false).is_none());
+        // Split meta-ASR `"No"` + `" speech"` must discard buffered PCM cleanly.
+        assert!(g.on_output_transcript("No", false).is_none());
+        assert!(!g.suppressed);
+        assert!(g.on_output_transcript(" speech", false).is_none());
+        assert!(g.suppressed);
+        assert!(g.buf.is_empty());
+        assert!(g.flush_if_ready(false).is_none());
+
+        // Also verify transport-level meta-ASR suppression (`transport_meta_asr_only = true`)
+        // discards buffered opening audio even when `OutputTranscript` was stripped before reaching
+        // the bridge.
+        g.reset();
+        assert!(g.on_pcm(small.clone(), false).is_none());
+        assert!(g.flush_if_ready(true).is_none());
+        assert!(g.suppressed);
+        assert!(g.buf.is_empty());
+
+        // Real spoken delta flushes < 280 ms buffered opening audio immediately.
+        g.reset();
+        assert!(g.on_pcm(small.clone(), false).is_none());
+        let flushed = g.on_output_transcript("Here is", false).unwrap();
+        assert_eq!(flushed.len(), small.len());
+        assert!(g.released);
+        // Subsequent audio chunks stream straight through.
+        let tail = vec![7u8; 960];
+        assert_eq!(g.on_pcm(tail.clone(), false).unwrap().len(), 960);
+
+        // Exceeding 280 ms without transcript releases buffered + current PCM.
+        g.reset();
+        assert!(g.on_pcm(small.clone(), false).is_none());
+        let more = vec![3u8; OPENING_AUDIO_GUARD_BYTES];
+        let released = g.on_pcm(more.clone(), false).unwrap();
+        assert_eq!(released.len(), small.len() + more.len());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn opening_audio_guard_suppresses_no_speech_leak_and_keeps_0db_tap_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let player = audio::Player::headless(48_000);
+        player.set_silent_tap(true, 48_000);
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        // Model emits <= 280 ms of audio along with unbracketed "No speech." caption.
+        let tone_pcm: Vec<u8> = (0..(24_000 * 180 / 1_000))
+            .flat_map(|i| ((((i as f32) * 0.1).sin() * 6_000.0) as i16).to_le_bytes())
+            .collect();
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::AudioPcm24k(tone_pcm.clone()));
+        session.push_ok(VoiceEvent::OutputTranscript("No speech.".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && controller.runtime().ctx.traces.snapshot(10).recent_turns.is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.finish_idle(&controller);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut saw_speaking = false;
+        while let Ok(ev) = core_rx.try_recv() {
+            if matches!(ev, CoreEvent::QuackVoiceSpeaking) {
+                saw_speaking = true;
+            }
+        }
+        assert!(
+            !saw_speaking,
+            "\"No speech.\" leak with <=280 ms audio must NOT enter QuackVoiceSpeaking"
+        );
+        let tap = player.tap_samples(48_000);
+        assert!(
+            tap.iter().all(|&s| s == 0),
+            "0 dB AudioTap must contain zero non-zero samples on suppressed \"No speech.\" leak"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn opening_audio_guard_suppresses_transport_stripped_meta_asr_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let player = audio::Player::headless(48_000);
+        player.set_silent_tap(true, 48_000);
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        let tone_pcm: Vec<u8> = (0..(24_000 * 180 / 1_000))
+            .flat_map(|i| ((((i as f32) * 0.1).sin() * 6_000.0) as i16).to_le_bytes())
+            .collect();
+        session.push_ok(VoiceEvent::SessionReady);
+        session.mark_transport_meta_asr_only();
+        session.push_ok(VoiceEvent::AudioPcm24k(tone_pcm));
+        session.push_ok(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && controller.runtime().ctx.traces.snapshot(10).recent_turns.is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.finish_idle(&controller);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut saw_speaking = false;
+        while let Ok(ev) = core_rx.try_recv() {
+            if matches!(ev, CoreEvent::QuackVoiceSpeaking) {
+                saw_speaking = true;
+            }
+        }
+        assert!(
+            !saw_speaking,
+            "transport-stripped meta-ASR leak with <=280 ms audio must NOT enter QuackVoiceSpeaking"
+        );
+        let tap = player.tap_samples(48_000);
+        assert!(
+            tap.iter().all(|&s| s == 0),
+            "0 dB AudioTap must contain zero non-zero samples on transport-stripped leak"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn noise_only_input_transcript_never_fires_user_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("<noise>".into()));
+        session.push_ok(VoiceEvent::InputTranscript(".".into()));
+        session.push_ok(VoiceEvent::InputTranscript("   ".into()));
+        controller.inject_qa_voice(session);
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.finish_idle(&controller);
+        std::thread::sleep(Duration::from_millis(60));
+
+        let mut user_activity_events = 0usize;
+        while let Ok(ev) = core_rx.try_recv() {
+            if matches!(ev, CoreEvent::QuackVoiceUserActivity) {
+                user_activity_events += 1;
+            }
+        }
+        assert_eq!(
+            user_activity_events, 0,
+            "noise-only InputTranscript deltas (<noise>, ., whitespace) must not unlock ListeningAudioGate"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn transport_absorbing_subturn_complete_does_not_absorb_final_turn_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        // Transport already absorbed Gemini's intermediate sub-turn TurnComplete.
+        let session = Arc::new(ScriptedResultVoiceSession::new().with_absorbs_subturn_complete());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "clock-1".into(),
+            name: "clock_now".into(),
+            arguments: serde_json::json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        // Wait until the local tool finished (`send_tool_response` called -> `in_flight_tools` empty,
+        // `tool_completed_in_turn == true`), THEN deliver Gemini's single real final TurnComplete!
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && session.tool_response_count.load(Ordering::Acquire) == 0
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+        // Allow bridge `LoopAction::ToolDone` to settle `in_flight_tools` before sending final TurnComplete.
+        std::thread::sleep(Duration::from_millis(30));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && controller.runtime().ctx.traces.snapshot(10).recent_turns.is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.snapshot(10).recent_turns;
+        handle.finish_idle(&controller);
+        std::thread::sleep(Duration::from_millis(40));
+
+        assert_eq!(
+            traces.len(),
+            1,
+            "final TurnComplete must rotate turn rather than being double-skipped by bridge"
+        );
+        assert_eq!(traces[0].premature_turn_complete_count, 0);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn uplink_send_failure_propagates_and_closes_live_turn_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.fail_next_pcm_send("tungstenite send: broken pipe");
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        let frame = audio::CaptureFrame {
+            level: audio::Level::of(&[500i16; 320]),
+            samples: vec![500i16; 320].into(),
+            index: 1,
+        };
+        handle.push_capture_frame(&frame, true);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) = core_rx.try_recv() {
+                done_ok = Some(ok);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            done_ok,
+            Some(false),
+            "uplink send failure must close dead session cleanly with QuackVoiceDone(ok=false)"
+        );
+        assert!(session.is_closed());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn midturn_pcm24k_digital_zero_dropout_aborts_with_trace_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::OutputTranscript("Counting...".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        // > 1.5 s (72_000 bytes) of consecutive 0i16 samples triggers dropout recovery.
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![
+            0u8;
+            PCM24K_ZERO_DROPOUT_BYTES + 400
+        ]));
+        controller.inject_qa_voice(session);
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut done_ok = None;
+        while Instant::now() < deadline {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) = core_rx.try_recv() {
+                done_ok = Some(ok);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(done_ok, Some(false));
+        let traces = controller.runtime().ctx.traces.snapshot(10).recent_turns;
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].error_kind.as_deref(), Some("pcm24k_zero_dropout"));
     }
 }
