@@ -1138,6 +1138,7 @@ fn validate_archive_rel_path(path: &Path, is_dir: bool) -> Result<String, String
         || state_rel == BACKUP_META_FILE
         || state_rel == "companion-sessions.json"
         || state_rel == crate::speaker_profiles::SPEAKER_PROFILES_FILE
+        || state_rel == crate::music::SPEAKER_MUSIC_PREFS_FILE
         || state_rel == crate::voice_memory::NOTEBOOK_FILE
         || state_rel == crate::voice_memory::CONSENT_FILE
     {
@@ -1584,7 +1585,12 @@ mod tests {
         fs::write(state.join("prompts/custom.md"), b"Be concise.").unwrap();
         fs::create_dir_all(state.join("packs/sounds/rain")).unwrap();
         fs::write(state.join("packs/sounds/rain/pack.toml"), b"id = \"rain\"\n").unwrap();
-        for file in ["speaker-profiles.json", "voice-notebook.json", "voice-learning-consent"] {
+        for file in [
+            "speaker-profiles.json",
+            "speaker-music-prefs.json",
+            "voice-notebook.json",
+            "voice-learning-consent",
+        ] {
             fs::write(state.join(file), b"sample").unwrap();
         }
         // Disposable files that must NEVER be archived.
@@ -1653,6 +1659,7 @@ mod tests {
         assert!(!dst_dir.path().join("backup-recovery.key").exists());
         for file in [
             "speaker-profiles.json",
+            "speaker-music-prefs.json",
             "voice-notebook.json",
             "voice-learning-consent",
         ] {
@@ -1887,6 +1894,12 @@ mod tests {
             0o600,
         )
         .unwrap();
+        write_file_atomic_durable(
+            &src.path().join(crate::music::SPEAKER_MUSIC_PREFS_FILE),
+            br#"[{"speaker_id":"spk-1","provider_id":"spotify"}]"#,
+            0o600,
+        )
+        .unwrap();
         write_file_atomic_durable(&src.path().join("voice-learning-consent"), b"enabled", 0o600)
             .unwrap();
 
@@ -1900,11 +1913,13 @@ mod tests {
         restore_encrypted_backup(dst.path(), &exported.bytes, &key, None).unwrap();
         assert!(dst.path().join("settings.json").exists());
         assert!(!dst.path().join(crate::speaker_profiles::SPEAKER_PROFILES_FILE).exists());
+        assert!(!dst.path().join(crate::music::SPEAKER_MUSIC_PREFS_FILE).exists());
         assert!(!dst.path().join(crate::voice_memory::NOTEBOOK_FILE).exists());
         assert!(!dst.path().join("voice-learning-consent").exists());
 
         for forbidden in [
             crate::speaker_profiles::SPEAKER_PROFILES_FILE,
+            crate::music::SPEAKER_MUSIC_PREFS_FILE,
             crate::voice_memory::NOTEBOOK_FILE,
             "voice-learning-consent",
         ] {

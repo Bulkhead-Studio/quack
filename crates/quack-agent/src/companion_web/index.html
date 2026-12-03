@@ -303,6 +303,29 @@
           <div id="auth-providers-list" class="stack-sm"></div>
         </div>
 
+        <div class="card" id="music-services-card">
+          <div class="card-head">
+            <h2>Music Services</h2>
+            <span id="music-default-pill" class="pill">none</span>
+          </div>
+          <div id="music-qr-panel" class="backup-section stack-sm hidden">
+            <div class="label-text" id="music-qr-title">Link Music Account</div>
+            <div class="code-box" id="music-qr-code"></div>
+            <p class="muted small m-0" id="music-qr-url"></p>
+          </div>
+          <div id="music-services-list" class="stack-sm"></div>
+          <div id="music-speaker-section" class="backup-section stack-sm mt-sm hidden">
+            <div class="label-text">Speaker Music Routing</div>
+            <div id="music-speaker-bindings" class="stack-sm"></div>
+            <div class="row wrap gap-xs">
+              <input id="speaker-pref-id" type="text" placeholder="Speaker ID (e.g. spk-alex)" maxlength="64">
+              <input id="speaker-pref-provider" type="text" placeholder="Provider (spotify/youtube_music)" maxlength="48">
+              <input id="speaker-pref-account" type="text" placeholder="Account (optional)" maxlength="64">
+              <button id="btn-speaker-pref-save" class="btn btn-secondary btn-sm" type="button">Bind</button>
+            </div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <h2>Music &amp; Wake Words</h2>

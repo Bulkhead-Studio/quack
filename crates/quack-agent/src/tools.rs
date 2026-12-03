@@ -4256,6 +4256,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "default_provider": c.music.default_provider_id(),
                         "default_account": c.music.default_account_name(),
                         "active_challenge": c.music.active_challenge(),
+                        "providers": c.music.list_providers(),
+                        "speaker_prefs": c.music.speaker_prefs().list(),
+                        "sleep_timer": c.ambient.state(),
                     }))
                 }
             },
@@ -4705,6 +4708,190 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "account": { "type": "string" }
             },
             "required": ["account"]
+        })));
+    }
+
+    // 39c. music.speaker_pref (owner-only CAM++ speaker -> preferred music provider/account binding)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.speaker_pref",
+            "Configure or list device-local speaker-to-music provider/account bindings (strictly isolated from VoiceMemory).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("set")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if action == "list" {
+                        return Ok(json!({
+                            "speaker_prefs": c.music.speaker_prefs().list(),
+                        }));
+                    }
+                    let speaker_id = args
+                        .get("speaker_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("music.speaker_pref requires speaker_id"))?;
+                    if action == "remove" || action == "clear" {
+                        let removed = c
+                            .music
+                            .speaker_prefs()
+                            .remove(speaker_id)
+                            .map_err(|e| tool_err(e.to_string()))?;
+                        return Ok(json!({
+                            "removed": removed,
+                            "speaker_prefs": c.music.speaker_prefs().list(),
+                        }));
+                    }
+                    let provider = args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let provider_id = if let Some(p) = provider {
+                        Some(
+                            c.music
+                                .find_provider(p)
+                                .map_err(|e| tool_err(e.to_string()))?
+                                .id()
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    let account = args
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let saved = c
+                        .music
+                        .speaker_prefs()
+                        .set(speaker_id, provider_id.as_deref(), account)
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    Ok(json!({
+                        "pref": saved,
+                        "speaker_prefs": c.music.speaker_prefs().list(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["set", "remove", "clear", "list"] },
+                "speaker_id": { "type": "string" },
+                "provider": { "type": "string" },
+                "account": { "type": "string" }
+            }
+        })));
+    }
+
+    // 39d. music.sleep_timer (quiet 30s log fade + silent stop for active music or ambient)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.sleep_timer",
+            "Attach, update, or cancel a silent 30s log-fade sleep timer for music playback.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let mins_raw = args
+                        .get("sleep_mins")
+                        .or_else(|| args.get("duration_mins"))
+                        .or_else(|| args.get("minutes"))
+                        .or_else(|| args.get("mins"))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        });
+                    let sleep_mins = mins_raw.filter(|&m| m > 0).map(|m| m.clamp(1, 720) as u32);
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    let state = c.ambient.set_sleep_timer(
+                        crate::ambient::SleepTarget::Music,
+                        sleep_mins,
+                        now_ms,
+                    );
+                    Ok(json!({
+                        "sleep_mins": sleep_mins,
+                        "sleep_timer": state,
+                        "quiet_ack": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "sleep_mins": { "type": "integer" },
+                "duration_mins": { "type": "integer" },
+                "minutes": { "type": "integer" }
+            }
+        })));
+    }
+
+    // 39e. music.transfer (SameHome-scoped room playback handoff via FamilyLink)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.transfer",
+            "Transfer current playing music to a linked SameHome Quack unit and stop local playback.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = args
+                        .get("target_room")
+                        .or_else(|| args.get("room"))
+                        .or_else(|| args.get("peer"))
+                        .or_else(|| args.get("target"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("music.transfer requires target_room or peer"))?;
+                    let np = c.music.now_playing();
+                    if !(np.playing || np.paused) || np.title.trim().is_empty() {
+                        return Err(tool_err("No active music track to transfer."));
+                    }
+                    let query = if np.artist.trim().is_empty() {
+                        np.title.clone()
+                    } else {
+                        format!("{} {}", np.title.trim(), np.artist.trim())
+                    };
+                    let payload = crate::family_link::MusicTransferPayload {
+                        query,
+                        provider: np.active_provider_id.clone(),
+                        title: Some(np.title.clone()),
+                        artist: (!np.artist.is_empty()).then_some(np.artist.clone()),
+                        position_ms: np.position_ms,
+                        source_unit_name: Some(c.family_link.unit_name()),
+                    };
+                    let peer = c
+                        .family_link
+                        .transfer_music_to_peer(target, &payload)
+                        .await
+                        .map_err(tool_err)?;
+                    let _ = c.music.stop_local();
+                    Ok(json!({
+                        "transferred": true,
+                        "target": peer,
+                        "title": np.title,
+                        "quiet_ack": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "target_room": { "type": "string" },
+                "room": { "type": "string" },
+                "peer": { "type": "string" }
+            }
         })));
     }
 
@@ -6232,6 +6419,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         share_photos: args.get("share_photos").and_then(Value::as_bool),
                         share_notes: args.get("share_notes").and_then(Value::as_bool),
                         sync_focus: args.get("sync_focus").and_then(Value::as_bool),
+                        sync_media: args.get("sync_media").and_then(Value::as_bool),
                     };
                     let peer = c.family_link.update_peer(peer_id, patch).map_err(tool_err)?;
                     Ok(json!({ "ok": true, "peer": peer }))
@@ -6245,7 +6433,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "share_events": { "type": "boolean", "description": "Share opted-in events." },
                 "share_photos": { "type": "boolean", "description": "Share opted-in photo albums." },
                 "share_notes": { "type": "boolean", "description": "Allow short family notes." },
-                "sync_focus": { "type": "boolean", "description": "Sync Focus mode (same_home only)." }
+                "sync_focus": { "type": "boolean", "description": "Sync Focus mode (same_home only)." },
+                "sync_media": { "type": "boolean", "description": "Allow music handoff transfers (same_home only)." }
             },
             "required": ["peer_id"]
         })));

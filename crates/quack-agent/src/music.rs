@@ -780,6 +780,125 @@ impl MusicAccountStore {
     }
 }
 
+/// Device-local `CAM++` speaker -> preferred music provider/account binding.
+/// Strictly isolated from `speaker-profiles.json` (`#[serde(deny_unknown_fields)]`) and from
+/// `VoiceMemory` private notebooks.
+pub const SPEAKER_MUSIC_PREFS_FILE: &str = "speaker-music-prefs.json";
+const MAX_SPEAKER_MUSIC_PREFS_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeakerMusicPref {
+    pub speaker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+/// Persistent `0600` device-local store of per-speaker music preferences.
+pub struct SpeakerMusicPrefStore {
+    path: Option<PathBuf>,
+    prefs: Mutex<Vec<SpeakerMusicPref>>,
+}
+
+impl SpeakerMusicPrefStore {
+    pub fn open(state_dir: &Path) -> Result<Self, MusicError> {
+        std::fs::create_dir_all(state_dir).map_err(|e| MusicError::Storage(e.to_string()))?;
+        let path = state_dir.join(SPEAKER_MUSIC_PREFS_FILE);
+        let prefs = match crate::backup::read_private_regular_file(
+            &path,
+            MAX_SPEAKER_MUSIC_PREFS_BYTES,
+        ) {
+            Ok(Some(bytes)) => serde_json::from_slice::<Vec<SpeakerMusicPref>>(&bytes)
+                .unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(MusicError::Storage(e.to_string())),
+        };
+        Ok(Self {
+            path: Some(path),
+            prefs: Mutex::new(prefs),
+        })
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            prefs: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn get(&self, speaker_id: &str) -> Option<SpeakerMusicPref> {
+        let needle = speaker_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.prefs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.speaker_id.eq_ignore_ascii_case(needle))
+            .cloned()
+    }
+
+    pub fn list(&self) -> Vec<SpeakerMusicPref> {
+        self.prefs.lock().unwrap().clone()
+    }
+
+    pub fn set(
+        &self,
+        speaker_id: &str,
+        provider_id: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<SpeakerMusicPref, MusicError> {
+        let clean_speaker = sanitize_text(speaker_id, 64);
+        if clean_speaker.is_empty() {
+            return Err(MusicError::Storage("speaker_id cannot be empty".into()));
+        }
+        let pref = SpeakerMusicPref {
+            speaker_id: clean_speaker,
+            provider_id: provider_id
+                .map(|s| sanitize_text(s, 48))
+                .filter(|s| !s.is_empty()),
+            account_id: account_id
+                .map(|s| sanitize_text(s, 96))
+                .filter(|s| !s.is_empty()),
+        };
+        let mut guard = self.prefs.lock().unwrap();
+        if let Some(slot) = guard
+            .iter_mut()
+            .find(|p| p.speaker_id.eq_ignore_ascii_case(&pref.speaker_id))
+        {
+            *slot = pref.clone();
+        } else {
+            guard.push(pref.clone());
+        }
+        self.persist_locked(&guard)?;
+        Ok(pref)
+    }
+
+    pub fn remove(&self, speaker_id: &str) -> Result<bool, MusicError> {
+        let needle = speaker_id.trim();
+        let mut guard = self.prefs.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|p| !p.speaker_id.eq_ignore_ascii_case(needle));
+        let removed = guard.len() < before;
+        if removed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    fn persist_locked(&self, prefs: &[SpeakerMusicPref]) -> Result<(), MusicError> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let payload =
+            serde_json::to_string_pretty(prefs).map_err(|e| MusicError::Storage(e.to_string()))?;
+        crate::backup::write_file_atomic_durable(path, payload.as_bytes(), 0o600)
+            .map_err(|e| MusicError::Storage(e.to_string()))
+    }
+}
+
 /// Timeline sync confidence for LRCLIB synced lyrics.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -2680,15 +2799,26 @@ pub struct ExternalPlaybackSummary {
     pub duration_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+struct PersonalAccountLease {
+    provider_id: String,
+    account_id: String,
+    revert_to_account: Option<String>,
+    last_active_epoch: u64,
+}
+
 /// Unified multi-provider music service shared by voice, touch, CLI, MCP, and LAN receivers.
 pub struct MusicService {
     providers: Vec<Arc<dyn MusicProvider>>,
     accounts: Arc<MusicAccountStore>,
+    speaker_prefs: Arc<SpeakerMusicPrefStore>,
     track_cache: Option<Arc<TrackMemoryCache>>,
     prefetch_cache: Arc<SpeculativePrefetchCache>,
     local_control_hook: std::sync::RwLock<Option<Arc<dyn Fn(MusicTransportAction) + Send + Sync>>>,
     default_provider: Mutex<Option<String>>,
     default_account: Mutex<Option<String>>,
+    idle_revert_minutes: u32,
+    personal_lease: Mutex<Option<PersonalAccountLease>>,
     now_playing: Mutex<NowPlayingState>,
     external_session: Mutex<Option<ExternalPlaybackSummary>>,
     pending_external_controls: Mutex<Vec<MusicTransportAction>>,
@@ -2701,6 +2831,7 @@ pub struct MusicService {
 impl MusicService {
     pub fn from_config(config: &MusicConfig, state_dir: &Path) -> Result<Self, MusicError> {
         let accounts = Arc::new(MusicAccountStore::open(state_dir)?);
+        let speaker_prefs = Arc::new(SpeakerMusicPrefStore::open(state_dir)?);
         let track_cache = TrackMemoryCache::open(state_dir).ok().map(Arc::new);
         let mut providers: Vec<Arc<dyn MusicProvider>> = Vec::new();
         for src in config.effective_sources() {
@@ -2729,11 +2860,14 @@ impl MusicService {
         Ok(Self {
             providers,
             accounts,
+            speaker_prefs,
             track_cache,
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
             local_control_hook: std::sync::RwLock::new(None),
             default_provider: Mutex::new(config.default_provider.clone()),
             default_account: Mutex::new(config.default_account.clone()),
+            idle_revert_minutes: config.idle_revert_minutes,
+            personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
             external_session: Mutex::new(None),
             pending_external_controls: Mutex::new(Vec::new()),
@@ -2755,11 +2889,14 @@ impl MusicService {
         Self {
             providers: sorted,
             accounts,
+            speaker_prefs: Arc::new(SpeakerMusicPrefStore::in_memory()),
             track_cache: TrackMemoryCache::open_in_memory().ok().map(Arc::new),
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
             local_control_hook: std::sync::RwLock::new(None),
             default_provider: Mutex::new(default_provider),
             default_account: Mutex::new(default_account),
+            idle_revert_minutes: 45,
+            personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
             external_session: Mutex::new(None),
             pending_external_controls: Mutex::new(Vec::new()),
@@ -2903,6 +3040,52 @@ impl MusicService {
         &self.accounts
     }
 
+    pub fn speaker_prefs(&self) -> &Arc<SpeakerMusicPrefStore> {
+        &self.speaker_prefs
+    }
+
+    pub fn idle_revert_minutes(&self) -> u32 {
+        self.idle_revert_minutes
+    }
+
+    pub fn record_playback_activity(&self, now_epoch_secs: u64) {
+        if let Some(ref mut lease) = *self.personal_lease.lock().unwrap() {
+            lease.last_active_epoch = now_epoch_secs;
+        }
+    }
+
+    /// Revert any temporary personal account override back to the household default once playback has
+    /// been idle for `idle_revert_minutes` (45 m default).
+    pub fn maybe_revert_idle_account(&self, now_epoch_secs: u64) -> bool {
+        if self.idle_revert_minutes == 0 {
+            return false;
+        }
+        let is_idle = {
+            let np = self.now_playing.lock().unwrap();
+            !np.playing && !np.paused
+        } && self.external_session.lock().unwrap().is_none();
+        if !is_idle {
+            return false;
+        }
+        let timeout_secs = u64::from(self.idle_revert_minutes).saturating_mul(60);
+        let expired_lease = {
+            let mut guard = self.personal_lease.lock().unwrap();
+            match guard.as_ref() {
+                Some(lease) if now_epoch_secs.saturating_sub(lease.last_active_epoch) >= timeout_secs => {
+                    guard.take()
+                }
+                _ => None,
+            }
+        };
+        if let Some(lease) = expired_lease {
+            if let Some(ref revert_acc) = lease.revert_to_account {
+                let _ = self.accounts.switch_active(&lease.provider_id, revert_acc);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn state_revision(&self) -> u64 {
         self.state_revision.load(Ordering::Acquire)
     }
@@ -3009,46 +3192,124 @@ impl MusicService {
         Err(MusicError::ProviderNotFound(raw.to_string()))
     }
 
-    /// 3-tier voice routing:
+    /// 4-tier voice routing:
     /// 1. Explicit provider + explicit account
-    /// 2. Explicit provider + active/default/sole linked account
-    /// 3. Unqualified -> default_provider (or highest priority) + active/default account
+    /// 2. Explicit provider + speaker-bound / active / default linked account
+    /// 3. Matched `CAM++` speaker ID -> per-speaker provider/account (reverts to household default
+    ///    after `idle_revert_minutes` idle; strictly music-only, never unlocks `VoiceMemory`)
+    /// 4. Unqualified -> default_provider (or highest priority) + household default account
     pub fn resolve_target(
         &self,
         explicit_provider: Option<&str>,
         explicit_account: Option<&str>,
     ) -> Result<(Arc<dyn MusicProvider>, Option<MusicAccount>), MusicError> {
-        let provider = match explicit_provider.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => self.find_provider(p)?,
-            None => {
-                let explicit_default = self.default_provider.lock().unwrap().clone();
-                if let Some(ref raw) = explicit_default {
-                    self.find_provider(raw)?
-                } else if let Some(usable) = self.providers.iter().find(|p| {
-                    let acc = self.accounts.active_for(p.id());
-                    p.has_usable_backend(acc.as_ref())
-                }) {
-                    Arc::clone(usable)
-                } else {
-                    let default_id = self
-                        .default_provider_id()
-                        .ok_or(MusicError::NoProviders)?;
-                    self.find_provider(&default_id)?
-                }
+        self.resolve_target_for_speaker(explicit_provider, explicit_account, None, now_epoch())
+    }
+
+    pub fn resolve_target_for_speaker(
+        &self,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        speaker_id: Option<&str>,
+        now_epoch_secs: u64,
+    ) -> Result<(Arc<dyn MusicProvider>, Option<MusicAccount>), MusicError> {
+        self.maybe_revert_idle_account(now_epoch_secs);
+        let speaker_pref = speaker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| self.speaker_prefs.get(sid));
+
+        let active_lease = self.personal_lease.lock().unwrap().clone();
+        let clean_exp_provider = explicit_provider.map(str::trim).filter(|s| !s.is_empty());
+        let clean_exp_account = explicit_account.map(str::trim).filter(|s| !s.is_empty());
+
+        let provider = if let Some(p) = clean_exp_provider {
+            self.find_provider(p)?
+        } else if let Some(sp_prov) = speaker_pref
+            .as_ref()
+            .and_then(|sp| sp.provider_id.as_deref())
+            .and_then(|raw| self.find_provider(raw).ok())
+        {
+            sp_prov
+        } else if clean_exp_account.is_none()
+            && let Some(ref lease) = active_lease
+            && let Ok(lp) = self.find_provider(&lease.provider_id)
+        {
+            lp
+        } else {
+            let explicit_default = self.default_provider.lock().unwrap().clone();
+            if let Some(ref raw) = explicit_default {
+                self.find_provider(raw)?
+            } else if let Some(usable) = self.providers.iter().find(|p| {
+                let acc = self.accounts.active_for(p.id());
+                p.has_usable_backend(acc.as_ref())
+            }) {
+                Arc::clone(usable)
+            } else {
+                let default_id = self
+                    .default_provider_id()
+                    .ok_or(MusicError::NoProviders)?;
+                self.find_provider(&default_id)?
             }
         };
-        let account = if let Some(acc_q) = explicit_account.map(str::trim).filter(|s| !s.is_empty())
+
+        let def_acc_name = self.default_account_name();
+        let household_acc = def_acc_name
+            .as_deref()
+            .and_then(|name| self.accounts.find_for(provider.id(), name))
+            .or_else(|| self.accounts.active_for(provider.id()));
+
+        let mut override_acc: Option<MusicAccount> = None;
+        let account = if let Some(acc_q) = clean_exp_account {
+            if let Some(found) = self.accounts.find_for(provider.id(), acc_q) {
+                override_acc = Some(found.clone());
+                Some(found)
+            } else {
+                household_acc.clone()
+            }
+        } else if let Some(sp_acc_id) = speaker_pref.as_ref().and_then(|sp| sp.account_id.as_deref()) {
+            if let Some(found) = self.accounts.find_for(provider.id(), sp_acc_id) {
+                override_acc = Some(found.clone());
+                Some(found)
+            } else {
+                household_acc.clone()
+            }
+        } else if let Some(ref lease) = active_lease
+            && lease.provider_id == provider.id()
+            && let Some(leased) = self.accounts.get_by_id(&lease.provider_id, &lease.account_id)
         {
-            self.accounts
-                .find_for(provider.id(), acc_q)
-                .or_else(|| self.accounts.active_for(provider.id()))
-        } else if let Some(def_acc) = self.default_account_name() {
-            self.accounts
-                .find_for(provider.id(), &def_acc)
-                .or_else(|| self.accounts.active_for(provider.id()))
+            Some(leased)
         } else {
-            self.accounts.active_for(provider.id())
+            household_acc.clone()
         };
+
+        let is_default_provider = self.default_provider_id().as_deref() == Some(provider.id());
+        if let Some(ov) = override_acc {
+            let is_already_household = is_default_provider
+                && household_acc
+                    .as_ref()
+                    .is_some_and(|h| h.account_id == ov.account_id);
+            if !is_already_household {
+                *self.personal_lease.lock().unwrap() = Some(PersonalAccountLease {
+                    provider_id: provider.id().to_string(),
+                    account_id: ov.account_id.clone(),
+                    revert_to_account: is_default_provider
+                        .then(|| household_acc.map(|h| h.account_id))
+                        .flatten(),
+                    last_active_epoch: now_epoch_secs,
+                });
+            }
+        } else if !is_default_provider && (clean_exp_provider.is_some() || speaker_pref.is_some()) {
+            *self.personal_lease.lock().unwrap() = Some(PersonalAccountLease {
+                provider_id: provider.id().to_string(),
+                account_id: account
+                    .as_ref()
+                    .map(|a| a.account_id.clone())
+                    .unwrap_or_default(),
+                revert_to_account: None,
+                last_active_epoch: now_epoch_secs,
+            });
+        }
         Ok((provider, account))
     }
 
@@ -3186,7 +3447,30 @@ impl MusicService {
         explicit_account: Option<&str>,
         recent: Option<&[String]>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
-        let (provider, account) = self.resolve_target(explicit_provider, explicit_account)?;
+        self.play_with_history_for_speaker(
+            query,
+            explicit_provider,
+            explicit_account,
+            recent,
+            None,
+        )
+        .await
+    }
+
+    pub async fn play_with_history_for_speaker(
+        &self,
+        query: &str,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        recent: Option<&[String]>,
+        speaker_id: Option<&str>,
+    ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
+        let (provider, account) = self.resolve_target_for_speaker(
+            explicit_provider,
+            explicit_account,
+            speaker_id,
+            now_epoch(),
+        )?;
         let fresh_account = self
             .ensure_fresh_account(provider.as_ref(), account)
             .await?;
@@ -3237,11 +3521,13 @@ impl MusicService {
             })?
         };
         let dispatch = provider.play(&track, fresh_account.as_ref()).await?;
-        if dispatch.started
-            && recent.is_none()
-            && let Some(ref cache) = self.track_cache
-        {
-            let _ = cache.record_play(query, &track, now_epoch() as i64);
+        if dispatch.started {
+            self.record_playback_activity(now_epoch());
+            if recent.is_none()
+                && let Some(ref cache) = self.track_cache
+            {
+                let _ = cache.record_play(query, &track, now_epoch() as i64);
+            }
         }
         let np = {
             let mut state = self.now_playing.lock().unwrap();
@@ -3520,6 +3806,7 @@ impl MusicService {
         state.position_ms = 0;
         *self.clock.lock().unwrap() = PlaybackClock::default();
         if was_playing || was_external {
+            self.record_playback_activity(now_epoch());
             self.state_revision.fetch_add(1, Ordering::AcqRel);
         }
         was_playing || was_external
@@ -4792,5 +5079,103 @@ mod tests {
         assert!(!refusal.retryable);
 
         server.abort();
+    }
+
+    #[test]
+    fn four_tier_speaker_music_prefs_persist_0600_revert_after_45m_and_isolate_voice_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig {
+            default_provider: Some("spotify".into()),
+            default_account: Some("Household".into()),
+            idle_revert_minutes: 45,
+            allow_fixture_fallback: true,
+            ..Default::default()
+        };
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "sp-home".into(),
+                provider_id: "spotify".into(),
+                provider_kind: MusicProviderKind::Spotify,
+                display_name: "Household".into(),
+                handle: None,
+                auth_method: AuthMethod::PkceBounceQr,
+                active: true,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("tok-home".into()),
+                refresh_token: None,
+                expires_at_epoch: None,
+            })
+            .unwrap();
+        svc.accounts()
+            .upsert_and_activate(MusicAccount {
+                account_id: "ytm-alex".into(),
+                provider_id: "youtube_music".into(),
+                provider_kind: MusicProviderKind::YouTubeMusic,
+                display_name: "Alex YT".into(),
+                handle: Some("alex".into()),
+                auth_method: AuthMethod::DeviceCodeQr,
+                active: false,
+                linked_at_epoch: 1_700_000_000,
+                access_token: Some("tok-alex".into()),
+                refresh_token: None,
+                expires_at_epoch: None,
+            })
+            .unwrap();
+
+        let saved = svc
+            .speaker_prefs()
+            .set("spk-alex", Some("youtube_music"), Some("ytm-alex"))
+            .unwrap();
+        assert_eq!(saved.speaker_id, "spk-alex");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(SPEAKER_MUSIC_PREFS_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reload from disk verifies persistence.
+        let reloaded = MusicService::from_config(&cfg, dir.path()).unwrap();
+        let t0 = 1_700_010_000;
+
+        // Tier 4: unknown/unmatched speaker falls back to household default (Spotify + Household).
+        let (p0, a0) = reloaded
+            .resolve_target_for_speaker(None, None, None, t0)
+            .unwrap();
+        assert_eq!(p0.id(), "spotify");
+        assert_eq!(a0.unwrap().account_id, "sp-home");
+
+        // Tier 3: matched CAM++ speaker routes to Alex's YouTube Music without altering VoiceMemory.
+        let (p1, a1) = reloaded
+            .resolve_target_for_speaker(None, None, Some("spk-alex"), t0)
+            .unwrap();
+        assert_eq!(p1.id(), "youtube_music");
+        assert_eq!(a1.unwrap().account_id, "ytm-alex");
+
+        // Before 45m idle elapses, follow-up unqualified query stays on temporary override.
+        let (p2, a2) = reloaded
+            .resolve_target_for_speaker(None, None, None, t0 + 30 * 60)
+            .unwrap();
+        assert_eq!(p2.id(), "youtube_music");
+        assert_eq!(a2.unwrap().account_id, "ytm-alex");
+
+        // Negative control: matched CAM++ music route NEVER enables or unlocks VoiceMemory.
+        let vm = crate::voice_memory::VoiceMemory::open(dir.path());
+        assert!(!vm.enabled());
+        assert!(vm.consent_status("owner-phone") == "idle");
+        assert!(vm.private_request("owner-phone").is_none());
+
+        // After 45m idle, unqualified resolution cleanly reverts to Household default.
+        let (p3, a3) = reloaded
+            .resolve_target_for_speaker(None, None, None, t0 + 46 * 60)
+            .unwrap();
+        assert_eq!(p3.id(), "spotify");
+        assert_eq!(a3.unwrap().account_id, "sp-home");
     }
 }

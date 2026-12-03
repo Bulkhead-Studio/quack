@@ -94,8 +94,8 @@ pub use family_link::{
     AcceptInviteRequest, AcceptInviteResponse, AuthenticatedPeer, ClockFamilyGlance,
     CompanionEventInput, CompanionEventsSyncResult, FamilyEvent, FamilyEventInput,
     FamilyEventKind, FamilyEventSource, FamilyLinkService, FamilyNote, LinkInviteView,
-    LinkScope, LinkedPeerSummary, PeerCapabilities, PeerCapabilitiesPatch, PeerSyncReport,
-    UpcomingFamilyEvent,
+    LinkScope, LinkedPeerSummary, MusicTransferPayload, PeerCapabilities, PeerCapabilitiesPatch,
+    PeerSyncReport, UpcomingFamilyEvent,
 };
 pub use home_ha::{DEFAULT_HA_TIMEOUT, HttpHomeAssistantAdapter};
 pub use jobs::{JobEvent, JobListResponse, JobRecord, JobRegistry, JobStatus};
@@ -109,8 +109,9 @@ pub use music::{
     MusicAccountPublic, MusicAccountStore, MusicAuthConfig, MusicCapabilities, MusicConfig,
     MusicError, MusicProvider, MusicProviderKind, MusicRefusal, MusicService, MusicSourceConfig,
     MusicTrack, MusicTransportAction, NowPlayingState, OAuthRefreshConfig, PlaybackClock,
-    PlaybackDispatch, ProviderSummary, ResolvedAudioStream, SpotifyProvider,
-    YouTubeAudioStreamResolver, YouTubeMusicProvider,
+    PlaybackDispatch, ProviderSummary, ResolvedAudioStream, SPEAKER_MUSIC_PREFS_FILE,
+    SpeakerMusicPref, SpeakerMusicPrefStore, SpotifyProvider, YouTubeAudioStreamResolver,
+    YouTubeMusicProvider,
 };
 pub use music_cache::{
     MUSIC_CACHE_DB_FILE, MAX_RECENT_TRACK_ROWS, PREFETCH_TTL, PrefetchHit,

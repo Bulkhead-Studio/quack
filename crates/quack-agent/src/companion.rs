@@ -124,7 +124,17 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
     "cameras.delete_preset",
     "music.providers",
     "music.status",
+    "music.search",
+    "music.play",
+    "music.control",
+    "music.lyrics",
     "music.set_default",
+    "music.account_link",
+    "music.account_switch",
+    "music.account_unlink",
+    "music.speaker_pref",
+    "music.sleep_timer",
+    "music.transfer",
     "wake.list",
     "wake.set_enabled",
     "family.events_list",
@@ -147,6 +157,11 @@ const ALLOWED_COMPANION_TOOLS: &[&str] = &[
 ];
 
 const OWNER_ONLY_COMPANION_TOOLS: &[&str] = &[
+    "music.set_default",
+    "music.account_link",
+    "music.account_switch",
+    "music.account_unlink",
+    "music.speaker_pref",
     "link.create_invite",
     "link.join",
     "link.update",
@@ -1067,6 +1082,7 @@ async fn handle_connection(
             | ("GET", "/api/link/photo")
             | ("POST", "/api/link/note")
             | ("POST", "/api/link/focus")
+            | ("POST", "/api/link/media-transfer")
     );
     if is_api && !is_public_api {
         if is_peer_route {
@@ -1747,6 +1763,15 @@ async fn dispatch_request(
                 );
             };
             return handle_link_focus(state, req, &auth_peer).await;
+        }
+        ("POST", "/api/link/media-transfer") => {
+            let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json(
+                    "401 Unauthorized",
+                    json!({ "error": "peer authentication required" }),
+                );
+            };
+            return handle_link_media_transfer(state, req, &auth_peer).await;
         }
         _ => {}
     }
@@ -3260,6 +3285,43 @@ async fn handle_link_focus(
     }
 }
 
+async fn handle_link_media_transfer(
+    state: &Arc<CompanionState>,
+    req: &ParsedRequest,
+    auth_peer: &AuthenticatedPeer,
+) -> HttpResponse {
+    if auth_peer.scope != LinkScope::SameHome || !auth_peer.capabilities.sync_media {
+        return HttpResponse::json(
+            "403 Forbidden",
+            json!({ "error": "media transfer requires same_home scope with sync_media enabled" }),
+        );
+    }
+    let Ok(payload) = serde_json::from_slice::<crate::family_link::MusicTransferPayload>(&req.body)
+    else {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "invalid transfer payload" }));
+    };
+    let clean_query = payload.query.trim();
+    if clean_query.is_empty() {
+        return HttpResponse::json("400 Bad Request", json!({ "error": "missing query" }));
+    }
+    let mut play_args = json!({ "query": clean_query });
+    if let Some(ref prov) = payload.provider
+        && !prov.trim().is_empty()
+    {
+        play_args["provider"] = json!(prov.trim());
+    }
+    let res = state
+        .runtime
+        .invoke(CallerPrincipal::TouchUi, "music.play", play_args)
+        .await;
+    if res.ok {
+        state.mark_ui_dirty();
+        HttpResponse::json("200 OK", json!({ "ok": true, "result": res.output }))
+    } else {
+        HttpResponse::json("400 Bad Request", json!({ "ok": false, "error": res.output }))
+    }
+}
+
 fn handle_family_events_list(state: &Arc<CompanionState>) -> HttpResponse {
     let fl = &state.runtime.ctx.family_link;
     let today = Local::now().date_naive();
@@ -3578,6 +3640,7 @@ fn handle_link_update(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpR
         share_photos: payload.get("share_photos").and_then(Value::as_bool),
         share_notes: payload.get("share_notes").and_then(Value::as_bool),
         sync_focus: payload.get("sync_focus").and_then(Value::as_bool),
+        sync_media: payload.get("sync_media").and_then(Value::as_bool),
     };
     match state.runtime.ctx.family_link.update_peer(peer_id, patch) {
         Ok(peer) => {
@@ -3585,7 +3648,7 @@ fn handle_link_update(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpR
             HttpResponse::json("200 OK", json!({ "ok": true, "peer": peer }))
         }
         Err(e) => {
-            let status = if e.contains("sync_focus") {
+            let status = if e.contains("sync_focus") || e.contains("sync_media") {
                 "403 Forbidden"
             } else if e.contains("not found") {
                 "404 Not Found"
@@ -8347,5 +8410,254 @@ mod tests {
         assert!(INDEX_HTML.contains("locale-suggestion-chip"));
         assert!(APP_JS.contains("detectDeviceLocalePayload"));
         assert!(APP_JS.contains("acceptLocaleSuggestion"));
+        assert!(INDEX_HTML.contains("music-services-card"));
+        assert!(APP_JS.contains("renderMusicServices"));
+        assert!(APP_JS.contains("music.account_unlink"));
+        assert!(APP_JS.contains("sync_media"));
+    }
+
+    #[tokio::test]
+    async fn companion_music_role_enforcement_and_speaker_pref_checks() {
+        let dir = tempdir().unwrap();
+        let mut cfg_rt = QuackRuntimeConfig::new(dir.path().join("runtime"));
+        cfg_rt.allow_media_fixtures = true;
+        let rt = QuackRuntime::new(cfg_rt).unwrap();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let handle = start_companion_server(
+            rt.clone(),
+            CompanionConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                friendly_name: "Kitchen".to_string(),
+                mdns_hostname: "kitchen".to_string(),
+                state_dir: dir.path().join("companion_state"),
+                ui_dirty: Some(dirty),
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Pair Owner and Member phones via existing QR pairing flow.
+        let owner_tok = pair_via_qr(&handle, &client).await;
+        let member_tok = pair_via_qr(&handle, &client).await;
+        let devices = handle.state.paired_device_summaries();
+        assert_eq!(devices[0].role, DeviceRole::Owner);
+        assert_eq!(devices[1].role, DeviceRole::Member);
+
+        // Owner can bind speaker music prefs & set default provider.
+        let owner_pref = client
+            .post(format!("{base}/api/tool"))
+            .header("Authorization", format!("Bearer {owner_tok}"))
+            .json(&json!({
+                "tool": "music.speaker_pref",
+                "args": { "action": "set", "speaker_id": "spk-alex", "provider": "spotify" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_pref.status().as_u16(), 200);
+        assert_eq!(
+            rt.ctx.music.speaker_prefs().get("spk-alex").unwrap().provider_id.as_deref(),
+            Some("spotify")
+        );
+
+        // Negative control: Member MUST receive 403 on all owner-only music account tools.
+        for (tool, args) in [
+            ("music.account_unlink", json!({ "provider": "spotify", "account": "a1" })),
+            ("music.account_link", json!({ "provider": "spotify" })),
+            ("music.account_switch", json!({ "provider": "spotify", "account": "a1" })),
+            ("music.set_default", json!({ "provider": "spotify" })),
+            ("music.speaker_pref", json!({ "action": "set", "speaker_id": "s1", "provider": "spotify" })),
+        ] {
+            let r = client
+                .post(format!("{base}/api/tool"))
+                .header("Authorization", format!("Bearer {member_tok}"))
+                .json(&json!({ "tool": tool, "args": args }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403, "member must receive 403 for {tool}");
+        }
+
+        // Positive control: Member can control playback and arm sleep timers.
+        let r_sleep = client
+            .post(format!("{base}/api/tool"))
+            .header("Authorization", format!("Bearer {member_tok}"))
+            .json(&json!({ "tool": "music.sleep_timer", "args": { "sleep_mins": 15 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sleep.status().as_u16(), 200);
+        assert!(rt.ctx.ambient.state().sleep_end_ms.is_some());
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn two_unit_same_home_media_handoff_and_family_home_rejection() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let dir_c = tempdir().unwrap();
+
+        async fn spawn_fixture_link_unit(
+            dir: &Path,
+            name: &str,
+            host: &str,
+        ) -> (Arc<QuackRuntime>, CompanionServerHandle) {
+            let mut cfg_rt = QuackRuntimeConfig::new(dir.join("runtime"));
+            cfg_rt.unit_name = Some(name.to_string());
+            cfg_rt.allow_loopback_link_http = true;
+            cfg_rt.allow_media_fixtures = true;
+            let rt = QuackRuntime::new(cfg_rt).unwrap();
+            let handle = start_companion_server(
+                rt.clone(),
+                CompanionConfig {
+                    bind_addr: "127.0.0.1:0".to_string(),
+                    friendly_name: name.to_string(),
+                    mdns_hostname: host.to_string(),
+                    state_dir: dir.join("companion_state"),
+                    ui_dirty: None,
+                },
+            )
+            .await
+            .unwrap();
+            (rt, handle)
+        }
+
+        let (rt_a, h_a) = spawn_fixture_link_unit(dir_a.path(), "Kitchen", "kitchen").await;
+        let (rt_b, h_b) =
+            spawn_fixture_link_unit(dir_b.path(), "Living Room", "living").await;
+        let (_rt_c, h_c) =
+            spawn_fixture_link_unit(dir_c.path(), "Parents House", "parents").await;
+
+        let base_a = format!("http://{}", h_a.local_addr());
+        let base_b = format!("http://{}", h_b.local_addr());
+        let base_c = format!("http://{}", h_c.local_addr());
+        let client = reqwest::Client::new();
+
+        let auth_a = bearer_header(&pair_via_qr(&h_a, &client).await);
+        let auth_b = bearer_header(&pair_via_qr(&h_b, &client).await);
+        let auth_c = bearer_header(&pair_via_qr(&h_c, &client).await);
+
+        // Link Kitchen <-> Living Room as SameHome (A sends to B).
+        let inv_b: Value = client
+            .post(format!("{base_b}/api/link/invite"))
+            .header("Authorization", &auth_b)
+            .json(&json!({ "scope": "same_home", "peer_url": &base_b }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let join_ab = client
+            .post(format!("{base_a}/api/link/join"))
+            .header("Authorization", &auth_a)
+            .json(&json!({
+                "invite_code": inv_b["code"],
+                "peer_url": &base_b,
+                "self_url": &base_a
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_ab.status().as_u16(), 200);
+
+        // Link Kitchen <-> Parents House as FamilyHome.
+        let inv_c: Value = client
+            .post(format!("{base_c}/api/link/invite"))
+            .header("Authorization", &auth_c)
+            .json(&json!({ "scope": "family_home", "peer_url": &base_c }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let join_ac = client
+            .post(format!("{base_a}/api/link/join"))
+            .header("Authorization", &auth_a)
+            .json(&json!({
+                "invite_code": inv_c["code"],
+                "peer_url": &base_c,
+                "self_url": &base_a
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_ac.status().as_u16(), 200);
+
+        // Start playback on Kitchen and transfer to SameHome Living Room.
+        let played = rt_a
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "Morning Jazz", "provider": "spotify" }),
+            )
+            .await;
+        assert!(played.ok);
+        assert!(rt_a.ctx.music.now_playing().playing);
+
+        let xfer = rt_a
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.transfer",
+                json!({ "target_room": "Living Room" }),
+            )
+            .await;
+        assert!(xfer.ok, "music.transfer failed: {:?}", xfer.output);
+        assert!(!rt_a.ctx.music.now_playing().playing, "source unit must stop playing after transfer");
+        assert!(rt_b.ctx.music.now_playing().playing, "target SameHome unit must start playing");
+
+        // Negative control: FamilyHome peer cannot enable sync_media (403), cannot POST
+        // /api/link/media-transfer (403), and FamilyVoice cannot transfer to Parents House.
+        let fam_peer_id = rt_a
+            .ctx
+            .family_link
+            .list_peers_redacted()
+            .into_iter()
+            .find(|p| p.name == "Parents House")
+            .unwrap()
+            .id;
+        let upd_forbidden = client
+            .post(format!("{base_a}/api/link/update"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "peer_id": fam_peer_id, "sync_media": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_forbidden.status().as_u16(), 403);
+
+        let peer_tok_c_to_a =
+            read_outbound_token(&dir_c.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
+        let direct_forbidden = client
+            .post(format!("{base_a}/api/link/media-transfer"))
+            .header("Authorization", bearer_header(&peer_tok_c_to_a))
+            .json(&json!({ "query": "Morning Jazz" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(direct_forbidden.status().as_u16(), 403);
+
+        let _ = rt_a
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "Morning Jazz", "provider": "spotify" }),
+            )
+            .await;
+        let fam_xfer = rt_a
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.transfer",
+                json!({ "target_room": "Parents House" }),
+            )
+            .await;
+        assert!(!fam_xfer.ok, "FamilyHome peer transfer must fail closed");
+
+        h_a.shutdown();
+        h_b.shutdown();
+        h_c.shutdown();
     }
 }

@@ -132,6 +132,8 @@ pub fn is_allowed_for_family_voice(tool_name: &str) -> bool {
             | "music.control"
             | "music.lyrics"
             | "music.set_default"
+            | "music.sleep_timer"
+            | "music.transfer"
             | "wake.set_sensitivity"
             | "screensaver.status"
             | "screensaver.start"
