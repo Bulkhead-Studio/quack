@@ -1113,6 +1113,10 @@ def _render_hud_frame(
 _FFMPEG_LIBX264_CACHE: dict[str, bool] = {}
 
 
+def _default_ffmpeg_bin() -> str:
+    return shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+
+
 def _ffmpeg_has_libx264(ffmpeg_bin: str) -> bool:
     cached = _FFMPEG_LIBX264_CACHE.get(ffmpeg_bin)
     if cached is not None:
@@ -1195,10 +1199,11 @@ def encode_motion_proof_mp4(
     out_dir: Path,
     clips: list[dict],
     audible: bool = False,
-    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    ffmpeg_bin: str | None = None,
     encode_individual_clips: bool = True,
 ) -> dict:
     """Encode individual clip MP4s and stitched motion-proof.mp4 with HUD overlays."""
+    ffmpeg_bin = ffmpeg_bin or _default_ffmpeg_bin()
     if encode_individual_clips:
         clips_dir = out_dir / "clips"
         clips_dir.mkdir(parents=True, exist_ok=True)
@@ -1747,9 +1752,10 @@ def merge_shard_outputs(
     shard_dirs: list[Path],
     out_dir: Path,
     audible: bool = False,
-    ffmpeg_bin: str = "/usr/bin/ffmpeg",
+    ffmpeg_bin: str | None = None,
 ) -> dict:
     """Merge completed simulator shard directories into one unified report, contact sheet, and motion proof."""
+    ffmpeg_bin = ffmpeg_bin or _default_ffmpeg_bin()
     if not shard_dirs:
         raise ValueError("at least one shard directory is required")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -5834,12 +5840,15 @@ def run_workflows(
         (out_dir / "clips-frames.json").write_text(json.dumps(recorded_clips), encoding="utf-8")
     else:
         sheet = build_contact_sheet(out_dir, captures)
-        encoder_available = bool(_ffmpeg_has_libx264("/usr/bin/ffmpeg") or shutil.which("gst-launch-1.0"))
+        ffmpeg_bin = _default_ffmpeg_bin()
+        encoder_available = bool(_ffmpeg_has_libx264(ffmpeg_bin) or shutil.which("gst-launch-1.0"))
         if not encoder_available:
             failures.append("[motion-proof] neither ffmpeg nor gst-launch-1.0 is available")
         elif recorded_clips:
             try:
-                motion_info = encode_motion_proof_mp4(out_dir, recorded_clips, audible=audible)
+                motion_info = encode_motion_proof_mp4(
+                    out_dir, recorded_clips, audible=audible, ffmpeg_bin=ffmpeg_bin
+                )
                 if not motion_info.get("motion_video") or not Path(motion_info["motion_video"]).is_file():
                     failures.append("[motion-proof] encoder did not produce stitched motion-proof.mp4")
                 produced = {str(c.get("id", "")) for c in motion_info.get("clips", [])}
