@@ -748,6 +748,7 @@ impl QuackApplianceController {
                 Voice(Result<Option<VoiceEvent>, String>),
                 ToolStarted(StartedToolCall),
                 ToolDone(CompletedToolCall),
+                PrefetchPoll,
                 AudioDrained,
                 PlaybackComplete,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
@@ -922,6 +923,11 @@ impl QuackApplianceController {
             let mut saw_user_input_transcript = false;
             let mut spurious_pre_output_interrupt = false;
             let mut resume_unavailable = false;
+            let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
+                Arc::clone(&runtime.ctx.music),
+                tokio::runtime::Handle::current(),
+            );
+            let mut prefetch_deadline: Option<tokio::time::Instant> = None;
 
             let mark_setup_ready = || {
                 if !setup_ready.swap(true, Ordering::AcqRel) {
@@ -960,6 +966,11 @@ impl QuackApplianceController {
                         }, if audio_drain_rx.is_some() => LoopAction::AudioDrained,
                         _ = inbox_notify.notified(), if turn_idle => LoopAction::InboxWake,
                         _ = tokio::time::sleep(Duration::from_millis(80)), if turn_idle && has_pending_inbox => LoopAction::InboxWake,
+                        _ = async {
+                            if let Some(at) = prefetch_deadline {
+                                tokio::time::sleep_until(at).await;
+                            }
+                        }, if prefetch_deadline.is_some() => LoopAction::PrefetchPoll,
                         job = job_rx.recv() => LoopAction::Job(job),
                     }
                 };
@@ -987,6 +998,10 @@ impl QuackApplianceController {
                 }
                 match action {
                     LoopAction::Cancelled => break,
+                    LoopAction::PrefetchPoll => {
+                        prefetch_deadline = None;
+                        prefetcher.poll(Instant::now());
+                    }
                     LoopAction::LocalBargeIn => {
                         if !local_barge_in_bg.swap(false, Ordering::AcqRel) {
                             continue;
@@ -1026,6 +1041,8 @@ impl QuackApplianceController {
                         defer_end_until_reply = false;
                         turn_tool_outcomes.clear();
                         pill_bridge.clear();
+                        prefetch_deadline = None;
+                        prefetcher.reset();
                         capture_bg.lock().unwrap().cancel();
                         timer.mark_barge_in();
                         ui_dirty.mark();
@@ -1037,6 +1054,8 @@ impl QuackApplianceController {
                         turn_complete_pending = true;
                     }
                     LoopAction::PlaybackComplete => {
+                        prefetch_deadline = None;
+                        prefetcher.reset();
                         capture_bg.lock().unwrap().arm_after_playback();
                         speaking_notified = false;
                         restart_confirmation_requested = false;
@@ -1240,13 +1259,16 @@ impl QuackApplianceController {
                                 &home_snapshot,
                                 &runtime,
                             );
+                            let ack_mode = crate::duplex::classify_voice_ack(
+                                &device_room,
+                                &turn_tool_outcomes,
+                                &home_snapshot,
+                            );
                             let chime_ack = in_flight_tools.is_empty()
-                                && crate::duplex::should_chime_only_ack(
-                                    &device_room,
-                                    &turn_tool_outcomes,
-                                    &home_snapshot,
-                                );
-                            let pill_ttl = if chime_ack {
+                                && ack_mode == crate::duplex::VoiceAckMode::ChimeOnly;
+                            let silent_ack = in_flight_tools.is_empty()
+                                && ack_mode == crate::duplex::VoiceAckMode::Silent;
+                            let pill_ttl = if chime_ack || silent_ack {
                                 Duration::from_millis(2200)
                             } else {
                                 Duration::from_secs(6)
@@ -1254,11 +1276,13 @@ impl QuackApplianceController {
                             if !preserve_resume_on_end && !is_inactive_canvas_misfire {
                                 pill_bridge.set_committed(pill_text, pill_ok, undo_action, pill_ttl);
                             }
-                            if chime_ack {
+                            if silent_ack {
+                                suppress_post_tool_chime_audio = true;
+                            } else if chime_ack {
                                 suppress_post_tool_chime_audio = true;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceChimeAck);
                             }
-                            if presentation_id.is_some() || chime_ack {
+                            if presentation_id.is_some() || chime_ack || silent_ack {
                                 let spoken_langs = runtime.ctx.locale().spoken_languages;
                                 let safe_heard =
                                     quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
@@ -1488,6 +1512,9 @@ impl QuackApplianceController {
                             }
                             mark_setup_ready();
                             append_live_caption(&mut heard, &delta);
+                            prefetcher.on_partial_transcript(&heard, Instant::now());
+                            prefetch_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(160));
 
                             let spoken_langs = runtime.ctx.locale().spoken_languages;
                             let safe_heard =
@@ -1530,6 +1557,8 @@ impl QuackApplianceController {
                                 dialogue(DialogueUpdate::Heard(safe_heard));
                             }
                             finalized_input = true;
+                            prefetch_deadline = None;
+                            prefetcher.on_transcript_complete(&heard);
                             memory_request.set_final_input(&heard);
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;

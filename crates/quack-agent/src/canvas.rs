@@ -19,10 +19,10 @@ use crate::security::sha256_hex;
 use crate::backup::write_file_atomic_durable;
 use crate::canvas_templates::{
     CanvasCommandSpec, ChoiceOption, ChoiceQuizPack, CreativeCanvasPayload, FastPackPayload,
-    MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo,
-    TemplateKind, build_default_story_pack, build_sounds_memory_pack, build_sounds_quiz_pack,
-    is_safe_slug, normalize_canvas_lang, render_mint_error_card_html, render_template_html,
-    sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
+    MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo, TemplateKind,
+    build_default_cooking_pack, build_default_story_pack, build_sounds_memory_pack,
+    build_sounds_quiz_pack, is_safe_slug, normalize_canvas_lang, render_mint_error_card_html,
+    render_template_html, sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
 };
 use crate::character::CharacterCatalog;
 use crate::jobs::{JobRegistry, JobStatus};
@@ -550,6 +550,14 @@ impl CanvasGenerator for FixtureCanvasGenerator {
                 TemplateKind::MemoryGrid
             } else if lower.contains("story") || lower.contains("סיפור") || lower.contains("сказк") {
                 TemplateKind::SpotlightStory
+            } else if lower.contains("recipe")
+                || lower.contains("cook")
+                || lower.contains("bake")
+                || lower.contains("מתכון")
+                || lower.contains("בישול")
+                || lower.contains("рецепт")
+            {
+                TemplateKind::CookingGuide
             } else {
                 TemplateKind::ChoiceQuiz
             }
@@ -714,6 +722,16 @@ impl CanvasGenerator for FixtureCanvasGenerator {
                     s.character_id = req.character_id.or_else(|| Some("alfred".into()));
                 }
                 Ok(story)
+            }
+            TemplateKind::CookingGuide => {
+                let mut cook = build_default_cooking_pack(lang);
+                if let FastPackPayload::CookingGuide(ref mut c) = cook {
+                    if !clean_title.is_empty() {
+                        c.title = clean_title;
+                    }
+                    c.character_id = req.character_id.or_else(|| Some("alfred".into()));
+                }
+                Ok(cook)
             }
         }
     }
@@ -1934,6 +1952,116 @@ impl CanvasService {
                         _ => return Err(format!("unsupported spotlight_story command '{cmd}'")),
                     }
                 }
+                Some(FastPackPayload::CookingGuide(cook)) => {
+                    let s_idx = inner.snapshot.round_index as usize;
+                    match cmd.as_str() {
+                        "next_step" | "next" | "advance" => {
+                            inner.snapshot.round_id += 1;
+                            if s_idx + 1 < cook.steps.len() {
+                                let next_idx = s_idx + 1;
+                                inner.snapshot.round_index = next_idx as u32;
+                                inner.snapshot.completed = false;
+                                inner.snapshot.feedback = cook.steps[next_idx].heading.clone();
+                                inner.snapshot.pending_sfx.push("whoosh".into());
+                                sfx_events.push("whoosh".into());
+                            } else {
+                                inner.snapshot.completed = true;
+                                inner.snapshot.pending_sfx.push("win".into());
+                                sfx_events.push("win".into());
+                            }
+                            json!({
+                                "status": if inner.snapshot.completed { "completed" } else { "step_changed" },
+                                "step_index": inner.snapshot.round_index,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "prev_step" | "previous" | "prev" => {
+                            inner.snapshot.round_id += 1;
+                            let next_idx = s_idx.saturating_sub(1);
+                            inner.snapshot.round_index = next_idx as u32;
+                            inner.snapshot.completed = false;
+                            inner.snapshot.feedback = cook.steps[next_idx].heading.clone();
+                            inner.snapshot.pending_sfx.push("whoosh".into());
+                            sfx_events.push("whoosh".into());
+                            json!({
+                                "status": "step_changed",
+                                "step_index": inner.snapshot.round_index,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "goto_step" | "step" => {
+                            let target_idx = if let Some(idx) = args.get("index").and_then(Value::as_u64) {
+                                idx as usize
+                            } else if let Some(step_1) = args.get("step").and_then(Value::as_u64) {
+                                (step_1 as usize).saturating_sub(1)
+                            } else if let Some(id) = args.get("id").and_then(Value::as_str) {
+                                cook.steps
+                                    .iter()
+                                    .position(|s| s.id == id)
+                                    .ok_or_else(|| format!("cooking step '{id}' not found"))?
+                            } else {
+                                return Err("goto_step requires index, step, or id".into());
+                            };
+                            if target_idx >= cook.steps.len() {
+                                return Err("step index out of bounds".into());
+                            }
+                            inner.snapshot.round_id += 1;
+                            inner.snapshot.round_index = target_idx as u32;
+                            inner.snapshot.completed = false;
+                            inner.snapshot.feedback = cook.steps[target_idx].heading.clone();
+                            inner.snapshot.pending_sfx.push("whoosh".into());
+                            sfx_events.push("whoosh".into());
+                            json!({
+                                "status": "step_changed",
+                                "step_index": target_idx,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "toggle_ingredients" | "ingredients" => {
+                            inner.snapshot.round_id += 1;
+                            json!({
+                                "status": "ingredients_toggled",
+                                "ingredients": cook.ingredients,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "start_timer" => {
+                            let step = cook
+                                .steps
+                                .get(s_idx)
+                                .ok_or_else(|| "current cooking step missing".to_string())?;
+                            let secs = step
+                                .timer_secs
+                                .ok_or_else(|| "current cooking step has no timer".to_string())?;
+                            let lbl = step
+                                .timer_label
+                                .clone()
+                                .unwrap_or_else(|| step.heading.clone());
+                            inner.snapshot.pending_sfx.push("tick".into());
+                            sfx_events.push("tick".into());
+                            json!({
+                                "status": "timer_requested",
+                                "timer_secs": secs,
+                                "label": lbl,
+                                "session": inner.snapshot.summary_json(),
+                            })
+                        }
+                        "restart" => {
+                            inner.snapshot.round_id += 1;
+                            inner.snapshot.round_index = 0;
+                            inner.snapshot.completed = false;
+                            inner.snapshot.feedback = cook
+                                .steps
+                                .first()
+                                .map(|s| s.heading.clone())
+                                .unwrap_or_default();
+                            inner.snapshot.pending_sfx.push("whoosh".into());
+                            sfx_events.push("whoosh".into());
+                            json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
+                        }
+                        _ => return Err(format!("unsupported cooking_guide command '{cmd}'")),
+                    }
+                }
                 None => {
                     // Tier 2 creative HTML command passthrough.
                     inner.snapshot.round_id += 1;
@@ -2339,6 +2467,13 @@ impl CanvasService {
                         if let Some(ref cue) = first.audio_cue {
                             pending_sfx.push(cue.clone());
                         }
+                    }
+                }
+                FastPackPayload::CookingGuide(c) => {
+                    if let Some(first) = c.steps.first()
+                        && let Some(ref cue) = first.audio_cue
+                    {
+                        pending_sfx.push(cue.clone());
                     }
                 }
             }
@@ -3350,5 +3485,75 @@ mod tests {
             .unwrap();
         assert_eq!(close_res["closed"], true);
         assert!(!svc.snapshot().active);
+    }
+
+    #[tokio::test]
+    async fn cooking_guide_steps_ingredients_and_step_timer_work_end_to_end() {
+        let (_dir, svc, _sink) = make_service();
+        let tools = canvas_tools(Arc::clone(&svc));
+        let find = |name: &str| tools.iter().find(|t| t.name() == name).cloned().expect(name);
+        let ctx = |name: &str, args: Value| -> Arc<dyn adk_core::ToolContext> {
+            Arc::new(QuackToolContext::new(CallerPrincipal::TouchUi, name, args))
+        };
+
+        let show_args = json!({
+            "brief": "Sunday pancake recipe",
+            "template_kind": "cooking_guide",
+            "wait": true
+        });
+        let shown = find("canvas.show")
+            .execute(ctx("canvas.show", show_args.clone()), show_args)
+            .await
+            .unwrap();
+        assert_eq!(shown["status"], "shown");
+        assert_eq!(shown["session"]["template_kind"], "cooking_guide");
+
+        let ing = find("canvas.interact")
+            .execute(
+                ctx("canvas.interact", json!({ "command": "toggle_ingredients" })),
+                json!({ "command": "toggle_ingredients" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ing["status"], "ingredients_toggled");
+        assert!(!ing["ingredients"].as_array().unwrap().is_empty());
+
+        let next = find("canvas.interact")
+            .execute(
+                ctx("canvas.interact", json!({ "command": "next_step" })),
+                json!({ "command": "next_step" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next["status"], "step_changed");
+        assert_eq!(next["step_index"], 1);
+
+        let timer = find("canvas.interact")
+            .execute(
+                ctx("canvas.interact", json!({ "command": "start_timer" })),
+                json!({ "command": "start_timer" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timer["status"], "timer_requested");
+        assert_eq!(timer["timer_secs"], 120);
+
+        let back = find("canvas.interact")
+            .execute(
+                ctx("canvas.interact", json!({ "command": "prev_step" })),
+                json!({ "command": "prev_step" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(back["step_index"], 0);
+
+        let jumped = find("canvas.interact")
+            .execute(
+                ctx("canvas.interact", json!({ "command": "goto_step", "args": { "step": 3 } })),
+                json!({ "command": "goto_step", "args": { "step": 3 } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jumped["step_index"], 2);
     }
 }

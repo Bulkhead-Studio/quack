@@ -678,6 +678,26 @@ impl VoiceMemoryRequest {
         self.used.load(Ordering::Acquire) || self.claimed.load(Ordering::Acquire)
     }
 
+    /// Non-blocking check returning an already-computed CAM++ speaker profile ID when the request
+    /// is still active and authorized, without unlocking or prompting private `VoiceMemory`.
+    pub fn matched_speaker_id_if_ready(&self) -> Option<String> {
+        if !self.enabled() || !self.tools_current() {
+            return None;
+        }
+        let embedding = self
+            .result
+            .borrow()
+            .as_ref()
+            .and_then(|inner| inner.as_ref())
+            .cloned()?;
+        let mut stores = self.service.stores.try_lock().ok()?;
+        let stores = stores.as_mut()?;
+        let profiles = stores.profiles().ok()?;
+        profiles
+            .identify(&embedding)
+            .map(|id| id.as_str().to_string())
+    }
+
     pub fn push_pcm(&self, bytes: &[u8]) {
         if !self.enabled() || bytes.is_empty() {
             return;

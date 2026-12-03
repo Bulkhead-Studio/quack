@@ -490,6 +490,7 @@ fn build_stage_view(
         Some(TemplateKind::ChoiceQuiz) => "choice_quiz".to_string(),
         Some(TemplateKind::MemoryGrid) => "memory_grid".to_string(),
         Some(TemplateKind::SpotlightStory) => "spotlight_story".to_string(),
+        Some(TemplateKind::CookingGuide) => "cooking_guide".to_string(),
         None => String::new(),
     };
 
@@ -592,6 +593,42 @@ fn build_stage_view(
                         state: "idle".to_string(),
                     })
                     .collect();
+            }
+        }
+        Some(FastPackPayload::CookingGuide(cook)) => {
+            if let Some(step) = cook.steps.get(snap.round_index as usize) {
+                prompt = step.heading.clone();
+                story_body = step.body.clone();
+                has_audio = step.audio_cue.is_some();
+                if snap.round_index > 0 {
+                    options.push(CanvasOptionItemView {
+                        id: "prev_step".to_string(),
+                        label: "Previous".to_string(),
+                        sublabel: String::new(),
+                        emoji: String::new(),
+                        selected: false,
+                        state: "idle".to_string(),
+                    });
+                }
+                if let Some(secs) = step.timer_secs {
+                    options.push(CanvasOptionItemView {
+                        id: "start_timer".to_string(),
+                        label: format!("Start Timer ({secs}s)"),
+                        sublabel: step.timer_label.clone().unwrap_or_default(),
+                        emoji: String::new(),
+                        selected: false,
+                        state: "idle".to_string(),
+                    });
+                }
+                let is_last = (snap.round_index as usize) + 1 >= cook.steps.len();
+                options.push(CanvasOptionItemView {
+                    id: "next_step".to_string(),
+                    label: if is_last { "Done" } else { "Next Step" }.to_string(),
+                    sublabel: String::new(),
+                    emoji: String::new(),
+                    selected: false,
+                    state: "idle".to_string(),
+                });
             }
         }
         None => {

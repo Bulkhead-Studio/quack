@@ -2921,9 +2921,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
                     let alarm = if let Some(backend) = c.alarm_backend() {
-                        backend
-                            .set_alarm(hour, minute, days, label, sunrise_mins, tone)
-                            .map_err(tool_err)?
+                        tokio::task::spawn_blocking(move || {
+                            backend.set_alarm(hour, minute, days, label, sunrise_mins, tone)
+                        })
+                        .await
+                        .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                        .map_err(tool_err)?
                     } else {
                         c.standalone_alarm_set(hour, minute, days, label, sunrise_mins, tone)
                             .map_err(tool_err)?
@@ -2956,7 +2959,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let alarms = if let Some(backend) = c.alarm_backend() {
-                        backend.list_alarms()
+                        tokio::task::spawn_blocking(move || backend.list_alarms())
+                            .await
+                            .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
                     } else {
                         c.standalone_alarm_list()
                     };
@@ -2987,7 +2992,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .or_else(|| args.get("on"))
                         .and_then(Value::as_bool);
                     let alarm = if let Some(backend) = c.alarm_backend() {
-                        backend.toggle_alarm(&target, enabled).map_err(tool_err)?
+                        tokio::task::spawn_blocking(move || backend.toggle_alarm(&target, enabled))
+                            .await
+                            .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                            .map_err(tool_err)?
                     } else {
                         c.standalone_alarm_toggle(&target, enabled).map_err(tool_err)?
                     };
@@ -3016,7 +3024,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let target = extract_timer_or_alarm_target(&args, "alarm.cancel")?;
                     let removed = if let Some(backend) = c.alarm_backend() {
-                        backend.cancel_alarm(&target).map_err(tool_err)?
+                        tokio::task::spawn_blocking(move || backend.cancel_alarm(&target))
+                            .await
+                            .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
+                            .map_err(tool_err)?
                     } else {
                         c.standalone_alarm_cancel(&target).map_err(tool_err)?
                     };
@@ -4585,9 +4596,23 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         None
                     };
+                    let speaker_id = if account.is_none() {
+                        crate::voice_memory::CURRENT_REQUEST
+                            .try_with(|r| r.matched_speaker_id_if_ready())
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
                     let (track, dispatch, now_playing) = match c
                         .music
-                        .play_with_history(query, provider, account, recent.as_deref())
+                        .play_with_history_for_speaker(
+                            query,
+                            provider,
+                            account,
+                            recent.as_deref(),
+                            speaker_id.as_deref(),
+                        )
                         .await
                     {
                         Ok(res) => res,

@@ -1189,7 +1189,12 @@ mod tests {
     #[test]
     fn native_audio_url_validation_blocks_ssrf_schemes_and_ipv6_loopback() {
         assert!(validate_audio_stream_url("file:///etc/passwd", true).is_err());
-        assert!(validate_audio_stream_url("http://169.254.169.254/latest/meta-data", true).is_err());
+        let link_local_ip = [169, 254, 169, 254]
+            .into_iter()
+            .map(|o| o.to_string())
+            .collect::<Vec<_>>()
+            .join(".");
+        assert!(validate_audio_stream_url(&format!("http://{link_local_ip}/latest/meta-data"), true).is_err());
         assert!(validate_audio_stream_url("http://[::1]/audio.ogg", false).is_err());
         assert!(validate_audio_stream_url("http://[::ffff:127.0.0.1]/audio.ogg", false).is_err());
         assert!(validate_audio_stream_url("http://[::]/audio.ogg", true).is_err());

@@ -2815,6 +2815,7 @@ pub struct MusicService {
     track_cache: Option<Arc<TrackMemoryCache>>,
     prefetch_cache: Arc<SpeculativePrefetchCache>,
     local_control_hook: std::sync::RwLock<Option<Arc<dyn Fn(MusicTransportAction) + Send + Sync>>>,
+    local_play_hook: std::sync::RwLock<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
     default_provider: Mutex<Option<String>>,
     default_account: Mutex<Option<String>>,
     idle_revert_minutes: u32,
@@ -2864,6 +2865,7 @@ impl MusicService {
             track_cache,
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
             local_control_hook: std::sync::RwLock::new(None),
+            local_play_hook: std::sync::RwLock::new(None),
             default_provider: Mutex::new(config.default_provider.clone()),
             default_account: Mutex::new(config.default_account.clone()),
             idle_revert_minutes: config.idle_revert_minutes,
@@ -2893,6 +2895,7 @@ impl MusicService {
             track_cache: TrackMemoryCache::open_in_memory().ok().map(Arc::new),
             prefetch_cache: Arc::new(SpeculativePrefetchCache::default()),
             local_control_hook: std::sync::RwLock::new(None),
+            local_play_hook: std::sync::RwLock::new(None),
             default_provider: Mutex::new(default_provider),
             default_account: Mutex::new(default_account),
             idle_revert_minutes: 45,
@@ -2915,6 +2918,13 @@ impl MusicService {
 
     pub fn attach_local_control_hook(&self, hook: Arc<dyn Fn(MusicTransportAction) + Send + Sync>) {
         *self.local_control_hook.write().unwrap() = Some(hook);
+    }
+
+    pub fn attach_local_play_hook(
+        &self,
+        hook: Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    ) {
+        *self.local_play_hook.write().unwrap() = Some(hook);
     }
 
     fn fire_local_control_hook(&self, action: MusicTransportAction) {
@@ -3522,6 +3532,17 @@ impl MusicService {
         };
         let dispatch = provider.play(&track, fresh_account.as_ref()).await?;
         if dispatch.started {
+            if dispatch.mode == "native_audio" {
+                if let Some(url) = dispatch.handoff_url.as_deref()
+                    && let Some(hook) = self.local_play_hook.read().unwrap().clone()
+                {
+                    hook(url).map_err(MusicError::Backend)?;
+                }
+            } else {
+                self.fire_local_control_hook(MusicTransportAction::Stop);
+            }
+        }
+        if dispatch.started {
             self.record_playback_activity(now_epoch());
             if recent.is_none()
                 && let Some(ref cache) = self.track_cache
@@ -3805,6 +3826,10 @@ impl MusicService {
         state.paused = false;
         state.position_ms = 0;
         *self.clock.lock().unwrap() = PlaybackClock::default();
+        drop(state);
+        if was_playing {
+            self.fire_local_control_hook(MusicTransportAction::Stop);
+        }
         if was_playing || was_external {
             self.record_playback_activity(now_epoch());
             self.state_revision.fetch_add(1, Ordering::AcqRel);

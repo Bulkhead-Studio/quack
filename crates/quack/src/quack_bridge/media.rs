@@ -221,6 +221,8 @@ struct MusicSnapshot {
     lyrics_track: Option<LyricsTrack>,
     position: Option<u64>,
     duration_secs: Option<u64>,
+    duration_ms: Option<u64>,
+    active_account: String,
 }
 
 impl QuackApplianceController {
@@ -416,7 +418,6 @@ impl QuackUiDriver {
 
     pub(super) fn project_music(&mut self, screen: &impl Screen) {
         use quack_agent::music::MusicProviderKind;
-        use quack_agent::youtube::YouTubeStatus;
 
         let mirror_active = screen.get_mirror_active();
         if mirror_active && !self.last_mirror_active {
@@ -524,16 +525,8 @@ impl QuackUiDriver {
                 trim_allocator_heap();
             }
             self.controller.runtime.ctx.sounds.close();
-            let yt_state = self.controller.runtime.ctx.youtube.playback_state();
-            let paired_youtube_wpe = provider.provider_kind == Some(MusicProviderKind::YouTubeMusic)
-                && provider.track_id.as_ref().is_some_and(|tid| {
-                    yt_state.status != YouTubeStatus::Idle
-                        && yt_state.video_id.as_ref() == Some(tid)
-                });
-            if !paired_youtube_wpe {
-                let _ = self.controller.runtime.ctx.youtube.stop();
-                crate::ui::webview::request_close_youtube();
-            }
+            let _ = self.controller.runtime.ctx.youtube.stop();
+            crate::ui::webview::request_close_youtube();
             if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
                 let _ = self.core_tx.send(CoreEvent::Ui(
                     crate::core::UiEvent::MusicTransport {
@@ -561,10 +554,8 @@ impl QuackUiDriver {
             && let Some(airplay) = airplay.filter(|session| session.is_audio_session())
         {
             let position = airplay.position_ms();
-            let duration_secs = airplay
-                .duration_ms()
-                .filter(|&ms| ms > 0)
-                .map(|ms| (ms + 500) / 1000);
+            let raw_duration_ms = airplay.duration_ms().filter(|&ms| ms > 0);
+            let duration_secs = raw_duration_ms.map(|ms| (ms + 500) / 1000);
             let artwork = airplay
                 .cover
                 .map(|path| MusicArtwork::AirPlay(path, airplay.cover_at));
@@ -599,15 +590,15 @@ impl QuackUiDriver {
                 lyrics_track,
                 position,
                 duration_secs,
+                duration_ms: raw_duration_ms,
+                active_account: String::new(),
             })
         } else if local_music_active {
-            let source = match provider
-                .active_account_name
-                .as_deref()
-                .filter(|name| !name.is_empty())
-            {
-                Some(account) => format!("{} · {account}", provider.source_label),
-                None => provider.source_label,
+            let active_account = provider.active_account_name.unwrap_or_default();
+            let source = if !active_account.is_empty() {
+                format!("{} · {active_account}", provider.source_label)
+            } else {
+                provider.source_label
             };
             let album = provider.album.unwrap_or_default();
             let provider_id = provider.active_provider_id.unwrap_or_default();
@@ -624,10 +615,8 @@ impl QuackUiDriver {
             } else {
                 String::new()
             };
-            let duration_secs = provider
-                .duration_ms
-                .filter(|&ms| ms > 0)
-                .map(|ms| (ms + 500) / 1000);
+            let raw_duration_ms = provider.duration_ms.filter(|&ms| ms > 0);
+            let duration_secs = raw_duration_ms.map(|ms| (ms + 500) / 1000);
             let lyrics_track = Some(LyricsTrack {
                 owner: format!("provider:{provider_id}"),
                 title: provider.title.clone(),
@@ -650,6 +639,8 @@ impl QuackUiDriver {
                 lyrics_track,
                 position: Some(provider.position_ms),
                 duration_secs,
+                duration_ms: raw_duration_ms,
+                active_account,
             })
         } else {
             None
@@ -662,6 +653,8 @@ impl QuackUiDriver {
             lyrics_track,
             position,
             duration_secs,
+            duration_ms,
+            active_account,
         }) = state
         else {
             if self.quack_music_active {
@@ -671,6 +664,7 @@ impl QuackUiDriver {
                 self.music_cover = None;
                 self.music_cover_rx = None;
                 self.music_cover_dirty = false;
+                self.last_airplay_extended = None;
                 self.last_lyrics_track = None;
                 self.last_lyrics_duration_secs = None;
                 self.music_lyrics_rx = None;
@@ -678,6 +672,7 @@ impl QuackUiDriver {
                 screen.set_music(None);
                 screen.set_music_cover(None, false);
                 screen.set_music_control_target("");
+                screen.set_airplay_extended(0, 0, "", 0, &[]);
                 screen.set_music_lyrics_open(false);
                 screen.set_music_lyrics("", "", "", "");
             }
@@ -784,6 +779,58 @@ impl QuackUiDriver {
             screen.set_music_control_target(&key.2);
             self.last_music_key = Some(key);
         }
+        let sleep_end_ms = self.controller.runtime.ctx.ambient.state().sleep_end_ms;
+        let now_ms = (crate::timers::now_unix() * 1000.0).round().max(0.0) as u64;
+        let sleep_timer_mins = sleep_end_ms
+            .filter(|&end_ms| end_ms > now_ms)
+            .map(|end_ms| (end_ms - now_ms).div_ceil(60_000).min(720) as i32)
+            .unwrap_or(0);
+        let transfer_rooms: Vec<String> = self
+            .controller
+            .runtime
+            .ctx
+            .family_link
+            .list_peers_redacted()
+            .into_iter()
+            .filter(|p| {
+                p.scope == quack_agent::family_link::LinkScope::SameHome
+                    && p.capabilities.sync_media
+            })
+            .map(|p| p.name)
+            .collect();
+        let ext_progress = position.unwrap_or(0).min(i32::MAX as u64) as i32;
+        let ext_duration = duration_ms.unwrap_or(0).min(i32::MAX as u64) as i32;
+        let now = Instant::now();
+        let should_push_ext = match self.last_airplay_extended.as_ref() {
+            None => true,
+            Some((prev_prog, prev_dur, prev_acc, prev_sleep, prev_rooms)) => {
+                *prev_dur != ext_duration
+                    || *prev_acc != active_account
+                    || *prev_sleep != sleep_timer_mins
+                    || *prev_rooms != transfer_rooms
+                    || (ext_progress - *prev_prog).abs() >= 250
+                    || (*prev_prog != ext_progress
+                        && now.saturating_duration_since(self.last_airplay_extended_at)
+                            >= Duration::from_millis(500))
+            }
+        };
+        if should_push_ext {
+            screen.set_airplay_extended(
+                ext_progress,
+                ext_duration,
+                &active_account,
+                sleep_timer_mins,
+                &transfer_rooms,
+            );
+            self.last_airplay_extended = Some((
+                ext_progress,
+                ext_duration,
+                active_account,
+                sleep_timer_mins,
+                transfer_rooms,
+            ));
+            self.last_airplay_extended_at = now;
+        }
     }
 
     pub(super) fn project_cameras(&mut self, screen: &impl Screen, phase: crate::core::Phase) {
@@ -843,8 +890,6 @@ impl QuackUiDriver {
     }
 
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
-        use quack_agent::music::MusicProviderKind;
-
         let youtube = &self.controller.runtime.ctx.youtube;
         let revision = youtube.stop_revision();
         if revision != self.last_youtube_stop_revision {
@@ -866,15 +911,9 @@ impl QuackUiDriver {
                     trim_allocator_heap();
                 }
                 self.controller.runtime.ctx.sounds.close();
-                let np = self.controller.runtime.ctx.music.now_playing();
-                let paired_youtube_music = np.provider_kind == Some(MusicProviderKind::YouTubeMusic)
-                    && (np.playing || np.paused)
-                    && np.track_id.as_ref().is_some_and(|tid| state.video_id.as_ref() == Some(tid));
-                if !paired_youtube_music {
-                    self.controller.stop_local_music();
-                    self.last_local_music_active = false;
-                    self.last_local_music_playing = false;
-                }
+                self.controller.stop_local_music();
+                self.last_local_music_active = false;
+                self.last_local_music_playing = false;
                 if self
                     .controller
                     .airplay_music
@@ -907,16 +946,9 @@ impl QuackUiDriver {
         if self.last_youtube_webview_active && !webview_active && !just_launched {
             let state = youtube.playback_state();
             if state.status != YouTubeStatus::Idle {
-                let np = self.controller.runtime.ctx.music.now_playing();
-                let paired_youtube_music = np.provider_kind == Some(MusicProviderKind::YouTubeMusic)
-                    && (np.playing || np.paused)
-                    && np.track_id.as_ref().is_some_and(|tid| state.video_id.as_ref() == Some(tid));
                 let _ = youtube.stop();
                 self.controller.stop_youtube_receiver();
                 self.last_youtube_stop_revision = youtube.stop_revision();
-                if paired_youtube_music {
-                    self.controller.stop_local_music();
-                }
             }
         }
         self.last_youtube_webview_active = webview_active;

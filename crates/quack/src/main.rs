@@ -512,6 +512,7 @@ fn go<S: Screen>(
         screenshot_dir: cfg.ui.screenshot_dir.clone().into(),
         aec_enabled: cfg.audio.aec,
         stop_word_enabled,
+        night_voice_cap_pct: cfg.audio.night_voice_cap_pct,
         ..Default::default()
     };
     let quack_controller = match quack::quack_bridge::QuackApplianceController::from_config(
@@ -519,6 +520,7 @@ fn go<S: Screen>(
     ) {
         Ok(controller) => {
             controller.attach_wake_enrollment(Arc::clone(&mic), enroll_rx);
+            controller.attach_audio_backends(player.clone());
             if matches!(prepared.kind, Kind::Gpu | Kind::Software) {
                 controller.start_dial(cfg);
                 controller.start_spotify_connect(cfg, player.clone());

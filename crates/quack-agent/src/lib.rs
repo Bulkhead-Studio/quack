@@ -70,8 +70,9 @@ pub use canvas::{
     CanvasShowRequest, CanvasVoiceSink, FixtureCanvasGenerator, canvas_tools,
 };
 pub use canvas_templates::{
-    CANVAS_CSP, CanvasCommandSpec, CreativeCanvasPayload, FastPackPayload, MAX_CANVAS_HTML_BYTES,
-    TemplateKind, render_template_html, sanitize_and_wrap_creative_html, validate_fast_pack,
+    CANVAS_CSP, CanvasCommandSpec, CookingGuidePack, CookingStep, CreativeCanvasPayload,
+    FastPackPayload, MAX_CANVAS_HTML_BYTES, TemplateKind, render_template_html,
+    sanitize_and_wrap_creative_html, validate_fast_pack,
 };
 pub use character::{CharacterCatalog, CharacterListItem, CharacterPack, CharacterSwitchResult};
 pub use character_pipeline::{

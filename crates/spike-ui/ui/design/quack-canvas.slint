@@ -852,8 +852,8 @@ export component QuackCanvasStage inherits Rectangle {
             }
         }
 
-        // 5. Spotlight Story Stage.
-        if !root.completed && root.tier != "error" && root.template-kind == "spotlight_story": Rectangle {
+        // 5. Spotlight Story & Cooking Guide Stage.
+        if !root.completed && root.tier != "error" && (root.template-kind == "spotlight_story" || root.template-kind == "cooking_guide"): Rectangle {
             x: root.pad-x;
             y: 100px;
             width: root.content-w;
@@ -948,7 +948,11 @@ export component QuackCanvasStage inherits Rectangle {
                     st-touch := TouchArea {
                         clicked => {
                             Feedback.tap();
-                            root.interact("choose_branch", ch.id);
+                            if (root.template-kind == "cooking_guide") {
+                                root.interact(ch.id, "");
+                            } else {
+                                root.interact("choose_branch", ch.id);
+                            }
                         }
                     }
                 }

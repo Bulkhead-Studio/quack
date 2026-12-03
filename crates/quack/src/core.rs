@@ -86,6 +86,34 @@ pub enum UiEvent {
     MirrorAction(u64, crate::airplay::VideoAction),
     /// The control center's do-not-disturb expiration, or None to clear it.
     DoNotDisturb(Option<u64>),
+    /// Adjust persisted floor-protected alarm volume (`30..=100`).
+    ControlAlarmVolume(u8),
+}
+
+#[derive(Debug, Clone)]
+pub enum AlarmToolOp {
+    List,
+    Set {
+        hour: u8,
+        minute: u8,
+        days: u8,
+        label: Option<String>,
+        sunrise_mins: u8,
+        tone: Option<String>,
+    },
+    Toggle {
+        id_or_query: String,
+        enabled: Option<bool>,
+    },
+    Cancel {
+        id_or_query: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum AlarmToolResp {
+    List(Vec<quack_agent::AlarmSummary>),
+    One(quack_agent::AlarmSummary),
 }
 
 pub enum CoreEvent {
@@ -111,6 +139,10 @@ pub enum CoreEvent {
     /// Reconcile the latest saved percentage after a settings edit or undo.
     QuackVolume,
     SpeakerVolume(SpeakerVolumeAction, SpeakerVolumeReply),
+    AlarmTool(
+        AlarmToolOp,
+        std::sync::mpsc::Sender<Result<AlarmToolResp, String>>,
+    ),
     QuackBrightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
     QuackWakeWord {
@@ -269,6 +301,7 @@ pub enum UiCommand {
         muted: bool,
         reveal: bool,
     },
+    AlarmVolume(u8),
     Brightness(u8),
     QuackFocus(quack_agent::state::FocusMode),
     QuackRestartRequested,
@@ -514,6 +547,8 @@ pub struct CoreConfig {
     /// Play an audible wake chime on hands-free `VoiceTrigger::Wake` (`false` by default for
     /// Nest-Hub-style silent visual top-bar wake; explicit `VoiceTrigger::Talk` tap still chimes).
     pub wake_chime: bool,
+    /// Relative Voice rail ceiling during Night/Sleep focus (`5..=100`).
+    pub night_voice_cap_pct: u8,
 }
 
 impl Default for CoreConfig {
@@ -530,6 +565,7 @@ impl Default for CoreConfig {
             stop_word_enabled: false,
             snooze_word_enabled: false,
             wake_chime: false,
+            night_voice_cap_pct: 35,
         }
     }
 }
@@ -844,6 +880,92 @@ pub struct Core {
     enroll_active: bool,
     /// Timestamp when `QuackVoicePauseMic` explicitly paused uplink while waiting on a Sound Pack.
     mic_pause_started_at: Option<Instant>,
+    sunrise_dismissed: bool,
+    sunrise_activity_seq: u64,
+    sunrise_last_pct: Option<u8>,
+    music_sleep_fade_start: Option<Instant>,
+}
+
+fn alarm_to_summary(a: &Alarm) -> quack_agent::AlarmSummary {
+    quack_agent::AlarmSummary {
+        id: a.id,
+        hour: a.hour,
+        minute: a.minute,
+        days: a.days,
+        on: a.on,
+        label: a.label.clone(),
+        sunrise_mins: a.sunrise_mins,
+        tone: a.tone.clone(),
+    }
+}
+
+struct CoreAlarmBackend {
+    core_tx: ChanSender<CoreEvent>,
+}
+
+impl CoreAlarmBackend {
+    fn invoke(&self, op: AlarmToolOp) -> Result<AlarmToolResp, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.core_tx
+            .send(CoreEvent::AlarmTool(op, tx))
+            .map_err(|_| "alarm core unavailable".to_string())?;
+        rx.recv()
+            .map_err(|_| "alarm core request cancelled".to_string())?
+    }
+}
+
+impl quack_agent::AlarmToolBackend for CoreAlarmBackend {
+    fn list_alarms(&self) -> Vec<quack_agent::AlarmSummary> {
+        match self.invoke(AlarmToolOp::List) {
+            Ok(AlarmToolResp::List(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    fn set_alarm(
+        &self,
+        hour: u8,
+        minute: u8,
+        days: u8,
+        label: Option<String>,
+        sunrise_mins: u8,
+        tone: Option<String>,
+    ) -> Result<quack_agent::AlarmSummary, String> {
+        match self.invoke(AlarmToolOp::Set {
+            hour,
+            minute,
+            days,
+            label,
+            sunrise_mins,
+            tone,
+        })? {
+            AlarmToolResp::One(a) => Ok(a),
+            AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
+        }
+    }
+
+    fn toggle_alarm(
+        &self,
+        id_or_query: &str,
+        enabled: Option<bool>,
+    ) -> Result<quack_agent::AlarmSummary, String> {
+        match self.invoke(AlarmToolOp::Toggle {
+            id_or_query: id_or_query.to_string(),
+            enabled,
+        })? {
+            AlarmToolResp::One(a) => Ok(a),
+            AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
+        }
+    }
+
+    fn cancel_alarm(&self, id_or_query: &str) -> Result<quack_agent::AlarmSummary, String> {
+        match self.invoke(AlarmToolOp::Cancel {
+            id_or_query: id_or_query.to_string(),
+        })? {
+            AlarmToolResp::One(a) => Ok(a),
+            AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
+        }
+    }
 }
 
 const PAUSED_LISTENING_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -872,7 +994,7 @@ fn level_to_bar(db: f32) -> f32 {
 impl Core {
     pub fn new(
         mut cfg: CoreConfig,
-        d: Deps,
+        mut d: Deps,
         quack: Arc<crate::quack_bridge::QuackApplianceController>,
         core_tx: ChanSender<CoreEvent>,
     ) -> Core {
@@ -881,6 +1003,16 @@ impl Core {
         let initial_settings = quack.runtime().ctx.settings.get();
         if initial_settings.muted {
             d.player.set_speaker_muted(true);
+        }
+        if let Some(ref mut vol) = d.volume {
+            if let Some(saved_alarm) = d.settings.as_ref().and_then(|s| s.alarm_volume()) {
+                vol.set_initial_alarm_percent(saved_alarm);
+            }
+            vol.apply_rail_gains(
+                &d.player,
+                initial_settings.focus_mode.is_sleep(),
+                cfg.night_voice_cap_pct,
+            );
         }
         let initial_quack_brightness = Some((
             initial_settings.brightness,
@@ -901,6 +1033,12 @@ impl Core {
                     .send(CoreEvent::SpeakerVolume(action, reply))
                     .map_err(|_| "speaker control is unavailable".to_string())
             });
+        quack
+            .runtime()
+            .ctx
+            .attach_alarm_backend(Arc::new(CoreAlarmBackend {
+                core_tx: core_tx.clone(),
+            }));
         Core {
             cfg,
             d,
@@ -938,6 +1076,10 @@ impl Core {
             quack_pending_ready: VecDeque::new(),
             enroll_active: false,
             mic_pause_started_at: None,
+            sunrise_dismissed: false,
+            sunrise_activity_seq: 0,
+            sunrise_last_pct: None,
+            music_sleep_fade_start: None,
         }
     }
 
@@ -957,6 +1099,9 @@ impl Core {
         self.send_control();
         self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
         self.publish_volume(false);
+        if let Some(v) = &self.d.volume {
+            self.ui(UiCommand::AlarmVolume(v.alarm_percent()));
+        }
         self.tick();
         let second = Duration::from_secs(1);
         let frame = Duration::from_secs_f64(1.0 / self.cfg.fps.max(1) as f64);
@@ -1023,6 +1168,61 @@ impl Core {
                     let _ = reply.send(self.on_speaker_volume(action));
                 }
             }
+            CoreEvent::AlarmTool(op, reply) => {
+                let res = match op {
+                    AlarmToolOp::List => Ok(AlarmToolResp::List(
+                        self.d.alarms.list().iter().map(alarm_to_summary).collect(),
+                    )),
+                    AlarmToolOp::Set {
+                        hour,
+                        minute,
+                        days,
+                        label,
+                        sunrise_mins,
+                        tone,
+                    } => {
+                        let id = self.d.alarms.add_with_options(
+                            hour,
+                            minute,
+                            days,
+                            label,
+                            sunrise_mins,
+                            tone,
+                        );
+                        self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+                        self.d
+                            .alarms
+                            .list()
+                            .iter()
+                            .find(|a| a.id == id)
+                            .map(alarm_to_summary)
+                            .map(AlarmToolResp::One)
+                            .ok_or_else(|| "created alarm missing".to_string())
+                    }
+                    AlarmToolOp::Toggle {
+                        id_or_query,
+                        enabled,
+                    } => {
+                        if let Some(updated) = self.d.alarms.toggle(&id_or_query, enabled) {
+                            self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+                            Ok(AlarmToolResp::One(alarm_to_summary(&updated)))
+                        } else {
+                            Err(format!("alarm '{id_or_query}' not found"))
+                        }
+                    }
+                    AlarmToolOp::Cancel { id_or_query } => {
+                        if let Some(id) = self.d.alarms.find_by_time_or_label(&id_or_query)
+                            && let Some(removed) = self.d.alarms.remove(id)
+                        {
+                            self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+                            Ok(AlarmToolResp::One(alarm_to_summary(&removed)))
+                        } else {
+                            Err(format!("alarm '{id_or_query}' not found"))
+                        }
+                    }
+                };
+                let _ = reply.send(res);
+            }
             CoreEvent::QuackBrightness(p) => {
                 let rev = self.quack.runtime().ctx.settings.get().revision;
                 if self.initial_quack_brightness.take() == Some((p, rev)) {
@@ -1032,6 +1232,12 @@ impl Core {
             }
             CoreEvent::QuackFocus(mode) => {
                 self.focus_mode = mode;
+                if mode.is_sleep() {
+                    self.sunrise_last_pct = None;
+                }
+                if let Some(v) = &self.d.volume {
+                    v.apply_rail_gains(&self.d.player, mode.is_sleep(), self.cfg.night_voice_cap_pct);
+                }
                 self.ui(UiCommand::QuackFocus(mode));
             }
             CoreEvent::QuackWakeWord {
@@ -2101,10 +2307,17 @@ impl Core {
         self.refresh_rows(true);
         self.set_phase(Phase::Ringing);
         if self.bell.is_none() {
-            self.bell = Some(self.d.player.play_repeated(
+            let night_active = self.night();
+            let cap = self.cfg.night_voice_cap_pct;
+            if let Some(v) = &mut self.d.volume {
+                v.begin_alarm_override();
+                v.apply_rail_gains(&self.d.player, night_active, cap);
+            }
+            self.bell = Some(self.d.player.play_repeated_on_rail(
                 &self.cues.bell,
                 self.cfg.bell_repeats.max(1),
                 self.cfg.bell_gap,
+                audio::AudioRail::Alarm,
             ));
         }
     }
@@ -2142,6 +2355,12 @@ impl Core {
     fn clear_ringing(&mut self) {
         if let Some(b) = self.bell.take() {
             self.d.player.stop(b);
+        }
+        let night_active = self.night();
+        let cap = self.cfg.night_voice_cap_pct;
+        if let Some(v) = &mut self.d.volume {
+            v.end_alarm_override();
+            v.apply_rail_gains(&self.d.player, night_active, cap);
         }
         for id in std::mem::take(&mut self.ringing) {
             self.alarm_ids.retain(|a| *a != id);
@@ -2253,6 +2472,19 @@ impl Core {
             UiEvent::AlarmDelete(id) => {
                 self.d.alarms.remove(id);
                 self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+            }
+            UiEvent::ControlAlarmVolume(pct) => {
+                let night_active = self.night();
+                let cap = self.cfg.night_voice_cap_pct;
+                if let Some(v) = &mut self.d.volume {
+                    v.apply_alarm(VolumeRequest::Exact(pct.clamp(30, 100)), Instant::now());
+                    v.apply_rail_gains(&self.d.player, night_active, cap);
+                    let alarm_pct = v.alarm_percent();
+                    if let Some(s) = &self.d.settings {
+                        s.save_alarm_volume(alarm_pct);
+                    }
+                    self.ui(UiCommand::AlarmVolume(alarm_pct));
+                }
             }
             UiEvent::CountdownTick => {
                 if !self.speaker_busy() {
@@ -2643,15 +2875,37 @@ impl Core {
     }
 
     fn on_volume_inner(&mut self, r: VolumeRequest, allow_unmute: bool) {
+        let night_active = self.night();
+        let cap = self.cfg.night_voice_cap_pct;
+        let is_ringing_step =
+            self.phase == Phase::Ringing && matches!(r, VolumeRequest::Step { .. });
+        let was_muted = self.d.player.is_speaker_muted();
         let Some(v) = &mut self.d.volume else {
             log::debug!("volume {r:?}: no volume control");
             return;
         };
-        let was_muted = self.d.player.is_speaker_muted();
+        if is_ringing_step {
+            let changed = v.apply_alarm(r, Instant::now());
+            v.apply_rail_gains(&self.d.player, night_active, cap);
+            let alarm_pct = v.alarm_percent();
+            if changed {
+                if let Some(s) = &self.d.settings {
+                    s.save_alarm_volume(alarm_pct);
+                }
+            }
+            self.ui(UiCommand::AlarmVolume(alarm_pct));
+            self.ui(UiCommand::Volume {
+                percent: alarm_pct,
+                muted: was_muted,
+                reveal: true,
+            });
+            return;
+        }
         if was_muted && !allow_unmute && matches!(r, VolumeRequest::Exact(p) if p > 0) {
             return;
         }
         let changed = v.apply(r, Instant::now());
+        v.apply_rail_gains(&self.d.player, night_active, cap);
         let percent = v.percent();
         // A beep at the new level; also at a fresh press at the end of the range (nothing
         // changed, but the press is heard), never for Home Assistant's own changes.
@@ -2776,11 +3030,17 @@ impl Core {
     /// Saves the volume a second after the last change (`quiet` = 0: now).
     fn save_volume(&mut self, quiet: Duration) {
         let Some(v) = &mut self.d.volume else { return };
-        if let Some(p) = v.take_unsaved(Instant::now(), quiet) {
+        let now = Instant::now();
+        if let Some(p) = v.take_unsaved(now, quiet) {
             if p > 0 {
                 if let Some(s) = &self.d.settings {
                     s.save_volume(p);
                 }
+            }
+        }
+        if let Some(ap) = v.take_unsaved_alarm(now, quiet) {
+            if let Some(s) = &self.d.settings {
+                s.save_alarm_volume(ap);
             }
         }
     }
@@ -2797,6 +3057,8 @@ impl Core {
         self.ring_due();
         self.refresh_rows(false);
         self.refresh_external_media_grace();
+        self.tick_ambient_and_music_sleep(now);
+        self.tick_sunrise_ramp();
         if self.d.mic.stop_listening() != self.stop_wanted(self.phase) {
             self.sync_mic_guards();
         }
@@ -2884,6 +3146,84 @@ impl Core {
         }
         if now.duration_since(self.last_stats) >= self.cfg.stats_every {
             self.stats_line();
+        }
+    }
+
+    fn tick_ambient_and_music_sleep(&mut self, now: Instant) {
+        let night_active = self.night();
+        let cap = self.cfg.night_voice_cap_pct;
+        let unix_ms = (now_unix() * 1000.0) as u64;
+        let action = self
+            .quack
+            .runtime()
+            .ctx
+            .ambient
+            .tick_sleep_timer(unix_ms);
+        match action {
+            quack_agent::ambient::SleepTimerAction::BeginLogFade30s {
+                target: quack_agent::ambient::SleepTarget::Music,
+                ..
+            } => {
+                self.music_sleep_fade_start = Some(now);
+            }
+            quack_agent::ambient::SleepTimerAction::SilentStop { target, .. } => {
+                self.music_sleep_fade_start = None;
+                if let Some(v) = &self.d.volume {
+                    v.apply_rail_gains(&self.d.player, night_active, cap);
+                } else {
+                    self.d.player.set_rail_gain(audio::AudioRail::Media, 1.0);
+                }
+                if target == quack_agent::ambient::SleepTarget::Music {
+                    self.quack.stop_local_music();
+                }
+            }
+            _ => {}
+        }
+        if let Some(start) = self.music_sleep_fade_start {
+            let t = (now.saturating_duration_since(start).as_secs_f32() / 30.0).clamp(0.0, 1.0);
+            let base_media = self
+                .d
+                .volume
+                .as_ref()
+                .and_then(|v| {
+                    v.rail_gains(night_active, cap)
+                        .into_iter()
+                        .find_map(|(r, g)| (r == audio::AudioRail::Media).then_some(g))
+                })
+                .unwrap_or(1.0);
+            self.d
+                .player
+                .set_rail_gain(audio::AudioRail::Media, (base_media * 10f32.powf(-3.0 * t)).clamp(0.0, 1.0));
+        }
+    }
+
+    fn tick_sunrise_ramp(&mut self) {
+        if self.focus_mode.is_sleep() || self.phase == Phase::Ringing {
+            if self.phase == Phase::Ringing {
+                self.sunrise_last_pct = None;
+                self.sunrise_dismissed = false;
+            }
+            return;
+        }
+        let seq = crate::ui::screen::user_activity_seq();
+        let Some(progress) = self.d.alarms.sunrise_progress(crate::alarms::Now::local()) else {
+            self.sunrise_dismissed = false;
+            self.sunrise_activity_seq = seq;
+            self.sunrise_last_pct = None;
+            return;
+        };
+        if self.sunrise_last_pct.is_none() {
+            self.sunrise_activity_seq = seq;
+        } else if seq != self.sunrise_activity_seq {
+            self.sunrise_dismissed = true;
+        }
+        if self.sunrise_dismissed {
+            return;
+        }
+        let pct = (10.0 + progress * 60.0).round().clamp(10.0, 70.0) as u8;
+        if Some(pct) != self.sunrise_last_pct {
+            self.sunrise_last_pct = Some(pct);
+            self.ui(UiCommand::Brightness(pct));
         }
     }
 
@@ -6277,5 +6617,142 @@ mod tests {
         assert_eq!(core.phase, Phase::Ringing);
         core.handle(CoreEvent::Ui(UiEvent::Stop));
         assert_eq!(core.phase, Phase::Home);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn ringing_volume_keys_adjust_alarm_volume_and_respect_shadow_mute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let mut volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(40),
+            Some(40),
+        );
+        volume.set_initial_alarm_percent(60);
+        volume.set_shadow_mute(true);
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            quack,
+            core_tx,
+        );
+
+        core.d.timers.start_local(Some("Tea".into()), 0, now_unix());
+        core.tick();
+        assert_eq!(core.phase, Phase::Ringing);
+        let _ = commands.try_iter().count();
+
+        core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: 1, repeat: false }));
+        let v = core.d.volume.as_ref().unwrap();
+        assert_eq!(v.percent(), 40, "ringing Volume+ must leave media volume unchanged");
+        assert!(v.alarm_percent() > 60, "ringing Volume+ must raise alarm_percent");
+        assert!(v.is_shadow_muted(), "0 dB QA shadow mute must stay supreme");
+        assert!(!player.is_speaker_muted());
+
+        // Step down repeatedly to verify min clamp >= 30%.
+        for _ in 0..15 {
+            core.handle(CoreEvent::Volume(VolumeRequest::Step { dir: -1, repeat: false }));
+        }
+        let v = core.d.volume.as_ref().unwrap();
+        assert_eq!(v.percent(), 40);
+        assert_eq!(v.alarm_percent(), 30);
+        assert!(v.is_shadow_muted());
+        assert!(commands.try_iter().any(|c| matches!(c, UiCommand::AlarmVolume(30))));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn alarm_tool_backend_crud_updates_core_alarms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        let backend = quack
+            .runtime()
+            .ctx
+            .alarm_backend()
+            .expect("Core::new attaches CoreAlarmBackend");
+        let worker = std::thread::spawn(move || {
+            let created = backend
+                .set_alarm(
+                    7,
+                    15,
+                    0b0001_0101,
+                    Some("Workout".into()),
+                    15,
+                    Some("chime".into()),
+                )
+                .expect("set_alarm");
+            assert_eq!((created.hour, created.minute, created.sunrise_mins), (7, 15, 15));
+            let listed = backend.list_alarms();
+            assert_eq!(listed.len(), 1);
+            let toggled = backend.toggle_alarm("workout", Some(false)).expect("toggle");
+            assert!(!toggled.on);
+            let removed = backend.cancel_alarm("workout").expect("cancel");
+            assert_eq!(removed.id, created.id);
+        });
+
+        while !worker.is_finished() {
+            if let Ok(ev) = core_rx.recv_timeout(Duration::from_millis(20)) {
+                core.handle(ev);
+            }
+        }
+        while let Ok(ev) = core_rx.try_recv() {
+            core.handle(ev);
+        }
+        worker.join().unwrap();
+        assert!(core.d.alarms.list().is_empty());
+        assert!(commands.try_iter().any(|c| matches!(c, UiCommand::Alarms(_))));
     }
 }
