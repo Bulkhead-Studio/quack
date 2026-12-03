@@ -878,6 +878,9 @@ impl Core {
         let cues = cfg.sounds_dir.as_deref().map_or_else(Cues::new, Cues::load);
         cfg.wake_chime |= quack.wake_chime();
         let initial_settings = quack.runtime().ctx.settings.get();
+        if initial_settings.muted {
+            d.player.set_speaker_muted(true);
+        }
         let initial_quack_brightness = Some((
             initial_settings.brightness,
             initial_settings.revision,
@@ -2656,8 +2659,10 @@ impl Core {
             }
         }
         // Never persist 0% as the boot volume so alarms and bells remain audible across reboots.
-        if (changed || mute_changed) && percent > 0 && !matches!(r, VolumeRequest::Set(_)) {
-            self.persist_volume(percent);
+        if (changed || mute_changed) && !matches!(r, VolumeRequest::Set(_)) {
+            let vol_patch = (percent > 0).then_some(percent);
+            let muted_patch = (mute_changed && !self.d.player.is_speaker_muted()).then_some(false);
+            self.persist_volume_state(vol_patch, muted_patch);
         }
         if is_key && (changed || fresh) && !self.speaker_busy() && !self.d.player.is_speaker_muted() {
             self.d.player.play_if_idle(&audio::cues::volume_tick());
@@ -2710,9 +2715,14 @@ impl Core {
         // Prepare the new gain before resuming audio.
         self.d.player.set_speaker_muted(muted);
         self.publish_volume(true);
-        if changed && percent > 0 {
-            self.persist_volume(percent);
-        }
+        let vol_patch = (changed && percent > 0).then_some(percent);
+        let muted_patch = matches!(
+            action,
+            SpeakerVolumeAction::Mute | SpeakerVolumeAction::Unmute
+        )
+        .then_some(muted)
+        .or_else(|| (!muted && self.quack.runtime().ctx.settings.get().muted).then_some(false));
+        self.persist_volume_state(vol_patch, muted_patch);
         Ok(SpeakerVolumeState { percent, muted })
     }
 
@@ -2726,13 +2736,17 @@ impl Core {
         }
     }
 
-    fn persist_volume(&self, percent: u8) {
+    fn persist_volume_state(&self, percent: Option<u8>, muted: Option<bool>) {
+        if percent.is_none() && muted.is_none() {
+            return;
+        }
         let patch = quack_agent::state::SettingsPatch {
-            volume: Some(percent),
+            volume: percent,
+            muted,
             ..Default::default()
         };
         if let Err(err) = self.quack.runtime().ctx.settings.patch(patch) {
-            log::warn!("could not persist Quack volume: {err}");
+            log::warn!("could not persist Quack volume/mute: {err}");
         }
         self.quack.mark_ui_dirty();
     }
@@ -3608,6 +3622,78 @@ mod tests {
         assert_eq!(state.percent, 5);
         assert!(!state.muted);
         assert!(!player.is_speaker_muted());
+    }
+
+    #[test]
+    fn core_new_honors_persisted_muted_and_unmute_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                muted: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(quack.runtime().ctx.settings.get().muted);
+
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(0),
+            Some(70),
+        );
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        assert!(
+            player.is_speaker_muted(),
+            "Core::new must apply persisted settings.muted on startup"
+        );
+
+        core.handle(CoreEvent::Volume(VolumeRequest::Step {
+            dir: 1,
+            repeat: false,
+        }));
+        assert!(!player.is_speaker_muted());
+        assert!(!quack.runtime().ctx.settings.get().muted);
+
+        let muted_state = core.on_speaker_volume(SpeakerVolumeAction::Mute).unwrap();
+        assert!(muted_state.muted);
+        assert!(player.is_speaker_muted());
+        assert!(quack.runtime().ctx.settings.get().muted);
+
+        let unmuted_state = core.on_speaker_volume(SpeakerVolumeAction::Unmute).unwrap();
+        assert!(!unmuted_state.muted);
+        assert!(!player.is_speaker_muted());
+        assert!(!quack.runtime().ctx.settings.get().muted);
     }
 
     #[test]
