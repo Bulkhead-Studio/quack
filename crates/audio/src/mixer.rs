@@ -111,6 +111,37 @@ enum Kind {
     },
 }
 
+/// Logical software gain rail inside [`MixBus`].
+///
+/// Decouples alarms/timers (`Alarm`), voice TTS (`Voice`), music/ambient (`Media`), and system UI
+/// cues (`Earcon`). `Alarm` bypasses normal speaker mute (`MixBus::set_speaker_muted`) while still
+/// obeying the `0 dB` QA gate (`silent_output`, post-tap digital zeroing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum AudioRail {
+    Alarm = 0,
+    Voice = 1,
+    Media = 2,
+    Earcon = 3,
+}
+
+impl AudioRail {
+    pub const COUNT: usize = 4;
+    pub const ALL: [Self; Self::COUNT] = [Self::Alarm, Self::Voice, Self::Media, Self::Earcon];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FadeState {
+    left: usize,
+    total: usize,
+    log: bool,
+}
+
 enum Done {
     Ended(u64),
     Stopped,
@@ -118,11 +149,12 @@ enum Done {
 
 struct Voice {
     id: SourceId,
+    rail: AudioRail,
     kind: Kind,
     /// Absolute output frame of its first sample (it starts at once if already past).
     start_at: u64,
-    /// (frames left, fade length) once a stop was requested.
-    fade: Option<(usize, usize)>,
+    /// Fade-out countdown once a stop or timed fade-out was requested.
+    fade: Option<FadeState>,
     /// Absolute frame of the first sample actually mixed.
     first: Option<u64>,
     done: Option<Done>,
@@ -136,14 +168,16 @@ struct State {
     /// Sources whose last sample was mixed, with the absolute frame just after it, waiting
     /// for that frame to leave the pcm.
     pending: Vec<(SourceId, u64)>,
-    acc: Vec<i32>,
+    acc_alarm: Vec<f32>,
+    acc_other: Vec<f32>,
     tmp: Vec<f32>,
 }
 
 impl State {
-    fn add(&mut self, id: SourceId, kind: Kind, at: Option<u64>) {
+    fn add(&mut self, id: SourceId, rail: AudioRail, kind: Kind, at: Option<u64>) {
         self.voices.push(Voice {
             id,
+            rail,
             kind,
             start_at: at.unwrap_or(self.pos),
             fade: None,
@@ -186,6 +220,7 @@ pub(crate) struct MixBus {
     ultrasonic: Option<Arc<crate::ultrasonic::UltrasonicShared>>,
     cond: Condvar,
     volume: AtomicU32,
+    rail_gains: [AtomicU32; AudioRail::COUNT],
     out_rms: AtomicU32,
     out_peak: AtomicU32,
     next_id: AtomicU64,
@@ -211,6 +246,7 @@ impl MixBus {
             ultrasonic,
             cond: Condvar::new(),
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            rail_gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             out_rms: AtomicU32::new((-120f32).to_bits()),
             out_peak: AtomicU32::new(0f32.to_bits()),
             next_id: AtomicU64::new(1),
@@ -338,6 +374,19 @@ impl MixBus {
         self.speaker_muted.load(Ordering::Acquire)
     }
 
+    pub fn set_rail_gain(&self, rail: AudioRail, gain: f32) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.rail_gains[rail.index()].store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn rail_gain(&self, rail: AudioRail) -> f32 {
+        f32::from_bits(self.rail_gains[rail.index()].load(Ordering::Relaxed))
+    }
+
     pub fn output_level(&self) -> Level {
         Level {
             rms_dbfs: f32::from_bits(self.out_rms.load(Ordering::Relaxed)),
@@ -359,9 +408,22 @@ impl MixBus {
         gap: Duration,
         at: Option<u64>,
     ) {
+        self.add_clip_on_rail(id, clip, times, gap, at, AudioRail::Earcon);
+    }
+
+    pub fn add_clip_on_rail(
+        &self,
+        id: SourceId,
+        clip: Arc<Clip>,
+        times: u32,
+        gap: Duration,
+        at: Option<u64>,
+        rail: AudioRail,
+    ) {
         let gap = (gap.as_secs_f64() * self.rate as f64).round() as usize;
         self.add(
             id,
+            rail,
             Kind::Clip {
                 clip,
                 pos: 0,
@@ -381,6 +443,7 @@ impl MixBus {
         let id = self.next_id();
         st.add(
             id,
+            AudioRail::Earcon,
             Kind::Clip {
                 clip,
                 pos: 0,
@@ -395,9 +458,20 @@ impl MixBus {
         Some(id)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add_stream(&self, id: SourceId, shared: Arc<StreamShared>) {
+        self.add_stream_on_rail(id, shared, AudioRail::Voice);
+    }
+
+    pub fn add_stream_on_rail(
+        &self,
+        id: SourceId,
+        shared: Arc<StreamShared>,
+        rail: AudioRail,
+    ) {
         self.add(
             id,
+            rail,
             Kind::Stream {
                 shared,
                 started: false,
@@ -407,8 +481,8 @@ impl MixBus {
         );
     }
 
-    fn add(&self, id: SourceId, kind: Kind, at: Option<u64>) {
-        lock(&self.state).add(id, kind, at);
+    fn add(&self, id: SourceId, rail: AudioRail, kind: Kind, at: Option<u64>) {
+        lock(&self.state).add(id, rail, kind, at);
         self.cond.notify_all();
     }
 
@@ -422,7 +496,30 @@ impl MixBus {
             .iter_mut()
             .filter(|v| v.id == id && v.fade.is_none())
         {
-            v.fade = Some((fade, fade));
+            v.fade = Some(FadeState {
+                left: fade,
+                total: fade,
+                log: false,
+            });
+        }
+        drop(st);
+        self.cond.notify_all();
+    }
+
+    /// Starts a logarithmic (`-60 dB` over `duration`) fade-out on `id`; `Stopped` follows.
+    pub fn fade_out_source(&self, id: SourceId, duration: Duration) {
+        let fade = ((duration.as_secs_f64() * self.rate as f64).round() as usize).max(1);
+        let mut st = lock(&self.state);
+        for v in st
+            .voices
+            .iter_mut()
+            .filter(|v| v.id == id && v.fade.is_none())
+        {
+            v.fade = Some(FadeState {
+                left: fade,
+                total: fade,
+                log: true,
+            });
         }
         drop(st);
         self.cond.notify_all();
@@ -432,7 +529,11 @@ impl MixBus {
         let fade = self.fade_frames();
         let mut st = lock(&self.state);
         for v in st.voices.iter_mut().filter(|v| v.fade.is_none()) {
-            v.fade = Some((fade, fade));
+            v.fade = Some(FadeState {
+                left: fade,
+                total: fade,
+                log: false,
+            });
         }
         drop(st);
         self.cond.notify_all();
@@ -527,20 +628,24 @@ impl MixBus {
         let mut res = Rendered::default();
         let mut st = lock(&self.state);
         let (p0, p1) = (st.pos, st.pos + frames as u64);
+        let rail_gains = AudioRail::ALL.map(|r| self.rail_gain(r));
         let State {
             voices,
             pending,
-            acc,
+            acc_alarm,
+            acc_other,
             tmp,
             ..
         } = &mut *st;
-        acc.clear();
-        acc.resize(frames, 0);
+        acc_alarm.clear();
+        acc_alarm.resize(frames, 0.0);
+        acc_other.clear();
+        acc_other.resize(frames, 0.0);
         tmp.clear();
         tmp.resize(frames, 0.0);
 
         for v in voices.iter_mut() {
-            if v.fade.is_some() && v.first.is_none() {
+            if v.fade.is_some_and(|f| !f.log) && v.first.is_none() {
                 // Stopped before it made a sound: nothing to fade.
                 v.done = Some(Done::Stopped);
                 continue;
@@ -566,17 +671,33 @@ impl MixBus {
                 v.first = Some(p0 + first as u64);
             }
             let mut stopped = false;
-            if let Some((left, total)) = v.fade.as_mut() {
+            if let Some(fade) = v.fade.as_mut() {
                 for s in buf[..n].iter_mut() {
-                    *s *= *left as f32 / *total as f32;
-                    *left = left.saturating_sub(1);
+                    let g = if fade.log {
+                        if fade.left <= 1 {
+                            0.0
+                        } else {
+                            let progress = 1.0 - (fade.left as f32 / fade.total.max(1) as f32);
+                            10f32.powf(-3.0 * progress)
+                        }
+                    } else {
+                        fade.left as f32 / fade.total.max(1) as f32
+                    };
+                    *s *= g;
+                    fade.left = fade.left.saturating_sub(1);
                 }
-                if *left == 0 || ended {
+                if fade.left == 0 || ended {
                     stopped = true;
                 }
             }
-            for (a, &s) in acc[first..first + n].iter_mut().zip(&buf[..n]) {
-                *a += s.round() as i32;
+            let rg = rail_gains[v.rail.index()];
+            let dst = if v.rail == AudioRail::Alarm {
+                &mut acc_alarm[first..first + n]
+            } else {
+                &mut acc_other[first..first + n]
+            };
+            for (a, &s) in dst.iter_mut().zip(&buf[..n]) {
+                *a += s * rg;
             }
             if stopped {
                 v.done = Some(Done::Stopped);
@@ -603,7 +724,9 @@ impl MixBus {
         });
 
         let muted = self.is_speaker_muted();
-        let vol = if muted { 0.0 } else { self.volume() };
+        let master_vol = self.volume();
+        let other_vol = if muted { 0.0 } else { master_vol };
+        let alarm_vol = master_vol;
         let silent = self.silent_output.load(Ordering::Acquire);
         let mut sum = 0f64;
         let mut peak = 0i32;
@@ -611,8 +734,12 @@ impl MixBus {
             let tap = lock(&self.tap);
             tap.enabled.then(|| Vec::with_capacity(frames))
         };
-        for (frame, &a) in out.chunks_exact_mut(channels).zip(acc.iter()) {
-            let s = soft_limit_minus_2dbfs(a as f32 * vol);
+        for ((frame, &a_alarm), &a_other) in out
+            .chunks_exact_mut(channels)
+            .zip(acc_alarm.iter())
+            .zip(acc_other.iter())
+        {
+            let s = soft_limit_minus_2dbfs(a_alarm * alarm_vol + a_other * other_vol);
             sum += (s as f64) * (s as f64);
             peak = peak.max((s as i32).abs());
             if let Some(mono) = tap_mono.as_mut() {
@@ -1131,5 +1258,102 @@ mod tests {
             resumed.iter().any(|&s| s != 0),
             "chirps should resume after 450 ms reverb tail expires"
         );
+    }
+
+    #[test]
+    fn alarm_rail_bypasses_speaker_mute_and_obeys_silent_tap_negative_control() {
+        let m = MixBus::new(48_000, 0.5);
+        m.set_rail_gain(AudioRail::Voice, 0.5);
+        let voice_id = m.next_id();
+        let media_id = m.next_id();
+        m.add_clip_on_rail(
+            voice_id,
+            clip(vec![10_000; 960]),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Voice,
+        );
+        m.add_clip_on_rail(
+            media_id,
+            clip(vec![10_000; 960]),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        let mut buf = vec![0i16; 960];
+        let r = m.render(&mut buf, 1);
+        assert!(r.active_audio);
+        // 10_000 * 0.5 (Voice rail) * 0.5 (master) + 10_000 * 1.0 (Media rail) * 0.5 (master)
+        // = 2_500 + 5_000 = 7_500.
+        assert!(buf.iter().all(|&s| s == 7_500), "got {}", buf[0]);
+
+        // Muting the speaker silences Voice/Media/Earcon, while AudioRail::Alarm still sounds.
+        m.set_speaker_muted(true);
+        let alarm_id = m.next_id();
+        let media2_id = m.next_id();
+        m.add_clip_on_rail(
+            alarm_id,
+            clip(vec![12_000; 960]),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Alarm,
+        );
+        m.add_clip_on_rail(
+            media2_id,
+            clip(vec![12_000; 960]),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        let r2 = m.render(&mut buf, 1);
+        assert!(r2.active_audio);
+        assert!(buf.iter().all(|&s| s == 6_000), "expected alarm 6000, got {}", buf[0]);
+
+        // Negative control: 0 dB QA `silent_output` MUST keep hardware PCM 100% digital zero even
+        // for `AudioRail::Alarm`, while capturing the alarm waveform in AudioTap.
+        m.set_silent_tap(true, 48_000);
+        let alarm2_id = m.next_id();
+        m.add_clip_on_rail(
+            alarm2_id,
+            clip(vec![12_000; 960]),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Alarm,
+        );
+        let mut hw = vec![999i16; 960];
+        let r3 = m.render(&mut hw, 1);
+        assert!(!r3.active_audio);
+        assert!(hw.iter().all(|&s| s == 0), "alarm must never bypass QA 0 dB gate");
+        assert_eq!(m.tap_samples(10), vec![6_000; 10]);
+        m.set_silent_tap(false, 0);
+    }
+
+    #[test]
+    fn logarithmic_fade_out_decays_to_zero_and_stops() {
+        let m = MixBus::new(48_000, 1.0);
+        let id = m.next_id();
+        m.add_clip_on_rail(
+            id,
+            clip(vec![10_000; 48_000]),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        m.fade_out_source(id, Duration::from_millis(200));
+        let (out, ended, stopped) = run(&m, 48_000, 960);
+        assert!(ended.is_empty());
+        assert_eq!(stopped, vec![id]);
+        // Starts at full amplitude, decays mid-fade (~-30 dBFS near midpoint = ~316), ends at 0.
+        assert_eq!(out[0], 10_000);
+        let mid = out[4_800].unsigned_abs();
+        assert!(mid > 200 && mid < 450, "expected ~-30 dBFS midpoint, got {mid}");
+        assert_eq!(out[9_599], 0);
+        assert!(out[9_600..].iter().all(|&s| s == 0));
     }
 }

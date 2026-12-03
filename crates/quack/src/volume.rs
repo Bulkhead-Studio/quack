@@ -17,7 +17,12 @@
 
 use std::time::{Duration, Instant};
 
-use audio::Player;
+use audio::{AudioRail, Player};
+
+/// Safety floor for independent alarm/timer volume so alarms can never be silenced to 0 %.
+pub const ALARM_VOLUME_MIN_PERCENT: u8 = 30;
+/// Default alarm/timer volume percentage before user customization.
+pub const ALARM_VOLUME_DEFAULT_PERCENT: u8 = 65;
 
 /// What asks for a change: a volume key (one step) or a value (Home Assistant over MQTT, M2b;
 /// nothing sends it yet).
@@ -191,9 +196,14 @@ pub struct VolumeConfig {
 pub struct Volume {
     curve: Curve,
     percent: u8,
+    alarm_percent: u8,
     out: Output,
     /// Changed and not saved yet (saved a second after the last change).
     dirty_since: Option<Instant>,
+    /// Alarm volume changed and pending persistence.
+    alarm_dirty_since: Option<Instant>,
+    /// Hardware/software output temporarily raised to `max(percent, alarm_percent)` while ringing.
+    alarm_override_active: bool,
     /// Pre-lease percentage saved while hardware shadow-mute is active (QA 0 dB guard).
     shadow_mute_saved: Option<u8>,
 }
@@ -234,8 +244,11 @@ impl Volume {
         let mut v = Volume {
             curve,
             percent: 100,
+            alarm_percent: ALARM_VOLUME_DEFAULT_PERCENT,
             out,
             dirty_since: None,
+            alarm_dirty_since: None,
+            alarm_override_active: false,
             shadow_mute_saved: None,
         };
         let found = v.read();
@@ -272,8 +285,17 @@ impl Volume {
         }
     }
 
+    fn effective_output_percent(&self) -> u8 {
+        if self.alarm_override_active {
+            self.percent.max(self.alarm_percent)
+        } else {
+            self.percent
+        }
+    }
+
     fn write(&mut self) {
-        if let Err(e) = self.write_percent(self.percent) {
+        let eff = self.effective_output_percent();
+        if let Err(e) = self.write_percent(eff) {
             log::warn!("volume: {e}");
         }
     }
@@ -281,9 +303,21 @@ impl Volume {
     fn write_percent(&mut self, percent: u8) -> Result<(), String> {
         if self.shadow_mute_saved.is_some() {
             // Hardware amplifier stays pinned to minimum (0) while shadow-muted;
-            // only in-memory test state tracks the simulated step.
-            if let Output::Memory(v) = &mut self.out {
-                *v = 0;
+            // only in-memory test state tracks the simulated step. When MixBus silent tap
+            // is active (`0 dB` physical guarantee), update `Output::Gain` so AudioTap can
+            // still verify alarm/media rails digitally.
+            match &mut self.out {
+                Output::Memory(v) => *v = 0,
+                Output::Gain { player, base } if player.is_silent_tap() => {
+                    if percent == 0 {
+                        player.set_volume(0.0);
+                    } else {
+                        let amp = self.curve.amp(percent);
+                        let db = (amp - self.curve.max_amp) as f32;
+                        player.set_volume(*base * 10f32.powf(db / 20.0));
+                    }
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -403,11 +437,123 @@ impl Volume {
         if new == self.percent {
             return Ok(false);
         }
-        self.write_percent(new)?;
         self.percent = new;
+        let eff = self.effective_output_percent();
+        self.write_percent(eff)?;
         self.dirty_since = Some(now);
         log::debug!("volume {}% = {}", new, self.amp());
         Ok(true)
+    }
+
+    /// Independent floor-protected Alarm & Timer rail percentage (`30..=100`).
+    pub fn alarm_percent(&self) -> u8 {
+        self.alarm_percent
+    }
+
+    pub fn set_initial_alarm_percent(&mut self, percent: u8) {
+        self.alarm_percent = percent.clamp(ALARM_VOLUME_MIN_PERCENT, 100);
+        if self.alarm_override_active {
+            self.write();
+        }
+    }
+
+    pub fn alarm_override_active(&self) -> bool {
+        self.alarm_override_active
+    }
+
+    /// Adjusts `alarm_volume_pct` (floored at [`ALARM_VOLUME_MIN_PERCENT`]).
+    pub fn try_apply_alarm(&mut self, req: VolumeRequest, now: Instant) -> Result<bool, String> {
+        let new = match req {
+            VolumeRequest::Step { dir, .. } => {
+                if self.alarm_percent <= ALARM_VOLUME_MIN_PERCENT && dir < 0 {
+                    ALARM_VOLUME_MIN_PERCENT
+                } else {
+                    self.curve
+                        .step_from(self.alarm_percent, dir)
+                        .clamp(ALARM_VOLUME_MIN_PERCENT, 100)
+                }
+            }
+            VolumeRequest::Set(p) => self.curve.snap(p).clamp(ALARM_VOLUME_MIN_PERCENT, 100),
+            VolumeRequest::Exact(p) => p.clamp(ALARM_VOLUME_MIN_PERCENT, 100),
+        };
+        if new == self.alarm_percent {
+            return Ok(false);
+        }
+        self.alarm_percent = new;
+        self.alarm_dirty_since = Some(now);
+        if self.alarm_override_active {
+            let eff = self.effective_output_percent();
+            self.write_percent(eff)?;
+        }
+        log::debug!("alarm volume {}%", new);
+        Ok(true)
+    }
+
+    pub fn apply_alarm(&mut self, req: VolumeRequest, now: Instant) -> bool {
+        self.try_apply_alarm(req, now).unwrap_or_else(|e| {
+            log::warn!("alarm volume: {e}");
+            false
+        })
+    }
+
+    /// Temporarily raises output ceiling to `max(percent, alarm_percent)` while an alarm or
+    /// timer rings. Strictly obeys [`Self::is_shadow_muted`], never unmuting physical amps during
+    /// `0 dB` QA.
+    pub fn begin_alarm_override(&mut self) {
+        self.alarm_override_active = true;
+        self.write();
+    }
+
+    /// Restores physical/master output back to [`Self::percent`] when ringing ends.
+    pub fn end_alarm_override(&mut self) {
+        if self.alarm_override_active {
+            self.alarm_override_active = false;
+            self.write();
+        }
+    }
+
+    /// Relative linear software gains `[Alarm, Voice, Media, Earcon]` keeping Alarm decoupled
+    /// from muted Media and capping `Voice` during Night Mode without attenuating `Media`.
+    pub fn rail_gains(
+        &self,
+        night_active: bool,
+        night_voice_cap_pct: u8,
+    ) -> [(AudioRail, f32); AudioRail::COUNT] {
+        let hw_pct = self.effective_output_percent();
+        let rel = |target_pct: u8| -> f32 {
+            if target_pct == 0 || hw_pct == 0 {
+                return 0.0;
+            }
+            if target_pct >= hw_pct {
+                return 1.0;
+            }
+            let diff_db = (self.curve.amp(target_pct) - self.curve.amp(hw_pct)) as f32;
+            10f32.powf(diff_db / 20.0).clamp(0.0, 1.0)
+        };
+        let voice_target = if night_active {
+            self.percent.min(night_voice_cap_pct.clamp(5, 100))
+        } else {
+            self.percent
+        };
+        let media_target = self.percent;
+        let alarm_target = self.alarm_percent;
+        [
+            (AudioRail::Alarm, rel(alarm_target)),
+            (AudioRail::Voice, rel(voice_target)),
+            (AudioRail::Media, rel(media_target)),
+            (AudioRail::Earcon, rel(self.percent)),
+        ]
+    }
+
+    pub fn apply_rail_gains(
+        &self,
+        player: &Player,
+        night_active: bool,
+        night_voice_cap_pct: u8,
+    ) {
+        for (rail, gain) in self.rail_gains(night_active, night_voice_cap_pct) {
+            player.set_rail_gain(rail, gain);
+        }
     }
 
     /// The percentage to save, once `quiet` passed since the last change (or at once with
@@ -423,6 +569,19 @@ impl Volume {
         self.dirty_since = None;
         self.log("saved");
         Some(self.percent)
+    }
+
+    /// Alarm volume percentage to persist once `quiet` passed since the last change.
+    pub fn take_unsaved_alarm(&mut self, now: Instant, quiet: Duration) -> Option<u8> {
+        if self.shadow_mute_saved.is_some() {
+            return None;
+        }
+        let t = self.alarm_dirty_since?;
+        if now.duration_since(t) < quiet {
+            return None;
+        }
+        self.alarm_dirty_since = None;
+        Some(self.alarm_percent)
     }
 
     #[cfg(test)]
@@ -644,5 +803,79 @@ mod tests {
         );
         v.set_shadow_mute(false);
         assert_eq!(player.volume(), pre_gain);
+    }
+
+    #[test]
+    fn alarm_rail_floor_step_override_and_night_voice_cap() {
+        let t0 = Instant::now();
+        let mut v = Volume::with_output(C, Output::Memory(85), Some(30));
+        assert!(v.apply(VolumeRequest::Set(0), t0));
+        assert_eq!((v.percent(), v.memory()), (0, Some(0)));
+        assert_eq!(v.alarm_percent(), ALARM_VOLUME_DEFAULT_PERCENT);
+
+        // Ringing while Media is muted (0%) raises hardware amp to alarm_percent (65%) and keeps
+        // Media/Earcon/Voice rail gains at 0.0 so muted media never leaks out.
+        v.begin_alarm_override();
+        assert!(v.alarm_override_active());
+        assert_eq!(v.memory(), Some(C.amp(ALARM_VOLUME_DEFAULT_PERCENT)));
+        let rails = v.rail_gains(false, 35);
+        assert_eq!(rails[AudioRail::Alarm.index()].1, 1.0);
+        assert_eq!(rails[AudioRail::Media.index()].1, 0.0);
+        assert_eq!(rails[AudioRail::Voice.index()].1, 0.0);
+        assert_eq!(rails[AudioRail::Earcon.index()].1, 0.0);
+
+        // Hardware volume keys while ringing adjust alarm_percent and stay floored at 30%.
+        assert!(v.apply_alarm(VolumeRequest::Step { dir: -1, repeat: false }, t0));
+        assert_eq!(v.alarm_percent(), 60);
+        assert_eq!(v.memory(), Some(C.amp(60)));
+        assert!(v.apply_alarm(VolumeRequest::Set(5), t0));
+        assert_eq!(v.alarm_percent(), ALARM_VOLUME_MIN_PERCENT);
+        assert!(!v.apply_alarm(VolumeRequest::Step { dir: -1, repeat: false }, t0));
+        assert_eq!(v.take_unsaved_alarm(t0 + Duration::from_secs(2), Duration::from_secs(1)), Some(30));
+
+        // Ending override restores muted media amp (0).
+        v.end_alarm_override();
+        assert!(!v.alarm_override_active());
+        assert_eq!(v.memory(), Some(0));
+
+        // Night mode voice cap attenuates Voice rail while keeping Media rail at 1.0.
+        assert!(v.apply(VolumeRequest::Set(70), t0));
+        let night = v.rail_gains(true, 35);
+        assert!((night[AudioRail::Media.index()].1 - 1.0).abs() < 1e-6);
+        assert!(night[AudioRail::Voice.index()].1 < 0.25);
+        let day = v.rail_gains(false, 35);
+        assert!((day[AudioRail::Voice.index()].1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shadow_mute_stays_supreme_over_alarm_override_negative_control() {
+        let t0 = Instant::now();
+        let mut v = Volume::with_output(C, Output::Memory(85), Some(40));
+        v.set_shadow_mute(true);
+        assert_eq!(v.memory(), Some(0));
+
+        // Negative control: alarm override + live alarm step during QA shadow-mute MUST keep amp
+        // pinned to 0 and MUST NOT persist unsaved alarm percentages.
+        v.begin_alarm_override();
+        assert!(v.apply_alarm(VolumeRequest::Set(95), t0));
+        assert_eq!(v.memory(), Some(0), "hardware amp must never unmute under QA shadow mute");
+        assert_eq!(v.take_unsaved_alarm(t0 + Duration::from_secs(5), Duration::ZERO), None);
+        v.end_alarm_override();
+        assert_eq!(v.memory(), Some(0));
+
+        // Without silent_tap, Output::Gain must ALSO stay 0.0 during shadow-mute alarm override.
+        let player = Player::headless(48_000);
+        let mut vg = Volume::with_output(
+            C,
+            Output::Gain {
+                player: player.clone(),
+                base: 1.0,
+            },
+            Some(40),
+        );
+        vg.set_shadow_mute(true);
+        assert_eq!(player.volume(), 0.0);
+        vg.begin_alarm_override();
+        assert_eq!(player.volume(), 0.0);
     }
 }

@@ -384,6 +384,10 @@ pub struct AudioCfg {
     pub volume_min_amp: i64,
     /// One press of a volume key, in percent (also the lowest volume).
     pub volume_step: u8,
+    /// Independent Alarm & Timer rail volume in percent (`30..=100`, default `65`).
+    pub alarm_volume_pct: u8,
+    /// Maximum voice TTS loudness percent while Night Mode is active (`5..=100`, default `35`).
+    pub night_voice_cap_pct: u8,
     /// backend = file only.
     pub capture_file: String,
     /// backend = file only.
@@ -566,6 +570,8 @@ impl Default for AudioCfg {
             volume_max_amp: 85,
             volume_min_amp: 47,
             volume_step: 5,
+            alarm_volume_pct: 65,
+            night_voice_cap_pct: 35,
             capture_file: String::new(),
             playback_file: String::new(),
             file_realtime: true,
@@ -943,6 +949,18 @@ impl Config {
         let a = &self.audio;
         if !(1..=50).contains(&a.volume_step) {
             return Err(format!("audio.volume_step = {}: 1 to 50", a.volume_step));
+        }
+        if !(30..=100).contains(&a.alarm_volume_pct) {
+            return Err(format!(
+                "audio.alarm_volume_pct = {}: 30 to 100",
+                a.alarm_volume_pct
+            ));
+        }
+        if !(5..=100).contains(&a.night_voice_cap_pct) {
+            return Err(format!(
+                "audio.night_voice_cap_pct = {}: 5 to 100",
+                a.night_voice_cap_pct
+            ));
         }
         if a.volume_min_amp < 0 || a.volume_min_amp > a.volume_max_amp {
             return Err(format!(

@@ -24,6 +24,17 @@ pub enum TurnClosurePolicy {
     KeepBoundedFollowUp,
 }
 
+/// Ack behavior evaluated after voice tool execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceAckMode {
+    /// Spoken Gemini reply (+ normal follow-up window if applicable).
+    Spoken,
+    /// Soft local earcon (`cues.success`) without spoken TTS.
+    ChimeOnly,
+    /// 0 ms completely silent execution (media transport/start or stop — audio itself is feedback).
+    Silent,
+}
+
 /// Deterministic summary of one tool execution inside a voice turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolTurnOutcome {
@@ -32,6 +43,7 @@ pub struct ToolTurnOutcome {
     pub needs_confirmation: bool,
     pub cache_miss: bool,
     pub sound_started: bool,
+    pub silent_media_started: bool,
     pub read_only_action: bool,
     pub target_entity_id: Option<String>,
     pub observed_area_name: Option<String>,
@@ -50,6 +62,11 @@ impl ToolTurnOutcome {
         let needs_confirmation =
             output.get("status").and_then(Value::as_str) == Some("confirmation_required");
         let cache_miss = output.get("status").and_then(Value::as_str) == Some("cache_miss");
+        let silent_media_started = canonical_tool == "music.play"
+            && ok
+            && !needs_confirmation
+            && !cache_miss
+            && output.get("started").and_then(Value::as_bool) != Some(false);
         let read_only_action = canonical_tool == "speaker.volume"
             && args.get("action").and_then(Value::as_str) == Some("status");
         let target_entity_id = match canonical_tool {
@@ -87,6 +104,7 @@ impl ToolTurnOutcome {
             needs_confirmation,
             cache_miss,
             sound_started,
+            silent_media_started,
             read_only_action,
             target_entity_id,
             observed_area_name,
@@ -104,7 +122,13 @@ fn is_terminal_utility_action(canonical_tool: &str, read_only_action: bool) -> b
         "home.set"
             | "home.scene"
             | "timer.set"
+            | "timer.pause"
+            | "timer.resume"
+            | "timer.add_secs"
             | "timer.cancel"
+            | "alarm.set"
+            | "alarm.toggle"
+            | "alarm.cancel"
             | "settings.patch"
             | "speaker.volume"
             | "focus.set"
@@ -149,6 +173,55 @@ fn is_chime_eligible_home_entity(canonical_tool: &str, entity_id: &str) -> bool 
     }
 }
 
+fn is_chime_only_outcome(room: &str, o: &ToolTurnOutcome, home_cache: &[HomeEntity]) -> bool {
+    if !o.ok || o.needs_confirmation || o.cache_miss || o.sound_started || o.read_only_action {
+        return false;
+    }
+    match o.canonical_tool.as_str() {
+        "settings.patch" => {
+            !o.settings_keys.is_empty()
+                && o.settings_keys.iter().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "volume" | "brightness" | "focus_mode" | "night_mode"
+                    )
+                })
+        }
+        "speaker.volume" | "focus.set" => true,
+        "home.set" | "home.scene" => {
+            if room.is_empty() {
+                return false;
+            }
+            let Some(eid) = o.target_entity_id.as_deref() else {
+                return false;
+            };
+            if !is_chime_eligible_home_entity(&o.canonical_tool, eid) {
+                return false;
+            }
+            let area = home_cache
+                .iter()
+                .find(|ent| ent.entity_id == eid)
+                .and_then(|ent| ent.attributes.get("area_name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(o.observed_area_name.as_deref());
+            area.is_some_and(|a| a.eq_ignore_ascii_case(room))
+        }
+        _ => false,
+    }
+}
+
+fn is_silent_media_outcome(o: &ToolTurnOutcome) -> bool {
+    if !o.ok || o.needs_confirmation || o.cache_miss || o.sound_started || o.read_only_action {
+        return false;
+    }
+    match o.canonical_tool.as_str() {
+        "music.control" | "media.stop" | "youtube.control" | "youtube.play" => true,
+        "music.play" => o.silent_media_started,
+        _ => false,
+    }
+}
+
 /// Returns `true` when every tool in the turn succeeded without confirmation/error/sound and is
 /// either:
 /// - a local device setting (`settings.patch` for `volume`/`brightness`/`focus_mode`/`night_mode`,
@@ -165,44 +238,33 @@ pub fn should_chime_only_ack(
         return false;
     }
     let room = device_room.trim();
-    tool_outcomes.iter().all(|o| {
-        if !o.ok || o.needs_confirmation || o.cache_miss || o.sound_started || o.read_only_action
-        {
-            return false;
-        }
-        match o.canonical_tool.as_str() {
-            "settings.patch" => {
-                !o.settings_keys.is_empty()
-                    && o.settings_keys.iter().all(|k| {
-                        matches!(
-                            k.as_str(),
-                            "volume" | "brightness" | "focus_mode" | "night_mode"
-                        )
-                    })
-            }
-            "speaker.volume" | "focus.set" => true,
-            "home.set" | "home.scene" => {
-                if room.is_empty() {
-                    return false;
-                }
-                let Some(eid) = o.target_entity_id.as_deref() else {
-                    return false;
-                };
-                if !is_chime_eligible_home_entity(&o.canonical_tool, eid) {
-                    return false;
-                }
-                let area = home_cache
-                    .iter()
-                    .find(|ent| ent.entity_id == eid)
-                    .and_then(|ent| ent.attributes.get("area_name").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or(o.observed_area_name.as_deref());
-                area.is_some_and(|a| a.eq_ignore_ascii_case(room))
-            }
-            _ => false,
-        }
-    })
+    tool_outcomes
+        .iter()
+        .all(|o| is_chime_only_outcome(room, o, home_cache))
+}
+
+/// Deterministic post-tool voice acknowledgement policy (`Silent` for clean media transport/play
+/// start, `ChimeOnly` for same-room HA/settings controls, `Spoken` otherwise).
+pub fn classify_voice_ack(
+    device_room: &str,
+    tool_outcomes: &[ToolTurnOutcome],
+    home_cache: &[HomeEntity],
+) -> VoiceAckMode {
+    if tool_outcomes.is_empty() {
+        return VoiceAckMode::Spoken;
+    }
+    if tool_outcomes.iter().all(is_silent_media_outcome) {
+        return VoiceAckMode::Silent;
+    }
+    let room = device_room.trim();
+    if tool_outcomes
+        .iter()
+        .all(|o| is_silent_media_outcome(o) || is_chime_only_outcome(room, o, home_cache))
+    {
+        VoiceAckMode::ChimeOnly
+    } else {
+        VoiceAckMode::Spoken
+    }
 }
 
 /// Initial unconfirmed listening ceiling right after wake-word or Talk button activation
@@ -1237,6 +1299,7 @@ mod tests {
             needs_confirmation: false,
             cache_miss: false,
             sound_started: false,
+            silent_media_started: false,
             read_only_action: false,
             target_entity_id: None,
             observed_area_name: None,
@@ -1471,6 +1534,72 @@ mod tests {
             &[outcome("web.search", true)],
             &home_cache
         ));
+    }
+
+    #[test]
+    fn classify_voice_ack_returns_silent_for_clean_media_and_spoken_on_refusal() {
+        let home_cache = vec![HomeEntity {
+            entity_id: "light.living_room".into(),
+            domain: "light".into(),
+            friendly_name: "Lamp".into(),
+            device_class: String::new(),
+            state: "on".into(),
+            attributes: serde_json::json!({ "area_name": "Living Room" }),
+        }];
+
+        // Clean transport/stop/play -> Silent (0 TTS tokens, 0 chimes).
+        assert_eq!(
+            classify_voice_ack("", &[outcome("music.control", true)], &home_cache),
+            VoiceAckMode::Silent
+        );
+        assert_eq!(
+            classify_voice_ack("", &[outcome("media.stop", true)], &home_cache),
+            VoiceAckMode::Silent
+        );
+        let played = ToolTurnOutcome::from_invocation(
+            "music.play",
+            &serde_json::json!({ "query": "jazz" }),
+            true,
+            &serde_json::json!({ "started": true }),
+            false,
+        );
+        assert_eq!(
+            classify_voice_ack("", &[played], &home_cache),
+            VoiceAckMode::Silent
+        );
+
+        // Unstarted / failed / read-only -> Spoken.
+        let unstarted = ToolTurnOutcome::from_invocation(
+            "music.play",
+            &serde_json::json!({ "query": "jazz" }),
+            true,
+            &serde_json::json!({ "started": false }),
+            false,
+        );
+        assert_eq!(
+            classify_voice_ack("", &[unstarted], &home_cache),
+            VoiceAckMode::Spoken
+        );
+        assert_eq!(
+            classify_voice_ack("", &[outcome("music.control", false)], &home_cache),
+            VoiceAckMode::Spoken
+        );
+        assert_eq!(
+            classify_voice_ack("", &[outcome("music.status", true)], &home_cache),
+            VoiceAckMode::Spoken
+        );
+
+        // Compound media control + same-room light -> ChimeOnly.
+        let mut same_room_lamp = outcome("home.set", true);
+        same_room_lamp.target_entity_id = Some("light.living_room".into());
+        assert_eq!(
+            classify_voice_ack(
+                "Living Room",
+                &[outcome("music.control", true), same_room_lamp],
+                &home_cache
+            ),
+            VoiceAckMode::ChimeOnly
+        );
     }
 
     #[test]
