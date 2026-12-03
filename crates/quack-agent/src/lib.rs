@@ -8,6 +8,7 @@
 //! `adk-plugin`, and optional `adk-realtime` via `adk-realtime-legacy`)
 //! with zero WebRTC/LiveKit/Opus bloat.
 
+pub mod ambient;
 pub mod asr_filter;
 pub mod backup;
 pub mod calendar_ical;
@@ -52,6 +53,10 @@ pub mod weather;
 pub mod web_search;
 pub mod youtube;
 
+pub use ambient::{
+    AmbientController, AmbientPlaybackBackend, AmbientPreset, AmbientSessionState, SleepTarget,
+    SleepTimerAction, match_ambient_preset, night_fallback_preset,
+};
 pub use asr_filter::{AsrFilterOutcome, classify_input_transcript, sanitize_input_transcript};
 pub use backup::{
     BackupOptions, BackupStatus, ExportedBackup, RecoveryKeyReveal, RestoreSummary,

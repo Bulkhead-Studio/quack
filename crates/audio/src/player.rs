@@ -187,6 +187,21 @@ impl Player {
         }
     }
 
+    /// Starts continuous zero-disk procedural ambient audio on [`AudioRail::Media`].
+    pub fn play_ambient(&self, kind: crate::ambient::AmbientKind) -> SourceId {
+        let id = self.0.next_id();
+        self.0.add_ambient(id, kind);
+        id
+    }
+
+    /// Starts an endless equal-power crossfaded loop clip on [`AudioRail::Media`].
+    pub fn play_looping_clip(&self, clip: &Arc<Clip>) -> Result<SourceId, Error> {
+        let looped = crate::ambient::GaplessLoopClip::from_clip(clip, self.0.rate())?;
+        let id = self.0.next_id();
+        self.0.add_loop_clip(id, looped);
+        Ok(id)
+    }
+
     /// Starts at once (the next period), mixed over anything else on [`AudioRail::Earcon`].
     pub fn play(&self, clip: &Arc<Clip>) -> SourceId {
         self.play_repeated_on_rail(clip, 1, Duration::ZERO, AudioRail::Earcon)

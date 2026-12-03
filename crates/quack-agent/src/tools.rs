@@ -24,6 +24,7 @@ use adk_tool::FunctionTool;
 use chrono::{Local, Utc};
 use serde_json::{Value, json};
 
+use crate::ambient::AmbientController;
 use crate::calendar_ical::CalendarService;
 use crate::canvas::{
     CanvasGenerator, CanvasPackIndex, CanvasService, CanvasVoiceSink, CreativeCanvasRequest,
@@ -97,6 +98,7 @@ pub struct RuntimeContext {
     pub settings: Arc<SettingsStore>,
     pub timers: Arc<TimerStore>,
     pub sounds: Arc<SoundsCatalog>,
+    pub ambient: Arc<AmbientController>,
     pub pack_index: Arc<PackIndex>,
     pub sounds_pipeline: Arc<SoundsPipeline>,
     pub characters: Arc<CharacterCatalog>,
@@ -1000,6 +1002,7 @@ impl QuackRuntime {
             settings,
             timers,
             sounds,
+            ambient: Arc::new(AmbientController::new()),
             pack_index,
             sounds_pipeline,
             characters,
@@ -1145,7 +1148,14 @@ impl QuackRuntime {
             .map(|tool| tool.name());
         let tool = registered.unwrap_or("unknown").to_owned();
         let (action_summary, status) = match registered {
-            Some("sounds.play" | "sounds.replay" | "sounds.different" | "sounds.create" | "sounds.close") => {
+            Some(
+                "sounds.play"
+                    | "sounds.ambient"
+                    | "sounds.replay"
+                    | "sounds.different"
+                    | "sounds.create"
+                    | "sounds.close",
+            ) => {
                 let st = result
                     .output
                     .get("status")
@@ -2645,6 +2655,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let stopped_sound = c.sounds.stop();
+                    let stopped_ambient = c.ambient.stop();
                     let stopped_youtube = c.youtube.stop();
                     let stopped_music = c.music.stop_local();
                     let stopped_canvas = c.canvas.close();
@@ -2652,6 +2663,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "stopped": true,
                         "stopped_sound": stopped_sound,
+                        "stopped_ambient": stopped_ambient,
                         "stopped_youtube": stopped_youtube,
                         "stopped_music": stopped_music,
                         "stopped_canvas": stopped_canvas,
@@ -2861,6 +2873,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 ) {
                                     Ok(pres) => {
                                         let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
+                                        let _ = c.ambient.stop();
+                                        let _ = c.ambient.stop();
                                         let _ = c.youtube.stop();
                                         let _ = c.music.stop_local();
                                         let _ = c.settings.set_active_app("sounds");
@@ -2905,6 +2919,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             strict_disk,
                                         )
                                     {
+                                        let _ = c.ambient.stop();
                                         let _ = c.youtube.stop();
                                         let _ = c.music.stop_local();
                                         let _ = c.settings.set_active_app("sounds");
@@ -3439,6 +3454,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let presentation_id = c.sessions.begin_presentation();
                     let pres = c.sounds.replay(presentation_id).map_err(tool_err)?;
+                    let _ = c.ambient.stop();
                     let _ = c.youtube.stop();
                     let _ = c.music.stop_local();
                     Ok(json!({
@@ -3478,6 +3494,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .sounds
                         .different_with_options(presentation_id, force_new, &lang)
                         .map_err(tool_err)?;
+                    let _ = c.ambient.stop();
                     let _ = c.youtube.stop();
                     let _ = c.music.stop_local();
                     let create_job = if needs_create {
@@ -3530,6 +3547,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let (stopped_sound, parent_surface) = c.sounds.close();
+                    let stopped_ambient = c.ambient.stop();
                     let target_app = if parent_surface == "sounds" || args["return_to_library"] == true {
                         "sounds"
                     } else {
@@ -3539,6 +3557,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "closed": true,
                         "stopped_sound": stopped_sound,
+                        "stopped_ambient": stopped_ambient,
                         "return_surface": target_app,
                         "active_app": settings.active_app,
                         "active_sound_decoded_bytes": c.sounds.active_decoded_bytes(),
@@ -3550,6 +3569,70 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "return_to_library": { "type": "boolean", "description": "Return to the Sounds library." }
+            }
+        })));
+    }
+
+    // 18c. sounds.ambient (continuous zero-disk sleep soundscapes with optional sleep_mins)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "sounds.ambient",
+            "Start or stop continuous gapless ambient sleep soundscapes (rain, white_noise, pink_noise, brown_noise, ocean, fan, fireplace) with an optional silence sleep timer.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    if args.get("action").and_then(Value::as_str) == Some("stop") {
+                        let stopped = c.ambient.stop();
+                        return Ok(json!({
+                            "status": "stopped",
+                            "stopped": stopped,
+                            "quiet_ack": true,
+                        }));
+                    }
+                    let query = args
+                        .get("sound")
+                        .or_else(|| args.get("subject"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("sounds.ambient requires sound or subject"))?;
+                    let sleep_mins = args
+                        .get("sleep_mins")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        })
+                        .filter(|&m| m > 0)
+                        .map(|m| m.clamp(1, 720) as u32);
+                    let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    let st = c
+                        .ambient
+                        .start(query, sleep_mins, night_mode, now_ms)
+                        .map_err(tool_err)?;
+                    let _ = c.sounds.stop();
+                    let _ = c.youtube.stop();
+                    let _ = c.music.stop_local();
+                    Ok(json!({
+                        "status": "playing",
+                        "mode": "ambient_loop",
+                        "ambient_id": st.preset_id,
+                        "label": st.label,
+                        "continuous": st.continuous,
+                        "sleep_mins": sleep_mins,
+                        "quiet_ack": true,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "subject": { "type": "string", "description": "Ambient sound name (rain, white_noise, pink_noise, brown_noise, ocean, fan, fireplace)." },
+                "sound": { "type": "string" },
+                "sleep_mins": { "type": "integer", "description": "Optional auto-silence sleep timer in minutes (continuous when omitted)." },
+                "action": { "type": "string", "enum": ["play", "stop"] }
             }
         })));
     }
@@ -4255,6 +4338,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     };
                     // Single-mixer handoff: stop active Sounds; hand off YouTube TV when YouTube Music uses youtube_wpe.
                     let _ = c.sounds.stop();
+                    let _ = c.ambient.stop();
                     if dispatch.mode == "youtube_wpe" && !track.track_id.trim().is_empty() {
                         let _ = c.youtube.play(Some(&track.track_id), None).await;
                         let _ = c.settings.set_active_app("youtube");
@@ -9953,5 +10037,45 @@ mod tests {
                 "{tool} should have stopped local music playback"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sounds_ambient_plays_continuously_and_stops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.ambient",
+                json!({ "subject": "rain" }),
+            )
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "playing");
+        assert_eq!(res.output["mode"], "ambient_loop");
+        assert_eq!(res.output["ambient_id"], "rain");
+        assert_eq!(res.output["continuous"], true);
+        assert_eq!(res.output["quiet_ack"], true);
+        assert!(rt.ctx.ambient.state().active);
+
+        let timed = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.ambient",
+                json!({ "subject": "brown noise", "sleep_mins": 30 }),
+            )
+            .await;
+        assert!(timed.ok, "{:?}", timed.output);
+        assert_eq!(timed.output["ambient_id"], "brown_noise");
+        assert_eq!(timed.output["continuous"], false);
+        assert_eq!(timed.output["sleep_mins"], 30);
+
+        let stop = rt
+            .invoke(CallerPrincipal::FamilyVoice, "media.stop", json!({}))
+            .await;
+        assert!(stop.ok);
+        assert_eq!(stop.output["stopped_ambient"], true);
+        assert!(!rt.ctx.ambient.state().active);
     }
 }

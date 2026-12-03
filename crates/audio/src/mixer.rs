@@ -10,6 +10,7 @@
 //! stop a source; answer streams keep their data in their own buffer so that resampling
 //! (done by the caller of `Stream::push`) never holds the mix lock.
 
+use crate::ambient::{AmbientKind, AmbientSynth, GaplessLoopClip};
 use crate::player::Clip;
 use crate::{Level, SourceId, lock};
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,11 @@ enum Kind {
         started: bool,
         /// The gain applied at the end of the last period (the ramp starts there).
         gain_now: f32,
+    },
+    Ambient(AmbientSynth),
+    LoopClip {
+        loop_clip: Arc<GaplessLoopClip>,
+        pos: usize,
     },
 }
 
@@ -481,6 +487,24 @@ impl MixBus {
         );
     }
 
+    pub fn add_ambient(&self, id: SourceId, kind: AmbientKind) {
+        self.add(
+            id,
+            AudioRail::Media,
+            Kind::Ambient(AmbientSynth::new(kind, self.rate)),
+            None,
+        );
+    }
+
+    pub fn add_loop_clip(&self, id: SourceId, loop_clip: Arc<GaplessLoopClip>) {
+        self.add(
+            id,
+            AudioRail::Media,
+            Kind::LoopClip { loop_clip, pos: 0 },
+            None,
+        );
+    }
+
     fn add(&self, id: SourceId, rail: AudioRail, kind: Kind, at: Option<u64>) {
         lock(&self.state).add(id, rail, kind, at);
         self.cond.notify_all();
@@ -557,7 +581,7 @@ impl MixBus {
         let st = lock(&self.state);
         let min_start = self.stream_min_start();
         st.voices.iter().any(|v| match &v.kind {
-            Kind::Clip { .. } => true,
+            Kind::Clip { .. } | Kind::Ambient(_) | Kind::LoopClip { .. } => true,
             Kind::Stream {
                 shared, started, ..
             } => {
@@ -874,6 +898,26 @@ fn fill(
             } else {
                 (k, b.finished && b.data.is_empty(), true)
             }
+        }
+        Kind::Ambient(synth) => {
+            synth.fill(out);
+            (want, false, true)
+        }
+        Kind::LoopClip { loop_clip, pos } => {
+            let samples = loop_clip.samples();
+            let len = samples.len();
+            if len == 0 {
+                return (0, true, false);
+            }
+            let mut written = 0;
+            while written < want {
+                let avail = len - *pos;
+                let k = avail.min(want - written);
+                out[written..written + k].copy_from_slice(&samples[*pos..*pos + k]);
+                *pos = (*pos + k) % len;
+                written += k;
+            }
+            (want, false, true)
         }
     }
 }
@@ -1355,5 +1399,57 @@ mod tests {
         assert!(mid > 200 && mid < 450, "expected ~-30 dBFS midpoint, got {mid}");
         assert_eq!(out[9_599], 0);
         assert!(out[9_600..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn ambient_plays_continuously_and_30s_fade_ends_in_zero_db_tap_silence() {
+        let m = MixBus::new(48_000, 1.0);
+        m.set_silent_tap(true, 48_000 * 5);
+
+        let id = m.next_id();
+        m.add_ambient(id, AmbientKind::Rain);
+
+        // Plays indefinitely with zero automatic 1-hour cutoff (verify 15 s continuous render).
+        let mut hw = vec![999i16; 4_800];
+        for _ in 0..150 {
+            let r = m.render(&mut hw, 1);
+            assert!(hw.iter().all(|&s| s == 0), "hardware buffer must stay 0 dB");
+            assert!(!r.active_audio);
+            assert!(r.ended.is_empty() && r.stopped.is_empty());
+        }
+        let mid_snap = m.tap_snapshot();
+        assert!(mid_snap.nonzero_frames > 10_000, "tap captured active Rain audio");
+        m.clear_tap();
+
+        // Trigger 30 s logarithmic fade-out on AudioRail::Media under silent AudioTap.
+        m.fade_out_source(id, Duration::from_secs(30));
+        let mut stopped = Vec::new();
+        let mut late_peak = 0i32;
+        // 30 s at 48 kHz = 1_440_000 frames (300 chunks of 4_800 frames).
+        for step in 0..305 {
+            let r = m.render(&mut hw, 1);
+            assert!(hw.iter().all(|&s| s == 0), "hardware buffer must stay 0 dB during fade");
+            stopped.extend(r.stopped);
+            let pos = m.position();
+            m.retire(pos);
+            if step == 298 {
+                late_peak = m.tap_samples(4_800).iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+            }
+        }
+        assert_eq!(stopped, vec![id]);
+        assert!(!m.busy(), "source must stop completely after 30 s fade");
+        assert!(late_peak < 200, "late fade tail must be near -45..-60 dBFS, got {late_peak}");
+
+        // Negative control: after stop completes, 2 more seconds yield exact 0i16 on AudioTap
+        // with zero residual leak, chimes, or TTS tail.
+        m.clear_tap();
+        for _ in 0..20 {
+            m.render(&mut hw, 1);
+            assert!(hw.iter().all(|&s| s == 0));
+        }
+        let after_snap = m.tap_snapshot();
+        assert_eq!(after_snap.nonzero_frames, 0, "must be pure digital silence post-fade");
+        assert_eq!(after_snap.peak, 0.0);
+        m.set_silent_tap(false, 0);
     }
 }

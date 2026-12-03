@@ -108,14 +108,15 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Play or close sounds (ONLY when user asks for a sound).")
+            .with_description("Play, loop ambient noise, or close sounds.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "replay", "different", "close", "create"] },
-                    "subject": { "type": "string", "description": "English subject, e.g. duck." },
+                    "action": { "type": "string", "enum": ["play", "ambient", "replay", "different", "close", "create"] },
+                    "subject": { "type": "string", "description": "Subject or ambient sound." },
                     "qualifier": { "type": "string" },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "Language spoken in THIS utterance." }
+                    "sleep_mins": { "type": "integer" },
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "Utterance lang." }
                 },
                 "required": ["action"]
             })),
@@ -264,12 +265,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Search the web for current facts, news, or live info.")
+                .with_description("Web search for current facts, news, or live info.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Search query." },
-                        "lang": { "type": "string", "description": "ISO-639-1 utterance language." }
+                        "query": { "type": "string" },
+                        "lang": { "type": "string", "description": "ISO-639-1." }
                     },
                     "required": ["query"]
                 })),
@@ -317,8 +318,8 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story"] },
                     "pack_id": { "type": "string" },
-                    "cameo_character_id": { "type": "string", "description": "Character ID/name (pack_id=builtin-duck-story)." },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "Language spoken in THIS utterance." },
+                    "cameo_character_id": { "type": "string", "description": "Char ID/name (pack_id=builtin-duck-story)." },
+                    "lang": { "type": "string", "enum": spoken_langs, "description": "Utterance lang." },
                     "update_current": { "type": "boolean" },
                     "save_title": { "type": "string" }
                 },
@@ -486,6 +487,19 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     copy_opt_str(&mut out, &obj, "qualifier");
                     copy_opt_str(&mut out, &obj, "lang");
                     Ok((format!("sounds.{action}"), Value::Object(out)))
+                }
+                "ambient" => {
+                    let subject = non_empty_str(&obj, "subject")
+                        .or_else(|| non_empty_str(&obj, "sound"))
+                        .ok_or_else(|| "sounds ambient requires subject".to_string())?;
+                    let mut out = Map::new();
+                    out.insert("subject".into(), json!(subject));
+                    if let Some(mins) = obj.get("sleep_mins").and_then(parse_i64_value)
+                        && mins > 0
+                    {
+                        out.insert("sleep_mins".into(), json!(mins));
+                    }
+                    Ok(("sounds.ambient".into(), Value::Object(out)))
                 }
                 "replay" => Ok(("sounds.replay".into(), json!({}))),
                 "different" => {
@@ -1310,6 +1324,7 @@ mod tests {
 
         let cases: Vec<(&str, Value, &str)> = vec![
             ("sounds", json!({ "action": "play", "subject": "duck" }), "sounds.play"),
+            ("sounds", json!({ "action": "ambient", "subject": "rain", "sleep_mins": 45 }), "sounds.ambient"),
             ("sounds", json!({ "action": "replay" }), "sounds.replay"),
             ("sounds", json!({ "action": "different", "lang": "en" }), "sounds.different"),
             ("sounds", json!({ "action": "close" }), "sounds.close"),

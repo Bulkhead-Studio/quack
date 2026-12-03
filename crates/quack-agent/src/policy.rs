@@ -107,6 +107,7 @@ pub fn is_allowed_for_family_voice(tool_name: &str) -> bool {
             | "timer.list"
             | "timer.cancel"
             | "sounds.play"
+            | "sounds.ambient"
             | "sounds.search"
             | "sounds.pin"
             | "sounds.replay"
@@ -767,6 +768,7 @@ impl EnhancedPlugin for QuackPolicyPlugin {
         if matches!(
             tool_name,
             "sounds.play"
+                | "sounds.ambient"
                 | "sounds.create"
                 | "sounds.search"
                 | "character.create"
