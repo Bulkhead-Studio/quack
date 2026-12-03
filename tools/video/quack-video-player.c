@@ -504,9 +504,13 @@ static void teardown_pipeline(PlayerApp *app, bool emit_stopped) {
         app->bus_watch_id = 0;
     }
     if (app->pipeline) {
+        gst_element_send_event(app->pipeline, gst_event_new_flush_start());
         gst_element_set_state(app->pipeline, GST_STATE_NULL);
         gst_object_unref(app->pipeline);
         app->pipeline = NULL;
+    }
+    if (app->video_sock && *app->video_sock) {
+        (void)unlink(app->video_sock);
     }
     g_free(app->user_agent);
     app->user_agent = NULL;

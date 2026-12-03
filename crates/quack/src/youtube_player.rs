@@ -158,6 +158,7 @@ struct ChildProcess {
 
 struct InnerState {
     child: Option<ChildProcess>,
+    reaping: Option<std::thread::JoinHandle<()>>,
     audio_stream: Option<Stream>,
     active_video_id: Option<String>,
     audio_only: bool,
@@ -202,6 +203,7 @@ impl YouTubePlayer {
             generation: AtomicU64::new(0),
             state: Mutex::new(InnerState {
                 child: None,
+                reaping: None,
                 audio_stream: None,
                 active_video_id: None,
                 audio_only: false,
@@ -260,8 +262,9 @@ impl YouTubePlayer {
                 stream.abort();
             }
         }
+        self.schedule_reap();
         NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-        NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
+        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         (self.0.ui_wake)();
 
         let this = self.clone();
@@ -302,6 +305,31 @@ impl YouTubePlayer {
         });
     }
 
+    fn schedule_reap(&self) {
+        let (prev_child, prev_reaper) = {
+            let mut st = lock(&self.0.state);
+            (st.child.take(), st.reaping.take())
+        };
+        let next_reaper = match prev_child {
+            Some(child) => Some(reap_child_async(prev_reaper, child, self.video_sock())),
+            None => prev_reaper,
+        };
+        if let Some(reaper) = next_reaper {
+            self.attach_reaper(reaper);
+        }
+    }
+
+    fn attach_reaper(&self, reaper: std::thread::JoinHandle<()>) {
+        let mut st = lock(&self.0.state);
+        st.reaping = Some(match st.reaping.take() {
+            Some(existing) => std::thread::spawn(move || {
+                let _ = existing.join();
+                let _ = reaper.join();
+            }),
+            None => reaper,
+        });
+    }
+
     fn record_error(&self, generation: u64, video_id: &str, err: &str) {
         if self.0.generation.load(Ordering::Acquire) != generation {
             return;
@@ -338,7 +366,7 @@ impl YouTubePlayer {
         if self.0.generation.load(Ordering::Acquire) != generation {
             return Ok(());
         }
-        self.ensure_child_running(audio_only)?;
+        self.ensure_child_running(generation, audio_only)?;
         let cmd = build_load_command_line(streams, start_pos_secs, audio_only);
         let mut st = lock(&self.0.state);
         if self.0.generation.load(Ordering::Acquire) != generation {
@@ -356,6 +384,9 @@ impl YouTubePlayer {
         } else {
             return Err("quack-video-player exited unexpectedly".into());
         }
+        drop(st);
+        NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
+        (self.0.ui_wake)();
         Ok(())
     }
 
@@ -394,7 +425,7 @@ impl YouTubePlayer {
         }
         NATIVE_YT_ACTIVE.store(false, Ordering::Release);
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-        let _ = self.send_command("stop\n");
+        self.schedule_reap();
         (self.0.ui_wake)();
     }
 
@@ -402,13 +433,13 @@ impl YouTubePlayer {
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         NATIVE_YT_ACTIVE.store(false, Ordering::Release);
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-        let child = {
+        let (child, reaper) = {
             let mut st = lock(&self.0.state);
             st.active_video_id = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
-            st.child.take()
+            (st.child.take(), st.reaping.take())
         };
         if let Some(mut c) = child {
             let _ = c.stdin.write_all(b"quit\n");
@@ -416,6 +447,9 @@ impl YouTubePlayer {
             drop(c.stdin);
             let _ = c.child.kill();
             let _ = c.child.wait();
+        }
+        if let Some(r) = reaper {
+            let _ = r.join();
         }
         let _ = fs::remove_file(self.video_sock());
     }
@@ -437,7 +471,14 @@ impl YouTubePlayer {
         Ok(())
     }
 
-    fn ensure_child_running(&self, audio_only: bool) -> Result<(), String> {
+    fn ensure_child_running(&self, generation: u64, audio_only: bool) -> Result<(), String> {
+        let reaper = lock(&self.0.state).reaping.take();
+        if let Some(r) = reaper {
+            let _ = r.join();
+        }
+        if self.0.generation.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
         let needs_spawn = {
             let mut st = lock(&self.0.state);
             if let Some(ref mut proc_handle) = st.child {
@@ -477,7 +518,7 @@ impl YouTubePlayer {
         let this_out = self.clone();
         let _ = std::thread::Builder::new()
             .name("yt-player-stdout".into())
-            .spawn(move || this_out.read_stdout(stdout));
+            .spawn(move || this_out.read_stdout(stdout, generation));
 
         let _ = std::thread::Builder::new()
             .name("yt-player-stderr".into())
@@ -486,20 +527,38 @@ impl YouTubePlayer {
         let this_pcm = self.clone();
         let _ = std::thread::Builder::new()
             .name("yt-player-pcm".into())
-            .spawn(move || this_pcm.read_pcm(audio_rd));
+            .spawn(move || this_pcm.read_pcm(audio_rd, generation));
 
-        lock(&self.0.state).child = Some(ChildProcess { child, stdin });
+        let stale = {
+            let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                Some(ChildProcess { child, stdin })
+            } else {
+                st.child = Some(ChildProcess { child, stdin });
+                None
+            }
+        };
+        if let Some(orphan) = stale {
+            let reaper = reap_child_async(None, orphan, self.video_sock());
+            self.attach_reaper(reaper);
+        }
         Ok(())
     }
 
-    fn read_stdout(&self, stdout: std::process::ChildStdout) {
+    fn read_stdout(&self, stdout: std::process::ChildStdout, generation: u64) {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             if let Some(ev) = parse_yt_event(&line) {
-                self.on_event(ev);
+                self.on_event(ev, generation);
             } else if !line.trim().is_empty() {
                 log::debug!(event = "yt_player_stdout"; "quack-video-player: {line}");
             }
+        }
+        if self.0.generation.load(Ordering::Acquire) != generation {
+            return;
         }
         // Child exited.
         {
@@ -523,7 +582,10 @@ impl YouTubePlayer {
         (self.0.ui_wake)();
     }
 
-    fn on_event(&self, ev: YouTubePlayerEvent) {
+    fn on_event(&self, ev: YouTubePlayerEvent, generation: u64) {
+        if self.0.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         match ev {
             YouTubePlayerEvent::Ready => {
                 log::info!(event = "yt_player_ready"; "quack-video-player helper ready");
@@ -696,13 +758,21 @@ impl YouTubePlayer {
         }
     }
 
-    fn read_pcm(&self, audio_rd: OwnedFd) {
+    fn read_pcm(&self, audio_rd: OwnedFd, generation: u64) {
         let mut file = std::fs::File::from(audio_rd);
         let mut buf = vec![0u8; 8192];
         loop {
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             match file.read(&mut buf) {
                 Ok(0) | Err(_) => return,
-                Ok(n) => self.on_pcm(&buf[..n]),
+                Ok(n) => {
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    self.on_pcm(&buf[..n]);
+                }
             }
         }
     }
@@ -799,6 +869,32 @@ impl UiYouTubeVideo {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn reap_child_async(
+    prev_reaper: Option<std::thread::JoinHandle<()>>,
+    mut proc_handle: ChildProcess,
+    video_sock: PathBuf,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Some(prev) = prev_reaper {
+            let _ = prev.join();
+        }
+        let _ = proc_handle.stdin.write_all(b"quit\n");
+        let _ = proc_handle.stdin.flush();
+        drop(proc_handle.stdin);
+        for _ in 0..15 {
+            match proc_handle.child.try_wait() {
+                Ok(Some(_)) => break,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        if matches!(proc_handle.child.try_wait(), Ok(None)) {
+            let _ = proc_handle.child.kill();
+            let _ = proc_handle.child.wait();
+        }
+        let _ = fs::remove_file(&video_sock);
+    })
 }
 
 fn find_video_player_bin() -> Option<PathBuf> {
@@ -1026,5 +1122,38 @@ mod tests {
         request_stop();
         assert!(take_stop_requested());
         assert!(!take_stop_requested());
+    }
+
+    #[test]
+    fn stop_reaps_stubborn_child_and_removes_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-reap-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("youtube-video.sock");
+        fs::write(&sock, b"stale").unwrap();
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stdin = child.stdin.take().unwrap();
+
+        let started = Instant::now();
+        let handle = reap_child_async(None, ChildProcess { child, stdin }, sock.clone());
+        // Spawn itself returns promptly; the reaper must force-kill after ~150 ms and remove sock.
+        assert!(started.elapsed() < Duration::from_millis(100));
+        handle.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!sock.exists(), "stale socket should be removed after reap");
+        // Verify process is actually gone (signal 0 fails with ESRCH).
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        assert!(!alive, "stubborn helper pid {pid} should be reaped");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
