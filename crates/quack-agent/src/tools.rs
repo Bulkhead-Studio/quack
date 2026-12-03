@@ -1293,14 +1293,31 @@ impl QuackRuntime {
         let tool_ctx: Arc<dyn ToolContext> = ctx.clone();
         let (ok, raw_result) = match tool.execute(tool_ctx, final_args.clone()).await {
             Ok(v) => (true, v),
-            Err(e) => (
-                false,
-                json!({
-                    "error": e.message,
-                    "code": e.code,
-                    "category": e.category.to_string(),
-                }),
-            ),
+            Err(e) => {
+                let structured = if e.code == "quack.tool.music_refusal"
+                    && let Ok(refusal) =
+                        serde_json::from_str::<crate::music::MusicRefusal>(&e.message)
+                {
+                    let mut obj = serde_json::to_value(&refusal).unwrap_or_else(|_| json!({}));
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("error".into(), json!(refusal.remediation));
+                        m.insert("category".into(), json!(e.category.to_string()));
+                    }
+                    Some(obj)
+                } else {
+                    None
+                };
+                (
+                    false,
+                    structured.unwrap_or_else(|| {
+                        json!({
+                            "error": e.message,
+                            "code": e.code,
+                            "category": e.category.to_string(),
+                        })
+                    }),
+                )
+            }
         };
 
         let final_output = match self
@@ -1518,6 +1535,16 @@ fn tool_err(msg: impl Into<String>) -> AdkError {
         ErrorCategory::InvalidInput,
         "quack.tool.invalid_input",
         msg,
+    )
+}
+
+fn music_refusal_err(refusal: crate::music::MusicRefusal) -> AdkError {
+    let payload = serde_json::to_string(&refusal).unwrap_or_else(|_| refusal.remediation);
+    AdkError::new(
+        ErrorComponent::Tool,
+        ErrorCategory::InvalidInput,
+        "quack.tool.music_refusal",
+        payload,
     )
 }
 
@@ -4323,23 +4350,18 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .await
                     {
                         Ok(res) => res,
-                        Err(
-                            err @ (crate::music::MusicError::AuthRequired(_)
-                            | crate::music::MusicError::Unavailable(_)),
-                        ) => {
-                            let hint = if c.youtube.is_configured() {
-                                "No music catalog account is linked for autonomous music.play. Cast via Spotify Connect or AirPlay on the same Wi-Fi, link a Spotify/music plugin account, or use the youtube tool to play songs/videos on YouTube TV."
-                            } else {
-                                "No music catalog account is linked for autonomous music.play. Cast via Spotify Connect or AirPlay on the same Wi-Fi, or link a Spotify/music plugin account."
-                            };
-                            return Err(tool_err(format!("{err} ({hint})")));
+                        Err(err) => {
+                            return Err(music_refusal_err(err.to_refusal(None)));
                         }
-                        Err(err) => return Err(tool_err(err.to_string())),
                     };
-                    // Single-mixer handoff: stop active Sounds; hand off YouTube TV when YouTube Music uses youtube_wpe.
+                    // Single-mixer handoff: stop active Sounds & ambient; YT Music ALWAYS plays
+                    // audio-only via the music UI (never YouTube Web TV).
                     let _ = c.sounds.stop();
                     let _ = c.ambient.stop();
-                    if dispatch.mode == "youtube_wpe" && !track.track_id.trim().is_empty() {
+                    if track.provider_kind == crate::music::MusicProviderKind::YouTube
+                        && dispatch.mode == "youtube_wpe"
+                        && !track.track_id.trim().is_empty()
+                    {
                         let _ = c.youtube.play(Some(&track.track_id), None).await;
                         let _ = c.settings.set_active_app("youtube");
                     } else {
@@ -4350,6 +4372,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "track": track,
                         "dispatch": dispatch,
                         "now_playing": now_playing,
+                        "quiet_ack": true,
                     }))
                 }
             },
@@ -4626,6 +4649,60 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "type": "boolean",
                     "description": "Set true to unlink/remove the account instead of switching to it."
                 }
+            },
+            "required": ["account"]
+        })));
+    }
+
+    // 39b. music.account_unlink (owner-only token revocation & cleanup)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "music.account_unlink",
+            "Revoke and purge a linked music account and its OAuth tokens from disk and memory.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let provider_ref = args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let provider = if provider_ref.is_empty() {
+                        let def = c
+                            .music
+                            .default_provider_id()
+                            .ok_or_else(|| tool_err("no default music provider"))?;
+                        c.music
+                            .find_provider(&def)
+                            .map_err(|e| tool_err(e.to_string()))?
+                    } else {
+                        c.music
+                            .find_provider(provider_ref)
+                            .map_err(|e| tool_err(e.to_string()))?
+                    };
+                    let account = args
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| tool_err("music.account_unlink requires account"))?;
+                    let removed = c
+                        .music
+                        .accounts()
+                        .remove(provider.id(), account)
+                        .map_err(|e| tool_err(e.to_string()))?;
+                    c.music.prefetch_cache().invalidate_provider(provider.id());
+                    Ok(json!({
+                        "provider": provider.id(),
+                        "removed": removed,
+                        "accounts": c.music.accounts().list_public(),
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "provider": { "type": "string" },
+                "account": { "type": "string" }
             },
             "required": ["account"]
         })));

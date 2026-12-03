@@ -74,6 +74,7 @@ mod config;
 mod driver;
 mod home;
 mod media;
+pub mod prefetch;
 mod presence_ui;
 mod qa;
 mod startup;

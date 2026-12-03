@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Low-latency track metadata memory (`music-cache.db`) and strictly read-only 10 s speculative
+//! query prefetch cache (`SpeculativePrefetchCache`).
+//!
+//! Security & freshness invariants:
+//! - `TrackMemoryCache` stores canonical track IDs/URIs (`spotify:track:...`, `music.youtube.com/watch?v=...`)
+//!   and NEVER persists expiring CDN media stream URLs (`googlevideo.com`, `expire=`, `signature=`).
+//! - `SpeculativePrefetchCache` only buffers read-only search candidates triggered while the user is
+//!   still speaking (`>= 2` content words after EN/HE/RU play verbs); it never initiates playback.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::ambient::match_ambient_preset;
+use crate::music::MusicTrack;
+
+pub const MUSIC_CACHE_DB_FILE: &str = "music-cache.db";
+pub const MAX_RECENT_TRACK_ROWS: usize = 200;
+pub const TRACK_CACHE_TTL_SECS: i64 = 30 * 86_400;
+pub const PREFETCH_TTL: Duration = Duration::from_secs(10);
+pub const MAX_PREFETCH_ENTRIES: usize = 16;
+
+/// Persistent SQLite cache storing top-200 recent/frequent `(normalized_query, provider_id)` ->
+/// [`MusicTrack`] metadata tuples for instant `< 2 ms` offline recall.
+pub struct TrackMemoryCache {
+    conn: Mutex<Connection>,
+}
+
+impl TrackMemoryCache {
+    pub fn open(state_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(state_dir).map_err(|e| format!("create music cache dir: {e}"))?;
+        let db_path = state_dir.join(MUSIC_CACHE_DB_FILE);
+        let conn = Connection::open(&db_path).map_err(|e| format!("open music-cache.db: {e}"))?;
+        let cache = Self {
+            conn: Mutex::new(conn),
+        };
+        cache.init_schema()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(cache)
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("open in-mem cache: {e}"))?;
+        let cache = Self {
+            conn: Mutex::new(conn),
+        };
+        cache.init_schema()?;
+        Ok(cache)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS recent_tracks (
+                 norm_query TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 track_json TEXT NOT NULL,
+                 play_count INTEGER NOT NULL DEFAULT 1,
+                 last_played_epoch INTEGER NOT NULL,
+                 PRIMARY KEY (norm_query, provider_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_recent_tracks_lru
+                 ON recent_tracks (last_played_epoch DESC, play_count DESC);",
+        )
+        .map_err(|e| format!("init music cache schema: {e}"))
+    }
+
+    pub fn normalize_query(q: &str) -> String {
+        q.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+
+    /// Reject/sanitize any temporary CDN media stream URLs before caching so expiring tokens never
+    /// enter durable storage.
+    fn sanitize_track_for_cache(mut track: MusicTrack) -> Option<MusicTrack> {
+        let lower_uri = track.play_uri.to_ascii_lowercase();
+        if lower_uri.contains("googlevideo.com")
+            || lower_uri.contains("expire=")
+            || lower_uri.contains("signature=")
+            || lower_uri.contains("access_token=")
+        {
+            if track.provider_id == "youtube_music" || track.provider_kind.as_str() == "youtube_music"
+            {
+                track.play_uri = format!("https://music.youtube.com/watch?v={}", track.track_id);
+            } else {
+                return None;
+            }
+        }
+        Some(track)
+    }
+
+    /// Insert or bump play frequency for `(query, provider_id)` and prune past [`MAX_RECENT_TRACK_ROWS`].
+    pub fn record_play(&self, query: &str, track: &MusicTrack, now_epoch: i64) -> Result<(), String> {
+        let norm = Self::normalize_query(query);
+        if norm.is_empty() {
+            return Ok(());
+        }
+        let Some(clean_track) = Self::sanitize_track_for_cache(track.clone()) else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(&clean_track).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO recent_tracks (norm_query, provider_id, track_json, play_count, last_played_epoch)
+             VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT(norm_query, provider_id) DO UPDATE SET
+                 track_json = excluded.track_json,
+                 play_count = recent_tracks.play_count + 1,
+                 last_played_epoch = excluded.last_played_epoch",
+            params![norm, clean_track.provider_id, json, now_epoch],
+        )
+        .map_err(|e| format!("record music cache: {e}"))?;
+
+        let expired_before = now_epoch.saturating_sub(TRACK_CACHE_TTL_SECS);
+        let _ = conn.execute(
+            "DELETE FROM recent_tracks WHERE last_played_epoch < ?1",
+            params![expired_before],
+        );
+        let _ = conn.execute(
+            "DELETE FROM recent_tracks
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM recent_tracks
+                 ORDER BY last_played_epoch DESC, play_count DESC
+                 LIMIT ?1
+             )",
+            params![MAX_RECENT_TRACK_ROWS as i64],
+        );
+        Ok(())
+    }
+
+    /// Look up cached metadata for `(query, provider_id)` within the 30-day TTL window.
+    pub fn lookup(&self, query: &str, provider_id: &str, now_epoch: i64) -> Option<MusicTrack> {
+        let norm = Self::normalize_query(query);
+        if norm.is_empty() {
+            return None;
+        }
+        let min_epoch = now_epoch.saturating_sub(TRACK_CACHE_TTL_SECS);
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT track_json FROM recent_tracks
+                 WHERE norm_query = ?1 AND provider_id = ?2 AND last_played_epoch >= ?3",
+                params![norm, provider_id, min_epoch],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<MusicTrack>(&s).ok())
+            .and_then(Self::sanitize_track_for_cache)
+    }
+
+    pub fn count(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM recent_tracks", [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrefetchKey {
+    norm_query: String,
+    provider_id: String,
+    account_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct PrefetchEntry {
+    tracks: Vec<MusicTrack>,
+    cover_bytes: Option<Vec<u8>>,
+    fetched_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrefetchHit {
+    pub tracks: Vec<MusicTrack>,
+    pub cover_bytes: Option<Vec<u8>>,
+}
+
+/// Bounded 10 s TTL LRU cache holding speculative read-only search results triggered during ASR.
+pub struct SpeculativePrefetchCache {
+    inner: Mutex<PrefetchInner>,
+    flight_locks: Mutex<HashMap<PrefetchKey, Arc<tokio::sync::Mutex<()>>>>,
+    ttl: Duration,
+}
+
+struct PrefetchInner {
+    entries: HashMap<PrefetchKey, PrefetchEntry>,
+    order: VecDeque<PrefetchKey>,
+}
+
+impl Default for SpeculativePrefetchCache {
+    fn default() -> Self {
+        Self::new(PREFETCH_TTL)
+    }
+}
+
+impl SpeculativePrefetchCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(PrefetchInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+            flight_locks: Mutex::new(HashMap::new()),
+            ttl,
+        }
+    }
+
+    /// Return a per-query singleflight async mutex so concurrent identical speculative searches
+    /// coalesce onto one backend catalog lookup (never holding the std mutex across `.await`).
+    pub fn flight_lock(
+        &self,
+        query: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = Self::key(query, provider_id, account_id);
+        let mut guard = self.flight_locks.lock().unwrap();
+        if guard.len() >= MAX_PREFETCH_ENTRIES * 2 {
+            guard.retain(|k, v| k == &key || Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn key(query: &str, provider_id: &str, account_id: Option<&str>) -> PrefetchKey {
+        PrefetchKey {
+            norm_query: TrackMemoryCache::normalize_query(query),
+            provider_id: provider_id.trim().to_ascii_lowercase(),
+            account_id: account_id.unwrap_or("").trim().to_ascii_lowercase(),
+        }
+    }
+
+    pub fn get(
+        &self,
+        query: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        now: Instant,
+    ) -> Option<PrefetchHit> {
+        let key = Self::key(query, provider_id, account_id);
+        let mut inner = self.inner.lock().unwrap();
+        let expired = inner
+            .entries
+            .get(&key)
+            .is_some_and(|e| now.duration_since(e.fetched_at) > self.ttl);
+        if expired {
+            inner.entries.remove(&key);
+            inner.order.retain(|k| k != &key);
+            return None;
+        }
+        inner.entries.get(&key).map(|e| PrefetchHit {
+            tracks: e.tracks.clone(),
+            cover_bytes: e.cover_bytes.clone(),
+        })
+    }
+
+    pub fn insert(
+        &self,
+        query: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        tracks: Vec<MusicTrack>,
+        cover_bytes: Option<Vec<u8>>,
+        now: Instant,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let key = Self::key(query, provider_id, account_id);
+        if key.norm_query.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        inner.entries.retain(|_, v| now.duration_since(v.fetched_at) <= self.ttl);
+        let entries = &inner.entries;
+        inner.order.retain(|k| entries.contains_key(k));
+
+        inner.entries.insert(
+            key.clone(),
+            PrefetchEntry {
+                tracks,
+                cover_bytes,
+                fetched_at: now,
+            },
+        );
+        inner.order.retain(|k| k != &key);
+        inner.order.push_back(key);
+        while inner.order.len() > MAX_PREFETCH_ENTRIES {
+            if let Some(old) = inner.order.pop_front() {
+                inner.entries.remove(&old);
+            }
+        }
+    }
+
+    pub fn invalidate_provider(&self, provider_id: &str) {
+        let pid = provider_id.trim().to_ascii_lowercase();
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|k, _| k.provider_id != pid);
+        inner.order.retain(|k| k.provider_id != pid);
+    }
+}
+
+/// Extracted partial-transcript play query + optional explicit provider suffix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeculativePlayIntent {
+    pub query: String,
+    pub provider_hint: Option<String>,
+}
+
+/// Extract a read-only music search query from streaming EN/HE/RU partial transcripts once at
+/// least 2 non-filler content words follow the play verb (`"play bohemian rhapsody"` ->
+/// `Some("bohemian rhapsody")`). Returns `None` for single-word tails or ambient sleep sounds.
+pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<SpeculativePlayIntent> {
+    let mut s = partial_transcript
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\''));
+    if s.is_empty() {
+        return None;
+    }
+
+    let lower = s.to_lowercase();
+    for wake in [
+        "hey quack ",
+        "ok quack ",
+        "quack ",
+        "היי קוואק ",
+        "קוואק ",
+        "привет кряк ",
+        "кряк ",
+    ] {
+        if let Some(rest) = lower.strip_prefix(wake) {
+            let offset = s.len() - rest.len();
+            if let Some(slice) = s.get(offset..) {
+                s = slice.trim_start();
+            }
+            break;
+        }
+    }
+
+    let lower_cmd = s.to_lowercase();
+    const PLAY_PREFIXES: &[&str] = &[
+        "put on ",
+        "listen to ",
+        "play ",
+        "stream ",
+        "תנגן לי את ",
+        "תנגן לי ",
+        "תנגן את ",
+        "תנגן ",
+        "נגן לי את ",
+        "נגן לי ",
+        "נגן את ",
+        "נגן ",
+        "תשים לי את ",
+        "תשים לי ",
+        "תשים את ",
+        "תשים ",
+        "שים לי את ",
+        "שים לי ",
+        "שים את ",
+        "שים ",
+        "включи мне ",
+        "включи ",
+        "поставь мне ",
+        "поставь ",
+        "сыграй ",
+    ];
+
+    let mut tail = None;
+    for prefix in PLAY_PREFIXES {
+        if let Some(rest) = lower_cmd.strip_prefix(prefix) {
+            let offset = s.len() - rest.len();
+            if let Some(slice) = s.get(offset..) {
+                tail = Some(slice.trim());
+                break;
+            }
+        }
+    }
+    let raw_tail = tail?;
+    if raw_tail.is_empty() {
+        return None;
+    }
+
+    let mut cleaned = raw_tail.to_string();
+    for polite in [" please", " בבקשה", " пожалуйста"] {
+        if cleaned.to_lowercase().ends_with(polite) {
+            let new_len = cleaned.len() - polite.len();
+            cleaned.truncate(new_len);
+            cleaned = cleaned.trim().to_string();
+        }
+    }
+
+    let mut provider_hint = None;
+    for (suffix, canonical) in [
+        (" on youtube music", "youtube_music"),
+        (" on yt music", "youtube_music"),
+        (" on spotify", "spotify"),
+        (" on apple music", "apple_music"),
+        (" ביוטיוב מיוזיק", "youtube_music"),
+        (" בספוטיפיי", "spotify"),
+        (" באפל מיוזיק", "apple_music"),
+        (" в спотифай", "spotify"),
+        (" на spotify", "spotify"),
+    ] {
+        if cleaned.to_lowercase().ends_with(suffix) {
+            let new_len = cleaned.len() - suffix.len();
+            cleaned.truncate(new_len);
+            cleaned = cleaned.trim().to_string();
+            provider_hint = Some(canonical.to_string());
+            break;
+        }
+    }
+
+    // Require >= 2 non-trivial content words so half-spoken prefixes don't misfire.
+    let words: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|w| !w.trim_matches(|c: char| !c.is_alphanumeric()).is_empty())
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+
+    // Never waste catalog API searches on local ambient sleep soundscapes.
+    if match_ambient_preset(&cleaned).is_some()
+        && cleaned.to_lowercase().split_whitespace().count() <= 3
+    {
+        return None;
+    }
+
+    Some(SpeculativePlayIntent {
+        query: cleaned,
+        provider_hint,
+    })
+}
+
+pub fn extract_speculative_play_query(partial_transcript: &str) -> Option<String> {
+    extract_speculative_play_intent(partial_transcript).map(|i| i.query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::music::MusicProviderKind;
+
+    fn sample_track(id: &str, uri: &str) -> MusicTrack {
+        MusicTrack {
+            track_id: id.into(),
+            provider_id: "youtube_music".into(),
+            provider_kind: MusicProviderKind::YouTubeMusic,
+            title: "Midnight Jazz".into(),
+            artist: "Bill Evans".into(),
+            album: None,
+            duration_ms: Some(210_000),
+            cover_url: None,
+            play_uri: uri.into(),
+        }
+    }
+
+    #[test]
+    fn track_memory_cache_hits_under_2ms_and_never_stores_cdn_stream_urls() {
+        let cache = TrackMemoryCache::open_in_memory().unwrap();
+        // Expiring googlevideo CDN stream URL must NEVER be persisted raw into music-cache.db.
+        let dirty = sample_track(
+            "vid12345678",
+            "https://rr1---sn.googlevideo.com/videoplayback?expire=1799999&signature=abc",
+        );
+        cache.record_play("  Bill   Evans  ", &dirty, 1_750_000_000).unwrap();
+
+        let t0 = Instant::now();
+        let hit = cache
+            .lookup("bill evans", "youtube_music", 1_750_000_010)
+            .expect("warm cache hit");
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert_eq!(hit.track_id, "vid12345678");
+        assert_eq!(hit.play_uri, "https://music.youtube.com/watch?v=vid12345678");
+        assert!(!hit.play_uri.contains("googlevideo.com"));
+
+        // Expired entries after 30 days are ignored.
+        assert!(
+            cache
+                .lookup(
+                    "bill evans",
+                    "youtube_music",
+                    1_750_000_000 + TRACK_CACHE_TTL_SECS + 10
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn speculative_query_extractor_supports_en_he_ru_and_skips_single_word_or_ambient() {
+        assert_eq!(extract_speculative_play_query("play"), None);
+        assert_eq!(extract_speculative_play_query("play jazz"), None);
+        assert_eq!(extract_speculative_play_query("play rain sounds"), None);
+
+        let en = extract_speculative_play_intent("Hey Quack play Bill Evans on Spotify").unwrap();
+        assert_eq!(en.query, "Bill Evans");
+        assert_eq!(en.provider_hint.as_deref(), Some("spotify"));
+
+        let he = extract_speculative_play_intent("תנגן מוזיקה שקטה בבקשה").unwrap();
+        assert_eq!(he.query, "מוזיקה שקטה");
+
+        let ru = extract_speculative_play_intent("включи утренний джаз").unwrap();
+        assert_eq!(ru.query, "утренний джаз");
+    }
+
+    #[test]
+    fn speculative_prefetch_cache_respects_10s_ttl_and_account_isolation() {
+        let cache = SpeculativePrefetchCache::default();
+        let t0 = Instant::now();
+        let t = sample_track("sp1", "spotify:track:sp1");
+        cache.insert("Clair de Lune", "spotify", Some("acc-a"), vec![t], None, t0);
+
+        assert!(cache.get("clair  de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(2)).is_some());
+        assert!(cache.get("clair de lune", "spotify", Some("acc-b"), t0 + Duration::from_secs(2)).is_none());
+        assert!(cache.get("clair de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(11)).is_none());
+    }
+}

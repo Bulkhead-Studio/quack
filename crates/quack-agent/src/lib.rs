@@ -30,6 +30,7 @@ pub mod lyrics;
 pub mod mcp_server;
 pub mod memory_eval;
 pub mod music;
+pub mod music_cache;
 pub mod notebook;
 pub mod pack_index;
 pub mod policy;
@@ -106,9 +107,15 @@ pub use music::{
     AccountLinkChallenge, AccountLinkPoll, AppleMusicProvider, AuthMethod, ClockConfidence,
     DiscoveryAdvertisement, DiscoveryMode, HttpPluginMusicProvider, MusicAccount,
     MusicAccountPublic, MusicAccountStore, MusicAuthConfig, MusicCapabilities, MusicConfig,
-    MusicError, MusicProvider, MusicProviderKind, MusicService, MusicSourceConfig, MusicTrack,
-    MusicTransportAction, NowPlayingState, PlaybackClock, PlaybackDispatch, ProviderSummary,
-    SpotifyProvider, YouTubeMusicProvider,
+    MusicError, MusicProvider, MusicProviderKind, MusicRefusal, MusicService, MusicSourceConfig,
+    MusicTrack, MusicTransportAction, NowPlayingState, OAuthRefreshConfig, PlaybackClock,
+    PlaybackDispatch, ProviderSummary, ResolvedAudioStream, SpotifyProvider,
+    YouTubeAudioStreamResolver, YouTubeMusicProvider,
+};
+pub use music_cache::{
+    MUSIC_CACHE_DB_FILE, MAX_RECENT_TRACK_ROWS, PREFETCH_TTL, PrefetchHit,
+    SpeculativePlayIntent, SpeculativePrefetchCache, TRACK_CACHE_TTL_SECS, TrackMemoryCache,
+    extract_speculative_play_intent, extract_speculative_play_query,
 };
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
 pub use policy::{CallerPrincipal, Gate, SafetyConfig};
