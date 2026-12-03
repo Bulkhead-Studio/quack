@@ -52,10 +52,10 @@ use crate::sounds_pipeline::{
     ReadyPreference, SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    AccentPreset, ClockFace, DisplayOrientationSnapshot, FocusMode, HomeAdapter, HomeEntity,
-    LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS, OrientationMode,
-    SettingsPatch, SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore, WakeToolBackend,
-    available_apps, normalize_lang_tag, normalize_wake_sensitivity,
+    AccentPreset, AlarmSummary, AlarmToolBackend, ClockFace, DisplayOrientationSnapshot, FocusMode,
+    HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS,
+    OrientationMode, SettingsPatch, SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore,
+    WakeToolBackend, available_apps, normalize_lang_tag, normalize_wake_sensitivity,
 };
 use crate::system2::{System2Config, System2Error, System2Request, System2Role, System2Router};
 use crate::trace::{ActiveTurnTimer, ToolTraceEntry, TraceStore};
@@ -119,6 +119,8 @@ pub struct RuntimeContext {
     pub camera_aggregator: Arc<std::sync::RwLock<Option<Arc<crate::cameras::CameraAggregator>>>>,
     speaker_volume: std::sync::RwLock<Option<Arc<SpeakerVolumeHandler>>>,
     wake_backend: std::sync::RwLock<Option<Arc<dyn WakeToolBackend>>>,
+    alarm_backend: std::sync::RwLock<Option<Arc<dyn AlarmToolBackend>>>,
+    standalone_alarms_lock: Mutex<()>,
     home: std::sync::RwLock<Option<Arc<dyn HomeAdapter>>>,
     pub home_refresh: tokio::sync::Notify,
     home_refresh_failed: std::sync::atomic::AtomicBool,
@@ -200,6 +202,14 @@ impl RuntimeContext {
 
     pub fn wake_backend(&self) -> Option<Arc<dyn WakeToolBackend>> {
         self.wake_backend.read().unwrap().clone()
+    }
+
+    pub fn attach_alarm_backend(&self, backend: Arc<dyn AlarmToolBackend>) {
+        *self.alarm_backend.write().unwrap() = Some(backend);
+    }
+
+    pub fn alarm_backend(&self) -> Option<Arc<dyn AlarmToolBackend>> {
+        self.alarm_backend.read().unwrap().clone()
     }
 
     pub fn strict_disk_packs(&self) -> bool {
@@ -1022,6 +1032,8 @@ impl QuackRuntime {
             cameras: Arc::new(Mutex::new(cameras_state)),
             camera_aggregator: Arc::clone(&camera_aggregator),
             wake_backend: std::sync::RwLock::new(None),
+            alarm_backend: std::sync::RwLock::new(None),
+            standalone_alarms_lock: Mutex::new(()),
             home: std::sync::RwLock::new(cfg.home_adapter),
             home_refresh: tokio::sync::Notify::new(),
             home_refresh_failed: std::sync::atomic::AtomicBool::new(false),
@@ -2790,6 +2802,232 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "id": { "type": "string", "description": "Timer ID or label to cancel." }
+            },
+            "required": ["id"]
+        })));
+    }
+
+    // 15a. timer.pause
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "timer.pause",
+            "Pause an active local timer by id or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "timer.pause")?;
+                    let timer = c.timers.pause(&target).map_err(tool_err)?;
+                    Ok(json!({ "timer": timer, "paused": timer.is_paused() }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Timer ID or label." },
+                "label": { "type": "string" }
+            }
+        })));
+    }
+
+    // 15b. timer.resume
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "timer.resume",
+            "Resume a paused local timer by id or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "timer.resume")?;
+                    let timer = c.timers.resume(&target).map_err(tool_err)?;
+                    Ok(json!({ "timer": timer, "paused": timer.is_paused() }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Timer ID or label." },
+                "label": { "type": "string" }
+            }
+        })));
+    }
+
+    // 15c. timer.add_secs
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "timer.add_secs",
+            "Add seconds to an active or paused local timer.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "timer.add_secs")?;
+                    let delta = args
+                        .get("delta_secs")
+                        .or_else(|| args.get("duration_secs"))
+                        .or_else(|| args.get("seconds"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            args.get("minutes")
+                                .and_then(Value::as_u64)
+                                .map(|m| m.saturating_mul(60))
+                        })
+                        .ok_or_else(|| {
+                            tool_err("timer.add_secs requires delta_secs (or seconds/minutes)")
+                        })?;
+                    let timer = c.timers.add_seconds(&target, delta).map_err(tool_err)?;
+                    Ok(json!({ "timer": timer }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Timer ID or label." },
+                "label": { "type": "string" },
+                "delta_secs": { "type": "integer", "description": "Seconds to add (1..86400)." }
+            },
+            "required": ["delta_secs"]
+        })));
+    }
+
+    // 15d. alarm.set
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.set",
+            "Create a local alarm (HH:MM, days mask/spec, optional label, sunrise ramp minutes, tone).",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let (hour, minute) = parse_alarm_time_args(&args)?;
+                    let days = args.get("days").map(parse_alarm_days_value).transpose()?.unwrap_or(0);
+                    let label = args
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let sunrise_mins = args
+                        .get("sunrise_mins")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(30) as u8;
+                    let tone = args
+                        .get("tone")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let alarm = if let Some(backend) = c.alarm_backend() {
+                        backend
+                            .set_alarm(hour, minute, days, label, sunrise_mins, tone)
+                            .map_err(tool_err)?
+                    } else {
+                        c.standalone_alarm_set(hour, minute, days, label, sunrise_mins, tone)
+                            .map_err(tool_err)?
+                    };
+                    Ok(json!({ "alarm": alarm }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "time": { "type": "string", "description": "24h HH:MM or H:MM am/pm." },
+                "hour": { "type": "integer" },
+                "minute": { "type": "integer" },
+                "days": { "type": "string", "description": "once, weekdays, weekend, every_day, or mon,wed." },
+                "label": { "type": "string" },
+                "sunrise_mins": { "type": "integer", "description": "Pre-wake ramp 0..30 minutes." },
+                "tone": { "type": "string" }
+            }
+        })));
+    }
+
+    // 15e. alarm.list
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.list",
+            "List configured local alarms.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let alarms = if let Some(backend) = c.alarm_backend() {
+                        backend.list_alarms()
+                    } else {
+                        c.standalone_alarm_list()
+                    };
+                    Ok(json!({ "alarms": alarms }))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_concurrency_safe(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // 15f. alarm.toggle
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.toggle",
+            "Enable, disable, or toggle an alarm by ID, HH:MM time, or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "alarm.toggle")?;
+                    let enabled = args
+                        .get("enabled")
+                        .or_else(|| args.get("on"))
+                        .and_then(Value::as_bool);
+                    let alarm = if let Some(backend) = c.alarm_backend() {
+                        backend.toggle_alarm(&target, enabled).map_err(tool_err)?
+                    } else {
+                        c.standalone_alarm_toggle(&target, enabled).map_err(tool_err)?
+                    };
+                    Ok(json!({ "alarm": alarm }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." },
+                "enabled": { "type": "boolean" }
+            },
+            "required": ["id"]
+        })));
+    }
+
+    // 15g. alarm.cancel
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "alarm.cancel",
+            "Delete a local alarm by ID, HH:MM time, or label.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let target = extract_timer_or_alarm_target(&args, "alarm.cancel")?;
+                    let removed = if let Some(backend) = c.alarm_backend() {
+                        backend.cancel_alarm(&target).map_err(tool_err)?
+                    } else {
+                        c.standalone_alarm_cancel(&target).map_err(tool_err)?
+                    };
+                    Ok(json!({ "cancelled": removed }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." }
             },
             "required": ["id"]
         })));
@@ -7942,6 +8180,264 @@ fn strip_music_provider_phrases(lower: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StandaloneAlarmRecord {
+    id: u32,
+    hour: u8,
+    minute: u8,
+    days: u8,
+    on: bool,
+    #[serde(default)]
+    rung_minute: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default)]
+    sunrise_mins: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tone: Option<String>,
+}
+
+impl StandaloneAlarmRecord {
+    fn to_summary(&self) -> AlarmSummary {
+        AlarmSummary {
+            id: self.id,
+            hour: self.hour,
+            minute: self.minute,
+            days: self.days,
+            on: self.on,
+            label: self.label.clone(),
+            sunrise_mins: self.sunrise_mins,
+            tone: self.tone.clone(),
+        }
+    }
+}
+
+fn extract_timer_or_alarm_target(args: &Value, tool: &str) -> Result<String, AdkError> {
+    if let Some(id_num) = args.get("id").and_then(Value::as_u64) {
+        return Ok(id_num.to_string());
+    }
+    args.get("id")
+        .or_else(|| args.get("time"))
+        .or_else(|| args.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| tool_err(format!("{tool} requires id, time, or label")))
+}
+
+fn parse_alarm_time_args(args: &Value) -> Result<(u8, u8), AdkError> {
+    if let Some(raw_time) = args.get("time").and_then(Value::as_str) {
+        let trimmed = raw_time.trim().to_ascii_lowercase();
+        let (is_am, is_pm, body) = if let Some(s) = trimmed.strip_suffix("am") {
+            (true, false, s.trim())
+        } else if let Some(s) = trimmed.strip_suffix("pm") {
+            (false, true, s.trim())
+        } else {
+            (false, false, trimmed.as_str())
+        };
+        let (hh_s, mm_s) = body
+            .split_once(':')
+            .ok_or_else(|| tool_err(format!("invalid alarm time '{raw_time}', expected HH:MM")))?;
+        let mut h = hh_s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| tool_err(format!("invalid hour in '{raw_time}'")))?;
+        let m = mm_s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| tool_err(format!("invalid minute in '{raw_time}'")))?;
+        if is_am {
+            if h == 12 {
+                h = 0;
+            } else if h > 12 {
+                return Err(tool_err(format!("invalid 12h AM hour in '{raw_time}'")));
+            }
+        } else if is_pm {
+            if h == 0 || h > 12 {
+                return Err(tool_err(format!("invalid 12h PM hour in '{raw_time}'")));
+            }
+            if h < 12 {
+                h += 12;
+            }
+        }
+        if h >= 24 || m >= 60 {
+            return Err(tool_err(format!("alarm time out of range: '{raw_time}'")));
+        }
+        return Ok((h, m));
+    }
+    let hour = args
+        .get("hour")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&h| h < 24)
+        .ok_or_else(|| tool_err("alarm.set requires time (HH:MM) or hour (0..23)"))?;
+    let minute = args
+        .get("minute")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let minute = u8::try_from(minute)
+        .ok()
+        .filter(|&m| m < 60)
+        .ok_or_else(|| tool_err("alarm minute must be 0..59"))?;
+    Ok((hour, minute))
+}
+
+fn parse_alarm_days_str(raw: &str) -> Result<u8, AdkError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "once" || lower == "none" {
+        return Ok(0);
+    }
+    if lower == "weekdays" || lower == "weekday" || lower == "workdays" {
+        return Ok(0b001_1111);
+    }
+    if lower == "weekend" || lower == "weekends" {
+        return Ok(0b110_0000);
+    }
+    if matches!(lower.as_str(), "every_day" | "everyday" | "every day" | "daily" | "all") {
+        return Ok(0b111_1111);
+    }
+    let mut mask = 0u8;
+    for tok in lower.split([',', ' ', ';']).filter(|t| !t.is_empty()) {
+        let bit = match tok {
+            "mon" | "monday" => 0,
+            "tue" | "tues" | "tuesday" => 1,
+            "wed" | "wednesday" => 2,
+            "thu" | "thur" | "thurs" | "thursday" => 3,
+            "fri" | "friday" => 4,
+            "sat" | "saturday" => 5,
+            "sun" | "sunday" => 6,
+            other => {
+                return Err(tool_err(format!("unrecognized alarm day token '{other}'")));
+            }
+        };
+        mask |= 1 << bit;
+    }
+    Ok(mask)
+}
+
+fn parse_alarm_days_value(val: &Value) -> Result<u8, AdkError> {
+    if let Some(num) = val.as_u64() {
+        return u8::try_from(num)
+            .ok()
+            .filter(|&m| m <= 0b111_1111)
+            .ok_or_else(|| tool_err("alarm days bitmask must be 0..127"));
+    }
+    if let Some(s) = val.as_str() {
+        return parse_alarm_days_str(s);
+    }
+    if let Some(arr) = val.as_array() {
+        let mut mask = 0u8;
+        for item in arr {
+            mask |= parse_alarm_days_value(item)?;
+        }
+        return Ok(mask);
+    }
+    Err(tool_err("alarm days must be a bitmask, string, or day list"))
+}
+
+fn find_standalone_alarm_index(list: &[StandaloneAlarmRecord], query: &str) -> Option<usize> {
+    let q = query.trim();
+    if let Ok(id) = q.parse::<u32>()
+        && let Some(idx) = list.iter().position(|a| a.id == id)
+    {
+        return Some(idx);
+    }
+    if let Some((hh, mm)) = q.split_once(':')
+        && let (Ok(h), Ok(m)) = (hh.trim().parse::<u8>(), mm.trim().parse::<u8>())
+        && let Some(idx) = list.iter().position(|a| a.hour == h && a.minute == m)
+    {
+        return Some(idx);
+    }
+    let needle = q.to_ascii_lowercase();
+    list.iter().position(|a| {
+        a.label
+            .as_deref()
+            .is_some_and(|l| l.trim().to_ascii_lowercase() == needle)
+    })
+}
+
+impl RuntimeContext {
+    fn load_standalone_alarms_locked(&self) -> Vec<StandaloneAlarmRecord> {
+        let path = self.data_dir.join("alarms.json");
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_standalone_alarms_locked(&self, list: &[StandaloneAlarmRecord]) -> Result<(), String> {
+        let path = self.data_dir.join("alarms.json");
+        let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+        crate::backup::write_file_atomic_durable(&path, text.as_bytes(), 0o600)
+            .map_err(|e| e.to_string())
+    }
+
+    fn standalone_alarm_list(&self) -> Vec<AlarmSummary> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        self.load_standalone_alarms_locked()
+            .iter()
+            .map(StandaloneAlarmRecord::to_summary)
+            .collect()
+    }
+
+    fn standalone_alarm_set(
+        &self,
+        hour: u8,
+        minute: u8,
+        days: u8,
+        label: Option<String>,
+        sunrise_mins: u8,
+        tone: Option<String>,
+    ) -> Result<AlarmSummary, String> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        let mut list = self.load_standalone_alarms_locked();
+        let id = list.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+        let rec = StandaloneAlarmRecord {
+            id,
+            hour: hour.min(23),
+            minute: minute.min(59),
+            days: days & 0b111_1111,
+            on: true,
+            rung_minute: 0,
+            label: label.map(|s| s.chars().take(64).collect()),
+            sunrise_mins: sunrise_mins.min(30),
+            tone: tone.map(|s| s.chars().take(64).collect()),
+        };
+        let summary = rec.to_summary();
+        list.push(rec);
+        list.sort_by_key(|a| (a.hour, a.minute, a.id));
+        self.save_standalone_alarms_locked(&list)?;
+        Ok(summary)
+    }
+
+    fn standalone_alarm_toggle(
+        &self,
+        id_or_query: &str,
+        enabled: Option<bool>,
+    ) -> Result<AlarmSummary, String> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        let mut list = self.load_standalone_alarms_locked();
+        let idx = find_standalone_alarm_index(&list, id_or_query)
+            .ok_or_else(|| format!("alarm '{id_or_query}' not found"))?;
+        let next = enabled.unwrap_or(!list[idx].on);
+        list[idx].on = next;
+        let summary = list[idx].to_summary();
+        self.save_standalone_alarms_locked(&list)?;
+        Ok(summary)
+    }
+
+    fn standalone_alarm_cancel(&self, id_or_query: &str) -> Result<AlarmSummary, String> {
+        let _guard = self.standalone_alarms_lock.lock().unwrap();
+        let mut list = self.load_standalone_alarms_locked();
+        let idx = find_standalone_alarm_index(&list, id_or_query)
+            .ok_or_else(|| format!("alarm '{id_or_query}' not found"))?;
+        let summary = list.remove(idx).to_summary();
+        self.save_standalone_alarms_locked(&list)?;
+        Ok(summary)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10343,5 +10839,97 @@ mod tests {
         assert!(stop.ok);
         assert_eq!(stop.output["stopped_ambient"], true);
         assert!(!rt.ctx.ambient.state().active);
+    }
+
+    #[tokio::test]
+    async fn timer_pause_resume_add_and_alarm_crud_work_via_family_voice() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+
+        let set = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "timer.set",
+                json!({ "duration_secs": 120, "label": "Tea" }),
+            )
+            .await;
+        assert!(set.ok, "{:?}", set.output);
+        let tid = set.output["timer"]["id"].as_str().unwrap().to_string();
+
+        let paused = rt
+            .invoke(CallerPrincipal::FamilyVoice, "timer.pause", json!({ "id": tid }))
+            .await;
+        assert!(paused.ok, "{:?}", paused.output);
+        assert_eq!(paused.output["paused"], true);
+
+        let added = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "timer.add_secs",
+                json!({ "id": "Tea", "delta_secs": 45 }),
+            )
+            .await;
+        assert!(added.ok, "{:?}", added.output);
+        assert_eq!(added.output["timer"]["duration_secs"], 165);
+
+        let resumed = rt
+            .invoke(CallerPrincipal::FamilyVoice, "timer.resume", json!({ "id": tid }))
+            .await;
+        assert!(resumed.ok, "{:?}", resumed.output);
+        assert_eq!(resumed.output["paused"], false);
+
+        let alarm = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "alarm.set",
+                json!({
+                    "time": "6:45 am",
+                    "days": "weekdays",
+                    "label": "School",
+                    "sunrise_mins": 15,
+                    "tone": "chimes"
+                }),
+            )
+            .await;
+        assert!(alarm.ok, "{:?}", alarm.output);
+        assert_eq!(alarm.output["alarm"]["hour"], 6);
+        assert_eq!(alarm.output["alarm"]["minute"], 45);
+        assert_eq!(alarm.output["alarm"]["days"], 0b001_1111);
+        assert_eq!(alarm.output["alarm"]["sunrise_mins"], 15);
+        assert_eq!(alarm.output["alarm"]["label"], "School");
+
+        let toggled = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "alarm.toggle",
+                json!({ "id": "06:45", "enabled": false }),
+            )
+            .await;
+        assert!(toggled.ok, "{:?}", toggled.output);
+        assert_eq!(toggled.output["alarm"]["on"], false);
+
+        let listed = rt
+            .invoke(CallerPrincipal::FamilyVoice, "alarm.list", json!({}))
+            .await;
+        assert!(listed.ok, "{:?}", listed.output);
+        assert_eq!(listed.output["alarms"].as_array().unwrap().len(), 1);
+
+        let cancelled = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "alarm.cancel",
+                json!({ "id": "School" }),
+            )
+            .await;
+        assert!(cancelled.ok, "{:?}", cancelled.output);
+        assert_eq!(cancelled.output["cancelled"]["hour"], 6);
+        assert!(
+            rt.invoke(CallerPrincipal::FamilyVoice, "alarm.list", json!({}))
+                .await
+                .output["alarms"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

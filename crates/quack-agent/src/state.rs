@@ -487,6 +487,42 @@ pub trait WakeToolBackend: Send + Sync {
     fn delete_model(&self, id: &str) -> Result<bool, String>;
 }
 
+/// Public summary of an on-device alarm exposed via `alarm.*` tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlarmSummary {
+    pub id: u32,
+    pub hour: u8,
+    pub minute: u8,
+    pub days: u8,
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub sunrise_mins: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
+/// Narrow backend trait connecting `quack-agent` `alarm.*` tools to `quack` core alarms.
+pub trait AlarmToolBackend: Send + Sync {
+    fn list_alarms(&self) -> Vec<AlarmSummary>;
+    fn set_alarm(
+        &self,
+        hour: u8,
+        minute: u8,
+        days: u8,
+        label: Option<String>,
+        sunrise_mins: u8,
+        tone: Option<String>,
+    ) -> Result<AlarmSummary, String>;
+    fn toggle_alarm(
+        &self,
+        id_or_query: &str,
+        enabled: Option<bool>,
+    ) -> Result<AlarmSummary, String>;
+    fn cancel_alarm(&self, id_or_query: &str) -> Result<AlarmSummary, String>;
+}
+
 fn default_wake_sensitivity() -> String {
     "normal".to_string()
 }
@@ -1549,13 +1585,22 @@ pub struct LocalTimer {
     pub duration_secs: u64,
     pub created_at: DateTime<Utc>,
     pub fires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_remaining_secs: Option<u64>,
 }
 
 impl LocalTimer {
-    /// Seconds remaining until this timer fires (clamped to `0`).
+    /// Seconds remaining until this timer fires (or preserved frozen seconds while paused).
     pub fn remaining_secs(&self) -> u64 {
+        if let Some(paused) = self.paused_remaining_secs {
+            return paused;
+        }
         let delta = self.fires_at.signed_duration_since(Utc::now()).num_seconds();
         delta.max(0) as u64
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_remaining_secs.is_some()
     }
 }
 
@@ -1619,7 +1664,9 @@ impl TimerStore {
                         inner.next_id = persisted.next_id.max(max_suffix);
                         let raw_count = persisted.timers.len();
                         for timer in persisted.timers {
-                            if !timer.id.trim().is_empty() && timer.fires_at > now {
+                            if !timer.id.trim().is_empty()
+                                && (timer.paused_remaining_secs.is_some() || timer.fires_at > now)
+                            {
                                 inner.timers.insert(timer.id.clone(), timer);
                             }
                         }
@@ -1709,6 +1756,7 @@ impl TimerStore {
             duration_secs,
             created_at: now,
             fires_at,
+            paused_remaining_secs: None,
         };
         inner.next_id = next_num;
         inner.timers.insert(id.clone(), timer.clone());
@@ -1731,13 +1779,13 @@ impl TimerStore {
         self.take_due_at(Utc::now())
     }
 
-    /// Drain all timers whose `fires_at <= now`, ordered soonest-due first.
+    /// Drain all active (non-paused) timers whose `fires_at <= now`, ordered soonest-due first.
     pub fn take_due_at(&self, now: DateTime<Utc>) -> Vec<LocalTimer> {
         let mut inner = self.inner.lock().unwrap();
         let due_ids: Vec<String> = inner
             .timers
             .iter()
-            .filter(|(_, t)| t.fires_at <= now)
+            .filter(|(_, t)| t.paused_remaining_secs.is_none() && t.fires_at <= now)
             .map(|(id, _)| id.clone())
             .collect();
         if due_ids.is_empty() {
@@ -1771,24 +1819,118 @@ impl TimerStore {
     pub fn in_final_seconds_at(&self, now: DateTime<Utc>, window_secs: u64) -> bool {
         let max_ms = (window_secs as i64).saturating_mul(1_000);
         self.inner.lock().unwrap().timers.values().any(|t| {
+            if t.paused_remaining_secs.is_some() {
+                return false;
+            }
             let left_ms = t.fires_at.signed_duration_since(now).num_milliseconds();
             left_ms > 0 && left_ms <= max_ms
         })
     }
 
+    fn resolve_key_locked(inner: &TimerStoreInner, id_or_label: &str) -> Result<String, String> {
+        if inner.timers.contains_key(id_or_label) {
+            return Ok(id_or_label.to_string());
+        }
+        let needle = id_or_label.trim().to_ascii_lowercase();
+        inner
+            .timers
+            .iter()
+            .find(|(_, t)| t.label.to_ascii_lowercase() == needle)
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| format!("timer '{id_or_label}' not found"))
+    }
+
+    pub fn pause(&self, id_or_label: &str) -> Result<LocalTimer, String> {
+        self.pause_at(id_or_label, Utc::now())
+    }
+
+    pub fn pause_at(&self, id_or_label: &str, now: DateTime<Utc>) -> Result<LocalTimer, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let key = Self::resolve_key_locked(&inner, id_or_label)?;
+        let prev = inner.timers.get(&key).cloned().unwrap();
+        let updated = {
+            let t = inner.timers.get_mut(&key).unwrap();
+            if t.paused_remaining_secs.is_none() {
+                let rem = t.fires_at.signed_duration_since(now).num_seconds().max(1) as u64;
+                t.paused_remaining_secs = Some(rem);
+            }
+            t.clone()
+        };
+        if let Some(ref path) = self.storage_path
+            && let Err(err) = persist_timer_store(path, &inner)
+        {
+            inner.timers.insert(key, prev);
+            return Err(err);
+        }
+        Ok(updated)
+    }
+
+    pub fn resume(&self, id_or_label: &str) -> Result<LocalTimer, String> {
+        self.resume_at(id_or_label, Utc::now())
+    }
+
+    pub fn resume_at(&self, id_or_label: &str, now: DateTime<Utc>) -> Result<LocalTimer, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let key = Self::resolve_key_locked(&inner, id_or_label)?;
+        let prev = inner.timers.get(&key).cloned().unwrap();
+        let updated = {
+            let t = inner.timers.get_mut(&key).unwrap();
+            if let Some(rem) = t.paused_remaining_secs.take() {
+                t.fires_at = now + chrono::Duration::seconds(rem.max(1) as i64);
+            }
+            t.clone()
+        };
+        if let Some(ref path) = self.storage_path
+            && let Err(err) = persist_timer_store(path, &inner)
+        {
+            inner.timers.insert(key, prev);
+            return Err(err);
+        }
+        Ok(updated)
+    }
+
+    pub fn add_seconds(&self, id_or_label: &str, delta_secs: u64) -> Result<LocalTimer, String> {
+        self.add_seconds_at(id_or_label, delta_secs, Utc::now())
+    }
+
+    pub fn add_seconds_at(
+        &self,
+        id_or_label: &str,
+        delta_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<LocalTimer, String> {
+        if delta_secs == 0 || delta_secs > 86_400 {
+            return Err("add_secs delta must be between 1 and 86400".into());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let key = Self::resolve_key_locked(&inner, id_or_label)?;
+        let prev = inner.timers.get(&key).cloned().unwrap();
+        let updated = {
+            let t = inner.timers.get_mut(&key).unwrap();
+            if let Some(rem) = t.paused_remaining_secs {
+                let next_rem = rem.saturating_add(delta_secs).min(86_400);
+                t.paused_remaining_secs = Some(next_rem);
+                t.duration_secs = t.duration_secs.saturating_add(delta_secs).min(86_400);
+            } else {
+                let cur_rem = t.fires_at.signed_duration_since(now).num_seconds().max(0) as u64;
+                let capped = cur_rem.saturating_add(delta_secs).min(86_400);
+                t.fires_at = now + chrono::Duration::seconds(capped as i64);
+                t.duration_secs = t.duration_secs.saturating_add(delta_secs).min(86_400);
+            }
+            t.clone()
+        };
+        if let Some(ref path) = self.storage_path
+            && let Err(err) = persist_timer_store(path, &inner)
+        {
+            inner.timers.insert(key, prev);
+            return Err(err);
+        }
+        Ok(updated)
+    }
+
     pub fn cancel(&self, id_or_label: &str) -> Result<LocalTimer, String> {
         let mut inner = self.inner.lock().unwrap();
-        let key = if inner.timers.contains_key(id_or_label) {
-            id_or_label.to_string()
-        } else {
-            let needle = id_or_label.trim().to_ascii_lowercase();
-            inner
-                .timers
-                .iter()
-                .find(|(_, t)| t.label.to_ascii_lowercase() == needle)
-                .map(|(k, _)| k.clone())
-                .ok_or_else(|| format!("timer '{id_or_label}' not found"))?
-        };
+        let key = Self::resolve_key_locked(&inner, id_or_label)?;
         let removed = inner.timers.remove(&key).unwrap();
         if let Some(ref path) = self.storage_path
             && let Err(err) = persist_timer_store(path, &inner)
@@ -4709,6 +4851,55 @@ path = "take.wav"
         assert!(empty_reopen.list().is_empty());
         let after_drain = empty_reopen.set_at(30, Some("Final".into()), t0).unwrap();
         assert_eq!(after_drain.id, "timer-6");
+    }
+
+    #[test]
+    fn timer_store_pause_resume_and_add_seconds_persist_and_bounds() {
+        let dir = tempdir().unwrap();
+        let t0 = DateTime::from_timestamp(1_765_000_000, 0).unwrap();
+        let store = TimerStore::open_at(dir.path(), t0);
+
+        let pasta = store.set_at(60, Some("Pasta".into()), t0).unwrap();
+        // Pause at t0 + 20s -> 40s frozen remaining.
+        let t20 = t0 + chrono::Duration::seconds(20);
+        let paused = store.pause_at("Pasta", t20).unwrap();
+        assert!(paused.is_paused());
+        assert_eq!(paused.paused_remaining_secs, Some(40));
+
+        // Even well past original deadline (t0 + 120s), paused timer is NOT drained and survives reopen.
+        let t120 = t0 + chrono::Duration::seconds(120);
+        assert!(store.take_due_at(t120).is_empty());
+        assert!(!store.in_final_seconds_at(t120, 10));
+        drop(store);
+
+        let reopened = TimerStore::open_at(dir.path(), t120);
+        let listed = reopened.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, pasta.id);
+        assert!(listed[0].is_paused());
+        assert_eq!(listed[0].remaining_secs(), 40);
+
+        // Add 30s while paused -> 70s remaining; validate 0 and >86400 rejected.
+        assert!(reopened.add_seconds_at(&pasta.id, 0, t120).is_err());
+        assert!(reopened.add_seconds_at(&pasta.id, 86_401, t120).is_err());
+        let extended = reopened.add_seconds_at("pasta", 30, t120).unwrap();
+        assert_eq!(extended.paused_remaining_secs, Some(70));
+        assert_eq!(extended.remaining_secs(), 70);
+
+        // Resume at t120 -> fires at t120 + 70s.
+        let resumed = reopened.resume_at(&pasta.id, t120).unwrap();
+        assert!(!resumed.is_paused());
+        assert!(reopened.take_due_at(t120 + chrono::Duration::seconds(69)).is_empty());
+
+        // Add 20s while running at t120 + 69s (1s left + 20s = 21s -> fires at t120 + 90s).
+        let running_extended = reopened
+            .add_seconds_at(&pasta.id, 20, t120 + chrono::Duration::seconds(69))
+            .unwrap();
+        assert!(!running_extended.is_paused());
+        assert!(reopened.take_due_at(t120 + chrono::Duration::seconds(89)).is_empty());
+        let due = reopened.take_due_at(t120 + chrono::Duration::seconds(90));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, pasta.id);
     }
 
     #[test]
