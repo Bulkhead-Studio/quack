@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! AirPlay screen mirroring on the screen. UxPlay decodes the video
 //! with the hardware decoder (venus) and hands the frames on through GStreamer's `unixfdsink`:
@@ -25,9 +26,14 @@ pub const CMD_CAPS: u32 = 2;
 pub const CMD_EOS: u32 = 3;
 /// `MEMORY_TYPE_DMABUF`: the fds are dma-bufs (anything else would be a copy in shared memory).
 pub const MEMORY_DMABUF: u8 = 1;
+/// `GST_VIDEO_FORMAT_RGBA`.
+pub const GST_FORMAT_RGBA: i32 = 11;
+/// `GST_VIDEO_FORMAT_RGBx`.
+pub const GST_FORMAT_RGBX: i32 = 15;
 /// `GST_VIDEO_FORMAT_NV12`.
 pub const GST_FORMAT_NV12: i32 = 23;
 pub const FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
+pub const FOURCC_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 
 /// One frame's layout, from NEW_BUFFER and its serialized `GstVideoMeta`.
 #[derive(Debug, Clone, PartialEq)]
@@ -215,25 +221,36 @@ fn caps_range(caps: &str) -> Option<YuvRange> {
     }
 }
 
+#[cfg(test)]
 fn packed_nv12_caps(caps: &str) -> Option<(u32, u32)> {
+    match packed_video_caps(caps) {
+        Some((GST_FORMAT_NV12, w, h)) => Some((w, h)),
+        _ => None,
+    }
+}
+
+fn packed_video_caps(caps: &str) -> Option<(i32, u32, u32)> {
     let mut fields = caps.trim_end_matches('\0').split(',').map(str::trim);
     if fields.next()? != "video/x-raw" {
         return None;
     }
     let mut width: u32 = 0;
     let mut height: u32 = 0;
-    let mut nv12 = false;
+    let mut format: Option<i32> = None;
     for field in fields {
         match field.split_once('=') {
-            Some(("format", "(string)NV12")) => nv12 = true,
+            Some(("format", "(string)NV12")) => format = Some(GST_FORMAT_NV12),
+            Some(("format", "(string)RGBA")) => format = Some(GST_FORMAT_RGBA),
+            Some(("format", "(string)RGBx")) => format = Some(GST_FORMAT_RGBX),
             Some(("width", w)) => width = w.strip_prefix("(int)")?.parse().ok()?,
             Some(("height", h)) => height = h.strip_prefix("(int)")?.parse().ok()?,
             Some(("interlace-mode", mode)) if mode != "(string)progressive" => return None,
             _ => {}
         }
     }
-    (nv12 && (1..=8192).contains(&width) && (1..=8192).contains(&height))
-        .then_some((width, height))
+    let fmt = format?;
+    ((1..=8192).contains(&width) && (1..=8192).contains(&height))
+        .then_some((fmt, width, height))
 }
 
 fn packed_nv12_layout(payload: &[u8], (width, height): (u32, u32)) -> Option<Layout> {
@@ -258,6 +275,36 @@ fn packed_nv12_layout(payload: &[u8], (width, height): (u32, u32)) -> Option<Lay
         height,
         planes: vec![(0, stride as i32), (luma_size, stride as i32)],
     })
+}
+
+fn packed_rgba_layout(payload: &[u8], format: i32, (width, height): (u32, u32)) -> Option<Layout> {
+    if payload.len() < 72 || payload[52] != 0 || payload[53] != 1 {
+        return None;
+    }
+    let size = u64::from_le_bytes(payload[56..64].try_into().ok()?);
+    let offset = u64::from_le_bytes(payload[64..72].try_into().ok()?);
+    let stride = width.checked_mul(4)?;
+    let expected = u64::from(stride).checked_mul(u64::from(height))?;
+    if size != expected {
+        return None;
+    }
+    Some(Layout {
+        id: u64::from_le_bytes(payload[0..8].try_into().ok()?),
+        dmabuf: false,
+        memories: vec![(offset, size)],
+        format,
+        width,
+        height,
+        planes: vec![(0, stride as i32)],
+    })
+}
+
+fn packed_video_layout(payload: &[u8], (format, width, height): (i32, u32, u32)) -> Option<Layout> {
+    match format {
+        GST_FORMAT_NV12 => packed_nv12_layout(payload, (width, height)),
+        GST_FORMAT_RGBA | GST_FORMAT_RGBX => packed_rgba_layout(payload, format, (width, height)),
+        _ => None,
+    }
 }
 
 /// Locate a GstVideoMeta offset in the concatenated GstBuffer memories.
@@ -288,7 +335,7 @@ pub struct Mirror {
     aspect: Option<f32>,
     range_override: Option<YuvRange>,
     caps_range: Option<YuvRange>,
-    packed_nv12: Option<(u32, u32)>,
+    packed_caps: Option<(i32, u32, u32)>,
 }
 
 /// The part of a `w` x `h` frame that is picture, for the sender's aspect ratio: the decoder
@@ -326,7 +373,7 @@ impl Mirror {
             aspect: None,
             range_override: None,
             caps_range: None,
-            packed_nv12: None,
+            packed_caps: None,
         }
     }
 
@@ -427,7 +474,7 @@ impl Mirror {
                     CMD_CAPS => {
                         let caps = String::from_utf8_lossy(&m.payload);
                         self.caps_range = caps_range(&caps);
-                        self.packed_nv12 = packed_nv12_caps(&caps);
+                        self.packed_caps = packed_video_caps(&caps);
                         log::info!(event = "mirror", caps = caps.trim_end_matches('\0'); "mirroring: caps");
                     }
                     CMD_EOS => log::info!("mirroring: end of stream"),
@@ -448,21 +495,24 @@ impl Mirror {
     }
 
     fn frame_layout(&self, payload: &[u8]) -> Option<Layout> {
-        parse_new_buffer(payload).or_else(|| packed_nv12_layout(payload, self.packed_nv12?))
+        parse_new_buffer(payload).or_else(|| packed_video_layout(payload, self.packed_caps?))
     }
 
     fn draw(&mut self, l: &Layout, fds: &[OwnedFd], vw: u32, vh: u32) -> Option<slint::Image> {
-        if l.format != GST_FORMAT_NV12
-            || l.planes.len() != 2
+        let valid_planes = (l.format == GST_FORMAT_NV12 && l.planes.len() == 2)
+            || ((l.format == GST_FORMAT_RGBA || l.format == GST_FORMAT_RGBX)
+                && l.planes.len() == 1);
+        if !valid_planes
             || l.memories.len() != fds.len()
             || fds.is_empty()
             || !(1..=8192).contains(&l.width)
             || !(1..=8192).contains(&l.height)
         {
             log::warn!(
-                "mirroring: frame not drawn (dma-buf {}, format {})",
+                "mirroring: frame not drawn (dma-buf {}, format {}, planes {})",
                 l.dmabuf,
-                l.format
+                l.format,
+                l.planes.len()
             );
             return None;
         }
@@ -529,7 +579,7 @@ impl Mirror {
         self.caps_range = None;
         self.last_frame_at = None;
         self.paused = false;
-        self.packed_nv12 = None;
+        self.packed_caps = None;
         if self.sock.take().is_some() {
             let secs = self.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
             log::info!(event = "mirror", state = "closed", frames = self.frames; "mirroring: video socket closed ({why}), {} frames in {secs:.0} s", self.frames);
@@ -667,6 +717,61 @@ void main() {
             range: YuvRange,
         ) -> Result<slint::Image, String> {
             let gl = &self.api.gl;
+            if !l.dmabuf && l.format != super::GST_FORMAT_NV12 {
+                let target = self.targets[self.next];
+                self.next = 1 - self.next;
+                let plane = PlaneUpload::map(l, fds, 0, l.width, l.height, 4)?;
+                let mut packed_scratch = Vec::new();
+                let upload_ptr = if plane.pitch == l.width as i32 {
+                    plane.map.as_ptr()
+                } else {
+                    let row_bytes = (l.width as usize) * 4;
+                    let src_stride = (plane.pitch as usize) * 4;
+                    packed_scratch.reserve_exact(row_bytes * l.height as usize);
+                    for row in 0..l.height as usize {
+                        let start = row * src_stride;
+                        packed_scratch.extend_from_slice(&plane.map[start..start + row_bytes]);
+                    }
+                    packed_scratch.as_ptr()
+                };
+                // SAFETY: GL calls on the current context; `plane.map` or `packed_scratch` stays live.
+                let result = unsafe {
+                    let mut err = (gl.glGetError)();
+                    if err == 0 {
+                        (gl.glActiveTexture)(egl::GL_TEXTURE0);
+                        (gl.glBindTexture)(egl::GL_TEXTURE_2D, target);
+                        (gl.glTexImage2D)(
+                            egl::GL_TEXTURE_2D,
+                            0,
+                            egl::GL_RGBA as i32,
+                            l.width as i32,
+                            l.height as i32,
+                            0,
+                            egl::GL_RGBA,
+                            egl::GL_UNSIGNED_BYTE,
+                            upload_ptr.cast(),
+                        );
+                        (gl.glBindTexture)(egl::GL_TEXTURE_2D, 0);
+                        self.size = (l.width, l.height);
+                        err = (gl.glGetError)();
+                    }
+                    err
+                };
+                if result != 0 {
+                    return Err(format!("RGBA SHM upload failed (GL 0x{result:x})"));
+                }
+                let id = std::num::NonZeroU32::new(target).ok_or("no texture")?;
+                // SAFETY: a GL_TEXTURE_2D of the context Slint renders with, alive with the converter.
+                return Ok(unsafe {
+                    slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
+                        id,
+                        (l.width, l.height).into(),
+                    )
+                }
+                .origin(slint::BorrowedOpenGLTextureOrigin::TopLeft)
+                .build());
+            }
+
             let (program, image, external) = if l.dmabuf {
                 let program = match self.program {
                     Some(program) => program,
@@ -801,23 +906,29 @@ void main() {
             fds: &[OwnedFd],
             range: YuvRange,
         ) -> Result<egl::EGLImage, String> {
+            let is_nv12 = l.format == super::GST_FORMAT_NV12;
+            let fourcc = if is_nv12 {
+                super::FOURCC_NV12
+            } else {
+                super::FOURCC_XBGR8888
+            };
             let mut attributes = vec![
                 egl::EGL_WIDTH,
                 l.width as i32,
                 egl::EGL_HEIGHT,
                 l.height as i32,
                 egl::EGL_LINUX_DRM_FOURCC_EXT,
-                super::FOURCC_NV12 as i32,
+                fourcc as i32,
             ];
             const PLANES: [[i32; 3]; 2] = [[0x3272, 0x3273, 0x3274], [0x3275, 0x3276, 0x3277]];
             for (&(offset, stride), keys) in l.planes.iter().zip(PLANES) {
                 let (i, offset) =
-                    locate_plane(&l.memories, offset).ok_or("bad NV12 plane offset")?;
+                    locate_plane(&l.memories, offset).ok_or("bad dma-buf plane offset")?;
                 let offset = l.memories[i]
                     .0
                     .checked_add(offset)
                     .and_then(|n| i32::try_from(n).ok())
-                    .ok_or("bad NV12 fd offset")?;
+                    .ok_or("bad dma-buf fd offset")?;
                 attributes.extend_from_slice(&[
                     keys[0],
                     fds[i].as_raw_fd(),
@@ -827,16 +938,18 @@ void main() {
                     stride,
                 ]);
             }
-            attributes.extend_from_slice(&[
-                egl::EGL_YUV_COLOR_SPACE_HINT_EXT,
-                egl::EGL_ITU_REC709_EXT,
-                egl::EGL_SAMPLE_RANGE_HINT_EXT,
-                match range {
-                    YuvRange::Full => egl::EGL_YUV_FULL_RANGE_EXT,
-                    YuvRange::Narrow => egl::EGL_YUV_NARROW_RANGE_EXT,
-                },
-                egl::EGL_NONE,
-            ]);
+            if is_nv12 {
+                attributes.extend_from_slice(&[
+                    egl::EGL_YUV_COLOR_SPACE_HINT_EXT,
+                    egl::EGL_ITU_REC709_EXT,
+                    egl::EGL_SAMPLE_RANGE_HINT_EXT,
+                    match range {
+                        YuvRange::Full => egl::EGL_YUV_FULL_RANGE_EXT,
+                        YuvRange::Narrow => egl::EGL_YUV_NARROW_RANGE_EXT,
+                    },
+                ]);
+            }
+            attributes.push(egl::EGL_NONE);
             // SAFETY: attribute list terminated by EGL_NONE; EGL dups the fds.
             let image = unsafe {
                 (self.api.ext.eglCreateImageKHR)(
@@ -848,7 +961,8 @@ void main() {
                 )
             };
             if image.is_null() {
-                return Err(format!("eglCreateImageKHR(NV12): {}", self.api.error()));
+                let kind = if is_nv12 { "NV12" } else { "XBGR8888" };
+                return Err(format!("eglCreateImageKHR({kind}): {}", self.api.error()));
             }
             Ok(image)
         }
@@ -1156,6 +1270,43 @@ mod cpu {
         if vw == 0 || vh == 0 || vw > l.width || vh > l.height {
             return None;
         }
+        if l.format == super::GST_FORMAT_RGBA || l.format == super::GST_FORMAT_RGBX {
+            let stride = usize::try_from(l.planes.first()?.1).ok()?;
+            let min_stride = (l.width as usize).checked_mul(4)?;
+            if stride < min_stride {
+                return None;
+            }
+            let (fd_idx, mem_off) = locate_plane(&l.memories, l.planes[0].0)?;
+            let mem = *l.memories.get(fd_idx)?;
+            let needed = stride.checked_mul(vh as usize)?;
+            if mem_off.checked_add(needed as u64)? > mem.1 {
+                log::warn!("mirroring: RGBA/RGBx plane exceeds GstMemory bounds");
+                return None;
+            }
+            let map = MappedFd::map(fds.get(fd_idx)?)?;
+            let fd_off = usize::try_from(mem.0.checked_add(mem_off)?).ok()?;
+            let end = fd_off.checked_add(needed)?;
+            let slice = map.as_slice().get(fd_off..end)?;
+            let w = vw as usize;
+            let h = vh as usize;
+            let force_opaque = l.format == super::GST_FORMAT_RGBX;
+            let mut out = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(vw, vh);
+            let pixels = out.make_mut_slice();
+            for row in 0..h {
+                let src_row = &slice[row * stride..row * stride + w * 4];
+                let dst_row = &mut pixels[row * w..(row + 1) * w];
+                for (px, dst) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
+                    *dst = slint::Rgba8Pixel {
+                        r: px[0],
+                        g: px[1],
+                        b: px[2],
+                        a: if force_opaque { 255 } else { px[3] },
+                    };
+                }
+            }
+            return Some(slint::Image::from_rgba8(out));
+        }
+
         let y_stride = usize::try_from(l.planes[0].1).ok()?;
         let uv_stride = usize::try_from(l.planes[1].1).ok()?;
         let min_uv_stride = (l.width.div_ceil(2) as usize).checked_mul(2)?;
@@ -1391,5 +1542,123 @@ mod tests {
 
         m.set_paused(false);
         assert!(!m.frames_stalled(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn packed_rgba_and_rgbx_caps_and_layout_parse_cleanly() {
+        assert_eq!(FOURCC_XBGR8888, u32::from_le_bytes(*b"XB24"));
+        let rgba_caps =
+            "video/x-raw, format=(string)RGBA, width=(int)640, height=(int)360, interlace-mode=(string)progressive\0";
+        let rgbx_caps =
+            "video/x-raw(memory:DMABuf), format=(string)RGBx, width=(int)1280, height=(int)720";
+        // DMA-BUF caps string starts with `video/x-raw(memory:DMABuf)`, not `video/x-raw`.
+        assert_eq!(packed_video_caps(rgbx_caps), None);
+        assert_eq!(
+            packed_video_caps(rgba_caps),
+            Some((GST_FORMAT_RGBA, 640, 360))
+        );
+        assert_eq!(
+            packed_video_caps("video/x-raw, format=(string)RGBx, width=(int)320, height=(int)180"),
+            Some((GST_FORMAT_RGBX, 320, 180))
+        );
+        assert!(packed_nv12_caps(rgba_caps).is_none());
+
+        let mut payload = [0u8; 72];
+        payload[0..8].copy_from_slice(&42u64.to_le_bytes());
+        payload[53] = 1;
+        payload[56..64].copy_from_slice(&(640 * 360 * 4_u64).to_le_bytes());
+        let l = packed_video_layout(&payload, (GST_FORMAT_RGBA, 640, 360)).unwrap();
+        assert_eq!(l.id, 42);
+        assert!(!l.dmabuf);
+        assert_eq!(l.format, GST_FORMAT_RGBA);
+        assert_eq!(l.planes, vec![(0, 640 * 4)]);
+
+        payload[52] = MEMORY_DMABUF;
+        assert!(packed_video_layout(&payload, (GST_FORMAT_RGBA, 640, 360)).is_none());
+        payload[52] = 0;
+        payload[56..64].copy_from_slice(&(640 * 360 * 4_u64 - 4).to_le_bytes());
+        assert!(packed_video_layout(&payload, (GST_FORMAT_RGBA, 640, 360)).is_none());
+    }
+
+    #[test]
+    fn parses_new_buffer_rgbx_dmabuf_and_rgba_shm_video_meta() {
+        let mut p = Vec::new();
+        p.extend_from_slice(&99u64.to_le_bytes());
+        p.extend_from_slice(&[0u8; 40]);
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.push(MEMORY_DMABUF);
+        p.push(1);
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&(1280 * 720 * 4_u64).to_le_bytes()); // size
+        p.extend_from_slice(&0u64.to_le_bytes()); // offset
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes()); // flags
+        body.extend_from_slice(&GST_FORMAT_RGBX.to_le_bytes());
+        body.extend_from_slice(&1280i32.to_le_bytes());
+        body.extend_from_slice(&720i32.to_le_bytes());
+        body.extend_from_slice(&1i32.to_le_bytes()); // n_planes
+        body.extend_from_slice(&0u64.to_le_bytes()); // plane[0] offset
+        body.extend_from_slice(&(1280 * 4_i32).to_le_bytes()); // plane[0] stride
+        let name = b"GstVideoMeta";
+        let total = 8 + name.len() + 2 + body.len();
+        p.extend_from_slice(&(total as u32).to_le_bytes());
+        p.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        p.extend_from_slice(name);
+        p.push(0);
+        p.push(0);
+        p.extend_from_slice(&body);
+
+        let l = parse_new_buffer(&p).unwrap();
+        assert_eq!(l.id, 99);
+        assert!(l.dmabuf);
+        assert_eq!((l.format, l.width, l.height), (GST_FORMAT_RGBX, 1280, 720));
+        assert_eq!(l.planes, vec![(0, 1280 * 4)]);
+    }
+
+    #[test]
+    fn cpu_convert_handles_rgba_and_forces_alpha_for_rgbx() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        let fd = unsafe { libc::memfd_create(c"rgba-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // 2x2 frame (stride 8): pixel 0 has alpha 0, pixel 1 has alpha 128.
+        let bytes = [
+            10, 20, 30, 0, 40, 50, 60, 128, // row 0
+            70, 80, 90, 200, 100, 110, 120, 255, // row 1
+        ];
+        file.write_all(&bytes).unwrap();
+        let fds = [file.into()];
+
+        let rgba_layout = Layout {
+            id: 1,
+            dmabuf: false,
+            memories: vec![(0, bytes.len() as u64)],
+            format: GST_FORMAT_RGBA,
+            width: 2,
+            height: 2,
+            planes: vec![(0, 8)],
+        };
+        let img_rgba = cpu::convert(&rgba_layout, &fds, 2, 2, YuvRange::Full).unwrap();
+        let buf_rgba = img_rgba.to_rgba8().unwrap();
+        assert_eq!(buf_rgba.as_slice()[0].a, 0);
+        assert_eq!(buf_rgba.as_slice()[1].a, 128);
+
+        let rgbx_layout = Layout {
+            format: GST_FORMAT_RGBX,
+            ..rgba_layout.clone()
+        };
+        let img_rgbx = cpu::convert(&rgbx_layout, &fds, 2, 2, YuvRange::Full).unwrap();
+        let buf_rgbx = img_rgbx.to_rgba8().unwrap();
+        assert_eq!(buf_rgbx.as_slice()[0].a, 255);
+        assert_eq!(buf_rgbx.as_slice()[1].a, 255);
+
+        let truncated = Layout {
+            memories: vec![(0, 8)],
+            ..rgba_layout
+        };
+        assert!(cpu::convert(&truncated, &fds, 2, 2, YuvRange::Full).is_none());
     }
 }

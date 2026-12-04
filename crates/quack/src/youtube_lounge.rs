@@ -171,11 +171,43 @@ pub async fn apply_lounge_command(
             ui_wake();
             Some(true)
         }
+        YouTubeLoungeCommand::Next => {
+            if let Ok(pb) = youtube.control("next", None) {
+                if let Some(vid) = pb.video_id {
+                    if let Some(p) = player {
+                        p.play(vid.clone(), 0, false);
+                    }
+                    if let Some(dial_lock) = dial
+                        && let Some(ref srv) = *dial_lock.lock().unwrap()
+                    {
+                        srv.mark_youtube_running(&vid);
+                    }
+                }
+                ui_wake();
+                return Some(true);
+            }
+            None
+        }
+        YouTubeLoungeCommand::Previous => {
+            if let Ok(pb) = youtube.control("previous", None) {
+                if let Some(vid) = pb.video_id {
+                    if let Some(p) = player {
+                        p.play(vid.clone(), 0, false);
+                    }
+                    if let Some(dial_lock) = dial
+                        && let Some(ref srv) = *dial_lock.lock().unwrap()
+                    {
+                        srv.mark_youtube_running(&vid);
+                    }
+                }
+                ui_wake();
+                return Some(true);
+            }
+            None
+        }
         YouTubeLoungeCommand::GetNowPlaying => Some(true),
         YouTubeLoungeCommand::SessionInit { .. }
         | YouTubeLoungeCommand::GSessionId { .. }
-        | YouTubeLoungeCommand::Next
-        | YouTubeLoungeCommand::Previous
         | YouTubeLoungeCommand::Noop => None,
     }
 }
@@ -540,5 +572,25 @@ mod tests {
         assert_eq!(st.status, YouTubeStatus::Playing);
         assert_eq!(st.video_id.as_deref(), Some("dQw4w9WgXcQ"));
         assert_eq!(st.position_secs, 25);
+
+        yt.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet".into(),
+            duration_secs: 1800,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+        assert_eq!(
+            apply_lounge_command(YouTubeLoungeCommand::Next, &yt, None, None, &|| {}, &|| {}).await,
+            Some(true)
+        );
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkLullaby02"));
+
+        assert_eq!(
+            apply_lounge_command(YouTubeLoungeCommand::Previous, &yt, None, None, &|| {}, &|| {})
+                .await,
+            Some(true)
+        );
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("dQw4w9WgXcQ"));
     }
 }

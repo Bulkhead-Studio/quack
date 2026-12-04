@@ -2,61 +2,201 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 /*
- * Minimal native GStreamer 30 fps YouTube playback helper for Project Quack.
+ * Native libmpv2 30 fps YouTube playback helper for Project Quack.
  *
- * Links strictly against gstreamer-1.0 and gstreamer-video-1.0.
- * Reads line-buffered control commands on stdin (`load <json>`, `pause`,
- * `resume`, `seek <secs>`, `stop`, `quit`) and emits structured `@yt <json>`
- * events on stdout while streaming NV12 frames to `--video-sock` via
- * `unixfdsink` and S16LE 44.1 kHz stereo PCM to `--audio-fd` via `fdsink`.
+ * Links against libmpv, libgbm, libEGL, libGLESv2, libdrm, and libpthread.
+ * Auto-selects GPU DMA-BUF rendering (/dev/dri/renderD128 -> GBM XBGR8888 ->
+ * EGLImage -> FBO -> MPV_RENDER_API_TYPE_OPENGL) with automatic software SHM
+ * fallback (memfd_create RGBA -> MPV_RENDER_API_TYPE_SW), streaming frames
+ * over `--video-sock` using the unixfd wire protocol and clock-paced
+ * 44.1 kHz stereo S16LE PCM over `--audio-fd`.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <ctype.h>
+#include <drm/drm_fourcc.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <glib-unix.h>
-#include <glib.h>
-#include <gst/gst.h>
-#include <gst/video/video.h>
+#include <gbm.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <math.h>
+#include <mpv/client.h>
+#include <mpv/render.h>
+#include <mpv/render_gl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
+#ifndef EGL_PLATFORM_GBM_KHR
+#define EGL_PLATFORM_GBM_KHR 0x31D7
+#endif
+#ifndef EGL_LINUX_DMA_BUF_EXT
+#define EGL_LINUX_DMA_BUF_EXT 0x3270
+#endif
+#ifndef EGL_LINUX_DRM_FOURCC_EXT
+#define EGL_LINUX_DRM_FOURCC_EXT 0x3271
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_FD_EXT
+#define EGL_DMA_BUF_PLANE0_FD_EXT 0x3272
+#define EGL_DMA_BUF_PLANE0_OFFSET_EXT 0x3273
+#define EGL_DMA_BUF_PLANE0_PITCH_EXT 0x3274
+#endif
+#ifndef EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
+#define EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT 0x3443
+#define EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT 0x3444
+#endif
+#ifndef DRM_FORMAT_MOD_INVALID
+#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
+#endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
+#ifndef F_SETPIPE_SZ
+#define F_SETPIPE_SZ 1031
+#endif
+
+/* Wire protocol constants matching crates/quack/src/ui/mirror_video.rs */
+#define CMD_NEW_BUFFER UINT32_C(0)
+#define CMD_RELEASE_BUFFER UINT32_C(1)
+#define CMD_CAPS UINT32_C(2)
+#define CMD_EOS UINT32_C(3)
+#define MEMORY_DMABUF UINT8_C(1)
+#define GST_FORMAT_RGBA 11
+#define GST_FORMAT_RGBX 15
+
+#define NUM_SLOTS 3
+#define MAX_WIDTH 1280
+#define MAX_HEIGHT 720
+#define AUDIO_BYTES_PER_SEC 176400ULL
+#define AUDIO_SLICE_BYTES 4096
+#define AUDIO_PIPE_BYTES 32768
+
 typedef struct {
-    GMainLoop *loop;
+    bool active;
+    struct gbm_bo *bo;
+    int fd;
+    uint32_t stride;
+    uint32_t offset;
+    uint64_t size;
+    uint64_t modifier;
+    EGLImageKHR egl_image;
+    GLuint tex;
+    GLuint fbo;
+    uint8_t *sw_map;
+} FrameSlot;
+
+typedef struct {
     char *video_sock;
     int audio_fd;
     bool cli_audio_only;
+    bool force_sw;
 
-    GstElement *pipeline;
-    guint bus_watch_id;
-    guint pos_timer_id;
-    guint stdin_watch_id;
-    GString *stdin_buf;
+    mpv_handle *mpv;
+    mpv_render_context *render_ctx;
+    int wakeup_pipe[2];
+    int sig_pipe[2];
+    int apipe[2];
 
-    char *user_agent;
-    bool current_audio_only;
-    gint64 load_started_us;
-    gint64 seek_pending_secs;
+    /* Render backend state (owned by render_thread after startup check) */
+    bool use_sw;
+    int drm_fd;
+    struct gbm_device *gbm_dev;
+    EGLDisplay egl_dpy;
+    EGLContext egl_ctx;
+    PFNEGLCREATEIMAGEKHRPROC p_eglCreateImageKHR;
+    PFNEGLDESTROYIMAGEKHRPROC p_eglDestroyImageKHR;
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_glEGLImageTargetTexture2DOES;
 
-    GMutex stats_lock;
-    guint64 frame_count;
-    guint64 last_stats_frames;
-    gint64 last_stats_us;
+    int listen_fd;
+    int client_fd;
+    bool client_caps_sent;
+    uint8_t rx_buf[16];
+    size_t rx_len;
+
+    FrameSlot slots[NUM_SLOTS];
+    int slot_w;
+    int slot_h;
+    bool in_use[NUM_SLOTS];
+    uint64_t slot_frame_id[NUM_SLOTS];
+    uint64_t slot_seq[NUM_SLOTS];
+    uint64_t next_frame_id;
+    uint64_t next_seq;
+    pthread_mutex_t slot_lock;
+
+    pthread_t r_thr;
+    bool r_thr_started;
+    pthread_t a_thr;
+    bool a_thr_started;
+
+    pthread_mutex_t render_lock;
+    pthread_cond_t render_cond;
+    bool render_dirty;
+    bool render_stop;
+
+    pthread_mutex_t audio_lock;
+    bool playing;
+    bool paused;
+    bool discard_audio;
+    bool quitting;
+
+    pthread_mutex_t stdout_lock;
+    pthread_mutex_t stats_lock;
+    uint64_t frame_count;
+    uint64_t last_stats_frames;
+    int64_t last_stats_ms;
+    int64_t last_pos_ms;
+    int64_t load_started_ms;
     bool first_frame_sent;
-    bool caps_sent;
-    int video_width;
-    int video_height;
-    int fps_num;
-    int fps_den;
-    bool buffering_paused;
+    bool caps_event_sent;
+    int caps_sent_w;
+    int caps_sent_h;
+    int caps_sent_fps_num;
+    int video_w;
+    int video_h;
+    int obs_vw;
+    int obs_vh;
+    double obs_fps;
+    double obs_pos;
+    double obs_dur;
+    bool obs_has_pos;
+
+    bool current_audio_only;
+    bool stop_requested;
+    char *pending_audio_url;
 } PlayerApp;
+
+static int g_sig_pipe_wr = -1;
+
+static void on_term_signal(int sig) {
+    (void)sig;
+    if (g_sig_pipe_wr >= 0) {
+        uint8_t b = 1;
+        ssize_t r = write(g_sig_pipe_wr, &b, 1);
+        (void)r;
+    }
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
 
 static void emit_json_escaped(const char *s) {
     putchar('"');
@@ -64,27 +204,13 @@ static void emit_json_escaped(const char *s) {
         for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
             unsigned char c = *p;
             switch (c) {
-            case '"':
-                fputs("\\\"", stdout);
-                break;
-            case '\\':
-                fputs("\\\\", stdout);
-                break;
-            case '\b':
-                fputs("\\b", stdout);
-                break;
-            case '\f':
-                fputs("\\f", stdout);
-                break;
-            case '\n':
-                fputs("\\n", stdout);
-                break;
-            case '\r':
-                fputs("\\r", stdout);
-                break;
-            case '\t':
-                fputs("\\t", stdout);
-                break;
+            case '"': fputs("\\\"", stdout); break;
+            case '\\': fputs("\\\\", stdout); break;
+            case '\b': fputs("\\b", stdout); break;
+            case '\f': fputs("\\f", stdout); break;
+            case '\n': fputs("\\n", stdout); break;
+            case '\r': fputs("\\r", stdout); break;
+            case '\t': fputs("\\t", stdout); break;
             default:
                 if (c < 0x20) {
                     printf("\\u%04x", (unsigned int)c);
@@ -98,21 +224,26 @@ static void emit_json_escaped(const char *s) {
     putchar('"');
 }
 
-static void emit_state(const char *state) {
+static void emit_state(PlayerApp *app, const char *state) {
+    pthread_mutex_lock(&app->stdout_lock);
     fputs("@yt {\"event\":\"state\",\"state\":", stdout);
     emit_json_escaped(state);
     fputs("}\n", stdout);
     fflush(stdout);
+    pthread_mutex_unlock(&app->stdout_lock);
 }
 
-static void emit_error(const char *msg) {
+static void emit_error(PlayerApp *app, const char *msg) {
+    pthread_mutex_lock(&app->stdout_lock);
     fputs("@yt {\"event\":\"error\",\"message\":", stdout);
     emit_json_escaped(msg ? msg : "unknown error");
     fputs("}\n", stdout);
     fflush(stdout);
+    pthread_mutex_unlock(&app->stdout_lock);
 }
 
-/* Locate the start of a JSON key's value token, walking quoted strings safely. */
+/* ---- Minimal single-line JSON helpers ---- */
+
 static const char *find_json_value(const char *json, const char *key) {
     if (!json || !key) {
         return NULL;
@@ -155,52 +286,48 @@ static const char *find_json_value(const char *json, const char *key) {
     return NULL;
 }
 
-/* Extract a JSON string value for key inside a single-line JSON object. */
 static char *json_extract_string(const char *json, const char *key) {
     const char *after = find_json_value(json, key);
     if (!after || strncmp(after, "null", 4) == 0 || *after != '"') {
         return NULL;
     }
     ++after;
-    GString *out = g_string_new(NULL);
+    size_t cap = 128;
+    size_t len = 0;
+    char *out = malloc(cap);
+    if (!out) {
+        return NULL;
+    }
     while (*after && *after != '"') {
-        if (*after == '\\' && after[1]) {
+        char ch = *after;
+        if (ch == '\\' && after[1]) {
             ++after;
             switch (*after) {
-            case '"':
-                g_string_append_c(out, '"');
-                break;
-            case '\\':
-                g_string_append_c(out, '\\');
-                break;
-            case '/':
-                g_string_append_c(out, '/');
-                break;
-            case 'b':
-                g_string_append_c(out, '\b');
-                break;
-            case 'f':
-                g_string_append_c(out, '\f');
-                break;
-            case 'n':
-                g_string_append_c(out, '\n');
-                break;
-            case 'r':
-                g_string_append_c(out, '\r');
-                break;
-            case 't':
-                g_string_append_c(out, '\t');
-                break;
-            default:
-                g_string_append_c(out, *after);
-                break;
+            case '"': ch = '"'; break;
+            case '\\': ch = '\\'; break;
+            case '/': ch = '/'; break;
+            case 'b': ch = '\b'; break;
+            case 'f': ch = '\f'; break;
+            case 'n': ch = '\n'; break;
+            case 'r': ch = '\r'; break;
+            case 't': ch = '\t'; break;
+            default: ch = *after; break;
             }
-        } else {
-            g_string_append_c(out, *after);
         }
+        if (len + 2 >= cap) {
+            cap *= 2;
+            char *next = realloc(out, cap);
+            if (!next) {
+                free(out);
+                return NULL;
+            }
+            out = next;
+        }
+        out[len++] = ch;
         ++after;
     }
-    return g_string_free(out, FALSE);
+    out[len] = '\0';
+    return out;
 }
 
 static bool json_extract_bool(const char *json, const char *key, bool def_val) {
@@ -217,7 +344,7 @@ static bool json_extract_bool(const char *json, const char *key, bool def_val) {
     return def_val;
 }
 
-static gint64 json_extract_i64(const char *json, const char *key, gint64 def_val) {
+static int64_t json_extract_i64(const char *json, const char *key, int64_t def_val) {
     const char *p = find_json_value(json, key);
     if (!p || (*p != '-' && !isdigit((unsigned char)*p))) {
         return def_val;
@@ -227,416 +354,943 @@ static gint64 json_extract_i64(const char *json, const char *key, gint64 def_val
     if (end == p) {
         return def_val;
     }
-    return (gint64)v;
+    return (int64_t)v;
 }
 
-static GstPadProbeReturn unixfdsink_allocation_probe(
-    GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
-    (void)pad;
-    (void)user_data;
-    GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
-    if (query && GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION) {
-        gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
-    }
-    return GST_PAD_PROBE_OK;
+/* ---- Little-endian serialization ---- */
+
+static void put_u16_le(uint8_t *dst, uint16_t v) {
+    dst[0] = (uint8_t)(v & 0xffu);
+    dst[1] = (uint8_t)((v >> 8) & 0xffu);
 }
 
-static GstPadProbeReturn on_video_sink_pad_probe(
-    GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
-    PlayerApp *app = (PlayerApp *)user_data;
-    if (!app) {
-        return GST_PAD_PROBE_OK;
+static void put_u32_le(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xffu);
+    dst[1] = (uint8_t)((v >> 8) & 0xffu);
+    dst[2] = (uint8_t)((v >> 16) & 0xffu);
+    dst[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void put_i32_le(uint8_t *dst, int32_t v) {
+    put_u32_le(dst, (uint32_t)v);
+}
+
+static void put_u64_le(uint8_t *dst, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = (uint8_t)((v >> (8 * i)) & 0xffu);
+    }
+}
+
+static uint32_t get_u32_le(const uint8_t *src) {
+    return (uint32_t)src[0]
+        | ((uint32_t)src[1] << 8)
+        | ((uint32_t)src[2] << 16)
+        | ((uint32_t)src[3] << 24);
+}
+
+static uint64_t get_u64_le(const uint8_t *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= ((uint64_t)src[i]) << (8 * i);
+    }
+    return v;
+}
+
+/* ---- Video socket transport & slot management ---- */
+
+static int open_video_listen_socket(const char *path) {
+    if (!path || !*path) {
+        return -1;
+    }
+    (void)unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 4) != 0) {
+        close(fd);
+        (void)unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+static void close_video_client(PlayerApp *app) {
+    if (app->client_fd >= 0) {
+        close(app->client_fd);
+        app->client_fd = -1;
+    }
+    app->client_caps_sent = false;
+    app->rx_len = 0;
+    pthread_mutex_lock(&app->slot_lock);
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        app->in_use[i] = false;
+    }
+    pthread_mutex_unlock(&app->slot_lock);
+}
+
+static void accept_or_drain_video_client(PlayerApp *app) {
+    if (app->listen_fd >= 0 && app->client_fd < 0) {
+        int cfd = accept4(app->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            app->client_fd = cfd;
+            app->client_caps_sent = false;
+            app->rx_len = 0;
+            pthread_mutex_lock(&app->slot_lock);
+            for (int i = 0; i < NUM_SLOTS; ++i) {
+                app->in_use[i] = false;
+            }
+            pthread_mutex_unlock(&app->slot_lock);
+        }
     }
 
-    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
-        GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
-        if (ev && GST_EVENT_TYPE(ev) == GST_EVENT_CAPS) {
-            GstCaps *caps = NULL;
-            gst_event_parse_caps(ev, &caps);
-            if (caps) {
-                GstVideoInfo vinfo;
-                if (gst_video_info_from_caps(&vinfo, caps)) {
-                    g_mutex_lock(&app->stats_lock);
-                    app->video_width = GST_VIDEO_INFO_WIDTH(&vinfo);
-                    app->video_height = GST_VIDEO_INFO_HEIGHT(&vinfo);
-                    app->fps_num = GST_VIDEO_INFO_FPS_N(&vinfo);
-                    app->fps_den = GST_VIDEO_INFO_FPS_D(&vinfo);
-                    bool should_emit = !app->caps_sent;
-                    app->caps_sent = true;
-                    int w = app->video_width;
-                    int h = app->video_height;
-                    int fn = app->fps_num;
-                    int fd = app->fps_den;
-                    g_mutex_unlock(&app->stats_lock);
-                    if (should_emit) {
-                        printf(
-                            "@yt {\"event\":\"caps\",\"width\":%d,\"height\":%d,\"fps_num\":%d,\"fps_den\":%d}\n",
-                            w, h, fn, fd > 0 ? fd : 1);
-                        fflush(stdout);
+    if (app->client_fd < 0) {
+        return;
+    }
+
+    for (;;) {
+        ssize_t n = recv(app->client_fd, app->rx_buf + app->rx_len,
+            sizeof(app->rx_buf) - app->rx_len, MSG_DONTWAIT);
+        if (n > 0) {
+            app->rx_len += (size_t)n;
+            if (app->rx_len == sizeof(app->rx_buf)) {
+                uint32_t kind = get_u32_le(app->rx_buf);
+                uint32_t size = get_u32_le(app->rx_buf + 4);
+                uint64_t rel_id = get_u64_le(app->rx_buf + 8);
+                app->rx_len = 0;
+                if (kind == CMD_RELEASE_BUFFER && size == 8) {
+                    pthread_mutex_lock(&app->slot_lock);
+                    for (int i = 0; i < NUM_SLOTS; ++i) {
+                        if (app->in_use[i] && app->slot_frame_id[i] == rel_id) {
+                            app->in_use[i] = false;
+                            break;
+                        }
                     }
+                    pthread_mutex_unlock(&app->slot_lock);
                 }
             }
+        } else if (n == 0) {
+            close_video_client(app);
+            return;
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            close_video_client(app);
+            return;
         }
-        return GST_PAD_PROBE_OK;
+    }
+}
+
+static bool send_socket_msg(PlayerApp *app, uint32_t kind, const uint8_t *payload,
+    size_t payload_len, int attach_fd) {
+    if (app->client_fd < 0) {
+        return false;
+    }
+    uint8_t head[8];
+    put_u32_le(head, kind);
+    put_u32_le(head + 4, (uint32_t)payload_len);
+
+    struct iovec iov[2];
+    int iovcnt = 1;
+    iov[0].iov_base = head;
+    iov[0].iov_len = sizeof(head);
+    if (payload && payload_len > 0) {
+        iov[1].iov_base = (void *)payload;
+        iov[1].iov_len = payload_len;
+        iovcnt = 2;
     }
 
-    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) {
-        gint64 now_us = g_get_monotonic_time();
-        bool emit_first = false;
-        int w = 0;
-        int h = 0;
-        gint64 latency_ms = 0;
+    union {
+        struct cmsghdr align;
+        uint8_t buf[CMSG_SPACE(sizeof(int))];
+    } cmsg_u;
+    bool sent_first = false;
+    size_t offset = 0;
+    size_t total = sizeof(head) + payload_len;
 
-        g_mutex_lock(&app->stats_lock);
+    while (offset < total) {
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+
+        struct iovec cur_iov[2];
+        int cur_cnt = 0;
+        if (offset < sizeof(head)) {
+            cur_iov[cur_cnt].iov_base = head + offset;
+            cur_iov[cur_cnt].iov_len = sizeof(head) - offset;
+            cur_cnt++;
+            if (iovcnt == 2) {
+                cur_iov[cur_cnt].iov_base = iov[1].iov_base;
+                cur_iov[cur_cnt].iov_len = iov[1].iov_len;
+                cur_cnt++;
+            }
+        } else {
+            size_t p_off = offset - sizeof(head);
+            cur_iov[cur_cnt].iov_base = (uint8_t *)payload + p_off;
+            cur_iov[cur_cnt].iov_len = payload_len - p_off;
+            cur_cnt++;
+        }
+
+        msg.msg_iov = cur_iov;
+        msg.msg_iovlen = (size_t)cur_cnt;
+        if (!sent_first && attach_fd >= 0) {
+            memset(&cmsg_u, 0, sizeof(cmsg_u));
+            msg.msg_control = cmsg_u.buf;
+            msg.msg_controllen = sizeof(cmsg_u.buf);
+            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cmsg), &attach_fd, sizeof(int));
+        }
+
+        ssize_t n = sendmsg(app->client_fd, &msg, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent_first = true;
+            offset += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = app->client_fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, 50);
+            if (pr <= 0) {
+                close_video_client(app);
+                return false;
+            }
+        } else {
+            close_video_client(app);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool send_caps_msg(PlayerApp *app, int w, int h) {
+    char caps[256];
+    int len = snprintf(caps, sizeof(caps),
+        app->use_sw
+            ? "video/x-raw, format=(string)RGBA, width=(int)%d, height=(int)%d, interlace-mode=(string)progressive"
+            : "video/x-raw(memory:DMABuf), format=(string)RGBx, width=(int)%d, height=(int)%d, interlace-mode=(string)progressive",
+        w, h);
+    if (len <= 0 || (size_t)len >= sizeof(caps)) {
+        return false;
+    }
+    return send_socket_msg(app, CMD_CAPS, (const uint8_t *)caps, (size_t)len + 1, -1);
+}
+
+static bool send_frame_msg(PlayerApp *app, int slot, uint64_t frame_id) {
+    const FrameSlot *s = &app->slots[slot];
+    /* 56-byte NEW_BUFFER header + 16-byte memory + 54-byte GstVideoMeta = 126 bytes */
+    uint8_t buf[126];
+    memset(buf, 0, sizeof(buf));
+
+    put_u64_le(buf + 0, frame_id);
+    buf[52] = app->use_sw ? 0u : MEMORY_DMABUF;
+    buf[53] = 1u; /* n_memory */
+    put_u16_le(buf + 54, 1u); /* n_meta */
+
+    /* Memory entry (size, offset) */
+    put_u64_le(buf + 56, s->size);
+    put_u64_le(buf + 64, app->use_sw ? 0ULL : (uint64_t)s->offset);
+
+    /* GstVideoMeta entry: [total:u32][name_len:u32]["GstVideoMeta"][0][0][32-byte body] */
+    static const char meta_name[] = "GstVideoMeta";
+    const uint32_t name_len = 12;
+    const uint32_t body_len = 32;
+    const uint32_t total = 8u + name_len + 2u + body_len;
+    uint8_t *m = buf + 72;
+    put_u32_le(m + 0, total);
+    put_u32_le(m + 4, name_len);
+    memcpy(m + 8, meta_name, name_len);
+    m[20] = 0;
+    m[21] = 0;
+    uint8_t *body = m + 22;
+    put_i32_le(body + 0, 0); /* flags */
+    put_i32_le(body + 4, app->use_sw ? GST_FORMAT_RGBA : GST_FORMAT_RGBX);
+    put_i32_le(body + 8, app->slot_w);
+    put_i32_le(body + 12, app->slot_h);
+    put_i32_le(body + 16, 1); /* n_planes */
+    put_u64_le(body + 20, 0ULL); /* plane 0 offset relative to memory */
+    put_i32_le(body + 28, (int32_t)s->stride);
+
+    return send_socket_msg(app, CMD_NEW_BUFFER, buf, sizeof(buf), s->fd);
+}
+
+/* ---- GBM / EGL / SW frame buffer allocation ---- */
+
+static void destroy_frame_slots(PlayerApp *app) {
+    pthread_mutex_lock(&app->slot_lock);
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        FrameSlot *s = &app->slots[i];
+        if (!s->active) {
+            continue;
+        }
+        if (s->sw_map) {
+            munmap(s->sw_map, (size_t)s->size);
+            s->sw_map = NULL;
+        }
+        if (s->fbo) {
+            glDeleteFramebuffers(1, &s->fbo);
+            s->fbo = 0;
+        }
+        if (s->tex) {
+            glDeleteTextures(1, &s->tex);
+            s->tex = 0;
+        }
+        if (s->egl_image != EGL_NO_IMAGE_KHR && app->p_eglDestroyImageKHR && app->egl_dpy != EGL_NO_DISPLAY) {
+            app->p_eglDestroyImageKHR(app->egl_dpy, s->egl_image);
+            s->egl_image = EGL_NO_IMAGE_KHR;
+        }
+        if (s->fd >= 0) {
+            close(s->fd);
+            s->fd = -1;
+        }
+        if (s->bo) {
+            gbm_bo_destroy(s->bo);
+            s->bo = NULL;
+        }
+        s->active = false;
+        app->in_use[i] = false;
+    }
+    app->slot_w = 0;
+    app->slot_h = 0;
+    pthread_mutex_unlock(&app->slot_lock);
+}
+
+static bool init_gpu_slots(PlayerApp *app, int w, int h) {
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        FrameSlot *s = &app->slots[i];
+        memset(s, 0, sizeof(*s));
+        s->fd = -1;
+        s->egl_image = EGL_NO_IMAGE_KHR;
+
+        s->bo = gbm_bo_create(app->gbm_dev, (uint32_t)w, (uint32_t)h,
+            GBM_FORMAT_XBGR8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+        if (!s->bo) {
+            s->bo = gbm_bo_create(app->gbm_dev, (uint32_t)w, (uint32_t)h,
+                GBM_FORMAT_XBGR8888, GBM_BO_USE_RENDERING);
+        }
+        if (!s->bo) {
+            destroy_frame_slots(app);
+            return false;
+        }
+        s->fd = gbm_bo_get_fd(s->bo);
+        if (s->fd < 0) {
+            destroy_frame_slots(app);
+            return false;
+        }
+        s->stride = gbm_bo_get_stride(s->bo);
+        s->offset = gbm_bo_get_offset(s->bo, 0);
+        s->modifier = gbm_bo_get_modifier(s->bo);
+        s->size = (uint64_t)s->stride * (uint64_t)h;
+
+        EGLint attrs_no_mod[] = {
+            EGL_WIDTH, (EGLint)w,
+            EGL_HEIGHT, (EGLint)h,
+            EGL_LINUX_DRM_FOURCC_EXT, (EGLint)GBM_FORMAT_XBGR8888,
+            EGL_DMA_BUF_PLANE0_FD_EXT, s->fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)s->offset,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)s->stride,
+            EGL_NONE
+        };
+        EGLint attrs_mod[] = {
+            EGL_WIDTH, (EGLint)w,
+            EGL_HEIGHT, (EGLint)h,
+            EGL_LINUX_DRM_FOURCC_EXT, (EGLint)GBM_FORMAT_XBGR8888,
+            EGL_DMA_BUF_PLANE0_FD_EXT, s->fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)s->offset,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)s->stride,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(s->modifier & 0xffffffffULL),
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(s->modifier >> 32),
+            EGL_NONE
+        };
+
+        s->egl_image = EGL_NO_IMAGE_KHR;
+        if (s->modifier != DRM_FORMAT_MOD_INVALID && s->modifier != 0ULL) {
+            s->egl_image = app->p_eglCreateImageKHR(app->egl_dpy, EGL_NO_CONTEXT,
+                EGL_LINUX_DMA_BUF_EXT, NULL, attrs_mod);
+        }
+        if (s->egl_image == EGL_NO_IMAGE_KHR) {
+            s->egl_image = app->p_eglCreateImageKHR(app->egl_dpy, EGL_NO_CONTEXT,
+                EGL_LINUX_DMA_BUF_EXT, NULL, attrs_no_mod);
+        }
+        if (s->egl_image == EGL_NO_IMAGE_KHR) {
+            destroy_frame_slots(app);
+            return false;
+        }
+
+        glGenTextures(1, &s->tex);
+        glBindTexture(GL_TEXTURE_2D, s->tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        app->p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, s->egl_image);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glGenFramebuffers(1, &s->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+        GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
+            s->active = true;
+            destroy_frame_slots(app);
+            return false;
+        }
+        s->active = true;
+    }
+    app->slot_w = w;
+    app->slot_h = h;
+    return true;
+}
+
+static bool init_sw_slots(PlayerApp *app, int w, int h) {
+    uint64_t stride = (uint64_t)w * 4ULL;
+    uint64_t size = stride * (uint64_t)h;
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        FrameSlot *s = &app->slots[i];
+        memset(s, 0, sizeof(*s));
+        s->egl_image = EGL_NO_IMAGE_KHR;
+        s->fd = memfd_create("quack-yt-sw", MFD_CLOEXEC);
+        if (s->fd < 0) {
+            destroy_frame_slots(app);
+            return false;
+        }
+        if (ftruncate(s->fd, (off_t)size) != 0) {
+            close(s->fd);
+            s->fd = -1;
+            destroy_frame_slots(app);
+            return false;
+        }
+        void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
+        if (p == MAP_FAILED) {
+            close(s->fd);
+            s->fd = -1;
+            destroy_frame_slots(app);
+            return false;
+        }
+        s->sw_map = (uint8_t *)p;
+        s->stride = (uint32_t)stride;
+        s->offset = 0;
+        s->size = size;
+        s->active = true;
+    }
+    app->slot_w = w;
+    app->slot_h = h;
+    return true;
+}
+
+static bool init_gpu_display(PlayerApp *app) {
+    app->drm_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (app->drm_fd < 0) {
+        return false;
+    }
+    app->gbm_dev = gbm_create_device(app->drm_fd);
+    if (!app->gbm_dev) {
+        close(app->drm_fd);
+        app->drm_fd = -1;
+        return false;
+    }
+
+    PFNEGLGETPLATFORMDISPLAYEXTPROC get_plat =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (get_plat) {
+        app->egl_dpy = get_plat(EGL_PLATFORM_GBM_KHR, app->gbm_dev, NULL);
+    } else {
+        app->egl_dpy = eglGetDisplay((EGLNativeDisplayType)app->gbm_dev);
+    }
+    if (app->egl_dpy == EGL_NO_DISPLAY) {
+        gbm_device_destroy(app->gbm_dev);
+        app->gbm_dev = NULL;
+        close(app->drm_fd);
+        app->drm_fd = -1;
+        return false;
+    }
+    if (!eglInitialize(app->egl_dpy, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) {
+        eglTerminate(app->egl_dpy);
+        app->egl_dpy = EGL_NO_DISPLAY;
+        gbm_device_destroy(app->gbm_dev);
+        app->gbm_dev = NULL;
+        close(app->drm_fd);
+        app->drm_fd = -1;
+        return false;
+    }
+
+    static const EGLint cfg_attrs[] = {
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_NONE
+    };
+    EGLConfig cfg = NULL;
+    EGLint num_cfg = 0;
+    (void)eglChooseConfig(app->egl_dpy, cfg_attrs, &cfg, 1, &num_cfg);
+
+    static const EGLint ctx_attrs[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 2,
+        EGL_NONE
+    };
+    app->egl_ctx = eglCreateContext(app->egl_dpy, num_cfg > 0 ? cfg : NULL, EGL_NO_CONTEXT, ctx_attrs);
+    if (app->egl_ctx == EGL_NO_CONTEXT && num_cfg > 0) {
+        app->egl_ctx = eglCreateContext(app->egl_dpy, NULL, EGL_NO_CONTEXT, ctx_attrs);
+    }
+    if (app->egl_ctx == EGL_NO_CONTEXT) {
+        eglTerminate(app->egl_dpy);
+        app->egl_dpy = EGL_NO_DISPLAY;
+        gbm_device_destroy(app->gbm_dev);
+        app->gbm_dev = NULL;
+        close(app->drm_fd);
+        app->drm_fd = -1;
+        return false;
+    }
+
+    app->p_eglCreateImageKHR = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    app->p_eglDestroyImageKHR = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    app->p_glEGLImageTargetTexture2DOES =
+        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (!app->p_eglCreateImageKHR || !app->p_eglDestroyImageKHR || !app->p_glEGLImageTargetTexture2DOES) {
+        eglDestroyContext(app->egl_dpy, app->egl_ctx);
+        app->egl_ctx = EGL_NO_CONTEXT;
+        eglTerminate(app->egl_dpy);
+        app->egl_dpy = EGL_NO_DISPLAY;
+        gbm_device_destroy(app->gbm_dev);
+        app->gbm_dev = NULL;
+        close(app->drm_fd);
+        app->drm_fd = -1;
+        return false;
+    }
+
+    if (!eglMakeCurrent(app->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, app->egl_ctx)) {
+        eglDestroyContext(app->egl_dpy, app->egl_ctx);
+        app->egl_ctx = EGL_NO_CONTEXT;
+        eglTerminate(app->egl_dpy);
+        app->egl_dpy = EGL_NO_DISPLAY;
+        gbm_device_destroy(app->gbm_dev);
+        app->gbm_dev = NULL;
+        close(app->drm_fd);
+        app->drm_fd = -1;
+        return false;
+    }
+    eglMakeCurrent(app->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    return true;
+}
+
+static void shutdown_gpu_display(PlayerApp *app) {
+    if (app->egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(app->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (app->egl_ctx != EGL_NO_CONTEXT) {
+            eglDestroyContext(app->egl_dpy, app->egl_ctx);
+            app->egl_ctx = EGL_NO_CONTEXT;
+        }
+        eglTerminate(app->egl_dpy);
+        app->egl_dpy = EGL_NO_DISPLAY;
+    }
+    if (app->gbm_dev) {
+        gbm_device_destroy(app->gbm_dev);
+        app->gbm_dev = NULL;
+    }
+    if (app->drm_fd >= 0) {
+        close(app->drm_fd);
+        app->drm_fd = -1;
+    }
+}
+
+static void *mpv_get_proc_addr(void *ctx, const char *name) {
+    (void)ctx;
+    return (void *)eglGetProcAddress(name);
+}
+
+static void on_mpv_render_update(void *ctx) {
+    PlayerApp *app = (PlayerApp *)ctx;
+    pthread_mutex_lock(&app->render_lock);
+    app->render_dirty = true;
+    pthread_cond_signal(&app->render_cond);
+    pthread_mutex_unlock(&app->render_lock);
+}
+
+static void on_mpv_wakeup(void *ctx) {
+    PlayerApp *app = (PlayerApp *)ctx;
+    uint8_t b = 1;
+    ssize_t r = write(app->wakeup_pipe[1], &b, 1);
+    (void)r;
+}
+
+static void compute_target_dims(int vw, int vh, int *out_w, int *out_h) {
+    if (vw <= 0 || vh <= 0) {
+        *out_w = MAX_WIDTH;
+        *out_h = MAX_HEIGHT;
+        return;
+    }
+    if (vw <= MAX_WIDTH && vh <= MAX_HEIGHT) {
+        *out_w = vw;
+        *out_h = vh;
+        return;
+    }
+    double sx = (double)MAX_WIDTH / (double)vw;
+    double sy = (double)MAX_HEIGHT / (double)vh;
+    double scale = sx < sy ? sx : sy;
+    int w = (int)floor((double)vw * scale + 0.5);
+    int h = (int)floor((double)vh * scale + 0.5);
+    if (w > MAX_WIDTH) w = MAX_WIDTH;
+    if (h > MAX_HEIGHT) h = MAX_HEIGHT;
+    if (w < 2) w = 2;
+    if (h < 2) h = 2;
+    *out_w = w;
+    *out_h = h;
+}
+
+static int acquire_oldest_free_slot(PlayerApp *app) {
+    pthread_mutex_lock(&app->slot_lock);
+    int best = -1;
+    uint64_t best_seq = UINT64_MAX;
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        if (app->slots[i].active && !app->in_use[i] && app->slot_seq[i] <= best_seq) {
+            best = i;
+            best_seq = app->slot_seq[i];
+        }
+    }
+    pthread_mutex_unlock(&app->slot_lock);
+    return best;
+}
+
+static void *render_thread_main(void *arg) {
+    PlayerApp *app = (PlayerApp *)arg;
+
+    if (!app->use_sw) {
+        if (!eglMakeCurrent(app->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, app->egl_ctx)) {
+            app->use_sw = true;
+            shutdown_gpu_display(app);
+        } else {
+            mpv_opengl_init_params gl_init = {
+                .get_proc_address = mpv_get_proc_addr,
+                .get_proc_address_ctx = NULL,
+            };
+            mpv_render_param params[] = {
+                { MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL },
+                { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                { MPV_RENDER_PARAM_INVALID, NULL }
+            };
+            if (mpv_render_context_create(&app->render_ctx, app->mpv, params) < 0) {
+                app->use_sw = true;
+                shutdown_gpu_display(app);
+            }
+        }
+    }
+
+    if (app->use_sw) {
+        mpv_render_param params[] = {
+            { MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_SW },
+            { MPV_RENDER_PARAM_INVALID, NULL }
+        };
+        if (mpv_render_context_create(&app->render_ctx, app->mpv, params) < 0) {
+            emit_error(app, "failed to create libmpv render context");
+            return NULL;
+        }
+    }
+
+    mpv_render_context_set_update_callback(app->render_ctx, on_mpv_render_update, app);
+
+    for (;;) {
+        pthread_mutex_lock(&app->render_lock);
+        while (!app->render_dirty && !app->render_stop) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 50 * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&app->render_cond, &app->render_lock, &ts);
+        }
+        bool stopping = app->render_stop;
+        app->render_dirty = false;
+        pthread_mutex_unlock(&app->render_lock);
+
+        if (stopping) {
+            break;
+        }
+
+        accept_or_drain_video_client(app);
+
+        uint64_t flags = mpv_render_context_update(app->render_ctx);
+        if (!(flags & MPV_RENDER_UPDATE_FRAME)) {
+            continue;
+        }
+
+        int vw = 0, vh = 0;
+        pthread_mutex_lock(&app->stats_lock);
+        vw = app->obs_vw;
+        vh = app->obs_vh;
+        pthread_mutex_unlock(&app->stats_lock);
+        int target_w = 0, target_h = 0;
+        compute_target_dims(vw, vh, &target_w, &target_h);
+
+        if (app->slot_w != target_w || app->slot_h != target_h) {
+            destroy_frame_slots(app);
+            bool ok = app->use_sw
+                ? init_sw_slots(app, target_w, target_h)
+                : init_gpu_slots(app, target_w, target_h);
+            if (!ok && !app->use_sw) {
+                /* Automatic SW fallback if GPU BO/EGLImage allocation fails */
+                mpv_render_context_set_update_callback(app->render_ctx, NULL, NULL);
+                mpv_render_context_free(app->render_ctx);
+                app->render_ctx = NULL;
+                shutdown_gpu_display(app);
+                app->use_sw = true;
+                mpv_render_param sw_params[] = {
+                    { MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_SW },
+                    { MPV_RENDER_PARAM_INVALID, NULL }
+                };
+                if (mpv_render_context_create(&app->render_ctx, app->mpv, sw_params) < 0) {
+                    emit_error(app, "libmpv SW fallback render context failed");
+                    break;
+                }
+                mpv_render_context_set_update_callback(app->render_ctx, on_mpv_render_update, app);
+                ok = init_sw_slots(app, target_w, target_h);
+            }
+            if (!ok) {
+                continue;
+            }
+            app->client_caps_sent = false;
+        }
+
+        accept_or_drain_video_client(app);
+        int slot = acquire_oldest_free_slot(app);
+        if (slot < 0) {
+            /* All 3 slots held by Mirror; drop frame cleanly without overwriting. */
+            continue;
+        }
+
+        int render_rc = -1;
+        if (!app->use_sw) {
+            mpv_opengl_fbo fbo = {
+                .fbo = (int)app->slots[slot].fbo,
+                .w = target_w,
+                .h = target_h,
+                .internal_format = 0
+            };
+            int flip_y = 0;
+            mpv_render_param rparams[] = {
+                { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
+                { MPV_RENDER_PARAM_FLIP_Y, &flip_y },
+                { MPV_RENDER_PARAM_INVALID, NULL }
+            };
+            render_rc = mpv_render_context_render(app->render_ctx, rparams);
+            glFinish();
+        } else {
+            int sw_size[2] = { target_w, target_h };
+            size_t sw_stride = (size_t)app->slots[slot].stride;
+            mpv_render_param rparams[] = {
+                { MPV_RENDER_PARAM_SW_SIZE, sw_size },
+                { MPV_RENDER_PARAM_SW_FORMAT, "rgba" },
+                { MPV_RENDER_PARAM_SW_STRIDE, &sw_stride },
+                { MPV_RENDER_PARAM_SW_POINTER, app->slots[slot].sw_map },
+                { MPV_RENDER_PARAM_INVALID, NULL }
+            };
+            render_rc = mpv_render_context_render(app->render_ctx, rparams);
+        }
+
+        if (render_rc < 0) {
+            continue;
+        }
+        mpv_render_context_report_swap(app->render_ctx);
+
+        bool has_obs_dims = (vw > 0 && vh > 0);
+        bool emit_caps = false;
+        bool emit_first = false;
+        int64_t latency_ms = 0;
+        int fps_num = 30000;
+        pthread_mutex_lock(&app->stats_lock);
         app->frame_count += 1;
+        app->video_w = target_w;
+        app->video_h = target_h;
+        double fps = app->obs_fps;
+        fps_num = (fps > 0.5 && fps < 240.0) ? (int)floor(fps * 1000.0 + 0.5) : 30000;
+        if (!app->caps_event_sent && (has_obs_dims || !app->first_frame_sent)) {
+            if (target_w != app->caps_sent_w
+                || target_h != app->caps_sent_h
+                || fps_num != app->caps_sent_fps_num) {
+                emit_caps = true;
+                app->caps_sent_w = target_w;
+                app->caps_sent_h = target_h;
+                app->caps_sent_fps_num = fps_num;
+            }
+            if (has_obs_dims) {
+                app->caps_event_sent = true;
+            }
+        }
         if (!app->first_frame_sent) {
             app->first_frame_sent = true;
-            app->last_stats_us = now_us;
-            app->last_stats_frames = 0;
             emit_first = true;
-            w = app->video_width;
-            h = app->video_height;
-            if (app->load_started_us > 0) {
-                latency_ms = (now_us - app->load_started_us) / 1000;
+            int64_t now = monotonic_ms();
+            app->last_stats_ms = now;
+            app->last_stats_frames = 0;
+            if (app->load_started_ms > 0) {
+                latency_ms = now - app->load_started_ms;
             }
-            if ((w <= 0 || h <= 0) && pad) {
-                GstCaps *cur = gst_pad_get_current_caps(pad);
-                if (cur) {
-                    GstVideoInfo vinfo;
-                    if (gst_video_info_from_caps(&vinfo, cur)) {
-                        w = GST_VIDEO_INFO_WIDTH(&vinfo);
-                        h = GST_VIDEO_INFO_HEIGHT(&vinfo);
-                        app->video_width = w;
-                        app->video_height = h;
-                    }
-                    gst_caps_unref(cur);
+        }
+        pthread_mutex_unlock(&app->stats_lock);
+
+        if (emit_caps) {
+            pthread_mutex_lock(&app->stdout_lock);
+            printf("@yt {\"event\":\"caps\",\"width\":%d,\"height\":%d,\"fps_num\":%d,\"fps_den\":1000}\n",
+                target_w, target_h, fps_num);
+            fflush(stdout);
+            pthread_mutex_unlock(&app->stdout_lock);
+        }
+        if (emit_first) {
+            pthread_mutex_lock(&app->stdout_lock);
+            printf("@yt {\"event\":\"first_frame\",\"width\":%d,\"height\":%d,\"latency_ms\":%lld}\n",
+                target_w, target_h, (long long)latency_ms);
+            fflush(stdout);
+            pthread_mutex_unlock(&app->stdout_lock);
+        }
+
+        if (app->client_fd >= 0) {
+            if (!app->client_caps_sent) {
+                if (send_caps_msg(app, target_w, target_h)) {
+                    app->client_caps_sent = true;
+                }
+            }
+            if (app->client_fd >= 0) {
+                uint64_t fid = ++app->next_frame_id;
+                uint64_t seq = ++app->next_seq;
+                pthread_mutex_lock(&app->slot_lock);
+                app->in_use[slot] = true;
+                app->slot_frame_id[slot] = fid;
+                app->slot_seq[slot] = seq;
+                pthread_mutex_unlock(&app->slot_lock);
+
+                if (!send_frame_msg(app, slot, fid)) {
+                    pthread_mutex_lock(&app->slot_lock);
+                    app->in_use[slot] = false;
+                    pthread_mutex_unlock(&app->slot_lock);
                 }
             }
         }
-        g_mutex_unlock(&app->stats_lock);
+    }
 
-        if (emit_first) {
-            printf(
-                "@yt {\"event\":\"first_frame\",\"width\":%d,\"height\":%d,\"latency_ms\":%" G_GINT64_FORMAT "}\n",
-                w, h, latency_ms);
-            fflush(stdout);
+    if (app->render_ctx) {
+        mpv_render_context_set_update_callback(app->render_ctx, NULL, NULL);
+        mpv_render_context_free(app->render_ctx);
+        app->render_ctx = NULL;
+    }
+    destroy_frame_slots(app);
+    if (!app->use_sw) {
+        shutdown_gpu_display(app);
+    }
+    return NULL;
+}
+
+/* ---- Clock-paced PCM audio thread ---- */
+
+static bool write_all_audio(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
         }
     }
-
-    return GST_PAD_PROBE_OK;
+    return true;
 }
 
-static void on_source_setup(GstElement *bin, GstElement *source, gpointer user_data) {
-    (void)bin;
-    const char *ua = (const char *)user_data;
-    if (!source) {
-        return;
-    }
-    GObjectClass *klass = G_OBJECT_GET_CLASS(source);
-    if (ua && *ua && g_object_class_find_property(klass, "user-agent")) {
-        g_object_set(source, "user-agent", ua, NULL);
-    }
-    if (g_object_class_find_property(klass, "timeout")) {
-        g_object_set(source, "timeout", (guint)10, NULL);
-    }
-    if (g_object_class_find_property(klass, "ssl-strict")) {
-        g_object_set(source, "ssl-strict", TRUE, NULL);
-    }
-    if (g_object_class_find_property(klass, "compress")) {
-        g_object_set(source, "compress", TRUE, NULL);
-    }
-}
+static void *audio_pacer_thread(void *arg) {
+    PlayerApp *app = (PlayerApp *)arg;
+    uint8_t buf[AUDIO_SLICE_BYTES];
+    bool paced_active = false;
+    struct timespec base_ts = { 0, 0 };
+    uint64_t total_bytes = 0;
 
-typedef struct {
-    GstElement *target_sink;
-    const char *media_prefix;
-} DecodePadCtx;
-
-static void on_decode_pad_added(GstElement *src, GstPad *new_pad, gpointer user_data) {
-    (void)src;
-    DecodePadCtx *ctx = (DecodePadCtx *)user_data;
-    if (!ctx || !ctx->target_sink || !new_pad) {
-        return;
-    }
-    GstPad *sink_pad = gst_element_get_static_pad(ctx->target_sink, "sink");
-    if (!sink_pad || gst_pad_is_linked(sink_pad)) {
-        if (sink_pad) {
-            gst_object_unref(sink_pad);
+    for (;;) {
+        ssize_t n = read(app->apipe[0], buf, sizeof(buf));
+        if (n == 0) {
+            break;
         }
-        return;
-    }
-    GstCaps *caps = gst_pad_get_current_caps(new_pad);
-    if (!caps) {
-        caps = gst_pad_query_caps(new_pad, NULL);
-    }
-    if (!caps || gst_caps_is_empty(caps)) {
-        if (caps) {
-            gst_caps_unref(caps);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
         }
-        gst_object_unref(sink_pad);
-        return;
-    }
-    GstStructure *st = gst_caps_get_structure(caps, 0);
-    const char *name = st ? gst_structure_get_name(st) : "";
-    bool matches = g_str_has_prefix(name, ctx->media_prefix);
-    gst_caps_unref(caps);
 
-    if (matches) {
-        GstPadLinkReturn ret = gst_pad_link(new_pad, sink_pad);
-        if (GST_PAD_LINK_FAILED(ret)) {
-            g_printerr("quack-video-player: pad link failed for %s: %d\n", ctx->media_prefix, ret);
+        pthread_mutex_lock(&app->audio_lock);
+        bool active = app->playing && !app->paused && !app->discard_audio && !app->quitting;
+        pthread_mutex_unlock(&app->audio_lock);
+
+        if (!active) {
+            /* Drain and discard immediately without sleeping or writing to --audio-fd */
+            paced_active = false;
+            total_bytes = 0;
+            continue;
         }
-    }
-    gst_object_unref(sink_pad);
-}
 
-static GstElement *build_audio_sink_bin(int audio_fd) {
-    GstElement *bin = gst_bin_new("quack-audio-bin");
-    GstElement *conv = gst_element_factory_make("audioconvert", "aconv");
-    GstElement *resamp = gst_element_factory_make("audioresample", "aresamp");
-    GstElement *capsfilter = gst_element_factory_make("capsfilter", "acaps");
-    GstElement *sink = audio_fd >= 0
-        ? gst_element_factory_make("fdsink", "afdsink")
-        : gst_element_factory_make("fakesink", "afakesink");
-
-    if (!bin || !conv || !resamp || !capsfilter || !sink) {
-        if (bin) gst_object_unref(bin);
-        if (conv) gst_object_unref(conv);
-        if (resamp) gst_object_unref(resamp);
-        if (capsfilter) gst_object_unref(capsfilter);
-        if (sink) gst_object_unref(sink);
-        return NULL;
-    }
-
-    GstCaps *caps = gst_caps_from_string("audio/x-raw,format=S16LE,rate=44100,channels=2");
-    g_object_set(capsfilter, "caps", caps, NULL);
-    gst_caps_unref(caps);
-
-    if (audio_fd >= 0) {
-        g_object_set(sink, "fd", audio_fd, "sync", TRUE, NULL);
-    } else {
-        g_object_set(sink, "sync", TRUE, NULL);
-    }
-
-    gst_bin_add_many(GST_BIN(bin), conv, resamp, capsfilter, sink, NULL);
-    if (!gst_element_link_many(conv, resamp, capsfilter, sink, NULL)) {
-        gst_object_unref(bin);
-        return NULL;
-    }
-
-    GstPad *ghost_target = gst_element_get_static_pad(conv, "sink");
-    GstPad *ghost = gst_ghost_pad_new("sink", ghost_target);
-    gst_object_unref(ghost_target);
-    gst_element_add_pad(bin, ghost);
-    return bin;
-}
-
-static GstElement *build_video_sink_bin(PlayerApp *app) {
-    if (app->current_audio_only || !app->video_sock || !*app->video_sock) {
-        GstElement *fake = gst_element_factory_make("fakesink", "vfakesink");
-        if (fake) {
-            g_object_set(fake, "sync", TRUE, NULL);
+        if (!paced_active) {
+            clock_gettime(CLOCK_MONOTONIC, &base_ts);
+            total_bytes = 0;
+            paced_active = true;
         }
-        return fake;
-    }
 
-    GstElement *bin = gst_bin_new("quack-video-bin");
-    GstElement *conv = gst_element_factory_make("videoconvert", "vconv");
-    GstElement *capsfilter = gst_element_factory_make("capsfilter", "vcaps");
-    GstElement *sink = gst_element_factory_make("unixfdsink", "vunixsink");
-
-    if (!bin || !conv || !capsfilter || !sink) {
-        if (bin) gst_object_unref(bin);
-        if (conv) gst_object_unref(conv);
-        if (capsfilter) gst_object_unref(capsfilter);
-        if (sink) gst_object_unref(sink);
-        return NULL;
-    }
-
-    GstCaps *caps = gst_caps_from_string("video/x-raw,format=NV12");
-    g_object_set(capsfilter, "caps", caps, NULL);
-    gst_caps_unref(caps);
-
-    g_object_set(sink, "socket-path", app->video_sock, "sync", TRUE, NULL);
-
-    GstPad *sink_pad = gst_element_get_static_pad(sink, "sink");
-    if (sink_pad) {
-        gst_pad_add_probe(
-            sink_pad,
-            GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
-            unixfdsink_allocation_probe,
-            NULL,
-            NULL);
-        gst_pad_add_probe(
-            sink_pad,
-            GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-            on_video_sink_pad_probe,
-            app,
-            NULL);
-        gst_object_unref(sink_pad);
-    }
-
-    gst_bin_add_many(GST_BIN(bin), conv, capsfilter, sink, NULL);
-    if (!gst_element_link_many(conv, capsfilter, sink, NULL)) {
-        gst_object_unref(bin);
-        return NULL;
-    }
-
-    GstPad *ghost_target = gst_element_get_static_pad(conv, "sink");
-    GstPad *ghost = gst_ghost_pad_new("sink", ghost_target);
-    gst_object_unref(ghost_target);
-    gst_element_add_pad(bin, ghost);
-    return bin;
-}
-
-static void free_pad_ctx(gpointer data, GClosure *closure) {
-    (void)closure;
-    g_free(data);
-}
-
-static void teardown_pipeline(PlayerApp *app, bool emit_stopped) {
-    if (app->pos_timer_id > 0) {
-        g_source_remove(app->pos_timer_id);
-        app->pos_timer_id = 0;
-    }
-    if (app->bus_watch_id > 0) {
-        g_source_remove(app->bus_watch_id);
-        app->bus_watch_id = 0;
-    }
-    if (app->pipeline) {
-        gst_element_send_event(app->pipeline, gst_event_new_flush_start());
-        gst_element_set_state(app->pipeline, GST_STATE_NULL);
-        gst_object_unref(app->pipeline);
-        app->pipeline = NULL;
-    }
-    if (app->video_sock && *app->video_sock) {
-        (void)unlink(app->video_sock);
-    }
-    g_free(app->user_agent);
-    app->user_agent = NULL;
-    app->buffering_paused = false;
-    app->seek_pending_secs = -1;
-
-    if (emit_stopped) {
-        emit_state("stopped");
-    }
-}
-
-static gboolean on_position_tick(gpointer user_data) {
-    PlayerApp *app = (PlayerApp *)user_data;
-    if (!app || !app->pipeline) {
-        return G_SOURCE_REMOVE;
-    }
-
-    GstState cur = GST_STATE_NULL;
-    GstState pend = GST_STATE_VOID_PENDING;
-    gst_element_get_state(app->pipeline, &cur, &pend, 0);
-
-    gint64 pos_ns = 0;
-    gint64 dur_ns = 0;
-    if (gst_element_query_position(app->pipeline, GST_FORMAT_TIME, &pos_ns)) {
-        (void)gst_element_query_duration(app->pipeline, GST_FORMAT_TIME, &dur_ns);
-        gint64 pos_s = pos_ns / GST_SECOND;
-        gint64 dur_s = dur_ns > 0 ? dur_ns / GST_SECOND : 0;
-        printf(
-            "@yt {\"event\":\"position\",\"position\":%" G_GINT64_FORMAT ",\"duration\":%" G_GINT64_FORMAT "}\n",
-            pos_s < 0 ? 0 : pos_s,
-            dur_s < 0 ? 0 : dur_s);
-        fflush(stdout);
-    }
-
-    gint64 now_us = g_get_monotonic_time();
-    bool emit_stats = false;
-    guint64 frames = 0;
-    double fps = 0.0;
-    g_mutex_lock(&app->stats_lock);
-    if (app->last_stats_us == 0) {
-        app->last_stats_us = now_us;
-    } else if (now_us - app->last_stats_us >= 1000000) {
-        guint64 delta_frames = app->frame_count - app->last_stats_frames;
-        double dt = (double)(now_us - app->last_stats_us) / 1000000.0;
-        frames = app->frame_count;
-        fps = dt > 0.0 ? (double)delta_frames / dt : 0.0;
-        app->last_stats_frames = app->frame_count;
-        app->last_stats_us = now_us;
-        emit_stats = frames > 0 && cur == GST_STATE_PLAYING;
-    }
-    g_mutex_unlock(&app->stats_lock);
-    if (emit_stats) {
-        printf("@yt {\"event\":\"stats\",\"frames\":%" G_GUINT64_FORMAT ",\"fps\":%.1f}\n", frames, fps);
-        fflush(stdout);
-    }
-
-    return G_SOURCE_CONTINUE;
-}
-
-static gboolean on_bus_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
-    (void)bus;
-    PlayerApp *app = (PlayerApp *)user_data;
-    if (!app || !app->pipeline) {
-        return TRUE;
-    }
-
-    switch (GST_MESSAGE_TYPE(msg)) {
-    case GST_MESSAGE_ERROR: {
-        GError *err = NULL;
-        gchar *dbg = NULL;
-        gst_message_parse_error(msg, &err, &dbg);
-        emit_error(err ? err->message : "gstreamer playback error");
-        g_clear_error(&err);
-        g_free(dbg);
-        teardown_pipeline(app, true);
-        break;
-    }
-    case GST_MESSAGE_EOS:
-        fputs("@yt {\"event\":\"eos\"}\n", stdout);
-        fflush(stdout);
-        teardown_pipeline(app, true);
-        break;
-    case GST_MESSAGE_ASYNC_DONE:
-        if (app->seek_pending_secs >= 0) {
-            gint64 target = app->seek_pending_secs;
-            app->seek_pending_secs = -1;
-            gst_element_seek_simple(
-                app->pipeline,
-                GST_FORMAT_TIME,
-                GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
-                target * GST_SECOND);
+        if (app->audio_fd >= 0) {
+            (void)write_all_audio(app->audio_fd, buf, (size_t)n);
         }
-        break;
-    case GST_MESSAGE_STATE_CHANGED:
-        if (GST_MESSAGE_SRC(msg) == GST_OBJECT(app->pipeline)) {
-            GstState old_s, new_s, pend_s;
-            gst_message_parse_state_changed(msg, &old_s, &new_s, &pend_s);
-            if (new_s == GST_STATE_PLAYING && old_s != GST_STATE_PLAYING) {
-                emit_state("playing");
-            } else if (new_s == GST_STATE_PAUSED && old_s == GST_STATE_PLAYING && !app->buffering_paused) {
-                emit_state("paused");
+
+        total_bytes += (uint64_t)n;
+        uint64_t delta_ns = (total_bytes * 1000000000ULL) / AUDIO_BYTES_PER_SEC;
+        struct timespec target = base_ts;
+        target.tv_sec += (time_t)(delta_ns / 1000000000ULL);
+        target.tv_nsec += (long)(delta_ns % 1000000000ULL);
+        if (target.tv_nsec >= 1000000000L) {
+            target.tv_sec += 1;
+            target.tv_nsec -= 1000000000L;
+        }
+
+        for (;;) {
+            pthread_mutex_lock(&app->audio_lock);
+            bool abort_sleep = app->quitting || app->paused || app->discard_audio || !app->playing;
+            pthread_mutex_unlock(&app->audio_lock);
+            if (abort_sleep) {
+                paced_active = false;
+                break;
+            }
+            int rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL);
+            if (rc == 0 || rc != EINTR) {
+                break;
             }
         }
-        break;
-    case GST_MESSAGE_BUFFERING: {
-        gint percent = 100;
-        gst_message_parse_buffering(msg, &percent);
-        /* Only pause during initial preroll before first frame or on empty buffer, never oscillate at 30fps. */
-        g_mutex_lock(&app->stats_lock);
-        bool started = app->first_frame_sent;
-        g_mutex_unlock(&app->stats_lock);
-        if (!started && percent < 100) {
-            if (!app->buffering_paused) {
-                app->buffering_paused = true;
-                gst_element_set_state(app->pipeline, GST_STATE_PAUSED);
-            }
-        } else if (percent >= 100 && app->buffering_paused) {
-            app->buffering_paused = false;
-            gst_element_set_state(app->pipeline, GST_STATE_PLAYING);
-        }
-        break;
     }
-    default:
-        break;
-    }
-    return TRUE;
+    return NULL;
+}
+
+/* ---- Command & mpv event handling ---- */
+
+static void set_audio_flags(PlayerApp *app, int playing, int paused, int discard) {
+    pthread_mutex_lock(&app->audio_lock);
+    if (playing >= 0) app->playing = playing != 0;
+    if (paused >= 0) app->paused = paused != 0;
+    if (discard >= 0) app->discard_audio = discard != 0;
+    pthread_mutex_unlock(&app->audio_lock);
 }
 
 static void handle_load_command(PlayerApp *app, const char *json) {
@@ -645,265 +1299,586 @@ static void handle_load_command(PlayerApp *app, const char *json) {
     char *muxed_url = json_extract_string(json, "muxed_url");
     char *ua = json_extract_string(json, "user_agent");
     bool req_audio_only = json_extract_bool(json, "audio_only", false);
-    gint64 start_pos = json_extract_i64(json, "start_pos", 0);
+    int64_t start_pos = json_extract_i64(json, "start_pos", 0);
 
     bool has_split = (video_url && *video_url) && (audio_url && *audio_url);
     bool has_muxed = (muxed_url && *muxed_url);
     if (!has_split && !has_muxed && !(audio_url && *audio_url)) {
-        emit_error("load command missing playable URL");
-        g_free(video_url);
-        g_free(audio_url);
-        g_free(muxed_url);
-        g_free(ua);
+        emit_error(app, "load command missing playable URL");
+        free(video_url);
+        free(audio_url);
+        free(muxed_url);
+        free(ua);
         return;
     }
 
-    teardown_pipeline(app, false);
-    if (app->video_sock && *app->video_sock) {
-        (void)unlink(app->video_sock);
-    }
+    set_audio_flags(app, 0, 0, 1);
+    app->stop_requested = false;
+    free(app->pending_audio_url);
+    app->pending_audio_url = NULL;
 
     app->current_audio_only = app->cli_audio_only || req_audio_only || (!video_url && !has_muxed);
-    app->user_agent = ua ? ua : g_strdup("Mozilla/5.0");
-    app->load_started_us = g_get_monotonic_time();
-    app->seek_pending_secs = start_pos > 0 ? start_pos : -1;
+    (void)mpv_set_property_string(app->mpv, "user-agent", (ua && *ua) ? ua : "Mozilla/5.0");
+    (void)mpv_set_property_string(app->mpv, "vid", app->current_audio_only ? "no" : "auto");
 
-    g_mutex_lock(&app->stats_lock);
+    if (start_pos > 0) {
+        char start_buf[32];
+        snprintf(start_buf, sizeof(start_buf), "+%lld", (long long)start_pos);
+        (void)mpv_set_property_string(app->mpv, "start", start_buf);
+    } else {
+        (void)mpv_set_property_string(app->mpv, "start", "none");
+    }
+
+    pthread_mutex_lock(&app->stats_lock);
     app->frame_count = 0;
     app->last_stats_frames = 0;
-    app->last_stats_us = 0;
+    app->last_stats_ms = 0;
+    app->load_started_ms = monotonic_ms();
     app->first_frame_sent = false;
-    app->caps_sent = false;
-    app->video_width = 0;
-    app->video_height = 0;
-    app->fps_num = 0;
-    app->fps_den = 1;
-    g_mutex_unlock(&app->stats_lock);
+    app->caps_event_sent = false;
+    app->caps_sent_w = 0;
+    app->caps_sent_h = 0;
+    app->caps_sent_fps_num = 0;
+    app->video_w = 0;
+    app->video_h = 0;
+    app->obs_vw = 0;
+    app->obs_vh = 0;
+    app->obs_fps = 30.0;
+    app->obs_pos = 0.0;
+    app->obs_dur = 0.0;
+    app->obs_has_pos = false;
+    pthread_mutex_unlock(&app->stats_lock);
 
-    GstElement *pipeline = NULL;
+    const char *primary_url = NULL;
     if (has_split && !app->current_audio_only) {
-        pipeline = gst_pipeline_new("quack-yt-split");
-        GstElement *vsrc = gst_element_factory_make("uridecodebin", "vsrc");
-        GstElement *vq = gst_element_factory_make("queue", "vq");
-        GstElement *vsink = build_video_sink_bin(app);
-        GstElement *asrc = gst_element_factory_make("uridecodebin", "asrc");
-        GstElement *aq = gst_element_factory_make("queue", "aq");
-        GstElement *asink = build_audio_sink_bin(app->audio_fd);
-
-        if (!pipeline || !vsrc || !vq || !vsink || !asrc || !aq || !asink) {
-            emit_error("failed to create GStreamer split pipeline elements");
-            if (pipeline) gst_object_unref(pipeline);
-            if (vsrc) gst_object_unref(vsrc);
-            if (vq) gst_object_unref(vq);
-            if (vsink) gst_object_unref(vsink);
-            if (asrc) gst_object_unref(asrc);
-            if (aq) gst_object_unref(aq);
-            if (asink) gst_object_unref(asink);
-            g_free(video_url);
-            g_free(audio_url);
-            g_free(muxed_url);
-            return;
-        }
-
-        g_object_set(vsrc, "uri", video_url, "buffer-duration", (gint64)(4000 * GST_MSECOND), NULL);
-        g_object_set(asrc, "uri", audio_url, "buffer-duration", (gint64)(4000 * GST_MSECOND), NULL);
-        g_object_set(vq, "max-size-buffers", (guint)0, "max-size-bytes", (guint)(16 * 1024 * 1024),
-            "max-size-time", (guint64)(4 * GST_SECOND), NULL);
-        g_object_set(aq, "max-size-buffers", (guint)0, "max-size-bytes", (guint)(4 * 1024 * 1024),
-            "max-size-time", (guint64)(4 * GST_SECOND), NULL);
-
-        g_signal_connect(vsrc, "source-setup", G_CALLBACK(on_source_setup), app->user_agent);
-        g_signal_connect(asrc, "source-setup", G_CALLBACK(on_source_setup), app->user_agent);
-
-        DecodePadCtx *vctx = g_new0(DecodePadCtx, 1);
-        vctx->target_sink = vq;
-        vctx->media_prefix = "video/";
-        g_signal_connect_data(vsrc, "pad-added", G_CALLBACK(on_decode_pad_added), vctx, free_pad_ctx, 0);
-
-        DecodePadCtx *actx = g_new0(DecodePadCtx, 1);
-        actx->target_sink = aq;
-        actx->media_prefix = "audio/";
-        g_signal_connect_data(asrc, "pad-added", G_CALLBACK(on_decode_pad_added), actx, free_pad_ctx, 0);
-
-        gst_bin_add_many(GST_BIN(pipeline), vsrc, vq, vsink, asrc, aq, asink, NULL);
-        if (!gst_element_link(vq, vsink) || !gst_element_link(aq, asink)) {
-            emit_error("failed to link GStreamer split queues and sinks");
-            gst_object_unref(pipeline);
-            g_free(video_url);
-            g_free(audio_url);
-            g_free(muxed_url);
-            return;
-        }
+        primary_url = video_url;
+        app->pending_audio_url = strdup(audio_url);
+    } else if (app->current_audio_only && audio_url && *audio_url) {
+        primary_url = audio_url;
     } else {
-        const char *uri = (app->current_audio_only && audio_url && *audio_url) ? audio_url : muxed_url;
-        if (!uri || !*uri) {
-            uri = audio_url;
-        }
-        pipeline = gst_element_factory_make("playbin", "quack-yt-muxed");
-        GstElement *asink = build_audio_sink_bin(app->audio_fd);
-        GstElement *vsink = build_video_sink_bin(app);
-        if (!pipeline || !asink || !vsink) {
-            emit_error("failed to create GStreamer playbin pipeline");
-            if (pipeline) gst_object_unref(pipeline);
-            if (asink) gst_object_unref(asink);
-            if (vsink) gst_object_unref(vsink);
-            g_free(video_url);
-            g_free(audio_url);
-            g_free(muxed_url);
-            return;
-        }
-
-        g_object_set(pipeline,
-            "uri", uri,
-            "buffer-duration", (gint64)(4000 * GST_MSECOND),
-            "audio-sink", asink,
-            "video-sink", vsink,
-            NULL);
-        if (app->current_audio_only) {
-            guint flags = 0;
-            g_object_get(pipeline, "flags", &flags, NULL);
-            flags &= ~0x00000001u; /* GST_PLAY_FLAG_VIDEO */
-            g_object_set(pipeline, "flags", flags, NULL);
-        }
-        g_signal_connect(pipeline, "source-setup", G_CALLBACK(on_source_setup), app->user_agent);
+        primary_url = has_muxed ? muxed_url : audio_url;
     }
 
-    g_free(video_url);
-    g_free(audio_url);
-    g_free(muxed_url);
+    int pause_flag = 0;
+    set_audio_flags(app, -1, 0, -1);
+    (void)mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
 
-    app->pipeline = pipeline;
-    GstBus *bus = gst_element_get_bus(pipeline);
-    app->bus_watch_id = gst_bus_add_watch(bus, on_bus_message, app);
-    gst_object_unref(bus);
-
-    app->pos_timer_id = g_timeout_add(500, on_position_tick, app);
-
-    GstStateChangeReturn ret = gst_element_set_state(pipeline, GST_STATE_PLAYING);
-    if (ret == GST_STATE_CHANGE_FAILURE) {
-        emit_error("failed to transition GStreamer pipeline to PLAYING");
-        teardown_pipeline(app, true);
+    const char *cmd[] = { "loadfile", primary_url, "replace", NULL };
+    int rc = mpv_command(app->mpv, cmd);
+    if (rc < 0) {
+        emit_error(app, mpv_error_string(rc));
+        free(app->pending_audio_url);
+        app->pending_audio_url = NULL;
     }
+
+    free(video_url);
+    free(audio_url);
+    free(muxed_url);
+    free(ua);
 }
 
-static void handle_line(PlayerApp *app, const char *line) {
+static bool handle_line(PlayerApp *app, const char *line) {
     if (!line || !*line) {
-        return;
+        return true;
     }
-    if (g_str_has_prefix(line, "load ")) {
+    if (strncmp(line, "load ", 5) == 0) {
         handle_load_command(app, line + 5);
     } else if (strcmp(line, "pause") == 0) {
-        if (app->pipeline) {
-            app->buffering_paused = false;
-            gst_element_set_state(app->pipeline, GST_STATE_PAUSED);
-        }
+        int flag = 1;
+        set_audio_flags(app, -1, 1, -1);
+        (void)mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
     } else if (strcmp(line, "resume") == 0 || strcmp(line, "play") == 0) {
-        if (app->pipeline) {
-            app->buffering_paused = false;
-            gst_element_set_state(app->pipeline, GST_STATE_PLAYING);
-        }
-    } else if (g_str_has_prefix(line, "seek ")) {
-        if (app->pipeline) {
-            char *end = NULL;
-            double secs = g_ascii_strtod(line + 5, &end);
-            if (end != line + 5 && isfinite(secs) && secs >= 0.0) {
-                gint64 target_ns = (gint64)(secs * (double)GST_SECOND);
-                gst_element_seek_simple(
-                    app->pipeline,
-                    GST_FORMAT_TIME,
-                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
-                    target_ns);
-            }
+        int flag = 0;
+        set_audio_flags(app, -1, 0, -1);
+        (void)mpv_set_property(app->mpv, "pause", MPV_FORMAT_FLAG, &flag);
+    } else if (strncmp(line, "seek ", 5) == 0) {
+        char *end = NULL;
+        double secs = strtod(line + 5, &end);
+        if (end != line + 5 && isfinite(secs) && secs >= 0.0) {
+            char sec_buf[32];
+            snprintf(sec_buf, sizeof(sec_buf), "%.3f", secs);
+            set_audio_flags(app, -1, -1, 1);
+            const char *cmd[] = { "seek", sec_buf, "absolute", NULL };
+            (void)mpv_command(app->mpv, cmd);
         }
     } else if (strcmp(line, "stop") == 0) {
-        teardown_pipeline(app, true);
+        app->stop_requested = true;
+        set_audio_flags(app, 0, 0, 1);
+        free(app->pending_audio_url);
+        app->pending_audio_url = NULL;
+        const char *cmd[] = { "stop", NULL };
+        (void)mpv_command(app->mpv, cmd);
+        emit_state(app, "stopped");
     } else if (strcmp(line, "quit") == 0) {
-        teardown_pipeline(app, true);
-        if (app->loop) {
-            g_main_loop_quit(app->loop);
+        app->stop_requested = true;
+        set_audio_flags(app, 0, 0, 1);
+        return false;
+    }
+    return true;
+}
+
+static void process_mpv_events(PlayerApp *app) {
+    for (;;) {
+        mpv_event *ev = mpv_wait_event(app->mpv, 0);
+        if (!ev || ev->event_id == MPV_EVENT_NONE) {
+            break;
+        }
+        switch (ev->event_id) {
+        case MPV_EVENT_FILE_LOADED:
+            if (app->pending_audio_url && *app->pending_audio_url) {
+                const char *acmd[] = { "audio-add", app->pending_audio_url, "select", NULL };
+                int rc = mpv_command(app->mpv, acmd);
+                if (rc < 0) {
+                    emit_error(app, mpv_error_string(rc));
+                }
+                free(app->pending_audio_url);
+                app->pending_audio_url = NULL;
+            }
+            break;
+        case MPV_EVENT_PLAYBACK_RESTART: {
+            pthread_mutex_lock(&app->audio_lock);
+            int is_paused = app->paused ? 1 : 0;
+            pthread_mutex_unlock(&app->audio_lock);
+            set_audio_flags(app, 1, is_paused, 0);
+            emit_state(app, is_paused ? "paused" : "playing");
+            break;
+        }
+        case MPV_EVENT_PROPERTY_CHANGE: {
+            mpv_event_property *prop = (mpv_event_property *)ev->data;
+            if (!prop || !prop->name) {
+                break;
+            }
+            if (strcmp(prop->name, "pause") == 0
+                && prop->format == MPV_FORMAT_FLAG && prop->data) {
+                int p = *(int *)prop->data;
+                set_audio_flags(app, -1, p, -1);
+                pthread_mutex_lock(&app->audio_lock);
+                bool active = app->playing;
+                pthread_mutex_unlock(&app->audio_lock);
+                if (active) {
+                    emit_state(app, p ? "paused" : "playing");
+                }
+            } else if (strcmp(prop->name, "video-params/w") == 0
+                       && prop->format == MPV_FORMAT_INT64 && prop->data) {
+                int64_t v = *(int64_t *)prop->data;
+                pthread_mutex_lock(&app->stats_lock);
+                app->obs_vw = v > 0 ? (int)v : 0;
+                pthread_mutex_unlock(&app->stats_lock);
+            } else if (strcmp(prop->name, "video-params/h") == 0
+                       && prop->format == MPV_FORMAT_INT64 && prop->data) {
+                int64_t v = *(int64_t *)prop->data;
+                pthread_mutex_lock(&app->stats_lock);
+                app->obs_vh = v > 0 ? (int)v : 0;
+                pthread_mutex_unlock(&app->stats_lock);
+            } else if (strcmp(prop->name, "container-fps") == 0
+                       && prop->format == MPV_FORMAT_DOUBLE && prop->data) {
+                double f = *(double *)prop->data;
+                pthread_mutex_lock(&app->stats_lock);
+                app->obs_fps = (f > 0.5 && f < 240.0) ? f : 30.0;
+                pthread_mutex_unlock(&app->stats_lock);
+            } else if (strcmp(prop->name, "time-pos") == 0) {
+                if (prop->format == MPV_FORMAT_DOUBLE && prop->data) {
+                    double pos = *(double *)prop->data;
+                    pthread_mutex_lock(&app->stats_lock);
+                    app->obs_pos = pos;
+                    app->obs_has_pos = true;
+                    pthread_mutex_unlock(&app->stats_lock);
+                } else if (prop->format == MPV_FORMAT_NONE) {
+                    pthread_mutex_lock(&app->stats_lock);
+                    app->obs_pos = 0.0;
+                    app->obs_has_pos = false;
+                    pthread_mutex_unlock(&app->stats_lock);
+                }
+            } else if (strcmp(prop->name, "duration") == 0) {
+                if (prop->format == MPV_FORMAT_DOUBLE && prop->data) {
+                    double dur = *(double *)prop->data;
+                    pthread_mutex_lock(&app->stats_lock);
+                    app->obs_dur = dur;
+                    pthread_mutex_unlock(&app->stats_lock);
+                } else if (prop->format == MPV_FORMAT_NONE) {
+                    pthread_mutex_lock(&app->stats_lock);
+                    app->obs_dur = 0.0;
+                    pthread_mutex_unlock(&app->stats_lock);
+                }
+            }
+            break;
+        }
+        case MPV_EVENT_END_FILE: {
+            mpv_event_end_file *ef = (mpv_event_end_file *)ev->data;
+            free(app->pending_audio_url);
+            app->pending_audio_url = NULL;
+            if (ef && ef->reason == MPV_END_FILE_REASON_EOF) {
+                set_audio_flags(app, 0, 0, 1);
+                pthread_mutex_lock(&app->stdout_lock);
+                fputs("@yt {\"event\":\"eos\"}\n", stdout);
+                fflush(stdout);
+                pthread_mutex_unlock(&app->stdout_lock);
+                if (app->client_fd >= 0) {
+                    (void)send_socket_msg(app, CMD_EOS, NULL, 0, -1);
+                }
+                emit_state(app, "stopped");
+            } else if (ef && ef->reason == MPV_END_FILE_REASON_ERROR) {
+                set_audio_flags(app, 0, 0, 1);
+                emit_error(app, mpv_error_string(ef->error));
+                emit_state(app, "stopped");
+            } else if (app->stop_requested) {
+                app->stop_requested = false;
+                set_audio_flags(app, 0, 0, 1);
+            }
+            break;
+        }
+        default:
+            break;
         }
     }
 }
 
-static gboolean on_stdin_ready(gint fd, GIOCondition cond, gpointer user_data) {
-    (void)cond;
-    PlayerApp *app = (PlayerApp *)user_data;
-    char buf[4096];
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n > 0) {
-            g_string_append_len(app->stdin_buf, buf, (gssize)n);
-            for (;;) {
-                char *nl = memchr(app->stdin_buf->str, '\n', app->stdin_buf->len);
-                if (!nl) {
-                    break;
-                }
-                size_t line_len = (size_t)(nl - app->stdin_buf->str);
-                char *line = g_strndup(app->stdin_buf->str, line_len);
-                g_string_erase(app->stdin_buf, 0, (gssize)(line_len + 1));
-                g_strstrip(line);
-                handle_line(app, line);
-                g_free(line);
-            }
-        } else if (n == 0) {
-            teardown_pipeline(app, true);
-            if (app->loop) {
-                g_main_loop_quit(app->loop);
-            }
-            return G_SOURCE_REMOVE;
-        } else if (errno == EINTR) {
-            continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;
-        } else {
-            teardown_pipeline(app, true);
-            if (app->loop) {
-                g_main_loop_quit(app->loop);
-            }
-            return G_SOURCE_REMOVE;
+static void emit_periodic_telemetry(PlayerApp *app) {
+    int64_t now = monotonic_ms();
+
+    pthread_mutex_lock(&app->audio_lock);
+    bool is_playing = app->playing;
+    bool is_paused = app->paused;
+    pthread_mutex_unlock(&app->audio_lock);
+
+    if ((is_playing || is_paused) && now - app->last_pos_ms >= 500) {
+        app->last_pos_ms = now;
+        double pos = 0.0, dur = 0.0;
+        bool has_pos = false;
+        pthread_mutex_lock(&app->stats_lock);
+        has_pos = app->obs_has_pos;
+        pos = app->obs_pos;
+        dur = app->obs_dur;
+        pthread_mutex_unlock(&app->stats_lock);
+        if (has_pos) {
+            int64_t pos_s = pos > 0.0 ? (int64_t)floor(pos) : 0;
+            int64_t dur_s = dur > 0.0 ? (int64_t)floor(dur) : 0;
+            pthread_mutex_lock(&app->stdout_lock);
+            printf("@yt {\"event\":\"position\",\"position\":%lld,\"duration\":%lld}\n",
+                (long long)pos_s, (long long)dur_s);
+            fflush(stdout);
+            pthread_mutex_unlock(&app->stdout_lock);
         }
     }
-    return G_SOURCE_CONTINUE;
+
+    pthread_mutex_lock(&app->stats_lock);
+    if (app->last_stats_ms == 0) {
+        app->last_stats_ms = now;
+    } else if (now - app->last_stats_ms >= 1000) {
+        uint64_t delta = app->frame_count - app->last_stats_frames;
+        double dt = (double)(now - app->last_stats_ms) / 1000.0;
+        uint64_t frames = app->frame_count;
+        double fps = dt > 0.0 ? (double)delta / dt : 0.0;
+        app->last_stats_frames = frames;
+        app->last_stats_ms = now;
+        bool emit = frames > 0 && is_playing && !is_paused;
+        pthread_mutex_unlock(&app->stats_lock);
+        if (emit) {
+            pthread_mutex_lock(&app->stdout_lock);
+            printf("@yt {\"event\":\"stats\",\"frames\":%llu,\"fps\":%.1f}\n",
+                (unsigned long long)frames, fps);
+            fflush(stdout);
+            pthread_mutex_unlock(&app->stdout_lock);
+        }
+        return;
+    }
+    pthread_mutex_unlock(&app->stats_lock);
 }
 
 int main(int argc, char **argv) {
-    PlayerApp app = {0};
+    PlayerApp app;
+    memset(&app, 0, sizeof(app));
+    app.obs_fps = 30.0;
     app.audio_fd = -1;
-    app.seek_pending_secs = -1;
-    app.stdin_buf = g_string_new(NULL);
-    g_mutex_init(&app.stats_lock);
+    app.drm_fd = -1;
+    app.egl_dpy = EGL_NO_DISPLAY;
+    app.egl_ctx = EGL_NO_CONTEXT;
+    app.listen_fd = -1;
+    app.client_fd = -1;
+    app.wakeup_pipe[0] = app.wakeup_pipe[1] = -1;
+    app.sig_pipe[0] = app.sig_pipe[1] = -1;
+    app.apipe[0] = app.apipe[1] = -1;
+    pthread_mutex_init(&app.slot_lock, NULL);
+    pthread_mutex_init(&app.render_lock, NULL);
+    pthread_cond_init(&app.render_cond, NULL);
+    pthread_mutex_init(&app.audio_lock, NULL);
+    pthread_mutex_init(&app.stdout_lock, NULL);
+    pthread_mutex_init(&app.stats_lock, NULL);
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--video-sock") == 0 && i + 1 < argc) {
-            app.video_sock = g_strdup(argv[++i]);
+            free(app.video_sock);
+            app.video_sock = strdup(argv[++i]);
         } else if (strcmp(argv[i], "--audio-fd") == 0 && i + 1 < argc) {
             app.audio_fd = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--audio-only") == 0) {
             app.cli_audio_only = true;
+        } else if (strcmp(argv[i], "--sw") == 0) {
+            app.force_sw = true;
         }
     }
 
-    gst_init(&argc, &argv);
-    app.loop = g_main_loop_new(NULL, FALSE);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (pipe2(app.wakeup_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        pipe2(app.sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        pipe2(app.apipe, O_CLOEXEC) != 0) {
+        fprintf(stderr, "quack-video-player: pipe2 failed: %s\n", strerror(errno));
+        return 1;
+    }
+    (void)fcntl(app.apipe[1], F_SETPIPE_SZ, AUDIO_PIPE_BYTES);
+
+    g_sig_pipe_wr = app.sig_pipe[1];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_term_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    if (!app.cli_audio_only && app.video_sock && *app.video_sock) {
+        app.listen_fd = open_video_listen_socket(app.video_sock);
+        if (app.listen_fd < 0) {
+            fprintf(stderr, "quack-video-player: failed to bind %s\n", app.video_sock);
+            return 1;
+        }
+        if (app.force_sw || !init_gpu_display(&app)) {
+            app.use_sw = true;
+        }
+    } else {
+        app.use_sw = true;
+    }
+
+    app.mpv = mpv_create();
+    if (!app.mpv) {
+        fprintf(stderr, "quack-video-player: mpv_create failed\n");
+        return 1;
+    }
+
+    char pcm_path[64];
+    snprintf(pcm_path, sizeof(pcm_path), "/dev/fd/%d", app.apipe[1]);
+    (void)mpv_set_option_string(app.mpv, "ao", "pcm");
+    (void)mpv_set_option_string(app.mpv, "ao-pcm-file", pcm_path);
+    (void)mpv_set_option_string(app.mpv, "ao-pcm-waveheader", "no");
+    (void)mpv_set_option_string(app.mpv, "audio-samplerate", "44100");
+    (void)mpv_set_option_string(app.mpv, "audio-channels", "stereo");
+    (void)mpv_set_option_string(app.mpv, "audio-format", "s16");
+    (void)mpv_set_option_string(app.mpv, "audio-buffer", "0.1");
+    (void)mpv_set_option_string(app.mpv, "ytdl", "no");
+    (void)mpv_set_option_string(app.mpv, "tls-verify", "yes");
+    (void)mpv_set_option_string(app.mpv, "network-timeout", "10");
+    (void)mpv_set_option_string(app.mpv, "demuxer-max-bytes", "32MiB");
+    (void)mpv_set_option_string(app.mpv, "demuxer-max-back-bytes", "8MiB");
+    (void)mpv_set_option_string(app.mpv, "keep-open", "no");
+
+    if (app.cli_audio_only) {
+        (void)mpv_set_option_string(app.mpv, "vo", "null");
+        (void)mpv_set_option_string(app.mpv, "vid", "no");
+    } else {
+        (void)mpv_set_option_string(app.mpv, "vo", "libmpv");
+        if (!app.use_sw) {
+            (void)mpv_set_option_string(app.mpv, "gpu-api", "opengl");
+        }
+        /*
+         * Software H.264 decode + Adreno FD506 OpenGL YUV->RGB + GBM/EGL DMA-BUF:
+         * FFmpeg h264_v4l2m2m on qcom-venus (/dev/video7) intermittently blocks
+         * core forever in poll(-1) during V4L2_DEC_CMD_STOP EOF drain after seek.
+         */
+        (void)mpv_set_option_string(app.mpv, "hwdec", "no");
+        (void)mpv_set_option_string(app.mpv, "vd-lavc-threads", "4");
+    }
+
+    if (mpv_initialize(app.mpv) < 0) {
+        fprintf(stderr, "quack-video-player: mpv_initialize failed\n");
+        mpv_terminate_destroy(app.mpv);
+        return 1;
+    }
+
+    (void)mpv_observe_property(app.mpv, 0, "pause", MPV_FORMAT_FLAG);
+    (void)mpv_observe_property(app.mpv, 0, "video-params/w", MPV_FORMAT_INT64);
+    (void)mpv_observe_property(app.mpv, 0, "video-params/h", MPV_FORMAT_INT64);
+    (void)mpv_observe_property(app.mpv, 0, "container-fps", MPV_FORMAT_DOUBLE);
+    (void)mpv_observe_property(app.mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
+    (void)mpv_observe_property(app.mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+    mpv_set_wakeup_callback(app.mpv, on_mpv_wakeup, &app);
+
+    if (!app.cli_audio_only && app.listen_fd >= 0) {
+        if (pthread_create(&app.r_thr, NULL, render_thread_main, &app) == 0) {
+            app.r_thr_started = true;
+        }
+    }
+    if (pthread_create(&app.a_thr, NULL, audio_pacer_thread, &app) == 0) {
+        app.a_thr_started = true;
+    }
 
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0) {
         (void)fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
     }
-    app.stdin_watch_id = g_unix_fd_add(STDIN_FILENO, G_IO_IN | G_IO_HUP | G_IO_ERR, on_stdin_ready, &app);
 
+    pthread_mutex_lock(&app.stdout_lock);
     fputs("@yt {\"event\":\"ready\"}\n", stdout);
     fflush(stdout);
+    pthread_mutex_unlock(&app.stdout_lock);
 
-    g_main_loop_run(app.loop);
+    size_t stdin_cap = 4096;
+    size_t stdin_len = 0;
+    char *stdin_buf = malloc(stdin_cap);
+    bool running = stdin_buf != NULL;
 
-    teardown_pipeline(&app, false);
-    if (app.stdin_watch_id > 0) {
-        g_source_remove(app.stdin_watch_id);
+    while (running) {
+        struct pollfd pfds[3];
+        pfds[0].fd = STDIN_FILENO;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = app.wakeup_pipe[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        pfds[2].fd = app.sig_pipe[0];
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
+
+        int pr = poll(pfds, 3, 100);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (pfds[2].revents & POLLIN) {
+            running = false;
+            break;
+        }
+
+        if (pfds[1].revents & POLLIN) {
+            uint8_t drain[64];
+            while (read(app.wakeup_pipe[0], drain, sizeof(drain)) > 0) {}
+            process_mpv_events(&app);
+        }
+
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char chunk[4096];
+            for (;;) {
+                ssize_t n = read(STDIN_FILENO, chunk, sizeof(chunk));
+                if (n > 0) {
+                    if (stdin_len + (size_t)n + 1 > stdin_cap) {
+                        while (stdin_len + (size_t)n + 1 > stdin_cap) {
+                            stdin_cap *= 2;
+                        }
+                        char *next = realloc(stdin_buf, stdin_cap);
+                        if (!next) {
+                            running = false;
+                            break;
+                        }
+                        stdin_buf = next;
+                    }
+                    memcpy(stdin_buf + stdin_len, chunk, (size_t)n);
+                    stdin_len += (size_t)n;
+                    stdin_buf[stdin_len] = '\0';
+
+                    for (;;) {
+                        char *nl = memchr(stdin_buf, '\n', stdin_len);
+                        if (!nl) {
+                            break;
+                        }
+                        size_t line_len = (size_t)(nl - stdin_buf);
+                        *nl = '\0';
+                        while (line_len > 0 && isspace((unsigned char)stdin_buf[line_len - 1])) {
+                            stdin_buf[--line_len] = '\0';
+                        }
+                        char *line = stdin_buf;
+                        while (*line && isspace((unsigned char)*line)) {
+                            ++line;
+                        }
+                        if (!handle_line(&app, line)) {
+                            running = false;
+                            break;
+                        }
+                        size_t rem = stdin_len - (size_t)((nl - stdin_buf) + 1);
+                        memmove(stdin_buf, nl + 1, rem);
+                        stdin_len = rem;
+                        stdin_buf[stdin_len] = '\0';
+                    }
+                } else if (n == 0) {
+                    running = false;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    running = false;
+                    break;
+                }
+            }
+        }
+
+        emit_periodic_telemetry(&app);
     }
-    g_main_loop_unref(app.loop);
-    g_string_free(app.stdin_buf, TRUE);
-    g_free(app.video_sock);
-    g_mutex_clear(&app.stats_lock);
+
+    free(stdin_buf);
+
+    /*
+     * CRITICAL Track 0 shutdown order (prevents deadlock!):
+     * 1. Set quitting=1 & render_stop=1 and wake render thread.
+     * 2. Join render thread (frees mpv_render_context while mpv is still valid).
+     * 3. Terminate mpv (closes mpv's dup of apipe[1] while a_thr drains apipe[0]).
+     * 4. Close apipe[1] so audio_pacer_thread observes EOF, then join a_thr.
+     * 5. Close apipe[0] and sockets.
+     */
+    set_audio_flags(&app, 0, 0, 1);
+    pthread_mutex_lock(&app.audio_lock);
+    app.quitting = true;
+    pthread_mutex_unlock(&app.audio_lock);
+
+    if (app.mpv) {
+        const char *stop_cmd[] = { "stop", NULL };
+        (void)mpv_command_async(app.mpv, 0, stop_cmd);
+    }
+
+    pthread_mutex_lock(&app.render_lock);
+    app.render_stop = true;
+    pthread_cond_signal(&app.render_cond);
+    pthread_mutex_unlock(&app.render_lock);
+
+    if (app.r_thr_started) {
+        pthread_join(app.r_thr, NULL);
+    }
+    if (app.mpv) {
+        mpv_set_wakeup_callback(app.mpv, NULL, NULL);
+        mpv_terminate_destroy(app.mpv);
+        app.mpv = NULL;
+    }
+    if (app.apipe[1] >= 0) {
+        close(app.apipe[1]);
+        app.apipe[1] = -1;
+    }
+    if (app.a_thr_started) {
+        pthread_join(app.a_thr, NULL);
+    }
+    if (app.apipe[0] >= 0) {
+        close(app.apipe[0]);
+        app.apipe[0] = -1;
+    }
+
+    close_video_client(&app);
+    if (app.listen_fd >= 0) {
+        close(app.listen_fd);
+        app.listen_fd = -1;
+    }
+    if (app.video_sock && *app.video_sock) {
+        (void)unlink(app.video_sock);
+    }
+    if (app.wakeup_pipe[0] >= 0) close(app.wakeup_pipe[0]);
+    if (app.wakeup_pipe[1] >= 0) close(app.wakeup_pipe[1]);
+    if (app.sig_pipe[0] >= 0) close(app.sig_pipe[0]);
+    if (app.sig_pipe[1] >= 0) close(app.sig_pipe[1]);
+    if (app.audio_fd >= 0) close(app.audio_fd);
+
+    free(app.pending_audio_url);
+    free(app.video_sock);
+    pthread_mutex_destroy(&app.slot_lock);
+    pthread_mutex_destroy(&app.render_lock);
+    pthread_cond_destroy(&app.render_cond);
+    pthread_mutex_destroy(&app.audio_lock);
+    pthread_mutex_destroy(&app.stdout_lock);
+    pthread_mutex_destroy(&app.stats_lock);
     return 0;
 }

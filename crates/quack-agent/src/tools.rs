@@ -4312,7 +4312,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     let query = args.get("query").and_then(Value::as_str);
                     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-                        let _ = c.youtube.search(q, 8).await;
+                        let _ = c
+                            .youtube
+                            .search(q, crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT)
+                            .await;
                     }
                     let _ = c.sounds.stop();
                     let _ = c.music.stop_local();
@@ -4350,7 +4353,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let limit = args
                         .get("limit")
                         .and_then(Value::as_u64)
-                        .unwrap_or(6)
+                        .unwrap_or(crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT as u64)
                         .clamp(1, 20) as usize;
                     let videos = c.youtube.search(query, limit).await.map_err(tool_err)?;
                     Ok(json!({
@@ -4406,12 +4409,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 29. youtube.control (pause, resume, seek, stop)
+    // 29. youtube.control (pause, resume, seek, seek_delta, stop, next, previous, autoplay controls)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "youtube.control",
-            "Control active YouTube playback (pause, resume, seek, stop).",
+            "Control active YouTube playback (pause, resume, seek, seek_delta, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -4419,7 +4422,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .get("action")
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("youtube.control requires action"))?;
-                    let position_secs = args.get("position_secs").and_then(Value::as_i64);
+                    let position_secs = args
+                        .get("position_secs")
+                        .or_else(|| args.get("delta_secs"))
+                        .and_then(Value::as_i64);
                     let playback = c
                         .youtube
                         .control(action, position_secs)
@@ -4436,12 +4442,28 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["pause", "resume", "seek", "stop"],
+                    "enum": [
+                        "pause",
+                        "resume",
+                        "seek",
+                        "seek_delta",
+                        "stop",
+                        "next",
+                        "previous",
+                        "toggle_autoplay",
+                        "autoplay_on",
+                        "autoplay_off",
+                        "cancel_autoplay"
+                    ],
                     "description": "Playback control action."
                 },
                 "position_secs": {
                     "type": "integer",
-                    "description": "Target seek position in seconds (or negative delta) when action is seek."
+                    "description": "Target seek position in seconds (when action is seek) or relative delta seconds (when action is seek_delta)."
+                },
+                "delta_secs": {
+                    "type": "integer",
+                    "description": "Relative seek delta in seconds when action is seek_delta."
                 }
             },
             "required": ["action"]

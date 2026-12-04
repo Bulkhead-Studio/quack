@@ -90,6 +90,19 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_app_opened(move |app| {
                 c.invoke_touch("app.open", json!({ "app": app }));
+                if app == "youtube"
+                    && c.runtime.ctx.youtube.last_results().is_empty()
+                    && c.runtime.ctx.youtube.playback_state().status
+                        == quack_agent::youtube::YouTubeStatus::Idle
+                {
+                    c.invoke_touch(
+                        "youtube.search",
+                        json!({
+                            "query": "popular family music kids",
+                            "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
+                        }),
+                    );
+                }
             });
         }
         {
@@ -472,6 +485,45 @@ impl QuackApplianceController {
                         "action": "seek", "position_secs": (pos + i64::from(delta)).max(0)
                     }),
                 );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_seek_to(move |secs| {
+                c.invoke_touch(
+                    "youtube.control",
+                    json!({ "action": "seek", "position_secs": secs.max(0) }),
+                );
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_next_video(move || {
+                c.invoke_touch("youtube.control", json!({ "action": "next" }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_previous_video(move || {
+                c.invoke_touch("youtube.control", json!({ "action": "previous" }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_toggle_autoplay(move || {
+                c.invoke_touch("youtube.control", json!({ "action": "toggle_autoplay" }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_play_up_next(move || {
+                c.invoke_touch("youtube.control", json!({ "action": "next" }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_cancel_autoplay(move || {
+                c.invoke_touch("youtube.control", json!({ "action": "cancel_autoplay" }));
             });
         }
         {

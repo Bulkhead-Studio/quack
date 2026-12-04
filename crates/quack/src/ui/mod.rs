@@ -821,6 +821,20 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_youtube_toggle_play(&self, f: impl Fn() + 'static);
     fn on_youtube_seek(&self, f: impl Fn(i32) + 'static);
     fn on_youtube_stop(&self, f: impl Fn() + 'static);
+    fn set_youtube_playback_ext(
+        &self,
+        position_secs: i32,
+        duration_secs: i32,
+        autoplay_next: Option<bool>,
+        eos_countdown: i32,
+    );
+    fn set_youtube_up_next(&self, videos: &[YouTubeVideoView]);
+    fn on_youtube_seek_to(&self, f: impl Fn(i32) + 'static);
+    fn on_youtube_next_video(&self, f: impl Fn() + 'static);
+    fn on_youtube_previous_video(&self, f: impl Fn() + 'static);
+    fn on_youtube_toggle_autoplay(&self, f: impl Fn() + 'static);
+    fn on_youtube_play_up_next(&self, f: impl Fn() + 'static);
+    fn on_youtube_cancel_autoplay(&self, f: impl Fn() + 'static);
     fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
     fn set_airplay_extended(
         &self,
@@ -1110,6 +1124,21 @@ where
     while model.stage_len() > count {
         model.stage_remove(model.stage_len() - 1);
     }
+}
+
+macro_rules! yt_video_rows {
+    ($m:ident, $videos:expr) => {
+        $videos
+            .iter()
+            .map(|v| $m::YouTubeVideoRow {
+                id: v.id.as_str().into(),
+                title: v.title.as_str().into(),
+                channel: v.channel.as_str().into(),
+                duration: v.duration.as_str().into(),
+                thumb: v.thumb.clone(),
+            })
+            .collect::<Vec<$m::YouTubeVideoRow>>()
+    };
 }
 
 macro_rules! impl_screen {
@@ -2795,16 +2824,7 @@ macro_rules! impl_screen {
                 videos: &[YouTubeVideoView],
                 category: &str,
             ) {
-                let rows: Vec<$m::YouTubeVideoRow> = videos
-                    .iter()
-                    .map(|v| $m::YouTubeVideoRow {
-                        id: v.id.as_str().into(),
-                        title: v.title.as_str().into(),
-                        channel: v.channel.as_str().into(),
-                        duration: v.duration.as_str().into(),
-                        thumb: v.thumb.clone(),
-                    })
-                    .collect();
+                let rows = yt_video_rows!($m, videos);
                 $m::CompanionWindow::set_youtube_videos(self, model!(rows));
                 $m::CompanionWindow::set_youtube_category(self, category.into());
             }
@@ -2830,6 +2850,24 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_youtube_progress(self, progress.clamp(0.0, 1.0));
                 $m::CompanionWindow::set_youtube_paused(self, paused);
             }
+            fn set_youtube_playback_ext(
+                &self,
+                position_secs: i32,
+                duration_secs: i32,
+                autoplay_next: Option<bool>,
+                eos_countdown: i32,
+            ) {
+                $m::CompanionWindow::set_youtube_position_secs(self, position_secs.max(0));
+                $m::CompanionWindow::set_youtube_duration_secs(self, duration_secs.max(0));
+                if let Some(ap) = autoplay_next {
+                    $m::CompanionWindow::set_youtube_autoplay_next(self, ap);
+                }
+                $m::CompanionWindow::set_youtube_eos_countdown(self, eos_countdown.max(0));
+            }
+            fn set_youtube_up_next(&self, videos: &[YouTubeVideoView]) {
+                let rows = yt_video_rows!($m, videos);
+                $m::CompanionWindow::set_youtube_up_next(self, model!(rows));
+            }
             fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_youtube_video_clicked(self, move |id| f(id.into()))
             }
@@ -2841,6 +2879,24 @@ macro_rules! impl_screen {
             }
             fn on_youtube_seek(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_youtube_seek(self, f)
+            }
+            fn on_youtube_seek_to(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_youtube_seek_to(self, f)
+            }
+            fn on_youtube_next_video(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_next_video(self, f)
+            }
+            fn on_youtube_previous_video(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_previous_video(self, f)
+            }
+            fn on_youtube_toggle_autoplay(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_toggle_autoplay(self, f)
+            }
+            fn on_youtube_play_up_next(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_play_up_next(self, f)
+            }
+            fn on_youtube_cancel_autoplay(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_cancel_autoplay(self, f)
             }
             fn on_youtube_stop(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_stop(self, f)

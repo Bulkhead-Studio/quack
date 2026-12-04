@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 #
 # Installs, upgrades or removes Project Quack (quack) on a ThinkSmart View running thinksmart-view-debian
 # (Debian 13 arm64 with Mesa freedreno as the package mesa-freedreno). Run as root from the unpacked
@@ -367,6 +368,42 @@ else
     note "Debian packages: all there"
 fi
 
+ensure_trixie_backports() {
+    if [ ! -f /etc/apt/sources.list.d/debian-backports.sources ]; then
+        if [ -n "$DRY" ]; then
+            printf '    + write /etc/apt/sources.list.d/debian-backports.sources (trixie-backports)\n'
+        else
+            cat > /etc/apt/sources.list.d/debian-backports.sources << 'EOF'
+Types: deb
+URIs: https://deb.debian.org/debian
+Suites: trixie-backports
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------- YouTube video player runtime (libmpv2 + quickjs + yt-dlp)
+if ! installed libmpv2 || ! installed quickjs || ! installed yt-dlp; then
+    say "YouTube video runtime (libmpv2, quickjs, yt-dlp)"
+    ensure_trixie_backports
+    if [ -n "$DRY" ]; then
+        printf '    + apt-get install --no-install-recommends libmpv2 quickjs yt-dlp/trixie-backports\n'
+    else
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        _vid_dry=$(apt-get install -s --no-install-recommends libmpv2 quickjs yt-dlp/trixie-backports)
+        if printf '%s\n' "$_vid_dry" | grep -qiE '^Remv .*mesa-freedreno|^(Inst|Remv).*mesa'; then
+            printf '%s\n' "$_vid_dry" | grep -iE '^(Inst|Remv)' >&2
+            die "video runtime apt install would remove or alter Mesa (aborting to protect mesa-freedreno)"
+        fi
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            libmpv2 quickjs yt-dlp/trixie-backports
+    fi
+else
+    note "YouTube video runtime (libmpv2, quickjs, yt-dlp) already installed"
+fi
+
 # A fresh configuration uses stock Alfred. Read the retained mode before changing any units.
 QUACK_MODE=no
 if [ "$CONFIG_MODE" = keep ]; then
@@ -445,6 +482,9 @@ if [ -f "$HERE/packaging/quack-companion-tailscale.sh" ]; then
     put "$HERE/packaging/quack-companion-tailscale.sh" "$PREFIX/quack-companion-tailscale.sh" 0755
 fi
 put "$HERE/opt/airplay/uxplay" "$PREFIX/airplay/uxplay" 0755
+if [ -x "$HERE/opt/quack-video-player" ]; then
+    put "$HERE/opt/quack-video-player" "$PREFIX/quack-video-player" 0755
+fi
 if [ "$WEB_AVAILABLE" = yes ]; then
     put "$HERE/opt/quack-web" "$PREFIX/quack-web" 0755
     run install -d -m 0755 "$PREFIX/web-gstreamer"
@@ -754,19 +794,7 @@ if [ -z "${CAMERA:-}" ]; then
 fi
 if [ "$CAMERA" = yes ]; then
     say "Front camera RTSP/WebRTC (MediaMTX $MEDIAMTX_VERSION + hardware shutter gate)"
-    if [ ! -f /etc/apt/sources.list.d/debian-backports.sources ]; then
-        if [ -n "$DRY" ]; then
-            printf '    + write /etc/apt/sources.list.d/debian-backports.sources (trixie-backports)\n'
-        else
-            cat > /etc/apt/sources.list.d/debian-backports.sources << 'EOF'
-Types: deb
-URIs: https://deb.debian.org/debian
-Suites: trixie-backports
-Components: main
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
-EOF
-        fi
-    fi
+    ensure_trixie_backports
     if ! installed libcamera0.7 || ! installed gstreamer1.0-libcamera || ! installed ffmpeg; then
         if [ -n "$DRY" ]; then
             printf '    + apt-get install --no-install-recommends libcamera0.7/trixie-backports libcamera-ipa/trixie-backports gstreamer1.0-libcamera/trixie-backports gstreamer1.0-tools v4l-utils ffmpeg\n'
@@ -970,8 +998,9 @@ EOF
 fi
 
 # ---------------------------------------------------------------- libraries check
-for b in quack airplay/uxplay; do
+for b in quack quack-video-player airplay/uxplay; do
     [ "$b" = airplay/uxplay ] && [ "$AIRPLAY" != yes ] && continue
+    [ "$b" = quack-video-player ] && [ ! -e "$PREFIX/$b" ] && [ ! -e "$HERE/opt/$b" ] && continue
     f=$PREFIX/$b
     [ -e "$f" ] || f=$HERE/opt/$b
     if ldd "$f" 2>/dev/null | grep -q 'not found'; then

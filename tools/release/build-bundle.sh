@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
+# SPDX-FileCopyrightText: 2026 Guy Dahan
 #
 # Builds the release bundle quack-<version>-arm64.tar.gz: the binaries cross-built for arm64 and
 # stripped, the character, the locales, the systemd units, the firewall and udev files, install.sh and the
@@ -17,6 +18,7 @@
 #   SPEAKER_BUNDLE=<dir>  verified prebuilt ARM64 worker bundle from packaging/speaker/build-bundle.sh
 #                         (required when cross-building from a non-ARM64 host)
 #   UXPLAY=<file>      UxPlay already built by tools/airplay/build-uxplay.sh (else it is built now)
+#   VIDEO_PLAYER=<file>  prebuilt arm64 quack-video-player (else built when libmpv-dev is present)
 #   SOUND_PACKS_DIR=<dir>  optional directory of prebuilt stock Sound Packs (<id>/pack.toml) to
 #                          stage into sound-packs/ inside the bundle (off by default)
 #   JOBS=<n>           cargo's jobs (default 6)
@@ -88,6 +90,25 @@ else
     install -m 0755 "$OUT/uxplay/uxplay" "$STAGE/opt/airplay/uxplay"
 fi
 file "$STAGE/opt/airplay/uxplay" | grep -q 'ARM aarch64' || { echo "uxplay: not an arm64 binary" >&2; exit 1; }
+
+echo "== video player (libmpv2)"
+if [ -n "${VIDEO_PLAYER:-}" ]; then
+    install -m 0755 "$VIDEO_PLAYER" "$STAGE/opt/quack-video-player"
+elif PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --exists mpv || pkg-config --exists mpv; then
+    CC_VIDEO=${CC:-aarch64-linux-gnu-gcc}
+    if ! command -v "$CC_VIDEO" >/dev/null 2>&1 && [ "$(uname -m)" = aarch64 ]; then
+        CC_VIDEO=cc
+    fi
+    "$CC_VIDEO" -O2 -Wall -Wextra -o "$OUT/quack-video-player.unstripped" \
+        tools/video/quack-video-player.c -lmpv -lgbm -lEGL -lGLESv2 -ldrm -lpthread -lm
+    $STRIP -o "$STAGE/opt/quack-video-player" "$OUT/quack-video-player.unstripped"
+    rm -f "$OUT/quack-video-player.unstripped"
+else
+    echo "no libmpv-dev for arm64 here: set VIDEO_PLAYER=<prebuilt quack-video-player>" >&2
+    exit 1
+fi
+file "$STAGE/opt/quack-video-player" | grep -q 'ARM aarch64' || { echo "quack-video-player: not an arm64 binary" >&2; exit 1; }
+cp tools/video/quack-video-player.c "$STAGE/source/"
 
 echo "== speaker worker"
 if [ -n "${SPEAKER_BUNDLE:-}" ]; then
@@ -173,6 +194,7 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
   opt/quack (the wake word): licenses/wakeword-THIRD_PARTY.md.
 - femtovg 0.27.0 (in opt/quack): MIT OR Apache-2.0, with source/femtovg-0.27.0-rotation.patch."
     echo "- opt/quack-web links the system's WPE WebKit (LGPL-2.1/BSD) dynamically; nothing of it is in the bundle."
+    echo "- opt/quack-video-player links the system's libmpv2 (LGPL-2.1+/GPL-2.0+), libgbm, libEGL, libGLESv2, and libdrm dynamically; nothing of them is in the bundle."
     echo
     echo "- opt/speaker contains the local speaker worker (GPL-3.0-or-later) with CAM++ and Sherpa (Apache-2.0),"
     echo "  and Pyannote segmentation and ONNX Runtime (MIT). See opt/speaker/SOURCES and opt/speaker/licenses/."

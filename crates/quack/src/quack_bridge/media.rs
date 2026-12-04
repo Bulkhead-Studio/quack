@@ -495,6 +495,21 @@ impl QuackUiDriver {
             self.controller.runtime.ctx.sounds.close();
             let _ = self.controller.runtime.ctx.youtube.stop();
             self.controller.stop_youtube_receiver();
+            self.controller.runtime.ctx.screensaver.stop();
+            screen.set_screensaver_active(false);
+            let current_page = screen.get_page();
+            let current_state = screen.get_state();
+            let blocked_page = matches!(
+                current_page.as_str(),
+                "setup" | "ha" | "settings" | "quack-settings" | "wake-words"
+            );
+            let voice_or_ringing = matches!(
+                current_state.as_str(),
+                "ringing" | "listening" | "thinking" | "speaking"
+            );
+            if !blocked_page && !voice_or_ringing {
+                screen.set_page("airplay");
+            }
         }
 
         let provider = self.controller.runtime.ctx.music.now_playing();
@@ -890,7 +905,149 @@ impl QuackUiDriver {
         #[cfg(not(target_os = "linux"))]
         let _ = phase;
     }
+}
 
+const MAX_YT_THUMBS: usize = 48;
+const YT_THUMB_TIMEOUT: Duration = Duration::from_secs(6);
+const YT_THUMB_MAX_BYTES: usize = 512 * 1024;
+const YT_THUMB_BOUNDS: (u32, u32) = (320, 180);
+
+pub(super) fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Clone)]
+pub(super) enum CachedThumbState {
+    Pending,
+    Ready(slint::SharedPixelBuffer<slint::Rgba8Pixel>),
+    Failed,
+}
+
+#[derive(Default)]
+pub(super) struct YouTubeThumbCache {
+    entries: HashMap<String, CachedThumbState>,
+    order: std::collections::VecDeque<String>,
+    rev: u64,
+}
+
+impl YouTubeThumbCache {
+    pub(super) fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub(super) fn contains(&self, video_id: &str) -> bool {
+        self.entries.contains_key(video_id)
+    }
+
+    pub(super) fn get_image(&self, video_id: &str) -> Image {
+        match self.entries.get(video_id) {
+            Some(CachedThumbState::Ready(buf)) => Image::from_rgba8(buf.clone()),
+            _ => Image::default(),
+        }
+    }
+
+    pub(super) fn mark_pending(&mut self, video_id: String) -> bool {
+        if self.entries.contains_key(&video_id) {
+            return false;
+        }
+        self.evict_if_full();
+        self.order.push_back(video_id.clone());
+        self.entries.insert(video_id, CachedThumbState::Pending);
+        true
+    }
+
+    pub(super) fn insert_state(&mut self, video_id: String, state: CachedThumbState) {
+        if let Some(pos) = self.order.iter().position(|id| id == &video_id) {
+            self.order.remove(pos);
+        } else {
+            self.evict_if_full();
+        }
+        self.order.push_back(video_id.clone());
+        self.entries.insert(video_id, state);
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.entries.len() >= MAX_YT_THUMBS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+async fn fetch_and_decode_yt_thumb(
+    youtube: &quack_agent::YouTubeService,
+    video_id: &str,
+) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    let bytes = youtube
+        .fetch_thumbnail_bytes(video_id, YT_THUMB_MAX_BYTES, YT_THUMB_TIMEOUT)
+        .await?;
+    tokio::task::spawn_blocking(move || {
+        let decoded = decode_image_bytes(&bytes, Some(YT_THUMB_BOUNDS))?;
+        Some(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            &decoded.pixels,
+            decoded.width,
+            decoded.height,
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn build_up_next_videos(
+    results: &[quack_agent::youtube::YouTubeVideo],
+    active_video_id: Option<&str>,
+) -> Vec<quack_agent::youtube::YouTubeVideo> {
+    let Some(active) = active_video_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if let Some(idx) = results.iter().position(|v| v.video_id == active) {
+        results[idx + 1..]
+            .iter()
+            .chain(results[..idx].iter())
+            .cloned()
+            .collect()
+    } else {
+        results
+            .iter()
+            .filter(|v| v.video_id != active)
+            .cloned()
+            .collect()
+    }
+}
+
+fn project_yt_rows(
+    videos: Vec<quack_agent::youtube::YouTubeVideo>,
+    cache: &YouTubeThumbCache,
+) -> Vec<YouTubeVideoView> {
+    videos
+        .into_iter()
+        .map(|v| {
+            let thumb = cache.get_image(&v.video_id);
+            YouTubeVideoView {
+                id: v.video_id,
+                title: v.title,
+                channel: v.channel,
+                duration: fmt_mmss(v.duration_secs),
+                thumb,
+            }
+        })
+        .collect()
+}
+
+impl QuackUiDriver {
     pub(super) fn sync_native_youtube_fast(&mut self, screen: &impl Screen) {
         use std::cell::RefCell;
 
@@ -899,7 +1056,12 @@ impl QuackUiDriver {
             video: Option<crate::youtube_player::UiYouTubeVideo>,
             control_rev: u64,
             seek_rev: u64,
-            last_browse_sig: Option<(String, Vec<String>)>,
+            thumbs: Arc<Mutex<YouTubeThumbCache>>,
+            last_browse_sig: Option<(String, Vec<String>, u64)>,
+            last_up_next_sig: Option<(Vec<String>, u64)>,
+            last_ext_sig: Option<(i32, i32, bool, i32)>,
+            last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
+            last_yt_playing: bool,
         }
 
         thread_local! {
@@ -909,7 +1071,9 @@ impl QuackUiDriver {
         let yt_player = self
             .controller
             .ensure_youtube_player(Some(self.player.clone()));
-        yt_player.set_duck(self.controller.is_voice_speaking());
+        yt_player.set_duck(
+            self.controller.is_voice_in_conversation() || self.controller.is_voice_speaking(),
+        );
 
         let youtube = &self.controller.runtime.ctx.youtube;
         if crate::youtube_player::take_stop_requested() {
@@ -921,8 +1085,22 @@ impl QuackUiDriver {
         let pb = youtube.playback_state();
         let seek_rev = youtube.seek_revision();
         let control_rev = youtube.control_revision();
+        let yt_playing = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
+        let results = youtube.last_results();
+        let category = youtube.browse_category();
+        let up_next = if yt_playing {
+            if !pb.up_next.is_empty() {
+                pb.up_next.clone()
+            } else {
+                build_up_next_videos(&results, pb.video_id.as_deref())
+            }
+        } else {
+            Vec::new()
+        };
 
-        let (frame, browse_changed) = NATIVE_YT_UI.with(|cell| {
+        let keep_last_frame_for_eos = yt_playing && pb.eos_countdown_secs.is_some();
+
+        let (frame, browse_rows, up_next_rows, ext_update, meta_changed, stopped_now) = NATIVE_YT_UI.with(|cell| {
             let mut st = cell.borrow_mut();
             if control_rev != st.control_rev {
                 st.control_rev = control_rev;
@@ -946,46 +1124,121 @@ impl QuackUiDriver {
                 .video
                 .get_or_insert_with(|| crate::youtube_player::UiYouTubeVideo::new(video_sock))
                 .poll_frame(
-                    crate::youtube_player::is_visible(),
-                    pb.status == YouTubeStatus::Paused,
+                    crate::youtube_player::is_visible() || keep_last_frame_for_eos,
+                    pb.status == YouTubeStatus::Paused || keep_last_frame_for_eos,
                 );
-            let results = youtube.last_results();
-            let category = youtube.browse_category();
-            let sig = (
+
+            let thumbs_arc = Arc::clone(&st.thumbs);
+            let mut to_fetch = Vec::new();
+            let thumb_rev = {
+                let mut cache = thumbs_arc.lock().unwrap();
+                for v in results.iter().chain(up_next.iter()) {
+                    if is_valid_youtube_video_id(&v.video_id)
+                        && !cache.contains(&v.video_id)
+                        && cache.mark_pending(v.video_id.clone())
+                    {
+                        to_fetch.push(v.video_id.clone());
+                    }
+                }
+                cache.rev()
+            };
+
+            for vid in to_fetch {
+                let yt_svc = Arc::clone(youtube);
+                let cache = Arc::clone(&thumbs_arc);
+                let dirty = self.controller.ui_dirty.clone();
+                self.controller.tokio_rt.spawn(async move {
+                    let state = match fetch_and_decode_yt_thumb(&yt_svc, &vid).await {
+                        Some(buf) => CachedThumbState::Ready(buf),
+                        None => CachedThumbState::Failed,
+                    };
+                    cache.lock().unwrap().insert_state(vid, state);
+                    dirty.mark();
+                });
+            }
+
+            let browse_sig = (
                 category.clone(),
                 results.iter().map(|v| v.video_id.clone()).collect::<Vec<_>>(),
+                thumb_rev,
             );
-            let changed = if st.last_browse_sig.as_ref() != Some(&sig) {
-                st.last_browse_sig = Some(sig);
-                Some((results, category))
+            let browse_rows = if st.last_browse_sig.as_ref() != Some(&browse_sig) {
+                st.last_browse_sig = Some(browse_sig);
+                let cache = thumbs_arc.lock().unwrap();
+                Some((project_yt_rows(results.clone(), &cache), category.clone()))
             } else {
                 None
             };
-            (frame, changed)
+
+            let up_next_sig = (
+                up_next.iter().map(|v| v.video_id.clone()).collect::<Vec<_>>(),
+                thumb_rev,
+            );
+            let up_next_rows = if st.last_up_next_sig.as_ref() != Some(&up_next_sig) {
+                st.last_up_next_sig = Some(up_next_sig);
+                let cache = thumbs_arc.lock().unwrap();
+                Some(project_yt_rows(up_next.clone(), &cache))
+            } else {
+                None
+            };
+
+            let pos_secs = pb.position_secs.min(i32::MAX as u64) as i32;
+            let dur_secs = pb.duration_secs.min(i32::MAX as u64) as i32;
+            let autoplay_next = pb.autoplay_next;
+            let eos_countdown = pb.eos_countdown_secs.map(i32::from).unwrap_or(0);
+            let ext_sig = (pos_secs, dur_secs, autoplay_next, eos_countdown);
+            let ext_update = if st.last_ext_sig != Some(ext_sig) {
+                st.last_ext_sig = Some(ext_sig);
+                Some(ext_sig)
+            } else {
+                None
+            };
+
+            let yt_paused = pb.status == YouTubeStatus::Paused;
+            let meta_sig = (
+                pb.video_id.clone(),
+                yt_paused,
+                pb.position_secs,
+                pb.duration_secs,
+            );
+            let meta_changed = yt_playing && st.last_meta_sig.as_ref() != Some(&meta_sig);
+            st.last_meta_sig = if yt_playing { Some(meta_sig) } else { None };
+
+            let stopped_now = !yt_playing && st.last_yt_playing;
+            st.last_yt_playing = yt_playing || frame.is_some();
+
+            (
+                frame,
+                browse_rows,
+                up_next_rows,
+                ext_update,
+                meta_changed,
+                stopped_now,
+            )
         });
 
-        if let Some((results, category)) = browse_changed {
-            let rows: Vec<YouTubeVideoView> = results
-                .into_iter()
-                .map(|v| YouTubeVideoView {
-                    id: v.video_id,
-                    title: v.title,
-                    channel: v.channel,
-                    duration: fmt_mmss(v.duration_secs),
-                    thumb: Image::default(),
-                })
-                .collect();
+        if let Some((rows, category)) = browse_rows {
             screen.set_youtube_browse(&rows, &category);
         }
+        if let Some(rows) = up_next_rows {
+            screen.set_youtube_up_next(&rows);
+        }
+        if let Some((pos_secs, dur_secs, autoplay_next, eos_countdown)) = ext_update {
+            screen.set_youtube_playback_ext(
+                pos_secs,
+                dur_secs,
+                Some(autoplay_next),
+                eos_countdown,
+            );
+        }
 
+        let yt_paused = pb.status == YouTubeStatus::Paused;
+        let yt_progress = if pb.duration_secs > 0 {
+            (pb.position_secs as f32 / pb.duration_secs as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if let Some((img, _, _)) = frame {
-            let yt_playing = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
-            let yt_paused = pb.status == YouTubeStatus::Paused;
-            let yt_progress = if pb.duration_secs > 0 {
-                (pb.position_secs as f32 / pb.duration_secs as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
             screen.set_youtube_playback(
                 yt_playing,
                 img,
@@ -995,6 +1248,28 @@ impl QuackUiDriver {
                 &fmt_mmss(pb.duration_secs),
                 yt_progress,
                 yt_paused,
+            );
+        } else if meta_changed {
+            screen.set_youtube_playback(
+                true,
+                Image::default(),
+                pb.title.as_deref().unwrap_or(""),
+                pb.channel.as_deref().unwrap_or(""),
+                &fmt_mmss(pb.position_secs),
+                &fmt_mmss(pb.duration_secs),
+                yt_progress,
+                yt_paused,
+            );
+        } else if stopped_now {
+            screen.set_youtube_playback(
+                false,
+                Image::default(),
+                "",
+                "",
+                "00:00",
+                "00:00",
+                0.0,
+                false,
             );
         }
     }
@@ -1060,7 +1335,7 @@ impl QuackUiDriver {
         let receiver_active = crate::ui::webview::youtube_active();
         if self.last_youtube_webview_active && !receiver_active && !just_launched {
             let state = youtube.playback_state();
-            if state.status != YouTubeStatus::Idle {
+            if state.status != YouTubeStatus::Idle && state.eos_countdown_secs.is_none() {
                 let _ = youtube.stop();
                 self.controller.stop_youtube_receiver();
                 self.last_youtube_stop_revision = youtube.stop_revision();
@@ -1654,5 +1929,88 @@ duration_ms = 1200
             driver.music_lyrics_rx.is_some(),
             "duration arrival must trigger a fresh LRCLIB lookup"
         );
+    }
+
+    #[test]
+    fn youtube_video_id_validation_rejects_ssrf_and_traversal() {
+        assert!(is_valid_youtube_video_id("dQw4w9WgXcQ"));
+        assert!(is_valid_youtube_video_id("a_b-C123456"));
+        assert!(!is_valid_youtube_video_id(""));
+        assert!(!is_valid_youtube_video_id("../x"));
+        assert!(!is_valid_youtube_video_id("../../etc/p"));
+        assert!(!is_valid_youtube_video_id("short"));
+        assert!(!is_valid_youtube_video_id("too_long_1234"));
+        assert!(!is_valid_youtube_video_id("abc/defghij"));
+        assert!(!is_valid_youtube_video_id("abc?defghij"));
+        assert!(!is_valid_youtube_video_id("abc defghij"));
+    }
+
+    #[test]
+    fn youtube_thumb_cache_evicts_oldest_at_48_entries() {
+        let mut cache = YouTubeThumbCache::default();
+        for i in 0..MAX_YT_THUMBS {
+            let id = format!("vid{:08}", i);
+            assert!(is_valid_youtube_video_id(&id));
+            assert!(cache.mark_pending(id.clone()));
+            cache.insert_state(
+                id,
+                CachedThumbState::Ready(slint::SharedPixelBuffer::new(4, 4)),
+            );
+        }
+        assert_eq!(cache.len(), MAX_YT_THUMBS);
+        assert!(cache.contains("vid00000000"));
+
+        // Touching vid00000000 promotes it so vid00000001 becomes oldest and is evicted.
+        cache.insert_state("vid00000000".into(), CachedThumbState::Failed);
+        assert!(cache.mark_pending("vid99999999".into()));
+        assert_eq!(cache.len(), MAX_YT_THUMBS);
+        assert!(cache.contains("vid00000000"));
+        assert!(!cache.contains("vid00000001"));
+        assert!(cache.contains("vid99999999"));
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn airplay_auto_opens_page_on_fresh_session_and_respects_blocked_pages() {
+        use crate::airplay::{Event, NowPlaying, apply};
+        use crate::ui::renderer::{Kind, prepare_fb};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        rt_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+
+        // 1. Fresh AirPlay audio session closes active screensaver and navigates to "airplay".
+        prepared.screen.set_screensaver_active(true);
+        prepared.screen.set_page("home".into());
+        let mut ap = NowPlaying::default();
+        ap.source = "Phone".into();
+        ap.playing = true;
+        apply(&mut ap, &Event::Title("Song".into()));
+        controller.set_airplay_music(Some(ap.clone()));
+        driver.project_music(&prepared.screen);
+        assert!(!prepared.screen.get_quack_screensaver_active());
+        assert_eq!(prepared.screen.get_page(), "airplay");
+
+        // 2. Navigating Back to "home" while AirPlay keeps playing does NOT re-open "airplay".
+        prepared.screen.set_page("home".into());
+        driver.project_music(&prepared.screen);
+        assert_eq!(prepared.screen.get_page(), "home");
+
+        // 3. Starting AirPlay while on a blocked page ("setup") or ringing does NOT hijack page.
+        controller.set_airplay_music(None);
+        driver.project_music(&prepared.screen);
+        prepared.screen.set_page("setup".into());
+        controller.set_airplay_music(Some(ap));
+        driver.project_music(&prepared.screen);
+        assert_eq!(prepared.screen.get_page(), "setup");
     }
 }

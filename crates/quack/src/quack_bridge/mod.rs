@@ -234,6 +234,7 @@ pub struct QuackApplianceController {
     airplay_music: Mutex<Option<crate::airplay::NowPlaying>>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
+    voice_in_conversation: AtomicBool,
     live_turns: Arc<Mutex<usize>>,
     voice_tool_pill: Arc<Mutex<Option<VoiceToolPillState>>>,
     camera: Option<CameraPrivacyMonitor>,
@@ -557,6 +558,7 @@ impl QuackApplianceController {
             wake_enroll: Arc::new(Mutex::new(None)),
             wake_toast: Arc::new(Mutex::new(None)),
             voice_speaking: Arc::new(AtomicBool::new(false)),
+            voice_in_conversation: AtomicBool::new(false),
             live_turns: Arc::new(Mutex::new(0)),
             voice_tool_pill: Arc::new(Mutex::new(None)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
@@ -1365,6 +1367,20 @@ impl QuackApplianceController {
             yt_player.stop();
         }
         crate::ui::webview::request_close_youtube();
+    }
+
+    pub fn set_voice_in_conversation(&self, active: bool) {
+        self.voice_in_conversation.store(active, Ordering::Release);
+    }
+
+    pub fn is_voice_in_conversation(&self) -> bool {
+        self.voice_in_conversation.load(Ordering::Acquire)
+    }
+
+    pub fn set_youtube_duck(&self, on: bool) {
+        if let Some(ref yt) = *self.youtube_player.lock().unwrap() {
+            yt.set_duck(on);
+        }
     }
 
     /// Update the active synced lyrics state projected onto the Music Lyrics 4-line window.
