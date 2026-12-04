@@ -583,7 +583,7 @@ async fn handle_http_conn(
     let method = payload["method"].as_str();
     let name = payload["params"]["name"].as_str().unwrap_or("");
     let id = &payload["id"];
-    let response = if let Some(tool) = loopback_tool
+    let response = if let Some(tool) = loopback_tool.as_ref()
         && parsed.qa_content_type
         && method == Some("tools/call")
         && name.starts_with("qa.")
@@ -598,6 +598,32 @@ async fn handle_http_conn(
             "structuredContent": value,
             "isError": error,
         }}))
+    } else if let Some(tool) = loopback_tool.as_ref()
+        && parsed.qa_content_type
+        && method == Some("tools/list")
+        && !id.is_null()
+    {
+        let mut resp = handle_payload(&runtime, principal, &payload).await;
+        if let Some(ref mut resp_val) = resp
+            && let Some(tools) = resp_val
+                .get_mut("result")
+                .and_then(|r| r.get_mut("tools"))
+                .and_then(Value::as_array_mut)
+            && let Ok(Value::Array(qa_tools)) = tool("qa.tools_list".to_string(), json!({})).await
+        {
+            let mut seen: std::collections::HashSet<String> = tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            for entry in qa_tools {
+                if let Some(tname) = entry.get("name").and_then(Value::as_str)
+                    && seen.insert(tname.to_string())
+                {
+                    tools.push(entry);
+                }
+            }
+        }
+        resp
     } else {
         handle_payload(&runtime, principal, &payload).await
     };
@@ -948,5 +974,142 @@ mod tests {
             .await
             .expect("oversized batch must return JSON-RPC error");
         assert_eq!(resp["error"]["code"], -32600);
+    }
+
+    #[tokio::test]
+    async fn loopback_qa_tools_list_exposed_only_when_loopback_tool_and_json_content_type() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let qa_tool: LoopbackTool = Arc::new(|name, _args| {
+            Box::pin(async move {
+                if name == "qa.tools_list" {
+                    Ok(json!([
+                        {
+                            "name": "qa.snapshot",
+                            "description": "QA snapshot",
+                            "inputSchema": { "type": "object", "properties": {} },
+                            "annotations": { "readOnlyHint": true }
+                        },
+                        {
+                            "name": "qa.snapshot",
+                            "description": "Duplicate entry must be deduped",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "device.status",
+                            "description": "Existing runtime tool must not be duplicated",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "qa.audit_layout",
+                            "description": "Layout audit",
+                            "inputSchema": { "type": "object", "properties": {} },
+                            "annotations": { "readOnlyHint": true }
+                        }
+                    ]))
+                } else {
+                    Err("unexpected".into())
+                }
+            })
+        });
+
+        // (a) Loopback + application/json + Some(loopback_tool) exposes qa.* tools deduplicated.
+        let (listener_qa, addr_qa) = bind_http("127.0.0.1:0").await.unwrap();
+        let rt_qa = rt.clone();
+        let handle_qa = tokio::spawn(async move {
+            let _ = serve_http_with_loopback_tool(
+                rt_qa,
+                CallerPrincipal::ExternalMcp,
+                listener_qa,
+                vec![],
+                Some(qa_tool),
+            )
+            .await;
+        });
+
+        let list_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let ok_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{list_body}",
+            addr_qa.port(),
+            list_body.len()
+        );
+        let ok_resp = send_raw_http_request(addr_qa, &ok_req).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
+        let ok_body = ok_resp.split_once("\r\n\r\n").unwrap().1;
+        let ok_json: Value = serde_json::from_str(ok_body).unwrap();
+        let names: Vec<&str> = ok_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"qa.snapshot"), "missing qa.snapshot: {names:?}");
+        assert!(names.contains(&"qa.audit_layout"), "missing qa.audit_layout: {names:?}");
+        assert_eq!(
+            names.iter().filter(|&&n| n == "qa.snapshot").count(),
+            1,
+            "duplicate qa.snapshot must be deduplicated"
+        );
+        assert_eq!(
+            names.iter().filter(|&&n| n == "device.status").count(),
+            1,
+            "existing runtime tool must not be duplicated"
+        );
+
+        // Non-application/json Content-Type must NOT expose qa.* tools.
+        let non_json_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{list_body}",
+            addr_qa.port(),
+            list_body.len()
+        );
+        let non_json_resp = send_raw_http_request(addr_qa, &non_json_req).await;
+        assert!(non_json_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{non_json_resp}");
+        let non_json_body = non_json_resp.split_once("\r\n\r\n").unwrap().1;
+        let non_json_val: Value = serde_json::from_str(non_json_body).unwrap();
+        let non_json_names: Vec<&str> = non_json_val["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !non_json_names.iter().any(|n| n.starts_with("qa.")),
+            "non-JSON content-type must never expose qa.* tools: {non_json_names:?}"
+        );
+        handle_qa.abort();
+
+        // (b) Negative control: loopback_tool = None must NOT expose qa.* tools.
+        let (listener_none, addr_none) = bind_http("127.0.0.1:0").await.unwrap();
+        let handle_none = tokio::spawn(async move {
+            let _ = serve_http_with_loopback_tool(
+                rt,
+                CallerPrincipal::ExternalMcp,
+                listener_none,
+                vec![],
+                None,
+            )
+            .await;
+        });
+        let none_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{list_body}",
+            addr_none.port(),
+            list_body.len()
+        );
+        let none_resp = send_raw_http_request(addr_none, &none_req).await;
+        assert!(none_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{none_resp}");
+        let none_body = none_resp.split_once("\r\n\r\n").unwrap().1;
+        let none_json: Value = serde_json::from_str(none_body).unwrap();
+        let none_names: Vec<&str> = none_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !none_names.iter().any(|n| n.starts_with("qa.")),
+            "loopback_tool=None must never expose qa.* tools: {none_names:?}"
+        );
+        handle_none.abort();
     }
 }

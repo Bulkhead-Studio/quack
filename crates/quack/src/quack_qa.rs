@@ -105,19 +105,35 @@ pub fn collect_ui_tree<C>(component: &C) -> (Value, HashMap<String, [f32; 4]>)
 where
     C: i_slint_backend_testing::ElementRoot + ComponentHandle,
 {
+    collect_ui_tree_with_options(component, 4096, false)
+}
+
+/// Collect a Slint element tree with explicit element cap and optional decorative container inclusion.
+pub fn collect_ui_tree_with_options<C>(
+    component: &C,
+    max_elements: usize,
+    include_decorative: bool,
+) -> (Value, HashMap<String, [f32; 4]>)
+where
+    C: i_slint_backend_testing::ElementRoot + ComponentHandle,
+{
     let window = component.window();
     let (vw, vh) = logical_viewport(window);
     let all = i_slint_backend_testing::ElementQuery::from_root(component)
         .match_descendants()
         .find_all();
+    let total_nodes = all.len();
+    let cap = max_elements.max(1);
 
     let mut elements = Vec::new();
     let mut refs = HashMap::new();
     let mut seen = HashSet::new();
     let mut warnings = Vec::new();
+    let mut flick_rects: Vec<[f32; 4]> = Vec::new();
+    let mut truncated = false;
     let mut next_ref = 1usize;
 
-    for elem in all {
+    for (paint_idx, elem) in all.into_iter().enumerate() {
         if !elem.is_valid() {
             continue;
         }
@@ -146,32 +162,65 @@ where
             .unwrap_or_default();
 
         let is_touch = type_name == "TouchArea" || type_name == "Flickable";
+        let is_clickable_role = matches!(
+            role.as_str(),
+            "Button" | "Switch" | "Slider" | "Checkbox" | "CheckBox" | "Spinbox" | "Tab" | "ListItem"
+        );
+        let interactive = is_touch || is_clickable_role;
         let has_semantics = !label.is_empty()
             || !value.is_empty()
             || (!role.is_empty() && role != "None")
-            || is_touch;
-        // Skip purely decorative unnamed layout containers to keep snapshots compact and fast.
-        if !has_semantics && (type_name == "Rectangle" || type_name == "Empty" || id.ends_with("::root")) {
+            || interactive;
+        // Skip purely decorative unnamed layout containers unless requested.
+        if !include_decorative
+            && !has_semantics
+            && (type_name == "Rectangle" || type_name == "Empty" || id.ends_with("::root"))
+        {
             continue;
         }
-        if elements.len() >= 600 {
-            break;
+
+        if type_name == "Flickable" {
+            flick_rects.push([pos.x, pos.y, sz.width, sz.height]);
         }
+
+        let in_scroll_list = type_name != "Flickable"
+            && flick_rects.iter().any(|[fx, fy, fw, fh]| {
+                (pos.x >= *fx - 2.0 && pos.x + sz.width <= *fx + *fw + 2.0)
+                    || (pos.y >= *fy - 2.0 && pos.y + sz.height <= *fy + *fh + 2.0)
+            });
 
         let cx = pos.x + sz.width * 0.5;
         let cy = pos.y + sz.height * 0.5;
-        let on_screen = pos.x + sz.width > 1.0 && pos.x < vw - 1.0 && pos.y + sz.height > 1.0 && pos.y < vh - 1.0;
+        let on_screen = pos.x + sz.width > 1.0
+            && pos.x < vw - 1.0
+            && pos.y + sz.height > 1.0
+            && pos.y < vh - 1.0;
+        let extends_outside = pos.x < -2.0
+            || pos.y < -2.0
+            || pos.x + sz.width > vw + 2.0
+            || pos.y + sz.height > vh + 2.0;
+
         if !on_screen {
-            if is_touch && (!label.is_empty() || !id.is_empty()) {
-                // Scrollable lists legitimately keep off-screen children; only note partially clipped controls.
-                if pos.x > -sz.width && pos.x < vw && pos.y > -sz.height && pos.y < vh {
-                    warnings.push(format!(
-                        "partially clipped interactive element {} '{}' at [{:.0},{:.0},{:.0},{:.0}] outside {}×{}",
-                        id, label, pos.x, pos.y, sz.width, sz.height, vw as u32, vh as u32
-                    ));
-                }
+            // Scrollable lists legitimately keep off-screen children; warn only on partially clipped visible elements.
+            if !in_scroll_list
+                && pos.x > -sz.width
+                && pos.x < vw
+                && pos.y > -sz.height
+                && pos.y < vh
+            {
+                warnings.push(format!(
+                    "partially clipped {} {} '{}' at [{:.0},{:.0},{:.0},{:.0}] outside {}×{}",
+                    type_name, id, label, pos.x, pos.y, sz.width, sz.height, vw as u32, vh as u32
+                ));
             }
             continue;
+        }
+
+        if extends_outside && !in_scroll_list {
+            warnings.push(format!(
+                "overflowing {} {} '{}' at [{:.0},{:.0},{:.0},{:.0}] outside {}×{}",
+                type_name, id, label, pos.x, pos.y, sz.width, sz.height, vw as u32, vh as u32
+            ));
         }
 
         let handle = format!("@e{next_ref}");
@@ -189,6 +238,10 @@ where
         if !seen.insert(dedupe_key) {
             continue;
         }
+        if elements.len() >= cap {
+            truncated = true;
+            break;
+        }
         next_ref += 1;
         let rect = [pos.x, pos.y, sz.width, sz.height];
         refs.insert(handle.clone(), rect);
@@ -197,8 +250,14 @@ where
             "ref": handle,
             "bounds": [round1(pos.x), round1(pos.y), round1(sz.width), round1(sz.height)],
             "center": [round1(cx), round1(cy)],
+            "z_index": paint_idx,
+            "opacity": round2(opacity),
+            "interactive": interactive,
         });
         if let Some(obj) = item.as_object_mut() {
+            if in_scroll_list {
+                obj.insert("in_scroll_list".into(), json!(true));
+            }
             if !id.is_empty() {
                 obj.insert("id".into(), json!(id));
             }
@@ -227,6 +286,8 @@ where
     let summary = json!({
         "viewport": [vw as u32, vh as u32],
         "count": elements.len(),
+        "total_nodes": total_nodes,
+        "truncated": truncated,
         "elements": elements,
         "warnings": warnings,
     });
@@ -235,6 +296,920 @@ where
 
 fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+/// MCP tool descriptors for `qa.*` loopback QA tools (`tools/list` discovery).
+pub fn qa_tool_descriptors() -> Value {
+    let ro = json!({ "readOnlyHint": true });
+    let empty_obj = || json!({ "type": "object", "properties": {} });
+    let tool = |name: &str, description: &str, input_schema: Value, read_only: bool| -> Value {
+        let mut v = json!({
+            "name": name,
+            "description": description,
+            "inputSchema": input_schema,
+        });
+        if read_only {
+            v["annotations"] = ro.clone();
+        }
+        v
+    };
+
+    json!([
+        tool(
+            "qa.lease",
+            "Acquire, renew, check, or release a silent 0 dB QA lease.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["acquire", "renew", "release", "status"] },
+                    "audible": { "type": "boolean" },
+                    "ttl_secs": { "type": "integer" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.snapshot",
+            "Read the current full QA state snapshot (page, state, orientation, audio tap, media, presence, weather).",
+            empty_obj(),
+            true,
+        ),
+        tool(
+            "qa.ui_tree",
+            "Collect the visible Slint UI element tree with @eN refs, bounds, z_index, opacity, interactive flags, and clipping warnings.",
+            empty_obj(),
+            true,
+        ),
+        tool(
+            "qa.audit_layout",
+            "Run deterministic layout oracle checks (overflow, overlap, small touch targets, empty artwork, static scrubbers, raw text leaks, black screen).",
+            empty_obj(),
+            true,
+        ),
+        tool(
+            "qa.act",
+            "Execute a frame-paced touch/drag/swipe/long-press/key gesture by ref, id, label, or coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["tap", "double_tap", "long_press", "swipe", "drag", "key"] },
+                    "ref": { "type": "string" },
+                    "id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "key": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
+                    "dispatch": { "type": "string", "enum": ["slint", "evdev", "auto"] },
+                    "duration_ms": { "type": "integer" },
+                    "hold_ms": { "type": "integer" },
+                    "settle_ms": { "type": "integer" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.touch",
+            "Inject immediate synchronous Slint pointer touch points.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "points": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "number" } }
+                    }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.wait_for",
+            "Wait until snapshot fields match expected scalar values or predicate operators ($ne, $gte, $lte, $contains, $in) and optional settled state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "page": { "type": "string" },
+                    "state": { "type": "string" },
+                    "settled": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }),
+            true,
+        ),
+        tool(
+            "qa.screenshot",
+            "Capture a PNG screenshot and pixel health stats (optional touch annotation, file save, base64).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "annotate": { "type": "boolean" },
+                    "include_base64": { "type": "boolean" }
+                }
+            }),
+            true,
+        ),
+        tool(
+            "qa.record",
+            "Start or stop a thumbnail filmstrip recording.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "stop"] },
+                    "fps": { "type": "integer" },
+                    "max_frames": { "type": "integer" },
+                    "save_dir": { "type": "string" },
+                    "include_base64": { "type": "boolean" },
+                    "include_frames_base64": { "type": "boolean" },
+                    "thumb_width": { "type": "integer" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.record_av",
+            "Start or stop a synchronized native-resolution video frames + AudioTap WAV + millisecond timeline recording.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "stop"] },
+                    "fps": { "type": "integer" },
+                    "max_frames": { "type": "integer" },
+                    "native_res": { "type": "boolean" },
+                    "clear_tap": { "type": "boolean" },
+                    "clear_timeline": { "type": "boolean" },
+                    "save_dir": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.audio_tap",
+            "Inspect, clear, or save the 0 dB MixBus AudioTap ring buffer as a WAV file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "clear", "save_wav"] },
+                    "path": { "type": "string" },
+                    "max_frames": { "type": "integer" },
+                    "include_base64": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.timeline",
+            "Read or clear the millisecond-resolution QA event timeline.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "clear"] }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.speak_audio",
+            "Stream a PCM16 WAV through optional acoustic room/noise simulation and real wake-word detection into Core.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "wav_path": { "type": "string" },
+                    "wav_base64": { "type": "string" },
+                    "wake_word": { "type": "boolean" },
+                    "wake_model": { "type": "string" },
+                    "room_noise": { "type": "string", "enum": ["none", "kitchen", "airplay"] },
+                    "snr_db": { "type": "number" },
+                    "room_rt60_ms": { "type": "integer" },
+                    "mode": { "type": "string", "enum": ["live", "barge_in"] },
+                    "trailing_silence_ms": { "type": "integer" },
+                    "wait_idle_ms": { "type": "integer" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.play_external_media",
+            "Start, inspect, or stop silent loopback AirPlay audio/video or YouTube media on AudioRail::Media.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["airplay_audio", "airplay_video", "youtube", "stop", "status"] },
+                    "title": { "type": "string" },
+                    "artist": { "type": "string" },
+                    "album": { "type": "string" },
+                    "open_fullscreen": { "type": "boolean" },
+                    "duration_ms": { "type": "integer" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.voice",
+            "Drive scripted step-by-step voice states (start, thinking, speaking, finish).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "step": { "type": "string", "enum": ["start", "thinking", "speaking", "finish"] }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.voice_turn",
+            "Run a deterministic scripted voice turn with optional tool call and barge-in stop.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "utterance": { "type": "string" },
+                    "reply": { "type": "string" },
+                    "speech_ms": { "type": "integer" },
+                    "end_conversation": { "type": "boolean" },
+                    "barge_in_stop": { "type": "boolean" },
+                    "clear_tap": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.presence",
+            "Inject, reset, or inspect presence sensor state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["inject", "reset", "status"] },
+                    "zone": { "type": "string" },
+                    "lux": { "type": "number" },
+                    "distance_m": { "type": "number" },
+                    "ringing": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.events",
+            "Inspect, reset, or simulate ambient event bus transitions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "reset_daily", "simulate_presence", "engage", "dismiss"] },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "distance_m": { "type": "number" },
+                    "local_hour": { "type": "integer" },
+                    "local_minute": { "type": "integer" },
+                    "local_date": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.weather",
+            "Seed or inspect deterministic weather snapshot state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["seed", "status"] },
+                    "condition": { "type": "string" },
+                    "is_day": { "type": "boolean" },
+                    "location": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.mic",
+            "Override microphone mute banner and optional date string for QA.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "muted": { "type": "boolean" },
+                    "line": { "type": "string" },
+                    "date": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.music_sim",
+            "Start, update, or stop simulated music playback with artwork and synced lyrics.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "update", "stop"] },
+                    "title": { "type": "string" },
+                    "artist": { "type": "string" },
+                    "album": { "type": "string" },
+                    "position_ms": { "type": "integer" },
+                    "paused": { "type": "boolean" },
+                    "lyrics_open": { "type": "boolean" },
+                    "lyrics_empty": { "type": "boolean" },
+                    "remote_controls": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.youtube_sim",
+            "Start or stop simulated YouTube receiver active state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "stop"] }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.mirror",
+            "Connect, update video-state, or disconnect simulated AirPlay mirror.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["connect", "video-state", "disconnect"] },
+                    "socket_path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "state": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.cameras_seed",
+            "Seed simulated camera descriptors into the camera catalog.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cameras": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "name": { "type": "string" },
+                                "rtsp_url": { "type": "string" },
+                                "hls_url": { "type": "string" },
+                                "snapshot_url": { "type": "string" },
+                                "room": { "type": "string" },
+                                "source_badge": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.stage_fixture",
+            "Toggle simulated household person presence fixture.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "home": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "qa.open_control",
+            "Open the top control shade via Slint callback.",
+            empty_obj(),
+            false,
+        ),
+        tool(
+            "qa.frame_cpu",
+            "Start or stop Linux KMS GPU frame-CPU profiling.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "stop"] }
+                }
+            }),
+            false,
+        ),
+    ])
+}
+
+#[derive(Clone)]
+struct AuditElem<'a> {
+    ref_id: &'a str,
+    id: &'a str,
+    type_name: &'a str,
+    role: &'a str,
+    label: &'a str,
+    value: &'a str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    interactive: bool,
+    in_scroll_list: bool,
+    is_text: bool,
+    is_image: bool,
+    is_qr: bool,
+    is_artwork: bool,
+}
+
+fn contains_ctrl_token(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if &bytes[i..i + 4] == b"ctrl" && bytes[i + 4].is_ascii_digit() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_forbidden_text(text: &str) -> Option<&'static str> {
+    if text.contains("{\"") {
+        return Some("raw JSON fragment ({\"...)");
+    }
+    if text.contains("482-910") {
+        return Some("placeholder code 482-910");
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("take 1") || lower.contains("take-1") {
+        return Some("raw take identifier");
+    }
+    if lower.contains("<speech") || lower.contains("</speech") {
+        return Some("leaked <speech> token");
+    }
+    if contains_ctrl_token(&lower) {
+        return Some("leaked ctrl<N> token");
+    }
+    None
+}
+
+/// Deterministically audit a UI tree, QA snapshot, and optional screenshot against 7 layout & content invariants.
+pub fn audit_layout(
+    tree: &Value,
+    snapshot: &Value,
+    screenshot: Option<&SharedPixelBuffer<Rgba8Pixel>>,
+) -> Value {
+    let vw = tree["viewport"][0]
+        .as_f64()
+        .or_else(|| snapshot["viewport_width"].as_f64())
+        .unwrap_or(1280.0) as f32;
+    let vh = tree["viewport"][1]
+        .as_f64()
+        .or_else(|| snapshot["viewport_height"].as_f64())
+        .unwrap_or(800.0) as f32;
+
+    let page = snapshot["page"]
+        .as_str()
+        .or_else(|| tree["page"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let orientation = if snapshot["portrait"].as_bool() == Some(true) || vh > vw {
+        "portrait"
+    } else {
+        "landscape"
+    };
+    let language = snapshot["spoken_languages"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .or_else(|| snapshot["language"].as_str())
+        .unwrap_or("en")
+        .to_string();
+
+    let mut findings: Vec<Value> = Vec::new();
+    let mut blockers = 0usize;
+    let mut majors = 0usize;
+    let mut warnings = 0usize;
+
+    let mut push_finding = |severity: &str, code: &str, message: String, extra: Value| {
+        match severity {
+            "blocker" => blockers += 1,
+            "major" => majors += 1,
+            _ => warnings += 1,
+        }
+        let mut entry = json!({
+            "severity": severity,
+            "code": code,
+            "message": message,
+        });
+        if let (Some(dst), Some(src)) = (entry.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        findings.push(entry);
+    };
+
+    let raw_elements = tree["elements"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut flick_rects: Vec<[f32; 4]> = Vec::new();
+    for el in raw_elements {
+        if el["type"].as_str() == Some("Flickable")
+            && el["opacity"].as_f64().unwrap_or(1.0) > 0.05
+            && let Some(b) = el["bounds"].as_array()
+            && b.len() == 4
+            && let (Some(x), Some(y), Some(w), Some(h)) =
+                (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
+        {
+            flick_rects.push([x as f32, y as f32, w as f32, h as f32]);
+        }
+    }
+
+    let mut parsed: Vec<AuditElem<'_>> = Vec::with_capacity(raw_elements.len());
+    for el in raw_elements {
+        if el["opacity"].as_f64().unwrap_or(1.0) <= 0.05 {
+            continue;
+        }
+        let Some(b) = el["bounds"].as_array() else { continue };
+        if b.len() != 4 {
+            continue;
+        }
+        let (Some(x), Some(y), Some(w), Some(h)) =
+            (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
+        else {
+            continue;
+        };
+        let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let ref_id = el["ref"].as_str().unwrap_or("");
+        let id = el["id"].as_str().unwrap_or("");
+        let type_name = el["type"].as_str().unwrap_or("");
+        let role = el["role"].as_str().unwrap_or("");
+        let label = el["label"].as_str().unwrap_or("");
+        let value = el["value"].as_str().unwrap_or("");
+
+        let interactive = el["interactive"].as_bool().unwrap_or_else(|| {
+            type_name == "TouchArea"
+                || type_name == "Flickable"
+                || matches!(
+                    role,
+                    "Button"
+                        | "Switch"
+                        | "Slider"
+                        | "Checkbox"
+                        | "CheckBox"
+                        | "Spinbox"
+                        | "Tab"
+                        | "ListItem"
+                )
+        });
+        let id_lower = id.to_ascii_lowercase();
+        let label_lower = label.to_ascii_lowercase();
+        let is_qr = id_lower.contains("qr") || label_lower.contains("qr");
+        let is_text = type_name == "Text" || role == "Text";
+        let is_image = type_name == "Image" || role == "Image";
+        let is_artwork = is_image
+            || is_qr
+            || (!interactive
+                && !is_text
+                && (id_lower.contains("thumb")
+                    || id_lower.contains("cover")
+                    || id_lower.contains("artwork")
+                    || id_lower.contains("album-art")
+                    || id_lower.contains("album_art")));
+        let in_scroll_list = el["in_scroll_list"].as_bool() == Some(true)
+            || el["scrollable"].as_bool() == Some(true)
+            || (type_name != "Flickable"
+                && flick_rects.iter().any(|[fx, fy, fw, fh]| {
+                    (x >= *fx - 2.0 && x + w <= *fx + *fw + 2.0)
+                        || (y >= *fy - 2.0 && y + h <= *fy + *fh + 2.0)
+                }));
+
+        parsed.push(AuditElem {
+            ref_id,
+            id,
+            type_name,
+            role,
+            label,
+            value,
+            x,
+            y,
+            w,
+            h,
+            interactive,
+            in_scroll_list,
+            is_text,
+            is_image,
+            is_qr,
+            is_artwork,
+        });
+    }
+
+    // 1. viewport_overflow
+    for el in &parsed {
+        let completely_offscreen =
+            el.x + el.w <= 1.0 || el.x >= vw - 1.0 || el.y + el.h <= 1.0 || el.y >= vh - 1.0;
+        if el.in_scroll_list && completely_offscreen {
+            continue;
+        }
+        // Intentional full-bleed background/Ken Burns zoom (e.g. Photo Screensaver 1.12x pan)
+        // completely covers all four viewport edges without clipping text, QR, or controls.
+        let full_bleed_cover = !el.interactive
+            && !el.is_text
+            && !el.is_qr
+            && el.x <= 0.5
+            && el.y <= 0.5
+            && el.x + el.w >= vw - 0.5
+            && el.y + el.h >= vh - 0.5;
+        if full_bleed_cover {
+            continue;
+        }
+        if el.x < -2.0 || el.y < -2.0 || el.x + el.w > vw + 2.0 || el.y + el.h > vh + 2.0 {
+            let critical = el.is_text || el.is_image || el.is_qr || el.interactive;
+            let sev = if critical { "blocker" } else { "major" };
+            push_finding(
+                sev,
+                "viewport_overflow",
+                format!(
+                    "{} '{}' ({}) overflows {}×{} viewport at [{:.1}, {:.1}, {:.1}, {:.1}]",
+                    el.type_name, el.id, el.ref_id, vw as u32, vh as u32, el.x, el.y, el.w, el.h
+                ),
+                json!({
+                    "ref": el.ref_id,
+                    "id": el.id,
+                    "bounds": [el.x, el.y, el.w, el.h],
+                }),
+            );
+        }
+    }
+
+    // 2. sibling_overlap
+    for i in 0..parsed.len() {
+        let a = &parsed[i];
+        if !(a.is_text || a.is_image || a.is_qr) {
+            continue;
+        }
+        for b in &parsed[i + 1..] {
+            let eligible = (a.is_text && b.is_text)
+                || (a.is_text && (b.is_image || b.is_qr))
+                || ((a.is_image || a.is_qr) && b.is_text);
+            if !eligible {
+                continue;
+            }
+            let ix0 = a.x.max(b.x);
+            let iy0 = a.y.max(b.y);
+            let ix1 = (a.x + a.w).min(b.x + b.w);
+            let iy1 = (a.y + a.h).min(b.y + b.h);
+            let iw = ix1 - ix0;
+            let ih = iy1 - iy0;
+            if iw < 6.0 || ih < 6.0 {
+                continue;
+            }
+            let inter_area = iw * ih;
+            let min_area = (a.w * a.h).min(b.w * b.h).max(1.0);
+            let ratio = inter_area / min_area;
+            if ratio <= 0.18 {
+                continue;
+            }
+            if ratio >= 0.90 {
+                if a.is_text && b.is_text {
+                    if a.label == b.label && a.value == b.value {
+                        continue;
+                    }
+                } else if !a.is_qr && !b.is_qr {
+                    // Text overlaid inside a full-bleed Image/artwork container is valid parent/child containment.
+                    continue;
+                }
+            }
+            let sev = if a.is_qr || b.is_qr || (a.is_text && b.is_text && ratio > 0.40) {
+                "blocker"
+            } else {
+                "major"
+            };
+            push_finding(
+                sev,
+                "sibling_overlap",
+                format!(
+                    "{} ({}) overlaps {} ({}) by {:.0}% ({:.0}×{:.0}px)",
+                    if a.id.is_empty() { a.type_name } else { a.id },
+                    a.ref_id,
+                    if b.id.is_empty() { b.type_name } else { b.id },
+                    b.ref_id,
+                    ratio * 100.0,
+                    iw,
+                    ih
+                ),
+                json!({
+                    "refs": [a.ref_id, b.ref_id],
+                    "ids": [a.id, b.id],
+                    "overlap_ratio": (ratio * 1000.0).round() / 1000.0,
+                }),
+            );
+        }
+    }
+
+    // 3. small_touch_target
+    for el in &parsed {
+        if !el.interactive {
+            continue;
+        }
+        let wide_slider_exempt = el.w >= 120.0 && el.h >= 24.0;
+        if (el.w < 40.0 || el.h < 40.0) && !wide_slider_exempt {
+            push_finding(
+                "major",
+                "small_touch_target",
+                format!(
+                    "interactive {} '{}' ({}) is {:.1}×{:.1} (< 40×40)",
+                    el.type_name, el.id, el.ref_id, el.w, el.h
+                ),
+                json!({
+                    "ref": el.ref_id,
+                    "id": el.id,
+                    "bounds": [el.x, el.y, el.w, el.h],
+                }),
+            );
+        }
+    }
+
+    // 4. empty_artwork_placeholder
+    if let Some(buf) = screenshot {
+        let img_w = buf.width();
+        let img_h = buf.height();
+        if img_w > 0 && img_h > 0 {
+            let sx = img_w as f32 / vw.max(1.0);
+            let sy = img_h as f32 / vh.max(1.0);
+            let pixels = buf.as_slice();
+            for el in &parsed {
+                if !el.is_artwork || el.w < 48.0 || el.h < 48.0 {
+                    continue;
+                }
+                let px0 = (el.x * sx).floor().clamp(0.0, img_w as f32) as u32;
+                let py0 = (el.y * sy).floor().clamp(0.0, img_h as f32) as u32;
+                let px1 = ((el.x + el.w) * sx).ceil().clamp(0.0, img_w as f32) as u32;
+                let py1 = ((el.y + el.h) * sy).ceil().clamp(0.0, img_h as f32) as u32;
+                if px1 <= px0 + 3 || py1 <= py0 + 3 {
+                    continue;
+                }
+                let mut count = 0.0f64;
+                let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+                let (mut sr2, mut sg2, mut sb2) = (0.0f64, 0.0f64, 0.0f64);
+                for py in py0..py1 {
+                    let row_off = (py * img_w) as usize;
+                    for px in px0..px1 {
+                        let p = pixels[row_off + px as usize];
+                        let (r, g, b) = (p.r as f64, p.g as f64, p.b as f64);
+                        sr += r;
+                        sg += g;
+                        sb += b;
+                        sr2 += r * r;
+                        sg2 += g * g;
+                        sb2 += b * b;
+                        count += 1.0;
+                    }
+                }
+                if count > 0.0 {
+                    let var = |sum: f64, sum2: f64| -> f64 {
+                        let mean = sum / count;
+                        (sum2 / count - mean * mean).max(0.0).sqrt()
+                    };
+                    let max_stddev = var(sr, sr2).max(var(sg, sg2)).max(var(sb, sb2));
+                    if max_stddev < 1.5 {
+                        push_finding(
+                            "blocker",
+                            "empty_artwork_placeholder",
+                            format!(
+                                "artwork/image {} '{}' ({}) has uniform flat fill (stddev={:.2} < 1.5)",
+                                el.type_name, el.id, el.ref_id, max_stddev
+                            ),
+                            json!({
+                                "ref": el.ref_id,
+                                "id": el.id,
+                                "max_stddev": (max_stddev * 100.0).round() / 100.0,
+                                "bounds": [el.x, el.y, el.w, el.h],
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. non_interactive_scrubber
+    let page_lower = page.to_ascii_lowercase();
+    if matches!(page_lower.as_str(), "youtube" | "music" | "airplay") {
+        for el in &parsed {
+            if el.w < 120.0 {
+                continue;
+            }
+            let id_lower = el.id.to_ascii_lowercase();
+            let label_lower = el.label.to_ascii_lowercase();
+            let role_lower = el.role.to_ascii_lowercase();
+            let is_scrubber = [id_lower.as_str(), label_lower.as_str(), role_lower.as_str()]
+                .into_iter()
+                .any(|s| {
+                    s.contains("scrub")
+                        || s.contains("seek")
+                        || s.contains("progress")
+                        || s.contains("slider")
+                });
+            if !is_scrubber {
+                continue;
+            }
+            let has_interactive = parsed.iter().any(|other| {
+                other.interactive
+                    && el.x.max(other.x) < (el.x + el.w).min(other.x + other.w)
+                    && el.y.max(other.y) < (el.y + el.h).min(other.y + other.h)
+            });
+            if !has_interactive {
+                push_finding(
+                    "blocker",
+                    "non_interactive_scrubber",
+                    format!(
+                        "media scrubber '{}' ({}) on '{}' has no overlapping interactive control",
+                        el.id, el.ref_id, page
+                    ),
+                    json!({
+                        "ref": el.ref_id,
+                        "id": el.id,
+                        "bounds": [el.x, el.y, el.w, el.h],
+                    }),
+                );
+            }
+        }
+    }
+
+    // 6. forbidden_or_raw_text
+    for el in &parsed {
+        for (field, txt) in [("label", el.label), ("value", el.value)] {
+            if !txt.is_empty()
+                && let Some(reason) = find_forbidden_text(txt)
+            {
+                push_finding(
+                    "blocker",
+                    "forbidden_or_raw_text",
+                    format!("element {} ({}) {field} contains {reason}", el.id, el.ref_id),
+                    json!({
+                        "ref": el.ref_id,
+                        "id": el.id,
+                        "field": field,
+                    }),
+                );
+            }
+        }
+    }
+    for key in ["voice_answer", "sounds_title", "sounds_subtitle"] {
+        if let Some(txt) = snapshot[key].as_str()
+            && !txt.is_empty()
+            && let Some(reason) = find_forbidden_text(txt)
+        {
+            push_finding(
+                "blocker",
+                "forbidden_or_raw_text",
+                format!("snapshot.{key} contains {reason}"),
+                json!({ "field": key }),
+            );
+        }
+    }
+
+    // 7. near_black_screen
+    if let Some(buf) = screenshot {
+        let sleep_idle = matches!(page_lower.as_str(), "clock" | "home")
+            && (snapshot["focus_mode"].as_str() == Some("sleep")
+                || snapshot["night"].as_bool() == Some(true));
+        let screen_off = snapshot["screen_off"].as_bool() == Some(true);
+        if !sleep_idle && !screen_off {
+            let pixels = buf.as_slice();
+            let total = pixels.len().max(1);
+            let lit = pixels
+                .iter()
+                .filter(|px| px.r.max(px.g).max(px.b) > 20)
+                .count();
+            let non_black_ratio = lit as f64 / total as f64;
+            if non_black_ratio < 0.005 {
+                push_finding(
+                    "blocker",
+                    "near_black_screen",
+                    format!(
+                        "non_black_ratio={non_black_ratio:.4} < 0.005 on active page '{page}'"
+                    ),
+                    json!({
+                        "non_black_ratio": (non_black_ratio * 10000.0).round() / 10000.0,
+                    }),
+                );
+            }
+        }
+    }
+
+    json!({
+        "ok": true,
+        "pass": blockers == 0 && majors == 0,
+        "viewport": [vw as u32, vh as u32],
+        "orientation": orientation,
+        "page": page,
+        "language": language,
+        "summary": {
+            "blockers": blockers,
+            "majors": majors,
+            "warnings": warnings,
+        },
+        "findings": findings,
+    })
 }
 
 // ---- Non-blocking frame-paced Slint gesture state machine -----------------------------------
@@ -253,10 +1228,13 @@ pub struct PacedGesture {
     pub end: [f32; 2],
     pub action: String,
     pub reply: Option<oneshot::Sender<Result<Value, String>>>,
+    pub last_step: Option<std::time::Instant>,
+    pub step_interval: Duration,
 }
 
 impl PacedGesture {
     /// Build a realistic 20 ms tick-paced gesture (`tap`, `double_tap`, `long_press`, `swipe`, `drag`).
+    /// On validation error, returns `(error, reply)` so the caller never drops the response channel.
     pub fn build(
         action: &str,
         points: &[[f32; 2]],
@@ -266,8 +1244,10 @@ impl PacedGesture {
         max_w: f32,
         max_h: f32,
         reply: oneshot::Sender<Result<Value, String>>,
-    ) -> Result<Self, String> {
-        validate_points(points, max_w, max_h)?;
+    ) -> Result<Self, (String, oneshot::Sender<Result<Value, String>>)> {
+        if let Err(err) = validate_points(points, max_w, max_h) {
+            return Err((err, reply));
+        }
         let start = points[0];
         let end = *points.last().unwrap();
         let mut ops = VecDeque::new();
@@ -301,7 +1281,8 @@ impl PacedGesture {
                 ops.push_back(GestureOp::Release(start));
             }
             "swipe" | "drag" => {
-                let interpolated = interpolate_path(points, (duration_ms.max(120) / 20).clamp(6, 60) as usize);
+                let interpolated =
+                    interpolate_path(points, (duration_ms.max(120) / 20).clamp(6, 60) as usize);
                 ops.push_back(GestureOp::Move(interpolated[0]));
                 ops.push_back(GestureOp::Press(interpolated[0]));
                 for pt in &interpolated[1..] {
@@ -313,7 +1294,7 @@ impl PacedGesture {
                 }
                 ops.push_back(GestureOp::Release(*interpolated.last().unwrap()));
             }
-            other => return Err(format!("unsupported gesture action '{other}'")),
+            other => return Err((format!("unsupported gesture action '{other}'"), reply)),
         }
 
         for _ in 0..settle_ticks {
@@ -326,33 +1307,64 @@ impl PacedGesture {
             end,
             action: action.to_string(),
             reply: Some(reply),
+            last_step: None,
+            step_interval: Duration::from_millis(20),
         })
     }
 
-    /// Execute one non-blocking 20 ms tick step; returns `true` when finished.
-    pub fn step(&mut self, window: &slint::Window) -> bool {
+    /// True if enough time has elapsed since the previous step (or no step has run yet).
+    pub fn step_due(&self) -> bool {
+        self.last_step
+            .is_none_or(|t| t.elapsed() >= self.step_interval)
+    }
+
+    /// Execute one non-blocking 20 ms tick step if `step_interval` has elapsed; returns `true` when finished.
+    pub fn step_if_due(&mut self, window: &slint::Window) -> bool {
+        self.step_if_due_with(|op| Self::dispatch_op(window, op))
+    }
+
+    pub(crate) fn step_if_due_with(&mut self, mut dispatch: impl FnMut(&GestureOp)) -> bool {
+        if !self.step_due() {
+            return false;
+        }
+        self.last_step = Some(std::time::Instant::now());
+        self.step_with(&mut dispatch)
+    }
+
+    fn dispatch_op(window: &slint::Window, op: &GestureOp) {
         let button = PointerEventButton::Left;
-        match self.ops.pop_front() {
-            Some(GestureOp::Move([x, y])) => {
+        match *op {
+            GestureOp::Move([x, y]) => {
                 window.dispatch_event(WindowEvent::PointerMoved {
                     position: LogicalPosition::new(x, y),
                 });
             }
-            Some(GestureOp::Press([x, y])) => {
+            GestureOp::Press([x, y]) => {
                 let position = LogicalPosition::new(x, y);
                 window.dispatch_event(WindowEvent::PointerMoved { position });
                 window.dispatch_event(WindowEvent::PointerPressed { position, button });
             }
-            Some(GestureOp::Release([x, y])) => {
+            GestureOp::Release([x, y]) => {
                 window.dispatch_event(WindowEvent::PointerReleased {
                     position: LogicalPosition::new(x, y),
                     button,
                 });
             }
-            Some(GestureOp::Wait) => {}
+            GestureOp::Wait => {}
+        }
+    }
+
+    fn step_with(&mut self, mut dispatch: impl FnMut(&GestureOp)) -> bool {
+        match self.ops.pop_front() {
+            Some(op) => dispatch(&op),
             None => return true,
         }
         self.ops.is_empty()
+    }
+
+    /// Execute one non-blocking 20 ms tick step; returns `true` when finished.
+    pub fn step(&mut self, window: &slint::Window) -> bool {
+        self.step_with(|op| Self::dispatch_op(window, op))
     }
 }
 
@@ -986,6 +1998,275 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte 0x{b:02x}")),
+        }
+    };
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == clean.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("invalid base64 padding".into());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err("invalid base64 padding".into());
+            }
+            let c = val(chunk[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+/// Save native-resolution recorded frames as `frames/frame_XXXX.png` + `frames_manifest.json` off the UI thread.
+pub fn encode_av_frames(frames: &[RecordedFrame], save_dir: &Path) -> Result<Value, String> {
+    if frames.is_empty() {
+        return Err("no frames recorded".into());
+    }
+    std::fs::create_dir_all(save_dir).map_err(|e| format!("{}: {e}", save_dir.display()))?;
+    let frames_dir = save_dir.join("frames");
+    std::fs::create_dir_all(&frames_dir).map_err(|e| format!("{}: {e}", frames_dir.display()))?;
+
+    let mut manifest = Vec::with_capacity(frames.len());
+    let mut black_frames = 0usize;
+    let mut max_tick_ms = 0.0f64;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let fw = frame.buffer.width();
+        let fh = frame.buffer.height();
+        let bytes = frame.buffer.as_bytes();
+        let lit = bytes
+            .chunks_exact(4)
+            .filter(|px| px[0].max(px[1]).max(px[2]) > 20)
+            .count();
+        if lit * 500 < (fw as usize * fh as usize).max(1) {
+            black_frames += 1;
+        }
+        max_tick_ms = max_tick_ms.max(frame.ui_tick_ms);
+
+        let fname = format!("frame_{idx:04}.png");
+        let fpath = frames_dir.join(&fname);
+        let png = encode_rgba_png(bytes, fw, fh)?;
+        std::fs::write(&fpath, &png).map_err(|e| format!("{}: {e}", fpath.display()))?;
+
+        manifest.push(json!({
+            "index": idx,
+            "file": format!("frames/{fname}"),
+            "elapsed_ms": frame.elapsed_ms,
+            "width": fw,
+            "height": fh,
+            "page": frame.page,
+            "state": frame.state,
+            "rms_dbfs": frame.rms_dbfs,
+            "ui_tick_ms": (frame.ui_tick_ms * 100.0).round() / 100.0,
+        }));
+    }
+
+    let manifest_path = save_dir.join("frames_manifest.json");
+    let manifest_bytes =
+        serde_json::to_vec_pretty(&manifest).map_err(|e| format!("manifest json: {e}"))?;
+    std::fs::write(&manifest_path, manifest_bytes)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+
+    Ok(json!({
+        "frames_manifest": manifest_path.display().to_string(),
+        "frame_count": frames.len(),
+        "duration_ms": frames.last().map_or(0, |f| f.elapsed_ms),
+        "black_frames": black_frames,
+        "max_ui_tick_ms": (max_tick_ms * 100.0).round() / 100.0,
+    }))
+}
+
+/// Parse a 16-bit integer PCM RIFF/WAVE payload into 16 kHz mono `i16` samples.
+pub fn parse_pcm16_wav_to_16k_mono(bytes: &[u8]) -> Result<Vec<i16>, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("expected RIFF/WAVE PCM16 audio".into());
+    }
+    let mut pos = 12usize;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| "WAV chunk length overflow".to_string())?;
+        if payload_end > bytes.len() {
+            return Err("truncated WAV chunk".into());
+        }
+        let chunk = &bytes[payload_start..payload_end];
+        if chunk_id == b"fmt " {
+            if chunk.len() < 16 {
+                return Err("truncated WAV fmt chunk".into());
+            }
+            let format_tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if format_tag != 1 {
+                return Err(format!("unsupported WAV format tag {format_tag} (only PCM16 supported)"));
+            }
+            let ch = u16::from_le_bytes([chunk[2], chunk[3]]);
+            let sr = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let bps = u16::from_le_bytes([chunk[14], chunk[15]]);
+            if ch == 0 || ch > 8 {
+                return Err(format!("unsupported WAV channel count {ch}"));
+            }
+            if !(8_000..=192_000).contains(&sr) {
+                return Err(format!("unsupported WAV sample rate {sr}"));
+            }
+            if bps != 16 {
+                return Err(format!("unsupported WAV bit depth {bps} (only 16-bit PCM supported)"));
+            }
+            channels = Some(ch);
+            sample_rate = Some(sr);
+            bits_per_sample = Some(bps);
+        } else if chunk_id == b"data" {
+            data_slice = Some(chunk);
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        pos = payload_start
+            .checked_add(padded)
+            .ok_or_else(|| "WAV offset overflow".to_string())?;
+    }
+
+    let ch = channels.ok_or_else(|| "missing WAV fmt chunk".to_string())? as usize;
+    let sr = sample_rate.ok_or_else(|| "missing WAV sample rate".to_string())?;
+    let _bps = bits_per_sample.ok_or_else(|| "missing WAV bit depth".to_string())?;
+    let data = data_slice.ok_or_else(|| "missing WAV data chunk".to_string())?;
+    if data.len() < ch * 2 {
+        return Err("empty WAV data chunk".into());
+    }
+
+    let frame_bytes = ch * 2;
+    let mono: Vec<i16> = data
+        .chunks_exact(frame_bytes)
+        .map(|frame| {
+            let mut acc = 0i32;
+            for c in 0..ch {
+                acc += i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]) as i32;
+            }
+            (acc / ch as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+        })
+        .collect();
+
+    if sr == audio::CAPTURE_RATE {
+        return Ok(mono);
+    }
+    if mono.len() < 2 {
+        return Ok(mono);
+    }
+    let out_len = ((mono.len() as u64 * audio::CAPTURE_RATE as u64) / sr as u64).max(1) as usize;
+    let mut resampled = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = (i as f64) * (sr as f64) / (audio::CAPTURE_RATE as f64);
+        let idx = (src_pos.floor() as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = src_pos - (idx as f64);
+        let s = (mono[idx] as f64) * (1.0 - frac) + (mono[next] as f64) * frac;
+        resampled.push(s.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+    }
+    Ok(resampled)
+}
+
+/// Mix optional deterministic kitchen/airplay acoustic interference and process through `VirtualAcousticRoom`.
+pub fn apply_qa_room_and_noise(
+    speech_16k: &[i16],
+    room_noise: &str,
+    snr_db: f32,
+    room_rt60_ms: Option<u32>,
+) -> Vec<i16> {
+    let mut profile = audio::VirtualRoomProfile::thinksmart_75pct();
+    if let Some(rt60) = room_rt60_ms {
+        profile.rt60_ms = rt60.min(2000);
+    }
+    if room_noise == "none" && room_rt60_ms.is_none() {
+        // Preserve clean near-end speech levels while still traversing VirtualAcousticRoom.
+        profile.noise_dbfs = -120.0;
+    }
+
+    let active_rms = {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for &s in speech_16k {
+            if s.abs() > 100 {
+                sum += (s as f64) * (s as f64);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            (sum / count as f64).sqrt() as f32
+        } else {
+            2_500.0
+        }
+    };
+    let snr = snr_db.clamp(-10.0, 40.0);
+    let target_noise_rms = active_rms * 10f32.powf(-snr / 20.0);
+
+    let mut near_end = speech_16k.to_vec();
+    let mut far_end = Vec::new();
+    match room_noise {
+        "kitchen" => {
+            let kitchen = wakeword::synthetic_kitchen_negative_pcm();
+            let k_rms = {
+                let sum: f64 = kitchen.iter().map(|&s| (s as f64) * (s as f64)).sum();
+                (sum / kitchen.len().max(1) as f64).sqrt().max(1.0) as f32
+            };
+            let gain = target_noise_rms / k_rms;
+            for (i, dst) in near_end.iter_mut().enumerate() {
+                let n = kitchen[i % kitchen.len()] as f32 * gain;
+                *dst = (*dst as f32 + n).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            }
+        }
+        "airplay" => {
+            far_end.reserve(near_end.len());
+            let amp = (target_noise_rms * 1.414).clamp(64.0, 16_000.0);
+            for i in 0..near_end.len() {
+                let t = i as f32 / audio::CAPTURE_RATE as f32;
+                let s = 0.6 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                    + 0.4 * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+                far_end.push((s * amp).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+            }
+        }
+        _ => {}
+    }
+
+    let mut room = audio::VirtualAcousticRoom::new(profile);
+    room.process_frame(&far_end, &near_end)
 }
 
 // ---- Scripted voice session & synthetic speech PCM24k ---------------------------------------
@@ -1654,5 +2935,436 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fan.attributes["preset_mode"], "breeze");
+    }
+
+    #[test]
+    fn qa_tool_descriptors_are_complete_and_gemini_safe() {
+        let list = qa_tool_descriptors();
+        let arr = list.as_array().expect("qa_tool_descriptors returns array");
+        let names: HashSet<&str> = arr.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "qa.lease",
+            "qa.snapshot",
+            "qa.ui_tree",
+            "qa.audit_layout",
+            "qa.act",
+            "qa.touch",
+            "qa.wait_for",
+            "qa.screenshot",
+            "qa.record",
+            "qa.record_av",
+            "qa.audio_tap",
+            "qa.timeline",
+            "qa.speak_audio",
+            "qa.play_external_media",
+            "qa.voice",
+            "qa.voice_turn",
+            "qa.presence",
+            "qa.events",
+            "qa.weather",
+            "qa.mic",
+            "qa.music_sim",
+            "qa.youtube_sim",
+            "qa.mirror",
+            "qa.cameras_seed",
+            "qa.stage_fixture",
+            "qa.open_control",
+            "qa.frame_cpu",
+        ] {
+            assert!(names.contains(expected), "missing descriptor for {expected}");
+        }
+        for item in arr {
+            let name = item["name"].as_str().unwrap();
+            assert!(!item["description"].as_str().unwrap_or("").is_empty());
+            quack_agent::mcp_server::assert_gemini_safe_schema(&item["inputSchema"], name, true)
+                .unwrap_or_else(|e| panic!("Gemini schema error for {name}: {e}"));
+        }
+    }
+
+    fn non_black_buf(w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
+        let mut buf = SharedPixelBuffer::new(w, h);
+        for (y, row) in buf.make_mut_slice().chunks_exact_mut(w as usize).enumerate() {
+            for (x, px) in row.iter_mut().enumerate() {
+                *px = Rgba8Pixel {
+                    r: (30 + (x as u32 * 180 / w.max(1))) as u8,
+                    g: (40 + (y as u32 * 160 / h.max(1))) as u8,
+                    b: 90,
+                    a: 255,
+                };
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn audit_layout_catches_all_defects_and_passes_clean_layout() {
+        let snap_portrait = json!({
+            "page": "settings",
+            "portrait": true,
+            "focus_mode": "off",
+            "screen_off": false,
+            "spoken_languages": ["en"],
+        });
+
+        // (a) Portrait QR overflow (x=360, w=872 on 800x1280)
+        let qr_overflow_tree = json!({
+            "viewport": [800, 1280],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "companion-qr-image",
+                    "type": "Image",
+                    "bounds": [360.0, 200.0, 872.0, 280.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_a = audit_layout(&qr_overflow_tree, &snap_portrait, Some(&non_black_buf(800, 1280)));
+        assert_eq!(report_a["pass"], false);
+        assert!(
+            report_a["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "viewport_overflow" && f["severity"] == "blocker"),
+            "expected blocker viewport_overflow: {report_a}"
+        );
+
+        // (b) Static YouTube scrubber with zero interactive overlap
+        let yt_snap = json!({
+            "page": "youtube",
+            "portrait": false,
+            "focus_mode": "off",
+            "screen_off": false,
+        });
+        let yt_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "youtube-progress-bar",
+                    "type": "Rectangle",
+                    "label": "Playback progress",
+                    "bounds": [120.0, 700.0, 1040.0, 24.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_b = audit_layout(&yt_tree, &yt_snap, Some(&non_black_buf(1280, 800)));
+        assert_eq!(report_b["pass"], false);
+        assert!(
+            report_b["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "non_interactive_scrubber" && f["severity"] == "blocker"),
+            "expected blocker non_interactive_scrubber: {report_b}"
+        );
+
+        // (c) Flat uniform Image::default() thumbnail box on a real SharedPixelBuffer
+        let mut flat_thumb_buf = non_black_buf(1280, 800);
+        {
+            let w = flat_thumb_buf.width() as usize;
+            let px = flat_thumb_buf.make_mut_slice();
+            for y in 100..260 {
+                for x in 100..260 {
+                    px[y * w + x] = Rgba8Pixel { r: 24, g: 28, b: 34, a: 255 };
+                }
+            }
+        }
+        let thumb_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "sound-pack-thumb",
+                    "type": "Image",
+                    "bounds": [100.0, 100.0, 160.0, 160.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_c = audit_layout(&thumb_tree, &json!({ "page": "sounds-library" }), Some(&flat_thumb_buf));
+        assert_eq!(report_c["pass"], false);
+        assert!(
+            report_c["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "empty_artwork_placeholder" && f["severity"] == "blocker"),
+            "expected blocker empty_artwork_placeholder: {report_c}"
+        );
+        // A TouchArea whose id happens to contain substring "art" (e.g. "restart-touch")
+        // over a flat tonal button surface must NOT be misclassified as empty artwork.
+        let restart_btn_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "QuackSettingsPage::restart-touch",
+                    "type": "TouchArea",
+                    "bounds": [100.0, 100.0, 160.0, 160.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                }
+            ]
+        });
+        let report_restart =
+            audit_layout(&restart_btn_tree, &json!({ "page": "quack-settings" }), Some(&flat_thumb_buf));
+        assert_eq!(
+            report_restart["pass"], true,
+            "restart-touch must not trigger empty_artwork_placeholder via 'art' substring: {report_restart}"
+        );
+
+        // (d) Overlapping text siblings
+        let overlap_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "title-a",
+                    "type": "Text",
+                    "label": "Kitchen Light",
+                    "bounds": [100.0, 100.0, 200.0, 40.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e2",
+                    "id": "title-b",
+                    "type": "Text",
+                    "label": "Living Room",
+                    "bounds": [130.0, 108.0, 200.0, 40.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_d = audit_layout(&overlap_tree, &json!({ "page": "home-app" }), None);
+        assert_eq!(report_d["pass"], false);
+        assert!(
+            report_d["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "sibling_overlap" && f["severity"] == "blocker"),
+            "expected blocker sibling_overlap: {report_d}"
+        );
+
+        // (e) Raw JSON / <speech> leak
+        let leak_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "voice-answer",
+                    "type": "Text",
+                    "label": "<speech>{\"ok\":true}</speech>",
+                    "bounds": [100.0, 100.0, 400.0, 40.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_e = audit_layout(&leak_tree, &json!({ "page": "home", "voice_answer": "ctrl42" }), None);
+        assert_eq!(report_e["pass"], false);
+        assert!(
+            report_e["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["code"] == "forbidden_or_raw_text" && f["severity"] == "blocker")
+                .count()
+                >= 2,
+            "expected forbidden_or_raw_text findings: {report_e}"
+        );
+
+        // (f) Clean valid layout passes
+        let clean_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "album-cover",
+                    "type": "Image",
+                    "bounds": [64.0, 120.0, 260.0, 260.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e2",
+                    "id": "track-title",
+                    "type": "Text",
+                    "label": "Golden Hour",
+                    "bounds": [360.0, 140.0, 500.0, 48.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e3",
+                    "id": "music-scrubber-touch",
+                    "type": "TouchArea",
+                    "label": "Playback scrubber",
+                    "bounds": [360.0, 620.0, 760.0, 44.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e4",
+                    "id": "QuackSettingsPage::restart-touch",
+                    "type": "TouchArea",
+                    "label": "Restart Quack",
+                    "bounds": [64.0, 620.0, 220.0, 48.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                }
+            ]
+        });
+        let clean_snap = json!({
+            "page": "music",
+            "portrait": false,
+            "focus_mode": "off",
+            "screen_off": false,
+            "spoken_languages": ["en"],
+        });
+        let report_clean = audit_layout(&clean_tree, &clean_snap, Some(&non_black_buf(1280, 800)));
+        assert_eq!(report_clean["pass"], true, "expected clean pass: {report_clean}");
+        assert_eq!(report_clean["summary"]["blockers"], 0);
+        assert_eq!(report_clean["summary"]["majors"], 0);
+
+        // (g) Intentional full-bleed Ken Burns photo zoom on 800x1280 portrait passes cleanly,
+        // while a partially clipped bottom music bar on 1280x800 still fails viewport_overflow.
+        let ken_burns_tree = json!({
+            "viewport": [800, 1280],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "PhotoScreensaver::img-a",
+                    "type": "Image",
+                    "bounds": [-48.2, -79.2, 896.0, 1433.6],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_kb = audit_layout(
+            &ken_burns_tree,
+            &json!({ "page": "photos", "portrait": true }),
+            Some(&non_black_buf(800, 1280)),
+        );
+        assert_eq!(report_kb["pass"], true, "full-bleed Ken Burns zoom must not false-flag: {report_kb}");
+        assert_eq!(report_kb["summary"]["blockers"], 0);
+        assert_eq!(report_kb["summary"]["majors"], 0);
+
+        let clipped_bar_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "CompanionWindow::music-bar",
+                    "type": "Rectangle",
+                    "bounds": [448.0, 726.0, 760.0, 88.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e2",
+                    "id": "MusicBar::play-touch",
+                    "type": "TouchArea",
+                    "bounds": [1080.0, 734.0, 72.0, 72.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                }
+            ]
+        });
+        let report_bar = audit_layout(
+            &clipped_bar_tree,
+            &json!({ "page": "music", "portrait": false }),
+            Some(&non_black_buf(1280, 800)),
+        );
+        assert_eq!(report_bar["pass"], false, "partially clipped bottom MusicBar must still fail: {report_bar}");
+        assert!(
+            report_bar["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "viewport_overflow" && f["severity"] == "blocker"),
+            "expected blocker viewport_overflow on MusicBar::play-touch: {report_bar}"
+        );
+    }
+
+    #[test]
+    fn paced_gesture_paces_at_20ms_and_returns_reply_on_error() {
+        let (tx_bad, mut rx_bad) = oneshot::channel();
+        let err = PacedGesture::build("bogus_action", &[[100.0, 100.0]], 200, 500, 100, 1280.0, 800.0, tx_bad);
+        let Err((msg, reply_back)) = err else {
+            panic!("invalid action must fail");
+        };
+        assert!(msg.contains("unsupported gesture action"));
+        reply_back.send(Err(msg.clone())).unwrap();
+        assert_eq!(rx_bad.try_recv().unwrap().unwrap_err(), msg);
+
+        let (tx_oob, mut rx_oob) = oneshot::channel();
+        let err_oob = PacedGesture::build("tap", &[[5000.0, 100.0]], 200, 500, 100, 1280.0, 800.0, tx_oob);
+        let Err((msg_oob, reply_oob)) = err_oob else {
+            panic!("out-of-bounds point must fail");
+        };
+        reply_oob.send(Err(msg_oob.clone())).unwrap();
+        assert_eq!(rx_oob.try_recv().unwrap().unwrap_err(), msg_oob);
+
+        let (tx_ok, _rx_ok) = oneshot::channel();
+        let mut g = PacedGesture::build("tap", &[[100.0, 100.0]], 200, 500, 20, 1280.0, 800.0, tx_ok)
+            .ok()
+            .unwrap();
+        let mut dispatched = Vec::new();
+        assert!(g.step_due());
+        assert!(!g.step_if_due_with(|op| dispatched.push(op.clone())));
+        assert_eq!(dispatched.len(), 1);
+        assert!(matches!(dispatched[0], GestureOp::Move([x, y]) if (x - 100.0).abs() < 0.1 && (y - 100.0).abs() < 0.1));
+        assert!(!g.step_due(), "second immediate call inside 20 ms must be deferred");
+        assert!(!g.step_if_due_with(|op| dispatched.push(op.clone())), "must not advance step before 20 ms");
+        assert_eq!(dispatched.len(), 1, "off-cadence call must not dispatch a second op");
+        std::thread::sleep(Duration::from_millis(22));
+        assert!(g.step_due(), "step must become due after 20 ms");
+        assert!(!g.step_if_due_with(|op| dispatched.push(op.clone())));
+        assert_eq!(dispatched.len(), 2);
+        assert!(matches!(dispatched[1], GestureOp::Press(_)));
+    }
+
+    #[test]
+    fn base64_decode_and_wav_16k_mono_roundtrip() {
+        for raw in [b"".as_slice(), b"f", b"fo", b"foo", b"quack-audio-qa"] {
+            let enc = base64_encode(raw);
+            assert_eq!(base64_decode(&enc).unwrap(), raw);
+        }
+        assert!(base64_decode("abc").is_err());
+
+        // Synthesize a 48 kHz stereo PCM16 WAV (20 ms = 960 stereo frames) and parse to 16 kHz mono.
+        let sr = 48_000u32;
+        let frames = 960usize;
+        let data_len = (frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let s = (i as i16).wrapping_mul(12);
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let pcm16k = parse_pcm16_wav_to_16k_mono(&wav).unwrap();
+        assert_eq!(pcm16k.len(), 320);
     }
 }

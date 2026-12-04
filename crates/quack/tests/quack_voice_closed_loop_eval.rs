@@ -39,10 +39,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use audio::{
-    Aec3, AudioEvent, CAPTURE_RATE, CaptureFrame, Clip, Downmixer48To16, FRAME_MS, FRAME_SAMPLES,
-    Level, OUTPUT_RATE, Player, SourceId, StreamFormat, VirtualAcousticRoom, VirtualRoomProfile,
-    erle_db, synth_speech_band_16k,
+    Aec3, AudioEvent, AudioRail, CAPTURE_RATE, CaptureFrame, Clip, Downmixer48To16, FRAME_MS,
+    FRAME_SAMPLES, Level, OUTPUT_RATE, Player, SourceId, StreamFormat, VirtualAcousticRoom,
+    VirtualRoomProfile, erle_db, synth_speech_band_16k,
 };
+use quack::airplay::{AIRPLAY_PCM, Music as AirplayMusic};
 use quack::config::Config;
 use quack::core::{Core, CoreConfig, CoreEvent, Deps, MicControl, MicMode, UiCommand, UiEvent};
 use quack::quack_bridge::{QuackApplianceController, QuackUiDriver};
@@ -54,10 +55,12 @@ use quack::volume::{Curve, Output, Volume};
 use quack_agent::state::{HomeAdapter, MockHomeAdapter, SoundPackEntry};
 use quack_agent::tools::QuackRuntimeConfig;
 use quack_agent::voice::{
-    DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE, VoiceConnectOptions, VoiceEvent,
-    VoiceSession, VoiceSessionConfig, VoiceVadConfig, connect_voice_session,
-    sanitize_output_transcript_delta, sanitize_transcript_text, voice_tool_definitions,
+    ConnectedVoiceSession, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_LIVE_VOICE,
+    VoiceConnectOptions, VoiceEvent, VoiceSession, VoiceSessionConfig, VoiceVadConfig,
+    connect_voice_session, sanitize_output_transcript_delta, sanitize_transcript_text,
+    voice_tool_definitions,
 };
+use quack_agent::voice_facade::resolve_voice_facade_call;
 use quack_agent::{FixtureWebSearchProvider, WebSearchSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -273,6 +276,284 @@ fn write_wav_pcm16_mono(path: &Path, samples: &[i16], sample_rate: u32) -> Resul
     writer
         .finalize()
         .map_err(|e| format!("finalize wav {}: {e}", path.display()))
+}
+
+fn write_stereo_wav_16k(path: &Path, left: &[i16], right: &[i16]) -> Result<(), String> {
+    if left.len() != right.len() {
+        return Err(format!(
+            "stereo channel length mismatch for {}: left={} right={}",
+            path.display(),
+            left.len(),
+            right.len()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    let mut writer = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: CAPTURE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .map_err(|e| format!("create stereo wav {}: {e}", path.display()))?;
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        writer
+            .write_sample(l)
+            .map_err(|e| format!("write left sample {}: {e}", path.display()))?;
+        writer
+            .write_sample(r)
+            .map_err(|e| format!("write right sample {}: {e}", path.display()))?;
+    }
+    writer
+        .finalize()
+        .map_err(|e| format!("finalize stereo wav {}: {e}", path.display()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TimelineEvent {
+    t_ms: u64,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    detail: Value,
+}
+
+#[derive(Debug, Clone)]
+struct SessionBundlePaths {
+    session_duplex_wav: PathBuf,
+    timeline_jsonl: PathBuf,
+    turn_wavs: Vec<Option<PathBuf>>,
+}
+
+/// Untrimmed continuous stereo session recorder (20 ms ticks @ 16 kHz PCM16).
+///
+/// - Left channel: injected user + kitchen noise + room/media acoustic stimulus (`16 kHz`).
+/// - Right channel: Quack `AudioTap` / `MixBus` output downmixed to `16 kHz`.
+/// - Per-turn assistant-only PCM slices extracted during `Phase::Speaking` windows.
+/// - Millisecond-precision `timeline.jsonl` event stream.
+#[derive(Debug, Default)]
+struct ContinuousSessionRecorder {
+    ticks: u64,
+    left_16k: Vec<i16>,
+    right_16k: Vec<i16>,
+    events: Vec<TimelineEvent>,
+    turns: Vec<Vec<i16>>,
+    active_turn_idx: Option<usize>,
+    current_phase: Option<String>,
+    current_ducked: Option<bool>,
+}
+
+impl ContinuousSessionRecorder {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn t_ms(&self) -> u64 {
+        self.ticks.saturating_mul(u64::from(FRAME_MS))
+    }
+
+    fn begin_turn(&mut self) -> usize {
+        let idx = self.turns.len();
+        self.turns.push(Vec::new());
+        self.active_turn_idx = Some(idx);
+        idx
+    }
+
+    fn end_turn(&mut self) {
+        self.active_turn_idx = None;
+    }
+
+    fn record_event(&mut self, kind: &str, detail: Value) {
+        self.events.push(TimelineEvent {
+            t_ms: self.t_ms(),
+            kind: kind.to_string(),
+            turn_index: self.active_turn_idx,
+            detail,
+        });
+    }
+
+    fn record_tick(
+        &mut self,
+        left_16k_frame: &[i16],
+        right_16k_frame: &[i16],
+        phase: &str,
+        media_ducked: bool,
+    ) {
+        let t_ms = self.t_ms();
+        let prev_phase = self.current_phase.as_deref();
+        if prev_phase != Some(phase) {
+            self.events.push(TimelineEvent {
+                t_ms,
+                kind: "phase_change".into(),
+                turn_index: self.active_turn_idx,
+                detail: json!({
+                    "from": prev_phase,
+                    "to": phase,
+                }),
+            });
+            self.current_phase = Some(phase.to_string());
+        }
+        if self.current_ducked != Some(media_ducked) {
+            self.events.push(TimelineEvent {
+                t_ms,
+                kind: "media_duck".into(),
+                turn_index: self.active_turn_idx,
+                detail: json!({
+                    "ducked": media_ducked,
+                    "phase": phase,
+                }),
+            });
+            self.current_ducked = Some(media_ducked);
+        }
+
+        let start_l = self.left_16k.len();
+        self.left_16k
+            .extend(left_16k_frame.iter().copied().take(FRAME_SAMPLES));
+        self.left_16k.resize(start_l + FRAME_SAMPLES, 0);
+
+        let start_r = self.right_16k.len();
+        self.right_16k
+            .extend(right_16k_frame.iter().copied().take(FRAME_SAMPLES));
+        self.right_16k.resize(start_r + FRAME_SAMPLES, 0);
+
+        if phase == "speaking" {
+            let turn_idx = match self.active_turn_idx {
+                Some(idx) => idx,
+                None => self.begin_turn(),
+            };
+            self.turns[turn_idx].extend_from_slice(&self.right_16k[start_r..start_r + FRAME_SAMPLES]);
+        }
+        self.ticks = self.ticks.saturating_add(1);
+    }
+
+    fn turn_slice(&self, idx: usize) -> &[i16] {
+        self.turns.get(idx).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn export_bundle(&self, out_dir: &Path) -> Result<SessionBundlePaths, String> {
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| format!("create_dir_all {}: {e}", out_dir.display()))?;
+        let session_duplex_wav = out_dir.join("session_duplex.wav");
+        write_stereo_wav_16k(&session_duplex_wav, &self.left_16k, &self.right_16k)?;
+
+        let timeline_jsonl = out_dir.join("timeline.jsonl");
+        let mut jsonl = String::new();
+        for ev in &self.events {
+            let line = serde_json::to_string(ev).map_err(|e| e.to_string())?;
+            jsonl.push_str(&line);
+            jsonl.push('\n');
+        }
+        std::fs::write(&timeline_jsonl, jsonl)
+            .map_err(|e| format!("write {}: {e}", timeline_jsonl.display()))?;
+
+        let turns_dir = out_dir.join("turns");
+        std::fs::create_dir_all(&turns_dir)
+            .map_err(|e| format!("create_dir_all {}: {e}", turns_dir.display()))?;
+        let mut turn_wavs = Vec::with_capacity(self.turns.len());
+        for (idx, pcm) in self.turns.iter().enumerate() {
+            if pcm.is_empty() {
+                turn_wavs.push(None);
+            } else {
+                let p = turns_dir.join(format!("turn_{:02}_assistant.wav", idx + 1));
+                write_wav_pcm16_mono(&p, pcm, CAPTURE_RATE)?;
+                turn_wavs.push(Some(p));
+            }
+        }
+        Ok(SessionBundlePaths {
+            session_duplex_wav,
+            timeline_jsonl,
+            turn_wavs,
+        })
+    }
+}
+
+/// Deterministic 1.0 s loopable rich multi-harmonic 44.1 kHz stereo music bed for `AudioRail::Media`.
+struct BackgroundMusicLoop {
+    chunks_20ms: Vec<Vec<u8>>,
+    cursor: usize,
+}
+
+impl BackgroundMusicLoop {
+    fn new(target_dbfs: f32) -> Self {
+        let rate = AIRPLAY_PCM.rate as usize; // 44,100 Hz
+        let chunk_frames = rate / 50; // 882 stereo frames = 20 ms exact
+        let total_frames = rate; // 1.0 s exact loop
+        // Harmonic chord (A2 + A3 + C#4 + E4 + A4 + B4 + E5 + G#5) with slow LFO so it is
+        // spectrally rich across the speech/music band (not a single pure sine).
+        let freqs: &[(f32, f32)] = &[
+            (110.0, 0.30),
+            (220.0, 0.25),
+            (277.18, 0.20),
+            (329.63, 0.22),
+            (440.0, 0.18),
+            (493.88, 0.12),
+            (659.25, 0.14),
+            (830.61, 0.09),
+            (1318.51, 0.06),
+        ];
+        let mut raw_l = Vec::with_capacity(total_frames);
+        let mut raw_r = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let t = i as f32 / rate as f32;
+            let lfo = 0.80 + 0.20 * (std::f32::consts::TAU * 2.0 * t).sin();
+            let mut l = 0.0f32;
+            let mut r = 0.0f32;
+            for (k, &(f, amp)) in freqs.iter().enumerate() {
+                let phase = std::f32::consts::TAU * f * t;
+                let pan = if k % 2 == 0 { 0.88 } else { 1.0 };
+                let inv_pan = if k % 2 == 0 { 1.0 } else { 0.88 };
+                let s = amp * lfo * phase.sin();
+                l += s * pan;
+                r += s * inv_pan;
+            }
+            raw_l.push(l);
+            raw_r.push(r);
+        }
+        let sum_sq: f64 = raw_l
+            .iter()
+            .chain(raw_r.iter())
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum();
+        let cur_rms = (sum_sq / (raw_l.len() + raw_r.len()) as f64).sqrt() as f32;
+        let target_rms = 10.0f32.powf(target_dbfs / 20.0);
+        let gain = if cur_rms > 1e-6 {
+            target_rms / cur_rms
+        } else {
+            1.0
+        };
+        let mut chunks_20ms = Vec::with_capacity(50);
+        for start in (0..total_frames).step_by(chunk_frames) {
+            let end = (start + chunk_frames).min(total_frames);
+            let mut bytes = Vec::with_capacity((end - start) * 4);
+            for idx in start..end {
+                let sl = (raw_l[idx] * gain * 32767.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let sr = (raw_r[idx] * gain * 32767.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                bytes.extend_from_slice(&sl.to_le_bytes());
+                bytes.extend_from_slice(&sr.to_le_bytes());
+            }
+            chunks_20ms.push(bytes);
+        }
+        Self {
+            chunks_20ms,
+            cursor: 0,
+        }
+    }
+
+    fn next_chunk(&mut self) -> &[u8] {
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.chunks_20ms.len();
+        &self.chunks_20ms[idx]
+    }
 }
 
 fn read_wav_16k_mono(path: &Path) -> Result<Vec<i16>, String> {
@@ -653,15 +934,34 @@ struct SessionMonitor {
     output_transcript: Mutex<String>,
     tool_calls: Mutex<Vec<Value>>,
     ws_errors: Mutex<Vec<String>>,
+    recorder: Mutex<Option<Arc<Mutex<ContinuousSessionRecorder>>>>,
+    first_audio_recorded: AtomicBool,
+    last_resume_token: Mutex<Option<String>>,
+    resume_unavailable: AtomicBool,
 }
 
 impl SessionMonitor {
+    fn attach_recorder(&self, rec: Arc<Mutex<ContinuousSessionRecorder>>) {
+        *self.recorder.lock().unwrap() = Some(rec);
+    }
+
+    fn record_timeline(&self, kind: &str, detail: Value) {
+        if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+            rec.lock().unwrap().record_event(kind, detail);
+        }
+    }
+
+    fn last_resume_token(&self) -> Option<String> {
+        self.last_resume_token.lock().unwrap().clone()
+    }
+
     fn reset_turn(&self) {
         self.pcm_bytes_during_sound.store(0, Ordering::Release);
         self.uplink_pcm.lock().unwrap().clear();
         self.interrupted_count.store(0, Ordering::Release);
         *self.reply.lock().unwrap() = ReplyProgress::default();
         self.audio_chunks_received.store(0, Ordering::Release);
+        self.first_audio_recorded.store(false, Ordering::Release);
         *self.first_audio_at.lock().unwrap() = None;
         *self.last_audio_at.lock().unwrap() = None;
         *self.first_eos_at.lock().unwrap() = None;
@@ -676,6 +976,7 @@ impl SessionMonitor {
 
     fn note_input_eos(&self) {
         let now = Instant::now();
+        let mut first_eos = false;
         let mut eos = self.first_eos_at.lock().unwrap();
         if eos.is_none() {
             *eos = Some(now);
@@ -683,6 +984,12 @@ impl SessionMonitor {
         let mut in_eos = self.input_eos_at.lock().unwrap();
         if in_eos.is_none() {
             *in_eos = Some(now);
+            first_eos = true;
+        }
+        drop(in_eos);
+        drop(eos);
+        if first_eos {
+            self.record_timeline("eos", json!({"source": "input"}));
         }
     }
 
@@ -749,6 +1056,9 @@ impl SessionMonitor {
                 }
                 *self.last_audio_at.lock().unwrap() = Some(now);
                 self.audio_chunks_received.fetch_add(1, Ordering::AcqRel);
+                if !self.first_audio_recorded.swap(true, Ordering::AcqRel) {
+                    self.record_timeline("first_audio", json!({"bytes": bytes.len()}));
+                }
             }
             VoiceEvent::ToolCall {
                 call_id,
@@ -772,6 +1082,10 @@ impl SessionMonitor {
                     "name": name,
                     "args": arguments,
                 }));
+                self.record_timeline(
+                    "tool_call",
+                    json!({"call_id": call_id, "name": name, "args": arguments}),
+                );
             }
             VoiceEvent::Interrupted => {
                 let mut first = self.first_interrupt_at.lock().unwrap();
@@ -779,6 +1093,7 @@ impl SessionMonitor {
                     *first = Some(Instant::now());
                 }
                 self.interrupted_count.fetch_add(1, Ordering::AcqRel);
+                self.record_timeline("barge_in", json!({"source": "server_interrupted"}));
             }
             VoiceEvent::ToolCallCancelled(ids) => {
                 self.reply.lock().unwrap().pending_tools.retain(|id| !ids.contains(id));
@@ -786,6 +1101,17 @@ impl SessionMonitor {
             VoiceEvent::TurnComplete => {
                 let mut reply = self.reply.lock().unwrap();
                 reply.completed = reply.pcm_bytes > 0 && reply.pending_tools.is_empty();
+            }
+            VoiceEvent::ResumeToken(tok) => {
+                *self.last_resume_token.lock().unwrap() = Some(tok.clone());
+                self.record_timeline(
+                    "resume_status",
+                    json!({"status": "token_received", "token_len": tok.len()}),
+                );
+            }
+            VoiceEvent::ResumeUnavailable => {
+                self.resume_unavailable.store(true, Ordering::Release);
+                self.record_timeline("resume_status", json!({"status": "unavailable"}));
             }
             VoiceEvent::Error(err) => {
                 self.ws_errors.lock().unwrap().push(err.clone());
@@ -879,6 +1205,15 @@ impl VoiceSession for ScriptedClosedLoopVoice {
         name: &str,
         response: Value,
     ) -> Result<(), String> {
+        self.monitor.record_timeline(
+            "tool_result",
+            json!({
+                "call_id": call_id,
+                "name": name,
+                "ok": response.get("error").is_none(),
+                "status": response.get("status"),
+            }),
+        );
         self.responses
             .lock()
             .unwrap()
@@ -959,8 +1294,19 @@ impl VoiceSession for ObservingLiveVoice {
         name: &str,
         response: Value,
     ) -> Result<(), String> {
+        let status = response.get("status").cloned();
+        let ok = response.get("error").is_none();
         self.inner.send_tool_response(call_id, name, response).await?;
         self.monitor.reply.lock().unwrap().pending_tools.remove(call_id);
+        self.monitor.record_timeline(
+            "tool_result",
+            json!({
+                "call_id": call_id,
+                "name": name,
+                "ok": ok,
+                "status": status,
+            }),
+        );
         Ok(())
     }
 
@@ -1024,6 +1370,10 @@ struct ClosedLoopAppliance {
     recent_raw_echo_energy: Option<f64>,
     wake_detections: u64,
     listening_ticks: u64,
+    music: AirplayMusic,
+    music_transport_key: String,
+    bg_music: Option<BackgroundMusicLoop>,
+    session_recorder: Option<Arc<Mutex<ContinuousSessionRecorder>>>,
     _scratch: TempDir,
 }
 
@@ -1127,6 +1477,18 @@ impl ClosedLoopAppliance {
             None,
         );
         let mic = Arc::new(MicControl::default());
+        let (music, music_transport_key) = AirplayMusic::new_headless_qa(
+            "Quack Closed Loop",
+            scratch.path(),
+            player.clone(),
+            {
+                let tx = core_tx.clone();
+                move |evt| {
+                    let _ = tx.send(CoreEvent::Music(evt));
+                }
+            },
+        )
+        .expect("init headless QA airplay music");
         let core = Core::new(
             CoreConfig {
                 aec_enabled: true,
@@ -1143,7 +1505,7 @@ impl ClosedLoopAppliance {
                 volume: Some(volume),
                 wake_stats: Arc::new(Mutex::new(None)),
                 stop_flag: None,
-                music: None,
+                music: Some(music.clone()),
             },
             Arc::clone(&controller),
             core_tx.clone(),
@@ -1196,6 +1558,10 @@ impl ClosedLoopAppliance {
             recent_raw_echo_energy: None,
             wake_detections: 0,
             listening_ticks: 0,
+            music,
+            music_transport_key,
+            bg_music: None,
+            session_recorder: None,
             _scratch: scratch,
         };
         if with_sample_home {
@@ -1269,6 +1635,55 @@ impl ClosedLoopAppliance {
         self.controller.mark_ui_dirty();
     }
 
+    fn attach_session_recorder(&mut self, rec: Arc<Mutex<ContinuousSessionRecorder>>) {
+        self.session_recorder = Some(rec);
+    }
+
+    fn detach_session_recorder(&mut self) {
+        self.session_recorder = None;
+    }
+
+    /// Starts continuous multi-harmonic background music at `target_dbfs` on `AudioRail::Media`
+    /// via the production `airplay::Music` -> `MixBus` stream path (exercising `Core::set_phase`
+    /// ducking + `VirtualAcousticRoom` echo + `Aec3` cancellation).
+    fn start_background_music(&mut self, target_dbfs: f32) {
+        let mut loop_src = BackgroundMusicLoop::new(target_dbfs);
+        self.music
+            .qa_push_line("@hc meta minm Closed Loop Jazz", &self.music_transport_key);
+        self.music
+            .qa_push_line("@hc meta asar Quack Ensemble", &self.music_transport_key);
+        self.music
+            .qa_push_line("@hc meta-end", &self.music_transport_key);
+        // Prime 60 ms (3 x 20 ms chunks) so MixBus stream prebuffering starts immediately.
+        for _ in 0..3 {
+            self.music.qa_push_pcm(loop_src.next_chunk());
+        }
+        self.bg_music = Some(loop_src);
+        self.drain_core_events(None);
+    }
+
+    fn stop_background_music(&mut self) {
+        self.bg_music = None;
+        self.music.qa_close_stream();
+        self.drain_core_events(None);
+    }
+
+    fn background_music_playing(&self) -> bool {
+        self.music.playing()
+    }
+
+    fn media_rail_gain(&self) -> f32 {
+        self.player.rail_gain(AudioRail::Media)
+    }
+
+    fn is_media_ducked(&self) -> bool {
+        self.music.playing()
+            && matches!(
+                self.snap()["state"].as_str(),
+                Some("listening" | "thinking" | "speaking" | "ringing")
+            )
+    }
+
     fn snap(&self) -> Value {
         self.driver.qa_snapshot(&self.ui.screen)
     }
@@ -1282,8 +1697,32 @@ impl ClosedLoopAppliance {
                         m.set_sound_active(true);
                     }
                 }
-                CoreEvent::QuackWakeDetected(_) | CoreEvent::WakeWord(_) => {
+                CoreEvent::QuackWakeDetected(det) => {
                     self.wake_detections = self.wake_detections.saturating_add(1);
+                    if let Some(rec) = self.session_recorder.as_ref() {
+                        rec.lock().unwrap().record_event(
+                            "wake_detected",
+                            json!({
+                                "id": det.id,
+                                "phrase": det.phrase,
+                                "score": det.score,
+                                "threshold": det.threshold,
+                                "language_hint": det.language_hint,
+                            }),
+                        );
+                    }
+                }
+                CoreEvent::WakeWord(det) => {
+                    self.wake_detections = self.wake_detections.saturating_add(1);
+                    if let Some(rec) = self.session_recorder.as_ref() {
+                        rec.lock().unwrap().record_event(
+                            "wake_detected",
+                            json!({
+                                "id": det.name,
+                                "score": det.probability,
+                            }),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1314,8 +1753,16 @@ impl ClosedLoopAppliance {
         // Immediately handle any CoreEvent::QuackSoundStarted emitted by driver.poll() before
         // rendering the period and evaluating mic/sound invariants.
         self.drain_core_events(monitor);
-        if self.snap()["state"] == "listening" {
+        let state_str = self
+            .snap()["state"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+        if state_str == "listening" {
             self.listening_ticks = self.listening_ticks.saturating_add(1);
+        }
+        if let Some(bg) = self.bg_music.as_mut() {
+            self.music.qa_push_pcm(bg.next_chunk());
         }
 
         // Render 20 ms of 48 kHz mono audio; physical output MUST remain bit-exact 0i16!
@@ -1367,6 +1814,16 @@ impl ClosedLoopAppliance {
         };
 
         let mut mic_16k = self.room.process_frame(&far_16k, &near_padded);
+        if let Some(rec) = self.session_recorder.as_ref() {
+            let media_ducked = self.music.playing()
+                && matches!(
+                    state_str.as_str(),
+                    "listening" | "thinking" | "speaking" | "ringing"
+                );
+            rec.lock()
+                .unwrap()
+                .record_tick(&mic_16k, &far_16k, &state_str, media_ducked);
+        }
         let far_is_loud = rms_dbfs_i16(&far_16k) > -45.0;
         let near_is_silent = rms_dbfs_i16(&near_padded) < -65.0;
         let mic_raw_copy = if far_is_loud && near_is_silent {
@@ -3879,6 +4336,563 @@ fn closed_loop_offline_duplex_scorecard_export() {
     );
 }
 
+#[test]
+fn continuous_session_recorder_preserves_untrimmed_timeline_and_turn_slices() {
+    let mut rec = ContinuousSessionRecorder::new();
+
+    // 1. 200 ms leading silence (10 ticks @ 20 ms)
+    for _ in 0..10 {
+        rec.record_tick(&[0i16; FRAME_SAMPLES], &[0i16; FRAME_SAMPLES], "home", false);
+    }
+
+    // 2. Wake + Turn 1 speaking (15 ticks = 300 ms) with ducked media
+    rec.record_event("wake_detected", json!({"id": "okay_nabu", "score": 0.98}));
+    let t1 = rec.begin_turn();
+    assert_eq!(t1, 0);
+    rec.record_event("eos", json!({"source": "input"}));
+    rec.record_event("tool_call", json!({"call_id": "c1", "name": "clock_now"}));
+    rec.record_event("tool_result", json!({"call_id": "c1", "name": "clock_now", "ok": true}));
+    rec.record_event("first_audio", json!({"bytes": 960}));
+    let turn1_left = vec![1_200i16; FRAME_SAMPLES];
+    let turn1_right = vec![4_500i16; FRAME_SAMPLES];
+    for _ in 0..15 {
+        rec.record_tick(&turn1_left, &turn1_right, "speaking", true);
+    }
+    rec.end_turn();
+
+    // 3. 500 ms middle dead-air gap (25 ticks @ 20 ms) — MUST NOT be trimmed!
+    for _ in 0..25 {
+        rec.record_tick(&[0i16; FRAME_SAMPLES], &[0i16; FRAME_SAMPLES], "listening", true);
+    }
+
+    // 4. Turn 2 speaking (20 ticks = 400 ms) + barge-in + resume_status
+    let t2 = rec.begin_turn();
+    assert_eq!(t2, 1);
+    rec.record_event("resume_status", json!({"status": "token_received", "token_len": 32}));
+    let turn2_left = vec![-2_100i16; FRAME_SAMPLES];
+    let turn2_right = vec![-6_300i16; FRAME_SAMPLES];
+    for i in 0..20 {
+        if i == 10 {
+            rec.record_event("barge_in", json!({"source": "server_interrupted"}));
+        }
+        rec.record_tick(&turn2_left, &turn2_right, "speaking", true);
+    }
+    rec.end_turn();
+
+    // 5. 200 ms trailing silence (10 ticks @ 20 ms)
+    for _ in 0..10 {
+        rec.record_tick(&[0i16; FRAME_SAMPLES], &[0i16; FRAME_SAMPLES], "home", false);
+    }
+
+    let tmp = TempDir::new().expect("create temp export dir");
+    let bundle = rec.export_bundle(tmp.path()).expect("export session bundle");
+
+    assert!(bundle.session_duplex_wav.is_file());
+    assert!(bundle.timeline_jsonl.is_file());
+    assert_eq!(bundle.turn_wavs.len(), 2);
+    let t1_wav = bundle.turn_wavs[0].as_ref().expect("turn 1 assistant wav");
+    let t2_wav = bundle.turn_wavs[1].as_ref().expect("turn 2 assistant wav");
+    assert!(t1_wav.ends_with("turns/turn_01_assistant.wav"));
+    assert!(t2_wav.ends_with("turns/turn_02_assistant.wav"));
+
+    // Verify untrimmed stereo WAV alignment & exact sample count (80 ticks = 25,600 stereo frames).
+    let mut reader = hound::WavReader::open(&bundle.session_duplex_wav).expect("open stereo wav");
+    let spec = reader.spec();
+    assert_eq!(spec.channels, 2);
+    assert_eq!(spec.sample_rate, CAPTURE_RATE);
+    assert_eq!(spec.bits_per_sample, 16);
+    let interleaved: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+    let expected_ticks = 10 + 15 + 25 + 20 + 10;
+    assert_eq!(interleaved.len(), expected_ticks * FRAME_SAMPLES * 2);
+
+    // Leading 200 ms silence preserved at start.
+    assert!(interleaved[..10 * FRAME_SAMPLES * 2].iter().all(|&s| s == 0));
+    // Middle 500 ms dead-air gap preserved at exact offset 25..50 ticks.
+    let mid_start = (10 + 15) * FRAME_SAMPLES * 2;
+    let mid_end = (10 + 15 + 25) * FRAME_SAMPLES * 2;
+    assert!(interleaved[mid_start..mid_end].iter().all(|&s| s == 0));
+    // Trailing 200 ms silence preserved at end.
+    let tail_start = (10 + 15 + 25 + 20) * FRAME_SAMPLES * 2;
+    assert!(interleaved[tail_start..].iter().all(|&s| s == 0));
+    // Turn 1 right channel sample check.
+    let t1_offset = 10 * FRAME_SAMPLES * 2;
+    assert_eq!(interleaved[t1_offset], 1_200);
+    assert_eq!(interleaved[t1_offset + 1], 4_500);
+
+    // Verify per-turn assistant-only mono WAVs.
+    let t1_pcm = read_wav_16k_mono(t1_wav).expect("read turn_01_assistant.wav");
+    assert_eq!(t1_pcm.len(), 15 * FRAME_SAMPLES);
+    assert!(t1_pcm.iter().all(|&s| s == 4_500));
+    let t2_pcm = read_wav_16k_mono(t2_wav).expect("read turn_02_assistant.wav");
+    assert_eq!(t2_pcm.len(), 20 * FRAME_SAMPLES);
+    assert!(t2_pcm.iter().all(|&s| s == -6_300));
+
+    // Verify timeline.jsonl emits all structured event kinds.
+    let raw_jsonl = std::fs::read_to_string(&bundle.timeline_jsonl).expect("read timeline.jsonl");
+    let parsed_events: Vec<TimelineEvent> = raw_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid timeline json line"))
+        .collect();
+    let kinds: HashSet<&str> = parsed_events.iter().map(|e| e.kind.as_str()).collect();
+    for expected in [
+        "wake_detected",
+        "eos",
+        "first_audio",
+        "tool_call",
+        "tool_result",
+        "resume_status",
+        "barge_in",
+        "phase_change",
+        "media_duck",
+    ] {
+        assert!(
+            kinds.contains(expected),
+            "timeline.jsonl missing event kind '{expected}'; got {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn closed_loop_positive_wake_over_active_music_and_ducking() {
+    // End-to-end 0 dB closed-loop verification with real `microWakeWord v2` (`okay_nabu.json` +
+    // `okay_nabu_lessac_plain.wav`) over active `-14 dBFS` multi-harmonic playing music on
+    // `AudioRail::Media` -> `VirtualAcousticRoom::thinksmart_75pct()` -> `Aec3` -> `Agc` ->
+    // `WakeManager` -> `Core::on_quack_wake` -> music ducking -> duplex turn -> restore to `Home`.
+    let mut app = ClosedLoopAppliance::new(false);
+    let recorder = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
+    app.attach_session_recorder(Arc::clone(&recorder));
+
+    let nabu_manifest = repo_root().join("crates/wakeword/fixtures/okay_nabu/okay_nabu.json");
+    let nabu_meta = wakeword::inspect_mww_manifest(&nabu_manifest, true)
+        .expect("inspect okay_nabu.json");
+    let wake_mgr = wakeword::WakeManager::from_slots(
+        &[wakeword::WakeSlotSpec {
+            meta: nabu_meta,
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        }],
+        Duration::from_secs(2),
+    )
+    .expect("build WakeManager for okay_nabu");
+
+    let monitor = Arc::new(SessionMonitor::default());
+    monitor.attach_recorder(Arc::clone(&recorder));
+    let voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&monitor)));
+    app.controller.inject_qa_voice(voice.clone());
+
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+    let wake_handle = quack::wake_thread::spawn_manager(
+        wake_rx,
+        Some(wake_mgr),
+        None,
+        Duration::from_secs(2),
+        Arc::clone(&app.mic),
+        app.core_tx.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+    )
+    .expect("spawn wake_thread");
+    let mut wake_tx_opt = Some(wake_tx);
+
+    // 1. Start active -14 dBFS multi-harmonic music on AudioRail::Media and warm AEC3 for 1.5 s.
+    app.start_background_music(-14.0);
+    for tick in 0..75usize {
+        app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
+        if tick % 25 == 0 {
+            app.core.tick_timers();
+        }
+    }
+    assert!(
+        app.background_music_playing(),
+        "expected active background music on AudioRail::Media"
+    );
+    assert!(
+        (app.media_rail_gain() - 1.0).abs() < 1e-4,
+        "expected AudioRail::Media gain=1.0 at 75% volume, got {}",
+        app.media_rail_gain()
+    );
+    assert_eq!(app.wake_detections, 0, "music alone must emit 0 false wakes");
+    let unducked_tail_start = app.tap_48k.len().saturating_sub(OUTPUT_FRAME_48K * 15);
+    let unducked_music_rms = rms_dbfs_i16(&app.tap_48k[unducked_tail_start..]);
+    assert!(
+        unducked_music_rms > -22.0,
+        "expected active unducked music near -14 dBFS, got {unducked_music_rms:.2} dBFS"
+    );
+    if Aec3::is_available() {
+        let erle = app
+            .metrics_snapshot(Some(&monitor), None)
+            .aec_converged_erle_db
+            .unwrap_or(0.0);
+        assert!(
+            erle >= 10.0,
+            "expected AEC3 ERLE >= 10 dB on active multi-harmonic music, got {erle:.2} dB"
+        );
+    }
+
+    // 2. Speak positive wake phrase ("Okay Nabu") over active -14 dBFS playing music.
+    let raw_wake = read_wav_16k_mono(
+        &repo_root().join("crates/wakeword/fixtures/nabu/okay_nabu_lessac_plain.wav"),
+    )
+    .expect("read okay_nabu_lessac_plain.wav");
+    let mut wake_phrase = vec![0i16; 10 * FRAME_SAMPLES]; // 200 ms lead-in
+    wake_phrase.extend_from_slice(&raw_wake);
+    wake_phrase.extend(std::iter::repeat_n(0i16, 20 * FRAME_SAMPLES)); // 400 ms tail
+    for chunk in wake_phrase.chunks(FRAME_SAMPLES) {
+        app.tick_20ms_with_wake(chunk, Some(&monitor), wake_tx_opt.as_ref());
+    }
+    for _ in 0..35 {
+        app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
+        if app.snap()["state"] == "listening" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.wake_detections, 1,
+        "real microWakeWord v2 failed to detect okay_nabu over active -14 dBFS playing music"
+    );
+    assert_eq!(
+        app.snap()["state"],
+        "listening",
+        "Core did not transition to Phase::Listening on positive wake"
+    );
+    assert_eq!(app.mic.mode(), MicMode::Stream);
+    assert!(app.is_media_ducked(), "music must be ducked in Phase::Listening");
+
+    voice.push(VoiceEvent::SessionReady);
+
+    // 3. Measure ducked music attenuation during Listening before spoken reply.
+    let duck_start = app.tap_48k.len();
+    for _ in 0..20 {
+        app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
+    }
+    let ducked_slice_start = (duck_start + 5 * OUTPUT_FRAME_48K).min(app.tap_48k.len());
+    let ducked_music_rms = rms_dbfs_i16(&app.tap_48k[ducked_slice_start..]);
+    assert!(
+        ducked_music_rms <= unducked_music_rms - 10.0,
+        "expected music ducking >= 10 dB drop (unducked={unducked_music_rms:.2}, ducked={ducked_music_rms:.2})"
+    );
+
+    // 4. Complete a scripted duplex turn and verify clean Speaking -> Listening with 0 self-barge-in.
+    recorder.lock().unwrap().begin_turn();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "wake-music-clock-1".into(),
+        name: "clock_now".into(),
+        arguments: json!({}),
+    });
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1),
+        "clock_now toolResponse never sent"
+    );
+    voice.push(VoiceEvent::OutputTranscript("It is 3:00 PM.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_speech_with_marker_24k_bytes(
+        600, 0xCA77,
+    )));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            monitor.reply.lock().unwrap().completed && a.snap()["state"] == "listening"
+        }),
+        "duplex turn did not settle back to Listening"
+    );
+    assert_eq!(monitor.interrupted_count(), 0, "unexpected self-barge-in during music ducking");
+    recorder.lock().unwrap().end_turn();
+
+    // 5. Return to Home and verify music restores cleanly back to unducked level.
+    app.stop_voice(Some(&monitor));
+    assert_eq!(app.snap()["state"], "home");
+    assert!(!app.is_media_ducked(), "music ducking must release in Phase::Home");
+    for _ in 0..20 {
+        app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
+    }
+    let restored_start = app.tap_48k.len().saturating_sub(OUTPUT_FRAME_48K * 10);
+    let restored_music_rms = rms_dbfs_i16(&app.tap_48k[restored_start..]);
+    assert!(
+        restored_music_rms >= ducked_music_rms + 10.0
+            && (restored_music_rms - unducked_music_rms).abs() < 3.0,
+        "music failed to restore after returning to Home (unducked={unducked_music_rms:.2}, ducked={ducked_music_rms:.2}, restored={restored_music_rms:.2})"
+    );
+
+    drop(wake_tx_opt.take());
+    wake_handle.join().expect("join wake_thread");
+    app.stop_background_music();
+    app.detach_session_recorder();
+    assert_eq!(app.hw_nonzero_samples, 0);
+
+    let rec_guard = recorder.lock().unwrap();
+    let events = &rec_guard.events;
+    assert!(events.iter().any(|e| e.kind == "wake_detected"));
+    assert!(events.iter().any(|e| e.kind == "media_duck" && e.detail["ducked"] == true));
+    assert!(events.iter().any(|e| e.kind == "media_duck" && e.detail["ducked"] == false));
+}
+
+#[test]
+fn closed_loop_music_only_zero_false_wake_negative_control() {
+    // Runs real `wakewords/hey_quack.json` through VirtualAcousticRoom -> Aec3 -> Agc against
+    // 10.0 s (500 x 20 ms ticks) of active -14 dBFS multi-harmonic music + -34 dBFS kitchen
+    // clinks (no human speech) and asserts 0 false wakes.
+    let mut app = ClosedLoopAppliance::new(false);
+    let hq_manifest = repo_root().join("wakewords/hey_quack.json");
+    let hq_meta = wakeword::inspect_mww_manifest(&hq_manifest, true)
+        .expect("inspect built-in hey_quack.json");
+    let wake_mgr = wakeword::WakeManager::from_slots(
+        &[wakeword::WakeSlotSpec {
+            meta: hq_meta,
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        }],
+        Duration::from_secs(2),
+    )
+    .expect("build WakeManager for hey_quack");
+
+    let sentinel_monitor = Arc::new(SessionMonitor::default());
+    let sentinel_voice = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&sentinel_monitor)));
+    app.controller.inject_qa_voice(sentinel_voice);
+    assert!(app.controller.has_voice_api_key());
+
+    app.mic.set(MicMode::Wake);
+    let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+    let wake_handle = quack::wake_thread::spawn_manager(
+        wake_rx,
+        Some(wake_mgr),
+        None,
+        Duration::from_secs(2),
+        Arc::clone(&app.mic),
+        app.core_tx.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+    )
+    .expect("spawn wake_thread");
+
+    app.start_background_music(-14.0);
+    let mut noise = KitchenNoise::new(-34.0, true);
+    let mut wake_tx_opt = Some(wake_tx);
+    for tick in 0..500usize {
+        let frame_pcm = noise.next_frame(FRAME_SAMPLES);
+        app.tick_20ms_with_wake(&frame_pcm, None, wake_tx_opt.as_ref());
+        if tick % 25 == 0 {
+            app.core.tick_timers();
+        }
+        assert_eq!(
+            app.snap()["state"],
+            "home",
+            "false wake transition out of Phase::Home at tick {tick}"
+        );
+    }
+
+    drop(wake_tx_opt.take());
+    wake_handle.join().expect("join wake_thread");
+    app.drain_core_events(None);
+    app.tick_20ms(&[], None);
+    app.stop_background_music();
+
+    assert_eq!(app.wake_detections, 0, "expected 0 false wakes over 10 s music + clinks");
+    assert_eq!(app.listening_ticks, 0, "expected 0.0 s unprompted Listening");
+    assert!(
+        app.controller.has_voice_api_key(),
+        "sentinel QA session must remain unconsumed"
+    );
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+fn max_thinking_stall_ms_in_timeline(events: &[TimelineEvent], end_t_ms: u64) -> u64 {
+    let mut max_ms = 0u64;
+    let mut entered_thinking_at: Option<u64> = None;
+    for ev in events {
+        if ev.kind == "phase_change" {
+            let to = ev.detail["to"].as_str().unwrap_or("");
+            if to == "thinking" {
+                if entered_thinking_at.is_none() {
+                    entered_thinking_at = Some(ev.t_ms);
+                }
+            } else if let Some(t0) = entered_thinking_at.take() {
+                max_ms = max_ms.max(ev.t_ms.saturating_sub(t0));
+            }
+        }
+    }
+    if let Some(t0) = entered_thinking_at {
+        max_ms = max_ms.max(end_t_ms.saturating_sub(t0));
+    }
+    max_ms
+}
+
+fn count_thinking_stalls_in_timeline(
+    events: &[TimelineEvent],
+    end_t_ms: u64,
+    threshold_ms: u64,
+) -> usize {
+    let mut count = 0usize;
+    let mut entered_thinking_at: Option<u64> = None;
+    for ev in events {
+        if ev.kind == "phase_change" {
+            let to = ev.detail["to"].as_str().unwrap_or("");
+            if to == "thinking" {
+                if entered_thinking_at.is_none() {
+                    entered_thinking_at = Some(ev.t_ms);
+                }
+            } else if let Some(t0) = entered_thinking_at.take()
+                && ev.t_ms.saturating_sub(t0) > threshold_ms
+            {
+                count += 1;
+            }
+        }
+    }
+    if let Some(t0) = entered_thinking_at
+        && end_t_ms.saturating_sub(t0) > threshold_ms
+    {
+        count += 1;
+    }
+    count
+}
+
+#[test]
+fn closed_loop_sounds_replay_zero_audio_plays_without_stall() {
+    // Positive `sounds.replay` (`status = "replaying"`) followed by `TurnComplete` with ZERO
+    // Gemini TTS audio: must NOT stall in `Phase::Thinking` — replays Sound Pack immediately.
+    let mut app = ClosedLoopAppliance::new(false);
+    app.sound_fixture("duck");
+    let rec = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
+    app.attach_session_recorder(Arc::clone(&rec));
+    let (voice, monitor) = app.start_scripted_voice();
+    monitor.attach_recorder(Arc::clone(&rec));
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+    voice.push(VoiceEvent::SessionReady);
+    app.settle_offline(Duration::from_millis(250), Some(&monitor));
+
+    // Initial play so `last_played` exists.
+    rec.lock().unwrap().begin_turn();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("Play a duck".into())));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "replay-seed-1".into(),
+        name: "sounds".into(),
+        arguments: json!({"action": "play", "subject": "duck"}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["sound_playing"] == true));
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        a.snap()["sound_playing"] == false && a.snap()["state"] == "listening"
+    }));
+    rec.lock().unwrap().end_turn();
+
+    // Now trigger `sounds.replay` + `TurnComplete` with ZERO Gemini TTS audio!
+    monitor.reset_turn();
+    rec.lock().unwrap().begin_turn();
+    voice.push(VoiceEvent::InputTranscriptComplete(Some("Again".into())));
+    voice.push(VoiceEvent::ToolCall {
+        call_id: "replay-zero-audio-2".into(),
+        name: "sounds".into(),
+        arguments: json!({"action": "replay"}),
+    });
+    assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 2));
+    assert_eq!(voice.responses()[1].2["status"], "replaying");
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["sound_playing"] == true),
+        "sounds.replay with zero Gemini audio did not play Sound Pack"
+    );
+    assert!(
+        app.wait_offline(WAIT, Some(&monitor), |a| {
+            a.snap()["sound_playing"] == false && a.snap()["state"] == "listening"
+        }),
+        "sounds.replay did not return cleanly to Listening"
+    );
+    rec.lock().unwrap().end_turn();
+
+    let rec_guard = rec.lock().unwrap();
+    let stall_ms = max_thinking_stall_ms_in_timeline(&rec_guard.events, rec_guard.t_ms());
+    assert!(
+        stall_ms < 2_000,
+        "sounds.replay (`status=replaying`, zero TTS audio) stalled in Thinking for {stall_ms} ms"
+    );
+    assert_eq!(app.hw_nonzero_samples, 0);
+    drop(rec_guard);
+    app.stop_voice(Some(&monitor));
+}
+
+#[test]
+fn closed_loop_sounds_replay_failed_zero_audio_recovers_bounded() {
+    // Failed `sounds.replay` (no prior sound) + `TurnComplete` with ZERO Gemini TTS audio
+    // (the Dec 4 `15,119 ms` `Phase::Thinking` stall signature): verify bounded recovery via
+    // `Core::tick_timers()` (recovers cleanly, never wedged forever) and timeline liveness capture.
+    {
+        let mut app = ClosedLoopAppliance::new(false);
+        let rec = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
+        app.attach_session_recorder(Arc::clone(&rec));
+        let (voice, monitor) = app.start_scripted_voice();
+        monitor.attach_recorder(Arc::clone(&rec));
+        assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+        voice.push(VoiceEvent::SessionReady);
+        app.settle_offline(Duration::from_millis(250), Some(&monitor));
+
+        monitor.reset_turn();
+        rec.lock().unwrap().begin_turn();
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("Play that again".into())));
+        voice.push(VoiceEvent::ToolCall {
+            call_id: "replay-fail-zero-audio".into(),
+            name: "sounds".into(),
+            arguments: json!({"action": "replay"}),
+        });
+        assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+        assert!(
+            voice.responses()[0].2.get("error").is_some(),
+            "expected error on sounds.replay with no prior sound, got {}",
+            voice.responses()[0].2
+        );
+        voice.push(VoiceEvent::TurnComplete);
+
+        let wait_t0 = Instant::now();
+        let mut recovered = false;
+        while wait_t0.elapsed() < Duration::from_secs(17) {
+            app.tick_20ms(&[], Some(&monitor));
+            app.core.tick_timers();
+            let st = app.snap()["state"].as_str().unwrap_or("").to_string();
+            if st != "thinking" && wait_t0.elapsed() >= Duration::from_millis(80) {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            recovered,
+            "Core stayed wedged in Phase::Thinking past 17 s after failed zero-audio sounds.replay"
+        );
+        let final_state = app.snap()["state"].as_str().unwrap_or("").to_string();
+        assert!(
+            matches!(final_state.as_str(), "home" | "listening"),
+            "expected clean recovery to home/listening, got {final_state}"
+        );
+        let rec_guard = rec.lock().unwrap();
+        let stall_ms = max_thinking_stall_ms_in_timeline(&rec_guard.events, rec_guard.t_ms());
+        assert!(
+            stall_ms <= 16_000,
+            "Phase::Thinking stall exceeded 16 s watchdog ceiling: {stall_ms} ms"
+        );
+        assert_eq!(app.hw_nonzero_samples, 0);
+        drop(rec_guard);
+        app.stop_voice(Some(&monitor));
+    }
+
+    // 3. Negative-control falsification: prove timeline detector catches an unrecovered >16 s stall.
+    let mut bad_rec = ContinuousSessionRecorder::new();
+    for _ in 0..5 {
+        bad_rec.record_tick(&[0; FRAME_SAMPLES], &[0; FRAME_SAMPLES], "listening", false);
+    }
+    for _ in 0..850 {
+        // 850 * 20 ms = 17,000 ms stuck in Thinking
+        bad_rec.record_tick(&[0; FRAME_SAMPLES], &[0; FRAME_SAMPLES], "thinking", false);
+    }
+    assert_eq!(
+        count_thinking_stalls_in_timeline(&bad_rec.events, bad_rec.t_ms(), 3_000),
+        1
+    );
+    assert_eq!(
+        count_thinking_stalls_in_timeline(&bad_rec.events, bad_rec.t_ms(), 16_000),
+        1
+    );
+}
+
 // ===========================================================================
 // Part B: Live 0 dB Closed-Loop Audio-to-Audio Harness (`#[ignore]`)
 // ===========================================================================
@@ -5878,6 +6892,1394 @@ fn live_noisy_kitchen_eos_eval() {
     assert!(
         all_pass,
         "noisy-kitchen (-34 dBFS) EN/HE eval failed (max_end_of_speech_ms={max_eos_ms}): {report}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Real Rust Native-Duplex V2 Multi-Turn Manifest Runner (`#[ignore]`)
+// ---------------------------------------------------------------------------
+
+fn default_v2_turn_kind() -> String {
+    "speech".to_string()
+}
+
+fn default_v2_media_dbfs() -> f32 {
+    -14.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2Manifest {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    sessions: Vec<V2SessionSpec>,
+    #[serde(default)]
+    items: Vec<V2ManifestItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2ManifestItem {
+    id: String,
+    #[serde(default)]
+    wav_path: Option<PathBuf>,
+    #[serde(default)]
+    filename: Option<PathBuf>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    expected_lang: Option<String>,
+    #[serde(default)]
+    expected_tool: Option<String>,
+    #[serde(default)]
+    accepted_tools: Vec<String>,
+    #[serde(default)]
+    prompt_text: String,
+    #[serde(default)]
+    background_media: bool,
+    #[serde(default)]
+    expect_barge_in: bool,
+    #[serde(default)]
+    idle_gap_s: Option<f64>,
+    #[serde(default)]
+    idle_gap_ms_before: Option<u64>,
+    #[serde(default)]
+    requires_session_resumption: bool,
+    #[serde(default)]
+    noise_snr_db: Option<f32>,
+}
+
+impl V2Manifest {
+    fn into_sessions(self) -> Vec<V2SessionSpec> {
+        let _ = self.schema_version;
+        if !self.sessions.is_empty() {
+            return self.sessions;
+        }
+        self.items
+            .into_iter()
+            .filter_map(|it| {
+                let wav = it.wav_path.or(it.filename)?;
+                let cat = it.category.as_deref().unwrap_or("speech");
+                let kind = it
+                    .kind
+                    .unwrap_or_else(|| {
+                        if cat == "non_speech" {
+                            "non_speech".to_string()
+                        } else if cat == "barge_in" {
+                            "barge_in".to_string()
+                        } else {
+                            "speech".to_string()
+                        }
+                    });
+                let expected_lang = it.expected_lang.or(it.lang).unwrap_or_default();
+                let idle_gap_ms_before = it
+                    .idle_gap_ms_before
+                    .unwrap_or_else(|| (it.idle_gap_s.unwrap_or(0.0) * 1000.0).round() as u64);
+                let expect_sound_pack = it.expected_tool.as_deref() == Some("sounds")
+                    && !it.id.contains("err_");
+                Some(V2SessionSpec {
+                    id: it.id.clone(),
+                    background_media: it.background_media || cat == "wake_over_music",
+                    background_media_dbfs: -14.0,
+                    kitchen_noise_dbfs: it.noise_snr_db.map(|_| -34.0),
+                    kitchen_clinks: it.noise_snr_db.is_some(),
+                    wake_wav_path: None,
+                    wake_manifest_path: None,
+                    wake_language_hint: (!expected_lang.is_empty() && expected_lang != "none")
+                        .then(|| expected_lang.clone()),
+                    expected_wake: false,
+                    spoken_languages: None,
+                    turns: vec![V2TurnSpec {
+                        id: it.id,
+                        wav_path: wav,
+                        kind,
+                        expected_lang,
+                        expected_tool: it.expected_tool,
+                        accepted_tools: it.accepted_tools,
+                        expect_barge_in: it.expect_barge_in || cat == "barge_in",
+                        idle_gap_ms_before,
+                        reconnect_with_resume: it.requires_session_resumption,
+                        prompt_text: it.prompt_text,
+                        expect_sound_pack,
+                    }],
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2SessionSpec {
+    id: String,
+    #[serde(default)]
+    background_media: bool,
+    #[serde(default = "default_v2_media_dbfs")]
+    background_media_dbfs: f32,
+    #[serde(default)]
+    kitchen_noise_dbfs: Option<f32>,
+    #[serde(default)]
+    kitchen_clinks: bool,
+    #[serde(default)]
+    wake_wav_path: Option<PathBuf>,
+    #[serde(default)]
+    wake_manifest_path: Option<PathBuf>,
+    #[serde(default)]
+    wake_language_hint: Option<String>,
+    #[serde(default)]
+    expected_wake: bool,
+    #[serde(default)]
+    spoken_languages: Option<Vec<String>>,
+    turns: Vec<V2TurnSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2TurnSpec {
+    id: String,
+    wav_path: PathBuf,
+    #[serde(default = "default_v2_turn_kind")]
+    kind: String,
+    #[serde(default)]
+    expected_lang: String,
+    #[serde(default)]
+    expected_tool: Option<String>,
+    #[serde(default)]
+    accepted_tools: Vec<String>,
+    #[serde(default)]
+    expect_barge_in: bool,
+    #[serde(default)]
+    idle_gap_ms_before: u64,
+    #[serde(default)]
+    reconnect_with_resume: bool,
+    #[serde(default)]
+    prompt_text: String,
+    #[serde(default)]
+    expect_sound_pack: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct V2TurnReport {
+    session_id: String,
+    turn_id: String,
+    kind: String,
+    expected_lang: String,
+    expected_tool: Option<String>,
+    tool_calls: Vec<Value>,
+    tool_matched: Option<bool>,
+    input_transcript: String,
+    output_transcript: String,
+    ttfa_ms: Option<u64>,
+    eos_to_first_audio_ms: Option<f64>,
+    provider_pcm_ms: u64,
+    thinking_duration_ms: u64,
+    barge_in_cutoff_ms: Option<u64>,
+    resumed_requested: bool,
+    resumed_ok: bool,
+    resume_fallback_reason: Option<String>,
+    wedged_resume: bool,
+    dead_silence: bool,
+    thinking_stall: bool,
+    self_barge_in: bool,
+    clipped_turn: bool,
+    premature_turn_complete_count: u16,
+    out_of_household_lang: bool,
+    assistant_wav: Option<String>,
+    ws_error: Option<String>,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct V2SessionReport {
+    session_id: String,
+    background_media: bool,
+    session_duplex_wav: String,
+    timeline_jsonl: String,
+    turn_wavs: Vec<Option<String>>,
+    expected_wake: bool,
+    wake_detected: bool,
+    false_wake_count: usize,
+    hw_nonzero_samples: u64,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct V2SummaryReport {
+    schema_version: u32,
+    status: String,
+    model: String,
+    voice: String,
+    aec3_available: bool,
+    hw_nonzero_samples: u64,
+    wedged_resume_count: usize,
+    dead_silence_count: usize,
+    thinking_stall_count: usize,
+    self_barge_in_count: usize,
+    clipped_turn_count: usize,
+    premature_turn_complete_count: usize,
+    out_of_household_lang_count: usize,
+    tool_accuracy_rate: Option<f64>,
+    ttfa_p50_ms: Option<f64>,
+    ttfa_p95_ms: Option<f64>,
+    wake_tested: bool,
+    wake_recall: Option<f64>,
+    false_wake_count: usize,
+    sessions: Vec<V2SessionReport>,
+    turns: Vec<V2TurnReport>,
+    failures: Vec<String>,
+}
+
+fn canonical_tool_family(name: &str, args: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    let lower = name.trim().to_ascii_lowercase();
+    keys.push(lower.clone());
+    if let Ok((canon, _)) = resolve_voice_facade_call(&lower, args.clone()) {
+        keys.push(canon.to_ascii_lowercase());
+    }
+    match lower.as_str() {
+        "home_control" | "ha_control" | "home.set" | "home" => {
+            keys.extend(["home_control", "ha_control", "home.set", "home"].map(str::to_string));
+        }
+        "web_search" | "web.search" => {
+            keys.extend(["web_search", "web.search"].map(str::to_string));
+        }
+        "clock_now" | "clock" | "time" => {
+            keys.extend(["clock_now", "clock", "time"].map(str::to_string));
+        }
+        "device_control" | "speaker_volume" | "speaker.volume" => {
+            keys.extend(
+                ["device_control", "speaker_volume", "speaker.volume"].map(str::to_string),
+            );
+        }
+        "sounds" => {
+            if let Some(action) = args.get("action").and_then(Value::as_str) {
+                keys.push(format!("sounds.{}", action.to_ascii_lowercase()));
+            }
+        }
+        s if s.starts_with("sounds.") => {
+            // Keep explicit sub-action expectations (`sounds.replay`) strict so they do not
+            // match unrelated `sounds(action="play")` calls; bare `"sounds"` targets still match
+            // via the observed call's `"sounds"` family key.
+        }
+        s if s.starts_with("music.") || s == "music" => {
+            if s == "music"
+                && let Some(action) = args.get("action").and_then(Value::as_str)
+            {
+                keys.push(format!("music.{}", action.to_ascii_lowercase()));
+            }
+        }
+        s if s.starts_with("timer.") || s == "timer" => {
+            if s == "timer"
+                && let Some(action) = args.get("action").and_then(Value::as_str)
+            {
+                keys.push(format!("timer.{}", action.to_ascii_lowercase()));
+            }
+        }
+        s if s.starts_with("alarm.") || s == "alarm" => {
+            if s == "alarm"
+                && let Some(action) = args.get("action").and_then(Value::as_str)
+            {
+                keys.push(format!("alarm.{}", action.to_ascii_lowercase()));
+            }
+        }
+        _ => {}
+    }
+    keys
+}
+
+fn resolve_v2_tool_matched(
+    expected_tool: Option<&str>,
+    accepted_tools: &[String],
+    tool_calls: &[Value],
+) -> Option<bool> {
+    let mut targets: HashSet<String> = HashSet::new();
+    if let Some(exp) = expected_tool.map(str::trim).filter(|s| !s.is_empty()) {
+        for k in canonical_tool_family(exp, &json!({})) {
+            targets.insert(k);
+        }
+    }
+    for acc in accepted_tools {
+        let trimmed = acc.trim();
+        if !trimmed.is_empty() {
+            for k in canonical_tool_family(trimmed, &json!({})) {
+                targets.insert(k);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    let matched = tool_calls.iter().any(|tc| {
+        let Some(name) = tc.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let args = tc.get("args").cloned().unwrap_or(Value::Null);
+        let mut obs = canonical_tool_family(name, &args);
+        if let Some((prefix, _)) = name.trim().to_ascii_lowercase().split_once('.') {
+            obs.push(prefix.to_string());
+        }
+        obs.into_iter().any(|k| targets.contains(&k))
+    });
+    Some(matched)
+}
+
+fn has_non_household_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        if !c.is_alphabetic() {
+            return false;
+        }
+        let is_ascii_latin = c.is_ascii_alphabetic();
+        let is_hebrew = ('\u{0590}'..='\u{05FF}').contains(&c);
+        let is_cyrillic = ('\u{0400}'..='\u{04FF}').contains(&c);
+        // Allow typographic Latin diacritics only if not Spanish/Portuguese markers checked separately?
+        // Household is strictly English (ASCII), Hebrew, Russian.
+        !(is_ascii_latin || is_hebrew || is_cyrillic)
+    })
+}
+
+fn has_out_of_household_language(input_transcript: &str, output_transcript: &str) -> bool {
+    has_spanish_or_portuguese_hallucination(input_transcript)
+        || has_spanish_or_portuguese_hallucination(output_transcript)
+        || has_non_household_script(input_transcript)
+        || has_non_household_script(output_transcript)
+}
+
+fn compute_v2_summary(
+    model: &str,
+    voice: &str,
+    sessions: Vec<V2SessionReport>,
+    turns: Vec<V2TurnReport>,
+    extra_failures: Vec<String>,
+) -> V2SummaryReport {
+    let hw_nonzero_samples = sessions
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.hw_nonzero_samples));
+    let wedged_resume_count = turns.iter().filter(|t| t.wedged_resume).count();
+    let dead_silence_count = turns.iter().filter(|t| t.dead_silence).count();
+    let thinking_stall_count = turns.iter().filter(|t| t.thinking_stall).count();
+    let self_barge_in_count = turns.iter().filter(|t| t.self_barge_in).count();
+    let clipped_turn_count = turns.iter().filter(|t| t.clipped_turn).count();
+    let premature_turn_complete_count = turns
+        .iter()
+        .map(|t| usize::from(t.premature_turn_complete_count))
+        .sum();
+    let out_of_household_lang_count = turns.iter().filter(|t| t.out_of_household_lang).count();
+
+    let tool_checks: Vec<bool> = turns.iter().filter_map(|t| t.tool_matched).collect();
+    let tool_accuracy_rate = if tool_checks.is_empty() {
+        None
+    } else {
+        let ok = tool_checks.iter().filter(|&&b| b).count();
+        Some(ok as f64 / tool_checks.len() as f64)
+    };
+
+    let ttfa_samples: Vec<f64> = turns
+        .iter()
+        .filter(|t| t.kind != "non_speech")
+        .filter_map(|t| t.eos_to_first_audio_ms.or_else(|| t.ttfa_ms.map(|m| m as f64)))
+        .collect();
+    let ttfa_summary = compute_percentile_summary(&ttfa_samples);
+
+    let wake_sessions: Vec<&V2SessionReport> =
+        sessions.iter().filter(|s| s.expected_wake).collect();
+    let wake_recall = if wake_sessions.is_empty() {
+        None
+    } else {
+        let hits = wake_sessions.iter().filter(|s| s.wake_detected).count();
+        Some(hits as f64 / wake_sessions.len() as f64)
+    };
+    let false_wake_count = sessions.iter().map(|s| s.false_wake_count).sum();
+
+    let mut failures = extra_failures;
+    if hw_nonzero_samples > 0 {
+        failures.push(format!(
+            "0 dB violation: hw_nonzero_samples={hw_nonzero_samples} (must be 0)"
+        ));
+    }
+    if wedged_resume_count > 0 {
+        failures.push(format!("wedged_resume_count={wedged_resume_count} > 0"));
+    }
+    if dead_silence_count > 0 {
+        failures.push(format!("dead_silence_count={dead_silence_count} > 0"));
+    }
+    if thinking_stall_count > 0 {
+        failures.push(format!("thinking_stall_count={thinking_stall_count} > 0"));
+    }
+    if self_barge_in_count > 0 {
+        failures.push(format!("self_barge_in_count={self_barge_in_count} > 0"));
+    }
+    if clipped_turn_count > 0 {
+        failures.push(format!("clipped_turn_count={clipped_turn_count} > 0"));
+    }
+    if out_of_household_lang_count > 0 {
+        failures.push(format!(
+            "out_of_household_lang_count={out_of_household_lang_count} > 0"
+        ));
+    }
+    if false_wake_count > 0 {
+        failures.push(format!("false_wake_count={false_wake_count} > 0"));
+    }
+    if let Some(recall) = wake_recall
+        && recall < 1.0
+    {
+        failures.push(format!("wake_recall={recall:.3} < 1.0"));
+    }
+    for t in &turns {
+        if !t.passed {
+            failures.push(format!(
+                "turn {}/{} failed (ws_error={:?}, tool_matched={:?}, dead_silence={}, thinking_stall={}, self_barge_in={}, wedged_resume={})",
+                t.session_id,
+                t.turn_id,
+                t.ws_error,
+                t.tool_matched,
+                t.dead_silence,
+                t.thinking_stall,
+                t.self_barge_in,
+                t.wedged_resume
+            ));
+        }
+    }
+
+    let status = if failures.is_empty() {
+        "pass".to_string()
+    } else {
+        "fail".to_string()
+    };
+
+    V2SummaryReport {
+        schema_version: 2,
+        status,
+        model: model.to_string(),
+        voice: voice.to_string(),
+        aec3_available: Aec3::is_available(),
+        hw_nonzero_samples,
+        wedged_resume_count,
+        dead_silence_count,
+        thinking_stall_count,
+        self_barge_in_count,
+        clipped_turn_count,
+        premature_turn_complete_count,
+        out_of_household_lang_count,
+        tool_accuracy_rate,
+        ttfa_p50_ms: ttfa_summary.p50_ms,
+        ttfa_p95_ms: ttfa_summary.p95_ms,
+        wake_tested: wake_recall.is_some(),
+        wake_recall,
+        false_wake_count,
+        sessions,
+        turns,
+        failures,
+    }
+}
+
+#[test]
+fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
+    assert_eq!(
+        resolve_v2_tool_matched(
+            Some("home_control"),
+            &[],
+            &[json!({"name": "home.set", "args": {}})]
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        resolve_v2_tool_matched(
+            Some("sounds.replay"),
+            &[],
+            &[json!({"name": "sounds", "args": {"action": "replay"}})]
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        resolve_v2_tool_matched(
+            Some("sounds.replay"),
+            &[],
+            &[json!({"name": "sounds", "args": {"action": "play"}})]
+        ),
+        Some(false)
+    );
+    assert!(has_out_of_household_language("Gracias amigo", "Claro"));
+    assert!(has_out_of_household_language("", "مرحبا"));
+    assert!(!has_out_of_household_language(
+        "What time is it?",
+        "השעה שלוש ועשרים."
+    ));
+    assert!(!has_out_of_household_language(
+        "Который час?",
+        "Сейчас три часа."
+    ));
+
+    let clean_turn = V2TurnReport {
+        session_id: "s1".into(),
+        turn_id: "t1".into(),
+        kind: "speech".into(),
+        expected_lang: "en".into(),
+        expected_tool: Some("clock_now".into()),
+        tool_calls: vec![json!({"name": "clock_now", "args": {}})],
+        tool_matched: Some(true),
+        input_transcript: "What time is it?".into(),
+        output_transcript: "It is 3 PM.".into(),
+        ttfa_ms: Some(420),
+        eos_to_first_audio_ms: Some(380.0),
+        provider_pcm_ms: 900,
+        thinking_duration_ms: 350,
+        barge_in_cutoff_ms: None,
+        resumed_requested: true,
+        resumed_ok: true,
+        resume_fallback_reason: None,
+        wedged_resume: false,
+        dead_silence: false,
+        thinking_stall: false,
+        self_barge_in: false,
+        clipped_turn: false,
+        premature_turn_complete_count: 0,
+        out_of_household_lang: false,
+        assistant_wav: Some("turns/turn_01_assistant.wav".into()),
+        ws_error: None,
+        passed: true,
+    };
+    let clean_session = V2SessionReport {
+        session_id: "s1".into(),
+        background_media: true,
+        session_duplex_wav: "s1/session_duplex.wav".into(),
+        timeline_jsonl: "s1/timeline.jsonl".into(),
+        turn_wavs: vec![Some("s1/turns/turn_01_assistant.wav".into())],
+        expected_wake: true,
+        wake_detected: true,
+        false_wake_count: 0,
+        hw_nonzero_samples: 0,
+        passed: true,
+    };
+    let ok = compute_v2_summary(
+        DEFAULT_GEMINI_LIVE_MODEL,
+        DEFAULT_GEMINI_LIVE_VOICE,
+        vec![clean_session.clone()],
+        vec![clean_turn.clone()],
+        Vec::new(),
+    );
+    assert_eq!(ok.status, "pass");
+    assert_eq!(ok.tool_accuracy_rate, Some(1.0));
+    assert_eq!(ok.wake_recall, Some(1.0));
+    assert_eq!(ok.ttfa_p50_ms, Some(380.0));
+    assert!(ok.failures.is_empty());
+
+    let mut broken = clean_turn;
+    broken.thinking_stall = true;
+    broken.wedged_resume = true;
+    broken.dead_silence = true;
+    broken.passed = false;
+    let bad = compute_v2_summary(
+        DEFAULT_GEMINI_LIVE_MODEL,
+        DEFAULT_GEMINI_LIVE_VOICE,
+        vec![clean_session],
+        vec![broken],
+        Vec::new(),
+    );
+    assert_eq!(bad.status, "fail");
+    assert_eq!(bad.thinking_stall_count, 1);
+    assert_eq!(bad.wedged_resume_count, 1);
+    assert_eq!(bad.dead_silence_count, 1);
+}
+
+fn fail_v2_blocked(out_dir: &Path, model: &str, voice: &str, reason: &str) -> ! {
+    let _ = std::fs::create_dir_all(out_dir);
+    let body = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 2,
+            "status": "blocked",
+            "blocked_reason": reason,
+            "model": model,
+            "voice": voice,
+            "aec3_available": Aec3::is_available(),
+        }))
+        .unwrap()
+    );
+    let _ = std::fs::write(out_dir.join("v2-summary.json"), &body);
+    let _ = std::fs::write(out_dir.join("v2-report.json"), &body);
+    panic!("[BLOCKED: {reason}]");
+}
+
+fn resolve_v2_path(manifest_dir: &Path, raw: &Path) -> PathBuf {
+    if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        let rel_manifest = manifest_dir.join(raw);
+        if rel_manifest.exists() {
+            rel_manifest
+        } else {
+            repo_root().join(raw)
+        }
+    }
+}
+
+fn connect_live_session_v2_for_appliance(
+    app: &ClosedLoopAppliance,
+    api_key: &str,
+    model: &str,
+    voice_name: &str,
+    wake_language_hint: Option<&str>,
+    resume_handle: Option<String>,
+) -> Result<(Arc<ObservingLiveVoice>, Arc<SessionMonitor>, bool, Option<String>), String> {
+    let runtime = app.controller.runtime();
+    let cfg = VoiceSessionConfig {
+        model: model.to_string(),
+        system_instruction: runtime.prompt_preview_cached_with_wake_hint(None, wake_language_hint),
+        voice: voice_name.to_string(),
+        tools: voice_tool_definitions(runtime),
+        manual_vad: false,
+    };
+    let opts = VoiceConnectOptions::default().with_resume_handle(resume_handle);
+    let connected: ConnectedVoiceSession = app
+        .controller
+        .block_on(connect_voice_session(api_key, cfg, opts))
+        .map_err(|e| redact_secret(&e, api_key))?;
+    let monitor = Arc::new(SessionMonitor::default());
+    let wrapped = Arc::new(ObservingLiveVoice {
+        inner: connected.session,
+        monitor: Arc::clone(&monitor),
+    });
+    Ok((
+        wrapped,
+        monitor,
+        connected.resumed,
+        connected.resume_fallback_reason,
+    ))
+}
+
+fn tick_20ms_realtime(
+    app: &mut ClosedLoopAppliance,
+    near: &[i16],
+    monitor: Option<&SessionMonitor>,
+    wake_tx: Option<&mpsc::SyncSender<CaptureFrame>>,
+    noise: Option<&mut KitchenNoise>,
+) {
+    let t0 = Instant::now();
+    if let Some(bg_noise) = noise {
+        let bg = bg_noise.next_frame(FRAME_SAMPLES);
+        let mixed: Vec<i16> = if near.is_empty() {
+            bg
+        } else {
+            bg.iter()
+                .enumerate()
+                .map(|(i, &n)| near.get(i).copied().unwrap_or(0).saturating_add(n))
+                .collect()
+        };
+        app.tick_20ms_with_wake(&mixed, monitor, wake_tx);
+    } else {
+        app.tick_20ms_with_wake(near, monitor, wake_tx);
+    }
+    if let Some(rem) = Duration::from_millis(u64::from(FRAME_MS)).checked_sub(t0.elapsed()) {
+        std::thread::sleep(rem);
+    }
+}
+
+fn run_v2_session_job(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    api_key: &str,
+    model: &str,
+    voice_name: &str,
+    session_spec: &V2SessionSpec,
+) -> Result<(V2SessionReport, Vec<V2TurnReport>), LiveJobError> {
+    let mut app = ClosedLoopAppliance::new(true);
+    for pack in ["duck", "cat", "jet", "dump-truck"] {
+        app.sound_fixture(pack);
+    }
+    if let Some(langs) = session_spec.spoken_languages.as_ref()
+        && !langs.is_empty()
+    {
+        app.controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: langs.clone(),
+            follow_spoken_language: true,
+        });
+    }
+
+    let recorder = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
+    app.attach_session_recorder(Arc::clone(&recorder));
+    let mut noise = session_spec
+        .kitchen_noise_dbfs
+        .map(|db| KitchenNoise::new(db, session_spec.kitchen_clinks));
+
+    if session_spec.background_media {
+        app.start_background_music(session_spec.background_media_dbfs);
+        // Warm MixBus + VirtualAcousticRoom + Aec3 on active playing music for 1.0 s.
+        for tick in 0..50usize {
+            tick_20ms_realtime(&mut app, &[], None, None, noise.as_mut());
+            if tick % 10 == 0 {
+                app.core.tick_timers();
+            }
+        }
+    } else if noise.is_some() {
+        for tick in 0..40usize {
+            tick_20ms_realtime(&mut app, &[], None, None, noise.as_mut());
+            if tick % 10 == 0 {
+                app.core.tick_timers();
+            }
+        }
+    }
+
+    // Connect initial live session.
+    let (mut _voice, mut monitor, mut last_resumed_ok, mut last_fallback_reason) =
+        connect_live_session_v2_for_appliance(
+            &app,
+            api_key,
+            model,
+            voice_name,
+            session_spec.wake_language_hint.as_deref(),
+            None,
+        )
+        .map_err(|err| map_live_turn_err(&format!("V2 connect ({})", session_spec.id), err))?;
+    monitor.attach_recorder(Arc::clone(&recorder));
+    app.controller.inject_qa_voice(_voice.clone());
+
+    let mut wake_detected = false;
+    let mut false_wake_count = 0usize;
+    if let Some(wake_wav_rel) = session_spec.wake_wav_path.as_ref() {
+        let wake_manifest = session_spec
+            .wake_manifest_path
+            .as_ref()
+            .map(|p| resolve_v2_path(manifest_dir, p))
+            .unwrap_or_else(|| repo_root().join("wakewords/hey_quack.json"));
+        let wake_meta = wakeword::inspect_mww_manifest(&wake_manifest, true).ok_or_else(|| {
+            LiveJobError::Fatal(format!("inspect wake manifest {} returned none", wake_manifest.display()))
+        })?;
+        let wake_mgr = wakeword::WakeManager::from_slots(
+            &[wakeword::WakeSlotSpec {
+                meta: wake_meta,
+                detector_cfg: wakeword::DetectorConfig::default(),
+                sensitivity: wakeword::WakeSensitivityLevel::Normal,
+            }],
+            Duration::from_secs(2),
+        )
+        .map_err(|e| LiveJobError::Fatal(format!("WakeManager::from_slots: {e}")))?;
+
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<CaptureFrame>(16);
+        let wake_handle = quack::wake_thread::spawn_manager(
+            wake_rx,
+            Some(wake_mgr),
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&app.mic),
+            app.core_tx.clone(),
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .map_err(|e| LiveJobError::Fatal(format!("spawn wake_thread: {e}")))?;
+        let mut wake_tx_opt = Some(wake_tx);
+
+        // Pre-wake noise/media check (500 ms) for false wakes.
+        for _ in 0..25 {
+            tick_20ms_realtime(
+                &mut app,
+                &[],
+                Some(&monitor),
+                wake_tx_opt.as_ref(),
+                noise.as_mut(),
+            );
+            app.core.tick_timers();
+        }
+        false_wake_count += app.wake_detections as usize;
+
+        let wake_wav_abs = resolve_v2_path(manifest_dir, wake_wav_rel);
+        let raw_wake = read_wav_16k_mono(&wake_wav_abs)
+            .map_err(|e| LiveJobError::Fatal(format!("read wake wav: {e}")))?;
+        let mut wake_padded = vec![0i16; 10 * FRAME_SAMPLES];
+        wake_padded.extend_from_slice(&raw_wake);
+        wake_padded.extend(std::iter::repeat_n(0i16, 20 * FRAME_SAMPLES));
+        for chunk in wake_padded.chunks(FRAME_SAMPLES) {
+            tick_20ms_realtime(
+                &mut app,
+                chunk,
+                Some(&monitor),
+                wake_tx_opt.as_ref(),
+                noise.as_mut(),
+            );
+            app.core.tick_timers();
+        }
+        for _ in 0..35 {
+            tick_20ms_realtime(
+                &mut app,
+                &[],
+                Some(&monitor),
+                wake_tx_opt.as_ref(),
+                noise.as_mut(),
+            );
+            app.core.tick_timers();
+            if app.snap()["state"] == "listening" {
+                break;
+            }
+        }
+        wake_detected = app.wake_detections > false_wake_count as u64;
+        drop(wake_tx_opt.take());
+        let _ = wake_handle.join();
+
+        if app.snap()["state"] != "listening" {
+            // Fall back to explicit Talk so remaining turns still execute & record diagnostics.
+            app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+            for _ in 0..50 {
+                tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+                if app.snap()["state"] == "listening" {
+                    break;
+                }
+            }
+        }
+    } else {
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+        let wait_t0 = Instant::now();
+        while wait_t0.elapsed() < WAIT {
+            tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+            if app.snap()["state"] == "listening" {
+                break;
+            }
+        }
+        if app.snap()["state"] != "listening" {
+            return Err(LiveJobError::Fatal(format!(
+                "V2 session {} failed to enter listening",
+                session_spec.id
+            )));
+        }
+        // Let the 721 ms wake cue + 250 ms AEC cold-burst settle cleanly.
+        for tick in 0..52usize {
+            tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+            if tick % 10 == 0 {
+                app.core.tick_timers();
+            }
+        }
+    }
+
+    let mut turn_reports = Vec::with_capacity(session_spec.turns.len());
+    let mut last_resumed_requested = false;
+
+    for (turn_idx, turn) in session_spec.turns.iter().enumerate() {
+        let mut resumed_requested = false;
+        let mut resumed_ok = true;
+        let mut resume_fallback_reason = None;
+
+        if turn.idle_gap_ms_before > 0 {
+            if turn_idx > 0 && (turn.reconnect_with_resume || turn.idle_gap_ms_before >= 4_000) {
+                let saved_tok = monitor
+                    .last_resume_token()
+                    .or_else(|| app.controller.runtime().ctx.sessions.resume_token());
+                app.stop_voice(Some(&monitor));
+
+                let gap_ticks = (turn.idle_gap_ms_before / u64::from(FRAME_MS)).max(1);
+                for tick in 0..gap_ticks {
+                    tick_20ms_realtime(&mut app, &[], None, None, noise.as_mut());
+                    if tick % 10 == 0 {
+                        app.core.tick_timers();
+                    }
+                }
+
+                resumed_requested = saved_tok.is_some();
+                let (new_v, new_m, conn_resumed, fb_reason) =
+                    connect_live_session_v2_for_appliance(
+                        &app,
+                        api_key,
+                        model,
+                        voice_name,
+                        session_spec.wake_language_hint.as_deref(),
+                        saved_tok.clone(),
+                    )
+                    .map_err(|err| {
+                        map_live_turn_err(
+                            &format!("V2 resume connect ({}/{})", session_spec.id, turn.id),
+                            err,
+                        )
+                    })?;
+                resumed_ok = !resumed_requested || (conn_resumed && fb_reason.is_none());
+                resume_fallback_reason = fb_reason;
+                new_m.attach_recorder(Arc::clone(&recorder));
+                new_m.record_timeline(
+                    "resume_status",
+                    json!({
+                        "status": if resumed_ok { "resumed" } else { "fallback_fresh" },
+                        "requested": resumed_requested,
+                        "fallback_reason": resume_fallback_reason,
+                    }),
+                );
+                _voice = new_v;
+                monitor = new_m;
+                last_resumed_requested = resumed_requested;
+                last_resumed_ok = resumed_ok;
+                last_fallback_reason = resume_fallback_reason.clone();
+                app.controller.inject_qa_voice(_voice.clone());
+                app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+                let wait_t0 = Instant::now();
+                while wait_t0.elapsed() < WAIT {
+                    tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+                    if app.snap()["state"] == "listening" {
+                        break;
+                    }
+                }
+                for tick in 0..52usize {
+                    tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+                    if tick % 10 == 0 {
+                        app.core.tick_timers();
+                    }
+                }
+            } else {
+                let gap_ticks = (turn.idle_gap_ms_before / u64::from(FRAME_MS)).max(1);
+                for tick in 0..gap_ticks {
+                    tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+                    if tick % 10 == 0 {
+                        app.core.tick_timers();
+                    }
+                }
+                if app.snap()["state"] == "home" {
+                    let saved_tok = monitor
+                        .last_resume_token()
+                        .or_else(|| app.controller.runtime().ctx.sessions.resume_token());
+                    resumed_requested = saved_tok.is_some();
+                    let (new_v, new_m, conn_resumed, fb_reason) =
+                        connect_live_session_v2_for_appliance(
+                            &app,
+                            api_key,
+                            model,
+                            voice_name,
+                            session_spec.wake_language_hint.as_deref(),
+                            saved_tok,
+                        )
+                        .map_err(|err| {
+                            map_live_turn_err(
+                                &format!("V2 reopen ({}/{})", session_spec.id, turn.id),
+                                err,
+                            )
+                        })?;
+                    resumed_ok = !resumed_requested || (conn_resumed && fb_reason.is_none());
+                    resume_fallback_reason = fb_reason;
+                    new_m.attach_recorder(Arc::clone(&recorder));
+                    _voice = new_v;
+                    monitor = new_m;
+                    last_resumed_requested = resumed_requested;
+                    last_resumed_ok = resumed_ok;
+                    last_fallback_reason = resume_fallback_reason.clone();
+                    app.controller.inject_qa_voice(_voice.clone());
+                    app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+                    for tick in 0..55usize {
+                        tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+                        if tick % 10 == 0 {
+                            app.core.tick_timers();
+                        }
+                    }
+                }
+            }
+        } else if turn_idx == 0 {
+            resumed_requested = last_resumed_requested;
+            resumed_ok = last_resumed_ok;
+            resume_fallback_reason = last_fallback_reason.clone();
+        }
+
+        app.reset_window_metrics();
+        monitor.reset_turn();
+        let rec_turn_idx = recorder.lock().unwrap().begin_turn();
+        let ev_idx_start = recorder.lock().unwrap().events.len();
+        let t_turn_start_ms = recorder.lock().unwrap().t_ms();
+        let traces_before = app.controller.runtime().ctx.traces.counters().total_turns;
+        let turn_start = Instant::now();
+
+        let wav_abs = resolve_v2_path(manifest_dir, &turn.wav_path);
+        let input_16k = read_wav_16k_mono(&wav_abs)
+            .map_err(|e| LiveJobError::Fatal(format!("read turn wav {}: {e}", wav_abs.display())))?;
+
+        let mut barge_onset_at: Option<Instant> = None;
+        let mut barge_cutoff_ms: Option<u64> = None;
+        let was_speaking_before = app.snap()["state"] == "speaking";
+
+        for chunk in input_16k.chunks(FRAME_SAMPLES) {
+            if turn.expect_barge_in && barge_onset_at.is_none() && rms_dbfs_i16(chunk) > -42.0 {
+                barge_onset_at = Some(Instant::now());
+            }
+            tick_20ms_realtime(&mut app, chunk, Some(&monitor), None, noise.as_mut());
+            app.core.tick_timers();
+            if turn.expect_barge_in
+                && was_speaking_before
+                && barge_cutoff_ms.is_none()
+                && let Some(onset) = barge_onset_at
+                && app.snap()["state"] == "listening"
+                && app.recent_speaker_rms_dbfs < -55.0
+            {
+                barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
+            }
+            if let Some(err) = monitor.ws_error() {
+                return Err(map_live_turn_err(
+                    &format!("V2 turn {}/{}", session_spec.id, turn.id),
+                    redact_secret(&err, api_key),
+                ));
+            }
+        }
+        let speech_end_at = Instant::now();
+
+        let next_turn_barges_in = session_spec.turns.get(turn_idx + 1).is_some_and(|next| {
+            next.expect_barge_in && next.idle_gap_ms_before == 0 && !next.reconnect_with_resume
+        });
+        let is_non_speech = turn.kind == "non_speech";
+        let max_wait = if is_non_speech {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(18)
+        };
+        let wait_start = Instant::now();
+        let mut quiet_ticks = 0usize;
+        let mut sound_seen = false;
+        let mut speaking_ticks = 0u32;
+        let mut speaking_entered_at: Option<Instant> = None;
+
+        while wait_start.elapsed() < max_wait {
+            tick_20ms_realtime(&mut app, &[], Some(&monitor), None, noise.as_mut());
+            app.core.tick_timers();
+            if let Some(err) = monitor.ws_error() {
+                return Err(map_live_turn_err(
+                    &format!("V2 turn {}/{}", session_spec.id, turn.id),
+                    redact_secret(&err, api_key),
+                ));
+            }
+            let st_snap = app.snap();
+            if st_snap["sound_playing"] == true {
+                sound_seen = true;
+            }
+            if turn.expect_barge_in
+                && was_speaking_before
+                && barge_cutoff_ms.is_none()
+                && let Some(onset) = barge_onset_at
+                && st_snap["state"] == "listening"
+                && app.recent_speaker_rms_dbfs < -55.0
+            {
+                barge_cutoff_ms = Some(onset.elapsed().as_millis() as u64);
+            }
+            if next_turn_barges_in {
+                if st_snap["state"] == "speaking" {
+                    let entered = *speaking_entered_at.get_or_insert_with(Instant::now);
+                    if app.recent_speaker_rms_dbfs > -42.0 {
+                        speaking_ticks += 1;
+                    }
+                    if speaking_ticks >= 22 && entered.elapsed() >= Duration::from_millis(420) {
+                        break;
+                    }
+                }
+            } else if !is_non_speech {
+                let done = monitor.reply.lock().unwrap().completed
+                    && matches!(st_snap["state"].as_str(), Some("listening" | "home"))
+                    && app.active_sound_source.is_none()
+                    && app.player.tap_snapshot().active_sources
+                        <= usize::from(session_spec.background_media)
+                    && (!session_spec.background_media || st_snap["state"] != "speaking");
+                if done
+                    && (!turn.expect_sound_pack
+                        || sound_seen
+                        || wait_start.elapsed() > Duration::from_secs(10))
+                {
+                    quiet_ticks += 1;
+                    if quiet_ticks >= 10 {
+                        break;
+                    }
+                } else {
+                    quiet_ticks = 0;
+                }
+            }
+        }
+        recorder.lock().unwrap().end_turn();
+
+        let (thinking_duration_ms, assistant_pcm, t_turn_end_ms) = {
+            let rec_guard = recorder.lock().unwrap();
+            let t_end = rec_guard.t_ms();
+            let think_ms =
+                max_thinking_stall_ms_in_timeline(&rec_guard.events[ev_idx_start..], t_end);
+            (think_ms, rec_guard.turn_slice(rec_turn_idx).to_vec(), t_end)
+        };
+        let _ = (t_turn_start_ms, t_turn_end_ms);
+
+        let traces = &app.controller.runtime().ctx.traces;
+        let new_traces =
+            traces.recent(traces.counters().total_turns.saturating_sub(traces_before) as usize);
+        let latest_trace = new_traces.first();
+        let ttfa_ms = monitor
+            .first_audio_at
+            .lock()
+            .unwrap()
+            .map(|t| t.saturating_duration_since(turn_start).as_millis() as u64);
+        let eos_ref = monitor
+            .input_eos_at
+            .lock()
+            .unwrap()
+            .unwrap_or(speech_end_at);
+        let eos_to_first_audio_ms = if is_non_speech {
+            None
+        } else {
+            monitor
+                .first_audio_at
+                .lock()
+                .unwrap()
+                .map(|t| t.saturating_duration_since(eos_ref).as_secs_f64() * 1000.0)
+        };
+        let provider_pcm_ms = monitor.reply.lock().unwrap().provider_pcm_ms();
+        let input_transcript = monitor.input_transcript.lock().unwrap().trim().to_string();
+        let output_transcript = monitor.output_transcript.lock().unwrap().trim().to_string();
+        let tool_calls = monitor.tool_calls.lock().unwrap().clone();
+        let ws_error = monitor.ws_error().map(|e| redact_secret(&e, api_key));
+        let tool_matched = resolve_v2_tool_matched(
+            turn.expected_tool.as_deref(),
+            &turn.accepted_tools,
+            &tool_calls,
+        );
+        let premature_turn_complete_count =
+            latest_trace.map_or(0, |t| t.premature_turn_complete_count);
+        let interrupted_n = monitor.interrupted_count();
+        let self_barge_in = !turn.expect_barge_in
+            && (interrupted_n > 0 || new_traces.iter().any(|t| t.barge_in_ms.is_some()));
+        let wedged_resume = resumed_requested
+            && (!resumed_ok
+                || (!is_non_speech
+                    && !input_transcript.is_empty()
+                    && provider_pcm_ms == 0
+                    && tool_calls.is_empty()));
+        let dead_silence = !is_non_speech
+            && !next_turn_barges_in
+            && provider_pcm_ms == 0
+            && tool_calls.is_empty()
+            && !(turn.expect_sound_pack && sound_seen);
+        let thinking_stall = thinking_duration_ms > 3_000 || app.snap()["state"] == "thinking";
+        let clipped_turn = clipped_sample_count(&assistant_pcm) > 0
+            || (!is_non_speech && !next_turn_barges_in && !monitor.reply.lock().unwrap().completed && !sound_seen);
+        let out_of_household_lang =
+            has_out_of_household_language(&input_transcript, &output_transcript);
+
+        let assistant_wav = if !assistant_pcm.is_empty() {
+            Some(format!(
+                "{}/turns/turn_{:02}_assistant.wav",
+                session_spec.id,
+                rec_turn_idx + 1
+            ))
+        } else {
+            None
+        };
+        let passed = ws_error.is_none()
+            && !wedged_resume
+            && !dead_silence
+            && !thinking_stall
+            && !self_barge_in
+            && !out_of_household_lang
+            && tool_matched.unwrap_or(true)
+            && (!turn.expect_barge_in || barge_cutoff_ms.is_some() || interrupted_n > 0);
+
+        turn_reports.push(V2TurnReport {
+            session_id: session_spec.id.clone(),
+            turn_id: turn.id.clone(),
+            kind: turn.kind.clone(),
+            expected_lang: turn.expected_lang.clone(),
+            expected_tool: turn.expected_tool.clone(),
+            tool_calls,
+            tool_matched,
+            input_transcript,
+            output_transcript,
+            ttfa_ms,
+            eos_to_first_audio_ms,
+            provider_pcm_ms,
+            thinking_duration_ms,
+            barge_in_cutoff_ms: barge_cutoff_ms,
+            resumed_requested,
+            resumed_ok,
+            resume_fallback_reason,
+            wedged_resume,
+            dead_silence,
+            thinking_stall,
+            self_barge_in,
+            clipped_turn,
+            premature_turn_complete_count,
+            out_of_household_lang,
+            assistant_wav,
+            ws_error,
+            passed,
+        });
+        let _ = &turn.prompt_text;
+    }
+
+    app.stop_voice(Some(&monitor));
+    if session_spec.background_media {
+        app.stop_background_music();
+    }
+    let session_out = out_dir.join(&session_spec.id);
+    let bundle = recorder
+        .lock()
+        .unwrap()
+        .export_bundle(&session_out)
+        .map_err(LiveJobError::Fatal)?;
+
+    let hw_nonzero_samples = app.hw_nonzero_samples;
+    let session_passed = hw_nonzero_samples == 0
+        && false_wake_count == 0
+        && (!session_spec.expected_wake || wake_detected)
+        && turn_reports.iter().all(|t| t.passed);
+
+    let session_report = V2SessionReport {
+        session_id: session_spec.id.clone(),
+        background_media: session_spec.background_media,
+        session_duplex_wav: bundle.session_duplex_wav.display().to_string(),
+        timeline_jsonl: bundle.timeline_jsonl.display().to_string(),
+        turn_wavs: bundle
+            .turn_wavs
+            .into_iter()
+            .map(|opt| opt.map(|p| p.display().to_string()))
+            .collect(),
+        expected_wake: session_spec.expected_wake,
+        wake_detected,
+        false_wake_count,
+        hw_nonzero_samples,
+        passed: session_passed,
+    };
+
+    Ok((session_report, turn_reports))
+}
+
+#[test]
+#[ignore = "Real Rust native-duplex V2 multi-turn live suite; driven by QUACK_VOICE_V2_MANIFEST & QUACK_VOICE_V2_OUT"]
+fn live_native_duplex_v2_suite() {
+    let out_dir = std::env::var("QUACK_VOICE_V2_OUT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/quack-voice-v2-eval"));
+    let model = std::env::var("QUACK_VOICE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("QUACK_VOICE_LIVE_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_MODEL.to_string());
+    let voice_name = std::env::var("QUACK_VOICE_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.to_string());
+
+    let Some(manifest_raw) = std::env::var("QUACK_VOICE_V2_MANIFEST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        fail_v2_blocked(
+            &out_dir,
+            &model,
+            &voice_name,
+            "env: set QUACK_VOICE_V2_MANIFEST to a V2 session manifest JSON path",
+        );
+    };
+    let manifest_path = PathBuf::from(manifest_raw);
+    if !manifest_path.is_file() {
+        fail_v2_blocked(
+            &out_dir,
+            &model,
+            &voice_name,
+            &format!("manifest: {} not found", manifest_path.display()),
+        );
+    }
+    let Some(api_key) = load_gemini_api_key_silent() else {
+        fail_v2_blocked(
+            &out_dir,
+            &model,
+            &voice_name,
+            "billing/auth: GEMINI_API_KEY not found in environment or ~/.config/quack/secrets.env",
+        );
+    };
+    if !Aec3::is_available() {
+        fail_v2_blocked(
+            &out_dir,
+            &model,
+            &voice_name,
+            "feature: compile with --features fbdev,qa,webrtc-system for real WebRTC AEC3",
+        );
+    }
+
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let manifest: V2Manifest = serde_json::from_str(
+        &std::fs::read_to_string(&manifest_path).expect("read QUACK_VOICE_V2_MANIFEST"),
+    )
+    .expect("parse QUACK_VOICE_V2_MANIFEST JSON");
+    std::fs::create_dir_all(&out_dir).expect("create QUACK_VOICE_V2_OUT");
+
+    let concurrency = std::env::var("QUACK_VOICE_V2_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let abort_flag = AtomicBool::new(false);
+    let sessions = manifest.into_sessions();
+    let indexed_sessions: Vec<(usize, V2SessionSpec)> =
+        sessions.into_iter().enumerate().collect();
+    let raw_results = run_bounded_jobs(indexed_sessions, concurrency, &abort_flag, &|(idx, spec)| {
+        let res = run_v2_session_job(manifest_dir, &out_dir, &api_key, &model, &voice_name, &spec);
+        if res.is_err() {
+            abort_flag.store(true, Ordering::Relaxed);
+        }
+        (idx, res)
+    });
+
+    let mut ordered_results: Vec<(usize, Result<(V2SessionReport, Vec<V2TurnReport>), LiveJobError>)> =
+        raw_results;
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+
+    let mut blocked_reason: Option<String> = None;
+    let mut fatal_error: Option<String> = None;
+    let mut session_reports = Vec::new();
+    let mut turn_reports = Vec::new();
+    for (_, res) in ordered_results {
+        match res {
+            Ok((sr, trs)) => {
+                session_reports.push(sr);
+                turn_reports.extend(trs);
+            }
+            Err(LiveJobError::Blocked(reason)) => {
+                if blocked_reason.is_none() {
+                    blocked_reason = Some(reason);
+                }
+            }
+            Err(LiveJobError::Fatal(msg)) => {
+                if fatal_error.is_none() {
+                    fatal_error = Some(msg);
+                }
+            }
+        }
+    }
+    if let Some(reason) = blocked_reason {
+        fail_v2_blocked(&out_dir, &model, &voice_name, &reason);
+    }
+    if let Some(msg) = fatal_error {
+        panic!("{msg}");
+    }
+
+    // Also mirror per-turn assistant WAVs into `<out>/turns/turn_XX_assistant.wav` so tools
+    // scanning `<out>/turns/` directly (e.g. CAM++ voice consistency) find every turn clip.
+    let flat_turns_dir = out_dir.join("turns");
+    std::fs::create_dir_all(&flat_turns_dir).expect("create <out>/turns");
+    let mut flat_idx = 1usize;
+    for sr in &session_reports {
+        for opt_wav in sr.turn_wavs.iter().flatten() {
+            let src = Path::new(opt_wav);
+            if src.is_file() {
+                let dst = flat_turns_dir.join(format!("turn_{flat_idx:02}_assistant.wav"));
+                let _ = std::fs::copy(src, &dst);
+                flat_idx += 1;
+            }
+        }
+    }
+
+    let summary = compute_v2_summary(&model, &voice_name, session_reports, turn_reports, Vec::new());
+    let summary_json = format!("{}\n", serde_json::to_string_pretty(&summary).unwrap());
+    let summary_path = out_dir.join("v2-summary.json");
+    std::fs::write(&summary_path, &summary_json).expect("write v2-summary.json");
+    let report_path = out_dir.join("v2-report.json");
+    std::fs::write(&report_path, &summary_json).expect("write v2-report.json");
+    eprintln!(
+        "V2 Native-Duplex Summary written to {} (status={})",
+        summary_path.display(),
+        summary.status
+    );
+    assert!(
+        summary.failures.is_empty(),
+        "live_native_duplex_v2_suite failed:\n{}",
+        summary.failures.join("\n")
     );
 }
 

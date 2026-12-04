@@ -117,6 +117,9 @@ impl QuackUiDriver {
         self.qa.recording = None;
         self.qa.refs = Default::default();
         self.qa.elements = Vec::new();
+        if let Some(id) = self.qa.external_media_source.take() {
+            self.player.stop(id);
+        }
         if let Some(voice) = self.qa.voice.take() {
             voice.push(VoiceEvent::TurnComplete);
         }
@@ -240,7 +243,7 @@ impl QuackUiDriver {
 
         // 2. Step active non-blocking frame-paced Slint gesture (1 step per 20 ms tick).
         if let Some(mut gesture) = self.qa.active_gesture.take() {
-            let finished = gesture.step(screen.window());
+            let finished = gesture.step_if_due(screen.window());
             if finished {
                 self.qa.last_touch = Some(crate::quack_qa::TouchMark {
                     start: gesture.start,
@@ -261,7 +264,24 @@ impl QuackUiDriver {
             }
         }
 
-        // 3. Sample active filmstrip recording without encoding on the UI thread.
+        // 2b. Record page/state transitions into the millisecond QA timeline.
+        let cur_page = screen.get_page();
+        let cur_state = screen.get_state();
+        if cur_page != self.qa.last_timeline_page || cur_state != self.qa.last_timeline_state {
+            self.qa.timeline.push(
+                "ui_transition",
+                json!({
+                    "from_page": self.qa.last_timeline_page,
+                    "to_page": cur_page,
+                    "from_state": self.qa.last_timeline_state,
+                    "to_state": cur_state,
+                }),
+            );
+            self.qa.last_timeline_page = cur_page;
+            self.qa.last_timeline_state = cur_state;
+        }
+
+        // 3. Sample active filmstrip / A/V recording without encoding on the UI thread.
         if let Some(rec) = &mut self.qa.recording
             && rec.frames.len() < rec.max_frames
             && rec.last_capture.elapsed() >= rec.interval
@@ -286,7 +306,11 @@ impl QuackUiDriver {
                     rms_dbfs: self.player.output_level().rms_dbfs,
                     sounds_fullbleed,
                     home_on_states,
-                    buffer: crate::quack_qa::recording_thumbnail(buffer),
+                    buffer: if rec.native_res {
+                        buffer
+                    } else {
+                        crate::quack_qa::recording_thumbnail(buffer)
+                    },
                 });
             }
         }
@@ -337,8 +361,57 @@ impl QuackUiDriver {
     pub(super) fn handle_qa_request(&mut self, screen: &impl Screen, request: crate::quack_qa::Request) {
         let crate::quack_qa::Request { name, args, reply } = request;
         match name.as_str() {
+            "qa.tools_list" => {
+                let _ = reply.send(Ok(crate::quack_qa::qa_tool_descriptors()));
+            }
             "qa.snapshot" => {
                 let _ = reply.send(Ok(self.qa_snapshot(screen)));
+            }
+            "qa.timeline" => {
+                let action = args["action"].as_str().unwrap_or("read");
+                match action {
+                    "read" => {
+                        let events = self.qa.timeline.snapshot();
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "count": events.len(),
+                            "events": events,
+                        })));
+                    }
+                    "clear" => {
+                        self.qa.timeline.reset();
+                        self.qa.last_timeline_page = screen.get_page();
+                        self.qa.last_timeline_state = screen.get_state();
+                        let _ = reply.send(Ok(json!({ "ok": true, "cleared": true })));
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.timeline action '{other}'")));
+                    }
+                }
+            }
+            "qa.audit_layout" => {
+                let (mut tree, refs) = screen.qa_ui_tree();
+                self.qa.refs = refs;
+                self.qa.elements = tree["elements"].as_array().cloned().unwrap_or_default();
+                if let Some(obj) = tree.as_object_mut() {
+                    obj.insert("page".into(), json!(screen.get_page()));
+                    obj.insert("state".into(), json!(screen.get_state()));
+                }
+                let snap = self.qa_snapshot(screen);
+                let screenshot = screen.window().take_snapshot().ok();
+                let timeline = self.qa.timeline.clone();
+                self.controller.tokio_rt.spawn_blocking(move || {
+                    let report = crate::quack_qa::audit_layout(&tree, &snap, screenshot.as_ref());
+                    timeline.push(
+                        "audit_layout",
+                        json!({
+                            "page": report["page"],
+                            "pass": report["pass"],
+                            "summary": report["summary"],
+                        }),
+                    );
+                    let _ = reply.send(Ok(report));
+                });
             }
             #[cfg(all(target_os = "linux", feature = "gpu"))]
             "qa.frame_cpu" => {
@@ -612,6 +685,7 @@ impl QuackUiDriver {
                             last_capture: Instant::now(),
                             interval,
                             max_frames,
+                            native_res: false,
                             frames,
                         });
                         let _ = reply.send(Ok(json!({ "recording": true, "fps": fps, "max_frames": max_frames })));
@@ -654,6 +728,138 @@ impl QuackUiDriver {
                         let _ = reply.send(Err(format!("unknown qa.record action '{other}'")));
                     }
                 }
+            }
+            "qa.record_av" => {
+                let action = args["action"].as_str().unwrap_or("start");
+                match action {
+                    "start" => {
+                        self.ensure_silent_qa_lease(120);
+                        if args["clear_tap"].as_bool().unwrap_or(true) {
+                            self.player.clear_tap();
+                        }
+                        if args["clear_timeline"].as_bool().unwrap_or(true) {
+                            self.qa.timeline.reset();
+                            self.qa.last_timeline_page = screen.get_page();
+                            self.qa.last_timeline_state = screen.get_state();
+                        }
+                        let fps = args["fps"].as_u64().unwrap_or(6).clamp(2, 20);
+                        let max_frames =
+                            args["max_frames"].as_u64().unwrap_or(180).clamp(4, 360) as usize;
+                        let native_res = args["native_res"].as_bool().unwrap_or(true);
+                        let interval = Duration::from_millis((1000 / fps).max(20));
+                        let mut frames = Vec::with_capacity(max_frames);
+                        if let Ok(buffer) = screen.window().take_snapshot() {
+                            let snap = screen.qa_snapshot();
+                            let sounds_fullbleed =
+                                snap["sounds_fullbleed"].as_bool().unwrap_or(false);
+                            let home_on_states = snap["home_tiles"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| {
+                                            Some((t["id"].as_str()?.to_string(), t["on"].as_bool()?))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            frames.push(crate::quack_qa::RecordedFrame {
+                                elapsed_ms: 0,
+                                ui_tick_ms: self.qa.last_ui_tick_ms,
+                                page: screen.get_page(),
+                                state: screen.get_state(),
+                                rms_dbfs: self.player.output_level().rms_dbfs,
+                                sounds_fullbleed,
+                                home_on_states,
+                                buffer: if native_res {
+                                    buffer
+                                } else {
+                                    crate::quack_qa::recording_thumbnail(buffer)
+                                },
+                            });
+                        }
+                        self.qa.recording = Some(QaRecording {
+                            started: Instant::now(),
+                            last_capture: Instant::now(),
+                            interval,
+                            max_frames,
+                            native_res,
+                            frames,
+                        });
+                        let _ = reply.send(Ok(json!({
+                            "recording": true,
+                            "fps": fps,
+                            "max_frames": max_frames,
+                            "native_res": native_res,
+                        })));
+                    }
+                    "stop" => {
+                        let Some(raw_dir) = args["save_dir"].as_str() else {
+                            let _ = reply.send(Err("qa.record_av stop requires save_dir".into()));
+                            return;
+                        };
+                        let save_dir = match validate_qa_output_path(
+                            Path::new(raw_dir),
+                            &self.controller.state_dir,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                return;
+                            }
+                        };
+                        let Some(rec) = self.qa.recording.take() else {
+                            let _ = reply.send(Err("no active qa.record_av session".into()));
+                            return;
+                        };
+                        let timeline_events = self.qa.timeline.snapshot();
+                        let player = self.player.clone();
+                        self.controller.tokio_rt.spawn_blocking(move || {
+                            let res = (|| -> Result<Value, String> {
+                                let av_meta =
+                                    crate::quack_qa::encode_av_frames(&rec.frames, &save_dir)?;
+                                let audio_tap_wav = save_dir.join("audio_tap.wav");
+                                let tap_stats = player
+                                    .save_tap_wav(&audio_tap_wav, 0)
+                                    .map_err(|e| e.to_string())?;
+                                let timeline_jsonl = save_dir.join("timeline.jsonl");
+                                {
+                                    use std::io::Write;
+                                    let file = std::fs::File::create(&timeline_jsonl)
+                                        .map_err(|e| format!("{}: {e}", timeline_jsonl.display()))?;
+                                    let mut writer = std::io::BufWriter::new(file);
+                                    for ev in &timeline_events {
+                                        let line = serde_json::to_string(ev)
+                                            .map_err(|e| format!("timeline json: {e}"))?;
+                                        writeln!(writer, "{line}").map_err(|e| e.to_string())?;
+                                    }
+                                    writer.flush().map_err(|e| e.to_string())?;
+                                }
+                                Ok(json!({
+                                    "save_dir": save_dir.display().to_string(),
+                                    "frames_manifest": av_meta["frames_manifest"],
+                                    "audio_tap_wav": audio_tap_wav.display().to_string(),
+                                    "timeline_jsonl": timeline_jsonl.display().to_string(),
+                                    "frame_count": av_meta["frame_count"],
+                                    "duration_ms": av_meta["duration_ms"],
+                                    "black_frames": av_meta["black_frames"],
+                                    "max_ui_tick_ms": av_meta["max_ui_tick_ms"],
+                                    "audio_tap": tap_stats,
+                                }))
+                            })();
+                            let _ = reply.send(res);
+                        });
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!("unknown qa.record_av action '{other}'")));
+                    }
+                }
+            }
+            "qa.speak_audio" => {
+                self.ensure_silent_qa_lease(120);
+                self.handle_qa_speak_audio(args, reply);
+            }
+            "qa.play_external_media" => {
+                self.handle_qa_play_external_media(screen, args, reply);
             }
             "qa.audio_tap" => {
                 let action = args["action"].as_str().unwrap_or("status");
@@ -787,16 +993,7 @@ impl QuackUiDriver {
                         let cover_path = cover_dir.join("quack-qa-cover.png");
                         let cover_img = {
                             let (cw, ch) = (240u32, 240u32);
-                            let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(cw, ch);
-                            let pixels = buf.make_mut_slice();
-                            for y in 0..ch {
-                                for x in 0..cw {
-                                    let r = (24 + (x * 180 / cw)) as u8;
-                                    let g = (38 + (y * 140 / ch)) as u8;
-                                    let b = (72 + ((cw - x) * 90 / cw)) as u8;
-                                    pixels[(y * cw + x) as usize] = slint::Rgba8Pixel { r, g, b, a: 255 };
-                                }
-                            }
+                            let buf = make_qa_gradient_buffer(cw, ch);
                             if let Ok(file) = {
                                 let mut opts = std::fs::OpenOptions::new();
                                 opts.create(true).write(true).truncate(true);
@@ -1391,6 +1588,7 @@ impl QuackUiDriver {
         let action = args["action"].as_str().unwrap_or("tap").to_string();
         if action == "key" {
             let key = args["key"].as_str().unwrap_or("").to_string();
+            self.qa.timeline.push("qa_act", json!({ "action": "key", "key": key }));
             self.controller.tokio_rt.spawn_blocking(move || {
                 let res = crate::quack_qa::inject_evdev_key(&key)
                     .map(|()| json!({ "ok": true, "dispatch": "evdev", "action": "key", "key": key }));
@@ -1420,6 +1618,10 @@ impl QuackUiDriver {
             let start = points[0];
             let end = *points.last().unwrap();
             self.qa.last_touch = Some(crate::quack_qa::TouchMark { start, end });
+            self.qa.timeline.push(
+                "qa_act",
+                json!({ "action": action, "dispatch": "evdev", "start": start, "end": end }),
+            );
             self.controller.tokio_rt.spawn_blocking(move || {
                 let res = crate::quack_qa::inject_evdev_gesture(
                     &action,
@@ -1461,8 +1663,22 @@ impl QuackUiDriver {
                 vh,
                 reply,
             ) {
-                Ok(gesture) => self.qa.active_gesture = Some(gesture),
-                Err(err) => log::warn!("qa.act rejected: {err}"),
+                Ok(gesture) => {
+                    self.qa.timeline.push(
+                        "qa_act",
+                        json!({
+                            "action": gesture.action,
+                            "dispatch": "slint",
+                            "start": gesture.start,
+                            "end": gesture.end,
+                        }),
+                    );
+                    self.qa.active_gesture = Some(gesture);
+                }
+                Err((err, reply)) => {
+                    log::warn!("qa.act rejected: {err}");
+                    let _ = reply.send(Err(err));
+                }
             }
         }
     }
@@ -1497,6 +1713,10 @@ impl QuackUiDriver {
         session.push(VoiceEvent::SessionReady);
         self.controller.inject_qa_voice(session.clone());
         self.qa.voice = Some(session.clone());
+        self.qa.timeline.push(
+            "voice_turn",
+            json!({ "utterance": utterance, "barge_in_stop": barge_in_stop }),
+        );
         if let Err(err) = self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)) {
             let _ = reply.send(Err(err.to_string()));
             return;
@@ -1584,6 +1804,480 @@ impl QuackUiDriver {
     }
 
     #[cfg(feature = "qa")]
+    pub(super) fn handle_qa_speak_audio(
+        &mut self,
+        args: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    ) {
+        let wav_path = args["wav_path"].as_str().map(str::to_string);
+        let wav_base64 = args["wav_base64"].as_str().map(str::to_string);
+        if wav_path.is_none() && wav_base64.is_none() {
+            let _ = reply.send(Err("qa.speak_audio requires wav_path or wav_base64".into()));
+            return;
+        }
+        let wake_word = args["wake_word"].as_bool().unwrap_or(false);
+        let wake_model = args["wake_model"].as_str().map(str::to_string);
+        let room_noise = args["room_noise"].as_str().unwrap_or("none").to_string();
+        if !matches!(room_noise.as_str(), "none" | "kitchen" | "airplay") {
+            let _ = reply.send(Err(format!("unknown qa.speak_audio room_noise '{room_noise}'")));
+            return;
+        }
+        let snr_db = args["snr_db"].as_f64().unwrap_or(12.0) as f32;
+        let room_rt60_ms = args["room_rt60_ms"].as_u64().map(|v| v as u32);
+        let mode = args["mode"].as_str().unwrap_or("live").to_string();
+        if !matches!(mode.as_str(), "live" | "barge_in") {
+            let _ = reply.send(Err(format!("unknown qa.speak_audio mode '{mode}'")));
+            return;
+        }
+        let trailing_silence_ms = args["trailing_silence_ms"].as_u64().unwrap_or(1_200).min(10_000);
+        let wait_idle_ms = args["wait_idle_ms"].as_u64().unwrap_or(0).min(15_000);
+
+        let state_dir = self.controller.state_dir.clone();
+        let character_dir = self.controller.character_dir.clone();
+        let wake_detector_cfg = self.controller.wake_detector_cfg.clone();
+        let wake_sensitivity = self.controller.wake_sensitivity_level();
+        let core_tx = self.core_tx.clone();
+        let player = self.player.clone();
+        let timeline = self.qa.timeline.clone();
+        let voice_speaking = Arc::clone(&self.controller.voice_speaking);
+
+        timeline.push(
+            "speak_audio_start",
+            json!({
+                "wake_word": wake_word,
+                "room_noise": room_noise,
+                "mode": mode,
+                "trailing_silence_ms": trailing_silence_ms,
+            }),
+        );
+
+        self.controller.tokio_rt.spawn(async move {
+            let prep = tokio::task::spawn_blocking(move || -> Result<(Vec<i16>, Option<wakeword::WakeManager>), String> {
+                let wav_bytes = if let Some(ref b64) = wav_base64 {
+                    crate::quack_qa::base64_decode(b64)?
+                } else if let Some(ref raw_path) = wav_path {
+                    read_qa_input_file(Path::new(raw_path), 32 * 1024 * 1024)?
+                } else {
+                    return Err("qa.speak_audio requires wav_path or wav_base64".into());
+                };
+                let speech_16k = crate::quack_qa::parse_pcm16_wav_to_16k_mono(&wav_bytes)?;
+                let room_pcm = crate::quack_qa::apply_qa_room_and_noise(
+                    &speech_16k,
+                    &room_noise,
+                    snr_db,
+                    room_rt60_ms,
+                );
+                let wake_mgr = if wake_word {
+                    let manifest_path = resolve_qa_wake_manifest(
+                        wake_model.as_deref(),
+                        &state_dir,
+                        &character_dir,
+                    )?;
+                    let meta = wakeword::inspect_mww_manifest(&manifest_path, true)
+                        .or_else(|| wakeword::inspect_rustpotter_entry(&manifest_path, false, true))
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid wake word manifest at {}",
+                                manifest_path.display()
+                            )
+                        })?;
+                    let slot = wakeword::WakeSlotSpec {
+                        meta,
+                        detector_cfg: wake_detector_cfg,
+                        sensitivity: wake_sensitivity,
+                    };
+                    let mgr = wakeword::WakeManager::from_slots(&[slot], Duration::from_secs(2))
+                        .map_err(|e| format!("init WakeManager: {e}"))?;
+                    Some(mgr)
+                } else {
+                    None
+                };
+                Ok((room_pcm, wake_mgr))
+            })
+            .await;
+
+            let (room_pcm, mut wake_mgr) = match prep {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(format!("speak_audio prep failed: {e}")));
+                    return;
+                }
+            };
+
+            let mut wake_detected = false;
+            let mut wake_score: Option<f32> = None;
+            let mut wake_at_ms: Option<u64> = None;
+            let mut frames_sent: u64 = 0;
+            let mut frame_idx: u64 = 0;
+
+            if let Some(ref mut mgr) = wake_mgr {
+                let pre_roll_cap = mgr.recommended_pre_roll_frames().clamp(1, 24);
+                let mut recent: std::collections::VecDeque<audio::CaptureFrame> =
+                    std::collections::VecDeque::with_capacity(pre_roll_cap + 1);
+                for raw_chunk in room_pcm.chunks(audio::FRAME_SAMPLES) {
+                    let mut samples = Vec::with_capacity(audio::FRAME_SAMPLES);
+                    samples.extend_from_slice(raw_chunk);
+                    if samples.len() < audio::FRAME_SAMPLES {
+                        samples.resize(audio::FRAME_SAMPLES, 0);
+                    }
+                    let level = audio::Level::of(&samples);
+                    let frame = audio::CaptureFrame {
+                        samples: Arc::from(samples),
+                        index: frame_idx,
+                        level,
+                    };
+                    frame_idx += 1;
+
+                    if !wake_detected {
+                        if recent.len() >= pre_roll_cap {
+                            recent.pop_front();
+                        }
+                        recent.push_back(frame.clone());
+                        match mgr.feed(&frame.samples) {
+                            Ok(Some(det)) => {
+                                wake_detected = true;
+                                wake_score = Some(det.score);
+                                wake_at_ms = Some(det.at.as_millis() as u64);
+                                timeline.push(
+                                    "speak_audio_wake",
+                                    json!({
+                                        "id": det.id,
+                                        "score": det.score,
+                                        "at_ms": wake_at_ms,
+                                    }),
+                                );
+                                if core_tx.send(CoreEvent::QuackWakeDetected(det)).is_err() {
+                                    break;
+                                }
+                                let mut send_failed = false;
+                                for pre in recent.drain(..) {
+                                    frames_sent += 1;
+                                    if core_tx
+                                        .send(CoreEvent::MicFrame {
+                                            frame: pre,
+                                            wake_preroll: true,
+                                        })
+                                        .is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                if send_failed {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("WakeManager::feed: {e}")));
+                                return;
+                            }
+                        }
+                    } else {
+                        frames_sent += 1;
+                        if core_tx
+                            .send(CoreEvent::MicFrame {
+                                frame,
+                                wake_preroll: false,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+
+                if wake_detected {
+                    let silence_chunks = (trailing_silence_ms / 20) as usize;
+                    for _ in 0..silence_chunks {
+                        let samples = vec![0i16; audio::FRAME_SAMPLES];
+                        let level = audio::Level::of(&samples);
+                        let frame = audio::CaptureFrame {
+                            samples: Arc::from(samples),
+                            index: frame_idx,
+                            level,
+                        };
+                        frame_idx += 1;
+                        frames_sent += 1;
+                        if core_tx
+                            .send(CoreEvent::MicFrame {
+                                frame,
+                                wake_preroll: false,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            } else {
+                if mode != "barge_in" {
+                    let _ = core_tx.send(CoreEvent::Ui(UiEvent::Talk));
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                for raw_chunk in room_pcm.chunks(audio::FRAME_SAMPLES) {
+                    let mut samples = Vec::with_capacity(audio::FRAME_SAMPLES);
+                    samples.extend_from_slice(raw_chunk);
+                    if samples.len() < audio::FRAME_SAMPLES {
+                        samples.resize(audio::FRAME_SAMPLES, 0);
+                    }
+                    let level = audio::Level::of(&samples);
+                    let frame = audio::CaptureFrame {
+                        samples: Arc::from(samples),
+                        index: frame_idx,
+                        level,
+                    };
+                    frame_idx += 1;
+                    frames_sent += 1;
+                    if core_tx
+                        .send(CoreEvent::MicFrame {
+                            frame,
+                            wake_preroll: false,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let silence_chunks = (trailing_silence_ms / 20) as usize;
+                for _ in 0..silence_chunks {
+                    let samples = vec![0i16; audio::FRAME_SAMPLES];
+                    let level = audio::Level::of(&samples);
+                    let frame = audio::CaptureFrame {
+                        samples: Arc::from(samples),
+                        index: frame_idx,
+                        level,
+                    };
+                    frame_idx += 1;
+                    frames_sent += 1;
+                    if core_tx
+                        .send(CoreEvent::MicFrame {
+                            frame,
+                            wake_preroll: false,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+
+            if wait_idle_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(wait_idle_ms);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                while voice_speaking.load(Ordering::Acquire) && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+
+            let tap = player.tap_snapshot();
+            timeline.push(
+                "speak_audio_done",
+                json!({
+                    "wake_detected": wake_detected,
+                    "frames_sent": frames_sent,
+                }),
+            );
+            let _ = reply.send(Ok(json!({
+                "ok": true,
+                "wake_detected": wake_detected,
+                "wake_score": wake_score,
+                "wake_at_ms": wake_at_ms,
+                "frames_sent": frames_sent,
+                "duration_ms": frames_sent * 20,
+                "audio_tap": tap,
+            })));
+        });
+    }
+
+    #[cfg(feature = "qa")]
+    pub(super) fn handle_qa_play_external_media(
+        &mut self,
+        screen: &impl Screen,
+        args: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    ) {
+        let action = args["action"].as_str().unwrap_or("status");
+        match action {
+            "airplay_audio" => {
+                self.ensure_silent_qa_lease(120);
+                if let Some(id) = self.qa.external_media_source.take() {
+                    self.player.stop(id);
+                }
+                let title = args["title"].as_str().unwrap_or("Golden Hour").to_string();
+                let artist = args["artist"].as_str().unwrap_or("Quack Quartet").to_string();
+                let album = args["album"].as_str().unwrap_or("Midnight Counter").to_string();
+                let open_fullscreen = args["open_fullscreen"].as_bool().unwrap_or(true);
+                let duration_ms = args["duration_ms"].as_u64().unwrap_or(210_000);
+
+                self.controller.runtime.ctx.music.ingest_receiver_state(
+                    "airplay_qa",
+                    quack_agent::music::MusicProviderKind::AppleMusic,
+                    "AirPlay",
+                    &title,
+                    &artist,
+                    Some(album.clone()),
+                    None,
+                    true,
+                    0,
+                    Some(duration_ms),
+                    0,
+                    quack_agent::music::ClockConfidence::Exact,
+                    None,
+                );
+                self.last_music_artwork = None;
+                self.music_cover_rx = None;
+                self.music_cover = Some(Image::from_rgba8(make_qa_gradient_buffer(240, 240)));
+                self.music_cover_dirty = true;
+                let clip = Clip::tones(
+                    &[(261.63, 450), (329.63, 450), (392.0, 450), (523.25, 500)],
+                    50,
+                    0.25,
+                );
+                self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
+                if open_fullscreen {
+                    screen.set_page("music");
+                }
+                self.project(screen);
+                self.qa.timeline.push(
+                    "play_external_media",
+                    json!({ "action": "airplay_audio", "title": title, "artist": artist }),
+                );
+                let _ = reply.send(Ok(json!({
+                    "ok": true,
+                    "action": "airplay_audio",
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "loop_source_active": self.qa.external_media_source.is_some(),
+                    "audio_tap": self.player.tap_snapshot(),
+                })));
+            }
+            "airplay_video" => {
+                self.ensure_silent_qa_lease(120);
+                if let Some(id) = self.qa.external_media_source.take() {
+                    self.player.stop(id);
+                }
+                let open_fullscreen = args["open_fullscreen"].as_bool().unwrap_or(true);
+                let _ = self.core_tx.send(CoreEvent::Music(
+                    crate::airplay::MusicEvent::MirrorTransport(Some(crate::airplay::VideoTransport {
+                        session: 1,
+                        position: 12.0,
+                        duration: 180.0,
+                        seekable: true,
+                        playing: true,
+                    })),
+                ));
+                let clip = Clip::tones(
+                    &[(293.66, 450), (369.99, 450), (440.0, 450), (587.33, 500)],
+                    50,
+                    0.25,
+                );
+                self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
+                if open_fullscreen {
+                    screen.set_page("mirror");
+                }
+                self.project(screen);
+                self.qa.timeline.push(
+                    "play_external_media",
+                    json!({ "action": "airplay_video" }),
+                );
+                let _ = reply.send(Ok(json!({
+                    "ok": true,
+                    "action": "airplay_video",
+                    "loop_source_active": self.qa.external_media_source.is_some(),
+                    "audio_tap": self.player.tap_snapshot(),
+                })));
+            }
+            "youtube" => {
+                self.ensure_silent_qa_lease(120);
+                if let Some(id) = self.qa.external_media_source.take() {
+                    self.player.stop(id);
+                }
+                let title = args["title"].as_str().unwrap_or("QA Test Video").to_string();
+                let artist = args["artist"].as_str().unwrap_or("Quack Channel").to_string();
+                let open_fullscreen = args["open_fullscreen"].as_bool().unwrap_or(true);
+                crate::ui::webview::qa_set_youtube_active(true);
+                let frame_img = Image::from_rgba8(make_qa_gradient_buffer(320, 180));
+                screen.set_youtube_playback(
+                    true,
+                    frame_img,
+                    &title,
+                    &artist,
+                    "0:12",
+                    "3:00",
+                    0.07,
+                    false,
+                );
+                let clip = Clip::tones(
+                    &[(220.0, 450), (277.18, 450), (329.63, 450), (440.0, 500)],
+                    50,
+                    0.25,
+                );
+                self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
+                if open_fullscreen {
+                    screen.set_page("youtube");
+                }
+                self.project(screen);
+                self.qa.timeline.push(
+                    "play_external_media",
+                    json!({ "action": "youtube", "title": title }),
+                );
+                let _ = reply.send(Ok(json!({
+                    "ok": true,
+                    "action": "youtube",
+                    "active": true,
+                    "title": title,
+                    "loop_source_active": self.qa.external_media_source.is_some(),
+                    "audio_tap": self.player.tap_snapshot(),
+                })));
+            }
+            "stop" => {
+                if let Some(id) = self.qa.external_media_source.take() {
+                    self.player.stop(id);
+                }
+                self.controller.stop_local_music();
+                self.controller.set_airplay_music(None);
+                self.quack_music_active = false;
+                screen.set_music(None);
+                screen.set_music_cover(None, false);
+                screen.set_music_lyrics_open(false);
+                screen.set_music_lyrics("", "", "", "");
+                self.controller.stop_youtube_receiver();
+                let _ = self.controller.runtime.ctx.youtube.stop();
+                let _ = self.core_tx.send(CoreEvent::QaMirror(None));
+                self.project(screen);
+                self.qa.timeline.push("play_external_media", json!({ "action": "stop" }));
+                let _ = reply.send(Ok(json!({ "ok": true, "action": "stop", "playing": false })));
+            }
+            "status" => {
+                let _ = reply.send(Ok(json!({
+                    "ok": true,
+                    "music_active": self.quack_music_active,
+                    "youtube_active": crate::ui::webview::youtube_active(),
+                    "mirror_active": screen.get_mirror_active(),
+                    "loop_source_active": self
+                        .qa
+                        .external_media_source
+                        .is_some_and(|id| self.player.is_active(id)),
+                    "audio_tap": self.player.tap_snapshot(),
+                })));
+            }
+            other => {
+                let _ = reply.send(Err(format!("unknown qa.play_external_media action '{other}'")));
+            }
+        }
+    }
+
+    #[cfg(feature = "qa")]
     fn qa_locale(&self) -> Option<locale::Locale> {
         let lang = self.controller.runtime.ctx.locale().ui_language;
         let candidates = [
@@ -1638,14 +2332,66 @@ pub(super) fn qa_reply_timeout(name: &str, args: &Value) -> Duration {
     let dispatch = Duration::from_secs(2);
     match name {
         "qa.wait_for" => qa_wait_duration(args) + dispatch,
-        "qa.record" if args["action"] == "stop" => Duration::from_secs(29),
-        "qa.screenshot" => Duration::from_secs(10),
+        "qa.record" | "qa.record_av" if args["action"] == "stop" => Duration::from_secs(29),
+        "qa.screenshot" | "qa.audit_layout" => Duration::from_secs(10),
         "qa.audio_tap" if args["action"] == "save_wav" => Duration::from_secs(10),
+        "qa.speak_audio" => Duration::from_secs(45),
+        "qa.play_external_media" => Duration::from_secs(5),
         // Evdev can hold for 3 seconds and settle for 2 seconds.
         "qa.act" if args["action"] != "key" => Duration::from_secs(5) + dispatch,
         "qa.voice_turn" => Duration::from_secs(5) + dispatch,
         "qa.weather" | "qa.events" | "qa.mic" => dispatch,
         _ => dispatch,
+    }
+}
+
+#[cfg(feature = "qa")]
+#[derive(Clone)]
+pub(super) struct QaTimeline {
+    inner: Arc<Mutex<QaTimelineInner>>,
+}
+
+#[cfg(feature = "qa")]
+struct QaTimelineInner {
+    origin: Instant,
+    events: std::collections::VecDeque<Value>,
+}
+
+#[cfg(feature = "qa")]
+impl Default for QaTimeline {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(QaTimelineInner {
+                origin: Instant::now(),
+                events: std::collections::VecDeque::with_capacity(64),
+            })),
+        }
+    }
+}
+
+#[cfg(feature = "qa")]
+impl QaTimeline {
+    pub(super) fn reset(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.origin = Instant::now();
+        g.events.clear();
+    }
+
+    pub(super) fn push(&self, kind: &str, detail: Value) {
+        let mut g = self.inner.lock().unwrap();
+        if g.events.len() >= 2048 {
+            g.events.pop_front();
+        }
+        let elapsed_ms = g.origin.elapsed().as_millis() as u64;
+        g.events.push_back(json!({
+            "elapsed_ms": elapsed_ms,
+            "kind": kind,
+            "detail": detail,
+        }));
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().events.iter().cloned().collect()
     }
 }
 
@@ -1663,6 +2409,10 @@ pub(super) struct QaDriverState {
     pub(super) last_ui_tick_ms: f64,
     pub(super) mic_overridden: bool,
     pub(super) date_overridden: bool,
+    pub(super) timeline: QaTimeline,
+    pub(super) last_timeline_page: String,
+    pub(super) last_timeline_state: String,
+    pub(super) external_media_source: Option<SourceId>,
 }
 
 #[cfg(feature = "qa")]
@@ -1678,6 +2428,7 @@ pub(super) struct QaRecording {
     pub(super) last_capture: Instant,
     pub(super) interval: Duration,
     pub(super) max_frames: usize,
+    pub(super) native_res: bool,
     pub(super) frames: Vec<crate::quack_qa::RecordedFrame>,
 }
 
@@ -1687,6 +2438,43 @@ pub(super) struct QaWaiter {
     pub(super) started: Instant,
     pub(super) deadline: Instant,
     pub(super) reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+}
+
+#[cfg(feature = "qa")]
+fn value_matches_predicate(actual: Option<&Value>, expected: &Value) -> bool {
+    if let Some(pred_obj) = expected.as_object()
+        && !pred_obj.is_empty()
+        && pred_obj.keys().all(|k| k.starts_with('$'))
+    {
+        let actual_val = actual.unwrap_or(&Value::Null);
+        for (op, target) in pred_obj {
+            let ok = match op.as_str() {
+                "$ne" => actual_val != target,
+                "$gte" => actual_val
+                    .as_f64()
+                    .zip(target.as_f64())
+                    .is_some_and(|(a, b)| a >= b),
+                "$lte" => actual_val
+                    .as_f64()
+                    .zip(target.as_f64())
+                    .is_some_and(|(a, b)| a <= b),
+                "$contains" => match (actual_val, target) {
+                    (Value::String(hay), Value::String(needle)) => hay.contains(needle.as_str()),
+                    (Value::Array(arr), item) => arr.contains(item),
+                    _ => false,
+                },
+                "$in" => target
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|item| item == actual_val)),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        return true;
+    }
+    actual == Some(expected)
 }
 
 #[cfg(feature = "qa")]
@@ -1705,12 +2493,103 @@ impl QaWaiter {
                 }
                 continue;
             }
-            if snap.get(k) != Some(v) {
+            if !value_matches_predicate(snap.get(k), v) {
                 return false;
             }
         }
         true
     }
+}
+
+#[cfg(feature = "qa")]
+fn make_qa_gradient_buffer(cw: u32, ch: u32) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(cw, ch);
+    let pixels = buf.make_mut_slice();
+    for y in 0..ch {
+        for x in 0..cw {
+            let r = (24 + (x * 180 / cw.max(1))) as u8;
+            let g = (38 + (y * 140 / ch.max(1))) as u8;
+            let b = (72 + ((cw - x) * 90 / cw.max(1))) as u8;
+            pixels[(y * cw + x) as usize] = slint::Rgba8Pixel { r, g, b, a: 255 };
+        }
+    }
+    buf
+}
+
+#[cfg(feature = "qa")]
+fn validate_qa_input_file(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("QA input path must not be empty".into());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "QA input path {} must not contain '..'",
+            path.display()
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "QA input path {} must be absolute",
+            path.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat QA input {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "QA input path {} must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "qa")]
+fn read_qa_input_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    validate_qa_input_file(path)?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat QA input {}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "QA input {} exceeds max size ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("read QA input {}: {e}", path.display()))
+}
+
+#[cfg(feature = "qa")]
+fn resolve_qa_wake_manifest(
+    explicit: Option<&str>,
+    state_dir: &Path,
+    character_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        validate_qa_input_file(&p)?;
+        return Ok(p);
+    }
+    let mut candidates = vec![state_dir.join("wakewords/hey_quack.json")];
+    if let Some(opt_root) = character_dir.parent().and_then(|p| p.parent()) {
+        candidates.push(opt_root.join("wakewords/hey_quack.json"));
+    }
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        candidates.push(repo_root.join("wakewords/hey_quack.json"));
+    }
+    candidates.push(PathBuf::from("/work/wakewords/hey_quack.json"));
+    candidates.push(PathBuf::from("/opt/quack/wakewords/hey_quack.json"));
+    candidates.push(PathBuf::from("/opt/home-companion/wakewords/hey_quack.json"));
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "no hey_quack.json wake word manifest found".to_string())
 }
 
 #[cfg(any(test, feature = "qa"))]
@@ -1875,5 +2754,55 @@ mod qa_label_tests {
             find_element_by_label(&elements, "Do Not Disturb").unwrap()["ref"],
             "@e1"
         );
+    }
+
+    #[test]
+    fn qa_waiter_matches_scalars_and_predicates() {
+        let snap = json!({
+            "page": "music",
+            "state": "speaking",
+            "volume": 55,
+            "voice_answer": "The kitchen light is now on.",
+            "spoken_languages": ["en", "he"],
+            "meta": { "nested": 1 }
+        });
+
+        let make_waiter = |expected: serde_json::Value| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            super::QaWaiter {
+                expected,
+                started: std::time::Instant::now(),
+                deadline: std::time::Instant::now(),
+                reply: tx,
+            }
+        };
+
+        // Scalar equality and settled check preserved
+        assert!(make_waiter(json!({ "page": "music", "settled": true })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "page": "music", "settled": true })).matches(&snap, false));
+        assert!(!make_waiter(json!({ "page": "clock" })).matches(&snap, true));
+
+        // $ne
+        assert!(make_waiter(json!({ "state": { "$ne": "idle" } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "state": { "$ne": "speaking" } })).matches(&snap, true));
+
+        // $gte and $lte (single and combined)
+        assert!(make_waiter(json!({ "volume": { "$gte": 50, "$lte": 60 } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "volume": { "$gte": 60 } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "volume": { "$lte": 50 } })).matches(&snap, true));
+
+        // $contains (string substring and array membership)
+        assert!(make_waiter(json!({ "voice_answer": { "$contains": "kitchen light" } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "voice_answer": { "$contains": "bedroom" } })).matches(&snap, true));
+        assert!(make_waiter(json!({ "spoken_languages": { "$contains": "he" } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "spoken_languages": { "$contains": "fr" } })).matches(&snap, true));
+
+        // $in
+        assert!(make_waiter(json!({ "state": { "$in": ["listening", "speaking"] } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "state": { "$in": ["idle", "thinking"] } })).matches(&snap, true));
+
+        // Non-predicate literal object equality fallback
+        assert!(make_waiter(json!({ "meta": { "nested": 1 } })).matches(&snap, true));
+        assert!(!make_waiter(json!({ "meta": { "nested": 2 } })).matches(&snap, true));
     }
 }
