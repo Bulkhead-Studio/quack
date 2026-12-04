@@ -116,6 +116,8 @@ component YouTubeCard inherits Rectangle {
         }
 
         yt-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: root.video.title;
             clicked => {
                 Feedback.tap();
                 root.clicked(root.video.id);
@@ -150,11 +152,31 @@ component YouTubeScrubber inherits Rectangle {
     callback seek-to(int);
     callback user-interacted();
 
-    property <float> shown-ratio: clamp(root.scrubbing ? root.scrub-ratio : root.progress, 0.0, 1.0);
+    property <bool> pending-seek: false;
+    property <float> pending-ratio: 0.0;
+    property <float> shown-ratio: clamp(root.scrubbing ? root.scrub-ratio : (root.pending-seek ? root.pending-ratio : root.progress), 0.0, 1.0);
     property <int> preview-secs: round(root.shown-ratio * max(0, root.duration-secs));
     property <int> preview-mins: floor(root.preview-secs / 60);
     property <int> preview-rem: mod(root.preview-secs, 60);
     property <string> preview-text: (root.preview-mins < 10 ? "0" : "") + root.preview-mins + ":" + (root.preview-rem < 10 ? "0" : "") + root.preview-rem;
+
+    pending-seek-timer := Timer {
+        interval: 1500ms;
+        running: root.pending-seek;
+        triggered => {
+            root.pending-seek = false;
+        }
+    }
+
+    changed progress => {
+        if (root.pending-seek && abs(root.progress - root.pending-ratio) <= 0.03) {
+            root.pending-seek = false;
+        }
+    }
+
+    changed duration-secs => {
+        root.pending-seek = false;
+    }
 
     height: 44px;
     background: transparent;
@@ -219,6 +241,7 @@ component YouTubeScrubber inherits Rectangle {
         accessible-label: "Seek video position";
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
+                root.pending-seek = false;
                 root.scrubbing = true;
                 root.scrub-ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
                 root.user-interacted();
@@ -228,6 +251,11 @@ component YouTubeScrubber inherits Rectangle {
                 root.user-interacted();
             } else if (ev.kind == PointerEventKind.up && root.scrubbing) {
                 root.scrub-ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                if (root.duration-secs > 0) {
+                    root.pending-ratio = root.scrub-ratio;
+                    root.pending-seek = true;
+                    pending-seek-timer.restart();
+                }
                 root.scrubbing = false;
                 root.user-interacted();
                 Feedback.tap();
@@ -335,8 +363,8 @@ component YouTubeAutoplayPill inherits Rectangle {
     callback toggled();
 
     width: ap-row.preferred-width;
-    height: 38px;
-    border-radius: 19px;
+    height: 44px;
+    border-radius: 22px;
     transform-scale: ap-touch.pressed ? 0.96 : 1.0;
     background: root.autoplay-next ? Theme.surface-2 : #0a0c11a8;
     border-width: 1px;
@@ -471,6 +499,8 @@ component YouTubeUpNextRow inherits Rectangle {
     }
 
     row-touch := TouchArea {
+        accessible-role: button;
+        accessible-label: root.video.title;
         clicked => {
             Feedback.tap();
             root.clicked(root.video.id);
@@ -486,6 +516,7 @@ export component QuackYouTubeApp inherits Rectangle {
     in property <bool> discoverable;
     in property <bool> receiver-active;
     in-out property <bool> playing: false;
+    in property <bool> loading: false;
     in property <image> frame;
     in property <string> current-title: "";
     in property <string> current-channel: "";
@@ -498,8 +529,11 @@ export component QuackYouTubeApp inherits Rectangle {
     in-out property <bool> autoplay-next: true;
     in property <int> eos-countdown: 0;
     in-out property <bool> paused: false;
+    in-out property <length> browse-scroll-y: 0px;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
+    out property <bool> qa-hud-shown: root.hud-shown;
+    out property <int> qa-seek-flash: root.seek-flash;
     callback video-clicked(string);
     callback category-changed(string);
     callback viewer-clicked();
@@ -511,6 +545,7 @@ export component QuackYouTubeApp inherits Rectangle {
     callback toggle-autoplay();
     callback play-up-next();
     callback cancel-autoplay();
+    callback back-to-browse();
     callback stop();
     callback back();
     callback talk-clicked();
@@ -546,12 +581,14 @@ export component QuackYouTubeApp inherits Rectangle {
         easing: ease-out;
     }
 
-    function bump-hud() {
+    public function bump-hud() {
         root.hud-visible = true;
         hud-timer.restart();
     }
 
     changed playing => {
+        root.tap-pending = false;
+        root.seek-flash = 0;
         if (root.playing) {
             root.hud-visible = true;
             root.scrubbing = false;
@@ -561,6 +598,8 @@ export component QuackYouTubeApp inherits Rectangle {
     }
 
     changed current-title => {
+        root.tap-pending = false;
+        root.seek-flash = 0;
         root.eos-dismissed = false;
         root.hud-visible = true;
         hud-timer.restart();
@@ -582,9 +621,8 @@ export component QuackYouTubeApp inherits Rectangle {
 
     tap-window-timer := Timer {
         interval: 300ms;
-        running: false;
+        running: root.tap-pending;
         triggered => {
-            self.running = false;
             root.tap-pending = false;
             root.hud-visible = !root.hud-visible;
             if (root.hud-visible) {
@@ -595,9 +633,8 @@ export component QuackYouTubeApp inherits Rectangle {
 
     seek-flash-timer := Timer {
         interval: 700ms;
-        running: false;
+        running: root.seek-flash != 0;
         triggered => {
-            self.running = false;
             root.seek-flash = 0;
         }
     }
@@ -607,7 +644,7 @@ export component QuackYouTubeApp inherits Rectangle {
     background: #000000;
 
     // ---- Browse mode ----
-    if !root.playing: Rectangle {
+    if !root.playing && !root.loading: Rectangle {
         width: parent.width;
         height: parent.height;
         background: #000000;
@@ -739,8 +776,11 @@ export component QuackYouTubeApp inherits Rectangle {
                     }
 
                     tab-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: cat;
                         clicked => {
                             Feedback.tap();
+                            root.browse-scroll-y = 0px;
                             root.category = cat;
                             root.category-changed(cat);
                         }
@@ -756,6 +796,7 @@ export component QuackYouTubeApp inherits Rectangle {
             width: root.grid-w;
             height: root.height - 176px;
             content-height: max(self.height, ceil(root.videos.length / root.grid-cols) * 220px - 20px);
+            content-y <=> root.browse-scroll-y;
 
             for v[i] in root.videos: YouTubeCard {
                 width: root.card-w;
@@ -769,6 +810,68 @@ export component QuackYouTubeApp inherits Rectangle {
 
     }
 
+    // ---- Loading stage (immediate feedback while yt-dlp / libmpv2 buffers first frame) ----
+    if !root.playing && root.loading: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+
+        QuackCornerButton {
+            x: root.portrait ? 16px : 22px;
+            y: root.portrait ? 14px : 18px;
+            circle-size: root.portrait ? 48px : 52px;
+            icon-size: root.portrait ? 22px : 24px;
+            icon: QuackIcons.arrow-left;
+            glass: true;
+            still: root.still;
+            accessible-role: button;
+            accessible-label: "Back";
+            clicked => {
+                Feedback.back();
+                root.back-to-browse();
+            }
+        }
+
+        QuackCornerButton {
+            x: root.portrait ? (parent.width - 80px) : (parent.width - 86px);
+            y: root.portrait ? 14px : 18px;
+            circle-size: root.portrait ? 48px : 52px;
+            icon-size: root.portrait ? 20px : 22px;
+            icon: QuackIcons.stop-square;
+            glass: true;
+            still: root.still;
+            accessible-role: button;
+            accessible-label: "Stop YouTube";
+            clicked => {
+                root.stop();
+            }
+        }
+
+        VerticalLayout {
+            x: 64px;
+            y: (parent.height - 120px) / 2;
+            width: parent.width - 128px;
+            height: 120px;
+            alignment: center;
+            spacing: 12px;
+
+            Text {
+                text: root.current-title != "" ? root.current-title : "YouTube";
+                font-size: 28px;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: "Loading video…";
+                font-size: 20px;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
     // ---- Playback stage: Landscape (16:9 full-bleed + auto-hiding 4s HUD + double-tap seek) ----
     if root.playing && !root.portrait: Rectangle {
         width: parent.width;
@@ -776,7 +879,7 @@ export component QuackYouTubeApp inherits Rectangle {
         background: #000000;
         clip: true;
 
-        // 16:9 video frame centered on #000000.
+        // 16:9 video frame centered on #000000 (keeps 40px dark top/bottom letterbox margins).
         Image {
             x: 0;
             width: parent.width;
@@ -786,7 +889,7 @@ export component QuackYouTubeApp inherits Rectangle {
             image-fit: cover;
         }
 
-        // Video stage single-tap (toggle HUD) & double-tap (left/right 35% seek +/-10s).
+        // Video stage single-tap (center toggles HUD immediately) & double-tap (left/right 35% seek +/-10s).
         stage-touch := TouchArea {
             x: 0;
             y: 0;
@@ -794,9 +897,14 @@ export component QuackYouTubeApp inherits Rectangle {
             height: parent.height;
             clicked => {
                 let zone = self.mouse-x < self.width * 0.35 ? -1 : (self.mouse-x > self.width * 0.65 ? 1 : 0);
-                if (root.tap-pending && root.tap-zone == zone && zone != 0) {
+                if (zone == 0) {
                     root.tap-pending = false;
-                    tap-window-timer.running = false;
+                    root.hud-visible = !root.hud-visible;
+                    if (root.hud-visible) {
+                        hud-timer.restart();
+                    }
+                } else if (root.tap-pending && root.tap-zone == zone) {
+                    root.tap-pending = false;
                     Feedback.tap();
                     root.seek(zone * 10);
                     root.seek-flash = zone * 10;
@@ -871,6 +979,15 @@ export component QuackYouTubeApp inherits Rectangle {
                 background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
             }
 
+            TouchArea {
+                enabled: root.controls-reveal > 0.1;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.bump-hud();
+                    }
+                }
+            }
+
             QuackCornerButton {
                 x: 22px;
                 y: 18px;
@@ -883,7 +1000,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 accessible-label: "Back";
                 clicked => {
                     Feedback.back();
-                    root.back();
+                    root.back-to-browse();
                 }
             }
 
@@ -904,7 +1021,7 @@ export component QuackYouTubeApp inherits Rectangle {
 
             Text {
                 x: 102px;
-                y: 22px;
+                y: 44px;
                 width: parent.width - 208px;
                 text: root.current-title;
                 font-size: 26px;
@@ -914,7 +1031,7 @@ export component QuackYouTubeApp inherits Rectangle {
             }
             Text {
                 x: 102px;
-                y: 56px;
+                y: 80px;
                 width: parent.width - 208px;
                 text: root.current-channel;
                 font-size: 18px;
@@ -923,12 +1040,12 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        // Bottom HUD (slides cleanly via controls-reveal y offset + opacity).
+        // Bottom HUD (slides cleanly via controls-reveal y offset + opacity; clears 52px bottom swipe bar).
         Rectangle {
             x: 0;
-            y: parent.height - 240px + 120px * (1.0 - root.controls-reveal);
+            y: parent.height - 248px + 120px * (1.0 - root.controls-reveal);
             width: parent.width;
-            height: 240px;
+            height: 248px;
             opacity: root.controls-reveal;
             visible: root.controls-reveal > 0.001;
 
@@ -936,14 +1053,23 @@ export component QuackYouTubeApp inherits Rectangle {
                 x: 0;
                 y: 0;
                 width: parent.width;
-                height: 240px;
+                height: 248px;
                 background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
+            }
+
+            TouchArea {
+                enabled: root.controls-reveal > 0.1;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.bump-hud();
+                    }
+                }
             }
 
             // Interactive 44px scrubber.
             YouTubeScrubber {
                 x: 64px;
-                y: 42px;
+                y: 26px;
                 width: parent.width - 128px;
                 progress: root.progress;
                 duration-secs: root.duration-secs;
@@ -955,7 +1081,7 @@ export component QuackYouTubeApp inherits Rectangle {
 
             Text {
                 x: 64px;
-                y: 84px;
+                y: 68px;
                 text: root.display-pos-text;
                 font-family: "Inter Tnum";
                 font-size: 18px;
@@ -963,7 +1089,7 @@ export component QuackYouTubeApp inherits Rectangle {
             }
             Text {
                 x: parent.width - 64px - self.preferred-width;
-                y: 84px;
+                y: 68px;
                 width: self.preferred-width;
                 text: root.duration;
                 font-family: "Inter Tnum";
@@ -974,7 +1100,7 @@ export component QuackYouTubeApp inherits Rectangle {
             // 5-button glass transport row (Play/Pause stays optically centered).
             YouTubeTransportRow {
                 x: (parent.width - 400px) / 2;
-                y: 116px;
+                y: 100px;
                 paused: root.paused;
                 still: root.still;
                 previous-video => { root.previous-video(); }
@@ -986,7 +1112,7 @@ export component QuackYouTubeApp inherits Rectangle {
 
             YouTubeAutoplayPill {
                 x: parent.width - 64px - self.width;
-                y: 135px;
+                y: 116px;
                 autoplay-next <=> root.autoplay-next;
                 still: root.still;
                 toggled => {
@@ -1153,9 +1279,14 @@ export component QuackYouTubeApp inherits Rectangle {
                 height: parent.height;
                 clicked => {
                     let zone = self.mouse-x < self.width * 0.35 ? -1 : (self.mouse-x > self.width * 0.65 ? 1 : 0);
-                    if (root.tap-pending && root.tap-zone == zone && zone != 0) {
+                    if (zone == 0) {
                         root.tap-pending = false;
-                        tap-window-timer.running = false;
+                        root.hud-visible = !root.hud-visible;
+                        if (root.hud-visible) {
+                            hud-timer.restart();
+                        }
+                    } else if (root.tap-pending && root.tap-zone == zone) {
+                        root.tap-pending = false;
                         Feedback.tap();
                         root.seek(zone * 10);
                         root.seek-flash = zone * 10;
@@ -1227,6 +1358,15 @@ export component QuackYouTubeApp inherits Rectangle {
                     background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
                 }
 
+                TouchArea {
+                    enabled: root.controls-reveal > 0.1;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            root.bump-hud();
+                        }
+                    }
+                }
+
                 QuackCornerButton {
                     x: 16px;
                     y: 14px;
@@ -1239,7 +1379,7 @@ export component QuackYouTubeApp inherits Rectangle {
                     accessible-label: "Back";
                     clicked => {
                         Feedback.back();
-                        root.back();
+                        root.back-to-browse();
                     }
                 }
 
@@ -1413,9 +1553,9 @@ export component QuackYouTubeApp inherits Rectangle {
             }
 
             YouTubeScrubber {
-                x: 28px;
+                x: 42px;
                 y: 78px;
-                width: parent.width - 56px;
+                width: parent.width - 84px;
                 progress: root.progress;
                 duration-secs: root.duration-secs;
                 scrubbing <=> root.scrubbing;
@@ -1425,7 +1565,7 @@ export component QuackYouTubeApp inherits Rectangle {
             }
 
             Text {
-                x: 28px;
+                x: 42px;
                 y: 120px;
                 text: root.display-pos-text;
                 font-family: "Inter Tnum";
@@ -1433,7 +1573,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 color: Theme.text-2;
             }
             Text {
-                x: parent.width - 28px - self.preferred-width;
+                x: parent.width - 42px - self.preferred-width;
                 y: 120px;
                 width: self.preferred-width;
                 text: root.duration;
@@ -1456,7 +1596,7 @@ export component QuackYouTubeApp inherits Rectangle {
 
             YouTubeAutoplayPill {
                 x: parent.width - 28px - self.width;
-                y: 171px;
+                y: 168px;
                 autoplay-next <=> root.autoplay-next;
                 still: root.still;
                 toggled => {
@@ -1495,10 +1635,10 @@ export component QuackYouTubeApp inherits Rectangle {
         }
 
         if root.up-next.length > 0: Flickable {
-            x: 24px;
+            x: 28px;
             y: video-h + ctrl-h + 52px;
-            width: parent.width - 48px;
-            height: parent.height - (video-h + ctrl-h + 68px);
+            width: parent.width - 56px;
+            height: max(0px, parent.height - (video-h + ctrl-h + 76px));
             content-height: max(self.height, root.up-next.length * 120px - 12px);
 
             for v[i] in root.up-next: YouTubeUpNextRow {

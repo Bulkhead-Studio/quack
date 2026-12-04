@@ -1099,6 +1099,10 @@ impl QuackUiDriver {
         };
 
         let keep_last_frame_for_eos = yt_playing && pb.eos_countdown_secs.is_some();
+        #[cfg(feature = "qa")]
+        let qa_frame = self.qa.youtube_frame.clone();
+        #[cfg(not(feature = "qa"))]
+        let qa_frame: Option<(Image, u32, u32)> = None;
 
         let (frame, browse_rows, up_next_rows, ext_update, meta_changed, stopped_now) = NATIVE_YT_UI.with(|cell| {
             let mut st = cell.borrow_mut();
@@ -1126,17 +1130,26 @@ impl QuackUiDriver {
                 .poll_frame(
                     crate::youtube_player::is_visible() || keep_last_frame_for_eos,
                     pb.status == YouTubeStatus::Paused || keep_last_frame_for_eos,
-                );
+                )
+                .or_else(|| yt_playing.then(|| qa_frame.clone()).flatten());
 
             let thumbs_arc = Arc::clone(&st.thumbs);
             let mut to_fetch = Vec::new();
             let thumb_rev = {
                 let mut cache = thumbs_arc.lock().unwrap();
                 for v in results.iter().chain(up_next.iter()) {
-                    if is_valid_youtube_video_id(&v.video_id)
-                        && !cache.contains(&v.video_id)
-                        && cache.mark_pending(v.video_id.clone())
-                    {
+                    if !is_valid_youtube_video_id(&v.video_id) || cache.contains(&v.video_id) {
+                        continue;
+                    }
+                    #[cfg(feature = "qa")]
+                    if v.video_id.starts_with("qk") {
+                        cache.insert_state(
+                            v.video_id.clone(),
+                            CachedThumbState::Ready(make_qa_youtube_thumb(&v.video_id)),
+                        );
+                        continue;
+                    }
+                    if cache.mark_pending(v.video_id.clone()) {
                         to_fetch.push(v.video_id.clone());
                     }
                 }
@@ -1150,7 +1163,18 @@ impl QuackUiDriver {
                 self.controller.tokio_rt.spawn(async move {
                     let state = match fetch_and_decode_yt_thumb(&yt_svc, &vid).await {
                         Some(buf) => CachedThumbState::Ready(buf),
-                        None => CachedThumbState::Failed,
+                        None => {
+                            #[cfg(feature = "qa")]
+                            if std::env::var_os("QUACK_QA_FIXTURES").is_some() {
+                                CachedThumbState::Ready(make_qa_youtube_thumb(&vid))
+                            } else {
+                                CachedThumbState::Failed
+                            }
+                            #[cfg(not(feature = "qa"))]
+                            {
+                                CachedThumbState::Failed
+                            }
+                        }
                     };
                     cache.lock().unwrap().insert_state(vid, state);
                     dirty.mark();
@@ -1277,7 +1301,8 @@ impl QuackUiDriver {
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
         let youtube = &self.controller.runtime.ctx.youtube;
         let revision = youtube.stop_revision();
-        if revision != self.last_youtube_stop_revision {
+        let stopped_by_control = revision != self.last_youtube_stop_revision;
+        if stopped_by_control {
             self.last_youtube_stop_revision = revision;
             self.controller.stop_youtube_receiver();
         }
@@ -1318,7 +1343,12 @@ impl QuackUiDriver {
                         .core_tx
                         .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
                 }
-                if state.viewer_backend == YouTubeViewerBackend::NativeGStreamer
+                #[cfg(feature = "qa")]
+                let skip_native_launch = self.qa.youtube_frame.is_some();
+                #[cfg(not(feature = "qa"))]
+                let skip_native_launch = false;
+                if !skip_native_launch
+                    && state.viewer_backend == YouTubeViewerBackend::NativeGStreamer
                     && matches!(state.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
                     && let Some(ref vid) = state.video_id
                 {
@@ -1332,8 +1362,20 @@ impl QuackUiDriver {
                 }
             }
         }
+        #[cfg(feature = "qa")]
+        if self.qa.youtube_frame.is_some() {
+            let qa_active = matches!(
+                youtube.playback_state().status,
+                YouTubeStatus::Playing | YouTubeStatus::Paused
+            );
+            crate::ui::webview::qa_set_youtube_active(qa_active);
+        }
         let receiver_active = crate::ui::webview::youtube_active();
-        if self.last_youtube_webview_active && !receiver_active && !just_launched {
+        if self.last_youtube_webview_active
+            && !receiver_active
+            && !just_launched
+            && !stopped_by_control
+        {
             let state = youtube.playback_state();
             if state.status != YouTubeStatus::Idle && state.eos_countdown_secs.is_none() {
                 let _ = youtube.stop();
@@ -1753,6 +1795,57 @@ pub(super) fn decode_image_bytes(bytes: &[u8], bounds: Option<(u32, u32)>) -> Op
         height,
         pixels: rgba.into_raw(),
     })
+}
+
+/// Generates a deterministic 16:9 gradient thumbnail for offline QA fixture IDs (`qk*`).
+#[cfg(feature = "qa")]
+fn make_qa_youtube_thumb(video_id: &str) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+    const W: u32 = 320;
+    const H: u32 = 180;
+    let hash = video_id.bytes().fold(0x811c_9dc5_u32, |acc, b| {
+        acc.wrapping_mul(0x0100_0193) ^ u32::from(b)
+    });
+    const PALETTES: [([u8; 3], [u8; 3]); 6] = [
+        ([28, 72, 138], [84, 152, 224]),
+        ([112, 42, 92], [214, 96, 128]),
+        ([26, 94, 78], [66, 178, 132]),
+        ([124, 68, 28], [224, 148, 62]),
+        ([54, 52, 124], [128, 108, 212]),
+        ([88, 38, 42], [192, 88, 74]),
+    ];
+    let (c0, c1) = PALETTES[(hash as usize) % PALETTES.len()];
+    let cx = W as i32 / 2;
+    let cy = H as i32 / 2;
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(W, H);
+    let pixels = buf.make_mut_slice();
+    for y in 0..H {
+        let fy = (y * 256 / H) as u32;
+        for x in 0..W {
+            let fx = (x * 256 / W) as u32;
+            let mix = (fx + fy) / 2;
+            let mut r = ((u32::from(c0[0]) * (256 - mix) + u32::from(c1[0]) * mix) >> 8) as u8;
+            let mut g = ((u32::from(c0[1]) * (256 - mix) + u32::from(c1[1]) * mix) >> 8) as u8;
+            let mut b = ((u32::from(c0[2]) * (256 - mix) + u32::from(c1[2]) * mix) >> 8) as u8;
+            let dx = x as i32 - cx;
+            let dy = y as i32 - cy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= 24 * 24 {
+                // Dark translucent disc with centered white play triangle.
+                let in_tri = dx >= -7 && dx <= 11 && dy.abs() * 18 <= (11 - dx) * 11;
+                if in_tri {
+                    r = 248;
+                    g = 244;
+                    b = 238;
+                } else {
+                    r = r / 3 + 12;
+                    g = g / 3 + 12;
+                    b = b / 3 + 16;
+                }
+            }
+            pixels[(y * W + x) as usize] = slint::Rgba8Pixel { r, g, b, a: 255 };
+        }
+    }
+    buf
 }
 
 #[cfg(test)]

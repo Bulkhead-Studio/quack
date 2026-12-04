@@ -504,6 +504,7 @@ pub fn qa_tool_descriptors() -> Value {
                     "artist": { "type": "string" },
                     "album": { "type": "string" },
                     "open_fullscreen": { "type": "boolean" },
+                    "browse": { "type": "boolean" },
                     "duration_ms": { "type": "integer" }
                 }
             }),
@@ -902,10 +903,41 @@ pub fn audit_layout(
     }
 
     // 1. viewport_overflow
+    let in_bounds_flicks: Vec<[f32; 4]> = flick_rects
+        .iter()
+        .copied()
+        .filter(|[fx, fy, fw, fh]| {
+            *fx >= -2.0 && *fy >= -2.0 && *fx + *fw <= vw + 2.0 && *fy + *fh <= vh + 2.0
+        })
+        .collect();
     for el in &parsed {
         let completely_offscreen =
             el.x + el.w <= 1.0 || el.x >= vw - 1.0 || el.y + el.h <= 1.0 || el.y >= vh - 1.0;
         if el.in_scroll_list && completely_offscreen {
+            continue;
+        }
+        // Elements inside an in-bounds Flickable legitimately clip along that scroll axis,
+        // including Slint's internal Flickable viewport box and partially scrolled list rows.
+        let clipped_along_flick_axis = el.type_name != "Flickable"
+            && in_bounds_flicks.iter().any(|[fx, fy, fw, fh]| {
+                let is_h_strip = *fh <= 160.0 && *fw >= *fh * 2.0;
+                let v_scroll_clipped = !is_h_strip
+                    && el.x >= -2.0
+                    && el.x + el.w <= vw + 2.0
+                    && el.x >= *fx - 2.0
+                    && el.x + el.w <= *fx + *fw + 2.0
+                    && el.y + el.h > *fy - 2.0
+                    && el.y < *fy + *fh + 2.0;
+                let h_scroll_clipped = is_h_strip
+                    && el.y >= -2.0
+                    && el.y + el.h <= vh + 2.0
+                    && el.y >= *fy - 2.0
+                    && el.y + el.h <= *fy + *fh + 2.0
+                    && el.x + el.w > *fx - 2.0
+                    && el.x < *fx + *fw + 2.0;
+                v_scroll_clipped || h_scroll_clipped
+            });
+        if clipped_along_flick_axis {
             continue;
         }
         // Intentional full-bleed background/Ken Burns zoom (e.g. Photo Screensaver 1.12x pan)
@@ -3293,6 +3325,96 @@ mod tests {
                 .iter()
                 .any(|f| f["code"] == "viewport_overflow" && f["severity"] == "blocker"),
             "expected blocker viewport_overflow on MusicBar::play-touch: {report_bar}"
+        );
+
+        // (h) Partially clipped vertical Flickable viewport + rows on 800x1280 pass cleanly,
+        // while cross-axis horizontal overflow inside the Flickable still fails blocker viewport_overflow.
+        let flick_tree = json!({
+            "viewport": [800, 1280],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "Flickable",
+                    "type": "Flickable",
+                    "bounds": [28.0, 750.0, 744.0, 506.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e2",
+                    "id": "",
+                    "type": "Rectangle",
+                    "bounds": [28.0, 750.0, 744.0, 1308.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                },
+                {
+                    "ref": "@e3",
+                    "id": "YouTubeUpNextRow::row-touch",
+                    "type": "TouchArea",
+                    "bounds": [28.0, 1230.0, 744.0, 108.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e4",
+                    "id": "",
+                    "type": "Text",
+                    "label": "Next clipped row title",
+                    "bounds": [212.0, 1246.0, 544.0, 48.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_flick = audit_layout(
+            &flick_tree,
+            &json!({ "page": "youtube", "portrait": true }),
+            Some(&non_black_buf(800, 1280)),
+        );
+        assert!(
+            !report_flick["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "viewport_overflow"),
+            "clipped Flickable rows must not trigger viewport_overflow: {report_flick}"
+        );
+
+        let flick_x_overflow_tree = json!({
+            "viewport": [800, 1280],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "Flickable",
+                    "type": "Flickable",
+                    "bounds": [28.0, 750.0, 744.0, 506.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e2",
+                    "id": "",
+                    "type": "Text",
+                    "label": "Too wide label",
+                    "bounds": [700.0, 800.0, 150.0, 48.0],
+                    "opacity": 1.0,
+                    "interactive": false
+                }
+            ]
+        });
+        let report_flick_x = audit_layout(
+            &flick_x_overflow_tree,
+            &json!({ "page": "youtube", "portrait": true }),
+            Some(&non_black_buf(800, 1280)),
+        );
+        assert!(
+            report_flick_x["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "viewport_overflow" && f["severity"] == "blocker"),
+            "cross-axis overflow inside Flickable must still fail blocker viewport_overflow: {report_flick_x}"
         );
     }
 

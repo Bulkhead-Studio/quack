@@ -182,7 +182,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    property <float> whisper-opacity: max(0.0, (root.open-progress - 0.3) / 0.7);
+    property <float> backdrop-opacity: clamp(root.open-progress * 1.8, 0.0, 1.0);
+    property <float> whisper-opacity: max(0.0, (root.open-progress - 0.15) / 0.85);
     property <string> cur-caption: root.active-slot == 0 ? root.slot-a.caption : root.slot-b.caption;
     property <string> cur-album: root.active-slot == 0 ? root.slot-a.album-label : root.slot-b.album-label;
     property <string> active-memory-badge: root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge;
@@ -244,14 +245,14 @@ export component QuackScreensaverOverlay inherits Rectangle {
     background: transparent;
     visible: root.open-progress > 0.001;
 
-    // Solid #000000 backdrop fades independently (never parent opacity over other screens).
+    // Solid #000000 backdrop prevents bleed-through without eclipsing the fading-in photo.
     Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
         height: parent.height;
         background: #000000;
-        opacity: root.open-progress;
+        opacity: root.backdrop-opacity;
     }
 
     // Clipped photo stage with subtle 1.07 -> 1.00 cinematic settle-in scale.

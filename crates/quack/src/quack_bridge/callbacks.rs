@@ -452,16 +452,20 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_viewer_clicked(move || {
-                match c.runtime.ctx.youtube.playback_state().status {
-                    YouTubeStatus::Playing => {
-                        c.invoke_touch("youtube.control", json!({ "action": "pause" }));
-                    }
-                    YouTubeStatus::Paused => {
-                        c.invoke_touch("youtube.control", json!({ "action": "resume" }));
-                    }
-                    YouTubeStatus::Idle | YouTubeStatus::Browsing => {
-                        c.invoke_touch("app.open", json!({ "app": "youtube" }));
-                    }
+                c.invoke_touch("app.open", json!({ "app": "youtube" }));
+                if c.runtime.ctx.youtube.last_results().is_empty()
+                    && matches!(
+                        c.runtime.ctx.youtube.playback_state().status,
+                        YouTubeStatus::Idle | YouTubeStatus::Browsing
+                    )
+                {
+                    c.invoke_touch(
+                        "youtube.search",
+                        json!({
+                            "query": "popular family music kids",
+                            "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
+                        }),
+                    );
                 }
             });
         }
@@ -478,11 +482,11 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_seek(move |delta| {
-                let pos = c.runtime.ctx.youtube.playback_state().position_secs as i64;
                 c.invoke_touch(
                     "youtube.control",
                     json!({
-                        "action": "seek", "position_secs": (pos + i64::from(delta)).max(0)
+                        "action": "seek_delta",
+                        "position_secs": i64::from(delta),
                     }),
                 );
             });
@@ -524,6 +528,21 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_youtube_cancel_autoplay(move || {
                 c.invoke_touch("youtube.control", json!({ "action": "cancel_autoplay" }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_youtube_back_to_browse(move || {
+                c.invoke_touch("youtube.control", json!({ "action": "browse" }));
+                if c.runtime.ctx.youtube.last_results().is_empty() {
+                    c.invoke_touch(
+                        "youtube.search",
+                        json!({
+                            "query": "popular family music kids",
+                            "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
+                        }),
+                    );
+                }
             });
         }
         {

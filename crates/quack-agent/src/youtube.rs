@@ -205,53 +205,102 @@ pub struct FixtureYouTubeProvider {
     videos: Vec<YouTubeVideo>,
 }
 
+impl FixtureYouTubeProvider {
+    /// Deterministic offline 12-item catalog matching [`DEFAULT_YOUTUBE_BROWSE_LIMIT`].
+    pub fn default_videos() -> Vec<YouTubeVideo> {
+        vec![
+            YouTubeVideo {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "Cozy Kitchen Jazz & Rain Ambience".into(),
+                channel: "Quack Lounge".into(),
+                duration_secs: 3600,
+                thumb_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkDuckSng01".into(),
+                title: "Five Little Ducks — Kids Sing-Along".into(),
+                channel: "Little Pond Music".into(),
+                duration_secs: 185,
+                thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkLullaby02".into(),
+                title: "Gentle Piano Lullaby for Bedtime".into(),
+                channel: "Quiet Night Studio".into(),
+                duration_secs: 1800,
+                thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkPasta0003".into(),
+                title: "10-Minute Weeknight Tomato Pasta".into(),
+                channel: "Everyday Kitchen".into(),
+                duration_secs: 612,
+                thumb_url: "https://i.ytimg.com/vi/qkPasta0003/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkHeKids004".into(),
+                title: "שירי ילדים שמחים — ברווזונים".into(),
+                channel: "מוזיקה למשפחה".into(),
+                duration_secs: 240,
+                thumb_url: "https://i.ytimg.com/vi/qkHeKids004/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkRuLull005".into(),
+                title: "Спокойная колыбельная для малышей".into(),
+                channel: "Тихий вечер".into(),
+                duration_secs: 900,
+                thumb_url: "https://i.ytimg.com/vi/qkRuLull005/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkKidsA0006".into(),
+                title: "Blippi Explores the Fire Truck — Kids Adventure".into(),
+                channel: "Kids Workshop".into(),
+                duration_secs: 420,
+                thumb_url: "https://i.ytimg.com/vi/qkKidsA0006/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkKidsB0007".into(),
+                title: "Wheels on the Bus — Happy Kids Sing-Along".into(),
+                channel: "Sunny Kids Band".into(),
+                duration_secs: 210,
+                thumb_url: "https://i.ytimg.com/vi/qkKidsB0007/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkNature008".into(),
+                title: "Morning Forest Birds & Brook — 4K Nature".into(),
+                channel: "Quiet Nature Cinema".into(),
+                duration_secs: 2400,
+                thumb_url: "https://i.ytimg.com/vi/qkNature008/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkNature009".into(),
+                title: "Alpine Rain & Cedar Leaves — Nature Ambience".into(),
+                channel: "Wilderness Soundscape".into(),
+                duration_secs: 1800,
+                thumb_url: "https://i.ytimg.com/vi/qkNature009/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkMusic0010".into(),
+                title: "Acoustic Morning Coffee — Warm Guitar Music".into(),
+                channel: "Countertop Records".into(),
+                duration_secs: 1320,
+                thumb_url: "https://i.ytimg.com/vi/qkMusic0010/hqdefault.jpg".into(),
+            },
+            YouTubeVideo {
+                video_id: "qkCook00011".into(),
+                title: "Crispy Roast Potatoes & Herb Oil — Kitchen Guide".into(),
+                channel: "Hearth & Pan".into(),
+                duration_secs: 540,
+                thumb_url: "https://i.ytimg.com/vi/qkCook00011/hqdefault.jpg".into(),
+            },
+        ]
+    }
+}
+
 impl Default for FixtureYouTubeProvider {
     fn default() -> Self {
         Self {
-            videos: vec![
-                YouTubeVideo {
-                    video_id: "dQw4w9WgXcQ".into(),
-                    title: "Cozy Kitchen Jazz & Rain Ambience".into(),
-                    channel: "Quack Lounge".into(),
-                    duration_secs: 3600,
-                    thumb_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into(),
-                },
-                YouTubeVideo {
-                    video_id: "qkDuckSng01".into(),
-                    title: "Five Little Ducks — Kids Sing-Along".into(),
-                    channel: "Little Pond Music".into(),
-                    duration_secs: 185,
-                    thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
-                },
-                YouTubeVideo {
-                    video_id: "qkLullaby02".into(),
-                    title: "Gentle Piano Lullaby for Bedtime".into(),
-                    channel: "Quiet Night Studio".into(),
-                    duration_secs: 1800,
-                    thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
-                },
-                YouTubeVideo {
-                    video_id: "qkPasta0003".into(),
-                    title: "10-Minute Weeknight Tomato Pasta".into(),
-                    channel: "Everyday Kitchen".into(),
-                    duration_secs: 612,
-                    thumb_url: "https://i.ytimg.com/vi/qkPasta0003/hqdefault.jpg".into(),
-                },
-                YouTubeVideo {
-                    video_id: "qkHeKids004".into(),
-                    title: "שירי ילדים שמחים — ברווזונים".into(),
-                    channel: "מוזיקה למשפחה".into(),
-                    duration_secs: 240,
-                    thumb_url: "https://i.ytimg.com/vi/qkHeKids004/hqdefault.jpg".into(),
-                },
-                YouTubeVideo {
-                    video_id: "qkRuLull005".into(),
-                    title: "Спокойная колыбельная для малышей".into(),
-                    channel: "Тихий вечер".into(),
-                    duration_secs: 900,
-                    thumb_url: "https://i.ytimg.com/vi/qkRuLull005/hqdefault.jpg".into(),
-                },
-            ],
+            videos: Self::default_videos(),
         }
     }
 }
@@ -261,7 +310,7 @@ impl YouTubeCatalogProvider for FixtureYouTubeProvider {
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
         let q = query.trim().to_lowercase();
         let limit = limit.clamp(1, 20);
-        if q.is_empty() {
+        if q.is_empty() || q == "popular family music kids" {
             return Ok(self.videos.iter().take(limit).cloned().collect());
         }
         let tokens: Vec<&str> = q.split_whitespace().collect();
@@ -1714,6 +1763,40 @@ impl YouTubeService {
         self.playback.lock().unwrap().eos_countdown_secs = secs;
     }
 
+    /// Deterministically seed browse results and optional active playback state for headless QA
+    /// simulation without spawning external player binaries or touching live Innertube endpoints.
+    pub fn seed_qa_state(
+        &self,
+        videos: Vec<YouTubeVideo>,
+        active: Option<(YouTubeVideo, u64)>,
+        up_next: Vec<YouTubeVideo>,
+    ) -> YouTubePlaybackState {
+        *self.last_results.lock().unwrap() = videos;
+        if let Some((video, position_secs)) = active {
+            let mut pb = self.commit_video_playback_internal(video, position_secs, false);
+            if !up_next.is_empty() {
+                self.set_up_next(up_next);
+                pb = self.playback.lock().unwrap().clone();
+            }
+            pb
+        } else {
+            let mut pb = self.playback.lock().unwrap();
+            let autoplay_next = pb.autoplay_next;
+            *pb = YouTubePlaybackState {
+                status: YouTubeStatus::Browsing,
+                viewer_backend: self.viewer_backend,
+                viewer_url: Some(YOUTUBE_TV_URL.to_string()),
+                autoplay_next,
+                up_next,
+                ..YouTubePlaybackState::default()
+            };
+            self.launch_revision.fetch_add(1, Ordering::Relaxed);
+            self.stop_revision.fetch_add(1, Ordering::Relaxed);
+            self.control_revision.fetch_add(1, Ordering::Relaxed);
+            pb.clone()
+        }
+    }
+
     pub fn set_up_next(&self, videos: Vec<YouTubeVideo>) {
         let mut pb = self.playback.lock().unwrap();
         let current = pb.video_id.clone().unwrap_or_default();
@@ -2077,7 +2160,7 @@ impl YouTubeService {
         parse_innertube_player_streams(&payload, profile.user_agent, policy)
     }
 
-    /// Control active YouTube playback (`pause`, `resume`, `seek`, `seek_delta`, `stop`,
+    /// Control active YouTube playback (`pause`, `resume`, `seek`, `seek_delta`, `browse`, `stop`,
     /// `next`, `previous`, `toggle_autoplay`, `autoplay_on`, `autoplay_off`, `cancel_autoplay`).
     pub fn control(
         &self,
@@ -2192,6 +2275,22 @@ impl YouTubeService {
                 pb.eos_countdown_secs = None;
                 self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
+            "browse" => {
+                let autoplay_next = pb.autoplay_next;
+                let has_results = !self.last_results.lock().unwrap().is_empty();
+                *pb = YouTubePlaybackState {
+                    status: if has_results {
+                        YouTubeStatus::Browsing
+                    } else {
+                        YouTubeStatus::Idle
+                    },
+                    viewer_backend: self.viewer_backend,
+                    autoplay_next,
+                    ..YouTubePlaybackState::default()
+                };
+                self.stop_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::Relaxed);
+            }
             "stop" => {
                 let autoplay_next = pb.autoplay_next;
                 *pb = YouTubePlaybackState {
@@ -2204,7 +2303,7 @@ impl YouTubeService {
             }
             other => {
                 return Err(format!(
-                    "unsupported youtube.control action '{other}' (expected pause, resume, seek, seek_delta, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay)"
+                    "unsupported youtube.control action '{other}' (expected pause, resume, seek, seek_delta, browse, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay)"
                 ));
             }
         }

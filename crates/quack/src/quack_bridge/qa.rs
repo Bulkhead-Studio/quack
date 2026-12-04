@@ -1135,14 +1135,22 @@ impl QuackUiDriver {
             "qa.youtube_sim" => {
                 let action = args["action"].as_str().unwrap_or("start");
                 match action {
-                    "start" => {
-                        self.ensure_silent_qa_lease(120);
-                        crate::ui::webview::qa_set_youtube_active(true);
+                    "start" | "browse" => {
+                        let start_playing = action == "start";
+                        let pb = self.seed_qa_youtube(screen, start_playing, 20, None, None, false);
                         self.project(screen);
-                        let _ = reply.send(Ok(json!({ "active": true })));
+                        let _ = reply.send(Ok(json!({
+                            "active": true,
+                            "playing": start_playing,
+                            "browse_count": self.controller.runtime.ctx.youtube.last_results().len(),
+                            "position_secs": pb.position_secs,
+                            "duration_secs": pb.duration_secs,
+                        })));
                     }
                     "stop" => {
+                        self.qa.youtube_frame = None;
                         self.controller.stop_youtube_receiver();
+                        let _ = self.controller.runtime.ctx.youtube.stop();
                         self.project(screen);
                         let _ = reply.send(Ok(json!({ "active": false })));
                     }
@@ -2198,44 +2206,36 @@ impl QuackUiDriver {
                 })));
             }
             "youtube" => {
-                self.ensure_silent_qa_lease(120);
-                if let Some(id) = self.qa.external_media_source.take() {
-                    self.player.stop(id);
-                }
-                let title = args["title"].as_str().unwrap_or("QA Test Video").to_string();
-                let artist = args["artist"].as_str().unwrap_or("Quack Channel").to_string();
+                let browse_only = args["browse"].as_bool().unwrap_or(false);
+                let title = args["title"].as_str();
+                let artist = args["artist"].as_str();
                 let open_fullscreen = args["open_fullscreen"].as_bool().unwrap_or(true);
-                crate::ui::webview::qa_set_youtube_active(true);
-                let frame_img = Image::from_rgba8(make_qa_gradient_buffer(320, 180));
-                screen.set_youtube_playback(
-                    true,
-                    frame_img,
-                    &title,
-                    &artist,
-                    "0:12",
-                    "3:00",
-                    0.07,
-                    false,
+                let pb = self.seed_qa_youtube(
+                    screen,
+                    !browse_only,
+                    20,
+                    title,
+                    artist,
+                    open_fullscreen,
                 );
-                let clip = Clip::tones(
-                    &[(220.0, 450), (277.18, 450), (329.63, 450), (440.0, 500)],
-                    50,
-                    0.25,
-                );
-                self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
-                if open_fullscreen {
-                    screen.set_page("youtube");
-                }
                 self.project(screen);
                 self.qa.timeline.push(
                     "play_external_media",
-                    json!({ "action": "youtube", "title": title }),
+                    json!({
+                        "action": "youtube",
+                        "browse": browse_only,
+                        "title": pb.title.clone().unwrap_or_default(),
+                    }),
                 );
                 let _ = reply.send(Ok(json!({
                     "ok": true,
                     "action": "youtube",
                     "active": true,
-                    "title": title,
+                    "playing": !browse_only,
+                    "browse_count": self.controller.runtime.ctx.youtube.last_results().len(),
+                    "title": pb.title.unwrap_or_default(),
+                    "position_secs": pb.position_secs,
+                    "duration_secs": pb.duration_secs,
                     "loop_source_active": self.qa.external_media_source.is_some(),
                     "audio_tap": self.player.tap_snapshot(),
                 })));
@@ -2244,6 +2244,7 @@ impl QuackUiDriver {
                 if let Some(id) = self.qa.external_media_source.take() {
                     self.player.stop(id);
                 }
+                self.qa.youtube_frame = None;
                 self.controller.stop_local_music();
                 self.controller.set_airplay_music(None);
                 self.quack_music_active = false;
@@ -2413,6 +2414,71 @@ pub(super) struct QaDriverState {
     pub(super) last_timeline_page: String,
     pub(super) last_timeline_state: String,
     pub(super) external_media_source: Option<SourceId>,
+    pub(super) youtube_frame: Option<(slint::Image, u32, u32)>,
+}
+
+impl QuackUiDriver {
+    #[cfg(feature = "qa")]
+    pub(super) fn seed_qa_youtube(
+        &mut self,
+        screen: &impl Screen,
+        start_playing: bool,
+        position_secs: u64,
+        title_override: Option<&str>,
+        artist_override: Option<&str>,
+        open_fullscreen: bool,
+    ) -> quack_agent::youtube::YouTubePlaybackState {
+        self.ensure_silent_qa_lease(120);
+        if let Some(id) = self.qa.external_media_source.take() {
+            self.player.stop(id);
+        }
+        let mut videos = quack_agent::youtube::FixtureYouTubeProvider::default_videos();
+        let active = if start_playing {
+            let mut v = videos[1].clone();
+            if let Some(t) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
+                v.title = t.to_string();
+                videos[1].title = t.to_string();
+            }
+            if let Some(a) = artist_override.map(str::trim).filter(|s| !s.is_empty()) {
+                v.channel = a.to_string();
+                videos[1].channel = a.to_string();
+            }
+            v.duration_secs = v.duration_secs.max(180);
+            Some((v, position_secs))
+        } else {
+            None
+        };
+        let up_next: Vec<_> = videos
+            .iter()
+            .filter(|v| active.as_ref().is_none_or(|(a, _)| a.video_id != v.video_id))
+            .cloned()
+            .collect();
+
+        let frame_img = Image::from_rgba8(make_qa_gradient_buffer(640, 360));
+        self.qa.youtube_frame = Some((frame_img, 640, 360));
+
+        let youtube = &self.controller.runtime.ctx.youtube;
+        youtube.set_browse_category("All");
+        let pb = youtube.seed_qa_state(videos, active, up_next);
+        self.last_youtube_stop_revision = youtube.stop_revision();
+        crate::ui::webview::qa_set_youtube_active(start_playing);
+        self.last_youtube_webview_active = start_playing;
+
+        if start_playing {
+            let clip = Clip::tones(
+                &[(220.0, 450), (277.18, 450), (329.63, 450), (440.0, 500)],
+                50,
+                0.25,
+            );
+            self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
+        }
+
+        let _ = self.controller.runtime.ctx.settings.set_active_app("youtube");
+        if open_fullscreen {
+            screen.set_page("youtube");
+        }
+        pb
+    }
 }
 
 #[cfg(feature = "qa")]

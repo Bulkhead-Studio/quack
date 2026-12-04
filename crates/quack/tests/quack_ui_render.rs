@@ -3394,3 +3394,145 @@ fn render_setup_qr_portrait_800x1280() {
     assert!(count_bright_pixels(&img, 40, 520, 760, 960, 110) > 800);
     assert!(count_bright_pixels(&img, 200, 1100, 600, 1220, 110) > 150);
 }
+
+#[test]
+fn render_youtube_touch_timers_and_screensaver_backdrop() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(1280, 800));
+    }
+    let w = &prepared.screen;
+    w.set_still(false);
+    w.clear_sounds_fullbleed();
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+
+    // 1. Single center tap toggles YouTube HUD immediately; double-tap +10s pill auto-clears.
+    let seek_deltas = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+    {
+        let log = std::rc::Rc::clone(&seek_deltas);
+        w.on_youtube_seek(move |d| log.borrow_mut().push(d));
+    }
+    let mut yt_buf = SharedPixelBuffer::<Rgba8Pixel>::new(64, 36);
+    for px in yt_buf.make_mut_slice().iter_mut() {
+        *px = Rgba8Pixel { r: 24, g: 56, b: 92, a: 255 };
+    }
+    Screen::set_page(w, "youtube");
+    Screen::set_youtube_playback(
+        w,
+        true,
+        Image::from_rgba8(yt_buf),
+        "Timer Regression Test Video",
+        "Quack Channel",
+        "00:20",
+        "03:00",
+        0.11,
+        false,
+    );
+    Screen::set_youtube_playback_ext(w, 20, 180, Some(true), 0);
+    slint::platform::update_timers_and_animations();
+    let initial_hud = w.get_qa_youtube_hud_shown();
+
+    let tap = |pos: slint::LogicalPosition| {
+        w.window().dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        slint::platform::update_timers_and_animations();
+        w.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: pos,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+    };
+
+    // Single center tap toggles HUD immediately without waiting for tap-window-timer.
+    let center = slint::LogicalPosition::new(640.0, 380.0);
+    tap(center);
+    assert_eq!(
+        w.get_qa_youtube_hud_shown(),
+        !initial_hud,
+        "center tap on playing video must toggle HUD immediately"
+    );
+    tap(center);
+    assert_eq!(w.get_qa_youtube_hud_shown(), initial_hud);
+
+    // Double-tap right zone triggers +10s seek, flashes seek chip, and seek-flash-timer clears it.
+    let right = slint::LogicalPosition::new(1040.0, 380.0);
+    tap(right);
+    std::thread::sleep(Duration::from_millis(50));
+    slint::platform::update_timers_and_animations();
+    tap(right);
+    assert_eq!(*seek_deltas.borrow(), vec![10], "double-tap right must emit +10s seek");
+    assert_eq!(w.get_qa_youtube_seek_flash(), 10, "+10s seek flash chip must appear");
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(55));
+        slint::platform::update_timers_and_animations();
+        if w.get_qa_youtube_seek_flash() == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        w.get_qa_youtube_seek_flash(),
+        0,
+        "+10s seek flash chip must auto-clear once seek-flash-timer fires"
+    );
+
+    // 2. Screensaver transition backdrop hits full #000000 opacity before photo/clock fade in
+    //    so bright Home Clock digits never bleed through.
+    w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
+    w.set_state("home".into());
+    w.set_clock("88:88".into());
+    w.set_clock_hours("88".into());
+    w.set_clock_minutes("88".into());
+    w.set_clock_face("minimal".into());
+    w.set_cards(slint::ModelRc::default());
+    w.set_page("home".into());
+    slint::platform::update_timers_and_animations();
+    let home_img = w.window().take_snapshot().expect("home snapshot");
+    assert!(
+        count_bright_pixels(&home_img, 320, 220, 960, 560, 120) > 1_000,
+        "sanity check: Home Clock digits must be bright before screensaver opens"
+    );
+
+    // Activate screensaver with a loaded dark slide (disables centered "No photos" fallback
+    // text) and verify bright Home Clock digits never bleed through during open animation.
+    let mut dark_slide = SharedPixelBuffer::<Rgba8Pixel>::new(64, 36);
+    for px in dark_slide.make_mut_slice().iter_mut() {
+        *px = Rgba8Pixel { r: 8, g: 10, b: 14, a: 255 };
+    }
+    let dark_img = Image::from_rgba8(dark_slide);
+    Screen::set_screensaver_slot(
+        w,
+        0,
+        &quack::ui::ScreensaverSlideSlotView {
+            image: dark_img,
+            image_secondary: Image::default(),
+            diptych: false,
+            caption: String::new(),
+            album_label: String::new(),
+            memory_badge: String::new(),
+            start_scale: 1.0,
+            end_scale: 1.0,
+            start_x: 0.0,
+            end_x: 0.0,
+            start_y: 0.0,
+            end_y: 0.0,
+        },
+    );
+    Screen::set_screensaver_active_slot(w, 0);
+    Screen::set_screensaver_active(w, true);
+    for delay_ms in [55u64, 55u64, 60u64] {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        slint::platform::update_timers_and_animations();
+        let mid_img = w.window().take_snapshot().expect("mid-transition screensaver snapshot");
+        let clock_bleed = count_bright_pixels(&mid_img, 360, 260, 920, 520, 80);
+        assert_eq!(
+            clock_bleed, 0,
+            "Screensaver backdrop must block bright Home Clock digits across fade-in (bleed={clock_bleed})"
+        );
+    }
+    Screen::set_screensaver_active(w, false);
+    w.set_still(true);
+}

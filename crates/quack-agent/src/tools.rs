@@ -4414,7 +4414,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "youtube.control",
-            "Control active YouTube playback (pause, resume, seek, seek_delta, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay).",
+            "Control active YouTube playback (pause, resume, seek, seek_delta, browse, stop, next, previous, toggle_autoplay, autoplay_on, autoplay_off, cancel_autoplay).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -4447,6 +4447,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "resume",
                         "seek",
                         "seek_delta",
+                        "browse",
                         "stop",
                         "next",
                         "previous",

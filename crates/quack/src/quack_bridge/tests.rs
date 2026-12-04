@@ -3839,4 +3839,66 @@ mod wave2_bridge_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn youtube_viewer_clicked_opens_youtube_without_pausing_and_back_to_browse_preserves_results() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeStatus};
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-callbacks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let driver = QuackUiDriver::new(
+            Arc::clone(&controller),
+            audio::Player::headless(48_000),
+            core_tx,
+        );
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        driver.wire_callbacks(&prepared.screen);
+
+        // Seed active playing YouTube + 12 browse results.
+        let videos = FixtureYouTubeProvider::default_videos();
+        let active = videos[1].clone();
+        let up_next = videos[2..].to_vec();
+        controller
+            .runtime
+            .ctx
+            .youtube
+            .seed_qa_state(videos, Some((active, 25)), up_next);
+
+        // Simulate clicking Clock Now Playing / Control Tray YouTube viewer: must switch active_app
+        // to "youtube" WITHOUT pausing active playback!
+        let _ = controller.runtime.ctx.settings.set_active_app("clock");
+        prepared.screen.invoke_youtube_viewer_clicked();
+        controller.flush_touch_queue();
+        assert_eq!(
+            controller.runtime.ctx.youtube.playback_state().status,
+            YouTubeStatus::Playing,
+            "tapping YouTube Now Playing card / control tray must NOT pause playback"
+        );
+        assert_eq!(
+            controller.runtime.ctx.settings.get().active_app,
+            "youtube"
+        );
+
+        // Simulate Back to Browse from playback: status -> Browsing, video_id -> None,
+        // and cached 12 browse results remain intact.
+        prepared.screen.invoke_youtube_back_to_browse();
+        controller.flush_touch_queue();
+        let pb = controller.runtime.ctx.youtube.playback_state();
+        assert_eq!(pb.status, YouTubeStatus::Browsing);
+        assert!(pb.video_id.is_none());
+        assert_eq!(controller.runtime.ctx.youtube.last_results().len(), 12);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

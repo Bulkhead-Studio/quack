@@ -165,6 +165,7 @@ struct InnerState {
     ducked: bool,
     stats: YouTubePlayerStats,
     last_audio_drop_log: Option<Instant>,
+    seek_hold: Option<(u64, Instant)>,
 }
 
 struct Inner {
@@ -210,6 +211,7 @@ impl YouTubePlayer {
                 ducked: false,
                 stats: YouTubePlayerStats::default(),
                 last_audio_drop_log: None,
+                seek_hold: None,
             }),
         }))
     }
@@ -257,6 +259,7 @@ impl YouTubePlayer {
             st.audio_only = audio_only;
             st.paused = false;
             st.stats = YouTubePlayerStats::default();
+            st.seek_hold = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -420,6 +423,13 @@ impl YouTubePlayer {
     }
 
     pub fn seek(&self, position_secs: u64) {
+        {
+            let mut st = lock(&self.0.state);
+            if let Some(stream) = st.audio_stream.take() {
+                stream.abort();
+            }
+            st.seek_hold = Some((position_secs, Instant::now() + Duration::from_millis(1500)));
+        }
         let _ = self.send_command(&format!("seek {position_secs}\n"));
     }
 
@@ -429,6 +439,7 @@ impl YouTubePlayer {
             let mut st = lock(&self.0.state);
             st.active_video_id = None;
             st.paused = false;
+            st.seek_hold = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -656,11 +667,25 @@ impl YouTubePlayer {
                 position_secs,
                 duration_secs,
             } => {
-                let active = lock(&self.0.state).active_video_id.clone();
+                let (active, report_pos) = {
+                    let mut st = lock(&self.0.state);
+                    let pos = match st.seek_hold {
+                        Some((target, until)) => {
+                            if position_secs.abs_diff(target) <= 2 || Instant::now() >= until {
+                                st.seek_hold = None;
+                                Some(position_secs)
+                            } else {
+                                None
+                            }
+                        }
+                        None => Some(position_secs),
+                    };
+                    (st.active_video_id.clone(), pos)
+                };
                 if let Some(vid) = active {
                     self.0.youtube.update_playback_progress(
                         Some(&vid),
-                        Some(position_secs),
+                        report_pos,
                         (duration_secs > 0).then_some(duration_secs),
                         None,
                         None,
@@ -735,6 +760,7 @@ impl YouTubePlayer {
                         stream.finish();
                     }
                     st.paused = false;
+                    st.seek_hold = None;
                     (st.active_video_id.take(), st.audio_only)
                 };
                 NATIVE_YT_VISIBLE.store(false, Ordering::Release);
@@ -749,6 +775,7 @@ impl YouTubePlayer {
                         stream.abort();
                     }
                     st.paused = false;
+                    st.seek_hold = None;
                     st.active_video_id.take()
                 };
                 NATIVE_YT_ACTIVE.store(false, Ordering::Release);
@@ -1473,6 +1500,87 @@ mod tests {
         );
         assert!(!is_active(), "EOS with autoplay off must clear NATIVE_YT_ACTIVE");
         assert_eq!(yt.playback_state().eos_countdown_secs, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn youtube_seek_aborts_audio_stream_and_holds_position_against_stale_reports() {
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-seek-hold-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                quack_agent::youtube::YouTubeViewerBackend::MpvYtDlp,
+                None,
+            )
+            .unwrap(),
+        );
+        let _ = yt.search("duck", 3).await.unwrap();
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.update_playback_progress(Some("qkDuckSng01"), Some(20), Some(180), None, None);
+
+        let audio = audio::Player::headless(48_000);
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            Some(audio.clone()),
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+        let gen1 = player.0.generation.load(Ordering::Acquire);
+        let stream = audio.open_stream(YOUTUBE_PCM);
+        {
+            let mut st = lock(&player.0.state);
+            st.active_video_id = Some("qkDuckSng01".into());
+            st.audio_stream = Some(stream);
+        }
+
+        // Seeking to 75s must abort the queued PCM audio stream immediately and arm seek_hold.
+        let _ = yt.control("seek", Some(75)).unwrap();
+        player.seek(75);
+        {
+            let st = lock(&player.0.state);
+            assert!(
+                st.audio_stream.is_none(),
+                "seek must abort old YouTube audio stream immediately to prevent yt_audio_drop_sync"
+            );
+            assert!(
+                st.seek_hold.is_some_and(|(target, _)| target == 75),
+                "seek must hold target position against stale pre-seek mpv time-pos"
+            );
+        }
+
+        // A stale pre-seek mpv report (`position_secs=20`) must NOT snap playback back to 20s!
+        player.on_event(
+            YouTubePlayerEvent::Position {
+                position_secs: 20,
+                duration_secs: 180,
+            },
+            gen1,
+        );
+        assert_eq!(
+            yt.playback_state().position_secs,
+            75,
+            "stale pre-seek position report (20s) must be ignored while seeking to 75s"
+        );
+
+        // Once mpv reaches within 2s of target (`position_secs=76`), seek_hold releases cleanly.
+        player.on_event(
+            YouTubePlayerEvent::Position {
+                position_secs: 76,
+                duration_secs: 180,
+            },
+            gen1,
+        );
+        assert!(lock(&player.0.state).seek_hold.is_none());
+        assert_eq!(yt.playback_state().position_secs, 76);
 
         let _ = fs::remove_dir_all(&dir);
     }

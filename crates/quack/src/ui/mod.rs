@@ -835,6 +835,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_youtube_toggle_autoplay(&self, f: impl Fn() + 'static);
     fn on_youtube_play_up_next(&self, f: impl Fn() + 'static);
     fn on_youtube_cancel_autoplay(&self, f: impl Fn() + 'static);
+    fn on_youtube_back_to_browse(&self, f: impl Fn() + 'static);
     fn set_airplay_meta(&self, device_name: &str, hls_enabled: bool);
     fn set_airplay_extended(
         &self,
@@ -1270,6 +1271,14 @@ macro_rules! impl_screen {
                 });
                 if let Some(obj) = snap.as_object_mut() {
                     let sz = ComponentHandle::window(self).size();
+                    obj.insert("youtube_playing".into(), serde_json::json!(self.get_youtube_playing()));
+                    obj.insert("youtube_paused".into(), serde_json::json!(self.get_youtube_paused()));
+                    obj.insert("youtube_position_secs".into(), serde_json::json!(self.get_youtube_position_secs()));
+                    obj.insert("youtube_duration_secs".into(), serde_json::json!(self.get_youtube_duration_secs()));
+                    obj.insert("youtube_browse_count".into(), serde_json::json!(self.get_youtube_videos().row_count()));
+                    obj.insert("youtube_category".into(), serde_json::json!(self.get_youtube_category().as_str()));
+                    obj.insert("youtube_hud_shown".into(), serde_json::json!(self.get_qa_youtube_hud_shown()));
+                    obj.insert("youtube_seek_flash".into(), serde_json::json!(self.get_qa_youtube_seek_flash()));
                     obj.insert("speaker_volume_percent".into(), serde_json::json!(self.get_volume_hud_percent()));
                     obj.insert("speaker_muted".into(), serde_json::json!(self.get_volume_hud_muted()));
                     obj.insert("orientation_mode".into(), serde_json::json!(self.get_orientation_mode().as_str()));
@@ -2897,6 +2906,9 @@ macro_rules! impl_screen {
             }
             fn on_youtube_cancel_autoplay(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_cancel_autoplay(self, f)
+            }
+            fn on_youtube_back_to_browse(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_youtube_back_to_browse(self, f)
             }
             fn on_youtube_stop(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_youtube_stop(self, f)

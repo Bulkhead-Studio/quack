@@ -326,7 +326,10 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
                 std::env::var("QUACK_YOUTUBE_CLIENT_SECRET").ok(),
             )
         });
-    let yt = if let Some(invidious_url) = env_non_empty("QUACK_INVIDIOUS_URL") {
+    let yt = if qa_fixtures_env {
+        let provider = Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default());
+        YouTubeService::with_backend(provider, viewer_backend, device_flow)?
+    } else if let Some(invidious_url) = env_non_empty("QUACK_INVIDIOUS_URL") {
         let provider = Arc::new(quack_agent::youtube::HttpInvidiousProvider::new(
             invidious_url,
             None,

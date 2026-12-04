@@ -1398,7 +1398,7 @@ static bool handle_line(PlayerApp *app, const char *line) {
             char sec_buf[32];
             snprintf(sec_buf, sizeof(sec_buf), "%.3f", secs);
             set_audio_flags(app, -1, -1, 1);
-            const char *cmd[] = { "seek", sec_buf, "absolute", NULL };
+            const char *cmd[] = { "seek", sec_buf, "absolute+exact", NULL };
             (void)mpv_command(app->mpv, cmd);
         }
     } else if (strcmp(line, "stop") == 0) {
