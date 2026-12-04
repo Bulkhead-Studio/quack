@@ -65,3 +65,29 @@ For the Sounds grid, hold an installed card through a periodic catalog refresh. 
 
 - **Photo Screen Saver, `Photos` Apps Tile & Zero-Typing QR Setup:** Verify the `Photos` tile in the Apps Grid fits within viewport bounds with zero warnings and launches the screen saver in 1 tap (or opens Setup when 0 albums exist). Verify dismissal returns to Apps. Start Photos from Clock and verify dismissal returns to Clock. Open Settings → Screen Saver card via `qa.ui_tree` bounds, verify `QuackScreensaverSetupOverlay` (`screensaver_on_this_day`, `+ Add Album` QR modal opens a valid QR bitmap and closes cleanly), and verify on the simulator that the browser form opens through the Companion listener and the link is revoked on dismiss. Record `06-screensaver-transitions` (`Preview` enter -> left-swipe crossfade -> tap HUD -> exit with `<16.6 ms` max UI tick and zero black frames), verify bidirectional back/forward scrub, Hide/Undo toast (`Photo hidden` -> `Undo`), fuzzy voice `photos` tool match, Landscape Diptych (`1280×800`) & Portrait (`800×1280`) with `"N years ago today"` pill, and Sleep Focus suppression back to the calm Clock. On live hardware with 0 configured albums, verify Setup + QR modal open/close cleanly and explicitly skip demo-photo slide transitions while saving/restoring all `screensaver_*` settings.
 - **Design Language & Brand Compliance (`DESIGN.md`):** On any UI, icon, PWA, iOS, or startup change, run `./tools/sync-brand-assets.py --check` and confirm flat single-color Pure Monolith Duck usage (zero eyes/gradients/decorations), `#000000` default glass, Quiet Hardware achromatic Warm Ivory default (`#efe9df`) with curated accent presets (zero legacy gold chrome), stillness in `Sleep` focus, and chime-only startup welcome.
+
+## Unified Option 2.5 + V2 Workflow (`tools/quack-qa.py`)
+
+Use `tools/quack-qa.py` alongside `quack-sim.sh qa-run` and `quack-sim.sh mcp-bridge` for contract-driven `0 dB` multimodal evaluation and strict **Generator ≠ Read-Only Fresh-Context Evaluator** separation:
+
+1. **Strict Evaluator Isolation:** Never grade your own diff inside the generator context. Hand the rendered artifacts (`session.mp4`, `session_duplex.wav`, `contact_sheet.png`, `layout-audit.json`, `timeline.jsonl`) and the story's `## Pedantic Critic Rubric` (plus `DESIGN.md`/`ETHOS.md` anchors) to a fresh blind cross-family multimodal critic (`--critic --critic-providers gemini,openai`). Any `blocker` or `major` from any critic fails the gate.
+2. **Discoverable `quack-qa` MCP + `0 dB` Silence:** Every `run` and `explore` session discovers `qa.*` via `tools/list`, acquires silent `0 dB` `qa.lease`, checks `qa.audit_layout` (`blockers == 0`, `majors == 0`), drives `qa.speak_audio` / `qa.act` / media simulators, records A/V via `qa.record_av` (falling back cleanly to `qa.record` + `qa.audio_tap`), and muxes `session.mp4` + untrimmed `session_duplex.wav`. On Apple `container`, run `./tools/quack-sim.sh mcp-bridge` to bridge `127.0.0.1` while keeping `quack` strictly loopback-bound inside the VM.
+3. **Real-Pipeline Voice V2 + CAM++ Gate:** Use `python3 tools/quack-qa.py voice-bench` (invoking real Rust `live_native_duplex_v2_suite` + zero-drift 21-tool OpenAI `gpt-realtime-2.1` A/B + CAM++ `quack-speaker` 192-d or explicitly tagged `spectral_fallback` cross-turn consistency) instead of standalone `--bakeoff`.
+4. **Ledger, Triage & Sanitized Harvest:** Append summaries to `~/.local/share/quack-qa/runs.jsonl` (`--ledger`), compare regressions via `diff`, inspect locally with self-contained `triage` (`triage.html` + `localStorage` checkboxes), and harvest sanitized anomalies from `voice-traces.jsonl` / journals with `harvest` (stripping all IPs, hostnames, tokens, and transcripts).
+
+```bash
+# Single-container story run with optional cross-family critic
+./tools/quack-sim.sh qa-run --story 01-portrait-setup-qr --critic --out /tmp/quack-qa-run
+
+# Direct story contract execution + local ledger & diff
+python3 tools/quack-qa.py run --story all --mcp-url http://127.0.0.1:18790/mcp --ledger --out /tmp/quack-qa-run
+python3 tools/quack-qa.py diff
+python3 tools/quack-qa.py triage --run-dir /tmp/quack-qa-run
+
+# Voice V2 messy multilingual + CAM++ gate (or --dry-run offline check)
+python3 tools/quack-qa.py voice-bench --provider both --out /tmp/quack-voice-v2
+
+# Budgeted autonomous UX exploration & sanitized regression harvesting
+python3 tools/quack-qa.py explore --budget-steps 24 --out /tmp/quack-qa-explore
+python3 tools/quack-qa.py harvest --traces-file /tmp/voice-traces.jsonl --out-dir qa/stories/regressions
+```

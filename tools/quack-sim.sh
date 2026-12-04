@@ -41,6 +41,10 @@ Usage:
   ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH]
                           [--profile release-canary|release] [--shards N] [--keep-alive]
                           [--feature-seed N ...] [--feature-negative-control]
+  ./tools/quack-sim.sh qa-run [--story <glob|all>] [--only <story>] [--critic] [--out DIR]
+                             [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH]
+                             [--profile release-canary|release]
+  ./tools/quack-sim.sh mcp-bridge [--port PORT] [--container NAME]
 EOF
 }
 
@@ -53,12 +57,17 @@ skip_build=false
 explicit_binary=
 explicit_port=false
 shards=${QUACK_SIM_SHARDS:-}
+story_arg=all
+qa_critic=false
 qa_args=()
 while (( $# > 0 )); do
     case "$1" in
         --port) PORT=$2; explicit_port=true; shift 2 ;;
         --out) out_dir=$2; shift 2 ;;
         --ipc-dir) IPC_DIR=$2; shift 2 ;;
+        --container) CONTAINER=$2; shift 2 ;;
+        --story|--only) story_arg=$2; shift 2 ;;
+        --critic) qa_critic=true; shift ;;
         --skip-build) skip_build=true; shift ;;
         --binary) explicit_binary=$2; skip_build=true; shift 2 ;;
         --profile)
@@ -399,6 +408,11 @@ start_one_container() {
     local sim_script
     sim_script="$(sim_setup_script)"$'\nexec /sim-bin/quack --config /tmp/sim.toml'
 
+    local extra_mount=()
+    if [[ -n "${QUACK_SIM_OUT_MOUNT:-}" ]]; then
+        extra_mount=(-v "$QUACK_SIM_OUT_MOUNT")
+    fi
+
     if [[ "$CONTAINER_RT" == "container" ]]; then
         container run -d --name "$cname" --platform linux/arm64 \
             -c "${QUACK_SIM_CONTAINER_CPUS:-4}" \
@@ -406,6 +420,7 @@ start_one_container() {
             ${SERVICE_ENV_ARGS[@]+"${SERVICE_ENV_ARGS[@]}"} \
             -v "$PWD:/work:ro" \
             -v "$host_bin:/sim-bin/quack:ro" \
+            ${extra_mount[@]+"${extra_mount[@]}"} \
             ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
             ${character_mount[@]+"${character_mount[@]}"} -w /work \
             ${webrtc_env[@]+"${webrtc_env[@]}"} \
@@ -422,6 +437,7 @@ start_one_container() {
             -v "$PWD:/work:ro" \
             -v "$host_bin:/sim-bin/quack:ro" \
             -v "$cipc:$cipc" \
+            ${extra_mount[@]+"${extra_mount[@]}"} \
             ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
             ${character_mount[@]+"${character_mount[@]}"} -w /work \
             ${webrtc_env[@]+"${webrtc_env[@]}"} \
@@ -564,6 +580,88 @@ start_sim() {
     fi
     start_one_container "$CONTAINER" "$PORT" "$IPC_DIR" "$host_bin"
     wait_one_container "$CONTAINER" "$PORT" "$IPC_DIR"
+}
+
+run_mcp_bridge() {
+    local cname=$1
+    local port=$2
+    if [[ "$CONTAINER_RT" != "container" ]]; then
+        printf 'Host-loopback mcp-bridge is only required for Apple container; %s already binds 127.0.0.1:%s\n' "$CONTAINER_RT" "$port"
+        return 0
+    fi
+    exec python3 - "$cname" "$port" <<'BRIDGE'
+import asyncio, sys
+
+CNAME = sys.argv[1]
+PORT = int(sys.argv[2])
+INNER_PY = (
+    "import socket,sys,threading\n"
+    "s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=5)\n"
+    "def r():\n"
+    " try:\n"
+    "  while True:\n"
+    "   d=s.recv(65536)\n"
+    "   if not d: break\n"
+    "   sys.stdout.buffer.write(d); sys.stdout.buffer.flush()\n"
+    " except Exception: pass\n"
+    "threading.Thread(target=r,daemon=True).start()\n"
+    "try:\n"
+    " while True:\n"
+    "  d=sys.stdin.buffer.read1(65536)\n"
+    "  if not d: break\n"
+    "  s.sendall(d)\n"
+    "except Exception: pass\n"
+    "finally: s.close()\n"
+)
+
+async def handle(reader, writer):
+    proc = await asyncio.create_subprocess_exec(
+        "container", "exec", "-i", CNAME, "python3", "-u", "-c", INNER_PY, str(PORT),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    async def c2p():
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+    async def p2c():
+        try:
+            while True:
+                data = await proc.stdout.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+    await asyncio.gather(c2p(), p2c())
+    await proc.wait()
+
+async def main():
+    srv = await asyncio.start_server(handle, "127.0.0.1", PORT)
+    print(f"MCP loopback bridge listening on http://127.0.0.1:{PORT}/mcp -> container:{CNAME}", flush=True)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(main())
+BRIDGE
 }
 
 write_attestation() {
@@ -830,6 +928,60 @@ case "$cmd" in
         fi
 
         write_attestation "$host_bin"
+        ;;
+    mcp-bridge)
+        run_mcp_bridge "$CONTAINER" "$PORT"
+        ;;
+    qa-run)
+        if ! "$skip_build"; then
+            build_sim
+        elif [[ "$CONTAINER_RT" == "container" && -z "$explicit_binary" && ! -x "$BIN_CACHE/quack" ]]; then
+            "$PWD/tools/quack-cargo.sh" export-bins "$BIN_CACHE"
+        fi
+        host_bin=$(resolved_host_binary)
+        if [[ ! -x "$host_bin" ]]; then
+            printf 'Missing simulator binary at %s\n' "$host_bin" >&2
+            exit 1
+        fi
+        if [[ "$out_dir" == /tmp/quack-sim-e2e ]]; then
+            out_dir=/tmp/quack-qa-run
+        fi
+        mkdir -p "$out_dir"
+        qa_cname="${CONTAINER}-qa"
+        bridge_pid=
+        cleanup_qa_run() {
+            local rc=$?
+            if [[ -n "$bridge_pid" ]]; then
+                kill "$bridge_pid" 2>/dev/null || true
+                wait "$bridge_pid" 2>/dev/null || true
+            fi
+            stop_container "$qa_cname"
+            return "$rc"
+        }
+        trap cleanup_qa_run EXIT
+
+        QUACK_SIM_OUT_MOUNT="$(quack_realpath "$out_dir"):$out_dir" \
+            start_one_container "$qa_cname" "$PORT" "$IPC_DIR" "$host_bin"
+        wait_one_container "$qa_cname" "$PORT" "$IPC_DIR"
+
+        if [[ "$CONTAINER_RT" == "container" ]]; then
+            run_mcp_bridge "$qa_cname" "$PORT" >/dev/null 2>&1 &
+            bridge_pid=$!
+            for _ in $(seq 1 30); do
+                if curl -fsS --max-time 1 -H 'Content-Type: application/json' \
+                    --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"qa.snapshot","arguments":{}}}' \
+                    "http://127.0.0.1:${PORT}/mcp" >/dev/null 2>&1; then
+                    break
+                fi
+                sleep 0.15
+            done
+        fi
+
+        qa_run_cmd=(python3 "$PWD/tools/quack-qa.py" run --story "$story_arg" --mcp-url "http://127.0.0.1:${PORT}/mcp" --out "$out_dir")
+        if "$qa_critic"; then
+            qa_run_cmd+=(--critic)
+        fi
+        "${qa_run_cmd[@]}"
         ;;
     *)
         usage >&2

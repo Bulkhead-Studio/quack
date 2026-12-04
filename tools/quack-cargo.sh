@@ -134,6 +134,21 @@ run_in_builder() {
         fi
     fi
 
+    if [[ -n "${QUACK_CARGO_EXTRA_MOUNTS:-}" ]]; then
+        IFS=',' read -r -a _extra_mounts <<< "$QUACK_CARGO_EXTRA_MOUNTS"
+        for _m in "${_extra_mounts[@]}"; do
+            [[ -n "$_m" ]] && rt_args+=(-v "$_m")
+        done
+    fi
+    if [[ "${QUACK_CARGO_MOUNT_SECRETS:-0}" == "1" && -f "$HOME/.config/quack/secrets.env" ]]; then
+        rt_args+=(-v "$HOME/.config/quack/secrets.env:/root/.config/quack/secrets.env:ro")
+    fi
+    for _var in QUACK_0DB_QA QUACK_VOICE_LIVE_EVAL QUACK_VOICE_V2_MANIFEST QUACK_VOICE_V2_OUT QUACK_VOICE_V2_CONCURRENCY QUACK_VOICE_MODEL QUACK_VOICE_NAME; do
+        if [[ -n "${!_var:-}" ]]; then
+            extra_env+=(-e "${_var}=${!_var}")
+        fi
+    done
+
     "$CONTAINER_RT" "${rt_args[@]}" \
         ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"} \
         -w /work \
