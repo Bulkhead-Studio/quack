@@ -53,6 +53,8 @@ struct AllowedScripts {
     spanish: bool,
     italian: bool,
     french: bool,
+    german: bool,
+    portuguese: bool,
     other_romance: bool,
     germanic_ja: bool,
 }
@@ -99,12 +101,24 @@ impl AllowedScripts {
                     allowed.french = true;
                     allowed.other_romance = true;
                 }
-                "pt" | "ca" | "gl" | "ro" => {
+                "pt" => {
+                    allowed.latin = true;
+                    allowed.accented_latin = true;
+                    allowed.portuguese = true;
+                    allowed.other_romance = true;
+                }
+                "ca" | "gl" | "ro" => {
                     allowed.latin = true;
                     allowed.accented_latin = true;
                     allowed.other_romance = true;
                 }
-                "de" | "nl" | "sv" | "no" | "da" | "pl" | "cs" | "sk" | "hr" | "sl" | "af" => {
+                "de" => {
+                    allowed.latin = true;
+                    allowed.accented_latin = true;
+                    allowed.german = true;
+                    allowed.germanic_ja = true;
+                }
+                "nl" | "sv" | "no" | "da" | "pl" | "cs" | "sk" | "hr" | "sl" | "af" => {
                     allowed.latin = true;
                     allowed.accented_latin = true;
                     allowed.germanic_ja = true;
@@ -464,8 +478,13 @@ fn is_strict_spanish_word(word: &str) -> bool {
             | "sí"
             | "hola"
             | "gracias"
+            | "bueno"
             | "buenos"
             | "buenas"
+            | "perdón"
+            | "perdon"
+            | "disculpa"
+            | "vale"
             | "está"
             | "estás"
             | "estoy"
@@ -578,12 +597,33 @@ fn has_unconfigured_spanish_markers(
     if !allowed.other_romance && has_spanish_accent && !stopword_hits.is_empty() {
         return true;
     }
-    if words.len() == 1
-        && matches!(
-            words[0].as_str(),
-            "mierda" | "joder" | "coño" | "carajo"
+    if words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "gracias"
+                | "bueno"
+                | "buenas"
+                | "perdón"
+                | "perdon"
+                | "disculpa"
+                | "esos"
+                | "celos"
+                | "mierda"
+                | "joder"
+                | "coño"
+                | "carajo"
         )
+    }) {
+        return true;
+    }
+    if !allowed.portuguese
+        && words
+            .windows(2)
+            .any(|pair| pair[0] == "por" && pair[1] == "favor")
     {
+        return true;
+    }
+    if words.len() <= 2 && words.iter().any(|w| w == "vale") {
         return true;
     }
     strict_hits.len() >= 2
@@ -625,6 +665,8 @@ fn is_strict_italian_word(word: &str) -> bool {
             | "subito"
             | "grazie"
             | "prego"
+            | "scusa"
+            | "ciao"
             | "buongiorno"
             | "buonasera"
             | "ragazzo"
@@ -707,6 +749,21 @@ fn has_unconfigured_italian_markers(words: &[String], allowed: &AllowedScripts) 
     if allowed.italian {
         return false;
     }
+    if words
+        .iter()
+        .any(|w| matches!(w.as_str(), "grazie" | "prego" | "scusa"))
+    {
+        return true;
+    }
+    if words
+        .windows(2)
+        .any(|pair| pair[0] == "per" && pair[1] == "favore")
+    {
+        return true;
+    }
+    if words.len() <= 2 && words.iter().any(|w| w == "ciao") {
+        return true;
+    }
     let mut strict_hits: HashSet<&str> = HashSet::new();
     let mut total_hits: usize = 0;
     for word in words {
@@ -718,6 +775,55 @@ fn has_unconfigured_italian_markers(words: &[String], allowed: &AllowedScripts) 
         }
     }
     strict_hits.len() >= 2 || (!strict_hits.is_empty() && total_hits >= 2)
+}
+
+fn has_unconfigured_french_markers(words: &[String], allowed: &AllowedScripts) -> bool {
+    if allowed.french {
+        return false;
+    }
+    if words
+        .iter()
+        .any(|w| matches!(w.as_str(), "merci" | "bonjour" | "bonsoir"))
+    {
+        return true;
+    }
+    if words.windows(4).any(|win| {
+        win[0] == "s"
+            && win[1] == "il"
+            && win[2] == "vous"
+            && matches!(win[3].as_str(), "plaît" | "plait")
+    }) {
+        return true;
+    }
+    if words.iter().any(|w| w == "pardon")
+        && (words.len() == 1
+            || words.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "oui" | "non" | "je" | "vous" | "madame" | "monsieur" | "excusez" | "désolé" | "desole"
+                )
+            }))
+    {
+        return true;
+    }
+    false
+}
+
+fn has_unconfigured_german_markers(words: &[String], allowed: &AllowedScripts) -> bool {
+    if allowed.german {
+        return false;
+    }
+    if words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "danke" | "bitte" | "entschuldigung" | "tschüss" | "tschuss"
+        )
+    }) {
+        return true;
+    }
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "guten" && matches!(pair[1].as_str(), "tag" | "morgen" | "abend"))
 }
 
 /// Suppress 1-character alphabetic fragments (`"A"`, `"g"`) and common 2–3 char non-English noise
@@ -755,6 +861,31 @@ pub fn sanitize_input_transcript(raw: &str, spoken_languages: &[String]) -> Opti
         AsrFilterOutcome::Accepted(text) => Some(text),
         AsrFilterOutcome::Suppressed { .. } => None,
     }
+}
+
+/// Sanitizes a live model `outputTranscription` caption and validates its scripts against
+/// `spoken_languages` so out-of-locale scripts (e.g. CJK/Arabic/Devanagari when `["en", "he", "ru"]`)
+/// never reach UI captions, while preserving legitimate mixed-script household utterances.
+pub fn sanitize_output_caption_for_locale(
+    raw: &str,
+    spoken_languages: &[String],
+) -> Option<String> {
+    let cleaned = crate::voice::sanitize_live_output_caption(raw)
+        .trim_start()
+        .to_string();
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    let allowed = AllowedScripts::from_languages(spoken_languages);
+    for ch in cleaned.chars() {
+        if let Some(script) = classify_char_script(ch)
+            && script != ScriptKind::Latin
+            && !allowed.allows_script(script)
+        {
+            return None;
+        }
+    }
+    Some(cleaned)
 }
 
 /// A script can identify a reply language only when it singles out one household language.
@@ -803,6 +934,8 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
     if has_unconfigured_accented_latin(&words, &allowed)
         || has_unconfigured_spanish_markers(&cleaned, &words, &allowed)
         || has_unconfigured_italian_markers(&words, &allowed)
+        || has_unconfigured_french_markers(&words, &allowed)
+        || has_unconfigured_german_markers(&words, &allowed)
     {
         return AsrFilterOutcome::Suppressed {
             reason: "unconfigured_latin_locale",
@@ -1040,6 +1173,109 @@ mod tests {
                 classify_input_transcript(valid_short, &langs),
                 AsrFilterOutcome::Accepted(valid_short.into()),
                 "expected acceptance for short word {valid_short:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn suppresses_unconfigured_romance_and_germanic_short_hallucinations() {
+        let langs = en_he_ru();
+        let es_samples = [
+            "gracias",
+            "bueno",
+            "buenas",
+            "por favor",
+            "perdón",
+            "disculpa",
+            "vale",
+            "esos",
+            "celos",
+        ];
+        let it_samples = ["ciao", "grazie", "prego", "per favore", "scusa"];
+        let fr_samples = ["merci", "bonjour", "s'il vous plaît", "pardon"];
+        let de_samples = ["danke", "bitte", "entschuldigung", "tschüss"];
+
+        for sample in es_samples
+            .iter()
+            .chain(it_samples.iter())
+            .chain(fr_samples.iter())
+            .chain(de_samples.iter())
+        {
+            assert_eq!(
+                classify_input_transcript(sample, &langs),
+                AsrFilterOutcome::Suppressed {
+                    reason: "unconfigured_latin_locale"
+                },
+                "expected suppression for unconfigured short phrase {sample:?}"
+            );
+            assert_eq!(sanitize_input_transcript(sample, &langs), None);
+        }
+
+        // Cross-check: configuring one Romance language does not unblock others.
+        assert_eq!(
+            classify_input_transcript("perdón", &["en".into(), "fr".into()]),
+            AsrFilterOutcome::Suppressed {
+                reason: "unconfigured_latin_locale"
+            }
+        );
+        assert_eq!(
+            classify_input_transcript("merci", &["en".into(), "fr".into()]),
+            AsrFilterOutcome::Accepted("merci".into())
+        );
+        assert_eq!(
+            classify_input_transcript("grazie", &["en".into(), "it".into()]),
+            AsrFilterOutcome::Accepted("grazie".into())
+        );
+        assert_eq!(
+            classify_input_transcript("por favor", &["en".into(), "es".into()]),
+            AsrFilterOutcome::Accepted("por favor".into())
+        );
+        assert_eq!(
+            classify_input_transcript("tschüss", &["en".into(), "de".into()]),
+            AsrFilterOutcome::Accepted("tschüss".into())
+        );
+
+        // Preserve legitimate mixed-script household utterances.
+        for mixed in ["Play שיר של שלמה ארצי", "включи music"] {
+            assert_eq!(
+                sanitize_input_transcript(mixed, &langs),
+                Some(mixed.to_string()),
+                "mixed household utterance must be preserved: {mixed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_output_caption_for_locale_blocks_out_of_locale_scripts_and_preserves_mixed() {
+        let langs = en_he_ru();
+        for allowed_caption in [
+            "Playing שיר של שלמה ארצי",
+            "Play שיר של שלמה ארצי",
+            "включи music",
+            "Here is your timer!",
+            "<no_speech> שלום",
+        ] {
+            let out = sanitize_output_caption_for_locale(allowed_caption, &langs);
+            assert!(out.is_some(), "expected accepted output caption for {allowed_caption:?}");
+        }
+        assert_eq!(
+            sanitize_output_caption_for_locale("<no_speech> שלום", &langs).as_deref(),
+            Some("שלום")
+        );
+
+        for blocked in [
+            "こんにちは",
+            "今天天气真好",
+            "مرحبا كيف حالك",
+            "नमस्ते दुनिया",
+            "Hello こんにちは",
+            "<noise> [laughter]",
+            "No speech.",
+        ] {
+            assert_eq!(
+                sanitize_output_caption_for_locale(blocked, &langs),
+                None,
+                "expected output caption suppression for {blocked:?}"
             );
         }
     }

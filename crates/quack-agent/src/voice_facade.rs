@@ -153,8 +153,10 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "close"] },
-                        "query": { "type": "string" }
+                        "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close"] },
+                        "query": { "type": "string" },
+                        "position_secs": { "type": "integer" },
+                        "delta_secs": { "type": "integer" }
                     },
                     "required": ["action"]
                 })),
@@ -584,7 +586,24 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                         .ok_or_else(|| "youtube search requires query".to_string())?;
                     Ok(("youtube.search".into(), json!({ "query": query })))
                 }
-                "pause" | "resume" => Ok(("youtube.control".into(), json!({ "action": action }))),
+                "pause" | "resume" | "next" | "previous" => {
+                    Ok(("youtube.control".into(), json!({ "action": action })))
+                }
+                "seek" => {
+                    if let Some(delta) = obj.get("delta_secs").and_then(parse_i64_value) {
+                        Ok((
+                            "youtube.control".into(),
+                            json!({ "action": "seek_delta", "position_secs": delta }),
+                        ))
+                    } else if let Some(pos) = obj.get("position_secs").and_then(parse_i64_value) {
+                        Ok((
+                            "youtube.control".into(),
+                            json!({ "action": "seek", "position_secs": pos }),
+                        ))
+                    } else {
+                        Err("youtube seek requires position_secs or delta_secs".to_string())
+                    }
+                }
                 "close" => Ok(("youtube.control".into(), json!({ "action": "stop" }))),
                 other => Err(format!("unsupported youtube action '{other}'")),
             }
@@ -1751,5 +1770,42 @@ mod tests {
         assert!(res.ok, "{:?}", res.output);
         assert_eq!(res.output["status"], "ok");
         assert_eq!(res.output["answer"], "Mount Everest is 8,849 meters tall.");
+    }
+
+    #[test]
+    fn youtube_facade_resolves_next_previous_and_seek_actions() {
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "next" })).unwrap(),
+            ("youtube.control".into(), json!({ "action": "next" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "previous" })).unwrap(),
+            ("youtube.control".into(), json!({ "action": "previous" }))
+        );
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "seek", "position_secs": 95 }))
+                .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "seek", "position_secs": 95 })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "seek", "delta_secs": 30 }))
+                .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "seek_delta", "position_secs": 30 })
+            )
+        );
+        assert_eq!(
+            resolve_voice_facade_call("youtube", json!({ "action": "seek", "delta_secs": -10 }))
+                .unwrap(),
+            (
+                "youtube.control".into(),
+                json!({ "action": "seek_delta", "position_secs": -10 })
+            )
+        );
+        assert!(resolve_voice_facade_call("youtube", json!({ "action": "seek" })).is_err());
     }
 }

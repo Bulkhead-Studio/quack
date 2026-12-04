@@ -117,16 +117,105 @@ fn abort_active_voice_playback(
 // Keep live transcript snapshots small even when a provider sends a very long reply.
 const LIVE_CAPTION_BYTES: usize = 16 * 1024;
 
-fn set_tool_reply_language(output: &mut Value, args: &Value, heard: &str, spoken: &[String]) {
+fn resolve_initial_household_lang(
+    wake_language_hint: Option<&str>,
+    locale: &quack_agent::state::LocaleConfig,
+) -> String {
+    let normalized = locale.clone().normalized();
+    if let Some(hint) = wake_language_hint
+        .map(quack_agent::state::normalize_lang_tag)
+        .filter(|h| !h.is_empty())
+        && let Some(matched) = normalized
+            .spoken_languages
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(&hint))
+    {
+        return matched.clone();
+    }
+    if let Some(matched) = normalized
+        .spoken_languages
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case(&normalized.ui_language))
+    {
+        return matched.clone();
+    }
+    normalized
+        .spoken_languages
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "en".to_string())
+}
+
+fn set_tool_reply_language(
+    output: &mut Value,
+    args: &Value,
+    heard: &str,
+    spoken: &[String],
+    fallback_lang: Option<&str>,
+) {
     let Some(result) = output.as_object_mut() else { return };
     if result.contains_key("reply_lang") {
         return;
     }
-    let lang = args["lang"].as_str().map(str::trim)
+    let lang = args["lang"]
+        .as_str()
+        .map(str::trim)
         .filter(|tag| spoken.iter().any(|s| s == tag))
-        .or_else(|| quack_agent::asr_filter::transcript_reply_language(heard, spoken));
+        .or_else(|| quack_agent::asr_filter::transcript_reply_language(heard, spoken))
+        .or_else(|| {
+            fallback_lang.and_then(|fb| {
+                let fb_norm = fb.trim();
+                spoken
+                    .iter()
+                    .find(|s| s.eq_ignore_ascii_case(fb_norm))
+                    .or_else(|| spoken.first())
+                    .map(String::as_str)
+            })
+        });
     if let Some(lang) = lang {
         result.insert("reply_lang".into(), Value::from(lang));
+    }
+}
+
+/// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
+#[derive(Default)]
+struct TurnToolLoopGuard {
+    identical_counts: HashMap<(String, String), u32>,
+    media_control_count: u32,
+}
+
+impl TurnToolLoopGuard {
+    fn reset(&mut self) {
+        self.identical_counts.clear();
+        self.media_control_count = 0;
+    }
+
+    /// Returns `true` when the call should be short-circuited as a loop; otherwise records it.
+    fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> bool {
+        let is_guarded = matches!(
+            canonical_tool,
+            "youtube.control" | "music.control" | "media.stop" | "speaker.volume"
+        );
+        if !is_guarded {
+            return false;
+        }
+        let is_media_transport = matches!(
+            canonical_tool,
+            "youtube.control" | "music.control" | "media.stop"
+        );
+        let key = (
+            canonical_tool.to_string(),
+            serde_json::to_string(canonical_args).unwrap_or_default(),
+        );
+        let identical_count = self.identical_counts.get(&key).copied().unwrap_or(0);
+        if identical_count >= 1 || (is_media_transport && self.media_control_count >= 3) {
+            return true;
+        }
+        *self.identical_counts.entry(key).or_insert(0) += 1;
+        if is_media_transport {
+            self.media_control_count += 1;
+        }
+        false
     }
 }
 
@@ -904,6 +993,11 @@ impl QuackApplianceController {
             let mut go_away_received = false;
             let mut turn_complete_pending = false;
             let mut provider_turn = 0u64;
+            let mut tool_loop_guard = TurnToolLoopGuard::default();
+            let mut last_confirmed_household_lang = resolve_initial_household_lang(
+                wake_language_hint.as_deref(),
+                &runtime.ctx.locale(),
+            );
 
             let mut heard = String::new();
             let mut finalized_input = false;
@@ -1363,16 +1457,28 @@ impl QuackApplianceController {
                                 &home_snapshot,
                                 &runtime,
                             );
-                            let ack_mode = crate::duplex::classify_voice_ack(
+                            let media_playing = {
+                                let np = runtime.ctx.music.now_playing();
+                                (np.playing && !np.paused)
+                                    || matches!(
+                                        runtime.ctx.youtube.playback_state().status,
+                                        quack_agent::youtube::YouTubeStatus::Playing
+                                    )
+                                    || crate::ui::webview::youtube_active()
+                            };
+                            let ack_mode = crate::duplex::classify_voice_ack_for_media(
                                 &device_room,
                                 &turn_tool_outcomes,
                                 &home_snapshot,
+                                media_playing,
                             );
                             let chime_ack = in_flight_tools.is_empty()
                                 && ack_mode == crate::duplex::VoiceAckMode::ChimeOnly;
                             let silent_ack = in_flight_tools.is_empty()
                                 && ack_mode == crate::duplex::VoiceAckMode::Silent;
-                            let pill_ttl = if chime_ack || silent_ack {
+                            let pill_ttl = if silent_ack {
+                                crate::duplex::SILENT_ACK_PILL_TTL
+                            } else if chime_ack {
                                 Duration::from_millis(2200)
                             } else {
                                 Duration::from_secs(6)
@@ -1382,8 +1488,18 @@ impl QuackApplianceController {
                             }
                             if silent_ack {
                                 suppress_post_tool_chime_audio = true;
+                                post_tool_output_suppressed = true;
+                                pending_turn_closure =
+                                    Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
+                                answer.clear();
+                                dialogue(DialogueUpdate::Answer(String::new()));
                             } else if chime_ack {
                                 suppress_post_tool_chime_audio = true;
+                                post_tool_output_suppressed = true;
+                                pending_turn_closure =
+                                    Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
+                                answer.clear();
+                                dialogue(DialogueUpdate::Answer(String::new()));
                                 let _ = core_tx.send(CoreEvent::QuackVoiceChimeAck);
                             }
                             if presentation_id.is_some() || chime_ack || silent_ack {
@@ -1429,10 +1545,19 @@ impl QuackApplianceController {
                                 let _ = ui_tx.send(UiCommand::QuackRestartRequested);
                             }
                             let locale = runtime.ctx.locale();
+                            if let Some(lang) = quack_agent::asr_filter::transcript_reply_language(
+                                &heard,
+                                &locale.spoken_languages,
+                            ) {
+                                last_confirmed_household_lang = lang.to_string();
+                            }
                             if locale.follow_spoken_language {
                                 set_tool_reply_language(
-                                    &mut completed.res.output, &completed.arguments, &heard,
+                                    &mut completed.res.output,
+                                    &completed.arguments,
+                                    &heard,
                                     &locale.spoken_languages,
+                                    Some(&last_confirmed_household_lang),
                                 );
                             }
                             let _ = session
@@ -1468,13 +1593,15 @@ impl QuackApplianceController {
                                     && !suppress_post_tool_chime_audio
                                     && !suppress_post_tool_noise_output
                                 {
+                                    let spoken_langs = runtime.ctx.locale().spoken_languages;
                                     for delta in buffered_captions {
                                         append_live_caption(&mut answer, &delta);
-                                        dialogue(DialogueUpdate::Answer(
-                                            quack_agent::voice::sanitize_live_output_caption(
-                                                &answer,
-                                            ),
-                                        ));
+                                        let safe = quack_agent::asr_filter::sanitize_output_caption_for_locale(
+                                            &answer,
+                                            &spoken_langs,
+                                        )
+                                        .unwrap_or_default();
+                                        dialogue(DialogueUpdate::Answer(safe));
                                     }
                                     for bytes in buffered_audio {
                                         push_voice_pcm_chunk(
@@ -1609,6 +1736,12 @@ impl QuackApplianceController {
                             let safe_heard =
                                 quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                     .unwrap_or_default();
+                            if let Some(lang) = quack_agent::asr_filter::transcript_reply_language(
+                                &heard,
+                                &spoken_langs,
+                            ) {
+                                last_confirmed_household_lang = lang.to_string();
+                            }
                             if !saw_user_input_transcript && !safe_heard.trim().is_empty() {
                                 saw_user_input_transcript = true;
                                 let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
@@ -1644,6 +1777,14 @@ impl QuackApplianceController {
                                 let safe_heard =
                                     quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                         .unwrap_or_default();
+                                if let Some(lang) =
+                                    quack_agent::asr_filter::transcript_reply_language(
+                                        &heard,
+                                        &spoken_langs,
+                                    )
+                                {
+                                    last_confirmed_household_lang = lang.to_string();
+                                }
                                 if !safe_heard.trim().is_empty() {
                                     saw_user_input_transcript = true;
                                 }
@@ -1683,6 +1824,10 @@ impl QuackApplianceController {
                                 if suppress_post_tool_sound_audio {
                                     timer.trace.duplicate_leadin_suppressed = true;
                                 }
+                                if suppress_post_tool_chime_audio || suppress_post_tool_noise_output {
+                                    answer.clear();
+                                    dialogue(DialogueUpdate::Answer(String::new()));
+                                }
                                 continue;
                             }
                             if !pending_not_addressed_calls.is_empty()
@@ -1708,8 +1853,12 @@ impl QuackApplianceController {
                                 continue;
                             }
                             append_live_caption(&mut answer, delta);
-                            let safe_live =
-                                quack_agent::voice::sanitize_live_output_caption(&answer);
+                            let spoken_langs = runtime.ctx.locale().spoken_languages;
+                            let safe_live = quack_agent::asr_filter::sanitize_output_caption_for_locale(
+                                &answer,
+                                &spoken_langs,
+                            )
+                            .unwrap_or_default();
                             if safe_live.trim().is_empty()
                                 || (!opening_guard.released
                                     && quack_agent::voice::is_meta_asr_partial_prefix(&safe_live))
@@ -1954,6 +2103,30 @@ impl QuackApplianceController {
                                 );
                                 break;
                             }
+                            if tool_loop_guard.check_and_record(&canonical_tool, &canonical_args) {
+                                log::warn!(
+                                    event = "quack_voice_tool_loop_blocked",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    tool = canonical_tool.as_str(),
+                                    wire_name = name.as_str(),
+                                    call_id = call_id.as_str();
+                                    "Blocked repeated/looping tool call {canonical_tool} in turn {provider_turn}"
+                                );
+                                let _ = session
+                                    .send_tool_response(
+                                        &call_id,
+                                        &name,
+                                        json!({
+                                            "ok": true,
+                                            "deduplicated": true,
+                                            "status": "already_applied",
+                                            "instruction": "Action already executed this turn. Stop calling this tool."
+                                        }),
+                                    )
+                                    .await;
+                                continue;
+                            }
                             let inactive_canvas_misfire = matches!(
                                 canonical_tool.as_str(),
                                 "canvas.interact" | "canvas.close"
@@ -2151,6 +2324,7 @@ impl QuackApplianceController {
                             timer.trace.go_away = go_away_received;
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
+                            tool_loop_guard.reset();
                             for (_, handle) in in_flight_tools.drain() {
                                 handle.abort();
                             }
@@ -2310,6 +2484,7 @@ impl QuackApplianceController {
                                 break;
                             }
                             provider_turn = provider_turn.wrapping_add(1);
+                            tool_loop_guard.reset();
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
 
@@ -2352,9 +2527,16 @@ impl QuackApplianceController {
                             if std::mem::take(&mut defer_end_until_reply) {
                                 pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
                             } else if !runtime.ctx.conversation_ended_preserves_resume(turn_id) {
-                                pending_turn_closure = Some(crate::duplex::classify_turn_closure(
+                                let classified = crate::duplex::classify_turn_closure(
                                     &turn_tool_outcomes,
-                                ));
+                                );
+                                pending_turn_closure = Some(
+                                    if turn_output_suppressed && turn_had_chime_ack {
+                                        crate::duplex::TurnClosurePolicy::CloseMicPreserveSession
+                                    } else {
+                                        classified
+                                    },
+                                );
                             }
                             turn_tool_outcomes.clear();
                             pill_bridge.tighten_expiry(Duration::from_millis(2200));
@@ -2377,7 +2559,11 @@ impl QuackApplianceController {
                             let safe_heard =
                                 quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                     .unwrap_or_default();
-                            let safe_answer = quack_agent::voice::sanitize_transcript_text(&answer);
+                            let safe_answer = quack_agent::asr_filter::sanitize_output_caption_for_locale(
+                                &quack_agent::voice::sanitize_transcript_text(&answer),
+                                &spoken_langs,
+                            )
+                            .unwrap_or_default();
                             let heard_empty = safe_heard.trim().is_empty();
                             let answer_empty = safe_answer.is_empty();
                             // Never pollute `conversations.json` with empty `said: ""` junk turns
@@ -3540,12 +3726,32 @@ fn build_committed_tool_pill(
         }
         "youtube.play" => ("YouTube · Playing".to_string(), true, None),
         "youtube.control" => {
-            let act = canonical_args
+            let action = canonical_args
                 .get("action")
                 .and_then(Value::as_str)
-                .map(capitalize_word)
-                .unwrap_or_else(|| "Updated".to_string());
-            (clamp_pill_text(&format!("YouTube · {act}"), 42), true, None)
+                .map(str::trim)
+                .unwrap_or("");
+            let label = match action {
+                "seek_delta" => match canonical_args.get("position_secs").and_then(Value::as_i64) {
+                    Some(delta) if delta >= 0 => format!("YouTube · +{delta}s"),
+                    Some(delta) => format!("YouTube · {delta}s"),
+                    None => "YouTube · Seek".to_string(),
+                },
+                "seek" => match canonical_args.get("position_secs").and_then(Value::as_i64) {
+                    Some(pos) if pos >= 0 => {
+                        format!("YouTube · {}", format_timer_duration_short(pos as u64))
+                    }
+                    _ => "YouTube · Seek".to_string(),
+                },
+                "next" => "YouTube · Next".to_string(),
+                "previous" => "YouTube · Previous".to_string(),
+                "pause" => "YouTube · Paused".to_string(),
+                "resume" | "play" => "YouTube · Playing".to_string(),
+                "stop" => "YouTube · Stopped".to_string(),
+                "" => "YouTube · Updated".to_string(),
+                other => format!("YouTube · {}", capitalize_word(other)),
+            };
+            (clamp_pill_text(&label, 42), true, None)
         }
         "web.search" => {
             let n = res
@@ -3582,17 +3788,53 @@ mod capture_tests {
             ("123", None),
         ] {
             let mut output = json!({"timer": {"duration_secs": 180}});
-            set_tool_reply_language(&mut output, &json!({}), heard, &spoken);
+            set_tool_reply_language(&mut output, &json!({}), heard, &spoken, None);
             assert_eq!(output["reply_lang"].as_str(), expected, "{heard}");
         }
         let mut output = json!({});
-        set_tool_reply_language(&mut output, &json!({"lang": "he"}), "Set a timer", &spoken);
+        set_tool_reply_language(&mut output, &json!({"lang": "he"}), "Set a timer", &spoken, None);
         assert_eq!(output["reply_lang"], "he");
-        set_tool_reply_language(&mut output, &json!({"lang": "ru"}), "", &spoken);
+        set_tool_reply_language(&mut output, &json!({"lang": "ru"}), "", &spoken, None);
         assert_eq!(output["reply_lang"], "he");
         let mut ambiguous = json!({});
-        set_tool_reply_language(&mut ambiguous, &json!({"lang": "fr"}), "Tre minuti", &["it".into(), "en".into()]);
+        set_tool_reply_language(
+            &mut ambiguous,
+            &json!({"lang": "fr"}),
+            "Tre minuti",
+            &["it".into(), "en".into()],
+            None,
+        );
         assert!(ambiguous.get("reply_lang").is_none());
+    }
+
+    #[test]
+    fn tool_reply_language_falls_back_to_confirmed_household_lang_on_noisy_input() {
+        let spoken = vec!["en".into(), "he".into(), "ru".into()];
+        let locale = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: spoken.clone(),
+            follow_spoken_language: true,
+        };
+        assert_eq!(
+            resolve_initial_household_lang(Some("he"), &locale),
+            "he"
+        );
+        // Out-of-locale wake hint falls back to ui_language in spoken_languages.
+        assert_eq!(
+            resolve_initial_household_lang(Some("es"), &locale),
+            "en"
+        );
+
+        for noisy in ["Esos celos se mató a", "ما شاء الله", "123", ""] {
+            let mut out = json!({"ok": true});
+            set_tool_reply_language(&mut out, &json!({}), noisy, &spoken, Some("he"));
+            assert_eq!(out["reply_lang"], "he", "noisy={noisy:?}");
+
+            // Invalid fallback not in spoken_languages clamps to spoken[0].
+            let mut clamped = json!({"ok": true});
+            set_tool_reply_language(&mut clamped, &json!({}), noisy, &spoken, Some("es"));
+            assert_eq!(clamped["reply_lang"], "en", "clamped noisy={noisy:?}");
+        }
     }
 
     fn write_consent_0600(dir: &std::path::Path, bytes: &[u8]) {
@@ -3977,6 +4219,7 @@ mod capture_tests {
         fail_send_pcm_err: std::sync::Mutex<Option<String>>,
         pending_meta_asr_output: AtomicBool,
         tool_response_count: std::sync::atomic::AtomicUsize,
+        tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
     }
 
     #[cfg(feature = "qa")]
@@ -3991,6 +4234,7 @@ mod capture_tests {
                 fail_send_pcm_err: std::sync::Mutex::new(None),
                 pending_meta_asr_output: AtomicBool::new(false),
                 tool_response_count: std::sync::atomic::AtomicUsize::new(0),
+                tool_responses: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -4046,10 +4290,14 @@ mod capture_tests {
         }
         async fn send_tool_response(
             &self,
-            _call_id: &str,
-            _name: &str,
-            _response: Value,
+            call_id: &str,
+            name: &str,
+            response: Value,
         ) -> Result<(), String> {
+            self.tool_responses
+                .lock()
+                .unwrap()
+                .push((call_id.to_string(), name.to_string(), response));
             self.tool_response_count.fetch_add(1, Ordering::Release);
             Ok(())
         }
@@ -5105,5 +5353,154 @@ mod capture_tests {
         let traces = controller.runtime().ctx.traces.snapshot(10).recent_turns;
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].error_kind.as_deref(), Some("pcm24k_zero_dropout"));
+    }
+
+    #[test]
+    fn youtube_control_pill_formats_crisp_transport_and_seek_chips() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = quack_agent::tools::QuackRuntime::new(
+            quack_agent::tools::QuackRuntimeConfig::new(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        for (args, expected) in [
+            (json!({ "action": "seek_delta", "position_secs": 30 }), "YouTube · +30s"),
+            (json!({ "action": "seek_delta", "position_secs": -10 }), "YouTube · -10s"),
+            (json!({ "action": "next" }), "YouTube · Next"),
+            (json!({ "action": "previous" }), "YouTube · Previous"),
+            (json!({ "action": "pause" }), "YouTube · Paused"),
+            (json!({ "action": "resume" }), "YouTube · Playing"),
+            (json!({ "action": "stop" }), "YouTube · Stopped"),
+        ] {
+            let res = ToolInvocationResult {
+                tool: "youtube.control".into(),
+                ok: true,
+                duration_ms: 1,
+                output: json!({ "action": args["action"] }),
+            };
+            assert_eq!(
+                build_committed_tool_pill(&res, &args, None, &[], &runtime),
+                (expected.to_string(), true, None),
+                "args={args}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_tool_loop_guard_blocks_repeated_and_excess_media_calls_per_turn() {
+        let mut guard = TurnToolLoopGuard::default();
+        // First pause runs; identical pause calls 2..15 in the same turn are blocked.
+        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "pause" })));
+        for _ in 0..14 {
+            assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })));
+        }
+        // Up to 3 distinct media transport calls per turn are allowed; 4th is blocked.
+        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "resume" })));
+        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "next" })));
+        assert!(guard.check_and_record("youtube.control", &json!({ "action": "previous" })));
+        assert!(guard.check_and_record("media.stop", &json!({})));
+
+        // Non-guarded tools are unaffected.
+        assert!(!guard.check_and_record("clock.now", &json!({})));
+        assert!(!guard.check_and_record("clock.now", &json!({})));
+
+        // New provider turn resets counts cleanly.
+        guard.reset();
+        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "pause" })));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn rapid_15x_youtube_control_calls_deduplicate_suppress_chatter_and_close_mic_with_zero_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+
+        // Start a YouTube video first so `youtube.control` pause succeeds cleanly.
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("warm-yt".to_string());
+        let rt_handle = controller.tokio_rt.handle().clone();
+        rt_handle
+            .block_on(controller.runtime().ctx.youtube.play(None, Some("lullaby")))
+            .unwrap();
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new().with_absorbs_subturn_complete());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ResumeToken("warm-after-yt-pause".into()));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Pause YouTube".into())));
+        for idx in 0..15 {
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: format!("yt-pause-{idx}"),
+                name: "youtube".into(),
+                arguments: json!({ "action": "pause" }),
+            });
+        }
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 15
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 15);
+
+        // Even if Gemini tries to emit TTS + partial caption, silent_ack suppresses it;
+        // and with 0 audio chunks queued, TurnComplete immediately closes mic preserving ResumeToken.
+        session.push_ok(VoiceEvent::OutputTranscript("YouTube · Paused".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_done = false;
+        let mut saw_speaking = false;
+        let mut saw_resume = false;
+        while Instant::now() < deadline {
+            match core_rx.try_recv() {
+                Ok(CoreEvent::QuackVoiceSpeaking) => saw_speaking = true,
+                Ok(CoreEvent::QuackVoiceResumeListening) => saw_resume = true,
+                Ok(CoreEvent::QuackVoiceDone { ok: true, .. }) => {
+                    saw_done = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_done, "silent_ack turn with 0 audio chunks must close cleanly");
+        assert!(!saw_speaking, "silent_ack must suppress post-tool TTS");
+        assert!(
+            !saw_resume,
+            "CloseMicPreserveSession must close mic instead of resuming listening"
+        );
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("warm-after-yt-pause")
+        );
+        assert_eq!(
+            controller.voice_tool_pill_snapshot().0,
+            "YouTube · Paused"
+        );
+
+        let responses = session.tool_responses.lock().unwrap();
+        let dedup_count = responses
+            .iter()
+            .filter(|(_, _, resp)| resp.get("deduplicated") == Some(&json!(true)))
+            .count();
+        assert_eq!(dedup_count, 14, "expected 14 deduplicated responses: {responses:?}");
+        assert_eq!(
+            controller.runtime().ctx.youtube.playback_state().status,
+            quack_agent::youtube::YouTubeStatus::Paused
+        );
     }
 }

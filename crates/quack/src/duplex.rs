@@ -211,13 +211,17 @@ fn is_chime_only_outcome(room: &str, o: &ToolTurnOutcome, home_cache: &[HomeEnti
     }
 }
 
-fn is_silent_media_outcome(o: &ToolTurnOutcome) -> bool {
+/// Visual chip hold duration for `VoiceAckMode::Silent` media confirmations (`1.8 s`).
+pub const SILENT_ACK_PILL_TTL: Duration = Duration::from_millis(1800);
+
+fn is_silent_media_outcome_for_media(o: &ToolTurnOutcome, media_playing: bool) -> bool {
     if !o.ok || o.needs_confirmation || o.cache_miss || o.sound_started || o.read_only_action {
         return false;
     }
     match o.canonical_tool.as_str() {
         "music.control" | "media.stop" | "youtube.control" | "youtube.play" => true,
         "music.play" => o.silent_media_started,
+        "speaker.volume" => media_playing,
         _ => false,
     }
 }
@@ -250,17 +254,32 @@ pub fn classify_voice_ack(
     tool_outcomes: &[ToolTurnOutcome],
     home_cache: &[HomeEntity],
 ) -> VoiceAckMode {
+    classify_voice_ack_for_media(device_room, tool_outcomes, home_cache, false)
+}
+
+/// Media-aware post-tool voice acknowledgement policy: when external/active media is playing,
+/// clean `speaker.volume` adjustments also classify as `VoiceAckMode::Silent` so a chime never
+/// interrupts active playback.
+pub fn classify_voice_ack_for_media(
+    device_room: &str,
+    tool_outcomes: &[ToolTurnOutcome],
+    home_cache: &[HomeEntity],
+    media_playing: bool,
+) -> VoiceAckMode {
     if tool_outcomes.is_empty() {
         return VoiceAckMode::Spoken;
     }
-    if tool_outcomes.iter().all(is_silent_media_outcome) {
+    if tool_outcomes
+        .iter()
+        .all(|o| is_silent_media_outcome_for_media(o, media_playing))
+    {
         return VoiceAckMode::Silent;
     }
     let room = device_room.trim();
-    if tool_outcomes
-        .iter()
-        .all(|o| is_silent_media_outcome(o) || is_chime_only_outcome(room, o, home_cache))
-    {
+    if tool_outcomes.iter().all(|o| {
+        is_silent_media_outcome_for_media(o, media_playing)
+            || is_chime_only_outcome(room, o, home_cache)
+    }) {
         VoiceAckMode::ChimeOnly
     } else {
         VoiceAckMode::Spoken
@@ -1556,6 +1575,23 @@ mod tests {
             classify_voice_ack("", &[outcome("media.stop", true)], &home_cache),
             VoiceAckMode::Silent
         );
+        assert_eq!(
+            classify_voice_ack("", &[outcome("youtube.control", true)], &home_cache),
+            VoiceAckMode::Silent
+        );
+        assert_eq!(
+            classify_voice_ack("", &[outcome("youtube.play", true)], &home_cache),
+            VoiceAckMode::Silent
+        );
+        assert_eq!(
+            classify_voice_ack_for_media("", &[outcome("speaker.volume", true)], &home_cache, true),
+            VoiceAckMode::Silent
+        );
+        assert_eq!(
+            classify_voice_ack_for_media("", &[outcome("speaker.volume", true)], &home_cache, false),
+            VoiceAckMode::ChimeOnly
+        );
+        assert_eq!(SILENT_ACK_PILL_TTL, Duration::from_millis(1800));
         let played = ToolTurnOutcome::from_invocation(
             "music.play",
             &serde_json::json!({ "query": "jazz" }),

@@ -101,10 +101,30 @@ impl WakeVadGate {
 }
 
 /// High-confidence `microWakeWord` bypass for far-field quiet-room speech (e.g. `-46 dBFS`) when
-/// PCAN + CNN strongly cleared a real production cutoff (`threshold >= 0.50`, `margin >= 0.04`),
-/// while keeping ultra-low debug/test cutoffs (`0.01`) and digital silence blocked behind `WakeVadGate`.
+/// PCAN + CNN strongly cleared a real production cutoff (`threshold >= 0.50`), while keeping
+/// ultra-low debug/test cutoffs (`0.01`) and digital silence blocked behind `WakeVadGate`.
+/// When external media (AirPlay/Music/YouTube) is playing, require an even stricter `+0.08`
+/// margin and `-48.0 dBFS` energy floor to suppress media-bleed false wakes.
+fn high_confidence_mww_bypass_with_media(
+    score: f32,
+    threshold: f32,
+    rms_dbfs: f32,
+    external_media_playing: bool,
+) -> bool {
+    let (margin, min_rms_dbfs) = if external_media_playing {
+        (0.08, -48.0)
+    } else {
+        (0.04, -52.0)
+    };
+    threshold >= 0.50
+        && score >= threshold + margin
+        && rms_dbfs.is_finite()
+        && rms_dbfs >= min_rms_dbfs
+}
+
+#[cfg(test)]
 fn high_confidence_mww_bypass(score: f32, threshold: f32, rms_dbfs: f32) -> bool {
-    threshold >= 0.50 && score >= threshold + 0.04 && rms_dbfs.is_finite() && rms_dbfs >= -52.0
+    high_confidence_mww_bypass_with_media(score, threshold, rms_dbfs, false)
 }
 
 struct MediaBargeInGuard {
@@ -326,10 +346,11 @@ pub fn spawn(
                         match result {
                             Ok(Some(det))
                                 if !wake_vad_open
-                                    && !high_confidence_mww_bypass(
+                                    && !high_confidence_mww_bypass_with_media(
                                         det.probability,
                                         d.cutoff(),
                                         frame_rms_dbfs,
+                                        mic.external_media_playing(),
                                     ) =>
                             {
                                 log::info!(
@@ -394,10 +415,11 @@ pub fn spawn(
                                 }
                                 Ok(Some(det))
                                     if !wake_vad_open
-                                        && !high_confidence_mww_bypass(
+                                        && !high_confidence_mww_bypass_with_media(
                                             det.probability,
                                             d.cutoff(),
                                             frame_rms_dbfs,
+                                            mic.external_media_playing(),
                                         ) =>
                                 {
                                     log::info!(
@@ -772,10 +794,11 @@ pub fn spawn_manager_with_snooze(
                                 Ok(Some(det))
                                     if det.engine == wakeword::WakeEngineKind::MicroWakeWord
                                         && !wake_vad_open
-                                        && !high_confidence_mww_bypass(
+                                        && !high_confidence_mww_bypass_with_media(
                                             det.score,
                                             det.threshold,
                                             frame_rms_dbfs,
+                                            mic.external_media_playing(),
                                         ) =>
                                 {
                                     log::info!(
@@ -832,10 +855,11 @@ pub fn spawn_manager_with_snooze(
                                     Ok(Some(det))
                                         if det.engine == wakeword::WakeEngineKind::MicroWakeWord
                                             && !wake_vad_open
-                                            && !high_confidence_mww_bypass(
+                                            && !high_confidence_mww_bypass_with_media(
                                                 det.score,
                                                 det.threshold,
                                                 frame_rms_dbfs,
+                                                mic.external_media_playing(),
                                             ) =>
                                     {
                                         log::info!(
@@ -1572,6 +1596,11 @@ mod tests {
         assert!(!high_confidence_mww_bypass(0.10, 0.01, -34.0));
         // Near-digital silence stays blocked.
         assert!(!high_confidence_mww_bypass(0.95, 0.80, -60.0));
+
+        // When external media is playing, bypass tightens to +0.08 and >= -48.0 dBFS.
+        assert!(!high_confidence_mww_bypass_with_media(0.85, 0.80, -46.0, true));
+        assert!(!high_confidence_mww_bypass_with_media(0.89, 0.80, -50.0, true));
+        assert!(high_confidence_mww_bypass_with_media(0.89, 0.80, -46.0, true));
     }
 
     #[test]

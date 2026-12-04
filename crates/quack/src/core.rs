@@ -370,6 +370,8 @@ pub struct MicControl {
     snooze: AtomicBool,
     /// Post-AEC3 local neural-VAD barge-in runs in `MicMode::Wake` during active Sound Packs.
     local_barge_in: AtomicBool,
+    /// True while AirPlay / Music / YouTube playback is active (used by wake-thread MWW bypass).
+    external_media_playing: AtomicBool,
     /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
     sensitivity: AtomicU8,
     /// Pending Quack pluggable wake-word sensitivity level (0: none, 1: less, 2: normal, 3: more).
@@ -452,6 +454,15 @@ impl MicControl {
 
     pub fn local_barge_in_enabled(&self) -> bool {
         self.local_barge_in.load(Ordering::Acquire)
+    }
+
+    /// Updates whether external media (AirPlay / Music / YouTube) is actively playing.
+    pub fn set_external_media_playing(&self, playing: bool) {
+        self.external_media_playing.store(playing, Ordering::Release);
+    }
+
+    pub fn external_media_playing(&self) -> bool {
+        self.external_media_playing.load(Ordering::Acquire)
     }
 
     /// Asks the wake word thread to apply this sensitivity before the next frame.
@@ -988,6 +999,9 @@ const THINKING_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Onset grace window before arming offline `"Stop"` during AirPlay/Music/YouTube so AEC3 settles
 /// on speaker startup transients without false-dropping the media session.
 const EXTERNAL_MEDIA_STOP_GRACE: Duration = Duration::from_millis(1_500);
+/// Onset grace window after AirPlay/Music/YouTube starts where borderline idle-phase wake-word
+/// triggers are rejected unless confidence clears `threshold + 0.12` while AEC3 converges.
+const EXTERNAL_MEDIA_WAKE_GRACE: Duration = Duration::from_millis(900);
 
 fn relative_volume(percent: u8, steps: i8) -> u8 {
     let boundary = if steps < 0 {
@@ -1537,10 +1551,13 @@ impl Core {
         } else {
             self.thinking_started_at = None;
         }
+        let duck_media = p.in_conversation() || p == Phase::Ringing;
         if let Some(m) = &self.d.music {
             // Music goes down under the character's voice, a ringing timer and the user's.
-            m.duck(p.in_conversation() || p == Phase::Ringing);
+            m.duck(duck_media);
         }
+        self.quack.set_voice_in_conversation(duck_media);
+        self.quack.set_youtube_duck(duck_media);
         if p != self.phase {
             log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
             self.phase = p;
@@ -1576,8 +1593,22 @@ impl Core {
             .is_some_and(|started_at| started_at.elapsed() >= EXTERNAL_MEDIA_STOP_GRACE)
     }
 
+    fn should_reject_wake_in_media_grace(&self, score: f32, threshold: f32) -> bool {
+        if self.phase.in_conversation() || self.phase == Phase::Ringing {
+            return false;
+        }
+        if !self.external_media_playing() {
+            return false;
+        }
+        let Some(started_at) = self.external_media_started_at else {
+            return false;
+        };
+        started_at.elapsed() < EXTERNAL_MEDIA_WAKE_GRACE && score < threshold + 0.12
+    }
+
     fn sync_mic_guards(&mut self) {
         self.refresh_external_media_grace();
+        self.d.mic.set_external_media_playing(self.external_media_playing());
         self.d.mic.set_stop_listening(self.stop_wanted(self.phase));
         self.d.mic.set_snooze_listening(self.snooze_wanted(self.phase));
         let arm_media_barge_in = !self.mic_muted
@@ -1892,6 +1923,23 @@ impl Core {
             }
             return;
         }
+        if matches!(self.phase, Phase::Home | Phase::Offline | Phase::Error)
+            && self.should_reject_wake_in_media_grace(d.probability, 0.85)
+        {
+            log::info!(
+                event = "wake_word_rejected_media_grace",
+                id = d.name.as_str(),
+                score = d.probability as f64,
+                threshold = 0.85f64;
+                "wake word {} rejected inside {} ms external-media AEC3 grace (score={:.3}, thr=0.850)",
+                d.name,
+                EXTERNAL_MEDIA_WAKE_GRACE.as_millis(),
+                d.probability
+            );
+            self.mic_idle();
+            self.d.mic.request_reset();
+            return;
+        }
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error => {
                 self.start_conversation(VoiceTrigger::Wake, None)
@@ -1938,6 +1986,24 @@ impl Core {
                 self.mic_idle();
                 self.d.mic.request_reset();
             }
+            return;
+        }
+        if matches!(self.phase, Phase::Home | Phase::Offline | Phase::Error)
+            && self.should_reject_wake_in_media_grace(d.score, d.threshold)
+        {
+            log::info!(
+                event = "wake_word_rejected_media_grace",
+                id = d.id.as_str(),
+                score = d.score as f64,
+                threshold = d.threshold as f64;
+                "wake word {} rejected inside {} ms external-media AEC3 grace (score={:.3}, thr={:.3})",
+                d.id,
+                EXTERNAL_MEDIA_WAKE_GRACE.as_millis(),
+                d.score,
+                d.threshold
+            );
+            self.mic_idle();
+            self.d.mic.request_reset();
             return;
         }
         let spoken_languages_count = self
@@ -3104,6 +3170,10 @@ impl Core {
         self.ring_due();
         self.refresh_rows(false);
         self.refresh_external_media_grace();
+        let ext_playing = self.external_media_playing();
+        if self.d.mic.external_media_playing() != ext_playing {
+            self.d.mic.set_external_media_playing(ext_playing);
+        }
         self.tick_ambient_and_music_sleep(now);
         self.tick_sunrise_ramp();
         if self.d.mic.stop_listening() != self.stop_wanted(self.phase) {
@@ -6836,5 +6906,203 @@ mod tests {
         worker.join().unwrap();
         assert!(core.d.alarms.list().is_empty());
         assert!(commands.try_iter().any(|c| matches!(c, UiCommand::Alarms(_))));
+    }
+
+    #[test]
+    fn youtube_duck_and_voice_in_conversation_follow_phase_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        assert!(!quack.is_voice_in_conversation());
+        for phase in [Phase::Listening, Phase::Thinking, Phase::Speaking, Phase::Ringing] {
+            core.set_phase(phase);
+            assert!(
+                quack.is_voice_in_conversation(),
+                "YouTube ducking / voice_in_conversation must engage immediately in {phase:?}"
+            );
+        }
+        core.set_phase(Phase::Home);
+        assert!(!quack.is_voice_in_conversation());
+        assert_eq!(
+            audio::VadConfig::for_speaking_barge_in().barge_in_min_speech_ms,
+            220,
+            "220 ms speaking barge-in VAD window must remain untouched"
+        );
+    }
+
+    #[test]
+    fn external_media_900ms_wake_grace_predicate_and_mic_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"))),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        core.handle(CoreEvent::QuackMediaPlaying(true));
+        assert!(mic.external_media_playing());
+
+        // Inside 900 ms grace (+600 ms): borderline +0.04 rejected, +0.12 accepted.
+        core.external_media_started_at = Some(Instant::now() - Duration::from_millis(600));
+        assert!(core.should_reject_wake_in_media_grace(0.89, 0.85));
+        assert!(!core.should_reject_wake_in_media_grace(0.97, 0.85));
+
+        // Past 900 ms grace: borderline wake accepted cleanly.
+        core.external_media_started_at =
+            Some(Instant::now() - EXTERNAL_MEDIA_WAKE_GRACE - Duration::from_millis(50));
+        assert!(!core.should_reject_wake_in_media_grace(0.89, 0.85));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn external_media_900ms_wake_grace_rejects_borderline_false_wakes_and_accepts_high_confidence_or_post_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"))),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        core.handle(CoreEvent::QuackMediaPlaying(true));
+        assert!(mic.external_media_playing());
+
+        // Simulate 600 ms after YouTube playback started (inside 900 ms AEC3 convergence grace).
+        core.external_media_started_at = Some(Instant::now() - Duration::from_millis(600));
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.89,
+            threshold: 0.85,
+            language_hint: Some("en".into()),
+            at: Duration::from_millis(600),
+            at_samples: 9_600,
+        }));
+        assert_eq!(
+            core.phase,
+            Phase::Home,
+            "borderline wake (+0.04) at +600 ms must be rejected inside 900 ms media grace"
+        );
+        assert_eq!(mic.mode(), MicMode::Wake);
+
+        // High-confidence wake (>= threshold + 0.12) inside 900 ms grace is still accepted.
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.98,
+            threshold: 0.85,
+            language_hint: Some("en".into()),
+            at: Duration::from_millis(620),
+            at_samples: 9_920,
+        }));
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "very high confidence wake (+0.13) must bypass 900 ms grace cleanly"
+        );
+
+        // Return to Home and advance past 900 ms grace: normal wake threshold works again.
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.external_media_started_at =
+            Some(Instant::now() - EXTERNAL_MEDIA_WAKE_GRACE - Duration::from_millis(50));
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.89,
+            threshold: 0.85,
+            language_hint: Some("en".into()),
+            at: Duration::from_millis(950),
+            at_samples: 15_200,
+        }));
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "normal wake after > 900 ms media grace must enter Listening cleanly"
+        );
     }
 }

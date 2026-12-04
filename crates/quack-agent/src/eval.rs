@@ -1115,6 +1115,71 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             true,
         ),
         ab_case(
+            "ab_youtube_play_playlist",
+            "en",
+            "Play nursery rhymes on YouTube",
+            "youtube",
+            json!({ "action": "play", "query": "nursery rhymes" }),
+            json!({ "query": "nursery rhymes" }),
+            "youtube.play",
+            true,
+            Some("playing"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_youtube_seek_position",
+            "en",
+            "Jump to 45 seconds",
+            "youtube",
+            json!({ "action": "seek", "position_secs": 45 }),
+            json!({ "action": "seek", "position_secs": 45 }),
+            "youtube.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_youtube_seek_delta",
+            "en",
+            "Skip forward 30 seconds",
+            "youtube",
+            json!({ "action": "seek", "delta_secs": 30 }),
+            json!({ "action": "seek_delta", "position_secs": 30 }),
+            "youtube.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_youtube_next",
+            "en",
+            "Next YouTube video",
+            "youtube",
+            json!({ "action": "next" }),
+            json!({ "action": "next" }),
+            "youtube.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_youtube_previous",
+            "en",
+            "Previous YouTube video",
+            "youtube",
+            json!({ "action": "previous" }),
+            json!({ "action": "previous" }),
+            "youtube.control",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
             "ab_youtube_close",
             "en",
             "Close YouTube",
@@ -1617,8 +1682,15 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
                 case.expected_canonical_tool, canon_tool
             ));
         }
-        if case.expected_canonical_tool == "speaker.volume" && canon_args != case.granular_args {
-            reasons.push(format!("expected speaker command {}, got {canon_args}", case.granular_args));
+        if matches!(
+            case.expected_canonical_tool.as_str(),
+            "speaker.volume" | "youtube.control"
+        ) && canon_args != case.granular_args
+        {
+            reasons.push(format!(
+                "expected {} command {}, got {canon_args}",
+                case.expected_canonical_tool, case.granular_args
+            ));
         }
         if canon_args.get("confirmed").is_some() {
             reasons.push("resolve_voice_facade_call failed to strip 'confirmed'".into());
@@ -1902,5 +1974,29 @@ mod tests {
             .await;
         assert!(!peer_res.ok);
         assert_eq!(peer_res.output["code"], "quack.policy.principal_denied");
+    }
+
+    #[test]
+    fn youtube_facade_ab_cases_resolve_next_previous_and_seek_parity() {
+        let cases = default_facade_ab_cases();
+        let yt_cases: Vec<&FacadeAbCase> = cases
+            .iter()
+            .filter(|c| c.facade_tool == "youtube")
+            .collect();
+        for expected_id in [
+            "ab_youtube_seek_position",
+            "ab_youtube_seek_delta",
+            "ab_youtube_next",
+            "ab_youtube_previous",
+        ] {
+            let c = yt_cases
+                .iter()
+                .find(|c| c.id == expected_id)
+                .unwrap_or_else(|| panic!("missing facade A/B case {expected_id}"));
+            let (canon_tool, canon_args) =
+                resolve_voice_facade_call(&c.facade_tool, c.facade_args.clone()).unwrap();
+            assert_eq!(canon_tool, c.expected_canonical_tool);
+            assert_eq!(canon_args, c.granular_args);
+        }
     }
 }
