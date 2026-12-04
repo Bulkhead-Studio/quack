@@ -1956,7 +1956,23 @@ fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &
         "Landscape lyrics stage must render crisply"
     );
 
+    // Legacy "music" route alias must render the centered QuackAirPlayApp, never the old right-offset column.
+    w.set_music_control_target("airplay");
+    w.set_music_lyrics_open(false);
+    w.set_page("music");
+    let land_music_alias = render_and_save(w, out_dir, "lane-a-music-alias-landscape.png");
+    let alias_play = pixel_at(&land_music_alias, 640, 710);
+    assert!(
+        alias_play.r > 180 && alias_play.g > 170 && alias_play.b > 160,
+        "page=\"music\" must render centered QuackAirPlayApp Play/Pause at (640, 710), got {alias_play:?}"
+    );
+    assert!(
+        count_bright_pixels(&land_music_alias, 460, 120, 620, 420, 40) > 1000,
+        "page=\"music\" cover art must span the centered left half (x=460..620), not sit shifted right"
+    );
+
     // Even when remote-controls == false, top-right Stop remains visible and accessible.
+    w.set_page("airplay");
     w.set_music_lyrics_open(false);
     w.set_music_control_target("");
     let land_no_remote = render_and_save(w, out_dir, "lane-a-airplay-landscape-noremote.png");
@@ -3615,4 +3631,92 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
     tap(center);
     assert_eq!(Screen::get_page(w), "youtube", "tile must accept the same tap after the fade");
     w.set_still(true);
+}
+
+#[test]
+fn render_centered_weather_fallback_ha_and_dialogs() {
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/ui-qa");
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = quack::ui::renderer::prepare_fb(Kind::Headless, Path::new(""), 0)
+        .expect("prepare headless software renderer");
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_state(w, "home");
+
+    // 1. Weather without a cached forecast renders a calm recovery shell + Back (never blank black).
+    w.set_quack_weather_ready(false);
+    Screen::set_page(w, "weather");
+    w.window().set_size(slint::PhysicalSize::new(1280, 800));
+    let wx_land = render_and_save_at_size(w, &out_dir, "ux-weather-fallback-landscape.png", (1280, 800));
+    assert!(
+        count_bright_pixels(&wx_land, 16, 14, 96, 84, 30) > 40,
+        "Weather fallback must render top-left Back button in landscape"
+    );
+    assert!(
+        count_bright_pixels(&wx_land, 360, 260, 920, 560, 30) > 1500,
+        "Weather fallback must render centered recovery card in landscape"
+    );
+    w.window().set_size(slint::PhysicalSize::new(800, 1280));
+    let wx_port = render_and_save_at_size(w, &out_dir, "ux-weather-fallback-portrait.png", (800, 1280));
+    assert!(
+        count_bright_pixels(&wx_port, 16, 14, 96, 84, 30) > 40,
+        "Weather fallback must render top-left Back button in portrait"
+    );
+    assert!(
+        count_bright_pixels(&wx_port, 120, 480, 680, 820, 30) > 1500,
+        "Weather fallback must render centered recovery card in portrait"
+    );
+
+    // 2. Home Assistant repair/unlink page centers cleanly in landscape and stays on-screen in portrait.
+    Screen::set_ha_configured(w, false);
+    Screen::set_page(w, "ha");
+    w.window().set_size(slint::PhysicalSize::new(1280, 800));
+    let ha_land = render_and_save_at_size(w, &out_dir, "ux-ha-landscape.png", (1280, 800));
+    assert!(
+        count_bright_pixels(&ha_land, 220, 20, 420, 110, 30) > 80,
+        "HA page header must span centered left side (x=220..420), not sit shifted right to x=424"
+    );
+    w.window().set_size(slint::PhysicalSize::new(800, 1280));
+    let ha_port = render_and_save_at_size(w, &out_dir, "ux-ha-portrait.png", (800, 1280));
+    assert!(
+        count_bright_pixels(&ha_port, 520, 1120, 720, 1270, 30) > 120,
+        "HA Unlink button must stay visible inside 800px portrait viewport"
+    );
+
+    // 3. Landscape New Timer dialog + Undo toast must be centered around x=640 (not x=828).
+    w.window().set_size(slint::PhysicalSize::new(1280, 800));
+    Screen::set_page(w, "timers");
+    Screen::set_undo(w, "Timer removed");
+    let undo_land = render_and_save_at_size(w, &out_dir, "ux-timer-undo-landscape.png", (1280, 800));
+    let undo_left = count_bright_pixels(&undo_land, 420, 560, 640, 630, 30);
+    let undo_right = count_bright_pixels(&undo_land, 640, 560, 860, 630, 30);
+    assert!(
+        undo_left > 100 && undo_right > 100,
+        "Undo toast must straddle landscape center x=640 (left={undo_left}, right={undo_right})"
+    );
+    Screen::set_undo(w, "");
+    Screen::set_dialog(w, "new-timer");
+    let dlg_land = render_and_save_at_size(w, &out_dir, "ux-new-timer-dialog-landscape.png", (1280, 800));
+    assert!(
+        count_bright_pixels(&dlg_land, 304, 180, 480, 620, 25) > 500,
+        "New Timer dialog must start near x=304 (centered), not x=492"
+    );
+    Screen::set_dialog(w, "");
+
+    // 4. DoneCard in Portrait must fit inside 0..800 with Undo visible on-screen.
+    w.window().set_size(slint::PhysicalSize::new(800, 1280));
+    Screen::set_state(w, "listening");
+    Screen::set_page(w, "home");
+    Screen::set_done(w, true, "Kitchen lamp on", true);
+    Screen::set_done_popup(w, false, -1.0);
+    let done_port = render_and_save_at_size(w, &out_dir, "ux-done-card-portrait.png", (800, 1280));
+    assert!(
+        count_bright_pixels(&done_port, 590, 90, 770, 200, 30) > 150,
+        "Portrait DoneCard Undo button must stay inside 0..800 viewport"
+    );
+    Screen::set_done(w, false, "", false);
+    Screen::set_state(w, "home");
 }

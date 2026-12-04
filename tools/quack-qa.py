@@ -1478,11 +1478,21 @@ def _call_openai_critic(
         dsp = analyze_wav_dsp(duplex_wav_path)
         if dsp["rms_dbfs"] > -85.0:
             b64_wav = base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii")
+            audio_prompt = (
+                prompt
+                + "\n\nAUDIO-ONLY SCOPE: You are receiving ONLY the WAV audio recording and event timeline "
+                "(NO screenshots or video frames). Judge ONLY `audio` and `voice` modalities "
+                "(clipping, dropouts, distortion, self-barge-in, audio-tail overlap, TTS/voice quality). "
+                "NEVER report `visual` or `layout` defects (such as grid appearance, clipping, badges, or seek pills) "
+                "because you cannot see rendered frames; the companion vision critic evaluates all visuals. "
+                "If the audio track is clean (e.g., quiet UI tap ticks with no voice defects), return `pass: true` with `defects: []`."
+                + json_hint
+            )
             aud = _openai_chat_json(
                 api_key,
                 DEFAULT_OPENAI_AUDIO_CRITIC_MODEL,
                 [
-                    {"type": "text", "text": prompt + json_hint},
+                    {"type": "text", "text": audio_prompt},
                     {"type": "input_audio", "input_audio": {"data": b64_wav, "format": "wav"}},
                 ],
             )
@@ -2489,18 +2499,18 @@ def evaluate_voice_v2_gates(
         status = "skip" if not has_data else ("pass" if cond else "fail")
         return GateResult(id=gid, status=status, duration_ms=0.0, details=details, repro_cmd=repro_cmd, artifacts=arts)
 
-    tool_acc = float(metrics.get("tool_accuracy_rate", 1.0))
-    ooh = int(metrics.get("out_of_household_lang_count", 0))
-    wedged = int(metrics.get("wedged_resume_count", 0))
-    dead_sil = int(metrics.get("dead_silence_count", 0))
-    stall = int(metrics.get("thinking_stall_count", 0))
-    self_barge = int(metrics.get("self_barge_in_count", 0))
-    clipped = int(metrics.get("clipped_turn_count", 0))
-    premature_tc = int(metrics.get("premature_turn_complete_count", 0))
+    tool_acc = float(metrics.get("tool_accuracy_rate") if metrics.get("tool_accuracy_rate") is not None else 1.0)
+    ooh = int(metrics.get("out_of_household_lang_count") or 0)
+    wedged = int(metrics.get("wedged_resume_count") or 0)
+    dead_sil = int(metrics.get("dead_silence_count") or 0)
+    stall = int(metrics.get("thinking_stall_count") or 0)
+    self_barge = int(metrics.get("self_barge_in_count") or 0)
+    clipped = int(metrics.get("clipped_turn_count") or 0)
+    premature_tc = int(metrics.get("premature_turn_complete_count") or 0)
     ttfa_p95 = metrics.get("ttfa_p95_ms")
     wake_tested = bool(metrics.get("wake_tested", False))
-    wake_recall = float(metrics.get("wake_recall", 1.0))
-    false_wakes = int(metrics.get("false_wake_count", 0))
+    wake_recall = float(metrics.get("wake_recall") if metrics.get("wake_recall") is not None else 1.0)
+    false_wakes = int(metrics.get("false_wake_count") or 0)
 
     gates = [
         _gate(
@@ -3581,18 +3591,29 @@ def run_self_test() -> dict[str, Any]:
             "gemini", DEFAULT_GEMINI_CRITIC_MODEL,
         )
         from unittest.mock import patch
+        audio_prompts_seen: list[str] = []
+
+        def _fake_openai_chat(api_key: str, model: str, parts: list[dict[str, Any]]) -> dict[str, Any]:
+            if model == DEFAULT_OPENAI_AUDIO_CRITIC_MODEL:
+                audio_prompts_seen.append(str(parts[0].get("text") or ""))
+            return {"pass": True, "severity_counts": {"blocker": 0, "major": 0, "polish": 0}, "defects": [], "voice_flow_notes": "ok"}
+
         with patch.dict(globals(), {
             "load_gemini_api_key": lambda: "fixture",
             "_call_gemini_critic": lambda *args, **kwargs: polish_only["critics"][0],
             "load_openai_api_key": lambda: None,
+            "_openai_chat_json": _fake_openai_chat,
         }):
             partial = run_blind_critic(parsed, tmp, ["gemini", "openai"])
+            _call_openai_critic("fixture", "base prompt", None, same_a)
+        audio_scoped_ok = bool(audio_prompts_seen) and "AUDIO-ONLY SCOPE" in audio_prompts_seen[0]
         critic_ok = (
             polish_only["pass"] and not major_fail["pass"]
             and not contradictory["pass"] and contradictory["severity_counts"]["major"] == 1
             and not partial["pass"] and len(partial["critics"]) == 1
             and partial["severity_counts"]["blocker"] == 1
             and any(d["category"] == "critic_provider_failed" for d in partial["defects"])
+            and audio_scoped_ok
         )
         gates.append(
             GateResult(

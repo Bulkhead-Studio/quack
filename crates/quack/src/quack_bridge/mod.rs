@@ -323,8 +323,7 @@ impl QuackApplianceController {
         let initial_packs_fp = media::packs_dir_fingerprint(&packs_dir);
         discover_local_sound_packs(&packs_dir, &runtime);
         #[cfg(feature = "qa")]
-        let qa_fixtures_enabled = std::env::var_os("QUACK_QA_FIXTURES").is_some()
-            || std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some();
+        let qa_fixtures_enabled = config::qa_fixtures_enabled();
         #[cfg(feature = "qa")]
         let qa_home_fixture = (qa_fixtures_enabled
             && !runtime.home_configured())
@@ -668,9 +667,7 @@ impl QuackApplianceController {
         }
         controller.start_home_refresh(production.then(|| cfg.clone()));
         controller.start_camera_discovery(cfg, production);
-        if (std::env::var_os("QUACK_QA_FIXTURES").is_some()
-            || std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some()
-            || cfg!(feature = "simulator"))
+        if (config::qa_fixtures_enabled() || cfg!(feature = "simulator"))
             && !controller.runtime.ctx.weather.has_configured_sources()
         {
             controller

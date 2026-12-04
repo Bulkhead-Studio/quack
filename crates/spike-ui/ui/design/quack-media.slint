@@ -852,7 +852,7 @@ export component QuackYouTubeApp inherits Rectangle {
         }
 
         // 3x2 (landscape) or 2-col (portrait) crisp 16:9 thumbnail grid (reclaimed full height).
-        if root.videos.length > 0: Flickable {
+        if root.videos.length > 0: browse-flick := Flickable {
             x: root.grid-x;
             y: 152px;
             width: root.grid-w;
@@ -868,6 +868,17 @@ export component QuackYouTubeApp inherits Rectangle {
                 still: root.still;
                 clicked(id) => { root.video-clicked(id); }
             }
+        }
+
+        // Soft bottom fade scrim when additional rows sit below the scrollable Browse fold.
+        if root.videos.length > 0
+            && (ceil(root.videos.length / root.grid-cols) * 220px - 20px + root.browse-scroll-y
+                > max(0px, parent.height - 152px - 56px) + 4px): Rectangle {
+            x: root.grid-x;
+            height: root.portrait ? 40px : 60px;
+            y: parent.height - 56px - self.height;
+            width: root.grid-w;
+            background: @linear-gradient(180deg, #00000000 0%, #000000c8 62%, #000000 100%);
         }
 
     }
@@ -1772,13 +1783,14 @@ export component QuackAirPlayApp inherits Rectangle {
     callback transfer-room-selected(string);
 
     property <bool> portrait: root.width < root.height;
+    property <bool> compact-h: !root.portrait && root.height < 760px;
     property <int> prog-s: floor(max(0, root.progress-ms) / 1000);
     property <int> dur-s: floor(max(0, root.duration-ms) / 1000);
     property <string> prog-label: floor(root.prog-s / 60) + ":" + (mod(root.prog-s, 60) < 10 ? "0" : "") + mod(root.prog-s, 60);
     property <string> dur-label: floor(root.dur-s / 60) + ":" + (mod(root.dur-s, 60) < 10 ? "0" : "") + mod(root.dur-s, 60);
     property <float> prog-ratio: root.duration-ms > 0 ? clamp(root.progress-ms / root.duration-ms, 0.0, 1.0) : 0.0;
     property <length> cover-size: root.portrait ? (root.lyrics-open ? 216px : 360px)
-        : (root.lyrics-open ? 280px : 360px);
+        : (root.lyrics-open ? (root.compact-h ? 240px : 280px) : (root.compact-h ? 300px : 360px));
     property <length> cover-radius: root.lyrics-open ? 24px : 32px;
     property <string> source-caption: root.source != "" ? root.source : "Music · AirPlay";
 
@@ -1843,9 +1855,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Animated Album Cover Art.
         cover-box := Rectangle {
             x: root.portrait ? (parent.width - root.cover-size) / 2
-                : (root.lyrics-open ? 108px : (parent.width - 360px) / 2);
+                : (root.lyrics-open ? 108px : (parent.width - root.cover-size) / 2);
             y: root.portrait ? (root.lyrics-open ? 96px : 180px)
-                : (root.lyrics-open ? 124px : 88px);
+                : (root.lyrics-open ? (root.compact-h ? 92px : 124px) : (root.compact-h ? 76px : 88px));
             width: root.cover-size;
             height: root.cover-size;
             border-radius: root.cover-radius;
@@ -1914,7 +1926,7 @@ export component QuackAirPlayApp inherits Rectangle {
         // Track title + artist + source (centered below cover; zero overlap with portrait lyrics).
         Rectangle {
             x: root.portrait ? 48px : 140px;
-            y: root.portrait ? (root.lyrics-open ? 324px : 560px) : 460px;
+            y: root.portrait ? (root.lyrics-open ? 324px : 560px) : (root.compact-h ? 390px : 460px);
             width: root.portrait ? parent.width - 96px : 1000px;
             height: 92px;
             opacity: root.portrait || !root.lyrics-open ? 1.0 : 0.0;
@@ -1947,7 +1959,7 @@ export component QuackAirPlayApp inherits Rectangle {
         // Stacked left metadata beneath 280px cover when lyrics are open (landscape only).
         Rectangle {
             x: 108px;
-            y: 422px;
+            y: root.compact-h ? 348px : 422px;
             width: 316px;
             height: 120px;
             opacity: !root.portrait && root.lyrics-open ? 1.0 : 0.0;
@@ -2013,9 +2025,9 @@ export component QuackAirPlayApp inherits Rectangle {
         // Apple Music-inspired synced lyrics stage (right half in landscape, centered vertical stack in portrait).
         Rectangle {
             x: root.portrait ? 56px : (root.lyrics-open ? 464px : 504px);
-            y: root.portrait ? 436px : 112px;
+            y: root.portrait ? 436px : (root.compact-h ? 88px : 112px);
             width: root.portrait ? parent.width - 112px : 720px;
-            height: root.portrait ? parent.height - 684px : 464px;
+            height: root.portrait ? parent.height - 688px : max(120px, parent.height - self.y - 228px);
             clip: true;
             visible: root.lyrics-open;
             animate x {
@@ -2096,7 +2108,7 @@ export component QuackAirPlayApp inherits Rectangle {
         if root.duration-ms > 0: Rectangle {
             property <length> bar-w: min(580px, parent.width - 112px);
             x: (parent.width - self.bar-w) / 2;
-            y: root.portrait ? (root.lyrics-open ? parent.height - 246px : 668px) : 582px;
+            y: root.portrait ? (root.lyrics-open ? parent.height - 256px : 668px) : (parent.height - 216px);
             width: self.bar-w;
             height: 30px;
 
@@ -2163,10 +2175,10 @@ export component QuackAirPlayApp inherits Rectangle {
 
         // Sleep Timer selector + SameHome Room Transfer pills centered calmly above Transport.
         Rectangle {
-            y: root.portrait ? (root.lyrics-open ? parent.height - 208px : 716px) : 620px;
+            y: root.portrait ? (root.lyrics-open ? parent.height - 214px : 716px) : (parent.height - 178px);
             x: 32px;
             width: parent.width - 64px;
-            height: 34px;
+            height: 40px;
 
             HorizontalLayout {
                 alignment: center;
@@ -2182,9 +2194,9 @@ export component QuackAirPlayApp inherits Rectangle {
 
                 for mins in [0, 15, 30, 60]: Rectangle {
                     property <bool> selected: root.sleep-timer-mins == mins || (mins == 0 && root.sleep-timer-mins <= 0);
-                    width: mins == 0 ? 48px : 52px;
-                    height: 30px;
-                    border-radius: 15px;
+                    width: mins == 0 ? 52px : 56px;
+                    height: 40px;
+                    border-radius: 20px;
                     background: self.selected ? Theme.accent : Theme.surface;
                     border-width: 1px;
                     border-color: self.selected ? Theme.accent : Theme.line;
@@ -2211,8 +2223,8 @@ export component QuackAirPlayApp inherits Rectangle {
 
                 for room in root.transfer-rooms: Rectangle {
                     width: min(168px, room-lbl.preferred-width + 24px);
-                    height: 30px;
-                    border-radius: 15px;
+                    height: 40px;
+                    border-radius: 20px;
                     background: Theme.surface-2;
                     border-width: 1px;
                     border-color: Theme.line;

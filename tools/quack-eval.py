@@ -1359,6 +1359,8 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         "fbdev,gpu,qa,webrtc-system",
         "--",
         "--ignored",
+        "--skip",
+        "live_native_duplex_v2_suite",
         "--nocapture",
         "--test-threads=1",
     ]

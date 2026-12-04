@@ -340,7 +340,7 @@ export component QuackSettingsPage inherits Rectangle {
                     y: 44px;
                     width: parent.width - 64px;
                     text: "Auto Wake and room sensing";
-                    color: Theme.text-3;
+                    color: Theme.text-2;
                     font-size: 14px;
                     overflow: elide;
                 }
@@ -403,7 +403,7 @@ export component QuackSettingsPage inherits Rectangle {
                     width: parent.width - 150px;
                     text: root.voice-configured
                         ? (root.wake-word-label + " · " + root.wake-word-subtitle)
-                        : "Voice needs API key · Add in Companion";
+                        : "Set up Voice in Phone Companion";
                     font-size: 14px;
                     color: root.voice-configured ? Theme.text-2 : Theme.accent;
                     overflow: elide;
@@ -477,7 +477,7 @@ export component QuackSettingsPage inherits Rectangle {
                     width: parent.width - 208px;
                     text: root.screensaver-summary;
                     font-size: 14px;
-                    color: Theme.text-3;
+                    color: Theme.text-2;
                     overflow: elide;
                 }
 

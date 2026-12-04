@@ -1092,7 +1092,7 @@ impl QuackUiDriver {
                             });
                         }
                         if action == "play" {
-                            screen.set_page("music");
+                            screen.set_page("airplay");
                         }
                         screen.set_music_lyrics_open(lyrics_open);
                         let clip = Clip::tones(
@@ -2157,7 +2157,7 @@ impl QuackUiDriver {
                 );
                 self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
                 if open_fullscreen {
-                    screen.set_page("music");
+                    screen.set_page("airplay");
                 }
                 self.project(screen);
                 self.qa.timeline.push(

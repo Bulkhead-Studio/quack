@@ -242,7 +242,13 @@ where
             (sz.width * 10.0).round() as i32,
             (sz.height * 10.0).round() as i32,
         );
-        if !seen.insert(dedupe_key) {
+        let is_modal_scrim = type_name == "TouchArea"
+            && label.is_empty()
+            && pos.x <= 1.0
+            && pos.y <= 1.0
+            && sz.width >= vw - 2.0
+            && sz.height >= vh - 2.0;
+        if !is_modal_scrim && !seen.insert(dedupe_key) {
             continue;
         }
         if elements.len() >= cap {
@@ -723,6 +729,7 @@ struct AuditElem<'a> {
     is_image: bool,
     is_qr: bool,
     is_artwork: bool,
+    modal_layer: u32,
 }
 
 fn contains_ctrl_token(lower: &str) -> bool {
@@ -816,6 +823,8 @@ pub fn audit_layout(
 
     let raw_elements = tree["elements"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut parsed: Vec<AuditElem<'_>> = Vec::with_capacity(raw_elements.len());
+    let mut modal_layer: u32 = 0;
+    let mut layer_has_visual = false;
     for el in raw_elements {
         if el["opacity"].as_f64().unwrap_or(1.0) <= 0.05 {
             continue;
@@ -839,6 +848,20 @@ pub fn audit_layout(
         let role = el["role"].as_str().unwrap_or("");
         let label = el["label"].as_str().unwrap_or("");
         let value = el["value"].as_str().unwrap_or("");
+
+        // A full-viewport modal scrim/backdrop TouchArea painted after existing content
+        // starts a new foreground z-layer so modal cards are not falsely compared against
+        // dimmed background screens behind the scrim.
+        let is_modal_scrim = type_name == "TouchArea"
+            && label.is_empty()
+            && x <= 1.0
+            && y <= 1.0
+            && w >= vw - 2.0
+            && h >= vh - 2.0;
+        if is_modal_scrim && layer_has_visual {
+            modal_layer += 1;
+            layer_has_visual = false;
+        }
 
         let interactive = el["interactive"].as_bool().unwrap_or_else(|| {
             type_name == "TouchArea"
@@ -872,6 +895,10 @@ pub fn audit_layout(
         let flick_bounds = el.get("flick_bounds")
             .and_then(|bounds| serde_json::from_value::<[f32; 4]>(bounds.clone()).ok());
 
+        if is_text || is_image || is_qr {
+            layer_has_visual = true;
+        }
+
         parsed.push(AuditElem {
             ref_id,
             id,
@@ -889,6 +916,7 @@ pub fn audit_layout(
             is_image,
             is_qr,
             is_artwork,
+            modal_layer,
         });
     }
 
@@ -945,6 +973,9 @@ pub fn audit_layout(
             continue;
         }
         for b in &parsed[i + 1..] {
+            if a.modal_layer != b.modal_layer {
+                continue;
+            }
             let eligible = (a.is_text && b.is_text)
                 || (a.is_text && (b.is_image || b.is_qr))
                 || ((a.is_image || a.is_qr) && b.is_text);
@@ -1009,7 +1040,13 @@ pub fn audit_layout(
             continue;
         }
         let wide_slider_exempt = el.w >= 120.0 && el.h >= 24.0;
-        if (el.w < 40.0 || el.h < 40.0) && !wide_slider_exempt {
+        let edge_strip_exempt = el.type_name == "TouchArea"
+            && el.id.is_empty()
+            && el.label.is_empty()
+            && el.w >= 24.0
+            && el.h >= vh * 0.5
+            && (el.x <= 1.0 || el.x + el.w >= vw - 1.0);
+        if (el.w < 40.0 || el.h < 40.0) && !wide_slider_exempt && !edge_strip_exempt {
             push_finding(
                 "major",
                 "small_touch_target",
@@ -3396,6 +3433,104 @@ mod tests {
                 .iter()
                 .any(|f| f["code"] == "viewport_overflow" && f["severity"] == "blocker"),
             "cross-axis overflow inside Flickable must still fail blocker viewport_overflow: {report_flick_x}"
+        );
+
+        // (i) Full-height unnamed side edge-swipe TouchArea strips (>=24px wide, anchored to viewport
+        // edges) are exempt from small_touch_target, whereas interior narrow buttons or labeled edge
+        // controls still fail as major.
+        let edge_strip_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "",
+                    "type": "TouchArea",
+                    "label": "",
+                    "bounds": [0.0, 28.0, 28.0, 720.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e2",
+                    "id": "",
+                    "type": "TouchArea",
+                    "label": "",
+                    "bounds": [1252.0, 88.0, 28.0, 660.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                }
+            ]
+        });
+        let report_edge = audit_layout(
+            &edge_strip_tree,
+            &json!({ "page": "youtube", "portrait": false }),
+            Some(&non_black_buf(1280, 800)),
+        );
+        assert_eq!(
+            report_edge["summary"]["majors"], 0,
+            "unnamed full-height screen-edge gesture strips must not fail small_touch_target: {report_edge}"
+        );
+
+        let narrow_interior_tree = json!({
+            "viewport": [1280, 800],
+            "elements": [
+                {
+                    "ref": "@e1",
+                    "id": "",
+                    "type": "TouchArea",
+                    "label": "",
+                    "bounds": [400.0, 28.0, 28.0, 720.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                },
+                {
+                    "ref": "@e2",
+                    "id": "back-btn",
+                    "type": "TouchArea",
+                    "label": "Back",
+                    "bounds": [0.0, 28.0, 28.0, 720.0],
+                    "opacity": 1.0,
+                    "interactive": true
+                }
+            ]
+        });
+        let report_narrow = audit_layout(
+            &narrow_interior_tree,
+            &json!({ "page": "youtube", "portrait": false }),
+            Some(&non_black_buf(1280, 800)),
+        );
+        assert_eq!(
+            report_narrow["summary"]["majors"], 2,
+            "interior narrow touch targets and labeled edge controls must still fail small_touch_target: {report_narrow}"
+        );
+
+        // (j) A foreground modal separated by a full-viewport scrim TouchArea must not false-flag
+        // sibling_overlap against background text behind the scrim, while overlapping text inside
+        // the same modal still fails as blocker.
+        let modal_tree = json!({
+            "viewport": [800, 1280],
+            "elements": [
+                { "ref": "@e1", "id": "", "type": "Text", "label": "Background setting", "bounds": [120.0, 400.0, 320.0, 28.0], "opacity": 1.0, "interactive": false },
+                { "ref": "@e2", "id": "", "type": "TouchArea", "label": "", "bounds": [0.0, 0.0, 800.0, 1280.0], "opacity": 1.0, "interactive": true },
+                { "ref": "@e3", "id": "", "type": "Text", "label": "Link Photo Album", "bounds": [120.0, 400.0, 320.0, 28.0], "opacity": 1.0, "interactive": false }
+            ]
+        });
+        let report_modal = audit_layout(&modal_tree, &json!({ "page": "quack-settings", "portrait": true }), Some(&non_black_buf(800, 1280)));
+        assert_eq!(report_modal["summary"]["blockers"], 0, "modal over scrim must not overlap background: {report_modal}");
+
+        let modal_collision_tree = json!({
+            "viewport": [800, 1280],
+            "elements": [
+                { "ref": "@e1", "id": "", "type": "Text", "label": "Background setting", "bounds": [120.0, 400.0, 320.0, 28.0], "opacity": 1.0, "interactive": false },
+                { "ref": "@e2", "id": "", "type": "TouchArea", "label": "", "bounds": [0.0, 0.0, 800.0, 1280.0], "opacity": 1.0, "interactive": true },
+                { "ref": "@e3", "id": "", "type": "Text", "label": "Link Photo Album", "bounds": [120.0, 400.0, 320.0, 28.0], "opacity": 1.0, "interactive": false },
+                { "ref": "@e4", "id": "", "type": "Text", "label": "Colliding subtitle", "bounds": [120.0, 402.0, 320.0, 28.0], "opacity": 1.0, "interactive": false }
+            ]
+        });
+        let report_modal_collision = audit_layout(&modal_collision_tree, &json!({ "page": "quack-settings", "portrait": true }), Some(&non_black_buf(800, 1280)));
+        assert!(
+            report_modal_collision["findings"].as_array().unwrap().iter().any(|f| f["code"] == "sibling_overlap" && f["severity"] == "blocker"),
+            "overlapping elements inside the same foreground modal must still fail blocker: {report_modal_collision}"
         );
     }
 

@@ -89,6 +89,6 @@ Exercises real touch and swipe gestures across the native YouTube surface: 12-ca
 
 ## Pedantic Critic Rubric
 
-- Browse view renders the 12-card thumbnail grid cleanly on `#000000` canvas with non-overlapping category tabs (`All`, `Kids`, `Music`, `Nature`) and top-left Back button (top-right Stop appears only when playback is active).
+- Browse view renders the 12-card thumbnail grid inside a vertically scrollable viewport on `#000000` canvas (lower rows legitimately peek and fade softly into the bottom scroll edge before scrolling) with non-overlapping category tabs (`All`, `Kids`, `Music`, `Nature`) and top-left Back button (top-right Stop appears only when playback is active).
 - Landscape playback renders the active 16:9 video stage (using a deterministic synthetic gradient test frame in offline headless QA) with zero lingering `+10s` seek-flash pill once settled, cleanly separated top Back/Stop/title HUD, and bottom scrubber, timestamps, circular transport buttons (`y < 748`), and Autoplay pill above the bottom swipe zone.
-- Portrait `800x1280` playback renders the stacked 16:9 video stage, responsive scrubber/transport row, and legible scrollable `Up Next` queue cleanly without overlap or clipping, and returning from Back shows the Browse grid while Stop restores pure obsidian Clock.
+- Portrait `800x1280` playback renders the stacked 16:9 video stage, responsive scrubber/transport row, and legible scrollable `Up Next` queue cleanly without overlap or clipping, and returning from Back shows the scrollable Browse grid while Stop restores pure obsidian Clock.

@@ -21,7 +21,7 @@ Simulates active AirPlay/music playback (`qa.music_sim` with synced lyrics), tri
 [
   {"type": "orientation", "mode": "landscape"},
   {"type": "play_external_media", "kind": "music", "action": "play", "title": "Midnight Counter", "artist": "Quack Quartet", "remote_controls": true, "lyrics_open": true},
-  {"type": "wait_for", "page": "music", "music_active": true, "settled": true, "timeout_ms": 3500},
+  {"type": "wait_for", "page": "airplay", "music_active": true, "settled": true, "timeout_ms": 3500},
   {"type": "screenshot", "name": "03-music-airplay-landscape"},
   {"type": "audit_layout", "assert_zero_blockers": true, "assert_zero_majors": true},
   {"type": "mcp", "tool": "qa.voice", "args": {"step": "start"}},
@@ -32,7 +32,9 @@ Simulates active AirPlay/music playback (`qa.music_sim` with synced lyrics), tri
   {"type": "wait_for", "settled": true, "timeout_ms": 3000},
   {"type": "play_external_media", "kind": "music", "action": "stop"},
   {"type": "mcp", "tool": "app.open", "args": {"app": "clock"}},
-  {"type": "wait_for", "page": "home", "settled": true, "timeout_ms": 3500}
+  {"type": "wait_for", "page": "home", "settled": true, "timeout_ms": 3500},
+  {"type": "screenshot", "name": "03-music-stopped-clock"},
+  {"type": "audit_layout", "assert_zero_blockers": true, "assert_zero_majors": true}
 ]
 ```
 

@@ -917,7 +917,10 @@ path = "duck-2.wav"
         cfg.quack.companion_name = "Kitchen".into();
         let rt_cfg = super::build_runtime_config(&cfg, Path::new("")).unwrap();
         assert_eq!(rt_cfg.unit_name.as_deref(), Some("Kitchen"));
-        assert_eq!(rt_cfg.allow_loopback_link_http, cfg!(feature = "qa"));
+        assert_eq!(
+            rt_cfg.allow_loopback_link_http,
+            super::config::qa_fixtures_enabled()
+        );
 
         let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
         let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();

@@ -1436,6 +1436,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
                         add-touch := TouchArea {
                             enabled: root.body-touch;
+                            accessible-role: button;
+                            accessible-label: "+ Add Album";
                             clicked => {
                                 Feedback.tap();
                                 root.start-qr-link();
@@ -1530,6 +1532,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
                         empty-add-touch := TouchArea {
                             enabled: root.body-touch;
+                            accessible-role: button;
+                            accessible-label: "+ Add Album";
                             clicked => {
                                 Feedback.tap();
                                 root.start-qr-link();
@@ -1947,7 +1951,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 // Live status line
                 Text {
                     x: 0;
-                    y: parent.height - 86px;
+                    y: parent.height - 96px;
                     width: parent.width;
                     text: root.qr-status;
                     font-size: 15px;
@@ -1957,11 +1961,11 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
                 // Done button
                 Rectangle {
-                    x: root.portrait ? (parent.width - 144px) / 2 : parent.width - 144px;
-                    y: parent.height - 46px;
-                    width: 144px;
-                    height: 44px;
-                    border-radius: 10px;
+                    x: root.portrait ? (parent.width - 160px) / 2 : parent.width - 160px;
+                    y: parent.height - 56px;
+                    width: 160px;
+                    height: 56px;
+                    border-radius: 14px;
                     transform-scale: done-touch.pressed ? 0.96 : 1.0;
                     background: done-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
                     animate transform-scale { duration: root.still ? 0ms : 140ms; easing: ease-out; }
@@ -1978,6 +1982,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     }
 
                     done-touch := TouchArea {
+                        accessible-role: button;
+                        accessible-label: "Done";
                         clicked => {
                             Feedback.back();
                             root.qr-open = false;

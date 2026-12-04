@@ -985,7 +985,7 @@ export component TimerLine inherits Rectangle {
     Text {
         x: 84px;
         y: 12px;
-        width: parent.width - 84px - 360px;
+        width: parent.width - 84px - (root.can-pause ? 360px : 272px);
         text: root.name;
         font-size: 28px;
         color: Theme.text;
@@ -994,14 +994,14 @@ export component TimerLine inherits Rectangle {
     Text {
         x: 84px;
         y: 52px;
-        width: parent.width - 84px - 360px;
+        width: parent.width - 84px - (root.can-pause ? 360px : 272px);
         text: root.detail;
         font-size: 24px;
         color: Theme.text-2;
         overflow: elide;
     }
     Text {
-        x: parent.width - 184px - self.width;
+        x: parent.width - (root.can-pause ? 184px : 96px) - self.width;
         width: self.preferred-width;
         height: parent.height;
         text: root.left;
@@ -1280,8 +1280,8 @@ export component Dialog inherits Rectangle {
     in property <color> border: Theme.accent.with-alpha(0.5);
     in property <length> box-width: 672px;
     in property <length> content-height: 0px;
-    // Centred on the desk (Alfred's dialogs), or on the whole screen (over Home Assistant).
-    in property <length> centre-x: Grid.col-cx;
+    // Viewport-centered by default; callers can still override for split surfaces.
+    in property <length> centre-x: self.width / 2;
     callback answered(bool);
     callback closed();
     background: root.scrim ? Theme.scrim : transparent;

@@ -1302,7 +1302,7 @@ export component CompanionWindow inherits Window {
         : root.desk-page == "quack-sounds" ? "sounds-library"
         : root.desk-page == "quack-home" ? "home-app"
         : root.desk-page == "quack-youtube" ? "youtube"
-        : root.desk-page == "quack-airplay" ? "airplay"
+        : root.desk-page == "quack-airplay" || root.desk-page == "music" ? "airplay"
         : root.desk-page == "quack-play" ? "play"
         : root.desk-page;
     property <bool> is-quack-subscreen: root.desk && (root.norm-page == "apps"
@@ -2304,7 +2304,7 @@ export component CompanionWindow inherits Window {
                 }
 
                 Text {
-                    text: "Voice not set up · Add API key in Phone Companion";
+                    text: "Voice not set up · Finish in Phone Companion";
                     font-size: 15px;
                     font-weight: 500;
                     color: Theme.text-2;
@@ -3677,14 +3677,14 @@ export component CompanionWindow inherits Window {
         }
         HorizontalLayout {
             x: parent.width - 24px - self.width;
-            y: 18px;
+            y: 14px;
             width: self.preferred-width;
-            height: 48px;
+            height: 56px;
             spacing: 10px;
             Rectangle {
                 width: alarm-add-txt.preferred-width + 32px;
-                height: 48px;
-                border-radius: 10px;
+                height: 56px;
+                border-radius: 14px;
                 background: alarm-add-touch.pressed ? Theme.surface-3 : Theme.surface-2;
                 alarm-add-txt := Text {
                     width: parent.width;
@@ -3707,8 +3707,8 @@ export component CompanionWindow inherits Window {
             }
             Rectangle {
                 width: timer-add-txt.preferred-width + 32px;
-                height: 48px;
-                border-radius: 10px;
+                height: 56px;
+                border-radius: 14px;
                 background: timer-add-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
                 timer-add-txt := Text {
                     width: parent.width;
@@ -3823,18 +3823,22 @@ export component CompanionWindow inherits Window {
 
     // ---- Settings → Home Assistant: one row per check of the setup after the QR link.
     if root.desk && root.desk-page == "ha": Rectangle {
+        property <length> ha-w: min(Grid.col-width, parent.width - 48px);
+        property <length> ha-x: (parent.width - self.ha-w) / 2;
+        property <length> ha-band-y: parent.height - Grid.slot-height - 16px;
         PageHeader {
-            x: Grid.col-x;
+            x: parent.ha-x;
             y: Grid.header-y;
+            width: parent.ha-w;
             title: "Home Assistant";
             clock: root.clock;
             back => { root.move-shell(-1); }
         }
         ha-flick := Flickable {
-            x: Grid.col-x;
+            x: parent.ha-x;
             y: Grid.page-y;
-            width: Grid.col-width;
-            height: Grid.page-height;
+            width: parent.ha-w;
+            height: max(120px, parent.ha-band-y - self.y - 16px);
             content-height: max(self.height, ha-col.preferred-height);
             ha-col := VerticalLayout {
                 alignment: start;
@@ -3859,16 +3863,16 @@ export component CompanionWindow inherits Window {
             }
         }
         ScrollFade {
-            x: Grid.col-x;
+            x: parent.ha-x;
             y: ha-flick.y + ha-flick.height - self.height;
-            width: Grid.col-width;
+            width: parent.ha-w;
             more: ha-flick.content-height > ha-flick.height + 1px
                 && ha-flick.content-y > ha-flick.height - ha-flick.content-height + 1px;
         }
-        // The heaviest action on the screen: on the right, with its own sign (not the X).
+        // Viewport-centered action row so Primary and Unlink stay well inside both 1280 and 800 widths.
         BareButton {
-            x: root.slot-right;
-            y: Grid.band-y;
+            x: min(parent.width - self.width - 24px, parent.width / 2 + Grid.slot-dx - self.width / 2);
+            y: parent.ha-band-y;
             icon: Icons.link-variant-off-48;
             label: root.t.ha-unlink;
             enabled: !root.ha-busy;
@@ -3877,8 +3881,8 @@ export component CompanionWindow inherits Window {
             }
         }
         PrimaryButton {
-            x: root.slot-mid;
-            y: Grid.band-y;
+            x: (parent.width - self.width) / 2;
+            y: parent.ha-band-y;
             spinning: root.ha-busy;
             enabled: !root.ha-busy;
             icon: root.ha-busy || (root.ha-configured && !root.ha-done) ? Icons.refresh-44 : Icons.check-44;
@@ -3894,12 +3898,114 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- The weather: native full-bleed QuackWeatherApp when ready, legacy WeatherPage fallback otherwise.
+    // ---- The weather: native full-bleed QuackWeatherApp when ready, calm recovery shell otherwise.
     if root.desk && root.desk-page == "weather": Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
+        background: #000000;
+
+        if !root.quack-weather-ready: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: #000000;
+
+            QuackPageHeader {
+                title: "Weather";
+                still: root.is-night || root.still;
+                back => { root.move-shell(-1); }
+            }
+
+            Rectangle {
+                width: min(640px, parent.width - 64px);
+                height: 280px;
+                x: (parent.width - self.width) / 2;
+                y: 88px + (parent.height - 88px - self.height) / 2;
+                border-radius: 24px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                VerticalLayout {
+                    padding: 32px;
+                    alignment: center;
+                    spacing: 14px;
+
+                    Text {
+                        text: "Weather forecast unavailable";
+                        font-size: 28px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Set your location in Phone Companion or ask Quack for today's forecast.";
+                        font-size: 18px;
+                        color: Theme.text-2;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-top: 10px;
+                        spacing: 14px;
+
+                        Rectangle {
+                            width: 196px;
+                            height: 52px;
+                            border-radius: 14px;
+                            background: weather-comp-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Phone Companion";
+                                font-size: 17px;
+                                font-weight: 600;
+                                color: Theme.on-accent;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            weather-comp-touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Phone Companion";
+                                clicked => {
+                                    Feedback.tap();
+                                    root.quack-companion-open-requested();
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: 156px;
+                            height: 52px;
+                            border-radius: 14px;
+                            background: weather-talk-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Ask Quack";
+                                font-size: 17px;
+                                font-weight: 500;
+                                color: Theme.text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            weather-talk-touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: "Ask Quack";
+                                clicked => {
+                                    Feedback.tap();
+                                    root.talk-clicked();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if root.quack-weather-ready: QuackWeatherApp {
             x: 0px;
@@ -4026,139 +4132,27 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Music: what is playing, large; the transport in the action band. Only while something
-    // plays (AirPlay is not there yet: the data is a placeholder).
-    if root.desk && root.desk-page == "music": Rectangle {
-        PageHeader {
-            x: Grid.col-x;
-            y: Grid.header-y;
-            title: root.t.music;
-            clock: root.clock;
-            back => { root.move-shell(-1); }
-        }
-        // The cover on top, centred in the column; the title and the artist under it; at the
-        // bottom the spectrum, segmented like an old LCD player's.
-        // The frame takes the picture's shape (a video's 16:9 thumbnail too), 320 px tall and
-        // at most the column wide, so nothing is cut; square without a picture.
-        music-cover-frame := Rectangle {
-            x: Grid.col-cx - self.width / 2;
-            y: root.music-spectrum-shown ? 104px : root.music-layout == 1 ? 100px : root.music-layout == 3 ? 104px : 112px;
-            height: root.music-spectrum-shown ? 288px : root.music-layout == 1 ? 420px
-                : root.music-layout == 3 ? music-bar.y - 28px - self.y : 352px;
-            width: root.music-cover.height > 0
-                ? min(Grid.col-width, self.height * root.music-cover.width / root.music-cover.height)
-                : self.height;
-            border-radius: 20px;
-            background: Theme.surface;
-            clip: true;
-            Image {
-                width: parent.width;
-                height: parent.height;
-                source: root.music-cover;
-                image-fit: ImageFit.contain;
-            }
-            // No cover art for this track: a note, never the previous track's picture.
-            Icon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 96px;
-                height: 96px;
-                source: Icons.music-note-48;
-                color: Theme.text-3;
-                visible: root.music-cover.width == 0;
-            }
-        }
-        if root.music-layout != 3: Text {
-            x: Grid.col-x;
-            // Title and artist (about 76 px together) halfway between the picture and the bar
-            // (layout 1: right under the picture).
-            y: root.music-layout == 1 ? music-cover-frame.y + music-cover-frame.height + 20px
-                : (music-cover-frame.y + music-cover-frame.height + music-bar.y) / 2 - 38px;
-            width: Grid.col-width;
-            text: root.music-title;
-            font-size: 34px;
-            color: Theme.text;
-            horizontal-alignment: center;
-            overflow: elide;
-        }
-        if root.music-layout != 3: Text {
-            x: Grid.col-x;
-            y: root.music-layout == 1 ? music-cover-frame.y + music-cover-frame.height + 66px
-                : (music-cover-frame.y + music-cover-frame.height + music-bar.y) / 2 + 8px;
-            width: Grid.col-width;
-            text: root.music-album != "" && root.music-artist != "" ? root.music-artist + " · " + root.music-album
-                : root.music-artist;
-            font-size: 24px;
-            color: Theme.text-2;
-            horizontal-alignment: center;
-            overflow: elide;
-        }
-        // The spectrum, as a quiet moving background: one bar per band (low on the left), lit
-        // segments from the bottom and a peak segment that falls back slowly. Values 0..1
-        // (music-bands, music-peaks).
-        // Low and short (seven rows), on the action band: there under the rest, not a block.
-        if root.music-spectrum-shown: spectrum := Rectangle {
-            // Narrow, centred under the title: thin bars with air between them.
-            x: Grid.col-cx - self.width / 2;
-            // Between the artist's line (it ends near 482) and the bar, the same air above and below.
-            y: (482px + music-bar.y - self.height) / 2;
-            width: 480px;
-            height: 7 * 13px;
-            property <int> rows: floor(self.height / 13px);
-            property <length> bar-step: self.width / max(1, root.music-bands.length);
-            for v[i] in root.music-bands: Rectangle {
-                x: i * spectrum.bar-step + (spectrum.bar-step - self.width) / 2;
-                width: min(20px, spectrum.bar-step - 8px);
-                property <int> lit: round(v * spectrum.rows);
-                property <int> peak: round((root.music-peaks.length > i ? root.music-peaks[i] : 0) * spectrum.rows);
-                for j in spectrum.rows: Rectangle {
-                    y: spectrum.height - (j + 1) * 13px;
-                    height: 8px;
-                    // A background that moves, not a meter to read: faint, the peak a little more.
-                    background: j < parent.lit ? Theme.text.with-alpha(0.14)
-                        : j == parent.peak - 1 && parent.peak > parent.lit ? Theme.text.with-alpha(0.22)
-                        : transparent;
-                }
-            }
-        }
-        // Where the sound comes from and its controls: the mirrored screen's bar, the same pill,
-        // in the action band as the other pages' buttons.
-        music-bar := MusicBar {
-            x: Grid.col-cx - self.width / 2;
-            y: min(Grid.band-y + (Grid.slot-height - self.height) / 2, parent.height - self.height - 20px);
-            source: root.music-source;
-            title: root.music-layout == 3 ? root.music-title : "";
-            detail: root.music-layout == 3 ? root.music-artist : "";
-            paused: root.music-paused;
-            previous => {
-                root.music-previous();
-            }
-            toggle => {
-                root.music-toggle();
-            }
-            next => {
-                root.music-next();
-            }
-        }
-    }
+    // Legacy upstream "music" page is aliased into the centered QuackAirPlayApp ("airplay") above.
 
     // ---- Link Home Assistant (Settings → Home Assistant, or the first start without a token).
     // The code opens Home Assistant's authorisation page on the phone; once confirmed there, the
     // body gets its tokens (crates/quack/src/ha/link.rs).
     if root.desk && root.desk-page == "setup": Rectangle {
+        property <length> setup-w: root.portrait ? (root.width - 80px) : min(820px, root.width - 96px);
+        property <length> setup-x: (root.width - self.setup-w) / 2;
         Text {
-            x: root.portrait ? 40px : Grid.col-x;
+            x: parent.setup-x;
             y: root.portrait ? 44px : 36px;
-            width: root.portrait ? root.width - 80px : root.width - Grid.col-x - 48px;
+            width: parent.setup-w;
             text: root.t.setup-title;
             font-size: 34px;
             color: Theme.text;
             wrap: word-wrap;
         }
         Text {
-            x: root.portrait ? 40px : Grid.col-x;
+            x: parent.setup-x;
             y: root.portrait ? 96px : 84px;
-            width: root.portrait ? root.width - 80px : root.width - Grid.col-x - 48px;
+            width: parent.setup-w;
             text: root.t.setup-subtitle;
             font-size: 24px;
             color: Theme.text-2;
@@ -4166,7 +4160,7 @@ export component CompanionWindow inherits Window {
         }
         // The code: dark modules on white/ivory (phones read light-on-dark codes poorly).
         Rectangle {
-            x: root.portrait ? (root.width - 320px) / 2 : Grid.col-x;
+            x: root.portrait ? (root.width - 320px) / 2 : parent.setup-x;
             y: root.portrait ? 168px : 140px;
             width: root.portrait ? 320px : 296px;
             height: root.portrait ? 320px : 296px;
@@ -4183,25 +4177,25 @@ export component CompanionWindow inherits Window {
             }
         }
         Step {
-            x: root.portrait ? 40px : Grid.col-x + 336px;
+            x: root.portrait ? parent.setup-x : parent.setup-x + 336px;
             y: root.portrait ? 520px : 148px;
-            width: root.portrait ? root.width - 80px : Grid.col-x + Grid.col-width - self.x;
+            width: root.portrait ? parent.setup-w : parent.setup-w - 336px;
             number: "1";
             text: root.t.setup-step1;
             done: root.setup-linked;
         }
         Step {
-            x: root.portrait ? 40px : Grid.col-x + 336px;
+            x: root.portrait ? parent.setup-x : parent.setup-x + 336px;
             y: root.portrait ? 620px : 260px;
-            width: root.portrait ? root.width - 80px : Grid.col-x + Grid.col-width - self.x;
+            width: root.portrait ? parent.setup-w : parent.setup-w - 336px;
             number: "2";
             text: root.t.setup-step2;
             done: root.setup-linked;
         }
         Step {
-            x: root.portrait ? 40px : Grid.col-x + 336px;
+            x: root.portrait ? parent.setup-x : parent.setup-x + 336px;
             y: root.portrait ? 720px : 372px;
-            width: root.portrait ? root.width - 80px : Grid.col-x + Grid.col-width - self.x;
+            width: root.portrait ? parent.setup-w : parent.setup-w - 336px;
             number: "3";
             text: root.t.setup-step3;
             done: root.setup-linked;
@@ -4210,9 +4204,9 @@ export component CompanionWindow inherits Window {
         // Wi-Fi (the network's name), Home Assistant's address (a long DNS name wraps), how the
         // link went.
         VerticalLayout {
-            x: root.portrait ? 40px : Grid.col-x;
+            x: parent.setup-x;
             y: root.portrait ? 840px : 476px;
-            width: root.portrait ? root.width - 80px : root.width - Grid.col-x - 48px;
+            width: parent.setup-w;
             height: root.portrait ? (root.height - 176px - 840px) : (Grid.band-y - 476px);
             spacing: 8px;
             alignment: start;
@@ -4234,7 +4228,7 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: root.portrait ? (root.width - self.width) / 2 : root.slot-right;
+            x: root.portrait ? (root.width - self.width) / 2 : (parent.setup-x + parent.setup-w - self.width);
             y: root.portrait ? root.height - 156px : Grid.band-y;
             icon: Icons.close-48;
             label: root.setup-linked ? root.t.close : root.t.later;
@@ -4248,9 +4242,9 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- The undo chip after a timer or an alarm was removed (5 s), above the action band.
+    // ---- The undo chip after a timer or an alarm was removed (5 s), centered above the action band.
     if root.desk && root.undo-text != "": Rectangle {
-        x: (root.portrait ? root.width / 2 : Grid.col-cx) - self.width / 2;
+        x: (root.width - self.width) / 2;
         y: root.portrait ? parent.height - Grid.slot-height - 48px - self.height : min(560px, parent.height - self.height - 24px);
         width: undo-label.preferred-width + 200px;
         height: 64px;
@@ -4341,14 +4335,14 @@ export component CompanionWindow inherits Window {
     if !CasaBridge.visible && root.mirror-t < 0.001 && !root.control-open && !root.starting
         && (root.ringing || root.noticing
             || (root.desk && root.desk-page == "setup")): CornerClock {
-        x: root.portrait ? (root.width - 24px - self.width) : (Grid.col-x + Grid.col-width - self.width);
+        x: root.width - 24px - self.width;
         y: Grid.header-y;
         clock: root.clock;
     }
 
-    // ---- Dialogs on the desk.
+    // ---- Dialogs on the desk (viewport-centered across both orientations).
     if root.dialog == "photo-delete" && root.desk && !root.is-night: Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         icon: Icons.delete-48;
         title: root.t.photo-delete-question;
         cancel: root.t.cancel;
@@ -4361,7 +4355,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "unlink" && root.desk && !root.is-night: Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         icon: Icons.close-48;
         title: root.t.ha-unlink-question;
         cancel: root.t.cancel;
@@ -4374,7 +4368,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "clear" && root.desk && !root.is-night: Dialog {
-        centre-x: (root.portrait || root.chat-page-shown) ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         icon: Icons.delete-48;
         title: root.t.clear-question;
         text: root.t.clear-text;
@@ -4388,7 +4382,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "new-timer" && root.desk && !root.is-night: new-timer := Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         property <int> minutes: 5;
         title: root.t.new-timer;
         cancel: root.t.cancel;
@@ -4421,7 +4415,7 @@ export component CompanionWindow inherits Window {
         }
     }
     if root.dialog == "new-alarm" && root.desk && !root.is-night: new-alarm := Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         property <int> hour: 7;
         property <int> minute: 0;
         // Bit i (Monday = 0) set: the alarm rings that day.
@@ -4803,7 +4797,8 @@ export component CompanionWindow inherits Window {
     if root.done-shown && !root.done-popup && !root.night-home && !root.starting && !root.ringing
         && (CasaBridge.visible || root.mirror-t > 0.001 || root.conversation): DoneCard {
         property <bool> full: CasaBridge.visible || (root.mirror-t > 0.999 && !root.mirror-sides);
-        x: self.full ? (root.width - self.width) / 2 : Grid.col-x;
+        width: min(Grid.col-width, root.width - 48px);
+        x: (root.width - self.width) / 2;
         // Over a full view: top centre (bottom centre while the conversation bar is at the top).
         y: self.full ? (root.conversation ? root.height - 24px - self.height : 24px)
             : root.voice-bar-visible ? root.voice-bar-height + 24px
@@ -4842,7 +4837,7 @@ export component CompanionWindow inherits Window {
     // ---- Home Assistant's setup ended badly: its reason, until OK.
     // Its end: "All set" (done) with the gold check, or what went wrong in red.
     if !root.ha-busy && root.ha-line != "" && root.desk && root.desk-page == "ha" && !root.is-night: Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         icon: root.ha-done ? Icons.check-circle-48 : Icons.alert-circle-64;
         icon-color: root.ha-done ? Theme.accent : Theme.danger;
         title: root.ha-line;
@@ -4853,7 +4848,7 @@ export component CompanionWindow inherits Window {
     }
 
     if root.ha-popup && root.desk && root.desk-page == "ha" && !root.is-night: Dialog {
-        centre-x: root.portrait ? root.width / 2 : Grid.col-cx;
+        centre-x: root.width / 2;
         icon: Icons.refresh-44;
         spinning: true;
         busy-bar: true;
@@ -5962,11 +5957,12 @@ export component CompanionWindow inherits Window {
                         if (root.norm-page == "home" && !root.has-back-overlay && root.sounds-title == "") {
                             root.reveal-clock-controls();
                         } else if (direction == -1 && self.pressed-x < 64px && self.pressed-y + self.y < 88px
-                            && root.norm-page != "home" && !root.has-back-overlay && root.sounds-title == ""
-                            && (root.is-quack-subscreen || root.norm-page == "timers" || root.norm-page == "camera"
-                                || root.norm-page == "photo" || root.norm-page == "photos" || root.norm-page == "ha"
-                                || root.norm-page == "screen" || root.norm-page == "music" || root.norm-page == "chat")
-                            && (root.norm-page != "youtube" || !root.youtube-playing || youtube-app.qa-hud-shown)) {
+                            && (root.has-back-overlay
+                                || (root.norm-page != "home" && root.sounds-title == ""
+                                    && (root.is-quack-subscreen || root.norm-page == "timers" || root.norm-page == "camera"
+                                        || root.norm-page == "photo" || root.norm-page == "photos" || root.norm-page == "ha"
+                                        || root.norm-page == "screen" || root.norm-page == "music" || root.norm-page == "chat")
+                                    && (root.norm-page != "youtube" || !root.youtube-playing || youtube-app.qa-hud-shown)))) {
                             root.move-shell(-1);
                         }
                     }

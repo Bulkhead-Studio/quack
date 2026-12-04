@@ -1530,6 +1530,14 @@ impl QuackUiDriver {
         if active != self.sound.presentation_id {
             return;
         }
+        if let SoundPlaybackPhase::Playing { source, .. } = self.sound.phase
+            && !self.player.is_active(source)
+        {
+            self.sound.phase = SoundPlaybackPhase::Settled;
+            if let Some(id) = self.sound.presentation_id {
+                self.controller.runtime.ctx.sounds.stop_audio_for_presentation(id);
+            }
+        }
         let boundary = self.controller.voice_sound_boundary.load(Ordering::Acquire);
         let voice_sound = boundary != 0 && Some(boundary) == active;
         if self.controller.is_voice_speaking() && !voice_sound {
