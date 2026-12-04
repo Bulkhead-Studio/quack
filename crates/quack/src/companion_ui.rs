@@ -55,7 +55,9 @@ impl AvahiPublisher {
         let port_str = port.to_string();
         let host_txt = format!("host={fqdn}");
 
-        let child = Command::new("avahi-publish-service")
+        let mut cmd = Command::new("avahi-publish-service");
+        crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+        let child = cmd
             .args([
                 "--no-fail",
                 &service_name,

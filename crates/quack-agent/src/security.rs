@@ -284,6 +284,78 @@ pub fn validate_parsed_ssrf_url(url: &reqwest::Url, policy: SsrfPolicy) -> Resul
     Ok(())
 }
 
+/// Parent-environment keys safely forwarded to helper subprocesses after `.env_clear()`.
+///
+/// Never include API keys or tokens (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `HA_TOKEN`, `FAL_KEY`,
+/// etc.); callers needing domain-specific non-secret vars pass explicit `extra_prefixes`.
+pub const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "MESA_SHADER_CACHE_DIR",
+    "MESA_SHADER_CACHE_MAX_SIZE",
+    "MESA_NO_ERROR",
+    "FD_MESA_DEBUG",
+    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+    "WEBKIT_SKIA_MSAA_SAMPLE_COUNT",
+    "WEBKIT_SKIA_CPU_PAINTING_THREADS",
+    "GST_PLUGIN_PATH_1_0",
+    "GST_PLUGIN_FEATURE_RANK",
+    "GST_REGISTRY",
+    "QUACK_WEB_AUDIO_SOCKET",
+    "PULSE_SERVER",
+    "ALSA_CONFIG_PATH",
+    "LIBGL_ALWAYS_SOFTWARE",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+];
+
+/// Returns `true` if `key` is safe to pass from the parent process into a child subprocess.
+pub fn is_safe_subprocess_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
+    SAFE_SUBPROCESS_ENV_KEYS.contains(&key)
+        || extra_prefixes.iter().any(|prefix| key.starts_with(prefix))
+}
+
+/// Clears `cmd`'s environment and copies only allowlisted non-secret keys (plus optional
+/// prefix-matched keys such as `"UXPLAY_"`).
+pub fn apply_safe_subprocess_env(cmd: &mut std::process::Command, extra_prefixes: &[&str]) {
+    cmd.env_clear();
+    for (key, val) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| is_safe_subprocess_env_key(k, extra_prefixes))
+        {
+            cmd.env(key, val);
+        }
+    }
+}
+
+/// Async (`tokio::process::Command`) sibling of [`apply_safe_subprocess_env`].
+pub fn apply_safe_tokio_subprocess_env(
+    cmd: &mut tokio::process::Command,
+    extra_prefixes: &[&str],
+) {
+    cmd.env_clear();
+    for (key, val) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| is_safe_subprocess_env_key(k, extra_prefixes))
+        {
+            cmd.env(key, val);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +492,29 @@ mod tests {
         let lan_ip = Ipv4Addr::new(192, 168, 1, 50);
         assert!(validate_ssrf_url(&format!("http://{lan_ip}:11434/v1"), lan).is_err());
         assert!(validate_ssrf_url(&format!("https://{lan_ip}:11434/v1"), lan).is_ok());
+    }
+
+    #[test]
+    fn safe_subprocess_env_allowlist_excludes_secrets() {
+        for safe in ["PATH", "HOME", "TMPDIR", "LANG", "SSL_CERT_FILE", "XDG_RUNTIME_DIR"] {
+            assert!(is_safe_subprocess_env_key(safe, &[]), "{safe} should be allowed");
+        }
+        assert!(is_safe_subprocess_env_key("UXPLAY_NAME", &["UXPLAY_"]));
+        assert!(!is_safe_subprocess_env_key("UXPLAY_NAME", &[]));
+        for secret in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "HA_TOKEN",
+            "FAL_KEY",
+            "QUACK_MCP_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !is_safe_subprocess_env_key(secret, &["UXPLAY_"]),
+                "{secret} must never leak to child subprocesses"
+            );
+        }
     }
 }

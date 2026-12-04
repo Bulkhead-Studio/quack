@@ -204,6 +204,7 @@ impl CharacterKitProvider for SkillCommandCharacterKitProvider {
         ));
         std::fs::create_dir_all(&work_out).map_err(|e| format!("create skill out dir: {e}"))?;
         let mut cmd = tokio::process::Command::new("python3");
+        crate::security::apply_safe_tokio_subprocess_env(&mut cmd, &[]);
         cmd.arg(&script)
             .arg("--id")
             .arg(&req.id)

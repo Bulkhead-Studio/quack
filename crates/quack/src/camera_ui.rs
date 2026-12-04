@@ -163,8 +163,9 @@ fn read_shutter() -> Option<Shutter> {
 }
 
 fn publisher_active() -> bool {
-    Command::new("timeout")
-        .args([
+    let mut cmd = Command::new("timeout");
+    crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+    cmd.args([
             "0.5",
             "systemctl",
             "is-active",

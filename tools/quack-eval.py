@@ -113,6 +113,16 @@ def run_hygiene_gates() -> list[GateResult]:
             "./tools/check-docs.sh",
         ),
         run_simple_gate(
+            "invariants-check",
+            [sys.executable, "./tools/check-invariants.py"],
+            "./tools/check-invariants.py",
+        ),
+        run_simple_gate(
+            "invariants-selftest",
+            [sys.executable, "./tools/check-invariants.py", "--self-test"],
+            "./tools/check-invariants.py --self-test",
+        ),
+        run_simple_gate(
             "spdx-check",
             ["./tools/check-spdx.sh"],
             "./tools/check-spdx.sh",

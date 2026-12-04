@@ -1569,52 +1569,13 @@ pub fn volume_percent(db: f32) -> u8 {
     ((db.clamp(-30.0, 0.0) + 30.0) / 30.0 * 100.0).round() as u8
 }
 
-/// Parent-environment keys forwarded to helper subprocesses after `.env_clear()`.
-const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "XDG_RUNTIME_DIR",
-    "XDG_CACHE_HOME",
-    "XDG_CONFIG_HOME",
-    "MESA_SHADER_CACHE_DIR",
-    "MESA_SHADER_CACHE_MAX_SIZE",
-    "MESA_NO_ERROR",
-    "FD_MESA_DEBUG",
-    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
-    "WEBKIT_SKIA_MSAA_SAMPLE_COUNT",
-    "WEBKIT_SKIA_CPU_PAINTING_THREADS",
-    "GST_PLUGIN_PATH_1_0",
-    "GST_PLUGIN_FEATURE_RANK",
-    "GST_REGISTRY",
-    "QUACK_WEB_AUDIO_SOCKET",
-    "PULSE_SERVER",
-    "ALSA_CONFIG_PATH",
-    "LIBGL_ALWAYS_SOFTWARE",
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
-];
-
-fn is_safe_subprocess_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
-    SAFE_SUBPROCESS_ENV_KEYS.contains(&key)
-        || extra_prefixes.iter().any(|prefix| key.starts_with(prefix))
-}
+#[cfg(test)]
+use quack_agent::security::is_safe_subprocess_env_key;
 
 /// Clears `cmd`'s environment and copies only explicitly allowlisted keys (and optional
 /// prefix-matched keys such as `"UXPLAY_"` for UxPlay) from the parent process environment.
 pub(crate) fn apply_safe_subprocess_env(cmd: &mut Command, extra_prefixes: &[&str]) {
-    cmd.env_clear();
-    for (key, val) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|k| is_safe_subprocess_env_key(k, extra_prefixes))
-        {
-            cmd.env(key, val);
-        }
-    }
+    quack_agent::security::apply_safe_subprocess_env(cmd, extra_prefixes);
 }
 
 /// Rejects loopback, unspecified, link-local, multicast, broadcast, or port-0 DACP endpoints
@@ -1645,7 +1606,9 @@ fn validate_dacp_addr(addr: SocketAddr) -> Result<SocketAddr, String> {
 /// `busctl` asks its D-Bus API, the system bus allows that to anyone.
 fn resolve_dacp(id: &str) -> Result<SocketAddr, String> {
     let name = dacp_service(id);
-    let out = Command::new("busctl")
+    let mut cmd = Command::new("busctl");
+    apply_safe_subprocess_env(&mut cmd, &[]);
+    let out = cmd
         .args([
             "--system",
             "--json=short",

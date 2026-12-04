@@ -2983,12 +2983,7 @@ async fn resolve_with_yt_dlp_cmd(
 ) -> Result<ResolvedYouTubeStreams, String> {
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
     let mut cmd = tokio::process::Command::new(yt_dlp_bin);
-    cmd.env_clear();
-    for key in ["PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG"] {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
+    crate::security::apply_safe_tokio_subprocess_env(&mut cmd, &[]);
     cmd.args(["--no-config", "--no-playlist", "--no-warnings", "-g"]);
     let qjs_path = qjs_override.unwrap_or_else(|| Path::new("/usr/bin/qjs"));
     if qjs_path.is_file() {

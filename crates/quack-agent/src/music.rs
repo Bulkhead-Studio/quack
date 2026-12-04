@@ -1058,34 +1058,17 @@ fn validate_http_endpoint(url: &str, label: &str) -> Result<(), MusicError> {
 pub const MAX_AUDIO_STREAM_DOWNLOAD_BYTES: usize = 32 << 20;
 
 fn is_forbidden_audio_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        std::net::IpAddr::V6(v6) => {
-            // Check native IPv6 loopback / unspecified BEFORE checking IPv4-mapped forms.
-            if (!allow_loopback && v6.is_loopback()) || v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                return is_forbidden_audio_ip(std::net::IpAddr::V4(v4), allow_loopback);
-            }
-            false
-        }
-        std::net::IpAddr::V4(v4) => {
-            if (!allow_loopback && v4.is_loopback())
-                || v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-            {
-                return true;
-            }
-            // CGNAT 100.64.0.0/10
-            let o = v4.octets();
-            o[0] == 100 && (o[1] & 0b1100_0000) == 64
-        }
-    }
+    let policy = crate::security::SsrfPolicy {
+        scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
+        allow_loopback,
+        allow_private_lan: true,
+        allow_cgnat: false,
+        allow_query_or_fragment: true,
+        block_local_tld: false,
+        block_internal_tld: false,
+        block_env_placeholders: false,
+    };
+    crate::security::is_blocked_ip(ip, policy)
 }
 
 /// Validate an audio stream URL before opening HTTP or spawning a local decoder (SSRF guard).

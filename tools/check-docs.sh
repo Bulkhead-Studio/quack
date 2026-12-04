@@ -17,11 +17,6 @@ ROOT = pathlib.Path(".").resolve()
 REQUIRED_ROOT_DOCS = (
     "AGENTS.md",
     "CLAUDE.md",
-    "ETHOS.md",
-    "ARCHITECTURE.md",
-    "DECISIONS.md",
-    "DESIGN.md",
-    "SECURITY.md",
     "README.md",
 )
 
@@ -29,7 +24,7 @@ errors: list[str] = []
 
 docs_dir = ROOT / "docs"
 if docs_dir.exists():
-    errors.append("forbidden directory exists: docs/ (migrate prose into .agents/skills/*/SKILL.md or constitutional root docs)")
+    errors.append("forbidden directory exists: docs/ (keep rules in code/tests or minimal root docs)")
 
 for name in REQUIRED_ROOT_DOCS:
     if not (ROOT / name).is_file():
@@ -42,9 +37,8 @@ if agents_path.is_file():
     if agents_lines > 120:
         errors.append(f"AGENTS.md exceeds line budget: {agents_lines} > 120 lines")
 
-skill_files = sorted((ROOT / ".agents" / "skills").glob("*/SKILL.md"))
-if not skill_files:
-    errors.append("no skills found under .agents/skills/*/SKILL.md")
+skills_dir = ROOT / ".agents" / "skills"
+skill_files = sorted(skills_dir.glob("*/SKILL.md")) if skills_dir.is_dir() else []
 
 for skill_path in skill_files:
     rel = skill_path.relative_to(ROOT)

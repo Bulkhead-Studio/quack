@@ -1441,7 +1441,8 @@ impl<S: Screen> Casa<S> {
                     })
                     .collect();
                 log::info!("casa: menu {} with {} items", m.menu, rows.len());
-                if let Some(old) = self.inner.borrow_mut().menu.replace(m.menu) {
+                let replaced = self.inner.borrow_mut().menu.replace(m.menu);
+                if let Some(old) = replaced {
                     log::debug!("casa: menu {old} replaced");
                 }
                 self.ui.screen.casa_set_menu(Some(&rows));

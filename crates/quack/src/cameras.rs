@@ -1061,8 +1061,9 @@ impl Drop for ReceiverProcess {
 fn has_gst_hlsdemux() -> bool {
     static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PRESENT.get_or_init(|| {
-        Command::new("gst-inspect-1.0")
-            .arg("hlsdemux")
+        let mut cmd = Command::new("gst-inspect-1.0");
+        crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+        cmd.arg("hlsdemux")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

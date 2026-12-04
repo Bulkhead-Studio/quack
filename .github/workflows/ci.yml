@@ -24,6 +24,8 @@ jobs:
         run: |
           export PATH="/usr/bin:$PATH"
           ./tools/check-docs.sh
+          ./tools/check-invariants.py
+          ./tools/check-invariants.py --self-test
           ./tools/check-spdx.sh
           ./tools/check-private.sh
           ./tools/sync-brand-assets.py --check

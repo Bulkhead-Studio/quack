@@ -149,19 +149,23 @@ run_in_builder() {
         fi
     done
 
-    "$CONTAINER_RT" "${rt_args[@]}" \
-        ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"} \
-        -w /work \
-        -e CARGO_HOME=/cargo \
-        -e CARGO_TARGET_DIR=/target \
-        -e SCCACHE_DIR=/sccache \
-        -e "CARGO_BUILD_JOBS=$BUILD_JOBS" \
-        -e "QUACK_NO_SCCACHE=$NO_SCCACHE" \
-        -e "QUACK_CONTAINER_RT=$CONTAINER_RT" \
-        -e "QUACK_BOARD_RUSTFLAGS=$BOARD_RUSTFLAGS" \
-        -e "OWNER=$(id -u):$(id -g)" \
-        ${extra_env[@]+"${extra_env[@]}"} \
-        "$BUILDER_IMAGE" bash -se -- "$@" <<EOF
+    local run_cmd=(
+        "$CONTAINER_RT" "${rt_args[@]}"
+        ${TFLM_MOUNT[@]+"${TFLM_MOUNT[@]}"}
+        -w /work
+        -e CARGO_HOME=/cargo
+        -e CARGO_TARGET_DIR=/target
+        -e SCCACHE_DIR=/sccache
+        -e "CARGO_BUILD_JOBS=$BUILD_JOBS"
+        -e "QUACK_NO_SCCACHE=$NO_SCCACHE"
+        -e "QUACK_CONTAINER_RT=$CONTAINER_RT"
+        -e "QUACK_BOARD_RUSTFLAGS=$BOARD_RUSTFLAGS"
+        -e "OWNER=$(id -u):$(id -g)"
+        ${extra_env[@]+"${extra_env[@]}"}
+        "$BUILDER_IMAGE" bash -se -- "$@"
+    )
+    local payload
+    payload=$(cat <<EOF
 set -euo pipefail
 if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
     export RUSTC_WRAPPER=sccache
@@ -174,6 +178,24 @@ if [[ -f "/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1" ]]; then
 fi
 $script
 EOF
+)
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        local lock_path=${QUACK_CARGO_LOCK:-/tmp/quack-apple-container-cargo.lock}
+        printf '%s\n' "$payload" | python3 -c '
+import fcntl, os, subprocess, sys
+lock_path = sys.argv[1]
+cmd = sys.argv[2:]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    res = subprocess.run(cmd, stdin=sys.stdin)
+    raise SystemExit(res.returncode)
+finally:
+    os.close(fd)
+' "$lock_path" "${run_cmd[@]}"
+    else
+        printf '%s\n' "$payload" | "${run_cmd[@]}"
+    fi
 }
 
 cmd=$1

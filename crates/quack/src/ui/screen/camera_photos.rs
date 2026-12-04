@@ -346,7 +346,8 @@ impl<S: Screen> Ui<S> {
     }
 
     pub(super) fn photo_delete(self: &Rc<Self>) {
-        if let Some(p) = self.viewing.borrow_mut().take() {
+        let taken = self.viewing.borrow_mut().take();
+        if let Some(p) = taken {
             match std::fs::remove_file(&p) {
                 Ok(()) => log::info!(event = "camera_photo"; "camera: {} deleted", p.display()),
                 Err(e) => log::warn!(event = "camera_photo"; "camera: {}: {e}", p.display()),

@@ -155,9 +155,8 @@ check_private() {
     fi
 }
 
-check reject_pattern 'let _ = .*invoke_sync' crates/quack/src/quack_bridge
-check reject_pattern 'TV code: 482-910' crates/spike-ui/ui/
-check reject_pattern 'satellite:[[:space:]]*true' crates/spike-ui/ui/design/
+check ./tools/check-invariants.py
+check ./tools/check-invariants.py --self-test
 check ./tools/check-spdx.sh
 check check_private
 

@@ -160,7 +160,9 @@ pub fn parse(output: &str) -> Vec<Found> {
 
 /// Runs avahi-browse once (blocking, at most [`TIMEOUT`]).
 pub fn browse() -> Outcome {
-    let child = Command::new("avahi-browse")
+    let mut cmd = Command::new("avahi-browse");
+    crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+    let child = cmd
         .args(["-r", "-p", "-t", SERVICE])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

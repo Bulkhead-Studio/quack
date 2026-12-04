@@ -102,7 +102,9 @@ impl<S: Screen> Ui<S> {
 /// The Wi-Fi signal as bars (`iw dev <if> link`, no privilege needed): 0 not connected, else
 /// 1..4 from the signal in dBm; None without `iw`.
 pub(super) fn wifi_level(interface: &str) -> Option<i32> {
-    let out = std::process::Command::new("/usr/sbin/iw")
+    let mut cmd = std::process::Command::new("/usr/sbin/iw");
+    crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+    let out = cmd
         .args(["dev", interface, "link"])
         .stderr(std::process::Stdio::null())
         .output()
@@ -271,8 +273,9 @@ impl BtProxyCache {
 }
 
 pub(super) fn systemd_service_active(unit: &str) -> bool {
-    std::process::Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
+    let mut cmd = std::process::Command::new("systemctl");
+    crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+    cmd.args(["is-active", "--quiet", unit])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -320,7 +323,9 @@ pub(super) fn probe_lens_covered() -> Option<bool> {
 /// The network a Wi-Fi interface is on (`iw dev <if> info`: nl80211 GET_INTERFACE, no privilege
 /// needed); None without `iw` or a network. Called only from background threads.
 pub(super) fn wifi_ssid(interface: &str) -> Option<String> {
-    let out = std::process::Command::new("/usr/sbin/iw")
+    let mut cmd = std::process::Command::new("/usr/sbin/iw");
+    crate::airplay::apply_safe_subprocess_env(&mut cmd, &[]);
+    let out = cmd
         .args(["dev", interface, "info"])
         .stderr(std::process::Stdio::null())
         .output()
