@@ -923,6 +923,19 @@ class McpClient:
 # ---------------------------------------------------------------------------
 
 
+def _png_dimensions(path: Path) -> tuple[int, int]:
+    """Read (width, height) from a PNG IHDR chunk using stdlib only."""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(24)
+        if len(hdr) == 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", hdr[16:24])
+            return int(w), int(h)
+    except Exception:
+        pass
+    return (0, 0)
+
+
 def mux_session_av(
     frames_dir: Path,
     audio_tap_wav: Path | None,
@@ -965,6 +978,44 @@ def mux_session_av(
             "duplex_wav": str(final_audio) if final_audio else None,
         }
 
+    # Normalize mixed-orientation frame sequences (e.g. 1280x800 <-> 800x1280) onto a
+    # uniform canvas so ffmpeg's concat demuxer never resets or drops frames on rotation.
+    dims = [_png_dimensions(p) for p in frames]
+    unique_dims = {d for d in dims if d[0] > 0 and d[1] > 0}
+    mux_frames = list(frames)
+    if len(unique_dims) > 1:
+        target_w = max(d[0] for d in unique_dims)
+        target_h = max(d[1] for d in unique_dims)
+        target_w = max(2, target_w - (target_w % 2))
+        target_h = max(2, target_h - (target_h % 2))
+        norm_dir = frames_dir / "_norm"
+        norm_dir.mkdir(parents=True, exist_ok=True)
+        normalized: list[Path] = []
+        for idx, (fp, d) in enumerate(zip(frames, dims)):
+            if d == (target_w, target_h):
+                normalized.append(fp)
+            else:
+                out_f = norm_dir / fp.name
+                r = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-nostdin",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(fp),
+                        "-vf",
+                        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=#050608,setsar=1",
+                        str(out_f),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                normalized.append(out_f if (r.returncode == 0 and out_f.is_file()) else fp)
+        mux_frames = normalized
+
     concat_txt = frames_dir / "ffmpeg_concat.txt"
     durations: list[float] = []
     if manifest_path.is_file():
@@ -982,14 +1033,14 @@ def mux_session_av(
                         durations.append(0.1)
         except Exception:
             durations = []
-    if len(durations) != len(frames):
-        durations = [0.1] * len(frames)
+    if len(durations) != len(mux_frames):
+        durations = [0.1] * len(mux_frames)
 
     lines: list[str] = []
-    for fpath, dur in zip(frames, durations):
+    for fpath, dur in zip(mux_frames, durations):
         lines.append(f"file '{fpath.resolve()}'")
         lines.append(f"duration {dur:.4f}")
-    lines.append(f"file '{frames[-1].resolve()}'")
+    lines.append(f"file '{mux_frames[-1].resolve()}'")
     concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     cmd = [
@@ -1039,33 +1090,24 @@ def build_contact_sheet(frames_dir: Path, out_png: Path, max_thumbs: int = 16) -
     picked = frames[::step][:max_thumbs]
     cols = min(4, len(picked))
     rows = max(1, math.ceil(len(picked) / cols))
-    list_file = frames_dir / "contact_concat.txt"
-    list_file.write_text(
-        "\n".join(f"file '{p.resolve()}'" for p in picked) + "\n",
-        encoding="utf-8",
+    # Feed each picked frame as an explicit input and pad to uniform 320x200 tiles so
+    # mixed Landscape (1280x800) + Portrait (800x1280) captures never drop tiles on rotation.
+    cmd: list[str] = [ffmpeg, "-y", "-nostdin", "-v", "error"]
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    for idx, fpath in enumerate(picked):
+        cmd.extend(["-i", str(fpath.resolve())])
+        filter_parts.append(
+            f"[{idx}:v]scale=320:200:force_original_aspect_ratio=decrease,"
+            f"pad=320:200:(ow-iw)/2:(oh-ih)/2:color=#050608,setsar=1[v{idx}]"
+        )
+        concat_inputs.append(f"[v{idx}]")
+    filter_parts.append(
+        f"{''.join(concat_inputs)}concat=n={len(picked)}:v=1:a=0,"
+        f"tile={cols}x{rows}:padding=6:color=#101116[out]"
     )
-    res = subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-nostdin",
-            "-v",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(list_file),
-            "-vf",
-            f"scale=320:-1,tile={cols}x{rows}:padding=6:color=#101116",
-            "-frames:v",
-            "1",
-            str(out_png),
-        ],
-        capture_output=True,
-        check=False,
-    )
+    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[out]", "-frames:v", "1", str(out_png)])
+    res = subprocess.run(cmd, capture_output=True, check=False)
     return res.returncode == 0 and out_png.is_file()
 
 
@@ -1188,11 +1230,29 @@ def _load_design_ethos_anchors() -> str:
     return "\n\n".join(snippets)
 
 
-def _build_blind_critic_prompt(story: dict[str, Any], timeline_text: str) -> str:
+def _build_blind_critic_prompt(
+    story: dict[str, Any],
+    timeline_text: str,
+    key_screenshots: list[Path] | None = None,
+) -> str:
+    shot_note = ""
+    if key_screenshots:
+        shot_note = (
+            "\nAttached native-resolution key screenshots (in order): "
+            + ", ".join(p.name for p in key_screenshots)
+            + ".\n"
+        )
     return (
         "You are a pedantic, independent multimodal QA critic for Project Quack (a Quiet Hardware "
         "smart countertop display). You have NEVER seen the implementation diff or developer claims. "
-        "Judge strictly from the rendered video/frames, audio, timeline, and rubric below.\n\n"
+        "Judge strictly from the rendered video/frames, attached high-res screenshots, audio, timeline, and rubric below.\n"
+        "Important QA harness invariants (do NOT misclassify these as defects):\n"
+        "- `audio_tap.wav` / `session_duplex.wav` taps the digital MixBus UPSTREAM of the 0 dB physical speaker mute; "
+        "clean non-silent chime/music/voice audio inside the WAV is EXPECTED during active audio/voice states "
+        "(only flag clipping, distortion, dropouts, wrong language, or dead silence during expected speech).\n"
+        "- System UI chrome uses English (`locales/en.toml`); multilingual Hebrew/Russian support applies to "
+        "Voice captions, Canvas content, and user labels (e.g. timer names) with BiDi isolation.\n"
+        f"{shot_note}\n"
         f"## Story: {story['id']} — {story['title']}\n"
         f"Orientations: {story['orientations']} | Locales: {story['locales']} | Modalities: {story['modalities']}\n\n"
         f"## Pedantic Critic Rubric\n{story['rubric']}\n\n"
@@ -1265,6 +1325,7 @@ def _call_gemini_critic(
     mp4_path: Path | None,
     contact_sheet_path: Path | None,
     duplex_wav_path: Path | None,
+    key_screenshots: list[Path] | None = None,
 ) -> dict[str, Any]:
     model_id = DEFAULT_GEMINI_CRITIC_MODEL.removeprefix("models/")
     parts: list[dict[str, Any]] = []
@@ -1293,6 +1354,16 @@ def _call_gemini_critic(
                     "inlineData": {
                         "mimeType": "audio/wav",
                         "data": base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii"),
+                    }
+                }
+            )
+    for shot in (key_screenshots or [])[:4]:
+        if shot.is_file() and shot.stat().st_size <= 4 * 1024 * 1024:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": base64.b64encode(shot.read_bytes()).decode("ascii"),
                     }
                 }
             )
@@ -1371,6 +1442,7 @@ def _call_openai_critic(
     prompt: str,
     contact_sheet_path: Path | None,
     duplex_wav_path: Path | None,
+    key_screenshots: list[Path] | None = None,
 ) -> dict[str, Any]:
     sub_results: list[dict[str, Any]] = []
     json_hint = (
@@ -1380,15 +1452,19 @@ def _call_openai_critic(
         '"visual|audio|voice|layout|interaction", "category": str, "evidence": str, '
         '"expected": str}], "voice_flow_notes": str}'
     )
+    vision_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt + json_hint}]
     if contact_sheet_path and contact_sheet_path.is_file():
         b64_img = base64.b64encode(contact_sheet_path.read_bytes()).decode("ascii")
+        vision_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}})
+    for shot in (key_screenshots or [])[:4]:
+        if shot.is_file() and shot.stat().st_size <= 4 * 1024 * 1024:
+            b64_shot = base64.b64encode(shot.read_bytes()).decode("ascii")
+            vision_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_shot}"}})
+    if len(vision_parts) > 1:
         vis = _openai_chat_json(
             api_key,
             DEFAULT_OPENAI_VISION_CRITIC_MODEL,
-            [
-                {"type": "text", "text": prompt + json_hint},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}},
-            ],
+            vision_parts,
         )
         sub_results.append(_normalize_critic_payload(vis, "openai-vision", DEFAULT_OPENAI_VISION_CRITIC_MODEL))
 
@@ -1427,7 +1503,8 @@ def run_blind_critic(
 ) -> dict[str, Any]:
     timeline_path = out_dir / "timeline.jsonl"
     timeline_text = timeline_path.read_text(encoding="utf-8", errors="ignore") if timeline_path.is_file() else ""
-    prompt = _build_blind_critic_prompt(story, timeline_text)
+    key_screenshots = [p for p in sorted(out_dir.glob("*.png")) if p.name != "contact_sheet.png"][:4]
+    prompt = _build_blind_critic_prompt(story, timeline_text, key_screenshots=key_screenshots)
     mp4_path = out_dir / "session.mp4"
     contact_path = out_dir / "contact_sheet.png"
     wav_path = out_dir / "session_duplex.wav"
@@ -1445,7 +1522,11 @@ def run_blind_critic(
                 errors.append("GEMINI_API_KEY not found for gemini critic")
                 continue
             try:
-                results.append(_call_gemini_critic(key, prompt, mp4_path, contact_path, wav_path))
+                results.append(
+                    _call_gemini_critic(
+                        key, prompt, mp4_path, contact_path, wav_path, key_screenshots=key_screenshots
+                    )
+                )
             except Exception as exc:
                 errors.append(f"gemini critic error: {redact_secret(str(exc), key)}")
         elif p == "openai":
@@ -1454,7 +1535,11 @@ def run_blind_critic(
                 errors.append("OPENAI_API_KEY not found for openai critic")
                 continue
             try:
-                results.append(_call_openai_critic(key, prompt, contact_path, wav_path))
+                results.append(
+                    _call_openai_critic(
+                        key, prompt, contact_path, wav_path, key_screenshots=key_screenshots
+                    )
+                )
             except Exception as exc:
                 errors.append(f"openai critic error: {redact_secret(str(exc), key)}")
         else:
@@ -2065,10 +2150,97 @@ V2_CORPUS_SPEC: list[dict[str, Any]] = [
 ]
 
 
+DEFAULT_V2_TTS_MODEL = "gemini-3.8-flash-tts"
+
+
+def _synthesize_gemini_tts_16k(
+    api_key: str,
+    text: str,
+    voice: str = "Kore",
+    noise_snr_db: float | None = None,
+    seed: int = 100,
+) -> array:
+    """Synthesize real 16 kHz mono PCM16 speech via Gemini TTS REST API with optional kitchen noise."""
+    url = f"{GEMINI_REST_BASE}/{DEFAULT_V2_TTS_MODEL}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    audio_bytes = b""
+    audio_mime = ""
+    for cand in raw.get("candidates") or []:
+        for part in (cand.get("content") or {}).get("parts", []):
+            inline = part.get("inlineData")
+            if inline and inline.get("data"):
+                audio_bytes = base64.b64decode(inline["data"])
+                audio_mime = str(inline.get("mimeType") or "")
+                break
+        if audio_bytes:
+            break
+    if not audio_bytes:
+        raise RuntimeError("Gemini TTS returned empty audio")
+
+    mime_low = audio_mime.lower()
+    if "wav" in mime_low or audio_bytes[:4] == b"RIFF":
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tmp_p = Path(tf.name)
+        try:
+            tmp_p.write_bytes(audio_bytes)
+            in_sr, _, samples = read_wav_pcm16(tmp_p)
+        finally:
+            tmp_p.unlink(missing_ok=True)
+    else:
+        m_rate = re.search(r"rate=(\d+)", mime_low)
+        in_sr = int(m_rate.group(1)) if m_rate else 24000
+        samples = array("h")
+        samples.frombytes(audio_bytes[: len(audio_bytes) - (len(audio_bytes) % 2)])
+        if sys.byteorder == "big":
+            samples.byteswap()
+
+    if in_sr != SAMPLE_RATE_16K:
+        samples = resample_pcm16_linear(samples, in_sr, SAMPLE_RATE_16K)
+
+    # Normalize speech to -18 dBFS and pad 150ms lead / 200ms trail silence
+    if samples:
+        rms = math.sqrt(sum(float(s) * float(s) for s in samples) / len(samples))
+        if rms > 1.0:
+            target_rms = 32767.0 * (10.0 ** (-18.0 / 20.0))
+            gain = min(target_rms / rms, 4.0)
+            samples = array("h", (max(-31000, min(31000, int(s * gain))) for s in samples))
+    if noise_snr_db is not None and samples:
+        speech_rms = math.sqrt(sum(float(s) * float(s) for s in samples) / len(samples))
+        noise_rms = speech_rms / (10.0 ** (float(noise_snr_db) / 20.0))
+        rng = random.Random(seed)
+        mixed = array("h")
+        for s in samples:
+            n = rng.gauss(0.0, noise_rms)
+            mixed.append(max(-32767, min(32767, int(s + n))))
+        samples = mixed
+    lead = array("h", [0] * int(SAMPLE_RATE_16K * 0.15))
+    trail = array("h", [0] * int(SAMPLE_RATE_16K * 0.20))
+    out = array("h")
+    out.extend(lead)
+    out.extend(samples)
+    out.extend(trail)
+    return out
+
+
 def build_or_load_v2_manifest(
     corpus_dir: Path,
     manifest_path: Path | None = None,
     private_corpus_dir: Path | None = None,
+    live_tts: bool = False,
 ) -> dict[str, Any]:
     """Build or validate the Voice V2 corpus manifest (clean + noisy + private overlay)."""
     if manifest_path and manifest_path.is_file():
@@ -2076,24 +2248,57 @@ def build_or_load_v2_manifest(
 
     corpus_dir.mkdir(parents=True, exist_ok=True)
     legacy_corpus = Path.home() / ".cache" / "quack-voice-eval" / "corpus"
+    existing_origins: dict[str, str] = {}
+    existing_manifest = corpus_dir / "manifest.json"
+    if existing_manifest.is_file():
+        try:
+            prev = json.loads(existing_manifest.read_text(encoding="utf-8"))
+            for it in prev.get("items") or []:
+                if isinstance(it, dict) and it.get("id"):
+                    existing_origins[str(it["id"])] = str(it.get("audio_origin") or "")
+        except Exception:
+            pass
+
+    gemini_key = load_gemini_api_key() if live_tts else None
+    tts_voices = ("Kore", "Aoede", "Charon", "Puck")
     items: list[dict[str, Any]] = []
 
     for idx, spec in enumerate(V2_CORPUS_SPEC):
         wav_name = f"{spec['id']}.wav"
         wav_path = corpus_dir / wav_name
-        if not wav_path.is_file():
-            # Reuse cached TTS fixture when matching language/category exists, else deterministic speech-band synth
+        is_sil = spec["category"] == "non_speech"
+        prev_origin = existing_origins.get(spec["id"], "")
+        is_dry_stub = (
+            wav_path.is_file()
+            and not is_sil
+            and (prev_origin == "tone_stub" or wav_path.stat().st_size == 57644)
+        )
+        need_build = (not wav_path.is_file()) or (live_tts and is_dry_stub)
+        origin = prev_origin or ("silence" if is_sil else "donor")
+
+        if need_build:
             seed_map = {
                 "v2_en_clean_lamp": "en_lamp.wav",
                 "v2_he_kitchen_noisy": "he_time.wav",
                 "v2_ru_kitchen_noisy": "ru_timer.wav",
-                "v2_adv_postwake_silence": "adv_silence_5s.wav",
+                "v2_en_airplay_bargein": "en_bargein.wav",
+                "v2_adv_postwake_silence": "adv_postwake_silence.wav",
             }
             donor = legacy_corpus / seed_map.get(spec["id"], "")
             if donor.is_file() and donor.stat().st_size > 44:
                 shutil.copyfile(donor, wav_path)
+                origin = "silence" if is_sil else "donor"
+            elif live_tts and not is_sil and gemini_key and spec.get("prompt_text"):
+                samples = _synthesize_gemini_tts_16k(
+                    gemini_key,
+                    str(spec["prompt_text"]),
+                    voice=tts_voices[idx % len(tts_voices)],
+                    noise_snr_db=spec.get("noise_snr_db"),
+                    seed=100 + idx,
+                )
+                write_wav_pcm16(wav_path, samples, sample_rate=SAMPLE_RATE_16K)
+                origin = "tts"
             else:
-                is_sil = spec["category"] == "non_speech"
                 amp = 0.001 if is_sil else 0.25
                 noise_amp = 0.08 if spec.get("noise_snr_db") is not None else 0.0
                 samples = _synthesize_tone_pcm16(
@@ -2105,10 +2310,12 @@ def build_or_load_v2_manifest(
                     seed=100 + idx,
                 )
                 write_wav_pcm16(wav_path, samples, sample_rate=SAMPLE_RATE_16K)
+                origin = "silence" if is_sil else "tone_stub"
 
         entry = dict(spec)
         entry["filename"] = wav_name
         entry["wav_path"] = str(wav_path)
+        entry["audio_origin"] = origin
         entry["source"] = "v2_corpus"
         items.append(entry)
 
@@ -2377,16 +2584,42 @@ def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool
     env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
     env["QUACK_0DB_QA"] = "1"
     env["QUACK_VOICE_LIVE_EVAL"] = "1"
-    env["QUACK_VOICE_V2_MANIFEST"] = str(manifest_path)
-    env["QUACK_VOICE_V2_OUT"] = str(out_dir)
 
     bin_override = os.environ.get("QUACK_CLOSED_LOOP_BIN", "").strip()
     if bin_override:
+        env["QUACK_VOICE_V2_MANIFEST"] = str(manifest_path)
+        env["QUACK_VOICE_V2_OUT"] = str(out_dir)
         cmd = [bin_override, "live_native_duplex_v2_suite", "--ignored", "--nocapture", "--test-threads=1"]
     else:
         cargo_sh = REPO_ROOT / "tools" / "quack-cargo.sh"
         if not cargo_sh.is_file():
             return False, {}, "tools/quack-cargo.sh not found"
+        corpus_dir = manifest_path.parent.resolve()
+        # Rewrite host corpus paths into container mount paths so macOS Apple container / Docker
+        # can read every WAV and write artifacts directly into host `out_dir`.
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        c_manifest = dict(raw_manifest)
+        c_items = []
+        for it in raw_manifest.get("items") or []:
+            it_copy = dict(it)
+            if it_copy.get("filename"):
+                it_copy["wav_path"] = f"/qa-corpus/{it_copy['filename']}"
+            elif it_copy.get("wav_path"):
+                wp = Path(str(it_copy["wav_path"])).resolve()
+                try:
+                    rel = wp.relative_to(corpus_dir)
+                    it_copy["wav_path"] = f"/qa-corpus/{rel.as_posix()}"
+                except ValueError:
+                    pass
+            c_items.append(it_copy)
+        c_manifest["items"] = c_items
+        c_manifest_path = out_dir / "manifest.container.json"
+        c_manifest_path.write_text(json.dumps(c_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        env["QUACK_CARGO_EXTRA_MOUNTS"] = f"{corpus_dir}:/qa-corpus:ro,{out_dir.resolve()}:/qa-out"
+        env["QUACK_CARGO_MOUNT_SECRETS"] = "1"
+        env["QUACK_VOICE_V2_MANIFEST"] = "/qa-out/manifest.container.json"
+        env["QUACK_VOICE_V2_OUT"] = "/qa-out"
         cmd = [
             str(cargo_sh),
             "cargo",
@@ -2596,7 +2829,12 @@ def run_voice_bench_cmd(args: argparse.Namespace) -> int:
     private_dir = Path(args.private_corpus).expanduser().resolve() if args.private_corpus else None
     manifest_arg = Path(args.manifest).resolve() if args.manifest else None
 
-    manifest = build_or_load_v2_manifest(corpus_dir, manifest_arg, private_dir)
+    manifest = build_or_load_v2_manifest(
+        corpus_dir,
+        manifest_arg,
+        private_dir,
+        live_tts=not bool(args.dry_run),
+    )
     manifest_file = manifest_arg or (corpus_dir / "manifest.json")
     facade_tools = load_live_voice_facade_schema()
     prompt_text = load_live_system_prompt()

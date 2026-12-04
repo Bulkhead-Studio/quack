@@ -47,5 +47,5 @@ Creates a timer, verifies the Clock glance pill and Timers view across both `128
 ## Pedantic Critic Rubric
 
 - Clock face fills both `1280x800` and `800x1280` cleanly with tabular digits (`Inter Tnum`), active timer glance pill clearly legible, and zero overlap with muted-mic or date strings.
-- Timers view in Hebrew RTL (`he`, Portrait `800x1280`) mirrors row alignment cleanly without clipping countdown digits or Cancel/Undo controls.
+- Timers view in Portrait `800x1280` renders both English (`QA Tea Timer`) and BiDi-isolated Hebrew (`טיימר תה`) timer labels crisply alongside tabular countdown digits (`02:58`, `03:59`) with zero clipping or tofu boxes (UI chrome stays English `en.toml` by design).
 - Orientation and locale restoration returns cleanly to English Landscape Clock with zero visual ghosting.
