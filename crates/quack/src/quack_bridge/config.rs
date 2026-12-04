@@ -6,6 +6,15 @@
 
 use super::*;
 
+pub(super) fn qa_fixtures_enabled() -> bool {
+    cfg!(feature = "qa")
+        && ["QUACK_QA_FIXTURES", "HOME_COMPANION_QA_FIXTURES"].iter().any(|key| {
+            std::env::var(key).is_ok_and(|value| {
+                matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        })
+}
+
 pub(super) fn resolve_packs_dir(cfg: &Config) -> PathBuf {
     if !cfg.quack.packs_dir.trim().is_empty() {
         return PathBuf::from(&cfg.quack.packs_dir);
@@ -234,8 +243,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     rt_cfg.web_search = web_search;
     rt_cfg.screensaver_config = cfg.quack.screensaver.clone();
     rt_cfg.screensaver_cache_dir = Some(cfg.state_dir().join("photos-cache"));
-    let qa_fixtures_env = std::env::var_os("QUACK_QA_FIXTURES").is_some()
-        || std::env::var_os("HOME_COMPANION_QA_FIXTURES").is_some();
+    let qa_fixtures_env = qa_fixtures_enabled();
     rt_cfg.screensaver_demo_fixtures = qa_fixtures_env;
     let decisions = quack_agent::decisions::DecisionSelector::from_config(&cfg.quack.decisions)
         .map(Arc::new);
@@ -297,7 +305,7 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
         "Quack".to_string()
     });
     rt_cfg.room = (!cfg.quack.room.trim().is_empty()).then(|| cfg.quack.room.trim().to_string());
-    rt_cfg.allow_loopback_link_http = cfg!(feature = "qa") || qa_fixtures_env;
+    rt_cfg.allow_loopback_link_http = qa_fixtures_env;
 
     // Optional read-only iCal Calendar service (hidden cleanly when URL is empty).
     if !cfg.quack.calendar_ics_url.trim().is_empty() {

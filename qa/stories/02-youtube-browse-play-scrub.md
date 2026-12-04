@@ -3,7 +3,7 @@
 ---
 id: 02-youtube-browse-play-scrub
 title: YouTube Browse, Playback, Double-Tap Seek, Scrub & Back-to-Browse
-version: 2
+version: 3
 orientations: [landscape, portrait]
 locales: [en]
 modalities: [touch, media, video, layout]
@@ -32,11 +32,8 @@ Exercises real touch and swipe gestures across the native YouTube surface: 12-ca
 
   {"type": "act", "action": "swipe", "from": [640, 620], "to": [640, 260], "duration_ms": 260},
   {"type": "wait_for", "page": "youtube", "settled": true, "timeout_ms": 2500},
-  {"type": "act", "action": "swipe", "from": [640, 260], "to": [640, 640], "duration_ms": 260},
-  {"type": "wait_for", "page": "youtube", "settled": true, "timeout_ms": 2500},
-
-  {"type": "act", "action": "tap", "label": "Five Little Ducks — Kids Sing-Along"},
-  {"type": "wait_for", "page": "youtube", "youtube_playing": true, "youtube_paused": false, "settled": true, "timeout_ms": 4000},
+  {"type": "act", "action": "tap", "label": "Crispy Roast Potatoes & Herb Oil — Kitchen Guide"},
+  {"type": "wait_for", "page": "youtube", "youtube_title": "Crispy Roast Potatoes & Herb Oil — Kitchen Guide", "youtube_playing": true, "youtube_paused": false, "settled": true, "timeout_ms": 4000},
 
   {"type": "act", "action": "tap", "x": 640, "y": 380},
   {"type": "wait_for", "youtube_hud_shown": false, "settled": true, "timeout_ms": 2500},
@@ -44,22 +41,34 @@ Exercises real touch and swipe gestures across the native YouTube surface: 12-ca
   {"type": "wait_for", "youtube_hud_shown": true, "settled": true, "timeout_ms": 2500},
 
   {"type": "act", "action": "double_tap", "x": 1040, "y": 380},
-  {"type": "wait_for", "youtube_position_secs": {"$gte": 10}, "youtube_seek_flash": 0, "settled": true, "timeout_ms": 2500},
+  {"type": "wait_for", "youtube_seek_flash": 10, "timeout_ms": 600},
+  {"type": "wait_for", "youtube_position_secs": {"$gte": 10, "$lte": 14}, "youtube_seek_flash": 0, "settled": true, "timeout_ms": 2500},
+
+  {"type": "act", "action": "double_tap", "x": 1040, "y": 380},
+  {"type": "wait_for", "youtube_seek_flash": 10, "timeout_ms": 600},
+  {"type": "wait_for", "youtube_position_secs": {"$gte": 20, "$lte": 25}, "youtube_seek_flash": 0, "settled": true, "timeout_ms": 2500},
 
   {"type": "act", "action": "tap", "label": "Forward 10 seconds"},
-  {"type": "wait_for", "youtube_position_secs": {"$gte": 20}, "settled": true, "timeout_ms": 2500},
+  {"type": "wait_for", "youtube_position_secs": {"$gte": 30}, "settled": true, "timeout_ms": 2500},
 
-  {"type": "act", "action": "drag", "from": [400, 596], "to": [900, 596], "duration_ms": 300},
-  {"type": "wait_for", "youtube_position_secs": {"$gte": 50}, "settled": true, "timeout_ms": 3000},
+  {"type": "act", "action": "drag", "from": [400, 596], "to": [640, 596], "duration_ms": 300},
+  {"type": "wait_for", "youtube_position_secs": {"$gte": 269, "$lte": 272}, "settled": true, "timeout_ms": 3000},
   {"type": "screenshot", "name": "02-youtube-landscape-playing"},
   {"type": "audit_layout", "assert_zero_blockers": true, "assert_zero_majors": true},
 
   {"type": "orientation", "mode": "portrait"},
   {"type": "wait_for", "page": "youtube", "portrait": true, "youtube_playing": true, "settled": true, "timeout_ms": 4000},
+  {"type": "act", "action": "tap", "x": 400, "y": 225},
+  {"type": "wait_for", "youtube_hud_shown": false, "timeout_ms": 1200},
+  {"type": "act", "action": "tap", "x": 400, "y": 225},
+  {"type": "wait_for", "youtube_hud_shown": true, "timeout_ms": 1200},
   {"type": "act", "action": "tap", "label": "Forward 10 seconds"},
-  {"type": "wait_for", "youtube_position_secs": {"$gte": 60}, "settled": true, "timeout_ms": 2500},
+  {"type": "wait_for", "youtube_position_secs": {"$gte": 279, "$lte": 286}, "settled": true, "timeout_ms": 2500},
   {"type": "screenshot", "name": "02-youtube-portrait-playing"},
   {"type": "audit_layout", "assert_zero_blockers": true, "assert_zero_majors": true},
+
+  {"type": "act", "action": "tap", "label": "Five Little Ducks — Kids Sing-Along"},
+  {"type": "wait_for", "youtube_title": "Five Little Ducks — Kids Sing-Along", "youtube_playing": true, "youtube_position_secs": {"$lte": 3}, "settled": true, "timeout_ms": 3500},
 
   {"type": "mcp", "tool": "app.open", "args": {"app": "clock"}},
   {"type": "wait_for", "page": "home", "youtube_playing": true, "youtube_receiver_active": true, "settled": true, "timeout_ms": 3500},

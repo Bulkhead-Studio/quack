@@ -3417,6 +3417,10 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
     for px in yt_buf.make_mut_slice().iter_mut() {
         *px = Rgba8Pixel { r: 24, g: 56, b: 92, a: 255 };
     }
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "home");
+    w.invoke_reveal_clock_controls();
+    assert!(w.get_clock_controls_shown());
     Screen::set_page(w, "youtube");
     Screen::set_youtube_playback(
         w,
@@ -3460,24 +3464,74 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
 
     // Double-tap right zone triggers +10s seek, flashes seek chip, and seek-flash-timer clears it.
     let right = slint::LogicalPosition::new(1040.0, 380.0);
-    tap(right);
-    std::thread::sleep(Duration::from_millis(50));
-    slint::platform::update_timers_and_animations();
-    tap(right);
-    assert_eq!(*seek_deltas.borrow(), vec![10], "double-tap right must emit +10s seek");
-    assert_eq!(w.get_qa_youtube_seek_flash(), 10, "+10s seek flash chip must appear");
-    for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(55));
+    for cycle in 1..=2 {
+        tap(right);
+        std::thread::sleep(Duration::from_millis(50));
         slint::platform::update_timers_and_animations();
-        if w.get_qa_youtube_seek_flash() == 0 {
-            break;
+        tap(right);
+        assert_eq!(*seek_deltas.borrow(), vec![10; cycle]);
+        assert_eq!(w.get_qa_youtube_seek_flash(), 10);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(55));
+            slint::platform::update_timers_and_animations();
+            if w.get_qa_youtube_seek_flash() == 0 {
+                break;
+            }
         }
+        assert_eq!(w.get_qa_youtube_seek_flash(), 0, "cycle {cycle} did not expire");
     }
-    assert_eq!(
-        w.get_qa_youtube_seek_flash(),
-        0,
-        "+10s seek flash chip must auto-clear once seek-flash-timer fires"
-    );
+
+    let fb = prepared.fb_window().expect("headless window");
+    w.set_still(true);
+    fb.set_size(slint::PhysicalSize::new(800, 1280));
+    slint::platform::update_timers_and_animations();
+    w.window().take_snapshot().expect("portrait controls");
+    assert!(w.get_qa_youtube_hud_shown());
+    let absolute_seek = std::rc::Rc::new(std::cell::Cell::new(None));
+    let observed = absolute_seek.clone();
+    w.on_youtube_seek_to(move |secs| observed.set(Some(secs)));
+    // Deliberately withhold the player's acknowledgement after releasing at the midpoint.
+    lane_b_dispatch_swipe(w.window(), 120.0, 550.0, 400.0, 550.0, 8);
+    assert_eq!(absolute_seek.get(), Some(90));
+    assert_eq!(w.get_qa_youtube_display_position().as_str(), "01:30");
+    tap(slint::LogicalPosition::new(324.0, 640.0));
+    assert_eq!(*seek_deltas.borrow(), vec![10, 10, 10]);
+    assert_eq!(w.get_qa_youtube_display_position().as_str(), "00:20",
+        "a relative seek supersedes the pending absolute seek");
+
+    Screen::set_youtube_receiver_active(w, true);
+    Screen::set_cards(w, &[CardView {
+        kind: "youtube", title: "YouTube on TV".into(), text: "QA".into(),
+        left: String::new(), remaining: 0.0, paused: false,
+    }]);
+    Screen::set_calendar_glance(w, true, "Appointment", "Tomorrow");
+    Screen::set_jobs(w, &[JobCardView {
+        id: "media-test".into(), kind: "sounds.create".into(), label: "Creating".into(),
+        status: "running".into(), stage: "Generating".into(), progress: 0.5,
+        action_label: String::new(), error: String::new(),
+    }]);
+    // The framebuffer platform uses wall time. Pump each one-second tick during playback.
+    for _ in 0..16 {
+        std::thread::sleep(Duration::from_millis(1001));
+        slint::platform::update_timers_and_animations();
+    }
+    assert!(w.get_clock_controls_shown(), "playback consumed the hidden Clock countdown");
+    w.invoke_hide_clock_controls();
+    Screen::set_page(w, "home");
+    slint::platform::update_timers_and_animations();
+    w.window().take_snapshot().expect("Clock return card");
+    assert!(w.get_clock_controls_shown(), "Clock must reveal the return card immediately");
+    tap(slint::LogicalPosition::new(400.0, 874.0));
+    assert_eq!(Screen::get_page(w), "youtube", "visible return card must reopen playback");
+
+    Screen::set_youtube_receiver_active(w, false);
+    Screen::set_jobs(w, &[]);
+    Screen::set_calendar_glance(w, false, "", "");
+    fb.set_size(slint::PhysicalSize::new(1280, 800));
+    slint::platform::update_timers_and_animations();
+    w.window().take_snapshot().expect("landscape size restored");
+    w.set_still(false);
+    w.invoke_hide_clock_controls();
 
     // 2. Screensaver transition backdrop hits full #000000 opacity before photo/clock fade in
     //    so bright Home Clock digits never bleed through.
@@ -3502,25 +3556,23 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
     for px in dark_slide.make_mut_slice().iter_mut() {
         *px = Rgba8Pixel { r: 8, g: 10, b: 14, a: 255 };
     }
-    let dark_img = Image::from_rgba8(dark_slide);
-    Screen::set_screensaver_slot(
-        w,
-        0,
-        &quack::ui::ScreensaverSlideSlotView {
-            image: dark_img,
-            image_secondary: Image::default(),
-            diptych: false,
-            caption: String::new(),
-            album_label: String::new(),
-            memory_badge: String::new(),
-            start_scale: 1.0,
-            end_scale: 1.0,
-            start_x: 0.0,
-            end_x: 0.0,
-            start_y: 0.0,
-            end_y: 0.0,
-        },
-    );
+    let slot = quack::ui::ScreensaverSlideSlotView {
+        image: Image::from_rgba8(dark_slide),
+        image_secondary: Image::default(),
+        diptych: false,
+        caption: String::new(),
+        album_label: String::new(),
+        memory_badge: String::new(),
+        start_scale: 1.0,
+        end_scale: 1.0,
+        start_x: 0.0,
+        end_x: 0.0,
+        start_y: 0.0,
+        end_y: 0.0,
+    };
+    Screen::set_screensaver_slot(w, 0, &slot);
+    Screen::set_screensaver_slot(w, 1, &slot);
+    Screen::set_screensaver_transition_ms(w, 240);
     Screen::set_screensaver_active_slot(w, 0);
     Screen::set_screensaver_active(w, true);
     for delay_ms in [55u64, 55u64, 60u64] {
@@ -3533,6 +3585,34 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
             "Screensaver backdrop must block bright Home Clock digits across fade-in (bleed={clock_bleed})"
         );
     }
+    // Identical photos expose any dip in composite opacity, in either direction.
+    for active_slot in [1, 0] {
+        Screen::set_screensaver_active_slot(w, active_slot);
+        slint::platform::update_timers_and_animations();
+        w.window().take_snapshot().expect("start slot transition");
+        std::thread::sleep(Duration::from_millis(120));
+        slint::platform::update_timers_and_animations();
+        let midpoint = w.window().take_snapshot().expect("slot midpoint");
+        assert!(pixel_at(&midpoint, 640, 380).b >= 13, "photo dimmed at crossfade midpoint");
+        std::thread::sleep(Duration::from_millis(140));
+        slint::platform::update_timers_and_animations();
+    }
+
+    // A real Apps tile behind the overlay accepts taps independently of shell gestures.
+    Screen::set_page(w, "apps");
+    Screen::set_ha_configured(w, false);
+    Screen::set_cameras_available(w, false);
+    w.window().take_snapshot().expect("launcher beneath screensaver");
     Screen::set_screensaver_active(w, false);
+    slint::platform::update_timers_and_animations();
+    std::thread::sleep(Duration::from_millis(35));
+    slint::platform::update_timers_and_animations();
+    assert!(!w.get_qa_transitions_settled(), "exit fade must be in progress");
+    tap(center);
+    assert_eq!(Screen::get_page(w), "apps", "exit tap passed through to YouTube tile");
+    std::thread::sleep(Duration::from_millis(240));
+    slint::platform::update_timers_and_animations();
+    tap(center);
+    assert_eq!(Screen::get_page(w), "youtube", "tile must accept the same tap after the fade");
     w.set_still(true);
 }

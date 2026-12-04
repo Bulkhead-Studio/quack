@@ -1238,6 +1238,9 @@ export component CompanionWindow inherits Window {
         if (root.page != "mirror") {
             root.page-under = root.page;
         }
+        if (root.page == "home" && (root.youtube-receiver-active || root.music-playing || root.mirror-active)) {
+            root.reveal-clock-controls();
+        }
         root.page-changed(root.page);
     }
     changed ringing => {
@@ -1315,7 +1318,7 @@ export component CompanionWindow inherits Window {
         || root.quack-canvas-active
         || root.jobs-sheet-open;
     property <bool> shell-gestures-enabled: !CasaBridge.visible && root.desk
-        && !root.wake-enroll-open && !root.quack-screensaver-active
+        && !root.wake-enroll-open && !root.quack-screensaver-active && screensaver-overlay.open-progress <= 0.001
         && root.page != "mirror" && !root.starting && !root.ringing
         && !root.restart-confirmation-open && !root.ask-shown && !root.ask-done;
 
@@ -1353,6 +1356,7 @@ export component CompanionWindow inherits Window {
         ? root.voice-bar-height <= 0.5px
         : root.voice-bar-height >= (root.voice-tool-text != "" || root.show-false-wake ? 117.5px : 75.5px);
     out property <bool> qa-youtube-hud-shown: youtube-app.qa-hud-shown;
+    out property <string> qa-youtube-display-position: youtube-app.qa-display-position;
     out property <int> qa-youtube-seek-flash: youtube-app.qa-seek-flash;
     out property <bool> qa-transitions-settled: root.qa-voice-bar-settled
         && root.page-settle >= 0.999 && !page-settle-timer.running
@@ -1408,7 +1412,7 @@ export component CompanionWindow inherits Window {
         && root.mirror-t < 0.001
         && root.voice-tool-text != "";
     property <bool> now-playing-mini-pill-visible: ((root.music-playing && !root.music-paused)
-            || (root.youtube-receiver-active && !root.youtube-paused))
+            || root.youtube-receiver-active)
         && root.quack-presence-near
         && root.desk
         && !root.is-night
@@ -1705,7 +1709,7 @@ export component CompanionWindow inherits Window {
     }
     Timer {
         interval: 1s;
-        running: root.clock-controls-shown && root.desk && !root.control-open
+        running: root.norm-page == "home" && root.clock-controls-shown && root.desk && !root.control-open
             && !root.clock-editor-open && !root.home-body-dragging;
         triggered => { root.clock-controls-seconds = max(0, root.clock-controls-seconds - 1); }
     }
@@ -1930,8 +1934,9 @@ export component CompanionWindow inherits Window {
     home-view := Rectangle {
         property <bool> home-active: root.desk && root.norm-page == "home" && !root.is-night;
         property <bool> peek-under: root.back-dragging && root.back-drag-x > 0px && root.desk && !root.is-night;
+        property <bool> media-first: !root.notifications-hidden && (root.youtube-receiver-active || root.mirror-active);
         property <int> preview-rows: root.clock-controls-shown
-            ? min(2, (root.notifications-hidden ? 0 : root.cards.length) + root.jobs.length
+            ? min(self.media-first ? 3 : 2, (root.notifications-hidden ? 0 : root.cards.length) + root.jobs.length
                 + (root.calendar-glance-shown ? 1 : 0)) : 0;
         property <bool> has-cards: self.preview-rows > 0;
         property <bool> minimal-eyebrow: root.clock-face == "minimal" || root.clock-face == "night";
@@ -2120,8 +2125,11 @@ export component CompanionWindow inherits Window {
             width: home-view.card-w;
             height: home-view.preview-rows * 100px;
             clip: true;
+            property <int> priority-rows: home-view.media-first ? root.cards.length : 0;
             property <int> calendar-rows: root.calendar-glance-shown ? 1 : 0;
             if root.calendar-glance-shown: QuackCalendarGlanceCard {
+                visible: parent.priority-rows < home-view.preview-rows;
+                y: parent.priority-rows * (Grid.card-height + Grid.card-gap);
                 width: parent.width;
                 kind: root.calendar-glance-kind;
                 title: root.calendar-glance-title;
@@ -2131,8 +2139,8 @@ export component CompanionWindow inherits Window {
                 }
             }
             for j[i] in root.jobs: QuackJobCard {
-                y: (parent.calendar-rows + i) * (Grid.card-height + Grid.card-gap);
-                visible: parent.calendar-rows + i < home-view.preview-rows;
+                y: (parent.priority-rows + parent.calendar-rows + i) * (Grid.card-height + Grid.card-gap);
+                visible: parent.priority-rows + parent.calendar-rows + i < home-view.preview-rows;
                 width: parent.width;
                 job: j;
                 show-cancel: false;
@@ -2154,7 +2162,7 @@ export component CompanionWindow inherits Window {
                 }
             }
             for c[i] in root.cards: Rectangle {
-                property <int> slot: parent.calendar-rows + root.jobs.length + i;
+                property <int> slot: home-view.media-first ? i : parent.calendar-rows + root.jobs.length + i;
                 y: self.slot * (Grid.card-height + Grid.card-gap);
                 visible: !root.notifications-hidden && self.slot < home-view.preview-rows;
                 width: parent.width;
@@ -2366,6 +2374,7 @@ export component CompanionWindow inherits Window {
                     root.page = "home-app";
                 } else if (id == "youtube") {
                     root.page = "youtube";
+                    youtube-app.bump-hud();
                 } else if (id == "weather") {
                     root.page = "weather";
                 } else if (id == "sounds") {
@@ -5369,6 +5378,7 @@ export component CompanionWindow inherits Window {
                         root.page = "mirror";
                     } else if root.youtube-receiver-active {
                         root.page = "youtube";
+                        youtube-app.bump-hud();
                         root.youtube-viewer-clicked();
                     } else if root.sounds-title != "" {
                         // Active sound overlay sits directly beneath the tray.
@@ -5889,13 +5899,17 @@ export component CompanionWindow inherits Window {
     for direction in [-1, 1]: TouchArea {
         property <bool> preview-clock: false;
         property <bool> moved-away: false;
+        property <length> peak-distance: 0px;
         property <length> last-distance: 0px;
         property <length> last-cross: 0px;
         enabled: root.shell-gestures-enabled && !root.control-open
             && !(direction == 1 && root.norm-page == "chat" && root.chat-open-session-id != "");
         x: direction == -1 ? 0px : root.width - self.width;
         y: direction == -1 ? max(28px, root.voice-bar-height) : max(88px, root.voice-bar-height);
-        width: (root.norm-page == "youtube" || root.norm-page == "chat") ? 40px : 64px;
+        // Landscape Browse has an 82px empty gutter. Keep its existing x=30 Back swipe.
+        width: root.norm-page == "youtube"
+            ? (direction == -1 && !root.portrait && !root.youtube-playing ? 32px : 28px)
+            : root.norm-page == "chat" ? 40px : 64px;
         height: root.height - self.y - 52px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
@@ -5905,6 +5919,7 @@ export component CompanionWindow inherits Window {
                 root.back-dragging = false;
                 root.back-drag-x = 0px;
                 self.moved-away = false;
+                self.peak-distance = 0px;
                 self.last-distance = 0px;
                 self.last-cross = 0px;
                 self.preview-clock = direction == -1 && root.norm-page != "home"
@@ -5919,6 +5934,7 @@ export component CompanionWindow inherits Window {
                 // actual move distinguishes that jump from a drag cancelled at the edge.
                 let commit = self.moved-away && ((distance > 84px && distance > cross * 1.15)
                     || (distance <= 8px && self.last-distance > 84px
+                        && self.peak-distance - self.last-distance <= 12px
                         && self.last-distance > self.last-cross * 1.15));
                 let stationary = !self.moved-away && abs(self.mouse-x - self.pressed-x) <= 12px
                     && abs(self.mouse-y - self.pressed-y) <= 12px;
@@ -5945,7 +5961,12 @@ export component CompanionWindow inherits Window {
                     if (ev.kind == PointerEventKind.up && stationary) {
                         if (root.norm-page == "home" && !root.has-back-overlay && root.sounds-title == "") {
                             root.reveal-clock-controls();
-                        } else if (direction == -1 && self.pressed-y + self.y < 88px) {
+                        } else if (direction == -1 && self.pressed-x < 64px && self.pressed-y + self.y < 88px
+                            && root.norm-page != "home" && !root.has-back-overlay && root.sounds-title == ""
+                            && (root.is-quack-subscreen || root.norm-page == "timers" || root.norm-page == "camera"
+                                || root.norm-page == "photo" || root.norm-page == "photos" || root.norm-page == "ha"
+                                || root.norm-page == "screen" || root.norm-page == "music" || root.norm-page == "chat")
+                            && (root.norm-page != "youtube" || !root.youtube-playing || youtube-app.qa-hud-shown)) {
                             root.move-shell(-1);
                         }
                     }
@@ -5966,6 +5987,7 @@ export component CompanionWindow inherits Window {
                 let dx = self.mouse-x - self.pressed-x;
                 let dy = self.mouse-y - self.pressed-y;
                 self.last-distance = -dx * direction;
+                self.peak-distance = max(self.peak-distance, self.last-distance);
                 self.last-cross = abs(dy);
                 if (abs(dx) > 12px || abs(dy) > 12px) {
                     self.moved-away = true;
@@ -6054,7 +6076,7 @@ export component CompanionWindow inherits Window {
     if root.now-playing-mini-pill-visible: QuackNowPlayingMiniPill {
         x: (root.width - self.width) / 2;
         y: root.norm-page == "home-app" ? root.height - 48px : root.height - 56px;
-        height: root.norm-page == "home-app" ? 38px : 40px;
+        height: 44px;
         max-w: min(480px, root.width - 96px);
         text: root.now-playing-mini-pill-text;
         youtube: root.youtube-receiver-active && !root.music-playing;

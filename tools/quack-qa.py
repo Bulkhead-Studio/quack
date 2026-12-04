@@ -1143,6 +1143,9 @@ def evaluate_tier1_story_gates(
     step_errors: list[str],
     duplex_signals: dict[str, Any],
     negative_control: bool = False,
+    *,
+    require_audits: bool = True,
+    require_silent_lease: bool = True,
 ) -> tuple[bool, list[str]]:
     """Enforce Tier-1 deterministic gates; `--negative-control` injects broken layout + assertion."""
     reasons: list[str] = []
@@ -1167,13 +1170,15 @@ def evaluate_tier1_story_gates(
 
     total_blockers = sum(int((a.get("summary") or {}).get("blockers", 0)) for a in audits)
     total_majors = sum(int((a.get("summary") or {}).get("majors", 0)) for a in audits)
+    if require_audits and not audits:
+        reasons.append("no layout audits recorded")
     if total_blockers > 0:
         reasons.append(f"layout_audit blockers={total_blockers} (expected 0)")
     if total_majors > 0:
         reasons.append(f"layout_audit majors={total_majors} (expected 0)")
     if errors:
         reasons.append(f"{len(errors)} step assertion error(s): {errors[0]}")
-    if duplex_signals.get("silent_lease_active") is False:
+    if require_silent_lease and duplex_signals.get("silent_lease_active") is not True:
         reasons.append("0 dB silent qa.lease was not active")
     if int(duplex_signals.get("clipped_samples", 0)) >= 10:
         reasons.append(f"audio_tap clipped_samples={duplex_signals['clipped_samples']}")
@@ -1269,9 +1274,10 @@ def _build_blind_critic_prompt(
 def _normalize_critic_payload(raw: dict[str, Any], provider: str, model: str) -> dict[str, Any]:
     defects = list(raw.get("defects") or [])
     counts = dict(raw.get("severity_counts") or {})
-    blocker = int(counts.get("blocker", sum(1 for d in defects if d.get("severity") == "blocker")))
-    major = int(counts.get("major", sum(1 for d in defects if d.get("severity") == "major")))
-    polish = int(counts.get("polish", sum(1 for d in defects if d.get("severity") == "polish")))
+    for severity in ("blocker", "major", "polish"):
+        actual = sum(1 for d in defects if d.get("severity") == severity)
+        counts[severity] = max(int(counts.get(severity, 0)), actual)
+    blocker, major, polish = counts["blocker"], counts["major"], counts["polish"]
     passed = bool(raw.get("pass", True)) and blocker == 0 and major == 0
     return {
         "provider": provider,
@@ -1545,28 +1551,19 @@ def run_blind_critic(
         else:
             errors.append(f"unknown critic provider '{p}'")
 
-    if errors and not results:
-        return {
-            "pass": False,
-            "severity_counts": {"blocker": 1, "major": 0, "polish": 0},
-            "defects": [
-                {
-                    "severity": "blocker",
-                    "timestamp_s": 0.0,
-                    "modality": "voice",
-                    "category": "critic_unavailable",
-                    "evidence": "; ".join(errors),
-                    "expected": "configured cross-family multimodal critic",
-                }
-            ],
-            "critics": [],
-            "errors": errors,
-            "voice_flow_notes": "; ".join(errors),
-        }
-
     agg = aggregate_critic_results(results)
     if errors:
-        agg["warnings"] = errors
+        agg["pass"] = False
+        agg["errors"] = errors
+        agg["severity_counts"]["blocker"] += 1
+        agg["defects"].append({
+            "severity": "blocker",
+            "timestamp_s": 0.0,
+            "modality": "evaluation",
+            "category": "critic_provider_failed",
+            "evidence": "; ".join(errors),
+            "expected": "a verdict from every requested critic provider",
+        })
     return agg
 
 
@@ -3444,13 +3441,15 @@ def run_self_test() -> dict[str, Any]:
             {"silent_lease_active": True, "clipped_samples": 0},
             negative_control=True,
         )
-        t1_ok = ok_clean and (not ok_bad_layout) and (not ok_negctrl) and bool(bad_reasons) and bool(neg_reasons)
+        missing_audits, _ = evaluate_tier1_story_gates([], [], {"silent_lease_active": True})
+        missing_lease, _ = evaluate_tier1_story_gates([{"summary": {}}], [], {})
+        t1_ok = not missing_audits and not missing_lease and ok_clean and (not ok_bad_layout) and (not ok_negctrl) and bool(bad_reasons) and bool(neg_reasons)
         gates.append(
             GateResult(
                 id="selftest-layout-oracle-negctrl",
                 status="pass" if t1_ok else "fail",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
-                details=f"clean={ok_clean}, bad_rejected={not ok_bad_layout}, negctrl_rejected={not ok_negctrl}",
+                details=f"clean={ok_clean}, bad_rejected={not ok_bad_layout}, negctrl_rejected={not ok_negctrl}, missing_audits_rejected={not missing_audits}, missing_lease_rejected={not missing_lease}",
                 repro_cmd=repro,
             )
         )
@@ -3577,13 +3576,30 @@ def run_self_test() -> dict[str, Any]:
                 ),
             ]
         )
-        critic_ok = polish_only["pass"] is True and major_fail["pass"] is False
+        contradictory = _normalize_critic_payload(
+            {"pass": True, "severity_counts": {"major": 0}, "defects": [{"severity": "major"}]},
+            "gemini", DEFAULT_GEMINI_CRITIC_MODEL,
+        )
+        from unittest.mock import patch
+        with patch.dict(globals(), {
+            "load_gemini_api_key": lambda: "fixture",
+            "_call_gemini_critic": lambda *args, **kwargs: polish_only["critics"][0],
+            "load_openai_api_key": lambda: None,
+        }):
+            partial = run_blind_critic(parsed, tmp, ["gemini", "openai"])
+        critic_ok = (
+            polish_only["pass"] and not major_fail["pass"]
+            and not contradictory["pass"] and contradictory["severity_counts"]["major"] == 1
+            and not partial["pass"] and len(partial["critics"]) == 1
+            and partial["severity_counts"]["blocker"] == 1
+            and any(d["category"] == "critic_provider_failed" for d in partial["defects"])
+        )
         gates.append(
             GateResult(
                 id="selftest-cross-family-critic",
                 status="pass" if critic_ok else "fail",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
-                details=f"polish_passes={polish_only['pass']}, major_fails={not major_fail['pass']}",
+                details=f"polish_passes={polish_only['pass']}, major_fails={not major_fail['pass']}, contradictory_fails={not contradictory['pass']}, partial_fails={not partial['pass']}",
                 repro_cmd=repro,
             )
         )

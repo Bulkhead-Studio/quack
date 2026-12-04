@@ -448,7 +448,7 @@ export component QuackAppsLauncher inherits Rectangle {
 
     property <bool> portrait: root.width < root.height;
     property <length> tile-w: root.portrait ? 268px : 280px;
-    property <length> tile-h: 184px;
+    property <length> tile-h: min(184px, (root.height - 136px - (root.rows - 1) * root.tile-gap) / max(1, root.rows));
     property <length> tile-gap: 18px;
     property <int> columns: root.portrait ? 2 : 3;
     property <int> tile-count: 5 + (root.ha-configured ? 1 : 0) + (root.cameras-available ? 1 : 0);
@@ -799,7 +799,7 @@ export component QuackSoundsLibrary inherits Rectangle {
 
     property <bool> portrait: root.width < root.height;
     property <int> grid-cols: root.portrait ? 2 : 3;
-    property <length> grid-x: root.portrait ? 34px : 82px;
+    property <length> grid-x: root.portrait ? 64px : 82px;
     property <length> grid-w: root.width - root.grid-x * 2;
     property <length> card-gap: root.portrait ? 20px : 24px;
     property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;

@@ -178,7 +178,7 @@ if "$QUACK_FULL"; then
     check cargo test --locked --no-default-features --features "$UNIFIED_FEATURES" \
         --no-fail-fast -j "${CARGO_BUILD_JOBS:-8}" -p audio -p quack \
         --test app_visibility --test sound_pcm_qa --test quack_visual_matrix \
-        --test quack_touch_navigation --test quack_voice_multiturn_e2e -- --nocapture --test-threads=1
+        --test quack_touch_navigation --test quack_voice_multiturn_e2e --test quack_voice_closed_loop_eval -- --nocapture --test-threads=1
     chown -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/{manifest.json,[0-9][0-9]-*.png} 2>/dev/null || true
     chown -R -- "$QUACK_ARTIFACT_OWNER" /tmp/quack-qa-matrix/portrait 2>/dev/null || true
 fi

@@ -117,9 +117,8 @@ impl QuackUiDriver {
         self.qa.recording = None;
         self.qa.refs = Default::default();
         self.qa.elements = Vec::new();
-        if let Some(id) = self.qa.external_media_source.take() {
-            self.player.stop(id);
-        }
+        self.qa.youtube_frame = None;
+        self.stop_qa_external_media();
         if let Some(voice) = self.qa.voice.take() {
             voice.push(VoiceEvent::TurnComplete);
         }
@@ -239,6 +238,12 @@ impl QuackUiDriver {
         {
             log::warn!("qa.lease expired: restoring pre-QA state and releasing silence gate");
             self.release_qa_lease(screen, None);
+        }
+
+        if self.qa.youtube_audio_stop_revision.is_some_and(|revision| {
+            revision != self.controller.runtime.ctx.youtube.stop_revision()
+        }) {
+            self.stop_qa_external_media();
         }
 
         // 2. Step active non-blocking frame-paced Slint gesture (1 step per 20 ms tick).
@@ -1612,6 +1617,10 @@ impl QuackUiDriver {
                 return;
             }
         };
+        let (Some(&start), Some(&end)) = (points.first(), points.last()) else {
+            let _ = reply.send(Err("qa.act requires at least one point".into()));
+            return;
+        };
         let (vw, vh) = crate::quack_qa::logical_viewport(screen.window());
         let duration_ms = args["duration_ms"].as_u64().unwrap_or(240).min(1_200);
         let hold_ms = args["hold_ms"].as_u64().unwrap_or(550).min(3_000);
@@ -1623,8 +1632,6 @@ impl QuackUiDriver {
         if use_evdev {
             let orient = self.controller.runtime.ctx.orientation_snapshot();
             let rotation_deg = orient.rotation_deg as u32;
-            let start = points[0];
-            let end = *points.last().unwrap();
             self.qa.last_touch = Some(crate::quack_qa::TouchMark { start, end });
             self.qa.timeline.push(
                 "qa_act",
@@ -2117,9 +2124,7 @@ impl QuackUiDriver {
         match action {
             "airplay_audio" => {
                 self.ensure_silent_qa_lease(120);
-                if let Some(id) = self.qa.external_media_source.take() {
-                    self.player.stop(id);
-                }
+                self.stop_qa_external_media();
                 let title = args["title"].as_str().unwrap_or("Golden Hour").to_string();
                 let artist = args["artist"].as_str().unwrap_or("Quack Quartet").to_string();
                 let album = args["album"].as_str().unwrap_or("Midnight Counter").to_string();
@@ -2171,9 +2176,7 @@ impl QuackUiDriver {
             }
             "airplay_video" => {
                 self.ensure_silent_qa_lease(120);
-                if let Some(id) = self.qa.external_media_source.take() {
-                    self.player.stop(id);
-                }
+                self.stop_qa_external_media();
                 let open_fullscreen = args["open_fullscreen"].as_bool().unwrap_or(true);
                 let _ = self.core_tx.send(CoreEvent::Music(
                     crate::airplay::MusicEvent::MirrorTransport(Some(crate::airplay::VideoTransport {
@@ -2241,9 +2244,7 @@ impl QuackUiDriver {
                 })));
             }
             "stop" => {
-                if let Some(id) = self.qa.external_media_source.take() {
-                    self.player.stop(id);
-                }
+                self.stop_qa_external_media();
                 self.qa.youtube_frame = None;
                 self.controller.stop_local_music();
                 self.controller.set_airplay_music(None);
@@ -2414,10 +2415,19 @@ pub(super) struct QaDriverState {
     pub(super) last_timeline_page: String,
     pub(super) last_timeline_state: String,
     pub(super) external_media_source: Option<SourceId>,
+    youtube_audio_stop_revision: Option<u64>,
     pub(super) youtube_frame: Option<(slint::Image, u32, u32)>,
 }
 
 impl QuackUiDriver {
+    #[cfg(feature = "qa")]
+    fn stop_qa_external_media(&mut self) {
+        self.qa.youtube_audio_stop_revision = None;
+        if let Some(id) = self.qa.external_media_source.take() {
+            self.player.stop(id);
+        }
+    }
+
     #[cfg(feature = "qa")]
     pub(super) fn seed_qa_youtube(
         &mut self,
@@ -2429,9 +2439,7 @@ impl QuackUiDriver {
         open_fullscreen: bool,
     ) -> quack_agent::youtube::YouTubePlaybackState {
         self.ensure_silent_qa_lease(120);
-        if let Some(id) = self.qa.external_media_source.take() {
-            self.player.stop(id);
-        }
+        self.stop_qa_external_media();
         let mut videos = quack_agent::youtube::FixtureYouTubeProvider::default_videos();
         let active = if start_playing {
             let mut v = videos[1].clone();
@@ -2471,6 +2479,7 @@ impl QuackUiDriver {
                 0.25,
             );
             self.qa.external_media_source = self.player.play_looping_clip(&clip).ok();
+            self.qa.youtube_audio_stop_revision = self.qa.external_media_source.map(|_| self.last_youtube_stop_revision);
         }
 
         let _ = self.controller.runtime.ctx.settings.set_active_app("youtube");

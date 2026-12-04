@@ -129,7 +129,7 @@ where
     let mut refs = HashMap::new();
     let mut seen = HashSet::new();
     let mut warnings = Vec::new();
-    let mut flick_rects: Vec<[f32; 4]> = Vec::new();
+    let mut flick_subtrees: Vec<(usize, [f32; 4])> = Vec::new();
     let mut truncated = false;
     let mut next_ref = 1usize;
 
@@ -137,6 +137,12 @@ where
         if !elem.is_valid() {
             continue;
         }
+        // ElementQuery enumerates descendants in depth-first order. Count before filtering
+        // decorative/offscreen items so the subtree ends before the next fixed sibling.
+        while flick_subtrees.last().is_some_and(|(end, _)| paint_idx >= *end) {
+            flick_subtrees.pop();
+        }
+        let enclosing_flick = flick_subtrees.last().map(|(_, rect)| *rect);
         let opacity = elem.computed_opacity();
         if opacity <= 0.05 {
             continue;
@@ -180,14 +186,15 @@ where
         }
 
         if type_name == "Flickable" {
-            flick_rects.push([pos.x, pos.y, sz.width, sz.height]);
+            let mut descendants = 0;
+            elem.visit_descendants(|_| {
+                descendants += 1;
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+            flick_subtrees.push((paint_idx + 1 + descendants, [pos.x, pos.y, sz.width, sz.height]));
         }
 
-        let in_scroll_list = type_name != "Flickable"
-            && flick_rects.iter().any(|[fx, fy, fw, fh]| {
-                (pos.x >= *fx - 2.0 && pos.x + sz.width <= *fx + *fw + 2.0)
-                    || (pos.y >= *fy - 2.0 && pos.y + sz.height <= *fy + *fh + 2.0)
-            });
+        let in_scroll_list = enclosing_flick.is_some();
 
         let cx = pos.x + sz.width * 0.5;
         let cy = pos.y + sz.height * 0.5;
@@ -255,8 +262,9 @@ where
             "interactive": interactive,
         });
         if let Some(obj) = item.as_object_mut() {
-            if in_scroll_list {
+            if let Some(bounds) = enclosing_flick {
                 obj.insert("in_scroll_list".into(), json!(true));
+                obj.insert("flick_bounds".into(), json!(bounds));
             }
             if !id.is_empty() {
                 obj.insert("id".into(), json!(id));
@@ -710,7 +718,7 @@ struct AuditElem<'a> {
     w: f32,
     h: f32,
     interactive: bool,
-    in_scroll_list: bool,
+    flick_bounds: Option<[f32; 4]>,
     is_text: bool,
     is_image: bool,
     is_qr: bool,
@@ -807,19 +815,6 @@ pub fn audit_layout(
     };
 
     let raw_elements = tree["elements"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let mut flick_rects: Vec<[f32; 4]> = Vec::new();
-    for el in raw_elements {
-        if el["type"].as_str() == Some("Flickable")
-            && el["opacity"].as_f64().unwrap_or(1.0) > 0.05
-            && let Some(b) = el["bounds"].as_array()
-            && b.len() == 4
-            && let (Some(x), Some(y), Some(w), Some(h)) =
-                (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
-        {
-            flick_rects.push([x as f32, y as f32, w as f32, h as f32]);
-        }
-    }
-
     let mut parsed: Vec<AuditElem<'_>> = Vec::with_capacity(raw_elements.len());
     for el in raw_elements {
         if el["opacity"].as_f64().unwrap_or(1.0) <= 0.05 {
@@ -874,13 +869,8 @@ pub fn audit_layout(
                     || id_lower.contains("artwork")
                     || id_lower.contains("album-art")
                     || id_lower.contains("album_art")));
-        let in_scroll_list = el["in_scroll_list"].as_bool() == Some(true)
-            || el["scrollable"].as_bool() == Some(true)
-            || (type_name != "Flickable"
-                && flick_rects.iter().any(|[fx, fy, fw, fh]| {
-                    (x >= *fx - 2.0 && x + w <= *fx + *fw + 2.0)
-                        || (y >= *fy - 2.0 && y + h <= *fy + *fh + 2.0)
-                }));
+        let flick_bounds = el.get("flick_bounds")
+            .and_then(|bounds| serde_json::from_value::<[f32; 4]>(bounds.clone()).ok());
 
         parsed.push(AuditElem {
             ref_id,
@@ -894,7 +884,7 @@ pub fn audit_layout(
             w,
             h,
             interactive,
-            in_scroll_list,
+            flick_bounds,
             is_text,
             is_image,
             is_qr,
@@ -903,40 +893,17 @@ pub fn audit_layout(
     }
 
     // 1. viewport_overflow
-    let in_bounds_flicks: Vec<[f32; 4]> = flick_rects
-        .iter()
-        .copied()
-        .filter(|[fx, fy, fw, fh]| {
-            *fx >= -2.0 && *fy >= -2.0 && *fx + *fw <= vw + 2.0 && *fy + *fh <= vh + 2.0
-        })
-        .collect();
     for el in &parsed {
-        let completely_offscreen =
-            el.x + el.w <= 1.0 || el.x >= vw - 1.0 || el.y + el.h <= 1.0 || el.y >= vh - 1.0;
-        if el.in_scroll_list && completely_offscreen {
-            continue;
-        }
-        // Elements inside an in-bounds Flickable legitimately clip along that scroll axis,
-        // including Slint's internal Flickable viewport box and partially scrolled list rows.
-        let clipped_along_flick_axis = el.type_name != "Flickable"
-            && in_bounds_flicks.iter().any(|[fx, fy, fw, fh]| {
-                let is_h_strip = *fh <= 160.0 && *fw >= *fh * 2.0;
-                let v_scroll_clipped = !is_h_strip
-                    && el.x >= -2.0
-                    && el.x + el.w <= vw + 2.0
-                    && el.x >= *fx - 2.0
-                    && el.x + el.w <= *fx + *fw + 2.0
-                    && el.y + el.h > *fy - 2.0
-                    && el.y < *fy + *fh + 2.0;
-                let h_scroll_clipped = is_h_strip
-                    && el.y >= -2.0
-                    && el.y + el.h <= vh + 2.0
-                    && el.y >= *fy - 2.0
-                    && el.y + el.h <= *fy + *fh + 2.0
-                    && el.x + el.w > *fx - 2.0
-                    && el.x < *fx + *fw + 2.0;
-                v_scroll_clipped || h_scroll_clipped
-            });
+        let clipped_along_flick_axis = el.flick_bounds.is_some_and(|[fx, fy, fw, fh]| {
+            if fx < -2.0 || fy < -2.0 || fx + fw > vw + 2.0 || fy + fh > vh + 2.0 {
+                return false;
+            }
+            if fh <= 160.0 && fw >= fh * 2.0 {
+                el.y >= fy - 2.0 && el.y + el.h <= fy + fh + 2.0
+            } else {
+                el.x >= fx - 2.0 && el.x + el.w <= fx + fw + 2.0
+            }
+        });
         if clipped_along_flick_axis {
             continue;
         }
@@ -3344,6 +3311,7 @@ mod tests {
                     "ref": "@e2",
                     "id": "",
                     "type": "Rectangle",
+                    "flick_bounds": [28.0, 750.0, 744.0, 506.0],
                     "bounds": [28.0, 750.0, 744.0, 1308.0],
                     "opacity": 1.0,
                     "interactive": false
@@ -3352,6 +3320,7 @@ mod tests {
                     "ref": "@e3",
                     "id": "YouTubeUpNextRow::row-touch",
                     "type": "TouchArea",
+                    "flick_bounds": [28.0, 750.0, 744.0, 506.0],
                     "bounds": [28.0, 1230.0, 744.0, 108.0],
                     "opacity": 1.0,
                     "interactive": true
@@ -3361,6 +3330,7 @@ mod tests {
                     "id": "",
                     "type": "Text",
                     "label": "Next clipped row title",
+                    "flick_bounds": [28.0, 750.0, 744.0, 506.0],
                     "bounds": [212.0, 1246.0, 544.0, 48.0],
                     "opacity": 1.0,
                     "interactive": false
@@ -3381,6 +3351,16 @@ mod tests {
             "clipped Flickable rows must not trigger viewport_overflow: {report_flick}"
         );
 
+        // A fixed sibling shares the row's geometry, but has no Flickable ancestor.
+        let mut fixed_tree = flick_tree.clone();
+        let fixed = &mut fixed_tree["elements"][2];
+        fixed.as_object_mut().unwrap().remove("flick_bounds");
+        fixed["id"] = json!("fixed-button");
+        let fixed_report = audit_layout(&fixed_tree, &json!({"page": "youtube"}), None);
+        assert!(fixed_report["findings"].as_array().unwrap().iter().any(|finding|
+            finding["id"] == "fixed-button" && finding["code"] == "viewport_overflow"
+        ), "{fixed_report}");
+
         let flick_x_overflow_tree = json!({
             "viewport": [800, 1280],
             "elements": [
@@ -3397,6 +3377,7 @@ mod tests {
                     "id": "",
                     "type": "Text",
                     "label": "Too wide label",
+                    "flick_bounds": [28.0, 750.0, 744.0, 506.0],
                     "bounds": [700.0, 800.0, 150.0, 48.0],
                     "opacity": 1.0,
                     "interactive": false
