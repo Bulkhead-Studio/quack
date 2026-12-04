@@ -206,6 +206,12 @@ pub struct FixtureYouTubeProvider {
 }
 
 impl FixtureYouTubeProvider {
+    pub fn is_fixture_video_id(id: &str) -> bool {
+        static VIDEOS: std::sync::LazyLock<Vec<YouTubeVideo>> =
+            std::sync::LazyLock::new(FixtureYouTubeProvider::default_videos);
+        VIDEOS.iter().any(|video| video.video_id == id)
+    }
+
     /// Deterministic offline 12-item catalog matching [`DEFAULT_YOUTUBE_BROWSE_LIMIT`].
     pub fn default_videos() -> Vec<YouTubeVideo> {
         vec![
@@ -611,33 +617,36 @@ pub(crate) async fn query_innertube_search(
         .and_then(|u| u.host_str().map(is_loopback_host))
         .unwrap_or(false);
     let url = format!("{clean_base}/youtubei/v1/search?prettyPrint=false");
-    let body = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": YOUTUBE_WEB_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US"
-            }
-        },
-        "query": q
+    let context = serde_json::json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": YOUTUBE_WEB_CLIENT_VERSION,
+            "hl": "en",
+            "gl": "US"
+        }
     });
-    let resp = post_json_with_safe_redirects(
-        client,
-        &url,
-        &body,
-        "Mozilla/5.0",
-        allow_loopback,
-        "youtube innertube search",
-    )
-    .await?;
-    if !resp.status().is_success() {
-        return Err(format!("youtube innertube search HTTP {}", resp.status()));
-    }
-    let val = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube search").await?;
+    let mut body = serde_json::json!({
+        "context": context,
+        "query": q,
+        "params": "EgIQAQ%3D%3D"
+    });
     let mut out = Vec::with_capacity(limit);
     let mut seen = HashSet::new();
-    collect_innertube_videos_depth(&val, limit, 0, &mut seen, &mut out);
+    for page in 0..2 {
+        let resp = post_json_with_safe_redirects(
+            client, &url, &body, "Mozilla/5.0", allow_loopback, "youtube innertube search",
+        ).await?;
+        if !resp.status().is_success() {
+            return Err(format!("youtube innertube search HTTP {}", resp.status()));
+        }
+        let val = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube search").await?;
+        collect_innertube_videos_depth(&val, limit, 0, &mut seen, &mut out);
+        if page == 1 || out.len() >= limit {
+            break;
+        }
+        let Some(token) = search_continuation(&val, 0) else { break };
+        body = serde_json::json!({"context": context, "continuation": token});
+    }
     Ok(out)
 }
 
@@ -951,6 +960,21 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
     })
 }
 
+fn search_continuation(val: &Value, depth: usize) -> Option<&str> {
+    if depth >= MAX_INNERTUBE_JSON_DEPTH {
+        return None;
+    }
+    match val {
+        Value::Object(map) => map.get("continuationItemRenderer")
+            .and_then(|item| item.pointer("/continuationEndpoint/continuationCommand/token"))
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .or_else(|| map.values().find_map(|child| search_continuation(child, depth + 1))),
+        Value::Array(items) => items.iter().find_map(|child| search_continuation(child, depth + 1)),
+        _ => None,
+    }
+}
+
 fn collect_innertube_videos_depth(
     val: &Value,
     limit: usize,
@@ -1128,6 +1152,8 @@ pub struct YouTubePlaybackState {
     pub up_next: Vec<YouTubeVideo>,
     #[serde(default)]
     pub eos_countdown_secs: Option<u8>,
+    #[serde(skip)]
+    pending_seek: Option<(u64, Instant)>,
 }
 
 impl Default for YouTubePlaybackState {
@@ -1145,6 +1171,7 @@ impl Default for YouTubePlaybackState {
             autoplay_next: true,
             up_next: Vec::new(),
             eos_countdown_secs: None,
+            pending_seek: None,
         }
     }
 }
@@ -1216,7 +1243,7 @@ impl YouTubeService {
             history: Mutex::new(Vec::new()),
             recent_ids: Mutex::new(Vec::new()),
             stream_cache: Mutex::new(HashMap::new()),
-            browse_category: Mutex::new("Featured".to_string()),
+            browse_category: Mutex::new("All".to_string()),
             device_link: Mutex::new(DeviceLink {
                 state: YouTubeLinkState::Unlinked,
                 device_code: None,
@@ -1266,6 +1293,16 @@ impl YouTubeService {
         self.last_results.lock().unwrap().clone()
     }
 
+    pub fn browse_snapshot(&self) -> (Vec<YouTubeVideo>, String) {
+        let results = self.last_results.lock().unwrap();
+        (results.clone(), self.browse_category())
+    }
+
+    pub fn needs_default_browse(&self) -> bool {
+        let results = self.last_results.lock().unwrap();
+        results.is_empty() || (results.len() < DEFAULT_YOUTUBE_BROWSE_LIMIT && self.browse_category() == "All")
+    }
+
     pub fn browse_category(&self) -> String {
         self.browse_category.lock().unwrap().clone()
     }
@@ -1296,7 +1333,12 @@ impl YouTubeService {
         if let Some(d) = duration_secs.filter(|d| *d > 0) {
             pb.duration_secs = d;
         }
-        if let Some(pos) = position_secs {
+        if let Some((target, until)) = pb.pending_seek
+            && (Instant::now() >= until || position_secs.is_some_and(|pos| pos.abs_diff(target) <= 2))
+        {
+            pb.pending_seek = None;
+        }
+        if let Some(pos) = position_secs.filter(|_| pb.pending_seek.is_none()) {
             pb.position_secs = if pb.duration_secs > 0 {
                 pos.min(pb.duration_secs)
             } else {
@@ -1315,6 +1357,7 @@ impl YouTubeService {
                     ..YouTubePlaybackState::default()
                 };
             } else if st == YouTubeStatus::Browsing {
+                pb.pending_seek = None;
                 pb.status = YouTubeStatus::Browsing;
                 pb.viewer_url = None;
                 pb.video_id = None;
@@ -1360,6 +1403,11 @@ impl YouTubeService {
 
     pub fn seek_revision(&self) -> u64 {
         self.seek_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn playback_control_snapshot(&self) -> (YouTubePlaybackState, u64, u64) {
+        let pb = self.playback.lock().unwrap();
+        (pb.clone(), self.control_revision(), self.seek_revision())
     }
 
     pub fn playback_state(&self) -> YouTubePlaybackState {
@@ -1566,8 +1614,20 @@ impl YouTubeService {
 
     /// Search videos and cache results for subsequent playback by `video_id`.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
+        self.search_category(query, limit, None).await
+    }
+
+    pub async fn search_category(
+        &self, query: &str, limit: usize, category: Option<&str>,
+    ) -> Result<Vec<YouTubeVideo>, String> {
         let results = self.provider.search(query, limit.clamp(1, 20)).await?;
-        *self.last_results.lock().unwrap() = results.clone();
+        {
+            let mut previous = self.last_results.lock().unwrap();
+            *previous = results.clone();
+            if let Some(category) = category {
+                self.set_browse_category(category);
+            }
+        }
         let mut pb = self.playback.lock().unwrap();
         if pb.status == YouTubeStatus::Idle {
             pb.status = YouTubeStatus::Browsing;
@@ -1726,6 +1786,7 @@ impl YouTubeService {
             autoplay_next,
             up_next,
             eos_countdown_secs: None,
+            pending_seek: None,
         };
         self.launch_revision.fetch_add(1, Ordering::Relaxed);
         if clamped_pos > 0 {
@@ -2212,6 +2273,7 @@ impl YouTubeService {
                 if pb.video_id.is_none() {
                     return Err("no active YouTube video to resume".into());
                 }
+                if normalized == "play" { pb.pending_seek = None; }
                 pb.status = YouTubeStatus::Playing;
                 self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
@@ -2232,6 +2294,7 @@ impl YouTubeService {
                 } else {
                     next_pos
                 };
+                pb.pending_seek = Some((pb.position_secs, Instant::now() + Duration::from_secs(3)));
                 self.seek_revision.fetch_add(1, Ordering::Relaxed);
                 self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
@@ -2252,6 +2315,7 @@ impl YouTubeService {
                 } else {
                     next_pos
                 };
+                pb.pending_seek = Some((pb.position_secs, Instant::now() + Duration::from_secs(3)));
                 self.seek_revision.fetch_add(1, Ordering::Relaxed);
                 self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
@@ -3414,6 +3478,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn innertube_video_filter_and_one_continuation_fill_twelve_unique_cards() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut context = Value::Null;
+            for page in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                if page == 0 {
+                    assert_eq!(body["query"], "birds");
+                    assert_eq!(body["params"], "EgIQAQ%3D%3D");
+                    context = body["context"].clone();
+                } else {
+                    assert_eq!(body, serde_json::json!({"context": context, "continuation": "page2"}));
+                }
+                // The second page repeats one ID and offers another continuation.
+                let range = if page == 0 { 0..7 } else { 6..16 };
+                let mut items: Vec<_> = range.map(|i| serde_json::json!({
+                    "videoRenderer": {
+                        "videoId": format!("vid{i:08}"),
+                        "title": {"simpleText": "Birds"},
+                        "lengthText": {"simpleText": "1:23"}
+                    }
+                })).collect();
+                items.push(serde_json::json!({"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "page2"}}
+                }}));
+                let payload = serde_json::json!({"contents": items}).to_string();
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let provider = HttpYouTubeInnertubeProvider::new(base, None).unwrap();
+        let hits = provider.search("birds", 12).await.unwrap();
+        assert_eq!(hits.len(), 12);
+        server.await.unwrap();
+        assert_eq!(hits.last().unwrap().video_id, "vid00000011");
+    }
+
+    #[tokio::test]
     async fn innertube_provider_parses_search_oembed_and_increments_launch_revision() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -4051,6 +4168,25 @@ mod tests {
             .unwrap();
         assert_eq!(cached, resolved);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn seek_delta_survives_stale_progress_until_target_or_expiry() {
+        let yt = YouTubeService::with_fixture();
+        assert_eq!(yt.browse_category(), "All");
+        let id = Some("qkDuckSng01");
+        yt.play(id, None).await.unwrap();
+        yt.control("seek_delta", Some(10)).unwrap();
+        yt.update_playback_progress(id, Some(1), Some(180), None, None);
+        assert_eq!(yt.playback_state().position_secs, 10);
+        yt.update_playback_progress(id, Some(9), None, None, None);
+        assert_eq!(yt.playback_state().position_secs, 9);
+        yt.update_playback_progress(id, Some(4), None, None, None);
+        assert_eq!(yt.playback_state().position_secs, 4);
+        yt.control("seek", Some(70)).unwrap();
+        yt.playback.lock().unwrap().pending_seek = Some((70, Instant::now()));
+        yt.update_playback_progress(id, Some(5), None, None, None);
+        assert_eq!(yt.playback_state().position_secs, 5);
     }
 
     #[tokio::test]

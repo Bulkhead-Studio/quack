@@ -366,8 +366,38 @@ impl QuackApplianceController {
             let mut pending: Option<TouchCommand> = None;
             let entity_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-            let in_flight_home = Arc::new(AtomicU64::new(0));
+            let in_flight_async = Arc::new(AtomicU64::new(0));
             let in_flight_notify = Arc::new(tokio::sync::Notify::new());
+            // One FIFO worker preserves tap order across catalog calls. Stop/Back can
+            // cancel the current request before committing a newer playback intent.
+            let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                &'static str, Value, tokio::sync::watch::Receiver<()>,
+            )>();
+            let (nav_cancel, _) = tokio::sync::watch::channel(());
+            let youtube_nav_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let nav_lock = Arc::clone(&youtube_nav_lock);
+            let nav_runtime = Arc::clone(&touch_runtime);
+            let nav_dirty = touch_dirty.clone();
+            let nav_count = Arc::clone(&in_flight_async);
+            let nav_notify = Arc::clone(&in_flight_notify);
+            tokio::spawn(async move {
+                while let Some((tool, args, mut cancelled)) = nav_rx.recv().await {
+                    let _guard = nav_lock.lock().await;
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => {}
+                        result = nav_runtime.invoke(CallerPrincipal::TouchUi, tool, args) => {
+                            if !result.ok {
+                                eprintln!("quack: {tool}: {}", result.output);
+                            }
+                            nav_dirty.mark();
+                        }
+                    }
+                    if nav_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        nav_notify.notify_one();
+                    }
+                }
+            });
             loop {
                 let first = match pending.take() {
                     Some(cmd) => cmd,
@@ -378,7 +408,7 @@ impl QuackApplianceController {
                 };
                 let (tool, mut args) = match first {
                     TouchCommand::Fence(reply) => {
-                        while in_flight_home.load(Ordering::Acquire) > 0 {
+                        while in_flight_async.load(Ordering::Acquire) > 0 {
                             in_flight_notify.notified().await;
                         }
                         let _ = reply.send(());
@@ -386,6 +416,24 @@ impl QuackApplianceController {
                     }
                     TouchCommand::Invoke(tool, args) => (tool, args),
                 };
+                if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
+                    in_flight_async.fetch_add(1, Ordering::AcqRel);
+                    if nav_tx.send((tool, args, nav_cancel.subscribe())).is_err() {
+                        in_flight_async.fetch_sub(1, Ordering::AcqRel);
+                        eprintln!("quack: YouTube navigation worker closed");
+                    }
+                    continue;
+                }
+                if tool == "media.stop"
+                    || (tool == "youtube.control"
+                        && matches!(args["action"].as_str(), Some("stop" | "browse" | "next" | "previous")))
+                    || (tool == "app.open" && args["app"].as_str() != Some("youtube"))
+                {
+                    nav_cancel.send_replace(());
+                    // A cancelled tool may be finishing a synchronous state commit.
+                    // Wait only for that commit before applying the superseding tap.
+                    drop(youtube_nav_lock.lock().await);
+                }
                 // Execute Home commands concurrently across distinct entities (while keeping
                 // same-entity taps strictly serialized) so a slow Zigbee/cloud entity never
                 // queues unrelated tile taps past their optimistic window.
@@ -415,7 +463,7 @@ impl QuackApplianceController {
                     let errors = Arc::clone(&touch_home_errors);
                     let err_ver = Arc::clone(&touch_home_error_version);
                     let err_seq = Arc::clone(&touch_home_error_seq);
-                    let in_flight = Arc::clone(&in_flight_home);
+                    let in_flight = Arc::clone(&in_flight_async);
                     let notify = Arc::clone(&in_flight_notify);
                     in_flight.fetch_add(1, Ordering::AcqRel);
                     tokio::spawn(async move {
@@ -450,7 +498,7 @@ impl QuackApplianceController {
                         }
                         dirty.mark();
                         if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            notify.notify_waiters();
+                            notify.notify_one();
                         }
                     });
                     continue;

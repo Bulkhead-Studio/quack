@@ -570,7 +570,7 @@ impl<S: Screen> Ui<S> {
             .filter(|_| self.screen.get_page() != crate::ui::mirror::PAGE)
             .map(|i| crate::ui::mirror::card(l.text("mirror"), l.text("mirror_back"), i));
         let youtube = self.screen.get_youtube_receiver_active().then(|| {
-            let name = self.screen.get_youtube_dial_name();
+            let name = self.screen.youtube_card_detail();
             (
                 "YouTube on TV".to_string(),
                 if name.is_empty() {

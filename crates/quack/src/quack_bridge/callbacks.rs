@@ -91,14 +91,14 @@ impl QuackApplianceController {
             screen.on_app_opened(move |app| {
                 c.invoke_touch("app.open", json!({ "app": app }));
                 if app == "youtube"
-                    && c.runtime.ctx.youtube.last_results().is_empty()
-                    && c.runtime.ctx.youtube.playback_state().status
-                        == quack_agent::youtube::YouTubeStatus::Idle
+                    && c.runtime.ctx.youtube.needs_default_browse()
+                    && matches!(c.runtime.ctx.youtube.playback_state().status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
                 {
                     c.invoke_touch(
                         "youtube.search",
                         json!({
                             "query": "popular family music kids",
+                            "category": "All",
                             "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
                         }),
                     );
@@ -453,7 +453,7 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_youtube_viewer_clicked(move || {
                 c.invoke_touch("app.open", json!({ "app": "youtube" }));
-                if c.runtime.ctx.youtube.last_results().is_empty()
+                if c.runtime.ctx.youtube.needs_default_browse()
                     && matches!(
                         c.runtime.ctx.youtube.playback_state().status,
                         YouTubeStatus::Idle | YouTubeStatus::Browsing
@@ -463,6 +463,7 @@ impl QuackApplianceController {
                         "youtube.search",
                         json!({
                             "query": "popular family music kids",
+                            "category": "All",
                             "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
                         }),
                     );
@@ -534,11 +535,12 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_youtube_back_to_browse(move || {
                 c.invoke_touch("youtube.control", json!({ "action": "browse" }));
-                if c.runtime.ctx.youtube.last_results().is_empty() {
+                if c.runtime.ctx.youtube.needs_default_browse() {
                     c.invoke_touch(
                         "youtube.search",
                         json!({
                             "query": "popular family music kids",
+                            "category": "All",
                             "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
                         }),
                     );
@@ -548,13 +550,12 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_category_changed(move |category| {
-                c.runtime.ctx.youtube.set_browse_category(category.clone());
-                let query = if category == "All" {
-                    "popular family music kids".to_string()
-                } else {
-                    category
-                };
-                c.invoke_touch("youtube.open", json!({ "query": query }));
+                let query = if category == "All" { "popular family music kids" } else { &category };
+                c.invoke_touch("youtube.search", json!({
+                    "query": query,
+                    "category": category,
+                    "limit": quack_agent::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT,
+                }));
             });
         }
         {

@@ -4311,12 +4311,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let query = args.get("query").and_then(Value::as_str);
-                    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-                        let _ = c
-                            .youtube
-                            .search(q, crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT)
-                            .await;
-                    }
+                    let (search_ok, results_count) = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                        match c.youtube.search(q, crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT).await {
+                            Ok(results) => (Some(true), results.len()),
+                            Err(error) => {
+                                tracing::warn!(%error, "YouTube browse search failed");
+                                (Some(false), 0)
+                            }
+                        }
+                    } else {
+                        (None, c.youtube.last_results().len())
+                    };
                     let _ = c.sounds.stop();
                     let _ = c.music.stop_local();
                     let playback = c.youtube.open(query);
@@ -4324,6 +4329,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "playback": playback,
                         "link": c.youtube.link_state(),
+                        "search_ok": search_ok,
+                        "results_count": results_count,
                     }))
                 }
             },
@@ -4355,7 +4362,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_u64)
                         .unwrap_or(crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT as u64)
                         .clamp(1, 20) as usize;
-                    let videos = c.youtube.search(query, limit).await.map_err(tool_err)?;
+                    let category = args.get("category").and_then(Value::as_str);
+                    let videos = c.youtube.search_category(query, limit, category).await.map_err(tool_err)?;
                     Ok(json!({
                         "query": query,
                         "results": videos,
@@ -4370,6 +4378,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "query": { "type": "string", "description": "Search query for YouTube videos." },
+                "category": { "type": "string", "description": "Browse tab associated with these results." },
                 "limit": { "type": "integer", "description": "Maximum number of results (1..20)." }
             },
             "required": ["query"]

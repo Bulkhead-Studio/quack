@@ -3642,6 +3642,17 @@ mod wave2_bridge_tests {
             "stale B decode with old presentation_id must never overwrite A's artwork"
         );
 
+        // A naturally finished mixer source keeps the current presentation visible.
+        driver.sound.phase = SoundPlaybackPhase::Playing {
+            source: audio::SourceId(u64::MAX),
+            in_voice: false,
+        };
+        driver.poll_sound(&prepared.screen, crate::core::Phase::Home, Instant::now());
+        let held = controller.runtime.ctx.sounds.active().unwrap();
+        assert!(matches!(driver.sound.phase, SoundPlaybackPhase::Settled));
+        assert_eq!(held.presentation_id, id_a2);
+        assert!(held.playing && held.audio_stopped);
+
         // 2. clear() resets phase back to Idle cleanly.
         let _ = SoundPresentationState::clear(&mut driver.sound, &driver.player);
         assert!(matches!(driver.sound.phase, SoundPlaybackPhase::Idle));
@@ -3841,6 +3852,89 @@ mod wave2_bridge_tests {
     }
 
     #[test]
+    fn youtube_stop_cancels_pending_touch_play_and_fence_drains() {
+        use quack_agent::youtube::{YouTubeCatalogProvider, YouTubeVideo};
+
+        struct PendingVideo(std::sync::mpsc::Sender<()>);
+        #[async_trait::async_trait]
+        impl YouTubeCatalogProvider for PendingVideo {
+            async fn search(&self, _: &str, _: usize) -> Result<Vec<YouTubeVideo>, String> {
+                Ok(Vec::new())
+            }
+
+            async fn get_video(&self, _: &str) -> Result<Option<YouTubeVideo>, String> {
+                self.0.send(()).unwrap();
+                std::future::pending().await
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("quack-yt-touch-cancel-{}", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let youtube = Arc::new(YouTubeService::new(Arc::new(PendingVideo(started)), None).unwrap());
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.join("runtime"));
+        runtime.youtube_service = Some(Arc::clone(&youtube));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+        youtube.set_viewer_ready(true);
+        controller.invoke_touch("youtube.play", json!({"video_id": "qkDuckSng01"}));
+        waiting.recv_timeout(Duration::from_secs(2)).expect("catalog lookup started");
+        let previous_stop = youtube.stop_revision();
+        controller.invoke_touch("youtube.control", json!({"action": "stop"}));
+        let (fence, drained) = tokio::sync::oneshot::channel();
+        controller.touch_tx.send(TouchCommand::Fence(fence)).ok().unwrap();
+        controller.tokio_rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), drained).await.unwrap().unwrap();
+        });
+        assert!(youtube.stop_revision() > previous_stop);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_thumbnail_updates_preserve_models_and_title_switch_clears_frame() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use slint::Model;
+
+        let screen = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap().screen;
+        let mut first = YouTubeVideoView { id: "qkDuckSng01".into(), ..Default::default() };
+        Screen::set_youtube_browse(&screen, std::slice::from_ref(&first), "All");
+        Screen::set_youtube_up_next(&screen, std::slice::from_ref(&first));
+        let browse = screen.get_youtube_videos();
+        let upcoming = screen.get_youtube_up_next();
+        first.thumb = Image::from_rgba8(slint::SharedPixelBuffer::new(2, 2));
+        let rows = [first.clone(), YouTubeVideoView { id: "qkLullaby02".into(), ..Default::default() }];
+        Screen::set_youtube_browse(&screen, &rows, "All");
+        Screen::set_youtube_up_next(&screen, &rows);
+        assert_eq!(browse, screen.get_youtube_videos());
+        assert_eq!(upcoming, screen.get_youtube_up_next());
+        assert_eq!(browse.row_count(), 2);
+        assert_eq!(upcoming.row_data(0).unwrap().thumb.size().width, 2);
+        Screen::set_youtube_up_next(&screen, &rows[..1]);
+        assert_eq!(upcoming.row_count(), 1);
+
+        for (title, image, width) in [
+            ("A", first.thumb.clone(), 2), ("A", Image::default(), 2), ("B", Image::default(), 0),
+        ] {
+            Screen::set_youtube_playback(&screen, true, image, title, "", "", "", 0.0, false);
+            assert_eq!(screen.get_youtube_frame().size().width, width);
+        }
+    }
+
+    #[test]
+    fn youtube_dispatches_pause_and_seek_in_the_same_tick() {
+        use crate::quack_bridge::media::NativeYouTubeControls;
+        use quack_agent::youtube::YouTubeStatus;
+        let mut controls = NativeYouTubeControls::default();
+        controls.take_changes(YouTubeStatus::Playing, 0, 0);
+        assert_eq!(controls.take_changes(YouTubeStatus::Paused, 2, 1), (Some(YouTubeStatus::Paused), true));
+        assert_eq!(controls.take_changes(YouTubeStatus::Paused, 2, 1), (None, false));
+        assert_eq!(controls.take_changes(YouTubeStatus::Paused, 3, 2), (None, true));
+        assert_eq!(controls.take_changes(YouTubeStatus::Browsing, 5, 3), (Some(YouTubeStatus::Browsing), false));
+    }
+
+    #[test]
     fn youtube_viewer_clicked_opens_youtube_without_pausing_and_back_to_browse_preserves_results() {
         use crate::ui::renderer::{Kind, prepare_fb};
         use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeStatus};
@@ -3898,6 +3992,12 @@ mod wave2_bridge_tests {
         assert_eq!(pb.status, YouTubeStatus::Browsing);
         assert!(pb.video_id.is_none());
         assert_eq!(controller.runtime.ctx.youtube.last_results().len(), 12);
+
+        let launch = controller.runtime.ctx.youtube.launch_revision();
+        prepared.screen.invoke_youtube_category_changed("Nature".into());
+        controller.flush_touch_queue();
+        assert_eq!(controller.runtime.ctx.youtube.browse_category(), "Nature");
+        assert_eq!(controller.runtime.ctx.youtube.launch_revision(), launch);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

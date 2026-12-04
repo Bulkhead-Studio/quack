@@ -178,6 +178,8 @@ typedef struct {
 
     bool current_audio_only;
     bool stop_requested;
+    uint64_t seek_req_id;
+    uint64_t pending_seek_req;
     char *pending_audio_url;
 } PlayerApp;
 
@@ -1007,6 +1009,7 @@ static void *render_thread_main(void *arg) {
 
     mpv_render_context_set_update_callback(app->render_ctx, on_mpv_render_update, app);
 
+    bool frame_retry_needed = false;
     for (;;) {
         pthread_mutex_lock(&app->render_lock);
         while (!app->render_dirty && !app->render_stop) {
@@ -1017,7 +1020,8 @@ static void *render_thread_main(void *arg) {
                 ts.tv_sec += 1;
                 ts.tv_nsec -= 1000000000L;
             }
-            pthread_cond_timedwait(&app->render_cond, &app->render_lock, &ts);
+            int rc = pthread_cond_timedwait(&app->render_cond, &app->render_lock, &ts);
+            if (rc == ETIMEDOUT) break;
         }
         bool stopping = app->render_stop;
         app->render_dirty = false;
@@ -1027,10 +1031,12 @@ static void *render_thread_main(void *arg) {
             break;
         }
 
+        bool had_client = app->client_fd >= 0;
         accept_or_drain_video_client(app);
-
+        /* Returning to a paused video opens a new socket without an mpv callback. */
+        bool new_client = !had_client && app->client_fd >= 0;
         uint64_t flags = mpv_render_context_update(app->render_ctx);
-        if (!(flags & MPV_RENDER_UPDATE_FRAME)) {
+        if (!new_client && !frame_retry_needed && !(flags & MPV_RENDER_UPDATE_FRAME)) {
             continue;
         }
 
@@ -1074,10 +1080,12 @@ static void *render_thread_main(void *arg) {
         accept_or_drain_video_client(app);
         int slot = acquire_oldest_free_slot(app);
         if (slot < 0) {
-            /* All 3 slots held by Mirror; drop frame cleanly without overwriting. */
+            /* No more update callbacks are guaranteed after a paused seek. */
+            frame_retry_needed = true;
             continue;
         }
 
+        frame_retry_needed = false;
         int render_rc = -1;
         if (!app->use_sw) {
             mpv_opengl_fbo fbo = {
@@ -1314,6 +1322,7 @@ static void handle_load_command(PlayerApp *app, const char *json) {
 
     set_audio_flags(app, 0, 0, 1);
     app->stop_requested = false;
+    app->pending_seek_req = 0;
     free(app->pending_audio_url);
     app->pending_audio_url = NULL;
 
@@ -1399,9 +1408,17 @@ static bool handle_line(PlayerApp *app, const char *line) {
             snprintf(sec_buf, sizeof(sec_buf), "%.3f", secs);
             set_audio_flags(app, -1, -1, 1);
             const char *cmd[] = { "seek", sec_buf, "absolute+exact", NULL };
-            (void)mpv_command(app->mpv, cmd);
+            if (++app->seek_req_id == 0) ++app->seek_req_id;
+            app->pending_seek_req = app->seek_req_id;
+            int rc = mpv_command_async(app->mpv, app->pending_seek_req, cmd);
+            if (rc < 0) {
+                app->pending_seek_req = 0;
+                set_audio_flags(app, -1, -1, 0);
+                fprintf(stderr, "seek rejected: %s\n", mpv_error_string(rc));
+            }
         }
     } else if (strcmp(line, "stop") == 0) {
+        app->pending_seek_req = 0;
         app->stop_requested = true;
         set_audio_flags(app, 0, 0, 1);
         free(app->pending_audio_url);
@@ -1410,6 +1427,7 @@ static bool handle_line(PlayerApp *app, const char *line) {
         (void)mpv_command(app->mpv, cmd);
         emit_state(app, "stopped");
     } else if (strcmp(line, "quit") == 0) {
+        app->pending_seek_req = 0;
         app->stop_requested = true;
         set_audio_flags(app, 0, 0, 1);
         return false;
@@ -1424,10 +1442,21 @@ static void process_mpv_events(PlayerApp *app) {
             break;
         }
         switch (ev->event_id) {
+        case MPV_EVENT_COMMAND_REPLY:
+            if (ev->reply_userdata != 0 && ev->reply_userdata == app->pending_seek_req) {
+                app->pending_seek_req = 0;
+                if (ev->error < 0) {
+                    set_audio_flags(app, -1, -1, 0);
+                    fprintf(stderr, "seek rejected: %s\n", mpv_error_string(ev->error));
+                }
+            } else if (ev->reply_userdata == 0 && ev->error < 0) {
+                emit_error(app, mpv_error_string(ev->error));
+            }
+            break;
         case MPV_EVENT_FILE_LOADED:
             if (app->pending_audio_url && *app->pending_audio_url) {
                 const char *acmd[] = { "audio-add", app->pending_audio_url, "select", NULL };
-                int rc = mpv_command(app->mpv, acmd);
+                int rc = mpv_command_async(app->mpv, 0, acmd);
                 if (rc < 0) {
                     emit_error(app, mpv_error_string(rc));
                 }

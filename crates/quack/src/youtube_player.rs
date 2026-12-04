@@ -15,7 +15,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ const YOUTUBE_PCM: StreamFormat = StreamFormat {
     width: 2,
     channels: 2,
 };
+const SEEK_HOLD: Duration = Duration::from_secs(3);
+const PCM_SEEK_FENCE: Duration = Duration::from_millis(100);
 const MAX_AUDIO_QUEUE: Duration = Duration::from_millis(800);
 const STALL_DISCONNECT_AFTER: Duration = Duration::from_secs(6);
 
@@ -152,20 +155,20 @@ pub struct YouTubePlayerStats {
 
 struct ChildProcess {
     child: Child,
-    stdin: ChildStdin,
+    commands: SyncSender<String>,
 }
 
 struct InnerState {
     child: Option<ChildProcess>,
     reaping: Option<std::thread::JoinHandle<()>>,
-    audio_stream: Option<Stream>,
+    audio_stream: Option<Arc<Stream>>,
     active_video_id: Option<String>,
     audio_only: bool,
     paused: bool,
-    ducked: bool,
     stats: YouTubePlayerStats,
     last_audio_drop_log: Option<Instant>,
     seek_hold: Option<(u64, Instant)>,
+    audio_seek_fence_until: Option<Instant>,
 }
 
 struct Inner {
@@ -174,6 +177,8 @@ struct Inner {
     audio: Mutex<Option<Player>>,
     tokio_rt: tokio::runtime::Handle,
     duck: f32,
+    ducked: AtomicBool,
+    gain_stream: Mutex<std::sync::Weak<Stream>>,
     ui_wake: Arc<dyn Fn() + Send + Sync>,
     generation: AtomicU64,
     state: Mutex<InnerState>,
@@ -199,6 +204,8 @@ impl YouTubePlayer {
             audio: Mutex::new(audio),
             tokio_rt,
             duck,
+            ducked: AtomicBool::new(false),
+            gain_stream: Mutex::new(std::sync::Weak::new()),
             ui_wake,
             generation: AtomicU64::new(0),
             state: Mutex::new(InnerState {
@@ -208,10 +215,10 @@ impl YouTubePlayer {
                 active_video_id: None,
                 audio_only: false,
                 paused: false,
-                ducked: false,
                 stats: YouTubePlayerStats::default(),
                 last_audio_drop_log: None,
                 seek_hold: None,
+                audio_seek_fence_until: None,
             }),
         }))
     }
@@ -240,12 +247,10 @@ impl YouTubePlayer {
 
     /// Duck or restore YouTube audio output (e.g., while microphone wake/listening is active).
     pub fn set_duck(&self, on: bool) {
-        let mut st = lock(&self.0.state);
-        if st.ducked != on {
-            st.ducked = on;
-            if let Some(ref stream) = st.audio_stream {
-                stream.set_gain(if on { self.0.duck } else { 1.0 });
-            }
+        if self.0.ducked.swap(on, Ordering::AcqRel) != on
+            && let Some(stream) = lock(&self.0.gain_stream).upgrade()
+        {
+            stream.set_gain(if on { self.0.duck } else { 1.0 });
         }
     }
 
@@ -260,6 +265,7 @@ impl YouTubePlayer {
             st.paused = false;
             st.stats = YouTubePlayerStats::default();
             st.seek_hold = None;
+            st.audio_seek_fence_until = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -319,16 +325,13 @@ impl YouTubePlayer {
     }
 
     fn schedule_reap(&self) {
-        let (prev_child, prev_reaper) = {
-            let mut st = lock(&self.0.state);
-            (st.child.take(), st.reaping.take())
-        };
-        let next_reaper = match prev_child {
-            Some(child) => Some(reap_child_async(prev_reaper, child, self.video_sock())),
-            None => prev_reaper,
-        };
-        if let Some(reaper) = next_reaper {
-            self.attach_reaper(reaper);
+        let mut st = lock(&self.0.state);
+        self.schedule_reap_locked(&mut st);
+    }
+
+    fn schedule_reap_locked(&self, st: &mut InnerState) {
+        if let Some(child) = st.child.take() {
+            st.reaping = Some(reap_child_async(st.reaping.take(), child, self.video_sock()));
         }
     }
 
@@ -380,7 +383,6 @@ impl YouTubePlayer {
             return Ok(());
         }
         self.ensure_child_running(generation, audio_only)?;
-        let cmd = build_load_command_line(streams, start_pos_secs, audio_only);
         let mut st = lock(&self.0.state);
         if self.0.generation.load(Ordering::Acquire) != generation {
             return Ok(());
@@ -388,14 +390,15 @@ impl YouTubePlayer {
         if st.active_video_id.as_deref() != Some(video_id) {
             return Ok(());
         }
-        if let Some(ref mut child) = st.child {
-            child
-                .stdin
-                .write_all(cmd.as_bytes())
-                .and_then(|_| child.stdin.flush())
-                .map_err(|e| format!("write load command to quack-video-player: {e}"))?;
-        } else {
-            return Err("quack-video-player exited unexpectedly".into());
+        let position = st.seek_hold.map_or(start_pos_secs, |(target, _)| target);
+        let mut cmd = build_load_command_line(streams, position, audio_only);
+        if st.paused {
+            cmd.push_str("pause\n");
+        }
+        let child = st.child.as_ref().ok_or("quack-video-player exited unexpectedly")?;
+        if child.commands.try_send(cmd).is_err() {
+            self.schedule_reap_locked(&mut st);
+            return Err("quack-video-player command queue unavailable".into());
         }
         drop(st);
         NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
@@ -407,11 +410,12 @@ impl YouTubePlayer {
         {
             let mut st = lock(&self.0.state);
             st.paused = true;
+            st.seek_hold = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
         }
-        let _ = self.send_command("pause\n");
+        self.send_command("pause\n".into());
     }
 
     pub fn resume(&self) {
@@ -419,18 +423,30 @@ impl YouTubePlayer {
             let mut st = lock(&self.0.state);
             st.paused = false;
         }
-        let _ = self.send_command("resume\n");
+        self.send_command("resume\n".into());
     }
 
     pub fn seek(&self, position_secs: u64) {
+        let armed_at = Instant::now();
         {
             let mut st = lock(&self.0.state);
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
-            st.seek_hold = Some((position_secs, Instant::now() + Duration::from_millis(1500)));
+            st.seek_hold = Some((position_secs, armed_at));
+            st.audio_seek_fence_until = Some(armed_at + PCM_SEEK_FENCE);
         }
-        let _ = self.send_command(&format!("seek {position_secs}\n"));
+        self.send_command(format!("seek {position_secs}\n"));
+        let inner = Arc::downgrade(&self.0);
+        self.0.tokio_rt.spawn(async move {
+            tokio::time::sleep_until((armed_at + SEEK_HOLD).into()).await;
+            if let Some(inner) = inner.upgrade() {
+                let mut st = lock(&inner.state);
+                if st.seek_hold == Some((position_secs, armed_at)) {
+                    st.seek_hold = None;
+                }
+            }
+        });
     }
 
     pub fn stop(&self) {
@@ -440,6 +456,7 @@ impl YouTubePlayer {
             st.active_video_id = None;
             st.paused = false;
             st.seek_hold = None;
+            st.audio_seek_fence_until = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -464,9 +481,7 @@ impl YouTubePlayer {
             (st.child.take(), st.reaping.take())
         };
         if let Some(mut c) = child {
-            let _ = c.stdin.write_all(b"quit\n");
-            let _ = c.stdin.flush();
-            drop(c.stdin);
+            drop(c.commands);
             let _ = c.child.kill();
             let _ = c.child.wait();
         }
@@ -476,21 +491,14 @@ impl YouTubePlayer {
         let _ = fs::remove_file(self.video_sock());
     }
 
-    fn send_command(&self, cmd: &str) -> Result<(), String> {
+    fn send_command(&self, cmd: String) {
         let mut st = lock(&self.0.state);
-        if let Some(ref mut proc_handle) = st.child {
-            if let Err(e) = proc_handle
-                .stdin
-                .write_all(cmd.as_bytes())
-                .and_then(|_| proc_handle.stdin.flush())
-            {
-                let mut dead = st.child.take().unwrap();
-                let _ = dead.child.kill();
-                let _ = dead.child.wait();
-                return Err(format!("send command failed: {e}"));
-            }
+        if let Some(child) = &st.child
+            && child.commands.try_send(cmd).is_err()
+        {
+            log::warn!("quack-video-player command queue unavailable; reaping helper");
+            self.schedule_reap_locked(&mut st);
         }
-        Ok(())
     }
 
     fn ensure_child_running(&self, generation: u64, audio_only: bool) -> Result<(), String> {
@@ -524,7 +532,7 @@ impl YouTubePlayer {
                 .to_string()
         })?;
         let (mut child, audio_rd) = spawn_player_process(&bin, &self.video_sock(), audio_only)?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "missing quack-video-player stdin".to_string())?;
@@ -536,6 +544,30 @@ impl YouTubePlayer {
             .stderr
             .take()
             .ok_or_else(|| "missing quack-video-player stderr".to_string())?;
+
+        let (commands, receiver) = sync_channel::<String>(64);
+        let owner = Arc::downgrade(&self.0);
+        let pid = child.id();
+        if let Err(err) = std::thread::Builder::new().name("yt-player-stdin".into()).spawn(move || {
+            while let Ok(command) = receiver.recv() {
+                if let Err(err) = stdin.write_all(command.as_bytes()) {
+                    log::warn!("quack-video-player command write failed: {err}");
+                    if let Some(inner) = owner.upgrade() {
+                        let player = YouTubePlayer(inner);
+                        let mut st = lock(&player.0.state);
+                        if st.child.as_ref().is_some_and(|c| c.child.id() == pid)
+                            && player.0.generation.load(Ordering::Acquire) == generation
+                        {
+                            player.schedule_reap_locked(&mut st);
+                        }
+                    }
+                    break;
+                }
+            }
+        }) {
+            self.attach_reaper(reap_child_async(None, ChildProcess { child, commands }, self.video_sock()));
+            return Err(format!("start quack-video-player command writer: {err}"));
+        }
 
         let this_out = self.clone();
         let _ = std::thread::Builder::new()
@@ -554,9 +586,9 @@ impl YouTubePlayer {
         let stale = {
             let mut st = lock(&self.0.state);
             if self.0.generation.load(Ordering::Acquire) != generation {
-                Some(ChildProcess { child, stdin })
+                Some(ChildProcess { child, commands })
             } else {
-                st.child = Some(ChildProcess { child, stdin });
+                st.child = Some(ChildProcess { child, commands });
                 None
             }
         };
@@ -670,8 +702,8 @@ impl YouTubePlayer {
                 let (active, report_pos) = {
                     let mut st = lock(&self.0.state);
                     let pos = match st.seek_hold {
-                        Some((target, until)) => {
-                            if position_secs.abs_diff(target) <= 2 || Instant::now() >= until {
+                        Some((target, armed_at)) => {
+                            if position_secs.abs_diff(target) <= 2 || armed_at.elapsed() >= SEEK_HOLD {
                                 st.seek_hold = None;
                                 Some(position_secs)
                             } else {
@@ -891,7 +923,9 @@ impl YouTubePlayer {
             return;
         }
         let mut st = lock(&self.0.state);
-        if st.paused || st.active_video_id.is_none() {
+        if st.paused || st.active_video_id.is_none()
+            || st.audio_seek_fence_until.is_some_and(|until| Instant::now() < until)
+        {
             return;
         }
         if st.audio_stream.is_none() {
@@ -899,10 +933,10 @@ impl YouTubePlayer {
             let Some(player) = player else {
                 return;
             };
-            let stream = player.open_stream(YOUTUBE_PCM);
-            if st.ducked {
-                stream.set_gain(self.0.duck);
-            }
+            let stream = Arc::new(player.open_stream(YOUTUBE_PCM));
+            let mut gain_stream = lock(&self.0.gain_stream);
+            *gain_stream = Arc::downgrade(&stream);
+            stream.set_gain(if self.0.ducked.load(Ordering::Acquire) { self.0.duck } else { 1.0 });
             st.audio_stream = Some(stream);
         }
         let Some(ref stream) = st.audio_stream else {
@@ -1006,9 +1040,8 @@ fn reap_child_async(
         if let Some(prev) = prev_reaper {
             let _ = prev.join();
         }
-        let _ = proc_handle.stdin.write_all(b"quit\n");
-        let _ = proc_handle.stdin.flush();
-        drop(proc_handle.stdin);
+        let _ = proc_handle.commands.try_send("quit\n".into());
+        drop(proc_handle.commands);
         for _ in 0..15 {
             match proc_handle.child.try_wait() {
                 Ok(Some(_)) => break,
@@ -1282,7 +1315,7 @@ mod tests {
         let sock = dir.join("youtube-video.sock");
         fs::write(&sock, b"stale").unwrap();
 
-        let mut child = Command::new("/bin/sh")
+        let child = Command::new("/bin/sh")
             .args(["-c", "trap '' TERM; sleep 30"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1290,10 +1323,10 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let stdin = child.stdin.take().unwrap();
+        let (commands, _rx) = sync_channel(1);
 
         let started = Instant::now();
-        let handle = reap_child_async(None, ChildProcess { child, stdin }, sock.clone());
+        let handle = reap_child_async(None, ChildProcess { child, commands }, sock.clone());
         // Spawn itself returns promptly; the reaper must force-kill after ~150 ms and remove sock.
         assert!(started.elapsed() < Duration::from_millis(100));
         handle.join().unwrap();
@@ -1535,7 +1568,7 @@ mod tests {
             Arc::new(|| {}),
         );
         let gen1 = player.0.generation.load(Ordering::Acquire);
-        let stream = audio.open_stream(YOUTUBE_PCM);
+        let stream = Arc::new(audio.open_stream(YOUTUBE_PCM));
         {
             let mut st = lock(&player.0.state);
             st.active_video_id = Some("qkDuckSng01".into());
@@ -1557,6 +1590,16 @@ mod tests {
             );
         }
 
+        player.on_pcm(&[0; 1024]);
+        assert!(lock(&player.0.state).audio_stream.is_none());
+        {
+            let mut st = lock(&player.0.state);
+            st.audio_seek_fence_until = Some(Instant::now());
+            st.seek_hold = Some((75, Instant::now() - Duration::from_secs(2)));
+        }
+        player.on_pcm(&[0; 1024]);
+        assert!(lock(&player.0.state).audio_stream.is_some());
+
         // A stale pre-seek mpv report (`position_secs=20`) must NOT snap playback back to 20s!
         player.on_event(
             YouTubePlayerEvent::Position {
@@ -1571,6 +1614,8 @@ mod tests {
             "stale pre-seek position report (20s) must be ignored while seeking to 75s"
         );
 
+        assert!(lock(&player.0.state).seek_hold.is_some());
+
         // Once mpv reaches within 2s of target (`position_secs=76`), seek_hold releases cleanly.
         player.on_event(
             YouTubePlayerEvent::Position {
@@ -1581,6 +1626,16 @@ mod tests {
         );
         assert!(lock(&player.0.state).seek_hold.is_none());
         assert_eq!(yt.playback_state().position_secs, 76);
+
+        player.seek(81);
+        player.pause();
+        assert!(lock(&player.0.state).seek_hold.is_none());
+        player.seek(86);
+        tokio::time::timeout(SEEK_HOLD + Duration::from_secs(1), async {
+            while lock(&player.0.state).seek_hold.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("seek hold expires without another mpv report");
 
         let _ = fs::remove_dir_all(&dir);
     }

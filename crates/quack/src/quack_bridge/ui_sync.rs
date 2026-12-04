@@ -224,15 +224,35 @@ impl QuackApplianceController {
                 paused: false,
             });
         }
+        // The Clock card below reads the current playback title.
+        let yt = ctx.youtube.playback_state();
+        let yt_playing = matches!(yt.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
+        let yt_paused = yt.status == YouTubeStatus::Paused;
+        let yt_progress = if yt.duration_secs > 0 {
+            (yt.position_secs as f32 / yt.duration_secs as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        screen.set_youtube_playback(
+            yt_playing,
+            Image::default(),
+            yt.title.as_deref().unwrap_or(""),
+            yt.channel.as_deref().unwrap_or(""),
+            &fmt_mmss(yt.position_secs),
+            &fmt_mmss(yt.duration_secs),
+            yt_progress,
+            yt_paused,
+        );
+
         if screen.get_youtube_receiver_active() {
-            let dial_name = screen.get_youtube_dial_name();
+            let detail = screen.youtube_card_detail();
             cards.push(CardView {
                 kind: "youtube",
                 title: "YouTube on TV".to_string(),
-                text: if dial_name.is_empty() {
+                text: if detail.is_empty() {
                     "Tap to return".to_string()
                 } else {
-                    format!("{dial_name} · Tap to return")
+                    format!("{detail} · Tap to return")
                 },
                 left: String::new(),
                 remaining: 0.0,
@@ -316,26 +336,6 @@ impl QuackApplianceController {
         if !live_driver {
             self.project_home(screen);
         }
-
-        // 7. YouTubeService playback state.
-        let yt = ctx.youtube.playback_state();
-        let yt_playing = matches!(yt.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
-        let yt_paused = yt.status == YouTubeStatus::Paused;
-        let yt_progress = if yt.duration_secs > 0 {
-            (yt.position_secs as f32 / yt.duration_secs as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        screen.set_youtube_playback(
-            yt_playing,
-            Image::default(),
-            yt.title.as_deref().unwrap_or(""),
-            yt.channel.as_deref().unwrap_or(""),
-            &fmt_mmss(yt.position_secs),
-            &fmt_mmss(yt.duration_secs),
-            yt_progress,
-            yt_paused,
-        );
 
         // 8. Active Sounds overlay, independent of the library page.
         let overlay_image = ctx.sounds.active().filter(|s| s.playing).and_then(|active| {

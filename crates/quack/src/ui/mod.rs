@@ -783,6 +783,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_youtube_receiver_active(&self, active: bool);
     fn get_youtube_receiver_active(&self) -> bool;
     fn get_youtube_dial_name(&self) -> String;
+    fn get_youtube_current_title(&self) -> String;
+    fn youtube_card_detail(&self) -> String {
+        let title = self.get_youtube_current_title();
+        if title.is_empty() { self.get_youtube_dial_name() } else { title }
+    }
     fn home_room(&self) -> String;
     fn on_home_room_selected(&self, f: impl Fn() + 'static);
     fn on_home_level_changed(&self, f: impl Fn(String, i32) + 'static);
@@ -1127,9 +1132,9 @@ where
     }
 }
 
-macro_rules! yt_video_rows {
-    ($m:ident, $videos:expr) => {
-        $videos
+macro_rules! set_yt_video_rows {
+    ($m:ident, $screen:expr, $videos:expr, $get:ident, $set:ident) => {{
+        let rows = $videos
             .iter()
             .map(|v| $m::YouTubeVideoRow {
                 id: v.id.as_str().into(),
@@ -1138,8 +1143,23 @@ macro_rules! yt_video_rows {
                 duration: v.duration.as_str().into(),
                 thumb: v.thumb.clone(),
             })
-            .collect::<Vec<$m::YouTubeVideoRow>>()
-    };
+            .collect::<Vec<$m::YouTubeVideoRow>>();
+        let current = $m::CompanionWindow::$get($screen);
+        if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::YouTubeVideoRow>>() {
+            while model.row_count() > rows.len() {
+                model.remove(model.row_count() - 1);
+            }
+            for (i, row) in rows.into_iter().enumerate() {
+                if i == model.row_count() {
+                    model.push(row);
+                } else if model.row_data(i).as_ref() != Some(&row) {
+                    model.set_row_data(i, row);
+                }
+            }
+        } else {
+            $m::CompanionWindow::$set($screen, model!(rows));
+        }
+    }};
 }
 
 macro_rules! impl_screen {
@@ -2685,6 +2705,9 @@ macro_rules! impl_screen {
             fn get_youtube_receiver_active(&self) -> bool {
                 $m::CompanionWindow::get_youtube_receiver_active(self)
             }
+            fn get_youtube_current_title(&self) -> String {
+                $m::CompanionWindow::get_youtube_current_title(self).into()
+            }
             fn get_youtube_dial_name(&self) -> String {
                 $m::CompanionWindow::get_youtube_dial_name(self).into()
             }
@@ -2833,8 +2856,7 @@ macro_rules! impl_screen {
                 videos: &[YouTubeVideoView],
                 category: &str,
             ) {
-                let rows = yt_video_rows!($m, videos);
-                $m::CompanionWindow::set_youtube_videos(self, model!(rows));
+                set_yt_video_rows!($m, self, videos, get_youtube_videos, set_youtube_videos);
                 $m::CompanionWindow::set_youtube_category(self, category.into());
             }
             fn set_youtube_playback(
@@ -2849,7 +2871,8 @@ macro_rules! impl_screen {
                 paused: bool,
             ) {
                 $m::CompanionWindow::set_youtube_playing(self, playing);
-                if !playing || frame.size().width > 0 {
+                let previous_title = $m::CompanionWindow::get_youtube_current_title(self);
+                if !playing || frame.size().width > 0 || previous_title.as_str() != title {
                     $m::CompanionWindow::set_youtube_frame(self, frame);
                 }
                 $m::CompanionWindow::set_youtube_current_title(self, title.into());
@@ -2874,8 +2897,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_youtube_eos_countdown(self, eos_countdown.max(0));
             }
             fn set_youtube_up_next(&self, videos: &[YouTubeVideoView]) {
-                let rows = yt_video_rows!($m, videos);
-                $m::CompanionWindow::set_youtube_up_next(self, model!(rows));
+                set_yt_video_rows!($m, self, videos, get_youtube_up_next, set_youtube_up_next);
             }
             fn on_youtube_video_clicked(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_youtube_video_clicked(self, move |id| f(id.into()))

@@ -45,7 +45,8 @@ impl QuackUiDriver {
             sleep_focus: settings.focus_mode.is_sleep(),
             screen_off: self.is_presence_screen_off(),
             ringing: self.is_presence_ringing(phase),
-            media_playing: self.quack_music_active,
+            media_playing: self.quack_music_active
+                || self.controller.runtime.ctx.youtube.playback_state().status == YouTubeStatus::Playing,
             mic_muted: settings.muted,
             qa_silent,
             pet_only_home,
@@ -137,6 +138,15 @@ impl QuackUiDriver {
                     if self.quack_music_active {
                         self.controller
                             .invoke_touch("music.control", json!({ "action": "toggle" }));
+                    } else {
+                        let action = match self.controller.runtime.ctx.youtube.playback_state().status {
+                            YouTubeStatus::Playing => Some("pause"),
+                            YouTubeStatus::Paused => Some("resume"),
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            self.controller.invoke_touch("youtube.control", json!({ "action": action }));
+                        }
                     }
                 }
                 PresenceAction::SetUltrasonicActive(en) => {
