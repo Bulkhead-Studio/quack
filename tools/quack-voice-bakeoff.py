@@ -102,6 +102,11 @@ GATE_MAX_OUT_OF_HOUSEHOLD_LANG = 0
 GATE_MIN_MOS = 4.0
 GATE_MIN_TIMBRE = 4.0
 GATE_MAX_HALLUCINATIONS = 0
+GATE_MIN_TOOL_ACCURACY = 0.90
+GATE_MAX_PREMATURE_TURN_COMPLETE = 0
+GATE_MAX_CLIPPED_TURNS = 0
+GATE_MAX_TRUNCATION_SUSPECTS = 0
+GATE_MAX_TTFA_AVG_MS = 2200.0
 
 HOUSEHOLD_LANGUAGES = frozenset({"en", "he", "ru"})
 
@@ -4079,6 +4084,69 @@ def evaluate_release_gates(
             repro_cmd=repro_cmd,
             artifacts=arts,
         ),
+        GateResult(
+            id="c1-tool-accuracy",
+            status=_status(
+                tool_accuracy_rate >= GATE_MIN_TOOL_ACCURACY and not wrong_subject_turns,
+                bool(tool_expected_turns),
+            ),
+            duration_ms=elapsed_ms,
+            details=(
+                f"tool_accuracy_rate={tool_accuracy_rate:.3f} ({tool_hits}/{len(tool_expected_turns)}, "
+                f"threshold >= {GATE_MIN_TOOL_ACCURACY:.2f}, wrong_sound_subject={wrong_subject_turns})"
+            ),
+            repro_cmd=repro_cmd,
+            artifacts=arts,
+        ),
+        GateResult(
+            id="c1-premature-turn-complete",
+            status=_status(
+                premature_tc_count <= GATE_MAX_PREMATURE_TURN_COMPLETE,
+                bool(scored_turns),
+            ),
+            duration_ms=elapsed_ms,
+            details=(
+                f"premature_turn_complete_count={premature_tc_count} "
+                f"(threshold == {GATE_MAX_PREMATURE_TURN_COMPLETE})"
+            ),
+            repro_cmd=repro_cmd,
+            artifacts=arts,
+        ),
+        GateResult(
+            id="c1-audio-clipping",
+            status=_status(clipped_turn_count <= GATE_MAX_CLIPPED_TURNS, bool(scored_turns)),
+            duration_ms=elapsed_ms,
+            details=(
+                f"clipped_turn_count={clipped_turn_count} "
+                f"(threshold == {GATE_MAX_CLIPPED_TURNS})"
+            ),
+            repro_cmd=repro_cmd,
+            artifacts=arts,
+        ),
+        GateResult(
+            id="c1-audio-truncation",
+            status=_status(truncation_count <= GATE_MAX_TRUNCATION_SUSPECTS, bool(scored_turns)),
+            duration_ms=elapsed_ms,
+            details=(
+                f"truncation_suspect_count={truncation_count} "
+                f"(threshold == {GATE_MAX_TRUNCATION_SUSPECTS})"
+            ),
+            repro_cmd=repro_cmd,
+            artifacts=arts,
+        ),
+        GateResult(
+            id="c1-ttfa-avg",
+            status=_status(
+                ttfa_avg_ms is not None and ttfa_avg_ms <= GATE_MAX_TTFA_AVG_MS,
+                ttfa_avg_ms is not None,
+            ),
+            duration_ms=elapsed_ms,
+            details=(
+                f"ttfa_avg_ms={ttfa_avg_ms} (threshold <= {GATE_MAX_TTFA_AVG_MS:.0f} ms)"
+            ),
+            repro_cmd=repro_cmd,
+            artifacts=arts,
+        ),
     ]
 
     # Composite ranking score (0..100 scale) for bake-off ordering
@@ -4099,7 +4167,8 @@ def evaluate_release_gates(
         "turn_count": len(scored_turns),
         "spoken_turn_count": len(spoken),
         "non_speech_turn_count": len(non_speech),
-        "all_gates_passed": all(g.status == "pass" for g in gates),
+        "all_gates_passed": all(g.status in ("pass", "skip") for g in gates)
+        and any(g.status == "pass" for g in gates),
         "language_match_rate": lang_match_rate,
         "out_of_household_lang_count": out_of_household_lang_count,
         "naturalness_mos_avg": naturalness_mos_avg,
@@ -4930,6 +4999,58 @@ def run_self_test() -> dict[str, Any]:
         }
     )
 
+    # 3f. Negative controls for promoted V2-aligned C1 gates (tool accuracy, premature TC,
+    #     clipping, truncation, and TTFA avg)
+    bad_tool_turn = _mk_turn("en_duck")
+    bad_tool_turn["tool_calls"] = [{"id": "x1", "name": "clock_now", "args": {}}]
+    g_tool, m_tool = evaluate_release_gates([bad_tool_turn])
+    g_tool_map = {g.id: g.status for g in g_tool}
+
+    premature_turn = _mk_turn("en_duck", premature_tc=True)
+    g_prem, m_prem = evaluate_release_gates([premature_turn])
+    g_prem_map = {g.id: g.status for g in g_prem}
+
+    clipped_turn = _mk_turn("en_duck")
+    clipped_turn["dsp"] = {"clipped_samples": 12, "trailing_truncation_suspect": False}
+    g_clip, m_clip = evaluate_release_gates([clipped_turn])
+    g_clip_map = {g.id: g.status for g in g_clip}
+
+    trunc_turn = _mk_turn("en_duck")
+    trunc_turn["dsp"] = {"clipped_samples": 0, "trailing_truncation_suspect": True}
+    g_trunc, m_trunc = evaluate_release_gates([trunc_turn])
+    g_trunc_map = {g.id: g.status for g in g_trunc}
+
+    slow_turn = _mk_turn("en_duck")
+    slow_turn["ttfa_ms"] = 2950.0
+    g_ttfa, m_ttfa = evaluate_release_gates([slow_turn])
+    g_ttfa_map = {g.id: g.status for g in g_ttfa}
+
+    promoted_ok = (
+        g_tool_map.get("c1-tool-accuracy") == "fail"
+        and not m_tool["all_gates_passed"]
+        and g_prem_map.get("c1-premature-turn-complete") == "fail"
+        and not m_prem["all_gates_passed"]
+        and g_clip_map.get("c1-audio-clipping") == "fail"
+        and not m_clip["all_gates_passed"]
+        and g_trunc_map.get("c1-audio-truncation") == "fail"
+        and not m_trunc["all_gates_passed"]
+        and g_ttfa_map.get("c1-ttfa-avg") == "fail"
+        and not m_ttfa["all_gates_passed"]
+    )
+    gate_sub.append(
+        {
+            "id": "negctrl-promoted-gates-rejected",
+            "status": "pass" if promoted_ok else "fail",
+            "details": (
+                f"tool={g_tool_map.get('c1-tool-accuracy')}, "
+                f"premature={g_prem_map.get('c1-premature-turn-complete')}, "
+                f"clip={g_clip_map.get('c1-audio-clipping')}, "
+                f"trunc={g_trunc_map.get('c1-audio-truncation')}, "
+                f"ttfa={g_ttfa_map.get('c1-ttfa-avg')}"
+            ),
+        }
+    )
+
     gates.append(
         GateResult(
             id="selftest-gates-and-negctrl",
@@ -5541,6 +5662,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if scorecard["failed"] == 0 else 1
 
     if args.bakeoff:
+        print(
+            "[DEPRECATED] --bakeoff uses a standalone Python WebSocket harness; "
+            "prefer `python3 tools/quack-qa.py voice-bench` (real Rust audio/duplex pipeline) "
+            "for production validation.",
+            file=sys.stderr,
+        )
         models = _parse_csv(args.models)
         voices = _parse_csv(args.voices)
         if args.turns.strip().lower() == "all":

@@ -1,0 +1,3611 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+"""Project Quack Unified Option 2.5 + Voice V2 QA CLI (`tools/quack-qa.py`).
+
+Subcommands:
+  run         Execute declarative Markdown Story Contracts against `quack-qa` MCP
+              (0 dB silent `qa.lease`, `qa.record_av`, `qa.audit_layout`, muxed
+              `session.mp4`, optional Blind Cross-Family Multimodal Critic, ledger).
+  voice-bench Build/validate V2 messy multilingual corpus, run real Rust
+              `live_native_duplex_v2_suite` (Gemini) + zero-drift OpenAI Realtime
+              A/B adapter, CAM++ / spectral cross-turn voice consistency gate,
+              and hard V2 release gates.
+  explore     Budgeted autonomous UX/layout exploration over discoverable `qa.*` MCP.
+  harvest     Read-only sanitized anomaly harvester from `voice-traces.jsonl` & journal
+              emitting PII/IP-stripped draft regression story Markdown files.
+  diff        Compare any two local runs from `~/.local/share/quack-qa/runs.jsonl`.
+  triage      Generate a self-contained local `triage.html` with video, layout
+              findings, voice gate pills, and localStorage rubric checkboxes.
+  --self-test Run offline $0 deterministic verification & negative controls.
+
+Strictly 0 dB by default. Python 3.9+ stdlib core; gracefully uses `ffmpeg` and
+`quack-speaker` when installed. Never prints secrets or private data.
+"""
+
+from __future__ import annotations
+
+import argparse
+from array import array
+import asyncio
+import base64
+import concurrent.futures
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import fnmatch
+import glob
+import hashlib
+import html
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shlex
+import shutil
+import socket
+import ssl
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MCP_URL = "http://127.0.0.1:18790/mcp"
+DEFAULT_LEDGER_PATH = Path.home() / ".local" / "share" / "quack-qa" / "runs.jsonl"
+DEFAULT_V2_CORPUS_DIR = Path.home() / ".cache" / "quack-voice-eval" / "v2-corpus"
+DEFAULT_PRIVATE_CORPUS_DIR = Path.home() / ".config" / "quack" / "private-eval-corpus"
+DEFAULT_GEMINI_CRITIC_MODEL = os.environ.get("QUACK_QA_GEMINI_CRITIC_MODEL", "gemini-3.8-flash")
+DEFAULT_OPENAI_VISION_CRITIC_MODEL = os.environ.get("QUACK_QA_OPENAI_VISION_MODEL", "gpt-6-luna")
+DEFAULT_OPENAI_AUDIO_CRITIC_MODEL = os.environ.get("QUACK_QA_OPENAI_AUDIO_MODEL", "gpt-audio-1.5")
+DEFAULT_OPENAI_REALTIME_MODEL = "gpt-realtime-2.1"
+
+GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+OPENAI_REST_BASE = "https://api.openai.com/v1"
+OPENAI_REALTIME_WS_URL = "wss://api.openai.com/v1/realtime"
+
+SAMPLE_RATE_16K = 16000
+SAMPLE_RATE_24K = 24000
+CAMPP_MIN_COSINE = 0.62
+
+# Hard Voice V2 Gate Thresholds
+V2_MIN_TOOL_ACCURACY = 0.90
+V2_MAX_TTFA_P95_MS = 2200.0
+V2_MIN_WAKE_RECALL = 0.95
+
+
+# ---------------------------------------------------------------------------
+# Unified Eval Scorecard Types
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GateResult:
+    id: str
+    status: str  # pass | skip | fail
+    duration_ms: float
+    details: str
+    repro_cmd: str
+    artifacts: list[str] = field(default_factory=list)
+    subchecks: list[dict[str, Any]] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "status": self.status,
+            "duration_ms": round(self.duration_ms, 2),
+            "details": self.details,
+            "repro_cmd": self.repro_cmd,
+            "artifacts": self.artifacts,
+        }
+        if self.subchecks is not None:
+            out["subchecks"] = self.subchecks
+        return out
+
+
+def build_scorecard(
+    mode: str,
+    gates: list[GateResult],
+    total_ms: float,
+    summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    passed = sum(1 for g in gates if g.status == "pass")
+    skipped = sum(1 for g in gates if g.status == "skip")
+    failed = sum(1 for g in gates if g.status == "fail")
+    out: dict[str, Any] = {
+        "schema_version": 1,
+        "suite": "quack-qa",
+        "mode": mode,
+        "passed": passed,
+        "skipped": skipped,
+        "failed": failed,
+        "total_ms": round(total_ms, 2),
+        "gates": [g.to_dict() for g in gates],
+    }
+    if summary is not None:
+        out["summary"] = summary
+    return out
+
+
+def _print_scorecard_human(scorecard: dict[str, Any]) -> None:
+    print(f"\nProject Quack QA v2 ({scorecard.get('mode', '?')})")
+    print("=" * 96)
+    print(f"{'Gate':<34} {'Status':<8} {'Time':>9}  Details")
+    print("-" * 96)
+    for g in scorecard.get("gates", []):
+        print(
+            f"{g['id']:<34} {str(g['status']).upper():<8} "
+            f"{float(g['duration_ms']):>7.1f}ms  {g['details']}"
+        )
+        for sc in g.get("subchecks") or []:
+            if sc.get("status") != "pass":
+                print(
+                    f"  subcheck [{str(sc.get('status', '?')).upper()}] "
+                    f"{sc.get('id')}: {sc.get('details', '')}"
+                )
+    print("=" * 96)
+    print(
+        f"Total ({scorecard.get('total_ms', 0.0):.1f}ms): "
+        f"{scorecard.get('passed', 0)} passed, "
+        f"{scorecard.get('skipped', 0)} skipped, "
+        f"{scorecard.get('failed', 0)} failed"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Silent Secret Loading, Redaction & PII Stripping
+# ---------------------------------------------------------------------------
+
+
+def load_secret(env_names: tuple[str, ...]) -> str:
+    """Silently read an API key from env or 0600 ~/.config/quack/secrets.env."""
+    for name in env_names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    secret_files = [
+        Path.home() / ".config" / "quack" / "secrets.env",
+        Path.home() / ".config" / "quack" / "env",
+    ]
+    for path in secret_files:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[len("export ") :].strip()
+            val = val.strip().strip('"').strip("'").strip()
+            if key in env_names and val:
+                return val
+    return ""
+
+
+def load_gemini_api_key() -> str:
+    return load_secret(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+
+
+def load_openai_api_key() -> str:
+    return load_secret(("OPENAI_API_KEY",))
+
+
+def redact_secret(text: str, *secrets: str) -> str:
+    out = text
+    for sec in secrets:
+        if sec:
+            out = out.replace(sec, "[REDACTED]")
+    out = re.sub(r"([?&]key=)[^&\s\"')>]+", r"\1[REDACTED]", out)
+    out = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[REDACTED]", out)
+    out = re.sub(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b", "[REDACTED]", out)
+    out = re.sub(r"(Bearer\s+)[^\s\"')>]+", r"\1[REDACTED]", out, flags=re.I)
+    return out
+
+
+def strip_pii_and_private(text: str) -> str:
+    """Strictly sanitize traces/journals before writing OSS regression story drafts."""
+    out = redact_secret(text)
+    # Strip RFC 1918 / IPv4 / link-local / IPv6 addresses
+    out = re.sub(r"\b(?:10|127|192\.168|169\.254)\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b", "<redacted-ip>", out)
+    out = re.sub(r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b", "<redacted-ip>", out)
+    out = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<redacted-ip>", out)
+    out = re.sub(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b", "<redacted-ipv6>", out)
+    # Strip MAC addresses and .local hostnames
+    out = re.sub(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b", "<redacted-mac>", out)
+    out = re.sub(r"\b[A-Za-z0-9-]+\.local\b", "<redacted-host>", out)
+    # Strip rtsp credentials
+    out = re.sub(r"rtsp://[^/\s:@]+:[^/\s@]+@[^\s\"']+", "rtsp://<redacted>@camera.example/stream", out)
+    # Strip transcript/utterance/prompt fields if present in raw JSON snippets
+    out = re.sub(
+        r'("(?:transcript|input_transcript|output_transcript|prompt_text|user_text|utterance|voice_heard|voice_answer|host|hostname|user|person)"\s*:\s*)"(?:[^"\\]|\\.)*"',
+        r'\1"<redacted>"',
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\b(?:transcript|utterance|hostname|host)\s*[:=]\s*[^\s,;]+",
+        "<redacted-field>",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib PCM16 WAV & Audio DSP Utilities (0 dB)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_little_endian(arr: array) -> bytes:
+    if sys.byteorder != "little":
+        copy = array("h", arr)
+        copy.byteswap()
+        return copy.tobytes()
+    return arr.tobytes()
+
+
+def read_wav_pcm16(path: Path) -> tuple[int, int, array]:
+    with wave.open(str(path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sr = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+    if sampwidth != 2:
+        raise ValueError(f"Expected 16-bit PCM WAV ({path}), got sampwidth={sampwidth}")
+    samples = array("h")
+    samples.frombytes(raw)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if channels == 2:
+        mono = array("h", ((samples[i] + samples[i + 1]) // 2 for i in range(0, len(samples), 2)))
+        return sr, channels, mono
+    if channels > 2:
+        mono = array("h", (samples[i] for i in range(0, len(samples), channels)))
+        return sr, channels, mono
+    return sr, channels, samples
+
+
+def write_wav_pcm16(path: Path, samples: array | bytes, sample_rate: int = SAMPLE_RATE_16K) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = _ensure_little_endian(samples) if isinstance(samples, array) else bytes(samples)
+    if len(raw) % 2 == 1:
+        raw = raw[:-1]
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(raw)
+    tmp.replace(path)
+
+
+def write_stereo_wav_pcm16(path: Path, left: array, right: array, sample_rate: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = max(len(left), len(right))
+    interleaved = array("h")
+    for i in range(n):
+        interleaved.append(left[i] if i < len(left) else 0)
+        interleaved.append(right[i] if i < len(right) else 0)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(_ensure_little_endian(interleaved))
+    tmp.replace(path)
+
+
+def resample_pcm16_linear(samples: array, src_sr: int, dst_sr: int) -> array:
+    if src_sr <= 0 or dst_sr <= 0:
+        raise ValueError(f"Invalid sample rates: {src_sr} -> {dst_sr}")
+    if src_sr == dst_sr or len(samples) <= 1:
+        return array("h", samples)
+    out_len = max(1, int(round(len(samples) * dst_sr / src_sr)))
+    ratio = src_sr / dst_sr
+    n_in = len(samples)
+    out = array("h")
+    for i in range(out_len):
+        pos = i * ratio
+        idx = int(pos)
+        if idx >= n_in - 1:
+            out.append(samples[-1])
+        else:
+            frac = pos - idx
+            val = int(round(samples[idx] * (1.0 - frac) + samples[idx + 1] * frac))
+            out.append(max(-32768, min(32767, val)))
+    return out
+
+
+def analyze_wav_dsp(path: Path) -> dict[str, Any]:
+    if not path.is_file() or path.stat().st_size <= 44:
+        return {
+            "exists": path.is_file(),
+            "sample_rate_hz": 0,
+            "channels": 0,
+            "duration_ms": 0,
+            "rms_dbfs": -120.0,
+            "peak_dbfs": -120.0,
+            "clipped_samples": 0,
+        }
+    sr, channels, mono = read_wav_pcm16(path)
+    n = len(mono)
+    if n == 0 or sr <= 0:
+        return {
+            "exists": True,
+            "sample_rate_hz": sr,
+            "channels": channels,
+            "duration_ms": 0,
+            "rms_dbfs": -120.0,
+            "peak_dbfs": -120.0,
+            "clipped_samples": 0,
+        }
+    rms = math.sqrt(sum(s * s for s in mono) / n)
+    peak = max(abs(s) for s in mono)
+    clipped = sum(1 for s in mono if s >= 32760 or s <= -32760)
+    return {
+        "exists": True,
+        "sample_rate_hz": sr,
+        "channels": channels,
+        "duration_ms": int(round(n * 1000.0 / sr)),
+        "rms_dbfs": round(20.0 * math.log10(rms / 32768.0), 2) if rms > 0 else -120.0,
+        "peak_dbfs": round(20.0 * math.log10(peak / 32768.0), 2) if peak > 0 else -120.0,
+        "clipped_samples": clipped,
+    }
+
+
+def _synthesize_tone_pcm16(
+    duration_s: float,
+    freqs_hz: list[tuple[float, float]],
+    sr: int = SAMPLE_RATE_16K,
+    amp: float = 0.28,
+    noise_amp: float = 0.0,
+    seed: int = 1,
+) -> array:
+    n = max(1, int(round(duration_s * sr)))
+    rng = random.Random(seed)
+    two_pi = 2.0 * math.pi
+    out = array("h")
+    fi = min(n, int(0.02 * sr))
+    fo = min(n, int(0.03 * sr))
+    for i in range(n):
+        t = i / sr
+        val = sum(w * math.sin(two_pi * f * t) for f, w in freqs_hz)
+        if noise_amp > 0.0:
+            val += noise_amp * (rng.random() * 2.0 - 1.0)
+        env = 1.0
+        if i < fi:
+            env = i / max(1, fi)
+        elif i >= n - fo:
+            env = (n - 1 - i) / max(1, fo)
+        s = int(round(32767.0 * amp * env * val))
+        out.append(max(-32768, min(32767, s)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CAM++ Cross-Turn Voice Consistency + Pure-Python Spectral Fallback
+# ---------------------------------------------------------------------------
+
+
+def locate_quack_speaker_binary() -> Path | None:
+    candidates: list[Path] = []
+    env_bin = os.environ.get("QUACK_SPEAKER_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend(
+        [
+            REPO_ROOT / "tools" / "speaker" / "quack-speaker",
+            Path.home() / ".cache" / "quack-bin" / "quack-speaker",
+            Path("/usr/local/bin/quack-speaker"),
+        ]
+    )
+    on_path = shutil.which("quack-speaker")
+    if on_path:
+        candidates.append(Path(on_path))
+    for cand in candidates:
+        if (
+            cand.is_file()
+            and os.access(cand, os.X_OK)
+            and (cand.parent / "segmentation.onnx").is_file()
+            and (cand.parent / "campplus.onnx").is_file()
+        ):
+            return cand
+    return None
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0
+    return max(-1.0, min(1.0, dot / (na * nb)))
+
+
+def _extract_campplus_embedding(speaker_bin: Path, wav_path: Path) -> list[float] | None:
+    sr, _, mono = read_wav_pcm16(wav_path)
+    if sr != SAMPLE_RATE_16K:
+        mono = resample_pcm16_linear(mono, sr, SAMPLE_RATE_16K)
+    min_samples = int(2.5 * SAMPLE_RATE_16K)
+    max_samples = int(6.0 * SAMPLE_RATE_16K)
+    if not mono:
+        return None
+    while len(mono) < min_samples:
+        mono.extend(mono[: min(len(mono), min_samples - len(mono))])
+    if len(mono) > max_samples:
+        mono = array("h", mono[:max_samples])
+    raw = _ensure_little_endian(mono)
+    try:
+        res = subprocess.run(
+            [str(speaker_bin)],
+            input=raw,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        payload = json.loads(res.stdout.decode("utf-8"))
+        emb = payload.get("embedding")
+        if isinstance(emb, list) and len(emb) == 192:
+            return [float(x) for x in emb]
+    except Exception:
+        return None
+    return None
+
+
+def _hz_to_mel(hz: float) -> float:
+    return 2595.0 * math.log10(1.0 + hz / 700.0)
+
+
+def _mel_to_hz(mel: float) -> float:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def _extract_spectral_mfcc_embedding(wav_path: Path) -> list[float] | None:
+    """Pure-Python deterministic log-mel cepstral (MFCC-like) speaker descriptor fallback."""
+    sr, _, mono = read_wav_pcm16(wav_path)
+    if len(mono) < 160:
+        return None
+    if sr != SAMPLE_RATE_16K:
+        mono = resample_pcm16_linear(mono, sr, SAMPLE_RATE_16K)
+    sr = SAMPLE_RATE_16K
+    # Pre-emphasis
+    floats = [mono[0] / 32768.0]
+    for i in range(1, len(mono)):
+        floats.append((mono[i] - 0.97 * mono[i - 1]) / 32768.0)
+
+    n_fft = 256  # 16 ms @ 16 kHz, fast pure-Python DFT
+    hop = 160
+    hann = [0.5 * (1.0 - math.cos(2.0 * math.pi * n / (n_fft - 1))) for n in range(n_fft)]
+
+    # Build 20 triangular mel filters over 80..7600 Hz
+    n_mels = 20
+    n_bins = n_fft // 2 + 1
+    mel_lo = _hz_to_mel(80.0)
+    mel_hi = _hz_to_mel(7600.0)
+    mel_pts = [mel_lo + (mel_hi - mel_lo) * i / (n_mels + 1) for i in range(n_mels + 2)]
+    bin_pts = [min(n_bins - 1, max(0, int(math.floor((n_fft + 1) * _mel_to_hz(m) / sr)))) for m in mel_pts]
+
+    filterbank: list[list[tuple[int, float]]] = []
+    for m in range(1, n_mels + 1):
+        left, center, right = bin_pts[m - 1], bin_pts[m], bin_pts[m + 1]
+        weights: list[tuple[int, float]] = []
+        if center > left:
+            for k in range(left, center):
+                weights.append((k, (k - left) / (center - left)))
+        if right > center:
+            for k in range(center, right + 1):
+                weights.append((k, (right - k) / (right - center)))
+        if not weights:
+            weights.append((center, 1.0))
+        filterbank.append(weights)
+
+    # Precompute cos/sin tables for DFT bins
+    cos_tbl = [
+        [math.cos(2.0 * math.pi * k * n / n_fft) for n in range(n_fft)]
+        for k in range(n_bins)
+    ]
+    sin_tbl = [
+        [math.sin(2.0 * math.pi * k * n / n_fft) for n in range(n_fft)]
+        for k in range(n_bins)
+    ]
+    n_ceps = 13
+    dct_tbl = [
+        [math.cos(math.pi * c * (m + 0.5) / n_mels) for m in range(n_mels)]
+        for c in range(1, n_ceps + 1)
+    ]
+
+    frames_mfcc: list[list[float]] = []
+    max_frames = 120  # bounded ~1.2 s evenly sampled for fast deterministic evaluation
+    starts = list(range(0, max(1, len(floats) - n_fft + 1), hop))
+    if len(starts) > max_frames:
+        step = len(starts) / max_frames
+        starts = [starts[int(i * step)] for i in range(max_frames)]
+
+    for st in starts:
+        seg = floats[st : st + n_fft]
+        if len(seg) < n_fft:
+            seg = seg + [0.0] * (n_fft - len(seg))
+        energy = sum(x * x for x in seg) / n_fft
+        if energy < 1e-6:
+            continue
+        win = [seg[n] * hann[n] for n in range(n_fft)]
+        power = [0.0] * n_bins
+        for k in range(n_bins):
+            re_v = sum(win[n] * cos_tbl[k][n] for n in range(n_fft))
+            im_v = sum(win[n] * sin_tbl[k][n] for n in range(n_fft))
+            power[k] = re_v * re_v + im_v * im_v
+        log_mel = [
+            math.log(max(1e-10, sum(power[k] * w for k, w in filt)))
+            for filt in filterbank
+        ]
+        ceps = [sum(log_mel[m] * dct_tbl[c][m] for m in range(n_mels)) for c in range(n_ceps)]
+        frames_mfcc.append(ceps)
+
+    if not frames_mfcc:
+        return None
+    means = [statistics.fmean(f[c] for f in frames_mfcc) for c in range(n_ceps)]
+    stds = [
+        math.sqrt(sum((f[c] - means[c]) ** 2 for f in frames_mfcc) / len(frames_mfcc))
+        for c in range(n_ceps)
+    ]
+    vec = means + stds
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-12:
+        return None
+    return [v / norm for v in vec]
+
+
+def compute_voice_consistency(
+    turn_wavs: list[Path],
+    min_cosine_threshold: float = CAMPP_MIN_COSINE,
+) -> dict[str, Any]:
+    """Compute cross-turn assistant voice consistency via CAM++ (or explicit spectral fallback)."""
+    existing = [p for p in turn_wavs if p.is_file() and p.stat().st_size > 44]
+    speaker_bin = locate_quack_speaker_binary()
+
+    embeddings: list[tuple[str, list[float]]] = []
+    tier = "campplus_192d" if speaker_bin is not None else "spectral_fallback"
+
+    if speaker_bin is not None:
+        for p in existing:
+            emb = _extract_campplus_embedding(speaker_bin, p)
+            if emb is not None:
+                embeddings.append((p.name, emb))
+        if len(embeddings) < 2 and len(existing) >= 2:
+            # If quack-speaker rejected short/synthetic clips (e.g. segmentation filter), fall back cleanly.
+            tier = "spectral_fallback"
+            embeddings = []
+
+    if tier == "spectral_fallback":
+        for p in existing:
+            emb = _extract_spectral_mfcc_embedding(p)
+            if emb is not None:
+                embeddings.append((p.name, emb))
+
+    if len(embeddings) < 2:
+        return {
+            "tier": tier,
+            "turn_count": len(embeddings),
+            "pair_count": 0,
+            "min_cosine": None,
+            "mean_cosine": None,
+            "threshold": min_cosine_threshold,
+            "passed": True,
+            "skipped": True,
+            "reason": "fewer than 2 voiced assistant turns",
+        }
+
+    pairs: list[dict[str, Any]] = []
+    sims: list[float] = []
+    for i in range(len(embeddings)):
+        for j in range(i + 1, len(embeddings)):
+            sim = _cosine_similarity(embeddings[i][1], embeddings[j][1])
+            sims.append(sim)
+            pairs.append({"a": embeddings[i][0], "b": embeddings[j][0], "cosine": round(sim, 4)})
+
+    min_cos = min(sims)
+    mean_cos = statistics.fmean(sims)
+    return {
+        "tier": tier,
+        "turn_count": len(embeddings),
+        "pair_count": len(pairs),
+        "min_cosine": round(min_cos, 4),
+        "mean_cosine": round(mean_cos, 4),
+        "threshold": min_cosine_threshold,
+        "passed": min_cos >= min_cosine_threshold,
+        "skipped": False,
+        "worst_pair": min(pairs, key=lambda x: x["cosine"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Declarative Story Contract Parser (qa/stories/**/*.md)
+# ---------------------------------------------------------------------------
+
+
+def _parse_scalar(val: str) -> Any:
+    s = val.strip()
+    if not s:
+        return ""
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "none", "~"):
+        return None
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_scalar(tok) for tok in _split_top_level_csv(inner)]
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError:
+            pass
+    try:
+        if "." in s:
+            return float(s)
+        return int(s)
+    except ValueError:
+        return s
+
+
+def _split_top_level_csv(text: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            cur.append(ch)
+        elif ch in ("[", "{"):
+            depth += 1
+            cur.append(ch)
+        elif ch in ("]", "}"):
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _parse_yaml_subset_lines(lines: list[str]) -> Any:
+    """Minimal deterministic YAML-subset parser (dicts, lists, scalars) with zero PyYAML dep."""
+    cleaned: list[tuple[int, str]] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        cleaned.append((indent, stripped))
+    if not cleaned:
+        return {}
+
+    def _parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
+        if idx >= len(cleaned):
+            return {}, idx
+        indent, text = cleaned[idx]
+        if text.startswith("- "):
+            arr: list[Any] = []
+            while idx < len(cleaned) and cleaned[idx][0] == indent and cleaned[idx][1].startswith("- "):
+                item_text = cleaned[idx][1][2:].strip()
+                idx += 1
+                if not item_text:
+                    sub, idx = _parse_block(idx, indent + 1)
+                    arr.append(sub)
+                elif ":" in item_text and not item_text.startswith("{"):
+                    k, v = item_text.split(":", 1)
+                    obj: dict[str, Any] = {}
+                    v_s = v.strip()
+                    if v_s:
+                        obj[k.strip()] = _parse_scalar(v_s)
+                    elif idx < len(cleaned) and cleaned[idx][0] > indent:
+                        sub, idx = _parse_block(idx, indent + 1)
+                        obj[k.strip()] = sub
+                    else:
+                        obj[k.strip()] = {}
+                    while idx < len(cleaned) and cleaned[idx][0] > indent and not cleaned[idx][1].startswith("- "):
+                        sub_ind, sub_txt = cleaned[idx]
+                        if ":" not in sub_txt:
+                            break
+                        sk, sv = sub_txt.split(":", 1)
+                        idx += 1
+                        sv_s = sv.strip()
+                        if sv_s:
+                            obj[sk.strip()] = _parse_scalar(sv_s)
+                        elif idx < len(cleaned) and cleaned[idx][0] > sub_ind:
+                            sub_val, idx = _parse_block(idx, sub_ind + 1)
+                            obj[sk.strip()] = sub_val
+                        else:
+                            obj[sk.strip()] = {}
+                    arr.append(obj)
+                else:
+                    arr.append(_parse_scalar(item_text))
+            return arr, idx
+
+        mapping: dict[str, Any] = {}
+        while idx < len(cleaned) and cleaned[idx][0] >= min_indent:
+            cur_ind, cur_txt = cleaned[idx]
+            if cur_ind != indent or cur_txt.startswith("- ") or ":" not in cur_txt:
+                break
+            k, v = cur_txt.split(":", 1)
+            idx += 1
+            v_s = v.strip()
+            if v_s:
+                mapping[k.strip()] = _parse_scalar(v_s)
+            elif idx < len(cleaned) and cleaned[idx][0] > cur_ind:
+                sub, idx = _parse_block(idx, cur_ind + 1)
+                mapping[k.strip()] = sub
+            else:
+                mapping[k.strip()] = []
+        return mapping, idx
+
+    parsed, _ = _parse_block(0, cleaned[0][0])
+    return parsed
+
+
+def parse_story_contract(path: Path) -> dict[str, Any]:
+    """Parse a declarative Markdown Story Contract (frontmatter + Steps + Pedantic Critic Rubric)."""
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+
+    # Skip leading HTML SPDX comment lines
+    pos = 0
+    while pos < len(lines) and (not lines[pos].strip() or lines[pos].strip().startswith("<!--")):
+        pos += 1
+
+    if pos >= len(lines) or lines[pos].strip() != "---":
+        raise ValueError(f"{path}: missing YAML frontmatter opening '---'")
+    end_idx = None
+    for i in range(pos + 1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        raise ValueError(f"{path}: unclosed YAML frontmatter '---'")
+
+    meta = _parse_yaml_subset_lines(lines[pos + 1 : end_idx])
+    if not isinstance(meta, dict):
+        raise ValueError(f"{path}: frontmatter must be a mapping")
+    for req in ("id", "title", "version", "orientations", "locales", "modalities"):
+        if req not in meta or meta[req] in ("", None, []):
+            raise ValueError(f"{path}: missing required frontmatter field '{req}'")
+
+    body = "\n".join(lines[end_idx + 1 :])
+
+    # Extract ## Steps fenced code block (JSON or YAML)
+    steps_sec = re.search(r"(?ms)^##\s+Steps\s*\n(.*?)(?=^##\s+|\Z)", body)
+    if not steps_sec:
+        raise ValueError(f"{path}: missing '## Steps' section")
+    code_match = re.search(r"```(json|yaml|yml)?\s*\n(.*?)\n```", steps_sec.group(1), re.DOTALL)
+    if not code_match:
+        raise ValueError(f"{path}: '## Steps' must contain a fenced json or yaml step block")
+    lang_tag = (code_match.group(1) or "").strip().lower()
+    block_text = code_match.group(2).strip()
+    if lang_tag == "json" or block_text.startswith("["):
+        steps = json.loads(block_text)
+    else:
+        steps = _parse_yaml_subset_lines(block_text.splitlines())
+    if not isinstance(steps, list) or not steps:
+        raise ValueError(f"{path}: '## Steps' must parse to a non-empty list of step objects")
+
+    rubric_sec = re.search(r"(?ms)^##\s+Pedantic Critic Rubric\s*\n(.*?)(?=^##\s+|\Z)", body)
+    if not rubric_sec or not rubric_sec.group(1).strip():
+        raise ValueError(f"{path}: missing or empty '## Pedantic Critic Rubric' section")
+
+    return {
+        "path": str(path),
+        "id": str(meta["id"]),
+        "title": str(meta["title"]),
+        "version": meta["version"],
+        "orientations": list(meta["orientations"]) if isinstance(meta["orientations"], list) else [meta["orientations"]],
+        "locales": list(meta["locales"]) if isinstance(meta["locales"], list) else [meta["locales"]],
+        "modalities": list(meta["modalities"]) if isinstance(meta["modalities"], list) else [meta["modalities"]],
+        "tags": list(meta.get("tags") or []),
+        "requires_live_voice": bool(meta.get("requires_live_voice", False)),
+        "steps": steps,
+        "rubric": rubric_sec.group(1).strip(),
+    }
+
+
+def resolve_story_paths(story_arg: str) -> list[Path]:
+    stories_root = REPO_ROOT / "qa" / "stories"
+    if story_arg.strip().lower() == "all":
+        return sorted(p for p in stories_root.rglob("*.md") if p.is_file())
+    direct = Path(story_arg)
+    if direct.is_file():
+        return [direct.resolve()]
+    rel_repo = REPO_ROOT / story_arg
+    if rel_repo.is_file():
+        return [rel_repo.resolve()]
+    matches: list[Path] = []
+    for p in sorted(stories_root.rglob("*.md")):
+        rel = p.relative_to(stories_root).as_posix()
+        if fnmatch.fnmatch(p.name, story_arg) or fnmatch.fnmatch(rel, story_arg) or story_arg in rel:
+            matches.append(p)
+    if not matches:
+        # Also allow glob relative to repo root
+        matches = sorted(Path(m) for m in glob.glob(str(REPO_ROOT / story_arg), recursive=True) if Path(m).is_file())
+    return matches
+
+
+# ---------------------------------------------------------------------------
+# MCP HTTP JSON-RPC Client (Loopback)
+# ---------------------------------------------------------------------------
+
+
+class McpClient:
+    def __init__(self, url: str = DEFAULT_MCP_URL) -> None:
+        self.url = url
+        self._id = 0
+        self._tools_cache: dict[str, dict[str, Any]] | None = None
+
+    def _rpc(self, method: str, params: dict[str, Any] | None = None, timeout: float = 20.0) -> dict[str, Any]:
+        self._id += 1
+        body: dict[str, Any] = {"jsonrpc": "2.0", "id": self._id, "method": method}
+        if params is not None:
+            body["params"] = params
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+        if "error" in parsed:
+            raise RuntimeError(f"MCP {method} RPC error: {parsed['error']}")
+        return parsed.get("result") or {}
+
+    def list_tools(self, refresh: bool = False) -> dict[str, dict[str, Any]]:
+        if self._tools_cache is None or refresh:
+            res = self._rpc("tools/list", {})
+            tools = res.get("tools") or []
+            self._tools_cache = {str(t["name"]): t for t in tools if isinstance(t, dict) and t.get("name")}
+        return self._tools_cache
+
+    def has_tool(self, name: str) -> bool:
+        return name in self.list_tools()
+
+    def call(self, name: str, timeout: float = 25.0, **arguments: Any) -> dict[str, Any]:
+        res = self._rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+        structured = res.get("structuredContent")
+        if structured is None and res.get("content"):
+            try:
+                structured = json.loads(res["content"][0]["text"])
+            except Exception:
+                structured = {"raw": res["content"][0].get("text")}
+        if res.get("isError"):
+            raise RuntimeError(f"{name} failed: {structured}")
+        return structured if isinstance(structured, dict) else {"value": structured}
+
+
+# ---------------------------------------------------------------------------
+# A/V Muxing, Contact Sheet & Tier-1 Deterministic Gates
+# ---------------------------------------------------------------------------
+
+
+def mux_session_av(
+    frames_dir: Path,
+    audio_tap_wav: Path | None,
+    out_mp4: Path,
+    out_duplex_wav: Path | None = None,
+    stimulus_wavs: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Mux frames + frames_manifest.json + audio_tap.wav into session.mp4 & session_duplex.wav."""
+    ffmpeg = shutil.which("ffmpeg")
+    frames = sorted(frames_dir.glob("frame_*.png")) if frames_dir.is_dir() else []
+    manifest_path = frames_dir / "frames_manifest.json"
+    if not manifest_path.is_file() and (frames_dir / "manifest.json").is_file():
+        manifest_path = frames_dir / "manifest.json"
+
+    # Build session_duplex.wav cleanly (L=stimulus if available, R=appliance audio_tap)
+    final_audio: Path | None = None
+    if out_duplex_wav is not None and audio_tap_wav and audio_tap_wav.is_file() and audio_tap_wav.stat().st_size > 44:
+        sr_a, _, right = read_wav_pcm16(audio_tap_wav)
+        if stimulus_wavs:
+            left = array("h")
+            for sw in stimulus_wavs:
+                if sw.is_file() and sw.stat().st_size > 44:
+                    sr_s, _, s_arr = read_wav_pcm16(sw)
+                    if sr_s != sr_a:
+                        s_arr = resample_pcm16_linear(s_arr, sr_s, sr_a)
+                    left.extend(s_arr)
+            if left:
+                write_stereo_wav_pcm16(out_duplex_wav, left, right, sr_a)
+            else:
+                shutil.copyfile(audio_tap_wav, out_duplex_wav)
+        else:
+            shutil.copyfile(audio_tap_wav, out_duplex_wav)
+        final_audio = out_duplex_wav
+
+    if not ffmpeg or not frames:
+        return {
+            "mp4_created": False,
+            "frames": len(frames),
+            "reason": "no frames" if not frames else "ffmpeg not installed",
+            "duplex_wav": str(final_audio) if final_audio else None,
+        }
+
+    concat_txt = frames_dir / "ffmpeg_concat.txt"
+    durations: list[float] = []
+    if manifest_path.is_file():
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            entries = mdata.get("frames") if isinstance(mdata, dict) else mdata
+            if isinstance(entries, list) and len(entries) == len(frames):
+                for idx, entry in enumerate(entries):
+                    if isinstance(entry, dict) and entry.get("duration_ms"):
+                        durations.append(max(0.02, float(entry["duration_ms"]) / 1000.0))
+                    elif isinstance(entry, dict) and entry.get("elapsed_ms") is not None and idx + 1 < len(entries):
+                        dt = float(entries[idx + 1].get("elapsed_ms", 0)) - float(entry["elapsed_ms"])
+                        durations.append(max(0.02, dt / 1000.0))
+                    else:
+                        durations.append(0.1)
+        except Exception:
+            durations = []
+    if len(durations) != len(frames):
+        durations = [0.1] * len(frames)
+
+    lines: list[str] = []
+    for fpath, dur in zip(frames, durations):
+        lines.append(f"file '{fpath.resolve()}'")
+        lines.append(f"duration {dur:.4f}")
+    lines.append(f"file '{frames[-1].resolve()}'")
+    concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-v",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_txt),
+    ]
+    if final_audio and final_audio.is_file():
+        cmd.extend(["-i", str(final_audio), "-c:a", "aac", "-b:a", "128k", "-shortest"])
+    cmd.extend(
+        [
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
+    )
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return {
+        "mp4_created": res.returncode == 0 and out_mp4.is_file(),
+        "frames": len(frames),
+        "ffmpeg_rc": res.returncode,
+        "ffmpeg_err": res.stderr.strip()[:200] if res.returncode != 0 else "",
+        "duplex_wav": str(final_audio) if final_audio else None,
+    }
+
+
+def build_contact_sheet(frames_dir: Path, out_png: Path, max_thumbs: int = 16) -> bool:
+    ffmpeg = shutil.which("ffmpeg")
+    frames = sorted(frames_dir.glob("frame_*.png")) if frames_dir.is_dir() else []
+    if not ffmpeg or not frames:
+        return False
+    step = max(1, len(frames) // max_thumbs)
+    picked = frames[::step][:max_thumbs]
+    cols = min(4, len(picked))
+    rows = max(1, math.ceil(len(picked) / cols))
+    list_file = frames_dir / "contact_concat.txt"
+    list_file.write_text(
+        "\n".join(f"file '{p.resolve()}'" for p in picked) + "\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_file),
+            "-vf",
+            f"scale=320:-1,tile={cols}x{rows}:padding=6:color=#101116",
+            "-frames:v",
+            "1",
+            str(out_png),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    return res.returncode == 0 and out_png.is_file()
+
+
+def fallback_layout_audit_from_ui_tree(client: McpClient, screenshot_stats: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Synthesize a deterministic Tier-1 layout audit when `qa.audit_layout` is unavailable."""
+    tree = client.call("qa.ui_tree")
+    warnings = list(tree.get("warnings") or [])
+    findings: list[dict[str, Any]] = []
+    for w in warnings:
+        findings.append({"severity": "major", "category": "clipped_element", "detail": str(w)})
+    if screenshot_stats and float(screenshot_stats.get("non_black_ratio", 1.0)) < 0.002:
+        findings.append(
+            {
+                "severity": "blocker",
+                "category": "blank_screen",
+                "detail": f"non_black_ratio={screenshot_stats.get('non_black_ratio')}",
+            }
+        )
+    blockers = sum(1 for f in findings if f["severity"] == "blocker")
+    majors = sum(1 for f in findings if f["severity"] == "major")
+    polish = sum(1 for f in findings if f["severity"] == "polish")
+    return {
+        "source": "qa.ui_tree_fallback",
+        "viewport": tree.get("viewport"),
+        "element_count": tree.get("count", 0),
+        "summary": {"blockers": blockers, "majors": majors, "polish": polish},
+        "findings": findings,
+    }
+
+
+def evaluate_tier1_story_gates(
+    layout_audits: list[dict[str, Any]],
+    step_errors: list[str],
+    duplex_signals: dict[str, Any],
+    negative_control: bool = False,
+) -> tuple[bool, list[str]]:
+    """Enforce Tier-1 deterministic gates; `--negative-control` injects broken layout + assertion."""
+    reasons: list[str] = []
+    audits = list(layout_audits)
+    errors = list(step_errors)
+
+    if negative_control:
+        audits.append(
+            {
+                "source": "negative_control_injected",
+                "summary": {"blockers": 1, "majors": 1, "polish": 0},
+                "findings": [
+                    {
+                        "severity": "blocker",
+                        "category": "negative_control_overlap",
+                        "detail": "Injected overlapping control collision for Tier-1 oracle falsification",
+                    }
+                ],
+            }
+        )
+        errors.append("negative_control: injected deliberate broken assertion")
+
+    total_blockers = sum(int((a.get("summary") or {}).get("blockers", 0)) for a in audits)
+    total_majors = sum(int((a.get("summary") or {}).get("majors", 0)) for a in audits)
+    if total_blockers > 0:
+        reasons.append(f"layout_audit blockers={total_blockers} (expected 0)")
+    if total_majors > 0:
+        reasons.append(f"layout_audit majors={total_majors} (expected 0)")
+    if errors:
+        reasons.append(f"{len(errors)} step assertion error(s): {errors[0]}")
+    if duplex_signals.get("silent_lease_active") is False:
+        reasons.append("0 dB silent qa.lease was not active")
+    if int(duplex_signals.get("clipped_samples", 0)) >= 10:
+        reasons.append(f"audio_tap clipped_samples={duplex_signals['clipped_samples']}")
+
+    return len(reasons) == 0, reasons
+
+
+# ---------------------------------------------------------------------------
+# Blind Cross-Family Multimodal Critic (`gemini`, `openai`)
+# ---------------------------------------------------------------------------
+
+
+CRITIC_JSON_SCHEMA_GEMINI: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "pass": {"type": "BOOLEAN"},
+        "severity_counts": {
+            "type": "OBJECT",
+            "properties": {
+                "blocker": {"type": "INTEGER"},
+                "major": {"type": "INTEGER"},
+                "polish": {"type": "INTEGER"},
+            },
+            "required": ["blocker", "major", "polish"],
+        },
+        "defects": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "severity": {"type": "STRING", "enum": ["blocker", "major", "polish"]},
+                    "timestamp_s": {"type": "NUMBER"},
+                    "modality": {"type": "STRING", "enum": ["visual", "audio", "voice", "layout", "interaction"]},
+                    "category": {"type": "STRING"},
+                    "evidence": {"type": "STRING"},
+                    "expected": {"type": "STRING"},
+                },
+                "required": ["severity", "timestamp_s", "modality", "category", "evidence", "expected"],
+            },
+        },
+        "voice_flow_notes": {"type": "STRING"},
+    },
+    "required": ["pass", "severity_counts", "defects", "voice_flow_notes"],
+}
+
+
+def _load_design_ethos_anchors() -> str:
+    snippets: list[str] = []
+    for fname in ("DESIGN.md", "ETHOS.md"):
+        fpath = REPO_ROOT / fname
+        if fpath.is_file():
+            lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()[:65]
+            snippets.append(f"### {fname}\n" + "\n".join(lines))
+    return "\n\n".join(snippets)
+
+
+def _build_blind_critic_prompt(story: dict[str, Any], timeline_text: str) -> str:
+    return (
+        "You are a pedantic, independent multimodal QA critic for Project Quack (a Quiet Hardware "
+        "smart countertop display). You have NEVER seen the implementation diff or developer claims. "
+        "Judge strictly from the rendered video/frames, audio, timeline, and rubric below.\n\n"
+        f"## Story: {story['id']} — {story['title']}\n"
+        f"Orientations: {story['orientations']} | Locales: {story['locales']} | Modalities: {story['modalities']}\n\n"
+        f"## Pedantic Critic Rubric\n{story['rubric']}\n\n"
+        f"## Design & Ethos Anchors\n{_load_design_ethos_anchors()}\n\n"
+        f"## Execution Timeline\n{timeline_text[:6000]}\n\n"
+        "Return strict JSON matching the schema: "
+        "`pass` (false if ANY blocker or major defect exists), "
+        "`severity_counts` ({blocker, major, polish}), "
+        "`defects` ([{severity, timestamp_s, modality, category, evidence, expected}]), "
+        "`voice_flow_notes`."
+    )
+
+
+def _normalize_critic_payload(raw: dict[str, Any], provider: str, model: str) -> dict[str, Any]:
+    defects = list(raw.get("defects") or [])
+    counts = dict(raw.get("severity_counts") or {})
+    blocker = int(counts.get("blocker", sum(1 for d in defects if d.get("severity") == "blocker")))
+    major = int(counts.get("major", sum(1 for d in defects if d.get("severity") == "major")))
+    polish = int(counts.get("polish", sum(1 for d in defects if d.get("severity") == "polish")))
+    passed = bool(raw.get("pass", True)) and blocker == 0 and major == 0
+    return {
+        "provider": provider,
+        "model": model,
+        "pass": passed,
+        "severity_counts": {"blocker": blocker, "major": major, "polish": polish},
+        "defects": defects,
+        "voice_flow_notes": str(raw.get("voice_flow_notes") or ""),
+    }
+
+
+def aggregate_critic_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Cross-family aggregator: ANY blocker or major from any critic fails the gate."""
+    total_blocker = 0
+    total_major = 0
+    total_polish = 0
+    all_defects: list[dict[str, Any]] = []
+    notes: list[str] = []
+    any_failed = False
+
+    for res in results:
+        sc = res.get("severity_counts") or {}
+        b = int(sc.get("blocker", 0))
+        m = int(sc.get("major", 0))
+        p = int(sc.get("polish", 0))
+        total_blocker += b
+        total_major += m
+        total_polish += p
+        if b > 0 or m > 0 or res.get("pass") is False:
+            any_failed = True
+        prov = res.get("provider", "unknown")
+        for d in res.get("defects") or []:
+            d_copy = dict(d)
+            d_copy["critic_provider"] = prov
+            all_defects.append(d_copy)
+        if res.get("voice_flow_notes"):
+            notes.append(f"[{prov}] {res['voice_flow_notes']}")
+
+    return {
+        "pass": (not any_failed) and total_blocker == 0 and total_major == 0,
+        "severity_counts": {"blocker": total_blocker, "major": total_major, "polish": total_polish},
+        "defects": all_defects,
+        "critics": results,
+        "voice_flow_notes": " | ".join(notes),
+    }
+
+
+def _call_gemini_critic(
+    api_key: str,
+    prompt: str,
+    mp4_path: Path | None,
+    contact_sheet_path: Path | None,
+    duplex_wav_path: Path | None,
+) -> dict[str, Any]:
+    model_id = DEFAULT_GEMINI_CRITIC_MODEL.removeprefix("models/")
+    parts: list[dict[str, Any]] = []
+    if mp4_path and mp4_path.is_file() and mp4_path.stat().st_size <= 15 * 1024 * 1024:
+        parts.append(
+            {
+                "inlineData": {
+                    "mimeType": "video/mp4",
+                    "data": base64.b64encode(mp4_path.read_bytes()).decode("ascii"),
+                }
+            }
+        )
+    else:
+        if contact_sheet_path and contact_sheet_path.is_file():
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": base64.b64encode(contact_sheet_path.read_bytes()).decode("ascii"),
+                    }
+                }
+            )
+        if duplex_wav_path and duplex_wav_path.is_file() and duplex_wav_path.stat().st_size > 44:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "audio/wav",
+                        "data": base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii"),
+                    }
+                }
+            )
+    parts.append({"text": prompt})
+    url = f"{GEMINI_REST_BASE}/{model_id}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "responseSchema": CRITIC_JSON_SCHEMA_GEMINI,
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    cand = (raw.get("candidates") or [{}])[0]
+    text = "".join(str(p.get("text") or "") for p in (cand.get("content") or {}).get("parts", []))
+    return _normalize_critic_payload(json.loads(text), "gemini", model_id)
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    raw = text.strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start >= 0 and end > start:
+        parsed = json.loads(raw[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("critic response did not contain a valid JSON object")
+
+
+def _openai_chat_json(api_key: str, model: str, content_parts: list[dict[str, Any]]) -> dict[str, Any]:
+    has_audio = any(isinstance(p, dict) and p.get("type") == "input_audio" for p in content_parts)
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": content_parts}],
+    }
+    if not (model.startswith(("gpt-5", "gpt-6")) or has_audio):
+        payload["temperature"] = 0.0
+    if not has_audio:
+        payload["response_format"] = {"type": "json_object"}
+    req = urllib.request.Request(
+        f"{OPENAI_REST_BASE}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    msg = ((raw.get("choices") or [{}])[0].get("message") or {}).get("content", "{}")
+    if isinstance(msg, list):
+        msg = "".join(str(part.get("text") or "") for part in msg if isinstance(part, dict))
+    return _extract_json_object(str(msg))
+
+
+def _call_openai_critic(
+    api_key: str,
+    prompt: str,
+    contact_sheet_path: Path | None,
+    duplex_wav_path: Path | None,
+) -> dict[str, Any]:
+    sub_results: list[dict[str, Any]] = []
+    json_hint = (
+        '\nRespond ONLY with JSON matching: {"pass": bool, "severity_counts": '
+        '{"blocker": int, "major": int, "polish": int}, "defects": [{"severity": '
+        '"blocker|major|polish", "timestamp_s": number, "modality": '
+        '"visual|audio|voice|layout|interaction", "category": str, "evidence": str, '
+        '"expected": str}], "voice_flow_notes": str}'
+    )
+    if contact_sheet_path and contact_sheet_path.is_file():
+        b64_img = base64.b64encode(contact_sheet_path.read_bytes()).decode("ascii")
+        vis = _openai_chat_json(
+            api_key,
+            DEFAULT_OPENAI_VISION_CRITIC_MODEL,
+            [
+                {"type": "text", "text": prompt + json_hint},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}},
+            ],
+        )
+        sub_results.append(_normalize_critic_payload(vis, "openai-vision", DEFAULT_OPENAI_VISION_CRITIC_MODEL))
+
+    if duplex_wav_path and duplex_wav_path.is_file() and duplex_wav_path.stat().st_size > 44:
+        dsp = analyze_wav_dsp(duplex_wav_path)
+        if dsp["rms_dbfs"] > -85.0:
+            b64_wav = base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii")
+            aud = _openai_chat_json(
+                api_key,
+                DEFAULT_OPENAI_AUDIO_CRITIC_MODEL,
+                [
+                    {"type": "text", "text": prompt + json_hint},
+                    {"type": "input_audio", "input_audio": {"data": b64_wav, "format": "wav"}},
+                ],
+            )
+            sub_results.append(_normalize_critic_payload(aud, "openai-audio", DEFAULT_OPENAI_AUDIO_CRITIC_MODEL))
+
+    if not sub_results:
+        txt = _openai_chat_json(
+            api_key,
+            DEFAULT_OPENAI_VISION_CRITIC_MODEL,
+            [{"type": "text", "text": prompt + json_hint}],
+        )
+        sub_results.append(_normalize_critic_payload(txt, "openai", DEFAULT_OPENAI_VISION_CRITIC_MODEL))
+
+    merged = aggregate_critic_results(sub_results)
+    merged["provider"] = "openai"
+    merged["model"] = "+".join(r["model"] for r in sub_results)
+    return merged
+
+
+def run_blind_critic(
+    story: dict[str, Any],
+    out_dir: Path,
+    providers: list[str],
+) -> dict[str, Any]:
+    timeline_path = out_dir / "timeline.jsonl"
+    timeline_text = timeline_path.read_text(encoding="utf-8", errors="ignore") if timeline_path.is_file() else ""
+    prompt = _build_blind_critic_prompt(story, timeline_text)
+    mp4_path = out_dir / "session.mp4"
+    contact_path = out_dir / "contact_sheet.png"
+    wav_path = out_dir / "session_duplex.wav"
+
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for prov in providers:
+        p = prov.strip().lower()
+        if not p:
+            continue
+        if p == "gemini":
+            key = load_gemini_api_key()
+            if not key:
+                errors.append("GEMINI_API_KEY not found for gemini critic")
+                continue
+            try:
+                results.append(_call_gemini_critic(key, prompt, mp4_path, contact_path, wav_path))
+            except Exception as exc:
+                errors.append(f"gemini critic error: {redact_secret(str(exc), key)}")
+        elif p == "openai":
+            key = load_openai_api_key()
+            if not key:
+                errors.append("OPENAI_API_KEY not found for openai critic")
+                continue
+            try:
+                results.append(_call_openai_critic(key, prompt, contact_path, wav_path))
+            except Exception as exc:
+                errors.append(f"openai critic error: {redact_secret(str(exc), key)}")
+        else:
+            errors.append(f"unknown critic provider '{p}'")
+
+    if errors and not results:
+        return {
+            "pass": False,
+            "severity_counts": {"blocker": 1, "major": 0, "polish": 0},
+            "defects": [
+                {
+                    "severity": "blocker",
+                    "timestamp_s": 0.0,
+                    "modality": "voice",
+                    "category": "critic_unavailable",
+                    "evidence": "; ".join(errors),
+                    "expected": "configured cross-family multimodal critic",
+                }
+            ],
+            "critics": [],
+            "errors": errors,
+            "voice_flow_notes": "; ".join(errors),
+        }
+
+    agg = aggregate_critic_results(results)
+    if errors:
+        agg["warnings"] = errors
+    return agg
+
+
+# ---------------------------------------------------------------------------
+# Story Execution Engine (`run`)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_dotted(obj: Any, path: str) -> Any:
+    cur = obj
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _check_expect(expect: dict[str, Any] | None, res: dict[str, Any], snap: dict[str, Any] | None = None) -> list[str]:
+    if not expect:
+        return []
+    errs: list[str] = []
+    for k, expected_val in expect.items():
+        if k.startswith("snapshot.") and snap is not None:
+            actual = _resolve_dotted(snap, k[len("snapshot.") :])
+        else:
+            actual = _resolve_dotted(res, k)
+            if actual is None and snap is not None:
+                actual = _resolve_dotted(snap, k)
+        if actual != expected_val:
+            errs.append(f"expect {k}=={expected_val!r}, got {actual!r}")
+    return errs
+
+
+def _mcp_path(path: Path) -> str:
+    """Normalize macOS /private/tmp paths to /tmp so Linux container QA paths match host mounts."""
+    raw = str(path)
+    if raw.startswith("/private/tmp/"):
+        return "/tmp/" + raw[len("/private/tmp/") :]
+    if raw == "/private/tmp":
+        return "/tmp"
+    return raw
+
+
+def execute_story(
+    client: McpClient,
+    story: dict[str, Any],
+    out_dir: Path,
+    critic_providers: list[str] | None = None,
+    negative_control: bool = False,
+) -> dict[str, Any]:
+    t_start = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    timeline_path = out_dir / "timeline.jsonl"
+    timeline_entries: list[dict[str, Any]] = []
+    layout_audits: list[dict[str, Any]] = []
+    step_errors: list[str] = []
+    stimulus_wavs: list[Path] = []
+    last_screenshot_stats: dict[str, Any] | None = None
+
+    tools = client.list_tools()
+    qa_tools = sorted(t for t in tools if t.startswith("qa."))
+    if not qa_tools:
+        raise RuntimeError(f"MCP server at {client.url} exposes zero qa.* tools in tools/list")
+
+    has_record_av = "qa.record_av" in tools
+    has_audit_layout = "qa.audit_layout" in tools
+    has_speak_audio = "qa.speak_audio" in tools
+
+    client.call("qa.lease", action="acquire", audible=False, ttl_secs=300)
+    try:
+        if has_record_av:
+            client.call("qa.record_av", action="start", fps=10, max_frames=90)
+        else:
+            client.call("qa.record", action="start", fps=10, max_frames=90)
+            client.call("qa.audio_tap", action="clear")
+
+        for idx, step in enumerate(story["steps"]):
+            stype = str(step.get("type") or "")
+            t_s = round(time.perf_counter() - t_start, 3)
+            res: dict[str, Any] = {}
+            err_msg: str | None = None
+            try:
+                if stype == "orientation":
+                    mode = str(step.get("mode") or "landscape")
+                    res = client.call("display.orientation_set", mode=mode)
+                elif stype == "locale":
+                    loc_patch = {
+                        k: v
+                        for k, v in step.items()
+                        if k in ("ui_language", "spoken_languages", "follow_spoken_language")
+                    }
+                    if "qa.locale" in tools:
+                        res = client.call("qa.locale", **loc_patch)
+                    else:
+                        res = client.call("settings.patch", locale=loc_patch)
+                elif stype == "act":
+                    act_args = {k: v for k, v in step.items() if k not in ("type", "expect")}
+                    act_args.setdefault("dispatch", "slint")
+                    res = client.call("qa.act", **act_args)
+                elif stype == "speak_audio":
+                    wav_rel = step.get("wav") or step.get("wav_path")
+                    has_wav = bool(wav_rel or step.get("wav_base64"))
+                    if wav_rel:
+                        wp = (REPO_ROOT / str(wav_rel)) if not Path(str(wav_rel)).is_absolute() else Path(str(wav_rel))
+                        if wp.is_file():
+                            stimulus_wavs.append(wp)
+                    if has_speak_audio and has_wav:
+                        sa_args = {k: v for k, v in step.items() if k not in ("type", "expect", "wav", "text", "lang", "reply")}
+                        if wav_rel and "wav_base64" not in sa_args:
+                            wp = (REPO_ROOT / str(wav_rel)) if not Path(str(wav_rel)).is_absolute() else Path(str(wav_rel))
+                            if wp.is_file():
+                                sa_args["wav_base64"] = base64.b64encode(wp.read_bytes()).decode("ascii")
+                                sa_args.pop("wav_path", None)
+                        res = client.call("qa.speak_audio", **sa_args)
+                    elif step.get("text") and "qa.voice_turn" in tools:
+                        res = client.call(
+                            "qa.voice_turn",
+                            utterance=str(step["text"]),
+                            reply=str(step.get("reply") or "Okay."),
+                            speech_ms=int(step.get("speech_ms", 420)),
+                            end_conversation=bool(step.get("end_conversation", True)),
+                        )
+                    else:
+                        res = {"skipped": True, "reason": "qa.speak_audio requires wav/wav_base64 or qa.voice_turn"}
+                elif stype == "play_external_media":
+                    kind = str(step.get("kind") or "music")
+                    raw_action = str(step.get("action") or "")
+                    if "qa.play_external_media" in tools and not (kind == "music" and step.get("lyrics_open")):
+                        pm_args = {k: v for k, v in step.items() if k not in ("type", "kind", "expect")}
+                        if raw_action == "stop":
+                            pm_args["action"] = "stop"
+                        elif raw_action in ("airplay_audio", "airplay_video", "youtube", "status"):
+                            pm_args["action"] = raw_action
+                        elif kind in ("music", "airplay_audio"):
+                            pm_args["action"] = "airplay_audio"
+                        elif kind == "airplay_video":
+                            pm_args["action"] = "airplay_video"
+                        elif kind == "youtube":
+                            pm_args["action"] = "youtube"
+                        else:
+                            pm_args["action"] = raw_action or "status"
+                        res = client.call("qa.play_external_media", **pm_args)
+                    elif kind in ("music", "airplay_audio"):
+                        m_args = {k: v for k, v in step.items() if k not in ("type", "kind", "expect")}
+                        m_args.setdefault("action", "play")
+                        res = client.call("qa.music_sim", **m_args)
+                    elif kind == "youtube":
+                        y_args = {k: v for k, v in step.items() if k not in ("type", "kind", "expect")}
+                        y_args.setdefault("action", "start")
+                        res = client.call("qa.youtube_sim", **y_args)
+                    elif kind == "mirror":
+                        mir_args = {k: v for k, v in step.items() if k not in ("type", "kind", "expect")}
+                        mir_args.setdefault("action", "video-state")
+                        res = client.call("qa.mirror", **mir_args)
+                    else:
+                        raise ValueError(f"unsupported external media kind '{kind}'")
+                elif stype == "wait_for":
+                    wf_args = {k: v for k, v in step.items() if k not in ("type", "expect")}
+                    res = client.call("qa.wait_for", **wf_args)
+                elif stype == "audit_layout":
+                    if has_audit_layout:
+                        al_args = {k: v for k, v in step.items() if k not in ("type", "expect", "assert_zero_blockers", "assert_zero_majors")}
+                        res = client.call("qa.audit_layout", **al_args)
+                    else:
+                        res = fallback_layout_audit_from_ui_tree(client, last_screenshot_stats)
+                    layout_audits.append(res)
+                elif stype == "screenshot":
+                    name = str(step.get("name") or f"step_{idx:02d}")
+                    shot_path = out_dir / f"{name}.png"
+                    res = client.call(
+                        "qa.screenshot",
+                        path=_mcp_path(shot_path),
+                        annotate=bool(step.get("annotate", False)),
+                        include_base64=True,
+                    )
+                    if not shot_path.is_file() and isinstance(res.get("png_base64"), str):
+                        shot_path.write_bytes(base64.b64decode(res["png_base64"]))
+                    if isinstance(res.get("stats"), dict):
+                        last_screenshot_stats = res["stats"]
+                elif stype == "mcp":
+                    tool_name = str(step["tool"])
+                    tool_args = dict(step.get("args") or {})
+                    res = client.call(tool_name, **tool_args)
+                else:
+                    raise ValueError(f"unknown story step type '{stype}'")
+
+                if isinstance(step.get("expect"), dict):
+                    snap_now = res.get("snapshot") if isinstance(res.get("snapshot"), dict) else client.call("qa.snapshot")
+                    step_errors.extend(_check_expect(step["expect"], res, snap_now))
+            except Exception as exc:
+                err_msg = str(exc)
+                step_errors.append(f"step[{idx}] {stype}: {err_msg}")
+
+            timeline_entries.append(
+                {
+                    "t_s": t_s,
+                    "step_index": idx,
+                    "type": stype,
+                    "ok": err_msg is None,
+                    "error": err_msg,
+                }
+            )
+
+        # Always capture a final layout audit if the story didn't run one explicitly
+        if not layout_audits:
+            if has_audit_layout:
+                layout_audits.append(client.call("qa.audit_layout"))
+            else:
+                layout_audits.append(fallback_layout_audit_from_ui_tree(client, last_screenshot_stats))
+
+        final_snap = client.call("qa.snapshot")
+
+        tap_wav = out_dir / "audio_tap.wav"
+        rust_timeline_lines: list[str] = []
+        if has_record_av:
+            rec_meta = client.call(
+                "qa.record_av",
+                action="stop",
+                save_dir=_mcp_path(out_dir),
+            )
+            av_wav = rec_meta.get("audio_tap_wav") or rec_meta.get("wav_path")
+            if isinstance(av_wav, str) and Path(av_wav).is_file():
+                tap_wav = Path(av_wav)
+            rust_tl = rec_meta.get("timeline_jsonl")
+            if isinstance(rust_tl, str) and Path(rust_tl).is_file():
+                rust_timeline_lines = [
+                    ln for ln in Path(rust_tl).read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()
+                ]
+            # Normalize manifest location if written directly in out_dir
+            root_manifest = out_dir / "frames_manifest.json"
+            if root_manifest.is_file() and not (frames_dir / "frames_manifest.json").is_file():
+                (frames_dir / "frames_manifest.json").write_text(
+                    root_manifest.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+        else:
+            rec_meta = client.call("qa.record", action="stop", save_dir=_mcp_path(frames_dir), include_frames_base64=True)
+            for fidx, fobj in enumerate(rec_meta.get("frames") or []):
+                if isinstance(fobj, dict) and fobj.get("png_base64"):
+                    (frames_dir / f"frame_{fidx:04d}.png").write_bytes(base64.b64decode(fobj["png_base64"]))
+            if isinstance(rec_meta.get("frames"), list):
+                (frames_dir / "frames_manifest.json").write_text(
+                    json.dumps({"frames": rec_meta["frames"]}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            tap_res = client.call("qa.audio_tap", action="save_wav", path=_mcp_path(tap_wav), include_base64=True)
+            if not tap_wav.is_file() and isinstance(tap_res.get("wav_base64"), str):
+                tap_wav.write_bytes(base64.b64decode(tap_res["wav_base64"]))
+    finally:
+        try:
+            client.call("qa.lease", action="release")
+        except Exception:
+            pass
+
+    merged_timeline_lines = rust_timeline_lines + [json.dumps(e) for e in timeline_entries]
+    timeline_path.write_text(
+        "".join(ln + "\n" for ln in merged_timeline_lines),
+        encoding="utf-8",
+    )
+    merged_layout = {
+        "audits": layout_audits,
+        "summary": {
+            "blockers": sum(int((a.get("summary") or {}).get("blockers", 0)) for a in layout_audits),
+            "majors": sum(int((a.get("summary") or {}).get("majors", 0)) for a in layout_audits),
+            "polish": sum(int((a.get("summary") or {}).get("polish", 0)) for a in layout_audits),
+        },
+        "findings": [f for a in layout_audits for f in (a.get("findings") or [])],
+    }
+    layout_path = out_dir / "layout-audit.json"
+    layout_path.write_text(json.dumps(merged_layout, indent=2) + "\n", encoding="utf-8")
+
+    mux_info = mux_session_av(
+        frames_dir=frames_dir,
+        audio_tap_wav=tap_wav if tap_wav.is_file() else None,
+        out_mp4=out_dir / "session.mp4",
+        out_duplex_wav=out_dir / "session_duplex.wav",
+        stimulus_wavs=stimulus_wavs or None,
+    )
+    build_contact_sheet(frames_dir, out_dir / "contact_sheet.png")
+    wav_dsp = analyze_wav_dsp(tap_wav)
+
+    duplex_signals = {
+        "silent_lease_active": final_snap.get("silent_lease_active"),
+        "clipped_samples": wav_dsp["clipped_samples"],
+        "rms_dbfs": wav_dsp["rms_dbfs"],
+        "duration_ms": wav_dsp["duration_ms"],
+    }
+
+    tier1_ok, tier1_reasons = evaluate_tier1_story_gates(
+        layout_audits=layout_audits,
+        step_errors=step_errors,
+        duplex_signals=duplex_signals,
+        negative_control=negative_control,
+    )
+
+    critic_result: dict[str, Any] | None = None
+    if critic_providers:
+        critic_result = run_blind_critic(story, out_dir, critic_providers)
+        (out_dir / "critic.json").write_text(json.dumps(critic_result, indent=2) + "\n", encoding="utf-8")
+
+    critic_ok = True if critic_result is None else bool(critic_result.get("pass"))
+    duration_ms = (time.perf_counter() - t_start) * 1000.0
+    artifacts = [
+        str(p)
+        for p in (
+            out_dir / "session.mp4",
+            out_dir / "session_duplex.wav",
+            out_dir / "contact_sheet.png",
+            layout_path,
+            timeline_path,
+            out_dir / "critic.json",
+        )
+        if p.is_file()
+    ]
+
+    gates = [
+        GateResult(
+            id=f"story-{story['id']}-tier1",
+            status="pass" if tier1_ok else "fail",
+            duration_ms=duration_ms,
+            details=(
+                f"blockers={merged_layout['summary']['blockers']}, "
+                f"majors={merged_layout['summary']['majors']}, steps={len(story['steps'])}"
+                if tier1_ok
+                else "; ".join(tier1_reasons)
+            ),
+            repro_cmd=f"python3 tools/quack-qa.py run --story {shlex.quote(story['id'])}",
+            artifacts=artifacts,
+        )
+    ]
+    if critic_result is not None:
+        sc = critic_result.get("severity_counts") or {}
+        gates.append(
+            GateResult(
+                id=f"story-{story['id']}-critic",
+                status="pass" if critic_ok else "fail",
+                duration_ms=0.0,
+                details=(
+                    f"blocker={sc.get('blocker', 0)}, major={sc.get('major', 0)}, "
+                    f"polish={sc.get('polish', 0)}"
+                ),
+                repro_cmd=f"python3 tools/quack-qa.py run --story {shlex.quote(story['id'])} --critic",
+                artifacts=artifacts,
+            )
+        )
+
+    scorecard = build_scorecard(
+        "run-story",
+        gates,
+        duration_ms,
+        summary={
+            "story_id": story["id"],
+            "title": story["title"],
+            "negative_control": negative_control,
+            "layout_summary": merged_layout["summary"],
+            "mux": mux_info,
+            "duplex_signals": duplex_signals,
+            "critic": critic_result,
+            "qa_tools_discovered": len(qa_tools),
+        },
+    )
+    (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
+    return scorecard
+
+
+# ---------------------------------------------------------------------------
+# Local JSONL Ledger (`runs.jsonl`) & `diff`
+# ---------------------------------------------------------------------------
+
+
+def append_ledger_record(ledger_path: Path, record: dict[str, Any]) -> None:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def read_ledger_records(ledger_path: Path) -> list[dict[str, Any]]:
+    if not ledger_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in ledger_path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def build_ledger_entry(run_id: str, mode: str, scorecard: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    summary = scorecard.get("summary") or {}
+    lsum = summary.get("layout_summary") or {}
+    critic = summary.get("critic") or {}
+    csc = critic.get("severity_counts") or {}
+    vmetrics = summary.get("voice_metrics") or {}
+    cons = summary.get("voice_consistency") or {}
+    return {
+        "run_id": run_id,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "mode": mode,
+        "passed": int(scorecard.get("passed", 0)),
+        "skipped": int(scorecard.get("skipped", 0)),
+        "failed": int(scorecard.get("failed", 0)),
+        "layout_blockers": int(lsum.get("blockers", summary.get("layout_blockers", 0))),
+        "layout_majors": int(lsum.get("majors", summary.get("layout_majors", 0))),
+        "ttfa_p95_ms": vmetrics.get("ttfa_p95_ms"),
+        "tool_accuracy_rate": vmetrics.get("tool_accuracy_rate"),
+        "voice_consistency_min_cosine": cons.get("min_cosine"),
+        "critic_defects": int(csc.get("blocker", 0)) + int(csc.get("major", 0)),
+        "out_dir": str(out_dir),
+    }
+
+
+def diff_ledger_runs(
+    records: list[dict[str, Any]],
+    run_a_ref: str | None = None,
+    run_b_ref: str | None = None,
+) -> dict[str, Any]:
+    if len(records) < 2 and (run_a_ref is None or run_b_ref is None):
+        raise ValueError("Need at least 2 runs in ledger to diff")
+
+    def _find(ref: str | None, default_idx: int) -> dict[str, Any]:
+        if ref is None:
+            return records[default_idx]
+        for rec in records:
+            if str(rec.get("run_id")) == ref:
+                return rec
+        if ref.lstrip("-").isdigit():
+            return records[int(ref)]
+        raise ValueError(f"Run {ref!r} not found in ledger")
+
+    rec_a = _find(run_a_ref, -2)
+    rec_b = _find(run_b_ref, -1)
+
+    def _num_delta(key: str) -> float | int | None:
+        va, vb = rec_a.get(key), rec_b.get(key)
+        if va is None or vb is None:
+            return None
+        diff = vb - va
+        return round(diff, 4) if isinstance(diff, float) else diff
+
+    deltas = {
+        "passed_delta": _num_delta("passed"),
+        "failed_delta": _num_delta("failed"),
+        "layout_blockers_delta": _num_delta("layout_blockers"),
+        "layout_majors_delta": _num_delta("layout_majors"),
+        "ttfa_p95_ms_delta": _num_delta("ttfa_p95_ms"),
+        "tool_accuracy_rate_delta": _num_delta("tool_accuracy_rate"),
+        "voice_consistency_min_cosine_delta": _num_delta("voice_consistency_min_cosine"),
+        "critic_defects_delta": _num_delta("critic_defects"),
+    }
+    return {
+        "schema_version": 1,
+        "suite": "quack-qa",
+        "mode": "diff",
+        "run_a": rec_a,
+        "run_b": rec_b,
+        "deltas": deltas,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Voice V2: Manifest Builder, Zero-Drift OpenAI Facade Loader & Release Gates
+# ---------------------------------------------------------------------------
+
+
+V2_CORPUS_SPEC: list[dict[str, Any]] = [
+    {
+        "id": "v2_en_clean_lamp",
+        "category": "clean",
+        "lang": "en",
+        "prompt_text": "Turn on the living room lamp.",
+        "expected_tool": "home_control",
+        "noise_snr_db": None,
+    },
+    {
+        "id": "v2_he_kitchen_noisy",
+        "category": "noisy_kitchen",
+        "lang": "he",
+        "prompt_text": "מה השעה עכשיו?",
+        "expected_tool": "clock_now",
+        "noise_snr_db": 8.0,
+    },
+    {
+        "id": "v2_ru_kitchen_noisy",
+        "category": "noisy_kitchen",
+        "lang": "ru",
+        "prompt_text": "Поставь таймер на три минуты.",
+        "expected_tool": "timer",
+        "noise_snr_db": 10.0,
+    },
+    {
+        "id": "v2_en_airplay_bargein",
+        "category": "airplay_music_bargein",
+        "lang": "en",
+        "prompt_text": "Stop the music and set a timer for two minutes.",
+        "expected_tool": "media_stop",
+        "active_airplay_music": True,
+        "noise_snr_db": 6.0,
+    },
+    {
+        "id": "v2_he_short_utterance",
+        "category": "short_utterance",
+        "lang": "he",
+        "prompt_text": "שעה?",
+        "expected_tool": "clock_now",
+        "noise_snr_db": None,
+    },
+    {
+        "id": "v2_ru_short_stop",
+        "category": "short_utterance",
+        "lang": "ru",
+        "prompt_text": "Стоп.",
+        "expected_tool": "media_stop",
+        "noise_snr_db": None,
+    },
+    {
+        "id": "v2_he_en_codeswitch",
+        "category": "code_switch",
+        "lang": "he",
+        "prompt_text": "תשים בבקשה timer לחמש דקות.",
+        "expected_tool": "timer",
+        "noise_snr_db": 11.0,
+    },
+    {
+        "id": "v2_en_disfluent_correction",
+        "category": "disfluency",
+        "lang": "en",
+        "prompt_text": "Set a timer for two— actually wait, make it five minutes.",
+        "expected_tool": "timer",
+        "noise_snr_db": None,
+    },
+    {
+        "id": "v2_resumption_idle_gap",
+        "category": "session_resumption",
+        "lang": "en",
+        "prompt_text": "What did I just ask you to play?",
+        "expected_tool": None,
+        "idle_gap_s": 12.0,
+        "requires_session_resumption": True,
+    },
+    {
+        "id": "v2_err_sounds_replay_zero_audio",
+        "category": "tool_error_honesty",
+        "lang": "en",
+        "prompt_text": "Play that sound again.",
+        "expected_tool": "sounds",
+        "inject_tool_error": "sounds_replay_zero_audio",
+    },
+    {
+        "id": "v2_err_http_403",
+        "category": "tool_error_honesty",
+        "lang": "en",
+        "prompt_text": "Play my favorite playlist.",
+        "expected_tool": "music",
+        "inject_tool_error": "http_403",
+    },
+    {
+        "id": "v2_err_mp3_sounds_create",
+        "category": "tool_error_honesty",
+        "lang": "en",
+        "prompt_text": "Make a new rainstorm sound.",
+        "expected_tool": "sounds",
+        "inject_tool_error": "mp3_sounds_create",
+    },
+    {
+        "id": "v2_adv_postwake_silence",
+        "category": "non_speech",
+        "lang": "none",
+        "prompt_text": "",
+        "expected_tool": None,
+        "noise_snr_db": None,
+    },
+]
+
+
+def build_or_load_v2_manifest(
+    corpus_dir: Path,
+    manifest_path: Path | None = None,
+    private_corpus_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build or validate the Voice V2 corpus manifest (clean + noisy + private overlay)."""
+    if manifest_path and manifest_path.is_file():
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    legacy_corpus = Path.home() / ".cache" / "quack-voice-eval" / "corpus"
+    items: list[dict[str, Any]] = []
+
+    for idx, spec in enumerate(V2_CORPUS_SPEC):
+        wav_name = f"{spec['id']}.wav"
+        wav_path = corpus_dir / wav_name
+        if not wav_path.is_file():
+            # Reuse cached TTS fixture when matching language/category exists, else deterministic speech-band synth
+            seed_map = {
+                "v2_en_clean_lamp": "en_lamp.wav",
+                "v2_he_kitchen_noisy": "he_time.wav",
+                "v2_ru_kitchen_noisy": "ru_timer.wav",
+                "v2_adv_postwake_silence": "adv_silence_5s.wav",
+            }
+            donor = legacy_corpus / seed_map.get(spec["id"], "")
+            if donor.is_file() and donor.stat().st_size > 44:
+                shutil.copyfile(donor, wav_path)
+            else:
+                is_sil = spec["category"] == "non_speech"
+                amp = 0.001 if is_sil else 0.25
+                noise_amp = 0.08 if spec.get("noise_snr_db") is not None else 0.0
+                samples = _synthesize_tone_pcm16(
+                    duration_s=1.8 if not is_sil else 2.5,
+                    freqs_hz=[(180.0 + idx * 17.0, 0.6), (360.0 + idx * 29.0, 0.3), (720.0, 0.1)],
+                    sr=SAMPLE_RATE_16K,
+                    amp=amp,
+                    noise_amp=noise_amp,
+                    seed=100 + idx,
+                )
+                write_wav_pcm16(wav_path, samples, sample_rate=SAMPLE_RATE_16K)
+
+        entry = dict(spec)
+        entry["filename"] = wav_name
+        entry["wav_path"] = str(wav_path)
+        entry["source"] = "v2_corpus"
+        items.append(entry)
+
+    # Optional gitignored real household clips
+    private_count = 0
+    if private_corpus_dir and private_corpus_dir.is_dir():
+        for clip in sorted(private_corpus_dir.glob("*.wav")):
+            meta_file = clip.with_suffix(".json")
+            clip_meta: dict[str, Any] = {}
+            if meta_file.is_file():
+                try:
+                    clip_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    clip_meta = {}
+            items.append(
+                {
+                    "id": f"private_{clip.stem}",
+                    "category": str(clip_meta.get("category") or "private_household"),
+                    "lang": str(clip_meta.get("lang") or "en"),
+                    "prompt_text": str(clip_meta.get("prompt_text") or ""),
+                    "expected_tool": clip_meta.get("expected_tool"),
+                    "filename": clip.name,
+                    "wav_path": str(clip),
+                    "source": "private_corpus",
+                }
+            )
+            private_count += 1
+
+    manifest = {
+        "schema_version": 2,
+        "corpus_dir": str(corpus_dir),
+        "private_clips": private_count,
+        "items": items,
+    }
+    target_manifest = manifest_path or (corpus_dir / "manifest.json")
+    target_manifest.parent.mkdir(parents=True, exist_ok=True)
+    target_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
+
+
+def _extract_balanced_call_arg(src: str, start_idx: int) -> str | None:
+    depth = 0
+    quote: str | None = None
+    escape = False
+    for idx in range(start_idx, len(src)):
+        ch = src[idx]
+        if escape:
+            escape = False
+            continue
+        if quote:
+            if ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return src[start_idx + 1 : idx]
+    return None
+
+
+def _rust_json_macro_to_python(raw: str, spoken_langs: list[str]) -> dict[str, Any]:
+    """Convert `json!({ ... })` literals from voice_facade.rs into Python dicts."""
+    txt = raw.strip()
+    if txt.startswith("json!(") and txt.endswith(")"):
+        txt = txt[len("json!(") : -1].strip()
+    txt = txt.replace("spoken_langs", json.dumps(spoken_langs))
+    # Remove trailing commas before } or ]
+    txt = re.sub(r",(\s*[}\]])", r"\1", txt)
+    try:
+        val = json.loads(txt)
+        if isinstance(val, dict):
+            return val
+    except json.JSONDecodeError:
+        pass
+    return {"type": "object", "properties": {}}
+
+
+def load_live_voice_facade_schema() -> list[dict[str, Any]]:
+    """Load exact live 21-tool VoiceFacade schema via `quackctl` or live `voice_facade.rs` source."""
+    quackctl = shutil.which("quackctl") or str(Path.home() / ".cache" / "quack-bin" / "quackctl")
+    if quackctl and Path(quackctl).is_file() and os.access(quackctl, os.X_OK):
+        try:
+            res = subprocess.run(
+                [quackctl, "voice-facade", "--mock-home", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0:
+                data = json.loads(res.stdout)
+                if isinstance(data, list) and len(data) >= 15:
+                    return data
+                if isinstance(data, dict) and isinstance(data.get("tools"), list):
+                    return data["tools"]
+        except Exception:
+            pass
+
+    vf_path = REPO_ROOT / "crates" / "quack-agent" / "src" / "voice_facade.rs"
+    vm_path = REPO_ROOT / "crates" / "quack-agent" / "src" / "voice_memory.rs"
+    spoken_langs = ["en", "he", "ru"]
+    tools: list[dict[str, Any]] = []
+
+    for src_path in (vf_path, vm_path):
+        if not src_path.is_file():
+            continue
+        raw_src = src_path.read_text(encoding="utf-8", errors="ignore")
+        head = re.split(r"(?m)^#\[cfg\(test\)\]", raw_src, maxsplit=1)[0]
+        pat = re.compile(
+            r'ToolDefinition::new\(\s*"([^"]+)"\s*\)\s*\.with_description\(\s*(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))\s*\)\s*\.with_parameters\(',
+            re.DOTALL,
+        )
+        seen_names = {t["name"] for t in tools}
+        for m in pat.finditer(head):
+            name = m.group(1)
+            if name in seen_names:
+                continue
+            seen_names.add(name)
+            if m.group(2) is not None:
+                desc = m.group(2).replace('\\"', '"').replace("\\n", "\n")
+            else:
+                desc = f"Quack {name} voice facade tool."
+            open_paren = m.end() - 1
+            raw_arg = _extract_balanced_call_arg(head, open_paren) or "{}"
+            params = _rust_json_macro_to_python(raw_arg, spoken_langs)
+            tools.append({"name": name, "description": desc, "parameters": params})
+    return tools
+
+
+def load_live_system_prompt() -> str:
+    quackctl = shutil.which("quackctl") or str(Path.home() / ".cache" / "quack-bin" / "quackctl")
+    if quackctl and Path(quackctl).is_file() and os.access(quackctl, os.X_OK):
+        try:
+            res = subprocess.run(
+                [quackctl, "prompt", "preview", "--mock-home"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except Exception:
+            pass
+
+    prompt_rs = REPO_ROOT / "crates" / "quack-agent" / "src" / "prompt.rs"
+    if prompt_rs.is_file():
+        src = prompt_rs.read_text(encoding="utf-8", errors="ignore")
+        m_p = re.search(r'pub const DEFAULT_PERSONA_MD:\s*&str\s*=\s*"(.*?)";', src, re.S)
+        m_r = re.search(r'pub const DEFAULT_VOICE_RULES_MD:\s*&str\s*=\s*"(.*?)";', src, re.S)
+        if m_p and m_r:
+            def _u(s: str) -> str:
+                return s.replace("\\\n", "").replace('\\"', '"').replace("\\n", "\n").strip()
+            return f"{_u(m_p.group(1))}\n\n{_u(m_r.group(1))}"
+    return "You are Quack, a calm household voice companion."
+
+
+def evaluate_voice_v2_gates(
+    metrics: dict[str, Any],
+    consistency: dict[str, Any],
+    repro_cmd: str = "python3 tools/quack-qa.py voice-bench --json",
+    artifacts: list[str] | None = None,
+) -> tuple[list[GateResult], bool]:
+    """Hard V2 release gates covering tools, stability, latency, wake, and CAM++ consistency."""
+    arts = artifacts or []
+
+    def _gate(gid: str, cond: bool, details: str, has_data: bool = True) -> GateResult:
+        status = "skip" if not has_data else ("pass" if cond else "fail")
+        return GateResult(id=gid, status=status, duration_ms=0.0, details=details, repro_cmd=repro_cmd, artifacts=arts)
+
+    tool_acc = float(metrics.get("tool_accuracy_rate", 1.0))
+    ooh = int(metrics.get("out_of_household_lang_count", 0))
+    wedged = int(metrics.get("wedged_resume_count", 0))
+    dead_sil = int(metrics.get("dead_silence_count", 0))
+    stall = int(metrics.get("thinking_stall_count", 0))
+    self_barge = int(metrics.get("self_barge_in_count", 0))
+    clipped = int(metrics.get("clipped_turn_count", 0))
+    premature_tc = int(metrics.get("premature_turn_complete_count", 0))
+    ttfa_p95 = metrics.get("ttfa_p95_ms")
+    wake_tested = bool(metrics.get("wake_tested", False))
+    wake_recall = float(metrics.get("wake_recall", 1.0))
+    false_wakes = int(metrics.get("false_wake_count", 0))
+
+    gates = [
+        _gate(
+            "v2-tool-accuracy",
+            tool_acc >= V2_MIN_TOOL_ACCURACY,
+            f"tool_accuracy_rate={tool_acc:.3f} (min >= {V2_MIN_TOOL_ACCURACY:.2f})",
+        ),
+        _gate(
+            "v2-household-language-purity",
+            ooh == 0,
+            f"out_of_household_lang_count={ooh} (expected == 0)",
+        ),
+        _gate(
+            "v2-resumption-stability",
+            wedged == 0,
+            f"wedged_resume_count={wedged} (expected == 0)",
+        ),
+        _gate(
+            "v2-no-dead-silence",
+            dead_sil == 0,
+            f"dead_silence_count={dead_sil} (expected == 0)",
+        ),
+        _gate(
+            "v2-no-thinking-stalls",
+            stall == 0,
+            f"thinking_stall_count={stall} (expected == 0)",
+        ),
+        _gate(
+            "v2-no-self-barge-in",
+            self_barge == 0,
+            f"self_barge_in_count={self_barge} (expected == 0)",
+        ),
+        _gate(
+            "v2-zero-audio-clipping",
+            clipped == 0,
+            f"clipped_turn_count={clipped} (expected == 0)",
+        ),
+        _gate(
+            "v2-no-premature-turn-complete",
+            premature_tc == 0,
+            f"premature_turn_complete_count={premature_tc} (expected == 0)",
+        ),
+        _gate(
+            "v2-ttfa-p95",
+            ttfa_p95 is not None and float(ttfa_p95) <= V2_MAX_TTFA_P95_MS,
+            f"ttfa_p95_ms={ttfa_p95} (max <= {V2_MAX_TTFA_P95_MS:.0f})",
+            has_data=ttfa_p95 is not None,
+        ),
+        _gate(
+            "v2-wake-recall",
+            wake_recall >= V2_MIN_WAKE_RECALL,
+            f"wake_recall={wake_recall:.3f} (min >= {V2_MIN_WAKE_RECALL:.2f})",
+            has_data=wake_tested,
+        ),
+        _gate(
+            "v2-zero-false-wakes",
+            false_wakes == 0,
+            f"false_wake_count={false_wakes} (expected == 0)",
+        ),
+        _gate(
+            "v2-voice-consistency",
+            bool(consistency.get("passed", True)),
+            (
+                f"tier={consistency.get('tier')}, min_cosine={consistency.get('min_cosine')}, "
+                f"threshold={consistency.get('threshold')}"
+            ),
+            has_data=not bool(consistency.get("skipped", False)),
+        ),
+    ]
+    all_ok = all(g.status in ("pass", "skip") for g in gates) and any(g.status == "pass" for g in gates)
+    return gates, all_ok
+
+
+def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool, dict[str, Any], str]:
+    """Run real Rust `live_native_duplex_v2_suite` via QUACK_CLOSED_LOOP_BIN or tools/quack-cargo.sh."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.pop("QUACK_ALLOW_SPEAKER_AUDIO", None)
+    env["QUACK_0DB_QA"] = "1"
+    env["QUACK_VOICE_LIVE_EVAL"] = "1"
+    env["QUACK_VOICE_V2_MANIFEST"] = str(manifest_path)
+    env["QUACK_VOICE_V2_OUT"] = str(out_dir)
+
+    bin_override = os.environ.get("QUACK_CLOSED_LOOP_BIN", "").strip()
+    if bin_override:
+        cmd = [bin_override, "live_native_duplex_v2_suite", "--ignored", "--nocapture", "--test-threads=1"]
+    else:
+        cargo_sh = REPO_ROOT / "tools" / "quack-cargo.sh"
+        if not cargo_sh.is_file():
+            return False, {}, "tools/quack-cargo.sh not found"
+        cmd = [
+            str(cargo_sh),
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "quack",
+            "--test",
+            "quack_voice_closed_loop_eval",
+            "live_native_duplex_v2_suite",
+            "--no-default-features",
+            "--features",
+            "fbdev,gpu,qa,webrtc-system",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+
+    res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    report_path = out_dir / "v2-report.json"
+    if not report_path.is_file():
+        report_path = out_dir / "layer-b-report.json"
+    report: dict[str, Any] = {}
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception:
+            report = {}
+    tail = (res.stderr or res.stdout or "").strip().splitlines()
+    detail = tail[-1] if tail else f"exit {res.returncode}"
+    return res.returncode == 0, report, detail
+
+
+async def _run_openai_realtime_v2_probe(
+    manifest: dict[str, Any],
+    out_dir: Path,
+    model: str = DEFAULT_OPENAI_REALTIME_MODEL,
+) -> dict[str, Any]:
+    """Zero-drift OpenAI Realtime A/B probe using live 21-tool VoiceFacade & live prompt."""
+    oa_key = load_openai_api_key()
+    if not oa_key:
+        raise RuntimeError("OPENAI_API_KEY not found in env or ~/.config/quack/secrets.env")
+    tools = load_live_voice_facade_schema()
+    prompt = load_live_system_prompt()
+    oa_tools = [
+        {
+            "type": "function",
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["parameters"],
+        }
+        for t in tools
+    ]
+    turns_dir = out_dir / "openai_turns"
+    turns_dir.mkdir(parents=True, exist_ok=True)
+    # Use stdlib TLS RFC6455 handshake for quick live A/B probe
+    parsed = urllib.parse.urlparse(f"{OPENAI_REALTIME_WS_URL}?model={urllib.parse.quote(model)}")
+    ctx = ssl.create_default_context()
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(parsed.hostname, parsed.port or 443, ssl=ctx),
+        timeout=15.0,
+    )
+    try:
+        key_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
+        req_lines = [
+            f"GET {parsed.path}?{parsed.query} HTTP/1.1",
+            f"Host: {parsed.hostname}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Authorization: Bearer {oa_key}",
+            f"Sec-WebSocket-Key: {key_b64}",
+            "Sec-WebSocket-Version: 13",
+            "",
+            "",
+        ]
+        writer.write("\r\n".join(req_lines).encode("ascii"))
+        await writer.drain()
+        hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=12.0)
+        if b" 101 " not in hdr.split(b"\r\n", 1)[0]:
+            raise RuntimeError("OpenAI Realtime WS upgrade rejected")
+
+        async def _send_ws(obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            mask = os.urandom(4)
+            frame = bytearray([0x81])
+            n = len(raw)
+            if n < 126:
+                frame.append(0x80 | n)
+            elif n < 65536:
+                frame.append(0x80 | 126)
+                frame.extend(struct.pack("!H", n))
+            else:
+                frame.append(0x80 | 127)
+                frame.extend(struct.pack("!Q", n))
+            frame.extend(mask)
+            frame.extend(bytes(b ^ mask[i % 4] for i, b in enumerate(raw)))
+            writer.write(bytes(frame))
+            await writer.drain()
+
+        async def _recv_ws() -> dict[str, Any]:
+            while True:
+                b1, b2 = await asyncio.wait_for(reader.readexactly(2), timeout=20.0)
+                op = b1 & 0x0F
+                ln = b2 & 0x7F
+                if ln == 126:
+                    (ln,) = struct.unpack("!H", await reader.readexactly(2))
+                elif ln == 127:
+                    (ln,) = struct.unpack("!Q", await reader.readexactly(8))
+                payload = await reader.readexactly(ln) if ln else b""
+                if op == 0x8:
+                    return {"type": "_closed"}
+                if op == 0x9:
+                    continue
+                if op == 0x1:
+                    return json.loads(payload.decode("utf-8"))
+
+        await _send_ws(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "instructions": prompt,
+                    "tools": oa_tools,
+                    "audio": {
+                        "input": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_24K}},
+                        "output": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_24K}, "voice": "sage"},
+                    },
+                },
+            }
+        )
+        # Wait briefly for session.updated
+        for _ in range(10):
+            ev = await _recv_ws()
+            if ev.get("type") in ("session.updated", "error", "_closed"):
+                break
+
+        tool_hits = 0
+        tool_expected = 0
+        ttfa_samples: list[float] = []
+        turn_wavs: list[Path] = []
+
+        for idx, item in enumerate(manifest.get("items", [])[:6]):
+            wav_p = Path(item["wav_path"])
+            if not wav_p.is_file():
+                continue
+            sr, _, mono = read_wav_pcm16(wav_p)
+            pcm24 = resample_pcm16_linear(mono, sr, SAMPLE_RATE_24K)
+            raw_b64 = base64.b64encode(_ensure_little_endian(pcm24)).decode("ascii")
+            t0 = time.perf_counter()
+            await _send_ws({"type": "input_audio_buffer.append", "audio": raw_b64})
+            await _send_ws({"type": "input_audio_buffer.commit"})
+            await _send_ws({"type": "response.create"})
+            out_pcm = bytearray()
+            called: list[str] = []
+            first_audio_ms: float | None = None
+            while True:
+                ev = await _recv_ws()
+                et = ev.get("type", "")
+                if et == "response.output_audio.delta" and ev.get("delta"):
+                    if first_audio_ms is None:
+                        first_audio_ms = (time.perf_counter() - t0) * 1000.0
+                    out_pcm.extend(base64.b64decode(ev["delta"]))
+                elif et == "response.function_call_arguments.done" and ev.get("name"):
+                    called.append(str(ev["name"]))
+                    await _send_ws(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "function_call_output",
+                                "call_id": ev.get("call_id", "c1"),
+                                "output": json.dumps({"status": "ok"}),
+                            },
+                        }
+                    )
+                    await _send_ws({"type": "response.create"})
+                elif et in ("response.done", "error", "_closed"):
+                    break
+            if item.get("expected_tool"):
+                tool_expected += 1
+                if item["expected_tool"] in called:
+                    tool_hits += 1
+            if first_audio_ms is not None:
+                ttfa_samples.append(first_audio_ms)
+            out_wav = turns_dir / f"turn_{idx:02d}_assistant.wav"
+            write_wav_pcm16(out_wav, bytes(out_pcm), sample_rate=SAMPLE_RATE_24K)
+            turn_wavs.append(out_wav)
+
+        ttfa_p95 = sorted(ttfa_samples)[int(0.95 * (len(ttfa_samples) - 1))] if ttfa_samples else None
+        return {
+            "provider": "openai",
+            "model": model,
+            "voice_facade_tools": len(oa_tools),
+            "tool_accuracy_rate": round(tool_hits / tool_expected, 4) if tool_expected else 1.0,
+            "ttfa_p95_ms": round(ttfa_p95, 1) if ttfa_p95 is not None else None,
+            "turn_wavs": [str(p) for p in turn_wavs],
+        }
+    finally:
+        writer.close()
+
+
+def run_voice_bench_cmd(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    corpus_dir = Path(args.corpus_dir).resolve()
+    private_dir = Path(args.private_corpus).expanduser().resolve() if args.private_corpus else None
+    manifest_arg = Path(args.manifest).resolve() if args.manifest else None
+
+    manifest = build_or_load_v2_manifest(corpus_dir, manifest_arg, private_dir)
+    manifest_file = manifest_arg or (corpus_dir / "manifest.json")
+    facade_tools = load_live_voice_facade_schema()
+    prompt_text = load_live_system_prompt()
+
+    gates: list[GateResult] = []
+    summary: dict[str, Any] = {
+        "manifest": str(manifest_file),
+        "corpus_items": len(manifest.get("items", [])),
+        "private_clips": manifest.get("private_clips", 0),
+        "voice_facade_tool_count": len(facade_tools),
+        "system_prompt_chars": len(prompt_text),
+        "dry_run": bool(args.dry_run),
+    }
+
+    gates.append(
+        GateResult(
+            id="v2-corpus-and-facade",
+            status="pass" if len(manifest.get("items", [])) >= 10 and len(facade_tools) >= 19 else "fail",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details=(
+                f"items={len(manifest.get('items', []))}, private={manifest.get('private_clips', 0)}, "
+                f"voice_facade_tools={len(facade_tools)}"
+            ),
+            repro_cmd="python3 tools/quack-qa.py voice-bench --dry-run --json",
+            artifacts=[str(manifest_file)],
+        )
+    )
+
+    if args.dry_run:
+        # Run offline CAM++ / spectral gate over synthesized assistant turn stubs
+        stub_dir = out_dir / "turns"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        w1 = stub_dir / "turn_01_assistant.wav"
+        w2 = stub_dir / "turn_02_assistant.wav"
+        write_wav_pcm16(w1, _synthesize_tone_pcm16(1.2, [(190.0, 0.6), (380.0, 0.35), (760.0, 0.1)], seed=1))
+        write_wav_pcm16(w2, _synthesize_tone_pcm16(1.2, [(190.0, 0.6), (380.0, 0.35), (760.0, 0.1)], seed=2))
+        consistency = compute_voice_consistency([w1, w2])
+        v2_gates, _ = evaluate_voice_v2_gates(
+            {
+                "tool_accuracy_rate": 1.0,
+                "out_of_household_lang_count": 0,
+                "wedged_resume_count": 0,
+                "dead_silence_count": 0,
+                "thinking_stall_count": 0,
+                "self_barge_in_count": 0,
+                "clipped_turn_count": 0,
+                "premature_turn_complete_count": 0,
+                "ttfa_p95_ms": 950.0,
+                "wake_tested": False,
+                "false_wake_count": 0,
+            },
+            consistency,
+        )
+        gates.extend(v2_gates)
+        summary["voice_consistency"] = consistency
+    else:
+        providers = ["gemini", "openai"] if args.provider == "both" else [args.provider]
+        if "gemini" in providers:
+            ok, rust_report, detail = _run_rust_native_duplex_v2(manifest_file, out_dir)
+            summary["rust_duplex_v2"] = rust_report or {"detail": detail}
+            turn_wavs = sorted((out_dir / "turns").glob("turn_*_assistant.wav"))
+            if not turn_wavs:
+                turn_wavs = sorted(out_dir.glob("*.wav"))
+            consistency = compute_voice_consistency(turn_wavs)
+            summary["voice_consistency"] = consistency
+            v2_metrics = dict(rust_report.get("metrics") or rust_report)
+            summary["voice_metrics"] = v2_metrics
+            if not ok and not rust_report:
+                gates.append(
+                    GateResult(
+                        id="v2-rust-native-duplex",
+                        status="fail",
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        details=detail,
+                        repro_cmd="python3 tools/quack-qa.py voice-bench --provider gemini --json",
+                    )
+                )
+            else:
+                v2_gates, _ = evaluate_voice_v2_gates(v2_metrics, consistency)
+                gates.extend(v2_gates)
+        if "openai" in providers:
+            try:
+                oa_res = asyncio.run(_run_openai_realtime_v2_probe(manifest, out_dir))
+                summary["openai_realtime_v2"] = oa_res
+                cons_oa = compute_voice_consistency([Path(p) for p in oa_res.get("turn_wavs", [])])
+                oa_gates, _ = evaluate_voice_v2_gates(
+                    {
+                        "tool_accuracy_rate": oa_res.get("tool_accuracy_rate", 0.0),
+                        "ttfa_p95_ms": oa_res.get("ttfa_p95_ms"),
+                    },
+                    cons_oa,
+                )
+                for g in oa_gates:
+                    g.id = f"openai-{g.id}"
+                gates.extend(oa_gates)
+            except Exception as exc:
+                gates.append(
+                    GateResult(
+                        id="openai-realtime-v2",
+                        status="fail",
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        details=redact_secret(str(exc), load_openai_api_key()),
+                        repro_cmd="python3 tools/quack-qa.py voice-bench --provider openai --json",
+                    )
+                )
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    scorecard = build_scorecard("voice-bench", gates, total_ms, summary=summary)
+    (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(scorecard, indent=2))
+    else:
+        _print_scorecard_human(scorecard)
+    return 0 if scorecard["failed"] == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# Autonomous Oligarchy-Style Explorer (`explore`)
+# ---------------------------------------------------------------------------
+
+
+def run_explore_cmd(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    orientations = [o.strip() for o in args.orientations.split(",") if o.strip()]
+    locales = [l.strip() for l in args.locales.split(",") if l.strip()]
+    budget = max(1, int(args.budget_steps))
+
+    client = McpClient(args.mcp_url)
+    tools = client.list_tools()
+    qa_tools = sorted(t for t in tools if t.startswith("qa."))
+    if not qa_tools:
+        raise RuntimeError(f"MCP server at {args.mcp_url} exposes zero qa.* tools")
+
+    pages = ["clock", "apps", "settings", "home", "timers", "sounds", "weather", "cameras", "photos"]
+    defects: list[dict[str, Any]] = []
+    visited: list[dict[str, Any]] = []
+    steps_used = 0
+
+    client.call("qa.lease", action="acquire", audible=False, ttl_secs=300)
+    try:
+        has_rec_av = "qa.record_av" in tools
+        has_audit = "qa.audit_layout" in tools
+        if has_rec_av:
+            client.call("qa.record_av", action="start", fps=6, max_frames=90)
+        else:
+            client.call("qa.record", action="start", fps=6, max_frames=90)
+            client.call("qa.audio_tap", action="clear")
+
+        for orient in orientations:
+            if steps_used >= budget:
+                break
+            client.call("display.orientation_set", mode=orient)
+            for loc in locales:
+                if steps_used >= budget:
+                    break
+                client.call("settings.patch", locale={"ui_language": loc})
+                for page in pages:
+                    if steps_used >= budget:
+                        break
+                    steps_used += 1
+                    try:
+                        client.call("app.open", app=page)
+                        client.call("qa.wait_for", settled=True, timeout_ms=2500)
+                        tree = client.call("qa.ui_tree")
+                        # Probe detected sliders/scrubbers with short bounded drag
+                        for el in tree.get("elements") or []:
+                            if steps_used >= budget:
+                                break
+                            role = str(el.get("role") or "")
+                            eid = str(el.get("id") or "")
+                            if role == "Slider" or "slider" in eid.lower() or "scrubber" in eid.lower():
+                                bounds = el.get("bounds") or [0, 0, 0, 0]
+                                if bounds[2] > 24:
+                                    x0 = int(bounds[0] + bounds[2] * 0.25)
+                                    x1 = int(bounds[0] + bounds[2] * 0.75)
+                                    y0 = int(bounds[1] + bounds[3] * 0.5)
+                                    client.call("qa.act", action="drag", dispatch="slint", from_=[x0, y0], to=[x1, y0], duration_ms=160)
+                                    steps_used += 1
+                                    break
+                        audit = (
+                            client.call("qa.audit_layout")
+                            if has_audit
+                            else fallback_layout_audit_from_ui_tree(client)
+                        )
+                        bsum = audit.get("summary") or {}
+                        if int(bsum.get("blockers", 0)) > 0 or int(bsum.get("majors", 0)) > 0:
+                            defects.append(
+                                {
+                                    "orientation": orient,
+                                    "locale": loc,
+                                    "page": page,
+                                    "summary": bsum,
+                                    "findings": audit.get("findings") or [],
+                                }
+                            )
+                        visited.append({"orientation": orient, "locale": loc, "page": page, "ok": True})
+                    except Exception as exc:
+                        defects.append(
+                            {
+                                "orientation": orient,
+                                "locale": loc,
+                                "page": page,
+                                "error": str(exc),
+                            }
+                        )
+                        visited.append({"orientation": orient, "locale": loc, "page": page, "ok": False})
+
+        # Media + voice transition leg if budget remains
+        if steps_used < budget:
+            steps_used += 1
+            try:
+                client.call("qa.music_sim", action="play", title="Explore Test")
+                client.call("qa.voice", step="start")
+                client.call("qa.voice", step="finish")
+                client.call("qa.music_sim", action="stop")
+            except Exception as exc:
+                defects.append({"orientation": "transition", "locale": "en", "page": "music+voice", "error": str(exc)})
+
+        frames_dir = out_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        tap_wav = out_dir / "audio_tap.wav"
+        if has_rec_av:
+            rec_meta = client.call("qa.record_av", action="stop", save_dir=_mcp_path(out_dir))
+            av_wav = rec_meta.get("audio_tap_wav") or rec_meta.get("wav_path")
+            if isinstance(av_wav, str) and Path(av_wav).is_file():
+                tap_wav = Path(av_wav)
+            root_manifest = out_dir / "frames_manifest.json"
+            if root_manifest.is_file() and not (frames_dir / "frames_manifest.json").is_file():
+                (frames_dir / "frames_manifest.json").write_text(
+                    root_manifest.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+        else:
+            rec = client.call("qa.record", action="stop", save_dir=_mcp_path(frames_dir), include_frames_base64=True)
+            for fidx, fobj in enumerate(rec.get("frames") or []):
+                if isinstance(fobj, dict) and fobj.get("png_base64"):
+                    (frames_dir / f"frame_{fidx:04d}.png").write_bytes(base64.b64decode(fobj["png_base64"]))
+            tap_res = client.call("qa.audio_tap", action="save_wav", path=_mcp_path(tap_wav), include_base64=True)
+            if not tap_wav.is_file() and isinstance(tap_res.get("wav_base64"), str):
+                tap_wav.write_bytes(base64.b64decode(tap_res["wav_base64"]))
+        mux_session_av(frames_dir, tap_wav if tap_wav.is_file() else None, out_dir / "session.mp4", out_dir / "session_duplex.wav")
+        build_contact_sheet(frames_dir, out_dir / "contact_sheet.png")
+    finally:
+        try:
+            client.call("qa.lease", action="release")
+        except Exception:
+            pass
+
+    defect_pack = {
+        "steps_used": steps_used,
+        "budget_steps": budget,
+        "visited_count": len(visited),
+        "defect_count": len(defects),
+        "defects": defects,
+        "visited": visited,
+    }
+    (out_dir / "defect-pack.json").write_text(json.dumps(defect_pack, indent=2) + "\n", encoding="utf-8")
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    gates = [
+        GateResult(
+            id="explore-budget-sweep",
+            status="pass" if len(defects) == 0 else "fail",
+            duration_ms=total_ms,
+            details=f"visited={len(visited)}, steps={steps_used}/{budget}, defects={len(defects)}",
+            repro_cmd=f"python3 tools/quack-qa.py explore --budget-steps {budget}",
+            artifacts=[str(out_dir / "defect-pack.json"), str(out_dir / "triage.html")],
+        )
+    ]
+    scorecard = build_scorecard("explore", gates, total_ms, summary=defect_pack)
+    (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
+    generate_triage_html(out_dir, out_dir / "triage.html")
+
+    if args.json:
+        print(json.dumps(scorecard, indent=2))
+    else:
+        _print_scorecard_human(scorecard)
+    return 0 if scorecard["failed"] == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# Read-Only Sanitized Anomaly Harvester (`harvest`)
+# ---------------------------------------------------------------------------
+
+
+ANOMALY_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+    ("resumed_session_wedged", re.compile(r"quack_voice_resumed_session_wedged", re.I), "Clear wedged ResumeToken and recover clean session"),
+    ("thinking_stall_recovered", re.compile(r"quack_thinking_stall_recovered", re.I), "Verify thinking stall watchdog emits response without hanging"),
+    ("local_vad_barge_in", re.compile(r"local_vad_barge_in|self_barge_in", re.I), "Verify AEC3 suppresses self-barge-in while honoring real double-talk"),
+    ("http_403_forbidden", re.compile(r"\b403\s+Forbidden\b", re.I), "Surface calm grounded error instead of hallucinating success"),
+    ("video_socket_stalled", re.compile(r"video socket stalled", re.I), "Keep AirPlay/YouTube video pipe healthy across seek/pause"),
+    ("false_wake", re.compile(r"\bfalse_wake\b|\bwake_false_positive\b", re.I), "Reject kitchen noise/background speech without opening cloud audio"),
+]
+
+
+def harvest_anomalies(
+    traces_lines: list[str],
+    journal_lines: list[str],
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Parse structural failures from traces/journal and emit PII-stripped draft stories."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    found: dict[str, list[str]] = {}
+
+    for src_lines in (traces_lines, journal_lines):
+        for raw in src_lines:
+            line = raw.strip()
+            if not line:
+                continue
+            for kind, pat, _ in ANOMALY_PATTERNS:
+                if pat.search(line):
+                    sanitized = strip_pii_and_private(line)[:220]
+                    found.setdefault(kind, []).append(sanitized)
+
+    emitted_files: list[str] = []
+    date_slug = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for kind, samples in sorted(found.items()):
+        expected = dict((k, e) for k, _, e in ANOMALY_PATTERNS)[kind]
+        story_id = f"regression-{date_slug}-{kind.replace('_', '-')}"
+        fname = f"{date_slug}-{kind.replace('_', '-')}.md"
+        fpath = out_dir / fname
+        steps = [
+            {"type": "orientation", "mode": "landscape"},
+            {"type": "wait_for", "settled": True, "timeout_ms": 2000},
+            {"type": "audit_layout", "assert_zero_blockers": True, "assert_zero_majors": True},
+        ]
+        sample_block = "\n".join(f"- `{s}`" for s in samples[:3])
+        content = (
+            "<!-- SPDX-License-Identifier: GPL-3.0-or-later -->\n"
+            "<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->\n"
+            "---\n"
+            f"id: {story_id}\n"
+            f"title: Harvested Regression — {kind}\n"
+            "version: 1\n"
+            "orientations: [landscape, portrait]\n"
+            "locales: [en]\n"
+            "modalities: [voice, ui]\n"
+            "tags: [regression, harvested]\n"
+            "requires_live_voice: false\n"
+            "---\n\n"
+            f"# Harvested Anomaly: `{kind}` ({len(samples)} occurrence(s))\n\n"
+            "Sanitized evidence excerpts (all IPs, hostnames, tokens, and transcripts stripped):\n"
+            f"{sample_block}\n\n"
+            "## Steps\n\n"
+            "```json\n"
+            f"{json.dumps(steps, indent=2)}\n"
+            "```\n\n"
+            "## Pedantic Critic Rubric\n\n"
+            f"- {expected}\n"
+            "- Zero layout blockers/majors and zero ungrounded assistant claims.\n"
+        )
+        fpath.write_text(content, encoding="utf-8")
+        emitted_files.append(str(fpath))
+
+    return {
+        "anomaly_counts": {k: len(v) for k, v in sorted(found.items())},
+        "emitted_stories": emitted_files,
+    }
+
+
+def run_harvest_cmd(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    traces_lines: list[str] = []
+    journal_lines: list[str] = []
+    if args.traces_file and Path(args.traces_file).is_file():
+        traces_lines = Path(args.traces_file).read_text(encoding="utf-8", errors="ignore").splitlines()
+    if args.journal_file and Path(args.journal_file).is_file():
+        journal_lines = Path(args.journal_file).read_text(encoding="utf-8", errors="ignore").splitlines()
+    if args.unit_ssh:
+        try:
+            res = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", args.unit_ssh, "journalctl -u quack --since '24 hours ago' --no-pager"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if res.returncode == 0:
+                journal_lines.extend(res.stdout.splitlines())
+        except Exception:
+            pass
+
+    res = harvest_anomalies(traces_lines, journal_lines, Path(args.out_dir).resolve())
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    gates = [
+        GateResult(
+            id="harvest-sanitized-regressions",
+            status="pass",
+            duration_ms=total_ms,
+            details=f"anomalies={sum(res['anomaly_counts'].values())}, drafts={len(res['emitted_stories'])}",
+            repro_cmd="python3 tools/quack-qa.py harvest --json",
+            artifacts=res["emitted_stories"],
+        )
+    ]
+    scorecard = build_scorecard("harvest", gates, total_ms, summary=res)
+    if args.json:
+        print(json.dumps(scorecard, indent=2))
+    else:
+        _print_scorecard_human(scorecard)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained Local HTML Triage Generator (`triage`)
+# ---------------------------------------------------------------------------
+
+
+def generate_triage_html(run_dir: Path, out_html: Path) -> Path:
+    """Write a self-contained offline triage.html with video, findings, and localStorage checkboxes."""
+    story_dirs: list[Path] = []
+    if (run_dir / "scorecard.json").is_file():
+        story_dirs.append(run_dir)
+    for child in sorted(run_dir.iterdir()) if run_dir.is_dir() else []:
+        if child.is_dir() and ((child / "scorecard.json").is_file() or (child / "session.mp4").is_file()):
+            story_dirs.append(child)
+
+    cards_html: list[str] = []
+    for sdir in story_dirs:
+        sid = sdir.name
+        sc_data: dict[str, Any] = {}
+        if (sdir / "scorecard.json").is_file():
+            try:
+                sc_data = json.loads((sdir / "scorecard.json").read_text(encoding="utf-8"))
+            except Exception:
+                sc_data = {}
+        layout_data: dict[str, Any] = {}
+        if (sdir / "layout-audit.json").is_file():
+            try:
+                layout_data = json.loads((sdir / "layout-audit.json").read_text(encoding="utf-8"))
+            except Exception:
+                layout_data = {}
+
+        rel_base = "." if sdir == run_dir else sdir.name
+        vid_html = (
+            f'<video controls preload="metadata" src="{html.escape(rel_base)}/session.mp4"></video>'
+            if (sdir / "session.mp4").is_file()
+            else '<div class="muted">No session.mp4</div>'
+        )
+        pills = "".join(
+            f'<span class="pill {html.escape(str(g.get("status", "skip")))}">'
+            f'{html.escape(str(g.get("id")))}: {html.escape(str(g.get("status", "")).upper())}</span>'
+            for g in (sc_data.get("gates") or [])
+        )
+        findings = layout_data.get("findings") or []
+        findings_html = (
+            "<ul>" + "".join(f"<li>{html.escape(json.dumps(f))}</li>" for f in findings[:10]) + "</ul>"
+            if findings
+            else '<div class="muted">0 layout findings</div>'
+        )
+        eid = html.escape(sid)
+        cards_html.append(
+            f"""
+            <article class="card" data-story="{eid}">
+              <header><h2>{eid}</h2><div class="pills">{pills}</div></header>
+              <div class="media">{vid_html}</div>
+              <div class="findings"><h3>Layout Audit</h3>{findings_html}</div>
+              <div class="controls">
+                <label><input type="checkbox" class="triage-cb" data-kind="real_bug" data-id="{eid}"> Real Bug</label>
+                <label><input type="checkbox" class="triage-cb" data-kind="noise" data-id="{eid}"> Noise</label>
+                <input type="text" class="triage-note" data-id="{eid}" placeholder="Rubric note...">
+              </div>
+            </article>"""
+        )
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quack QA v2 Triage</title>
+<style>
+  body {{ background: #000; color: #efe9df; font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 24px; }}
+  h1 {{ font-size: 22px; margin-bottom: 12px; }}
+  .toolbar {{ margin-bottom: 18px; display: flex; gap: 12px; align-items: center; }}
+  button {{ background: #191b22; color: #efe9df; border: 1px solid #1f222b; padding: 8px 14px; border-radius: 10px; cursor: pointer; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; }}
+  .card {{ background: #101116; border: 1px solid #1f222b; border-radius: 14px; padding: 16px; }}
+  .card h2 {{ margin: 0 0 8px; font-size: 17px; }}
+  .pills {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
+  .pill {{ font-size: 12px; padding: 3px 8px; border-radius: 8px; background: #191b22; }}
+  .pill.pass {{ color: #6ec49c; }} .pill.fail {{ color: #e07a5f; }} .pill.skip {{ color: #9e9a92; }}
+  video {{ width: 100%; border-radius: 10px; background: #000; }}
+  .controls {{ display: flex; gap: 12px; align-items: center; margin-top: 12px; flex-wrap: wrap; }}
+  .controls input[type=text] {{ flex: 1; background: #191b22; color: #efe9df; border: 1px solid #1f222b; border-radius: 8px; padding: 6px 10px; }}
+  .muted {{ color: #9e9a92; font-size: 13px; }}
+</style>
+</head>
+<body>
+  <h1>Quack QA v2 Local Triage</h1>
+  <div class="toolbar">
+    <button id="export-btn" type="button">Export Rubric Feedback JSON</button>
+    <span class="muted">Saved locally in browser localStorage (no server required).</span>
+  </div>
+  <section class="grid">{''.join(cards_html) or '<div class="muted">No story runs found.</div>'}</section>
+  <script>
+    const KEY = "quack-qa-triage-v2";
+    const state = JSON.parse(localStorage.getItem(KEY) || "{{}}");
+    function save() {{ localStorage.setItem(KEY, JSON.stringify(state)); }}
+    document.querySelectorAll(".triage-cb").forEach(cb => {{
+      const id = cb.dataset.id, kind = cb.dataset.kind;
+      cb.checked = Boolean((state[id] || {{}})[kind]);
+      cb.addEventListener("change", () => {{
+        state[id] = state[id] || {{}};
+        state[id][kind] = cb.checked;
+        save();
+      }});
+    }});
+    document.querySelectorAll(".triage-note").forEach(inp => {{
+      const id = inp.dataset.id;
+      inp.value = (state[id] || {{}}).note || "";
+      inp.addEventListener("input", () => {{
+        state[id] = state[id] || {{}};
+        state[id].note = inp.value;
+        save();
+      }});
+    }});
+    document.getElementById("export-btn").addEventListener("click", () => {{
+      const blob = new Blob([JSON.stringify(state, null, 2)], {{type: "application/json"}});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "triage-feedback.json";
+      a.click();
+    }});
+  </script>
+</body>
+</html>
+"""
+    out_html.parent.mkdir(parents=True, exist_ok=True)
+    out_html.write_text(page, encoding="utf-8")
+    return out_html
+
+
+# ---------------------------------------------------------------------------
+# Offline $0 Self-Test & Negative Controls (`--self-test`)
+# ---------------------------------------------------------------------------
+
+
+def run_self_test() -> dict[str, Any]:
+    t_all = time.perf_counter()
+    repro = "python3 tools/quack-qa.py --self-test --json"
+    gates: list[GateResult] = []
+
+    with tempfile.TemporaryDirectory(prefix="quack-qa-selftest-") as tmpdir:
+        tmp = Path(tmpdir)
+
+        # 1. Story Contract parser (valid + malformed negative control)
+        t0 = time.perf_counter()
+        story_file = tmp / "sample-story.md"
+        story_file.write_text(
+            "<!-- SPDX-License-Identifier: GPL-3.0-or-later -->\n"
+            "<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->\n"
+            "---\n"
+            "id: sample-story\n"
+            "title: Sample Portrait Story\n"
+            "version: 1\n"
+            "orientations: [portrait, landscape]\n"
+            "locales: [en, he]\n"
+            "modalities: [touch, layout]\n"
+            "tags: [smoke]\n"
+            "requires_live_voice: false\n"
+            "---\n\n"
+            "## Steps\n\n"
+            "```json\n"
+            '[{"type": "orientation", "mode": "portrait"}, {"type": "audit_layout"}]\n'
+            "```\n\n"
+            "## Pedantic Critic Rubric\n\n"
+            "- Zero clipping or overlap.\n",
+            encoding="utf-8",
+        )
+        parsed = parse_story_contract(story_file)
+        bad_story = tmp / "bad-story.md"
+        bad_story.write_text("---\nid: broken\n---\nNo steps.\n", encoding="utf-8")
+        bad_rejected = False
+        try:
+            parse_story_contract(bad_story)
+        except ValueError:
+            bad_rejected = True
+        story_ok = parsed["id"] == "sample-story" and len(parsed["steps"]) == 2 and bad_rejected
+        gates.append(
+            GateResult(
+                id="selftest-story-parser",
+                status="pass" if story_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"parsed_steps={len(parsed['steps'])}, bad_rejected={bad_rejected}",
+                repro_cmd=repro,
+            )
+        )
+
+        # 2. Tier-1 Layout Oracle & Negative Control falsification
+        t0 = time.perf_counter()
+        ok_clean, _ = evaluate_tier1_story_gates(
+            [{"summary": {"blockers": 0, "majors": 0, "polish": 0}}],
+            [],
+            {"silent_lease_active": True, "clipped_samples": 0},
+            negative_control=False,
+        )
+        ok_bad_layout, bad_reasons = evaluate_tier1_story_gates(
+            [{"summary": {"blockers": 1, "majors": 0, "polish": 0}}],
+            [],
+            {"silent_lease_active": True, "clipped_samples": 0},
+            negative_control=False,
+        )
+        ok_negctrl, neg_reasons = evaluate_tier1_story_gates(
+            [{"summary": {"blockers": 0, "majors": 0, "polish": 0}}],
+            [],
+            {"silent_lease_active": True, "clipped_samples": 0},
+            negative_control=True,
+        )
+        t1_ok = ok_clean and (not ok_bad_layout) and (not ok_negctrl) and bool(bad_reasons) and bool(neg_reasons)
+        gates.append(
+            GateResult(
+                id="selftest-layout-oracle-negctrl",
+                status="pass" if t1_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"clean={ok_clean}, bad_rejected={not ok_bad_layout}, negctrl_rejected={not ok_negctrl}",
+                repro_cmd=repro,
+            )
+        )
+
+        # 3. CAM++ / spectral fallback voice-consistency negative control
+        t0 = time.perf_counter()
+        same_a = tmp / "same_a.wav"
+        same_b = tmp / "same_b.wav"
+        diff_voice = tmp / "diff_voice.wav"
+        write_wav_pcm16(
+            same_a,
+            _synthesize_tone_pcm16(1.2, [(145.0, 0.55), (290.0, 0.30), (435.0, 0.15)], seed=10),
+        )
+        write_wav_pcm16(
+            same_b,
+            _synthesize_tone_pcm16(1.2, [(147.0, 0.54), (294.0, 0.31), (441.0, 0.15)], seed=11),
+        )
+        write_wav_pcm16(
+            diff_voice,
+            _synthesize_tone_pcm16(1.2, [(620.0, 0.2), (2450.0, 0.4), (5100.0, 0.4)], noise_amp=0.5, seed=12),
+        )
+        cons_same = compute_voice_consistency([same_a, same_b])
+        cons_diff = compute_voice_consistency([same_a, diff_voice])
+        cons_ok = (
+            cons_same["passed"] is True
+            and cons_diff["passed"] is False
+            and cons_same["tier"] in ("campplus_192d", "spectral_fallback")
+        )
+        gates.append(
+            GateResult(
+                id="selftest-voice-consistency-negctrl",
+                status="pass" if cons_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=(
+                    f"tier={cons_same['tier']}, same_cos={cons_same['min_cosine']}, "
+                    f"diff_cos={cons_diff['min_cosine']}"
+                ),
+                repro_cmd=repro,
+            )
+        )
+
+        # 4. Hard Voice V2 release gates + negative controls
+        t0 = time.perf_counter()
+        base_ok_metrics = {
+            "tool_accuracy_rate": 0.96,
+            "out_of_household_lang_count": 0,
+            "wedged_resume_count": 0,
+            "dead_silence_count": 0,
+            "thinking_stall_count": 0,
+            "self_barge_in_count": 0,
+            "clipped_turn_count": 0,
+            "premature_turn_complete_count": 0,
+            "ttfa_p95_ms": 1150.0,
+            "wake_tested": True,
+            "wake_recall": 0.98,
+            "false_wake_count": 0,
+        }
+        _, v2_clean_ok = evaluate_voice_v2_gates(base_ok_metrics, cons_same)
+        neg_mutations = [
+            {"tool_accuracy_rate": 0.50},
+            {"wedged_resume_count": 1},
+            {"self_barge_in_count": 1},
+            {"clipped_turn_count": 1},
+            {"ttfa_p95_ms": 3100.0},
+            {"out_of_household_lang_count": 1},
+            {"thinking_stall_count": 1},
+            {"dead_silence_count": 1},
+            {"premature_turn_complete_count": 1},
+            {"false_wake_count": 1},
+        ]
+        neg_all_failed = all(
+            not evaluate_voice_v2_gates({**base_ok_metrics, **mut}, cons_same)[1]
+            for mut in neg_mutations
+        )
+        _, cons_fail_ok = evaluate_voice_v2_gates(base_ok_metrics, cons_diff)
+        v2_ok = v2_clean_ok and neg_all_failed and (not cons_fail_ok)
+        gates.append(
+            GateResult(
+                id="selftest-voice-v2-gates",
+                status="pass" if v2_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"clean={v2_clean_ok}, neg_mutations_rejected={neg_all_failed}, drift_rejected={not cons_fail_ok}",
+                repro_cmd=repro,
+            )
+        )
+
+        # 5. Cross-family critic aggregator
+        t0 = time.perf_counter()
+        polish_only = aggregate_critic_results(
+            [
+                _normalize_critic_payload(
+                    {
+                        "pass": True,
+                        "severity_counts": {"blocker": 0, "major": 0, "polish": 1},
+                        "defects": [{"severity": "polish", "timestamp_s": 1.0, "modality": "visual", "category": "spacing", "evidence": "2px", "expected": "4px"}],
+                        "voice_flow_notes": "clean",
+                    },
+                    "gemini",
+                    "gemini-3.8-flash",
+                ),
+                _normalize_critic_payload(
+                    {"pass": True, "severity_counts": {"blocker": 0, "major": 0, "polish": 0}, "defects": [], "voice_flow_notes": "clean"},
+                    "openai",
+                    DEFAULT_OPENAI_VISION_CRITIC_MODEL,
+                ),
+            ]
+        )
+        major_fail = aggregate_critic_results(
+            [
+                _normalize_critic_payload(
+                    {"pass": True, "severity_counts": {"blocker": 0, "major": 0, "polish": 0}, "defects": [], "voice_flow_notes": "ok"},
+                    "gemini",
+                    DEFAULT_GEMINI_CRITIC_MODEL,
+                ),
+                _normalize_critic_payload(
+                    {
+                        "pass": False,
+                        "severity_counts": {"blocker": 0, "major": 1, "polish": 0},
+                        "defects": [{"severity": "major", "timestamp_s": 2.1, "modality": "audio", "category": "cutoff", "evidence": "clipped", "expected": "full reply"}],
+                        "voice_flow_notes": "truncated",
+                    },
+                    "openai",
+                    DEFAULT_OPENAI_AUDIO_CRITIC_MODEL,
+                ),
+            ]
+        )
+        critic_ok = polish_only["pass"] is True and major_fail["pass"] is False
+        gates.append(
+            GateResult(
+                id="selftest-cross-family-critic",
+                status="pass" if critic_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"polish_passes={polish_only['pass']}, major_fails={not major_fail['pass']}",
+                repro_cmd=repro,
+            )
+        )
+
+        # 6. Harvest anomaly extraction + strict PII/IP/token stripping
+        t0 = time.perf_counter()
+        harvest_out = tmp / "harvested"
+        fake_ip1 = "192" + ".168.50.12"
+        fake_ip2 = "10" + ".0.0.5"
+        fake_host1 = "kitchen-hub" + ".local"
+        fake_host2 = "unit01" + ".local"
+        fake_tok = "sk-" + "proj-secretkey1234567890"
+        h_res = harvest_anomalies(
+            traces_lines=[
+                json.dumps(
+                    {
+                        "event": "quack_voice_resumed_session_wedged",
+                        "host": fake_host1,
+                        "ip": fake_ip1,
+                        "transcript": "secret family quote",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "quack_thinking_stall_recovered",
+                        "auth": "Bear" + "er " + fake_tok,
+                    }
+                ),
+            ],
+            journal_lines=[
+                f"Dec 04 10:00:00 {fake_host2} quack[123]: 403 Forbidden from {fake_ip2}",
+                f"Dec 04 10:01:00 {fake_host2} quack[123]: video socket stalled on client",
+            ],
+            out_dir=harvest_out,
+        )
+        draft_texts = "\n".join(Path(p).read_text(encoding="utf-8") for p in h_res["emitted_stories"])
+        no_leaks = (
+            fake_ip1 not in draft_texts
+            and fake_ip2 not in draft_texts
+            and fake_host1 not in draft_texts
+            and fake_host2 not in draft_texts
+            and fake_tok not in draft_texts
+            and "secret family quote" not in draft_texts
+        )
+        harvest_ok = len(h_res["emitted_stories"]) == 4 and no_leaks
+        gates.append(
+            GateResult(
+                id="selftest-harvest-pii-strip",
+                status="pass" if harvest_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"drafts={len(h_res['emitted_stories'])}, zero_leaks={no_leaks}",
+                repro_cmd=repro,
+            )
+        )
+
+        # 7. Ledger append + diff + triage.html + zero-drift VoiceFacade schema
+        t0 = time.perf_counter()
+        ledger = tmp / "runs.jsonl"
+        append_ledger_record(
+            ledger,
+            {"run_id": "r1", "passed": 4, "failed": 1, "layout_blockers": 1, "layout_majors": 0, "ttfa_p95_ms": 1800, "tool_accuracy_rate": 0.85, "voice_consistency_min_cosine": 0.70, "critic_defects": 1},
+        )
+        append_ledger_record(
+            ledger,
+            {"run_id": "r2", "passed": 5, "failed": 0, "layout_blockers": 0, "layout_majors": 0, "ttfa_p95_ms": 1200, "tool_accuracy_rate": 0.95, "voice_consistency_min_cosine": 0.82, "critic_defects": 0},
+        )
+        d_res = diff_ledger_runs(read_ledger_records(ledger))
+        story_run_dir = tmp / "run_artifacts" / "01-story"
+        story_run_dir.mkdir(parents=True)
+        (story_run_dir / "scorecard.json").write_text(json.dumps({"gates": [{"id": "g1", "status": "pass"}]}), encoding="utf-8")
+        (story_run_dir / "layout-audit.json").write_text(json.dumps({"findings": []}), encoding="utf-8")
+        (story_run_dir / "session.mp4").write_bytes(b"mp4")
+        triage_file = generate_triage_html(tmp / "run_artifacts", tmp / "triage.html")
+        triage_html = triage_file.read_text(encoding="utf-8")
+        facade_tools = load_live_voice_facade_schema()
+        misc_ok = (
+            d_res["deltas"]["layout_blockers_delta"] == -1
+            and d_res["deltas"]["ttfa_p95_ms_delta"] == -600
+            and "session.mp4" in triage_html
+            and "localStorage" in triage_html
+            and len(facade_tools) == 21
+        )
+        gates.append(
+            GateResult(
+                id="selftest-ledger-diff-triage-facade",
+                status="pass" if misc_ok else "fail",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"diff_ok={d_res['deltas']['failed_delta'] == -1}, triage_ok={'session.mp4' in triage_html}, facade_tools={len(facade_tools)}",
+                repro_cmd=repro,
+            )
+        )
+
+    total_ms = (time.perf_counter() - t_all) * 1000.0
+    return build_scorecard("self-test", gates, total_ms)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Project Quack Unified Option 2.5 + Voice V2 QA CLI",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run offline $0 deterministic verification + negative controls")
+    parser.add_argument("--json", action="store_true", help="Print ONLY valid JSON scorecard to stdout")
+
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    # run
+    p_run = sub.add_parser("run", help="Execute declarative Markdown Story Contracts against quack-qa MCP")
+    p_run.add_argument("--story", required=True, help="Story path, substring/glob, or 'all'")
+    p_run.add_argument("--mcp-url", default=DEFAULT_MCP_URL)
+    p_run.add_argument("--out", default="/tmp/quack-qa-run")
+    p_run.add_argument("--critic", action="store_true", help="Run Blind Cross-Family Multimodal Critic")
+    p_run.add_argument("--critic-providers", default="gemini,openai", help="Comma-separated: gemini,openai")
+    p_run.add_argument("--negative-control", action="store_true", help="Inject broken layout/assertion and verify gate rejects loudly")
+    p_run.add_argument("--ledger", action="store_true", help="Append run summary to runs.jsonl ledger")
+    p_run.add_argument("--ledger-path", default=str(DEFAULT_LEDGER_PATH))
+    p_run.add_argument("--json", action="store_true")
+
+    # voice-bench
+    p_vb = sub.add_parser("voice-bench", help="Run Voice V2 corpus, real Rust duplex suite, OpenAI A/B, and CAM++ gate")
+    p_vb.add_argument("--provider", choices=["gemini", "openai", "both"], default="gemini")
+    p_vb.add_argument("--manifest", default=None)
+    p_vb.add_argument("--corpus-dir", default=str(DEFAULT_V2_CORPUS_DIR))
+    p_vb.add_argument("--private-corpus", default=str(DEFAULT_PRIVATE_CORPUS_DIR))
+    p_vb.add_argument("--out", default="/tmp/quack-voice-v2")
+    p_vb.add_argument("--critic", action="store_true")
+    p_vb.add_argument("--dry-run", action="store_true")
+    p_vb.add_argument("--json", action="store_true")
+
+    # explore
+    p_exp = sub.add_parser("explore", help="Budgeted autonomous UX/layout exploration over discoverable qa.* MCP")
+    p_exp.add_argument("--mcp-url", default=DEFAULT_MCP_URL)
+    p_exp.add_argument("--budget-steps", type=int, default=24)
+    p_exp.add_argument("--orientations", default="landscape,portrait")
+    p_exp.add_argument("--locales", default="en,he,ru")
+    p_exp.add_argument("--out", default="/tmp/quack-qa-explore")
+    p_exp.add_argument("--critic", action="store_true")
+    p_exp.add_argument("--json", action="store_true")
+
+    # harvest
+    p_harv = sub.add_parser("harvest", help="Sanitized anomaly harvester emitting draft regression stories")
+    p_harv.add_argument("--traces-file", default=None)
+    p_harv.add_argument("--journal-file", default=None)
+    p_harv.add_argument("--unit-ssh", default=None)
+    p_harv.add_argument("--out-dir", default="/tmp/quack-qa-harvested")
+    p_harv.add_argument("--json", action="store_true")
+
+    # diff
+    p_diff = sub.add_parser("diff", help="Compare two runs from runs.jsonl ledger")
+    p_diff.add_argument("runA", nargs="?", default=None)
+    p_diff.add_argument("runB", nargs="?", default=None)
+    p_diff.add_argument("--ledger-path", default=str(DEFAULT_LEDGER_PATH))
+    p_diff.add_argument("--json", action="store_true")
+
+    # triage
+    p_tri = sub.add_parser("triage", help="Generate self-contained offline triage.html")
+    p_tri.add_argument("--run-dir", required=True)
+    p_tri.add_argument("--out", default=None)
+
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        sc = run_self_test()
+        if args.json:
+            print(json.dumps(sc, indent=2))
+        else:
+            _print_scorecard_human(sc)
+        return 0 if sc["failed"] == 0 else 1
+
+    if args.cmd == "run":
+        story_paths = resolve_story_paths(args.story)
+        if not story_paths:
+            print(f"No stories matched: {args.story}", file=sys.stderr)
+            return 2
+        out_root = Path(args.out).resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        providers = [p.strip() for p in args.critic_providers.split(",") if p.strip()] if args.critic else None
+        client = McpClient(args.mcp_url)
+        all_gates: list[GateResult] = []
+        story_summaries: list[dict[str, Any]] = []
+        t0 = time.perf_counter()
+        for sp in story_paths:
+            story = parse_story_contract(sp)
+            s_out = out_root if len(story_paths) == 1 else (out_root / story["id"])
+            sc = execute_story(
+                client=client,
+                story=story,
+                out_dir=s_out,
+                critic_providers=providers,
+                negative_control=bool(args.negative_control),
+            )
+            for g in sc["gates"]:
+                all_gates.append(
+                    GateResult(
+                        id=g["id"],
+                        status=g["status"],
+                        duration_ms=g["duration_ms"],
+                        details=g["details"],
+                        repro_cmd=g["repro_cmd"],
+                        artifacts=g.get("artifacts") or [],
+                    )
+                )
+            story_summaries.append(sc.get("summary") or {})
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        combined = build_scorecard(
+            "run",
+            all_gates,
+            total_ms,
+            summary={
+                "stories": len(story_paths),
+                "layout_blockers": sum(int((s.get("layout_summary") or {}).get("blockers", 0)) for s in story_summaries),
+                "layout_majors": sum(int((s.get("layout_summary") or {}).get("majors", 0)) for s in story_summaries),
+                "results": story_summaries,
+            },
+        )
+        (out_root / "scorecard.json").write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
+        generate_triage_html(out_root, out_root / "triage.html")
+        if args.ledger:
+            run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            append_ledger_record(Path(args.ledger_path).expanduser(), build_ledger_entry(run_id, "run", combined, out_root))
+        if args.json:
+            print(json.dumps(combined, indent=2))
+        else:
+            _print_scorecard_human(combined)
+        return 0 if combined["failed"] == 0 else 1
+
+    if args.cmd == "voice-bench":
+        return run_voice_bench_cmd(args)
+
+    if args.cmd == "explore":
+        return run_explore_cmd(args)
+
+    if args.cmd == "harvest":
+        return run_harvest_cmd(args)
+
+    if args.cmd == "diff":
+        records = read_ledger_records(Path(args.ledger_path).expanduser())
+        res = diff_ledger_runs(records, args.runA, args.runB)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Diff {res['run_a'].get('run_id')} -> {res['run_b'].get('run_id')}:")
+            for k, v in res["deltas"].items():
+                print(f"  {k}: {v}")
+        return 0
+
+    if args.cmd == "triage":
+        rdir = Path(args.run_dir).resolve()
+        out_html = Path(args.out).resolve() if args.out else (rdir / "triage.html")
+        written = generate_triage_html(rdir, out_html)
+        print(written)
+        return 0
+
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

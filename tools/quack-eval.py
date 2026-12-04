@@ -446,6 +446,47 @@ def run_voice_bakeoff_selftest_gate() -> GateResult:
     )
 
 
+def run_quack_qa_selftest_gate() -> GateResult:
+    cmd = [sys.executable, "tools/quack-qa.py", "--self-test", "--json"]
+    repro_cmd = "python3 tools/quack-qa.py --self-test --json"
+    t0 = time.perf_counter()
+    res = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    try:
+        scorecard = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        err_detail = _tail_line(res.stderr or res.stdout, str(exc))
+        return GateResult(
+            id="quack-qa-selftest",
+            status="fail",
+            duration_ms=elapsed_ms,
+            details=f"invalid JSON from quack-qa.py --self-test (rc={res.returncode}): {err_detail}",
+            repro_cmd=repro_cmd,
+            subchecks=[],
+        )
+
+    passed = int(scorecard.get("passed", 0))
+    skipped = int(scorecard.get("skipped", 0))
+    failed = int(scorecard.get("failed", 0))
+    subchecks = scorecard.get("gates", [])
+    status = "pass" if res.returncode == 0 and failed == 0 else "fail"
+    details = f"{passed} passed, {skipped} skipped, {failed} failed"
+    return GateResult(
+        id="quack-qa-selftest",
+        status=status,
+        duration_ms=elapsed_ms,
+        details=details,
+        repro_cmd=repro_cmd,
+        subchecks=subchecks,
+    )
+
+
 def _run_quackctl(
     quackctl_args: list[str],
     fallback_repro: str,
@@ -1533,9 +1574,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "media", "ui", "all"],
+        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "media", "ui", "qa-v2", "all"],
         default="os",
-        help="Evaluation scope to execute (default: os; voice-live runs Layer B + C1 live 0 dB voice pipeline)",
+        help="Evaluation scope to execute (default: os; qa-v2 runs unified QA v2 self-tests)",
     )
     parser.add_argument(
         "--json",
@@ -1578,6 +1619,7 @@ def main() -> int:
 
     if args.scope in ("voice", "all"):
         gates.append(run_voice_bakeoff_selftest_gate())
+        gates.append(run_quack_qa_selftest_gate())
         gates.append(run_voice_gate(require_runnable=args.scope == "voice"))
         gates.append(run_voice_facade_ab_gate(require_runnable=args.scope == "voice"))
         gates.append(run_voice_duplex_scorecard_gate(require_runnable=args.scope == "voice"))
@@ -1588,7 +1630,12 @@ def main() -> int:
     if args.scope == "voice-live":
         gates.extend(run_voice_live_gates(args.out))
 
+    if args.scope == "qa-v2":
+        gates.append(run_quack_qa_selftest_gate())
+
     if args.scope in ("ui", "all"):
+        if args.scope == "ui":
+            gates.append(run_quack_qa_selftest_gate())
         gates.append(run_ui_gate())
 
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
