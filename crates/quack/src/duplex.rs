@@ -362,7 +362,10 @@ impl Default for FollowupPolicy {
             media_max: Duration::from_secs(8),
             speaking_barge_in_grace: Duration::from_millis(350),
             media_barge_in_grace: Duration::from_millis(450),
-            media_tail_mute: Duration::from_millis(650),
+            // After 420 ms of FIFO/reverb mute, buffer the onset of a quick "again"
+            // (often 450–650 ms after playback). Sustained neural VAD confirms 260 ms
+            // of speech before unconfirmed_followup releases those first frames.
+            media_tail_mute: Duration::from_millis(420),
         }
     }
 }
@@ -1280,10 +1283,10 @@ mod tests {
         ctrl.on_media_started(sid, t0);
         assert!(ctrl.on_media_finished(sid, t0 + Duration::from_secs(2), true));
         let done_at = t0 + Duration::from_secs(2);
-        // Trailing acoustic/FIFO tail (650 ms) is muted before uplink resumes.
+        // Trailing acoustic/FIFO tail (420 ms) is muted before uplink resumes.
         assert!(!ctrl.can_stream_mic_at(done_at, true));
-        assert!(!ctrl.can_stream_mic_at(done_at + Duration::from_millis(649), true));
-        assert!(ctrl.can_stream_mic_at(done_at + Duration::from_millis(650), true));
+        assert!(!ctrl.can_stream_mic_at(done_at + Duration::from_millis(419), true));
+        assert!(ctrl.can_stream_mic_at(done_at + Duration::from_millis(420), true));
 
         // Explicit local barge-in unmutes immediately (0 ms delay) so user's words stream.
         let sid2 = SourceId(89);

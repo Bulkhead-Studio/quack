@@ -861,6 +861,7 @@ impl QuackApplianceController {
                 PlaybackComplete,
                 OpeningGuardTimeout,
                 SilentAckCloseTimeout,
+                PendingSoundReleaseTimeout,
                 UplinkFailed(String),
                 UplinkClosed,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
@@ -1058,6 +1059,10 @@ impl QuackApplianceController {
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
+            // Input up to the accepted call belongs to the acknowledged request. Keep it
+            // for language selection and memory. New speech invalidates this boundary.
+            let mut silent_ack_request_end: Option<usize> = None;
+            let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
             let mut sound_post_turn_fence = false;
             let mut last_completed_turn_had_sound = false;
             let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
@@ -1121,6 +1126,11 @@ impl QuackApplianceController {
                             }
                         }, if silent_ack_close_deadline.is_some() => LoopAction::SilentAckCloseTimeout,
                         _ = async {
+                            if let Some(deadline) = pending_sound_release_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if pending_sound_release_deadline.is_some() => LoopAction::PendingSoundReleaseTimeout,
+                        _ = async {
                             if let Some(rx) = audio_drain_rx.as_mut() {
                                 let _ = rx.await;
                             }
@@ -1157,6 +1167,14 @@ impl QuackApplianceController {
                         );
                     }
                 }
+                if sound_post_turn_fence
+                    && !voice_sound_owning_speaker(
+                        &runtime, pending_sound, draining_sound, &sound_boundary, voice_sound,
+                    )
+                {
+                    sound_post_turn_fence = false;
+                }
+                let mut voice_event = None;
                 match action {
                     LoopAction::Cancelled => break,
                     LoopAction::UplinkClosed => {}
@@ -1182,15 +1200,7 @@ impl QuackApplianceController {
                     }
                     LoopAction::OpeningGuardTimeout => {
                         let transport_meta = session.take_suppressed_meta_asr_output();
-                        let sound_fenced = sound_post_turn_fence
-                            && !saw_user_input_transcript
-                            && voice_sound_owning_speaker(
-                                &runtime,
-                                pending_sound,
-                                draining_sound,
-                                &sound_boundary,
-                                voice_sound,
-                            );
+                        let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
                         if let Some(flushed) = opening_guard.flush_if_ready(transport_meta)
                             && !suppress_post_tool_sound_audio
                             && !suppress_post_tool_chime_audio
@@ -1235,6 +1245,9 @@ impl QuackApplianceController {
                     LoopAction::SilentAckCloseTimeout => {
                         silent_ack_close_deadline = None;
                         if close_on_terminal_turn
+                            && silent_ack_request_end
+                                .and_then(|end| heard.get(end..))
+                                .is_some_and(|followup| followup.trim().is_empty())
                             && in_flight_tools.is_empty()
                             && pending_turn_closure
                                 == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
@@ -1271,6 +1284,7 @@ impl QuackApplianceController {
                             continue;
                         }
                         silent_ack_close_deadline = None;
+                        pending_sound_release_deadline = None;
                         sound_post_turn_fence = false;
                         opening_guard.reset();
                         consecutive_zero_pcm_bytes = 0;
@@ -1653,7 +1667,18 @@ impl QuackApplianceController {
                                     completed.res.output,
                                 )
                                 .await;
+                            if pending_sound.is_some()
+                                && in_flight_tools.is_empty()
+                                && audio_feeder.is_none()
+                                && audio_drain_rx.is_none()
+                                && stream_bg.lock().unwrap().is_none()
+                            {
+                                pending_sound_release_deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_millis(1_200),
+                                );
+                            }
                             if close_on_terminal_turn
+                                && silent_ack_request_end.is_some()
                                 && in_flight_tools.is_empty()
                                 && suppress_post_tool_chime_audio
                                 && post_tool_output_suppressed
@@ -1783,7 +1808,23 @@ impl QuackApplianceController {
                             }
                         }
                     }
-                    LoopAction::Voice(event) => match event {
+                    LoopAction::PendingSoundReleaseTimeout => {
+                        pending_sound_release_deadline = None;
+                        if pending_sound.is_some()
+                            && in_flight_tools.is_empty()
+                            && audio_feeder.is_none()
+                            && audio_drain_rx.is_none()
+                            && stream_bg.lock().unwrap().is_none()
+                        {
+                            // A silent provider can omit TurnComplete. Use the regular boundary
+                            // to finish this request, release the pack and reset for follow-up.
+                            voice_event = Some(Ok(Some(VoiceEvent::TurnComplete)));
+                        }
+                    }
+                    LoopAction::Voice(event) => voice_event = Some(event),
+                }
+                if let Some(event) = voice_event {
+                    match event {
                         Ok(Some(VoiceEvent::SessionReady)) => {
                             timer.mark_ws_ready();
                             mark_setup_ready();
@@ -1813,6 +1854,8 @@ impl QuackApplianceController {
                                     .unwrap_or_default();
                             if !delta_safe.trim().is_empty() {
                                 saw_user_input_transcript = true;
+                                silent_ack_close_deadline = None;
+                                silent_ack_request_end = None;
                                 if !voice_sound_owning_speaker(
                                     &runtime,
                                     pending_sound,
@@ -1856,6 +1899,8 @@ impl QuackApplianceController {
                             }
                             if !saw_user_input_transcript && !safe_heard.trim().is_empty() {
                                 saw_user_input_transcript = true;
+                                silent_ack_close_deadline = None;
+                                silent_ack_request_end = None;
                                 if !voice_sound_owning_speaker(
                                     &runtime,
                                     pending_sound,
@@ -1909,6 +1954,8 @@ impl QuackApplianceController {
                                 }
                                 if !safe_heard.trim().is_empty() {
                                     saw_user_input_transcript = true;
+                                    silent_ack_close_deadline = None;
+                                    silent_ack_request_end = None;
                                     if !voice_sound_owning_speaker(
                                         &runtime,
                                         pending_sound,
@@ -1950,15 +1997,7 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            let sound_fenced = sound_post_turn_fence
-                                && !saw_user_input_transcript
-                                && voice_sound_owning_speaker(
-                                    &runtime,
-                                    pending_sound,
-                                    draining_sound,
-                                    &sound_boundary,
-                                    voice_sound,
-                                );
+                            let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
                             if suppress_post_tool_sound_audio
                                 || suppress_post_tool_chime_audio
                                 || suppress_post_tool_noise_output
@@ -2057,6 +2096,7 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            pending_sound_release_deadline = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
                                     audio_drain_rx.is_some() || turn_complete_pending,
@@ -2070,15 +2110,7 @@ impl QuackApplianceController {
                                 runtime.ctx.traces.record_dropped_stale_audio(1);
                                 continue;
                             }
-                            let sound_fenced = sound_post_turn_fence
-                                && !saw_user_input_transcript
-                                && voice_sound_owning_speaker(
-                                    &runtime,
-                                    pending_sound,
-                                    draining_sound,
-                                    &sound_boundary,
-                                    voice_sound,
-                                );
+                            let sound_fenced = sound_post_turn_fence && !saw_user_input_transcript;
                             if suppress_post_tool_sound_audio
                                 || suppress_post_tool_chime_audio
                                 || suppress_post_tool_noise_output
@@ -2171,9 +2203,7 @@ impl QuackApplianceController {
                             name,
                             mut arguments,
                         })) => {
-                            silent_ack_close_deadline = None;
                             mark_setup_ready();
-                            local_barge_in_suppress_output = false;
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
                             {
@@ -2201,6 +2231,10 @@ impl QuackApplianceController {
                                     break;
                                 }
                             }
+                            silent_ack_close_deadline = None;
+                            silent_ack_request_end = Some(heard.len());
+                            pending_sound_release_deadline = None;
+                            local_barge_in_suppress_output = false;
                             let started_ms = timer.elapsed_ms();
                             let (canonical_tool, canonical_args) =
                                 quack_agent::voice_facade::resolve_voice_facade_call(
@@ -2502,6 +2536,7 @@ impl QuackApplianceController {
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
                             silent_ack_close_deadline = None;
+                            pending_sound_release_deadline = None;
                             sound_post_turn_fence = false;
                             if !provider_responded_in_turn {
                                 spurious_pre_output_interrupt = true;
@@ -2595,6 +2630,7 @@ impl QuackApplianceController {
                             let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
+                            pending_sound_release_deadline = None;
                             mark_setup_ready();
                             local_barge_in_suppress_output = false;
                             memory_socket_used |= memory_request.used_memory();
@@ -2871,7 +2907,7 @@ impl QuackApplianceController {
                             }
                             break;
                         }
-                    },
+                    }
                 }
                 if !thinking_notified && !speaking_notified
                     && audio_drain_rx.is_none() && in_flight_tools.is_empty()
@@ -5714,6 +5750,22 @@ mod capture_tests {
     #[cfg(feature = "qa")]
     #[test]
     fn silent_ack_youtube_play_without_turn_complete_closes_cleanly_within_1s() {
+        exercise_silent_ack_timeout(None);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn silent_ack_timeout_keeps_genuine_followup_open() {
+        for followup in [
+            VoiceEvent::InputTranscript("What time is it?".into()),
+            VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())),
+        ] {
+            exercise_silent_ack_timeout(Some(followup));
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    fn exercise_silent_ack_timeout(followup: Option<VoiceEvent>) {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::default();
         cfg.paths.state_dir = dir.path().display().to_string();
@@ -5736,19 +5788,47 @@ mod capture_tests {
         session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
             "Play ducks on YouTube".into(),
         )));
-        session.push_ok(VoiceEvent::ToolCall {
+        let play = || VoiceEvent::ToolCall {
             call_id: "yt-silent-1".into(),
             name: "youtube".into(),
             arguments: json!({ "action": "play", "query": "ducks" }),
-        });
+        };
+        session.push_ok(play());
         // Intentionally do NOT push TurnComplete (reproduces Gemini obeying silent prompt rule).
         controller.inject_qa_voice(session.clone());
 
         let started = Instant::now();
-        let _handle = controller
+        let handle = controller
             .start_live_voice_turn(player, core_tx, ui_tx, None)
             .unwrap();
 
+        let deadline = started + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+        if let Some(followup) = followup {
+            session.push_ok(followup);
+            std::thread::sleep(Duration::from_millis(800));
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: "followup-clock".into(),
+                name: "clock_now".into(),
+                arguments: json!({}),
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while session.tool_response_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(responses.len(), 2, "silent ack closed over the follow-up");
+            assert_eq!(responses[1].0, "followup-clock");
+            drop(responses);
+            assert!(!session.is_closed());
+            handle.cancel(&controller);
+            return;
+        }
+        // A retransmission of the accepted call cannot cancel the armed close.
+        session.push_ok(play());
         let deadline = Instant::now() + Duration::from_millis(1_800);
         let mut saw_done = false;
         let mut saw_speaking = false;
@@ -5790,7 +5870,54 @@ mod capture_tests {
 
     #[cfg(feature = "qa")]
     #[test]
-    fn pre_tool_speech_plus_sounds_play_fences_stray_second_turn_and_duplicate_sound() {
+    fn pending_sound_without_turn_complete_releases_and_finished_sound_allows_pretranscript_replay() {
+        let (_dir, controller) = duck_sound_controller();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Play a duck".into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "duck-1".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        // No provider TurnComplete or lead-in. The bridge must hand the clip to media.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while controller.voice_sound_boundary.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let id = controller.voice_sound_boundary.swap(0, Ordering::AcqRel);
+        assert_ne!(id, 0, "no sound boundary before the Thinking watchdog");
+        let sounds = &controller.runtime().ctx.sounds;
+        assert_eq!(sounds.active().unwrap().presentation_id, id);
+        assert!(core_rx.try_iter().any(|ev| matches!(ev, CoreEvent::QuackVoicePauseMic)));
+        assert!(sounds.stop_audio_for_presentation(id));
+        assert!(sounds.active().unwrap().audio_stopped);
+
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "duck-again".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "replay" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let responses = session.tool_responses.lock().unwrap();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[1].2["status"], "replaying");
+        drop(responses);
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    fn duck_sound_controller() -> (tempfile::TempDir, Arc<QuackApplianceController>) {
         let dir = tempfile::tempdir().unwrap();
         let packs_dir = dir.path().join("packs");
         std::fs::create_dir_all(packs_dir.join("duck")).unwrap();
@@ -5806,6 +5933,13 @@ mod capture_tests {
         rt_cfg.packs_dir = Some(packs_dir);
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        (dir, controller)
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn pre_tool_speech_plus_sounds_play_fences_stray_second_turn_and_duplicate_sound() {
+        let (_dir, controller) = duck_sound_controller();
 
         let player = audio::Player::headless(48_000);
         let (core_tx, core_rx) = std::sync::mpsc::channel();

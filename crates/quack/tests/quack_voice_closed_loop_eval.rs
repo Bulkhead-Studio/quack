@@ -4496,6 +4496,8 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
 
     // 1. Start active -14 dBFS multi-harmonic music on AudioRail::Media and warm AEC3 for 1.5 s.
     app.start_background_music(-14.0);
+    app.core.tick_timers();
+    let music_started = Instant::now();
     for tick in 0..75usize {
         app.tick_20ms_with_wake(&[], Some(&monitor), wake_tx_opt.as_ref());
         if tick % 25 == 0 {
@@ -4528,6 +4530,9 @@ fn closed_loop_positive_wake_over_active_music_and_ducking() {
             "expected AEC3 ERLE >= 10 dB on active multi-harmonic music, got {erle:.2} dB"
         );
     }
+
+    // Offline ticks advance audio faster than the core's 900 ms wall-clock wake grace.
+    std::thread::sleep(Duration::from_millis(950).saturating_sub(music_started.elapsed()));
 
     // 2. Speak positive wake phrase ("Okay Nabu") over active -14 dBFS playing music.
     let raw_wake = read_wav_16k_mono(
@@ -8752,7 +8757,28 @@ mod quiet_duplex_and_pragmatics_eval {
 
     #[test]
     fn post_sound_articulated_again_flushes_preroll_without_clipping_and_replays() {
+        let (mut app, voice) = naturally_finished_duck_sound();
+        assert_articulated_sound_replay(&mut app, &voice, Some("עוד פעם"));
+    }
+
+    #[test]
+    fn post_sound_natural_finish_allows_pre_transcript_replay_and_no_mic_repause() {
+        let (mut app, voice) = naturally_finished_duck_sound();
+        let traces_before = app.controller.runtime().ctx.traces.recent(5).len();
+        voice.push(VoiceEvent::TurnComplete);
+        // Observe the bridge processing the delayed boundary before exercising the actual mic.
+        assert!(app.wait(WAIT, |a| a.controller.runtime().ctx.traces.recent(5).len() > traces_before));
+        assert_eq!(app.snap()["state"], "listening");
+        assert_articulated_sound_replay(&mut app, &voice, None);
+    }
+
+    fn naturally_finished_duck_sound() -> (Appliance, Arc<EvalVoiceSession>) {
         let mut app = Appliance::new(false);
+        app.controller.runtime().ctx.set_locale(LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into()],
+            follow_spoken_language: true,
+        });
         app.player.set_silent_tap(true, 48_000 * 8);
         app.sound_fixture("duck");
 
@@ -8774,6 +8800,17 @@ mod quiet_duplex_and_pragmatics_eval {
         assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
         assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == false
             && a.snap()["state"] == "listening"));
+        // The mixer finishes during render. The media driver observes it on its next poll.
+        assert!(app.wait(WAIT, |a| a.controller.runtime().ctx.sounds.active()
+            .is_some_and(|sound| sound.audio_stopped)), "natural finish left the sound owning the speaker");
+        (app, voice)
+    }
+
+    fn assert_articulated_sound_replay(
+        app: &mut Appliance,
+        voice: &EvalVoiceSession,
+        transcript: Option<&str>,
+    ) {
         app.settle(Duration::from_millis(480));
         voice.clear_pcm();
         app.player.clear_tap();
@@ -8781,7 +8818,7 @@ mod quiet_duplex_and_pragmatics_eval {
         // Feed articulated speech (>= 260 ms onset: 22 frames = 440 ms) and check exact t = 0 bytes.
         let articulated = load_speech_frames(22);
         let first_frame_bytes = samples_to_le_bytes(&articulated[0]);
-        send_mic_frames(&app, &articulated, 300);
+        send_mic_frames(app, &articulated, 300);
 
         assert!(
             app.wait(WAIT, |_| voice.pcm_len() >= articulated.len() * 640),
@@ -8794,8 +8831,9 @@ mod quiet_duplex_and_pragmatics_eval {
             "followup_preroll clipped the first syllable (t = 0 frame missing from uplink start)"
         );
 
-        // Model receives articulated "עוד פעם" and invokes `sounds(action="replay")`.
-        voice.push(VoiceEvent::InputTranscriptComplete(Some("עוד פעם".into())));
+        if let Some(transcript) = transcript {
+            voice.push(VoiceEvent::InputTranscriptComplete(Some(transcript.into())));
+        }
         voice.push(tool("replay-1", "sounds", json!({ "action": "replay" })));
         assert!(app.wait(WAIT, |_| voice.responses().len() == 2));
         let (wire_name, replay_out) = &voice.responses()[1];
