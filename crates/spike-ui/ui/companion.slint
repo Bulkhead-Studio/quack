@@ -438,11 +438,22 @@ export component CompanionWindow inherits Window {
     in property <string> youtube-position: "00:00";
     in property <string> youtube-duration: "00:00";
     in property <float> youtube-progress: 0.0;
+    in property <int> youtube-position-secs: 0;
+    in property <int> youtube-duration-secs: 0;
+    in property <[YouTubeVideoRow]> youtube-up-next: [];
+    in-out property <bool> youtube-autoplay-next: true;
+    in property <int> youtube-eos-countdown: 0;
     in-out property <bool> youtube-paused: false;
     callback youtube-video-clicked(string);
     callback youtube-category-changed(string);
     callback youtube-toggle-play();
     callback youtube-seek(int);
+    callback youtube-seek-to(int);
+    callback youtube-next-video();
+    callback youtube-previous-video();
+    callback youtube-toggle-autoplay();
+    callback youtube-play-up-next();
+    callback youtube-cancel-autoplay();
     callback youtube-stop();
     // v0 AirPlay / Music App (reuses music-* state directly; adds hero cover + synced lyrics).
     in property <string> airplay-device-name: "Quack Display";
@@ -2192,7 +2203,8 @@ export component CompanionWindow inherits Window {
                         : c.kind == "hc-rain" ? Icons.weather-rainy-32
                         : c.kind == "hc-sun" ? Icons.weather-sunny-32
                         : Icons.forum-32;
-                    icon-color: c.kind == "status" || c.kind == "hc-alert" ? Theme.danger
+                    icon-color: c.kind == "youtube" ? transparent
+                        : c.kind == "status" || c.kind == "hc-alert" ? Theme.danger
                         : c.kind == "more" ? Theme.text-2 : Theme.accent;
                     title: c.title;
                     text: c.text;
@@ -2235,6 +2247,14 @@ export component CompanionWindow inherits Window {
                             root.home-assistant-clicked();
                         }
                     }
+                }
+                if c.kind == "youtube": Image {
+                    x: 28px;
+                    y: 28px;
+                    width: 32px;
+                    height: 32px;
+                    source: QuackIcons.youtube-badge;
+                    image-fit: contain;
                 }
             }
         }
@@ -2479,6 +2499,11 @@ export component CompanionWindow inherits Window {
             position: root.youtube-position;
             duration: root.youtube-duration;
             progress: root.youtube-progress;
+            position-secs: root.youtube-position-secs;
+            duration-secs: root.youtube-duration-secs;
+            up-next: root.youtube-up-next;
+            autoplay-next <=> root.youtube-autoplay-next;
+            eos-countdown: root.youtube-eos-countdown;
             paused <=> root.youtube-paused;
             still: root.is-night || root.still;
             talk-label: root.t.talk;
@@ -2494,6 +2519,24 @@ export component CompanionWindow inherits Window {
             }
             seek(delta) => {
                 root.youtube-seek(delta);
+            }
+            seek-to(secs) => {
+                root.youtube-seek-to(secs);
+            }
+            next-video => {
+                root.youtube-next-video();
+            }
+            previous-video => {
+                root.youtube-previous-video();
+            }
+            toggle-autoplay => {
+                root.youtube-toggle-autoplay();
+            }
+            play-up-next => {
+                root.youtube-play-up-next();
+            }
+            cancel-autoplay => {
+                root.youtube-cancel-autoplay();
             }
             stop => {
                 root.youtube-stop();
@@ -4060,7 +4103,7 @@ export component CompanionWindow inherits Window {
         // in the action band as the other pages' buttons.
         music-bar := MusicBar {
             x: Grid.col-cx - self.width / 2;
-            y: Grid.band-y + (Grid.slot-height - self.height) / 2;
+            y: min(Grid.band-y + (Grid.slot-height - self.height) / 2, parent.height - self.height - 20px);
             source: root.music-source;
             title: root.music-layout == 3 ? root.music-title : "";
             detail: root.music-layout == 3 ? root.music-artist : "";
@@ -4082,57 +4125,61 @@ export component CompanionWindow inherits Window {
     // body gets its tokens (crates/quack/src/ha/link.rs).
     if root.desk && root.desk-page == "setup": Rectangle {
         Text {
-            x: Grid.col-x;
-            y: 36px;
+            x: root.portrait ? 40px : Grid.col-x;
+            y: root.portrait ? 44px : 36px;
+            width: root.portrait ? root.width - 80px : root.width - Grid.col-x - 48px;
             text: root.t.setup-title;
             font-size: 34px;
             color: Theme.text;
+            wrap: word-wrap;
         }
         Text {
-            x: Grid.col-x;
-            y: 84px;
+            x: root.portrait ? 40px : Grid.col-x;
+            y: root.portrait ? 96px : 84px;
+            width: root.portrait ? root.width - 80px : root.width - Grid.col-x - 48px;
             text: root.t.setup-subtitle;
             font-size: 24px;
             color: Theme.text-2;
+            wrap: word-wrap;
         }
-        // The code: dark modules on ivory (phones read light-on-dark codes poorly).
+        // The code: dark modules on white/ivory (phones read light-on-dark codes poorly).
         Rectangle {
-            x: Grid.col-x;
-            y: 140px;
-            width: 296px;
-            height: 296px;
-            border-radius: 16px;
-            background: Theme.text;
+            x: root.portrait ? (root.width - 320px) / 2 : Grid.col-x;
+            y: root.portrait ? 168px : 140px;
+            width: root.portrait ? 320px : 296px;
+            height: root.portrait ? 320px : 296px;
+            border-radius: root.portrait ? 18px : 16px;
+            background: root.portrait ? #ffffff : Theme.text;
             Image {
                 x: 16px;
                 y: 16px;
-                width: 264px;
-                height: 264px;
+                width: parent.width - 32px;
+                height: parent.height - 32px;
                 source: root.setup-qr;
                 image-rendering: pixelated;
                 opacity: root.setup-linked ? 0.25 : 1.0;
             }
         }
         Step {
-            x: Grid.col-x + 336px;
-            y: 148px;
-            width: Grid.col-x + Grid.col-width - self.x;
+            x: root.portrait ? 40px : Grid.col-x + 336px;
+            y: root.portrait ? 520px : 148px;
+            width: root.portrait ? root.width - 80px : Grid.col-x + Grid.col-width - self.x;
             number: "1";
             text: root.t.setup-step1;
             done: root.setup-linked;
         }
         Step {
-            x: Grid.col-x + 336px;
-            y: 260px;
-            width: Grid.col-x + Grid.col-width - self.x;
+            x: root.portrait ? 40px : Grid.col-x + 336px;
+            y: root.portrait ? 620px : 260px;
+            width: root.portrait ? root.width - 80px : Grid.col-x + Grid.col-width - self.x;
             number: "2";
             text: root.t.setup-step2;
             done: root.setup-linked;
         }
         Step {
-            x: Grid.col-x + 336px;
-            y: 372px;
-            width: Grid.col-x + Grid.col-width - self.x;
+            x: root.portrait ? 40px : Grid.col-x + 336px;
+            y: root.portrait ? 720px : 372px;
+            width: root.portrait ? root.width - 80px : Grid.col-x + Grid.col-width - self.x;
             number: "3";
             text: root.t.setup-step3;
             done: root.setup-linked;
@@ -4141,10 +4188,10 @@ export component CompanionWindow inherits Window {
         // Wi-Fi (the network's name), Home Assistant's address (a long DNS name wraps), how the
         // link went.
         VerticalLayout {
-            x: Grid.col-x;
-            y: 476px;
-            width: 1232px - Grid.col-x;
-            height: Grid.band-y - 476px;
+            x: root.portrait ? 40px : Grid.col-x;
+            y: root.portrait ? 840px : 476px;
+            width: root.portrait ? root.width - 80px : root.width - Grid.col-x - 48px;
+            height: root.portrait ? (root.height - 176px - 840px) : (Grid.band-y - 476px);
             spacing: 8px;
             alignment: start;
             if root.setup-wifi != "": SetupRow {
@@ -4165,8 +4212,8 @@ export component CompanionWindow inherits Window {
             }
         }
         BareButton {
-            x: root.slot-right;
-            y: Grid.band-y;
+            x: root.portrait ? (root.width - self.width) / 2 : root.slot-right;
+            y: root.portrait ? root.height - 156px : Grid.band-y;
             icon: Icons.close-48;
             label: root.setup-linked ? root.t.close : root.t.later;
             leaves: true;
@@ -5331,17 +5378,24 @@ export component CompanionWindow inherits Window {
                     source: media-card.sound ? root.sounds-image : root.music-cover;
                     image-fit: ImageFit.cover;
                 }
+                if root.youtube-receiver-active: Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 40px;
+                    height: 40px;
+                    source: QuackIcons.youtube-badge;
+                    image-fit: contain;
+                }
                 // No cover art for this track: a note, never the previous track's picture.
                 Icon {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     width: 32px;
                     height: 32px;
-                    source: root.youtube-receiver-active ? QuackIcons.youtube-play
-                        : media-card.video ? Icons.cast-audio-32
+                    source: media-card.video ? Icons.cast-audio-32
                         : Icons.music-note-32;
                     color: Theme.text-3;
-                    visible: media-card.video || (media-card.sound ? root.sounds-image.width == 0 : root.music-cover.width == 0);
+                    visible: !root.youtube-receiver-active && (media-card.video || (media-card.sound ? root.sounds-image.width == 0 : root.music-cover.width == 0));
                 }
             }
             Text {

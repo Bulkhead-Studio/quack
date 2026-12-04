@@ -71,10 +71,19 @@ export component QuackCornerButton inherits Rectangle {
     }
 }
 
+// Un-colorized recognizable red YouTube badge mark.
+export component YouTubeBadge inherits Image {
+    width: 24px;
+    height: 24px;
+    source: QuackIcons.youtube-badge;
+    image-fit: contain;
+}
+
 // Unified quiet page header for sub-apps: borderless back + 32px SemiBold title on left,
 // optional right-side controls anchored cleanly at 24px right margin.
 export component QuackPageHeader inherits Rectangle {
     in property <string> title;
+    in property <image> badge;
     in property <bool> show-back: true;
     in property <bool> still: false;
     callback back();
@@ -121,6 +130,16 @@ export component QuackPageHeader inherits Rectangle {
                         height: 24px;
                         source: QuackIcons.arrow-left;
                         color: back-touch.pressed ? Theme.text : Theme.text-2;
+                    }
+                }
+
+                if root.badge.width > 0: VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 28px;
+                        height: 28px;
+                        source: root.badge;
+                        image-fit: contain;
                     }
                 }
 
@@ -755,10 +774,14 @@ export component QuackNowPlayingMiniPill inherits Rectangle {
 
         VerticalLayout {
             alignment: center;
-            Icon {
+            if root.youtube: YouTubeBadge {
+                width: 20px;
+                height: 20px;
+            }
+            if !root.youtube: Icon {
                 width: 18px;
                 height: 18px;
-                source: root.youtube ? QuackIcons.youtube-play : Icons.play-44;
+                source: Icons.play-44;
                 color: Theme.accent;
             }
         }

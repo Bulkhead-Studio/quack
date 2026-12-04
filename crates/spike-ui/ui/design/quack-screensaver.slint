@@ -1770,7 +1770,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
 
         Rectangle {
             property <length> card-w: root.portrait ? min(660px, parent.width - 64px) : 760px;
-            property <length> card-h: root.portrait ? 632px : 408px;
+            property <length> card-h: root.portrait ? 664px : 424px;
             x: (parent.width - self.card-w) / 2;
             y: (parent.height - self.card-h) / 2;
             width: self.card-w;
@@ -1809,6 +1809,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     height: 196px;
                     source: root.qr-image;
                     image-fit: contain;
+                    image-rendering: pixelated;
                 }
 
                 if root.qr-image.width == 0: Icon {
@@ -1826,7 +1827,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 x: root.portrait ? 36px : 284px;
                 y: root.portrait ? 332px : 86px;
                 width: root.portrait ? parent.width - 72px : parent.width - 320px;
-                height: root.portrait ? 276px : 296px;
+                height: root.portrait ? 308px : 312px;
 
                 // Step 1
                 Rectangle {

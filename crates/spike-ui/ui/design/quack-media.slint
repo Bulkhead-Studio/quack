@@ -8,9 +8,9 @@ import { Theme, Grid } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackCornerButton, QuackPageHeader, GlassActionButton } from "quack-components.slint";
+import { QuackCornerButton, QuackPageHeader, GlassActionButton, YouTubeBadge } from "quack-components.slint";
 
-// ---- 2. YouTube App (lean browse grid + playback shell paired with on-device WPE viewer) ----
+// ---- 2. YouTube App (lean browse grid + playback shell paired with on-device native player) ----
 
 export struct YouTubeVideoRow {
     id: string,
@@ -42,10 +42,19 @@ component YouTubeCard inherits Rectangle {
         width: parent.width - 2px;
         height: parent.height - 2px;
         border-radius: 19px;
-        background: Theme.surface;
+        background: @linear-gradient(135deg, #181b24 0%, #101116 58%, #0b0c10 100%);
         clip: true;
 
-        Image {
+        if root.video.thumb.width == 0: Icon {
+            x: (parent.width - 42px) / 2;
+            y: (parent.height - 64px) / 2;
+            width: 42px;
+            height: 42px;
+            source: QuackIcons.youtube-play;
+            color: #efe9df24;
+        }
+
+        if root.video.thumb.width > 0: Image {
             width: parent.width;
             height: parent.height;
             source: root.video.thumb;
@@ -133,6 +142,342 @@ component YouTubeCard inherits Rectangle {
     }
 }
 
+component YouTubeScrubber inherits Rectangle {
+    in property <float> progress: 0.0;
+    in property <int> duration-secs: 0;
+    in-out property <bool> scrubbing: false;
+    in-out property <float> scrub-ratio: 0.0;
+    callback seek-to(int);
+    callback user-interacted();
+
+    property <float> shown-ratio: clamp(root.scrubbing ? root.scrub-ratio : root.progress, 0.0, 1.0);
+    property <int> preview-secs: round(root.shown-ratio * max(0, root.duration-secs));
+    property <int> preview-mins: floor(root.preview-secs / 60);
+    property <int> preview-rem: mod(root.preview-secs, 60);
+    property <string> preview-text: (root.preview-mins < 10 ? "0" : "") + root.preview-mins + ":" + (root.preview-rem < 10 ? "0" : "") + root.preview-rem;
+
+    height: 44px;
+    background: transparent;
+
+    // 8px track.
+    Rectangle {
+        x: 0;
+        y: 18px;
+        width: parent.width;
+        height: 8px;
+        border-radius: 4px;
+        background: #ffffff38;
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: max(8px, parent.width * root.shown-ratio);
+            height: 8px;
+            border-radius: 4px;
+            background: #e62117;
+        }
+    }
+
+    // 20px thumb handle.
+    Rectangle {
+        x: clamp(parent.width * root.shown-ratio - 10px, 0px, max(0px, parent.width - 20px));
+        y: 12px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: #ffffff;
+        border-width: 2px;
+        border-color: #e62117;
+    }
+
+    // Live drag timestamp preview chip.
+    if root.scrubbing && root.duration-secs > 0: Rectangle {
+        x: clamp(parent.width * root.shown-ratio - self.width / 2, 0px, max(0px, parent.width - self.width));
+        y: -26px;
+        width: preview-lbl.preferred-width + 18px;
+        height: 28px;
+        border-radius: 8px;
+        background: #0c0e14eb;
+        border-width: 1px;
+        border-color: #efe9df33;
+
+        preview-lbl := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.preview-text;
+            font-family: "Inter Tnum";
+            font-size: 14px;
+            font-weight: 600;
+            color: #ffffff;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    scrub-touch := TouchArea {
+        accessible-role: slider;
+        accessible-label: "Seek video position";
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.scrubbing = true;
+                root.scrub-ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                root.user-interacted();
+            } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                root.scrubbing = true;
+                root.scrub-ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                root.user-interacted();
+            } else if (ev.kind == PointerEventKind.up && root.scrubbing) {
+                root.scrub-ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                root.scrubbing = false;
+                root.user-interacted();
+                Feedback.tap();
+                if (root.duration-secs > 0) {
+                    root.seek-to(round(root.scrub-ratio * root.duration-secs));
+                }
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.scrubbing = false;
+            }
+        }
+    }
+}
+
+component YouTubeTransportRow inherits Rectangle {
+    in property <bool> paused: false;
+    in property <bool> still: false;
+    callback previous-video();
+    callback seek(int);
+    callback toggle-play();
+    callback next-video();
+    callback user-interacted();
+
+    width: 400px;
+    height: 76px;
+
+    GlassActionButton {
+        x: 0px;
+        y: 10px;
+        diameter: 56px;
+        icon-size: 26px;
+        icon: Icons.skip-previous-36;
+        still: root.still;
+        accessible-role: button;
+        accessible-label: "Previous video";
+        clicked => {
+            root.user-interacted();
+            root.previous-video();
+        }
+    }
+    GlassActionButton {
+        x: 72px;
+        y: 6px;
+        diameter: 64px;
+        icon-size: 30px;
+        icon: QuackIcons.seek-back-10;
+        still: root.still;
+        accessible-role: button;
+        accessible-label: "Back 10 seconds";
+        clicked => {
+            root.user-interacted();
+            root.seek(-10);
+        }
+    }
+    GlassActionButton {
+        x: 162px;
+        y: 0px;
+        diameter: 76px;
+        icon-size: 34px;
+        icon: root.paused ? Icons.play-44 : Icons.pause-44;
+        fill-color: Theme.accent;
+        ring-color: Theme.accent;
+        ring-width: 0px;
+        icon-color: Theme.on-accent;
+        still: root.still;
+        accessible-role: button;
+        accessible-label: root.paused ? "Play" : "Pause";
+        clicked => {
+            root.user-interacted();
+            root.toggle-play();
+        }
+    }
+    GlassActionButton {
+        x: 264px;
+        y: 6px;
+        diameter: 64px;
+        icon-size: 30px;
+        icon: QuackIcons.seek-fwd-10;
+        still: root.still;
+        accessible-role: button;
+        accessible-label: "Forward 10 seconds";
+        clicked => {
+            root.user-interacted();
+            root.seek(10);
+        }
+    }
+    GlassActionButton {
+        x: 344px;
+        y: 10px;
+        diameter: 56px;
+        icon-size: 26px;
+        icon: Icons.skip-next-36;
+        still: root.still;
+        accessible-role: button;
+        accessible-label: "Next video";
+        clicked => {
+            root.user-interacted();
+            root.next-video();
+        }
+    }
+}
+
+component YouTubeAutoplayPill inherits Rectangle {
+    in-out property <bool> autoplay-next: true;
+    in property <bool> still: false;
+    callback toggled();
+
+    width: ap-row.preferred-width;
+    height: 38px;
+    border-radius: 19px;
+    transform-scale: ap-touch.pressed ? 0.96 : 1.0;
+    background: root.autoplay-next ? Theme.surface-2 : #0a0c11a8;
+    border-width: 1px;
+    border-color: root.autoplay-next ? Theme.accent : Theme.line;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 120ms;
+        easing: ease-out;
+    }
+
+    ap-row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.autoplay-next ? Theme.accent : Theme.text-3;
+            }
+        }
+
+        Text {
+            text: "Autoplay";
+            font-size: 14px;
+            font-weight: 500;
+            color: root.autoplay-next ? Theme.text : Theme.text-2;
+            vertical-alignment: center;
+        }
+    }
+
+    ap-touch := TouchArea {
+        accessible-role: button;
+        accessible-label: root.autoplay-next ? "Autoplay on" : "Autoplay off";
+        clicked => {
+            Feedback.tap();
+            root.autoplay-next = !root.autoplay-next;
+            root.toggled();
+        }
+    }
+}
+
+component YouTubeUpNextRow inherits Rectangle {
+    in property <YouTubeVideoRow> video;
+    in property <bool> still: false;
+    callback clicked(string);
+
+    height: 108px;
+    border-radius: 16px;
+    transform-scale: row-touch.pressed ? 0.98 : 1.0;
+    background: row-touch.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 120ms;
+        easing: ease-out;
+    }
+
+    Rectangle {
+        x: 9px;
+        y: 9px;
+        width: 160px;
+        height: 90px;
+        border-radius: 10px;
+        background: @linear-gradient(135deg, #181b24 0%, #101116 58%, #0b0c10 100%);
+        clip: true;
+
+        if root.video.thumb.width == 0: Icon {
+            x: (parent.width - 28px) / 2;
+            y: (parent.height - 28px) / 2;
+            width: 28px;
+            height: 28px;
+            source: QuackIcons.youtube-play;
+            color: #efe9df24;
+        }
+
+        if root.video.thumb.width > 0: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.video.thumb;
+            image-fit: cover;
+        }
+
+        if root.video.duration != "": Rectangle {
+            x: parent.width - 6px - self.width;
+            y: parent.height - 6px - self.height;
+            width: un-dur.preferred-width + 12px;
+            height: 22px;
+            border-radius: 6px;
+            background: #03050dd9;
+
+            un-dur := Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.video.duration;
+                font-family: "Inter Tnum";
+                font-size: 12px;
+                font-weight: 500;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    Text {
+        x: 184px;
+        y: 16px;
+        width: parent.width - 200px;
+        text: root.video.title;
+        font-size: 19px;
+        font-weight: 500;
+        color: Theme.text;
+        wrap: word-wrap;
+        overflow: elide;
+        height: 48px;
+    }
+
+    Text {
+        x: 184px;
+        y: 68px;
+        width: parent.width - 200px;
+        text: root.video.channel;
+        font-size: 15px;
+        color: Theme.text-2;
+        overflow: elide;
+    }
+
+    row-touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked(root.video.id);
+        }
+    }
+}
+
 export component QuackYouTubeApp inherits Rectangle {
     in property <string> dial-name: "Quack";
     in property <[YouTubeVideoRow]> videos: [];
@@ -147,6 +492,11 @@ export component QuackYouTubeApp inherits Rectangle {
     in property <string> position: "00:00";
     in property <string> duration: "00:00";
     in property <float> progress: 0.0;
+    in property <int> position-secs: 0;
+    in property <int> duration-secs: 0;
+    in property <[YouTubeVideoRow]> up-next: [];
+    in-out property <bool> autoplay-next: true;
+    in property <int> eos-countdown: 0;
     in-out property <bool> paused: false;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
@@ -155,6 +505,12 @@ export component QuackYouTubeApp inherits Rectangle {
     callback viewer-clicked();
     callback toggle-play();
     callback seek(int);
+    callback seek-to(int);
+    callback next-video();
+    callback previous-video();
+    callback toggle-autoplay();
+    callback play-up-next();
+    callback cancel-autoplay();
     callback stop();
     callback back();
     callback talk-clicked();
@@ -166,6 +522,85 @@ export component QuackYouTubeApp inherits Rectangle {
     property <length> grid-w: root.width - root.grid-x * 2;
     property <length> card-gap: root.portrait ? 20px : 24px;
     property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
+
+    // Playback HUD, scrubbing, double-tap seek, and EOS countdown state.
+    property <bool> hud-visible: true;
+    property <bool> scrubbing: false;
+    property <float> scrub-ratio: 0.0;
+    property <int> scrub-preview-secs: round(root.scrub-ratio * max(0, root.duration-secs));
+    property <int> scrub-mins: floor(root.scrub-preview-secs / 60);
+    property <int> scrub-rem: mod(root.scrub-preview-secs, 60);
+    property <string> display-pos-text: root.scrubbing && root.duration-secs > 0
+        ? (root.scrub-mins < 10 ? "0" : "") + root.scrub-mins + ":" + (root.scrub-rem < 10 ? "0" : "") + root.scrub-rem
+        : root.position;
+    property <bool> eos-dismissed: false;
+    property <bool> eos-card-shown: root.eos-countdown > 0 && root.up-next.length > 0 && root.autoplay-next && !root.eos-dismissed;
+    property <bool> hud-shown: root.hud-visible || root.paused || root.scrubbing || root.eos-card-shown;
+    property <float> controls-reveal: root.hud-shown ? 1.0 : 0.0;
+    property <bool> tap-pending: false;
+    property <int> tap-zone: 0;
+    property <int> seek-flash: 0;
+
+    animate controls-reveal {
+        duration: root.still ? 0ms : 220ms;
+        easing: ease-out;
+    }
+
+    function bump-hud() {
+        root.hud-visible = true;
+        hud-timer.restart();
+    }
+
+    changed playing => {
+        if (root.playing) {
+            root.hud-visible = true;
+            root.scrubbing = false;
+            root.eos-dismissed = false;
+            hud-timer.restart();
+        }
+    }
+
+    changed current-title => {
+        root.eos-dismissed = false;
+        root.hud-visible = true;
+        hud-timer.restart();
+    }
+
+    changed eos-countdown => {
+        if (root.eos-countdown == 0) {
+            root.eos-dismissed = false;
+        }
+    }
+
+    hud-timer := Timer {
+        interval: 4000ms;
+        running: root.playing && !root.paused && !root.scrubbing && root.hud-visible && !root.eos-card-shown;
+        triggered => {
+            root.hud-visible = false;
+        }
+    }
+
+    tap-window-timer := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.tap-pending = false;
+            root.hud-visible = !root.hud-visible;
+            if (root.hud-visible) {
+                hud-timer.restart();
+            }
+        }
+    }
+
+    seek-flash-timer := Timer {
+        interval: 700ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.seek-flash = 0;
+        }
+    }
 
     width: 100%;
     height: 100%;
@@ -179,8 +614,32 @@ export component QuackYouTubeApp inherits Rectangle {
 
         QuackPageHeader {
             title: "YouTube";
+            badge: QuackIcons.youtube-badge;
             still: root.still;
             back => { root.back(); }
+
+            if root.discoverable: Rectangle {
+                width: min(root.portrait ? 340px : 440px, cast-lbl.preferred-width + 28px);
+                height: 36px;
+                border-radius: 18px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.line;
+
+                cast-lbl := Text {
+                    x: 14px;
+                    y: 0;
+                    width: parent.width - 28px;
+                    height: parent.height;
+                    text: "Cast from YouTube app · " + root.dial-name;
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text-2;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
 
             if root.receiver-active: GlassActionButton {
                 icon: QuackIcons.stop-square;
@@ -254,7 +713,7 @@ export component QuackYouTubeApp inherits Rectangle {
 
                 for cat in ["All", "Kids", "Music", "Nature"]: Rectangle {
                     property <bool> is-active: root.category == cat;
-                    width: tab-txt.preferred-width + 12px;
+                    width: max(48px, tab-txt.preferred-width + 16px);
                     height: 44px;
                     background: tab-touch.pressed ? Theme.surface : transparent;
                     border-radius: 8px;
@@ -310,8 +769,8 @@ export component QuackYouTubeApp inherits Rectangle {
 
     }
 
-    // ---- Playback stage (16:9 dark video stage + subtle top/bottom scrim + glass transport) ----
-    if root.playing: Rectangle {
+    // ---- Playback stage: Landscape (16:9 full-bleed + auto-hiding 4s HUD + double-tap seek) ----
+    if root.playing && !root.portrait: Rectangle {
         width: parent.width;
         height: parent.height;
         background: #000000;
@@ -327,163 +786,728 @@ export component QuackYouTubeApp inherits Rectangle {
             image-fit: cover;
         }
 
-        // Top scrim.
-        Rectangle {
+        // Video stage single-tap (toggle HUD) & double-tap (left/right 35% seek +/-10s).
+        stage-touch := TouchArea {
             x: 0;
             y: 0;
             width: parent.width;
-            height: 148px;
-            background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
+            height: parent.height;
+            clicked => {
+                let zone = self.mouse-x < self.width * 0.35 ? -1 : (self.mouse-x > self.width * 0.65 ? 1 : 0);
+                if (root.tap-pending && root.tap-zone == zone && zone != 0) {
+                    root.tap-pending = false;
+                    tap-window-timer.running = false;
+                    Feedback.tap();
+                    root.seek(zone * 10);
+                    root.seek-flash = zone * 10;
+                    seek-flash-timer.restart();
+                    root.bump-hud();
+                } else {
+                    root.tap-zone = zone;
+                    root.tap-pending = true;
+                    tap-window-timer.restart();
+                }
+            }
         }
 
-        // Bottom scrim.
+        // Double-tap -10s / +10s feedback chips.
+        if root.seek-flash == -10: Rectangle {
+            x: parent.width * 0.14 - self.width / 2;
+            y: (parent.height - 56px) / 2;
+            width: 112px;
+            height: 56px;
+            border-radius: 28px;
+            background: #0c0e14cc;
+            border-width: 1px;
+            border-color: #efe9df33;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "-10s";
+                font-family: "Inter Tnum";
+                font-size: 22px;
+                font-weight: 600;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if root.seek-flash == 10: Rectangle {
+            x: parent.width * 0.86 - self.width / 2;
+            y: (parent.height - 56px) / 2;
+            width: 112px;
+            height: 56px;
+            border-radius: 28px;
+            background: #0c0e14cc;
+            border-width: 1px;
+            border-color: #efe9df33;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: "+10s";
+                font-family: "Inter Tnum";
+                font-size: 22px;
+                font-weight: 600;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // Top HUD (slides cleanly via controls-reveal y offset + opacity).
         Rectangle {
             x: 0;
-            y: parent.height - 280px;
+            y: -120px * (1.0 - root.controls-reveal);
             width: parent.width;
-            height: 280px;
-            background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
-        }
-
-        // Top-left Back-to-browse button + title/channel + calm top-right Stop button.
-        QuackCornerButton {
-            x: 22px;
-            y: 18px;
-            circle-size: 52px;
-            icon-size: 24px;
-            icon: QuackIcons.arrow-left;
-            glass: true;
-            accessible-role: button;
-            accessible-label: "Back";
-            clicked => {
-                Feedback.back();
-                root.back();
-            }
-        }
-
-        QuackCornerButton {
-            x: parent.width - 86px;
-            y: 18px;
-            circle-size: 52px;
-            icon-size: 22px;
-            icon: QuackIcons.stop-square;
-            glass: true;
-            still: root.still;
-            accessible-role: button;
-            accessible-label: "Stop YouTube";
-            clicked => {
-                root.stop();
-            }
-        }
-
-        Text {
-            x: 102px;
-            y: 22px;
-            width: parent.width - 208px;
-            text: root.current-title;
-            font-size: 26px;
-            font-weight: 500;
-            color: #ffffff;
-            overflow: elide;
-        }
-        Text {
-            x: 102px;
-            y: 56px;
-            width: parent.width - 208px;
-            text: root.current-channel;
-            font-size: 18px;
-            color: #efe9dfcc;
-            overflow: elide;
-        }
-
-        // Thin scrubber bar + tabular timestamps.
-        Rectangle {
-            x: 64px;
-            y: parent.height - 180px;
-            width: parent.width - 128px;
-            height: 4px;
-            border-radius: 2px;
-            background: #ffffff33;
+            height: 148px;
+            opacity: root.controls-reveal;
+            visible: root.controls-reveal > 0.001;
 
             Rectangle {
                 x: 0;
                 y: 0;
-                width: max(8px, parent.width * clamp(root.progress, 0.0, 1.0));
-                height: 4px;
-                border-radius: 2px;
-                background: Theme.accent;
+                width: parent.width;
+                height: 148px;
+                background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
+            }
+
+            QuackCornerButton {
+                x: 22px;
+                y: 18px;
+                circle-size: 52px;
+                icon-size: 24px;
+                icon: QuackIcons.arrow-left;
+                glass: true;
+                still: root.still;
+                accessible-role: button;
+                accessible-label: "Back";
+                clicked => {
+                    Feedback.back();
+                    root.back();
+                }
+            }
+
+            QuackCornerButton {
+                x: parent.width - 86px;
+                y: 18px;
+                circle-size: 52px;
+                icon-size: 22px;
+                icon: QuackIcons.stop-square;
+                glass: true;
+                still: root.still;
+                accessible-role: button;
+                accessible-label: "Stop YouTube";
+                clicked => {
+                    root.stop();
+                }
+            }
+
+            Text {
+                x: 102px;
+                y: 22px;
+                width: parent.width - 208px;
+                text: root.current-title;
+                font-size: 26px;
+                font-weight: 500;
+                color: #ffffff;
+                overflow: elide;
+            }
+            Text {
+                x: 102px;
+                y: 56px;
+                width: parent.width - 208px;
+                text: root.current-channel;
+                font-size: 18px;
+                color: #efe9dfcc;
+                overflow: elide;
             }
         }
+
+        // Bottom HUD (slides cleanly via controls-reveal y offset + opacity).
         Rectangle {
-            x: 64px + max(6px, (parent.width - 128px) * clamp(root.progress, 0.0, 1.0)) - 6px;
-            y: parent.height - 184px;
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            background: Theme.accent;
-        }
+            x: 0;
+            y: parent.height - 240px + 120px * (1.0 - root.controls-reveal);
+            width: parent.width;
+            height: 240px;
+            opacity: root.controls-reveal;
+            visible: root.controls-reveal > 0.001;
 
-        Text {
-            x: 64px;
-            y: parent.height - 166px;
-            text: root.position;
-            font-family: "Inter Tnum";
-            font-size: 18px;
-            color: #efe9dfcc;
-        }
-        Text {
-            x: parent.width - 64px - self.preferred-width;
-            y: parent.height - 166px;
-            width: self.preferred-width;
-            text: root.duration;
-            font-family: "Inter Tnum";
-            font-size: 18px;
-            color: #efe9dfcc;
-        }
-
-        // Clean centered 3-button circular glass transport controls (-10s, Play/Pause, +10s).
-        Rectangle {
-            x: (parent.width - 260px) / 2;
-            y: parent.height - 124px;
-            width: 260px;
-            height: 76px;
-
-            GlassActionButton {
+            Rectangle {
                 x: 0;
-                y: 6px;
-                diameter: 64px;
-                icon-size: 32px;
-                icon: QuackIcons.seek-back-10;
-                still: root.still;
-                accessible-role: button;
-                accessible-label: "Back 10 seconds";
-                clicked => { root.seek(-10); }
-            }
-            GlassActionButton {
-                x: 92px;
                 y: 0;
-                diameter: 76px;
-                icon-size: 34px;
-                icon: root.paused ? Icons.play-44 : Icons.pause-44;
-                fill-color: Theme.accent;
-                ring-color: Theme.accent;
-                ring-width: 0px;
-                icon-color: Theme.on-accent;
-                still: root.still;
-                accessible-role: button;
-                accessible-label: root.paused ? "Play" : "Pause";
-                clicked => { root.toggle-play(); }
+                width: parent.width;
+                height: 240px;
+                background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
             }
-            GlassActionButton {
-                x: 196px;
-                y: 6px;
-                diameter: 64px;
-                icon-size: 32px;
-                icon: QuackIcons.seek-fwd-10;
+
+            // Interactive 44px scrubber.
+            YouTubeScrubber {
+                x: 64px;
+                y: 42px;
+                width: parent.width - 128px;
+                progress: root.progress;
+                duration-secs: root.duration-secs;
+                scrubbing <=> root.scrubbing;
+                scrub-ratio <=> root.scrub-ratio;
+                seek-to(secs) => { root.seek-to(secs); }
+                user-interacted => { root.bump-hud(); }
+            }
+
+            Text {
+                x: 64px;
+                y: 84px;
+                text: root.display-pos-text;
+                font-family: "Inter Tnum";
+                font-size: 18px;
+                color: #efe9dfcc;
+            }
+            Text {
+                x: parent.width - 64px - self.preferred-width;
+                y: 84px;
+                width: self.preferred-width;
+                text: root.duration;
+                font-family: "Inter Tnum";
+                font-size: 18px;
+                color: #efe9dfcc;
+            }
+
+            // 5-button glass transport row (Play/Pause stays optically centered).
+            YouTubeTransportRow {
+                x: (parent.width - 400px) / 2;
+                y: 116px;
+                paused: root.paused;
                 still: root.still;
-                accessible-role: button;
-                accessible-label: "Forward 10 seconds";
-                clicked => { root.seek(10); }
+                previous-video => { root.previous-video(); }
+                seek(d) => { root.seek(d); }
+                toggle-play => { root.toggle-play(); }
+                next-video => { root.next-video(); }
+                user-interacted => { root.bump-hud(); }
+            }
+
+            YouTubeAutoplayPill {
+                x: parent.width - 64px - self.width;
+                y: 135px;
+                autoplay-next <=> root.autoplay-next;
+                still: root.still;
+                toggled => {
+                    root.bump-hud();
+                    root.toggle-autoplay();
+                }
+            }
+        }
+
+        // 5-Second EOS Countdown Card centered over video stage.
+        if root.eos-card-shown: Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 520px;
+            height: 236px;
+            border-radius: 20px;
+            background: #0c0e14eb;
+            border-width: 1px;
+            border-color: #efe9df33;
+
+            TouchArea { }
+
+            Text {
+                x: 24px;
+                y: 20px;
+                width: parent.width - 48px;
+                text: "Up next in " + root.eos-countdown + "s";
+                font-family: "Inter Tnum";
+                font-size: 17px;
+                font-weight: 600;
+                color: Theme.accent;
+            }
+
+            Rectangle {
+                x: 24px;
+                y: 56px;
+                width: 144px;
+                height: 81px;
+                border-radius: 10px;
+                background: Theme.surface;
+                clip: true;
+
+                if root.up-next[0].thumb.width > 0: Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.up-next[0].thumb;
+                    image-fit: cover;
+                }
+                if root.up-next[0].thumb.width == 0: Icon {
+                    x: (parent.width - 28px) / 2;
+                    y: (parent.height - 28px) / 2;
+                    width: 28px;
+                    height: 28px;
+                    source: QuackIcons.youtube-play;
+                    color: #efe9df24;
+                }
+            }
+
+            Text {
+                x: 184px;
+                y: 58px;
+                width: parent.width - 208px;
+                text: root.up-next[0].title;
+                font-size: 20px;
+                font-weight: 500;
+                color: #ffffff;
+                wrap: word-wrap;
+                overflow: elide;
+                height: 52px;
+            }
+
+            Text {
+                x: 184px;
+                y: 114px;
+                width: parent.width - 208px;
+                text: root.up-next[0].channel;
+                font-size: 15px;
+                color: #efe9dfbb;
+                overflow: elide;
+            }
+
+            // Cancel button
+            Rectangle {
+                x: 24px;
+                y: parent.height - 64px;
+                width: (parent.width - 60px) / 2;
+                height: 44px;
+                border-radius: 12px;
+                background: eos-cancel-touch.pressed ? Theme.surface-3 : Theme.surface-2;
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Cancel";
+                    font-size: 17px;
+                    font-weight: 500;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                eos-cancel-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.eos-dismissed = true;
+                        root.cancel-autoplay();
+                    }
+                }
+            }
+
+            // Play Now button
+            Rectangle {
+                x: 36px + (parent.width - 60px) / 2;
+                y: parent.height - 64px;
+                width: (parent.width - 60px) / 2;
+                height: 44px;
+                border-radius: 12px;
+                background: eos-play-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Play Now";
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Theme.on-accent;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                eos-play-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.play-up-next();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Playback stage: Portrait (800x1280) stacked 16:9 video + persistent controls + Up Next ----
+    if root.playing && root.portrait: Rectangle {
+        property <length> video-h: parent.width * 9 / 16;
+        property <length> ctrl-h: 248px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000;
+        clip: true;
+
+        // Top 16:9 video stage (zero controls permanently covering frames).
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: video-h;
+            background: #000000;
+            clip: true;
+
+            Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.frame;
+                image-fit: cover;
+            }
+
+            p-stage-touch := TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => {
+                    let zone = self.mouse-x < self.width * 0.35 ? -1 : (self.mouse-x > self.width * 0.65 ? 1 : 0);
+                    if (root.tap-pending && root.tap-zone == zone && zone != 0) {
+                        root.tap-pending = false;
+                        tap-window-timer.running = false;
+                        Feedback.tap();
+                        root.seek(zone * 10);
+                        root.seek-flash = zone * 10;
+                        seek-flash-timer.restart();
+                        root.bump-hud();
+                    } else {
+                        root.tap-zone = zone;
+                        root.tap-pending = true;
+                        tap-window-timer.restart();
+                    }
+                }
+            }
+
+            if root.seek-flash == -10: Rectangle {
+                x: parent.width * 0.16 - self.width / 2;
+                y: (parent.height - 48px) / 2;
+                width: 96px;
+                height: 48px;
+                border-radius: 24px;
+                background: #0c0e14cc;
+                border-width: 1px;
+                border-color: #efe9df33;
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "-10s";
+                    font-family: "Inter Tnum";
+                    font-size: 19px;
+                    font-weight: 600;
+                    color: #ffffff;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            if root.seek-flash == 10: Rectangle {
+                x: parent.width * 0.84 - self.width / 2;
+                y: (parent.height - 48px) / 2;
+                width: 96px;
+                height: 48px;
+                border-radius: 24px;
+                background: #0c0e14cc;
+                border-width: 1px;
+                border-color: #efe9df33;
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "+10s";
+                    font-family: "Inter Tnum";
+                    font-size: 19px;
+                    font-weight: 600;
+                    color: #ffffff;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Minimal auto-hiding top scrim with Back & Stop buttons.
+            Rectangle {
+                x: 0;
+                y: -96px * (1.0 - root.controls-reveal);
+                width: parent.width;
+                height: 96px;
+                opacity: root.controls-reveal;
+                visible: root.controls-reveal > 0.001;
+
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
+                }
+
+                QuackCornerButton {
+                    x: 16px;
+                    y: 14px;
+                    circle-size: 48px;
+                    icon-size: 22px;
+                    icon: QuackIcons.arrow-left;
+                    glass: true;
+                    still: root.still;
+                    accessible-role: button;
+                    accessible-label: "Back";
+                    clicked => {
+                        Feedback.back();
+                        root.back();
+                    }
+                }
+
+                QuackCornerButton {
+                    x: parent.width - 80px;
+                    y: 14px;
+                    circle-size: 48px;
+                    icon-size: 20px;
+                    icon: QuackIcons.stop-square;
+                    glass: true;
+                    still: root.still;
+                    accessible-role: button;
+                    accessible-label: "Stop YouTube";
+                    clicked => {
+                        root.stop();
+                    }
+                }
+            }
+
+            // 5-Second EOS Countdown Card centered over portrait video stage.
+            if root.eos-card-shown: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(500px, parent.width - 48px);
+                height: 216px;
+                border-radius: 18px;
+                background: #0c0e14eb;
+                border-width: 1px;
+                border-color: #efe9df33;
+
+                TouchArea { }
+
+                Text {
+                    x: 20px;
+                    y: 16px;
+                    width: parent.width - 40px;
+                    text: "Up next in " + root.eos-countdown + "s";
+                    font-family: "Inter Tnum";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Theme.accent;
+                }
+
+                Rectangle {
+                    x: 20px;
+                    y: 48px;
+                    width: 132px;
+                    height: 74px;
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    clip: true;
+
+                    if root.up-next[0].thumb.width > 0: Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.up-next[0].thumb;
+                        image-fit: cover;
+                    }
+                    if root.up-next[0].thumb.width == 0: Icon {
+                        x: (parent.width - 24px) / 2;
+                        y: (parent.height - 24px) / 2;
+                        width: 24px;
+                        height: 24px;
+                        source: QuackIcons.youtube-play;
+                        color: #efe9df24;
+                    }
+                }
+
+                Text {
+                    x: 166px;
+                    y: 48px;
+                    width: parent.width - 186px;
+                    text: root.up-next[0].title;
+                    font-size: 18px;
+                    font-weight: 500;
+                    color: #ffffff;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    height: 46px;
+                }
+
+                Text {
+                    x: 166px;
+                    y: 98px;
+                    width: parent.width - 186px;
+                    text: root.up-next[0].channel;
+                    font-size: 14px;
+                    color: #efe9dfbb;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: 20px;
+                    y: parent.height - 58px;
+                    width: (parent.width - 52px) / 2;
+                    height: 42px;
+                    border-radius: 12px;
+                    background: p-eos-cancel.pressed ? Theme.surface-3 : Theme.surface-2;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Cancel";
+                        font-size: 16px;
+                        font-weight: 500;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    p-eos-cancel := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.eos-dismissed = true;
+                            root.cancel-autoplay();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: 32px + (parent.width - 52px) / 2;
+                    y: parent.height - 58px;
+                    width: (parent.width - 52px) / 2;
+                    height: 42px;
+                    border-radius: 12px;
+                    background: p-eos-play.pressed ? Theme.accent.darker(0.15) : Theme.accent;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "Play Now";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Theme.on-accent;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    p-eos-play := TouchArea {
+                        clicked => {
+                            Feedback.tap();
+                            root.play-up-next();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Middle persistent sleek control strip directly beneath video.
+        Rectangle {
+            x: 0;
+            y: video-h;
+            width: parent.width;
+            height: ctrl-h;
+            background: #08090d;
+
+            Text {
+                x: 28px;
+                y: 16px;
+                width: parent.width - 56px;
+                text: root.current-title;
+                font-size: 24px;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 28px;
+                y: 48px;
+                width: parent.width - 56px;
+                text: root.current-channel;
+                font-size: 16px;
+                color: Theme.text-2;
+                overflow: elide;
+            }
+
+            YouTubeScrubber {
+                x: 28px;
+                y: 78px;
+                width: parent.width - 56px;
+                progress: root.progress;
+                duration-secs: root.duration-secs;
+                scrubbing <=> root.scrubbing;
+                scrub-ratio <=> root.scrub-ratio;
+                seek-to(secs) => { root.seek-to(secs); }
+                user-interacted => { root.bump-hud(); }
+            }
+
+            Text {
+                x: 28px;
+                y: 120px;
+                text: root.display-pos-text;
+                font-family: "Inter Tnum";
+                font-size: 15px;
+                color: Theme.text-2;
+            }
+            Text {
+                x: parent.width - 28px - self.preferred-width;
+                y: 120px;
+                width: self.preferred-width;
+                text: root.duration;
+                font-family: "Inter Tnum";
+                font-size: 15px;
+                color: Theme.text-2;
+            }
+
+            YouTubeTransportRow {
+                x: 28px;
+                y: 152px;
+                paused: root.paused;
+                still: root.still;
+                previous-video => { root.previous-video(); }
+                seek(d) => { root.seek(d); }
+                toggle-play => { root.toggle-play(); }
+                next-video => { root.next-video(); }
+                user-interacted => { root.bump-hud(); }
+            }
+
+            YouTubeAutoplayPill {
+                x: parent.width - 28px - self.width;
+                y: 171px;
+                autoplay-next <=> root.autoplay-next;
+                still: root.still;
+                toggled => {
+                    root.bump-hud();
+                    root.toggle-autoplay();
+                }
+            }
+
+            Rectangle {
+                x: 0;
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.line;
+            }
+        }
+
+        // Bottom Up Next header + scrollable Flickable queue.
+        Text {
+            x: 28px;
+            y: video-h + ctrl-h + 16px;
+            width: parent.width - 56px;
+            text: "Up Next";
+            font-size: 20px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+
+        if root.up-next.length == 0: Text {
+            x: 28px;
+            y: video-h + ctrl-h + 64px;
+            width: parent.width - 56px;
+            text: "No more videos in queue";
+            font-size: 17px;
+            color: Theme.text-3;
+        }
+
+        if root.up-next.length > 0: Flickable {
+            x: 24px;
+            y: video-h + ctrl-h + 52px;
+            width: parent.width - 48px;
+            height: parent.height - (video-h + ctrl-h + 68px);
+            content-height: max(self.height, root.up-next.length * 120px - 12px);
+
+            for v[i] in root.up-next: YouTubeUpNextRow {
+                x: 0;
+                y: i * 120px;
+                width: parent.width;
+                video: v;
+                still: root.still;
+                clicked(id) => { root.video-clicked(id); }
             }
         }
     }

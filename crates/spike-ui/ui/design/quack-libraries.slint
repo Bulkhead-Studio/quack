@@ -374,6 +374,7 @@ export component QuackSoundsOverlay inherits Rectangle {
 component GridAppTile inherits Rectangle {
     in property <image> icon;
     in property <string> label;
+    in property <bool> keep-colors: false;
     in property <bool> still: false;
     callback clicked();
 
@@ -392,13 +393,22 @@ component GridAppTile inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
 
-    Icon {
+    if !root.keep-colors: Icon {
         x: (parent.width - 44px) / 2;
         y: 42px;
         width: 44px;
         height: 44px;
         source: root.icon;
         color: Theme.text;
+    }
+
+    if root.keep-colors: Image {
+        x: (parent.width - 56px) / 2;
+        y: 42px;
+        width: 56px;
+        height: 40px;
+        source: root.icon;
+        image-fit: contain;
     }
 
     Text {
@@ -426,6 +436,7 @@ struct LauncherApp {
     label: string,
     icon: image,
     available: bool,
+    keep-colors: bool,
 }
 
 export component QuackAppsLauncher inherits Rectangle {
@@ -440,15 +451,16 @@ export component QuackAppsLauncher inherits Rectangle {
     property <length> tile-h: 184px;
     property <length> tile-gap: 18px;
     property <int> columns: root.portrait ? 2 : 3;
-    property <int> tile-count: 4 + (root.ha-configured ? 1 : 0) + (root.cameras-available ? 1 : 0);
+    property <int> tile-count: 5 + (root.ha-configured ? 1 : 0) + (root.cameras-available ? 1 : 0);
     property <int> rows: ceil(root.tile-count / root.columns);
     property <[LauncherApp]> apps: [
-        { id: "sounds", label: "Sounds", icon: QuackIcons.sounds-note, available: true },
-        { id: "weather", label: "Weather", icon: QuackIcons.weather, available: true },
-        { id: "photos", label: "Photos", icon: QuackIcons.photos-frame, available: true },
-        { id: "settings", label: "Settings", icon: QuackIcons.settings-cog, available: true },
-        { id: "home", label: "Home", icon: QuackIcons.home-house, available: root.ha-configured },
-        { id: "cameras", label: "Cameras", icon: QuackIcons.rtsp-cam, available: root.cameras-available },
+        { id: "sounds", label: "Sounds", icon: QuackIcons.sounds-note, available: true, keep-colors: false },
+        { id: "youtube", label: "YouTube", icon: QuackIcons.youtube-badge, available: true, keep-colors: true },
+        { id: "weather", label: "Weather", icon: QuackIcons.weather, available: true, keep-colors: false },
+        { id: "photos", label: "Photos", icon: QuackIcons.photos-frame, available: true, keep-colors: false },
+        { id: "settings", label: "Settings", icon: QuackIcons.settings-cog, available: true, keep-colors: false },
+        { id: "home", label: "Home", icon: QuackIcons.home-house, available: root.ha-configured, keep-colors: false },
+        { id: "cameras", label: "Cameras", icon: QuackIcons.rtsp-cam, available: root.cameras-available, keep-colors: false },
     ];
 
     width: 100%;
@@ -483,6 +495,7 @@ export component QuackAppsLauncher inherits Rectangle {
                 still: root.still;
                 icon: app.icon;
                 label: app.label;
+                keep-colors: app.keep-colors;
                 clicked => { root.app-opened(app.id); }
             }
         }

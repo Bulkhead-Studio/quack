@@ -2060,8 +2060,8 @@ def run_workflows(
 
     def check_app_inventory(tree, orientation):
         buttons = {el.get("label") for el in tree["elements"] if el.get("role") == "Button"}
-        expected_apps = {"Sounds", "Weather", "Photos", "Settings"}
-        hidden_apps = {"Games", "AirPlay", "Characters", "YouTube"}
+        expected_apps = {"Sounds", "YouTube", "Weather", "Photos", "Settings"}
+        hidden_apps = {"Games", "AirPlay", "Characters"}
         check(f"02-app-inventory-{orientation}",
               expected_apps <= buttons and not (hidden_apps & buttons),
               f"buttons={sorted(label for label in buttons if label)}")
@@ -3475,8 +3475,8 @@ def run_workflows(
                     skip("07-player-live-entry", "no sender supplied an active music session")
 
             with collect_workflow("youtube"):
-                # Standalone YouTube tile was removed from Apps Launcher (hardware AirPlay video is primary);
-                # keep voice/DIAL page routing verified via app.open.
+                # YouTube tile is restored on Apps Launcher alongside voice/DIAL entry once
+                # native libmpv2 + GPU DMA-BUF playback replaced WPE YouTube TV.
                 reset_clock()
                 open_apps_from_clock()
                 apps_labels = {
@@ -3484,10 +3484,10 @@ def run_workflows(
                     for el in client.call("qa.ui_tree")["elements"]
                     if el.get("role") == "Button"
                 }
-                check("07-youtube-hidden-from-apps", "YouTube" not in apps_labels,
+                check("07-youtube-in-apps", "YouTube" in apps_labels,
                       f"buttons={sorted(l for l in apps_labels if l)}")
-                client.call("app.open", app="youtube")
-                client.call("qa.wait_for", page="youtube", timeout_ms=3000)
+                verify_touch_entry("07-youtube-touch-entry", "Apps → YouTube tile",
+                                   lambda: tap_grid_tile("YouTube", "youtube"), "youtube", "youtube")
                 time.sleep(0.3)
                 yt_snap, _ = grab("15-youtube-app", annotate=False, expect_non_black=0.01)
                 yt_tree = client.call("qa.ui_tree")

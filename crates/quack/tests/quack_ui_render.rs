@@ -3349,3 +3349,48 @@ fn voice_unconfigured_home_and_settings_render_clearly() {
         );
     }
 }
+
+#[test]
+fn render_setup_qr_portrait_800x1280() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    let w = &prepared.screen;
+    w.set_still(true);
+    w.clear_sounds_fullbleed();
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_state(w, "home");
+
+    let side = 33u32;
+    let mut qr_buf = SharedPixelBuffer::<Rgba8Pixel>::new(side, side);
+    for (i, px) in qr_buf.make_mut_slice().iter_mut().enumerate() {
+        let x = i as u32 % side;
+        let y = i as u32 / side;
+        let dark = ((x ^ y) % 2 == 0) || (x < 7 && y < 7) || (x >= side - 7 && y < 7) || (x < 7 && y >= side - 7);
+        *px = if dark {
+            Rgba8Pixel { r: 0, g: 0, b: 0, a: 255 }
+        } else {
+            Rgba8Pixel { r: 255, g: 255, b: 255, a: 255 }
+        };
+    }
+    w.set_setup("Wi-Fi · KitchenNet", "Home Assistant · http://ha.example:8123");
+    w.set_setup_link(Some(Image::from_rgba8(qr_buf)), "", false);
+    Screen::set_page(w, "setup");
+
+    let img = render_and_save_at_size(w, &out_dir, "29-setup-qr-portrait.png", (800, 1280));
+    // Centered white QR plate sits at x=240..560, y=168..488 -> top border at y=170 must be pure white.
+    let plate_corner = pixel_at(&img, 246, 174);
+    assert!(
+        plate_corner.r > 240 && plate_corner.g > 240 && plate_corner.b > 240,
+        "Portrait setup QR card must have crisp white plate around QR ({plate_corner:?})"
+    );
+    // Wrapped instructions below QR (y=520..820) and action button at bottom must be visible without right clipping.
+    assert!(count_bright_pixels(&img, 40, 520, 760, 960, 110) > 800);
+    assert!(count_bright_pixels(&img, 200, 1100, 600, 1220, 110) > 150);
+}

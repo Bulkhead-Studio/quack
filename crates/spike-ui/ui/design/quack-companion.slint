@@ -123,6 +123,7 @@ export component QuackCompanionOverlay inherits Rectangle {
                 height: 196px;
                 source: root.qr-image;
                 image-fit: contain;
+                image-rendering: pixelated;
             }
 
             if root.qr-image.width == 0: Icon {
