@@ -1376,7 +1376,8 @@ impl<S: Screen> Ui<S> {
             .is_some_and(|m| m.stuck(MIRROR_NO_FRAME) || m.frames_stalled(MIRROR_NO_FRAME));
         if stuck {
             log::warn!(event = "mirror", state = "stuck"; "mirroring: no frame in {} s, the session is closed (the sender can start again)", MIRROR_NO_FRAME.as_secs());
-            if let Some(mut m) = self.mirror.borrow_mut().take() {
+            let stale = self.mirror.borrow_mut().take();
+            if let Some(mut m) = stale {
                 m.disconnect("no frame");
             }
             let _ = self.core.send(CoreEvent::Ui(UiEvent::MirrorStop));
@@ -1542,7 +1543,8 @@ impl<S: Screen> Ui<S> {
             UiCommand::MirrorTransport(transport) => self.screen.set_mirror_transport(transport),
             UiCommand::MirrorAspect(a) => {
                 self.mirror_aspect.set(Some(a));
-                if let Some(m) = self.mirror.borrow_mut().as_mut() {
+                let mut mirror = self.mirror.borrow_mut();
+                if let Some(m) = mirror.as_mut() {
                     m.set_aspect(a);
                 }
             }
@@ -1564,7 +1566,8 @@ impl<S: Screen> Ui<S> {
                         }));
                     }
                     None => {
-                        if let Some(mut m) = self.mirror.borrow_mut().take() {
+                        let prev = self.mirror.borrow_mut().take();
+                        if let Some(mut m) = prev {
                             m.disconnect("mirroring over");
                         }
                         self.set_mirror(None);

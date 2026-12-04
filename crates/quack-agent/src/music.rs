@@ -1058,6 +1058,13 @@ fn validate_http_endpoint(url: &str, label: &str) -> Result<(), MusicError> {
 pub const MAX_AUDIO_STREAM_DOWNLOAD_BYTES: usize = 32 << 20;
 
 fn is_forbidden_audio_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    // Preserve strict IPv6 ULA (`fc00::/7`) blocking for audio streams even though RFC1918
+    // IPv4 LAN relays remain allowed for local music servers.
+    if let std::net::IpAddr::V6(v6) = ip
+        && (v6.segments()[0] & 0xfe00) == 0xfc00
+    {
+        return true;
+    }
     let policy = crate::security::SsrfPolicy {
         scheme: crate::security::HttpSchemePolicy::HttpAndHttps,
         allow_loopback,
@@ -5212,5 +5219,32 @@ mod tests {
             .unwrap();
         assert_eq!(p3.id(), "spotify");
         assert_eq!(a3.unwrap().account_id, "sp-home");
+    }
+
+    #[test]
+    fn audio_stream_url_rejects_ipv6_ula_loopback_imds_and_allows_rfc1918_lan() {
+        // IPv6 ULA (fc00::/7) must remain blocked even when allow_loopback=true.
+        for ula in ["fc00::1", "fd12:3456:789a::1"] {
+            let ip: std::net::IpAddr = ula.parse().unwrap();
+            assert!(is_forbidden_audio_ip(ip, false), "{ula} must be blocked");
+            assert!(is_forbidden_audio_ip(ip, true), "{ula} must be blocked even with loopback");
+            assert!(
+                validate_audio_stream_url(&format!("http://[{ula}]/stream.ogg"), true).is_err(),
+                "validate_audio_stream_url must reject {ula}"
+            );
+        }
+        // Loopback (v4, v6, IPv4-mapped) blocked unless allow_loopback=true; IMDS & CGNAT always blocked.
+        assert!(validate_audio_stream_url("http://[::1]/stream.ogg", false).is_err());
+        assert!(validate_audio_stream_url("http://[::ffff:127.0.0.1]/stream.ogg", false).is_err());
+        assert!(validate_audio_stream_url("http://[::1]/stream.ogg", true).is_ok());
+        let imds = std::net::Ipv4Addr::new(169, 254, 169, 254);
+        assert!(validate_audio_stream_url(&format!("http://{imds}/latest"), true).is_err());
+        assert!(validate_audio_stream_url("http://100.64.0.1/stream.ogg", true).is_err());
+        // RFC1918 IPv4 LAN remains allowed for local music relays.
+        assert!(validate_audio_stream_url("http://192.0.2.10/stream.ogg", false).is_ok());
+        assert!(
+            !is_forbidden_audio_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20)), false),
+            "RFC1918 IPv4 LAN should stay allowed for local music relays"
+        );
     }
 }

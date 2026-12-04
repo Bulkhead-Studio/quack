@@ -24,9 +24,199 @@ import time
 from typing import Any, Callable
 
 
+def _blank_preserving_newlines(text: str) -> str:
+    return "".join("\n" if ch == "\n" else " " for ch in text)
+
+
+def _scan_rust_raw_string(src: str, pos: int) -> int | None:
+    """If src[pos:] starts a Rust raw string (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`), return end index."""
+    n = len(src)
+    i = pos
+    if i < n and src[i] in ("b", "c") and i + 1 < n and src[i + 1] == "r":
+        i += 2
+    elif i < n and src[i] == "r":
+        i += 1
+    else:
+        return None
+    hashes = 0
+    while i < n and src[i] == "#":
+        hashes += 1
+        i += 1
+    if i >= n or src[i] != '"':
+        return None
+    i += 1
+    closing = '"' + ("#" * hashes)
+    end = src.find(closing, i)
+    return n if end < 0 else end + len(closing)
+
+
+def _scan_rust_string(src: str, pos: int) -> int:
+    """Scan a normal quoted string starting at src[pos] == '\"'; return end index."""
+    n = len(src)
+    i = pos + 1
+    while i < n:
+        ch = src[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1
+        i += 1
+    return n
+
+
+def _scan_rust_block_comment(src: str, pos: int) -> int:
+    """Scan a nested Rust /* ... */ block comment starting at pos; return end index."""
+    n = len(src)
+    depth = 1
+    i = pos + 2
+    while i < n and depth > 0:
+        if i + 1 < n and src[i] == "/" and src[i + 1] == "*":
+            depth += 1
+            i += 2
+        elif i + 1 < n and src[i] == "*" and src[i + 1] == "/":
+            depth -= 1
+            i += 2
+        else:
+            i += 1
+    return i
+
+
+def _strip_rust_comments(src: str) -> str:
+    """Remove Rust line and nested block comments outside string literals, preserving newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            end = n if nl < 0 else nl
+            out.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = _scan_rust_block_comment(src, i)
+            out.append(_blank_preserving_newlines(src[i:end]))
+            i = end
+            continue
+        if ch in ("r", "b", "c"):
+            raw_end = _scan_rust_raw_string(src, i)
+            if raw_end is not None:
+                out.append(src[i:raw_end])
+                i = raw_end
+                continue
+        if ch == '"':
+            end = _scan_rust_string(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _strip_rust_tests(src: str) -> str:
-    """Return the non-test prefix of a Rust source file."""
-    return src.split("#[cfg(test)]", 1)[0]
+    """Remove only `#[cfg(test)]`-annotated items (blocks or `;` items) while preserving all trailing production code and line numbers."""
+    n = len(src)
+    out: list[str] = []
+    i = 0
+    cfg_re = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+    while i < n:
+        ch = src[i]
+        # Skip comments & strings verbatim so we never trigger on `#[cfg(test)]` inside them.
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            end = n if nl < 0 else nl
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = _scan_rust_block_comment(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+        if ch in ("r", "b", "c"):
+            raw_end = _scan_rust_raw_string(src, i)
+            if raw_end is not None:
+                out.append(src[i:raw_end])
+                i = raw_end
+                continue
+        if ch == '"':
+            end = _scan_rust_string(src, i)
+            out.append(src[i:end])
+            i = end
+            continue
+
+        if ch == "#":
+            m = cfg_re.match(src, i)
+            if m:
+                start = i
+                j = m.end()
+                # Consume any stacked outer attributes + the annotated item up to its matching `}` or `;`.
+                brace_depth = 0
+                paren_depth = 0
+                bracket_depth = 0
+                seen_brace = False
+                while j < n:
+                    cj = src[j]
+                    if cj == "/" and j + 1 < n and src[j + 1] == "/":
+                        nl = src.find("\n", j + 2)
+                        j = n if nl < 0 else nl + 1
+                        continue
+                    if cj == "/" and j + 1 < n and src[j + 1] == "*":
+                        j = _scan_rust_block_comment(src, j)
+                        continue
+                    if cj in ("r", "b", "c"):
+                        raw_end = _scan_rust_raw_string(src, j)
+                        if raw_end is not None:
+                            j = raw_end
+                            continue
+                    if cj == '"':
+                        j = _scan_rust_string(src, j)
+                        continue
+                    if cj == "'" and j + 2 < n:
+                        if src[j + 1] == "\\" and j + 3 < n and src[j + 3] == "'":
+                            j += 4
+                            continue
+                        if src[j + 1] != "'" and src[j + 2] == "'":
+                            j += 3
+                            continue
+                    if cj == "(":
+                        paren_depth += 1
+                    elif cj == ")" and paren_depth > 0:
+                        paren_depth -= 1
+                    elif cj == "[":
+                        bracket_depth += 1
+                    elif cj == "]" and bracket_depth > 0:
+                        bracket_depth -= 1
+                    elif cj == "{":
+                        if paren_depth == 0 and bracket_depth == 0:
+                            seen_brace = True
+                        brace_depth += 1
+                    elif cj == "}":
+                        if brace_depth > 0:
+                            brace_depth -= 1
+                            if seen_brace and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                                j += 1
+                                break
+                    elif cj == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0 and not seen_brace:
+                        j += 1
+                        break
+                    j += 1
+                out.append(_blank_preserving_newlines(src[start:j]))
+                i = j
+                continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _rust_prod_code(src: str) -> str:
+    """Return Rust source with `#[cfg(test)]` items and comments removed, preserving line numbers."""
+    return _strip_rust_comments(_strip_rust_tests(src))
 
 
 def _line_of(text: str, pos: int) -> int:
@@ -50,7 +240,7 @@ def check_no_swallowed_invoke_sync(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"let\s+_\s*=\s*[^\n;]*invoke_sync")
     for p in _iter_rust_prod_files(root):
-        src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
         for m in pat.finditer(src):
             errs.append(f"{p.relative_to(root)}:{_line_of(src, m.start())}: swallowed invoke_sync error with `let _ =`")
     return errs
@@ -60,7 +250,7 @@ def check_no_danger_accept_invalid_certs(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bdanger_accept_invalid_certs\s*\(")
     for p in _iter_rust_prod_files(root):
-        src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
         for m in pat.finditer(src):
             errs.append(f"{p.relative_to(root)}:{_line_of(src, m.start())}: forbidden danger_accept_invalid_certs()")
     return errs
@@ -70,11 +260,10 @@ def check_guarded_image_decode(root: pathlib.Path) -> list[str]:
     """Every production image::load_from_memory must follow a header-dimension bomb check."""
     errs: list[str] = []
     for p in _iter_rust_prod_files(root):
-        src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
         lines = src.splitlines()
         for idx, line in enumerate(lines):
-            code_part = line.split("//", 1)[0]
-            if "image::load_from_memory" not in code_part:
+            if "image::load_from_memory" not in line:
                 continue
             window = "\n".join(lines[max(0, idx - 20) : idx + 1])
             if "check_image_header_bounds" not in window and "into_dimensions" not in window:
@@ -93,11 +282,10 @@ def check_subprocess_env_clear(root: pathlib.Path) -> list[str]:
         rel = p.relative_to(root).as_posix()
         if rel.startswith("crates/quack-init/"):
             continue
-        src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
         lines = src.splitlines()
         for idx, line in enumerate(lines):
-            code_part = line.split("//", 1)[0]
-            m = pat.search(code_part)
+            m = pat.search(line)
             if not m:
                 continue
             arg = m.group(1).strip()
@@ -109,6 +297,8 @@ def check_subprocess_env_clear(root: pathlib.Path) -> list[str]:
                 "env_clear(" in window
                 or "apply_safe_subprocess_env(" in window
                 or "apply_safe_tokio_subprocess_env(" in window
+                or "apply_allowlisted_subprocess_env(" in window
+                or "apply_allowlisted_tokio_subprocess_env(" in window
             ):
                 continue
             errs.append(
@@ -123,11 +313,10 @@ def check_no_v1alpha_or_non_blocking_voice(root: pathlib.Path) -> list[str]:
     voice_rs = root / "crates" / "quack-agent" / "src" / "voice.rs"
     if not voice_rs.is_file():
         return errs
-    src = _strip_rust_tests(voice_rs.read_text(encoding="utf-8", errors="replace"))
+    src = _rust_prod_code(voice_rs.read_text(encoding="utf-8", errors="replace"))
     for token in ("enableAffectiveDialog", "proactivity", "NON_BLOCKING"):
         for idx, line in enumerate(src.splitlines(), start=1):
-            code_part = line.split("//", 1)[0]
-            if token in code_part:
+            if token in line:
                 errs.append(f"crates/quack-agent/src/voice.rs:{idx}: forbidden v1alpha/non-blocking token `{token}`")
     return errs
 
@@ -145,26 +334,25 @@ def check_no_banned_webrtc_aec3_config(root: pathlib.Path) -> list[str]:
     audio_src = root / "crates" / "audio" / "src"
     if audio_src.is_dir():
         for p in sorted(audio_src.rglob("*.rs")):
-            src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+            src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
             for idx, line in enumerate(src.splitlines(), start=1):
-                code_part = line.split("//", 1)[0]
-                if "HighPassFilter::default()" in code_part:
+                if "HighPassFilter::default()" in line:
                     errs.append(f"{p.relative_to(root)}:{idx}: forbidden HighPassFilter::default() in Aec3")
     return errs
 
 
 def check_ipv6_ssrf_centralized(root: pathlib.Path) -> list[str]:
-    """Prevent ad-hoc `.to_ipv4()` calls outside crates/quack-agent/src/security.rs."""
+    """Prevent ad-hoc `.to_ipv4()` / `.to_ipv4_mapped()` calls outside crates/quack-agent/src/security.rs."""
     errs: list[str] = []
-    pat = re.compile(r"\.to_ipv4\s*\(\s*\)")
+    pat = re.compile(r"\.to_ipv4(?:_mapped)?\s*\(\s*\)")
     for p in _iter_rust_prod_files(root):
         rel = p.relative_to(root).as_posix()
         if rel == "crates/quack-agent/src/security.rs":
             continue
-        src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
         for m in pat.finditer(src):
             errs.append(
-                f"{rel}:{_line_of(src, m.start())}: direct `.to_ipv4()` outside security.rs "
+                f"{rel}:{_line_of(src, m.start())}: direct `{m.group(0)}` outside security.rs "
                 "(use quack_agent::security::{is_blocked_ip, is_loopback_ip} so ::1/:: are checked first)"
             )
     return errs
@@ -179,12 +367,9 @@ def check_no_floating_latest_models(root: pathlib.Path) -> list[str]:
         targets.append(docs_agent)
     for p in targets:
         raw = p.read_text(encoding="utf-8", errors="replace")
-        src = _strip_rust_tests(raw) if p.suffix == ".rs" else raw
+        src = _rust_prod_code(raw) if p.suffix == ".rs" else raw
         for idx, line in enumerate(src.splitlines(), start=1):
-            stripped = line.lstrip()
-            if stripped.startswith(("//", "#")):
-                continue
-            code_part = line.split("//", 1)[0] if p.suffix == ".rs" else line.split("#", 1)[0]
+            code_part = line if p.suffix == ".rs" else line.split("#", 1)[0]
             if pat.search(code_part):
                 errs.append(f"{p.relative_to(root)}:{idx}: floating `-latest` model alias in production code")
     return errs
@@ -236,10 +421,9 @@ def check_no_refcell_borrow_in_scrutinee(root: pathlib.Path) -> list[str]:
         return errs
     pat = re.compile(r"\b(?:if\s+let|while\s+let|match)\b[^\n{]*\.borrow_mut\s*\(")
     for p in sorted(ui_src.rglob("*.rs")):
-        src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+        src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
         for idx, line in enumerate(src.splitlines(), start=1):
-            code_part = line.split("//", 1)[0]
-            if pat.search(code_part):
+            if pat.search(line):
                 errs.append(
                     f"{p.relative_to(root)}:{idx}: RefCell::borrow_mut() held in match/if-let scrutinee "
                     "(extract via take_due_pending_with / inner block before callbacks)"
@@ -390,12 +574,24 @@ def check_os_migrations_contract(root: pathlib.Path) -> list[str]:
         if not name_re.match(p.name):
             errs.append(f"{rel}: migration filename must match NNNN-short-name.sh")
         mode = stat.S_IMODE(p.lstat().st_mode)
-        if mode & 0o111:
-            errs.append(f"{rel}: migration must be non-executable 0644 (found {oct(mode)})")
+        if mode != 0o644:
+            errs.append(f"{rel}: migration must have exact mode 0644 (found {oct(mode)})")
         text = p.read_text(encoding="utf-8", errors="replace")
-        first_line = text.splitlines()[0] if text.splitlines() else ""
+        lines = text.splitlines()
+        first_line = lines[0] if lines else ""
         if first_line.startswith("#!"):
-            errs.append(f"{rel}:1: migration must not include a `#!` shebang (sourced by quack-os-migrate)")
+            errs.append(f"{rel}:1: migration must not include a `#!` shebang (invoked via bash by quack-os-migrate)")
+        code_lines = [ln.split("#", 1)[0] for ln in lines if not ln.lstrip().startswith("#")]
+        code = "\n".join(code_lines)
+        if "QUACK_TARGET_ROOT" in code:
+            if not re.search(r"\bEUID\b|id\s+-u", code):
+                errs.append(
+                    f"{rel}: QUACK_TARGET_ROOT must be gated on non-root UID (`${{EUID:-$(id -u)}} -ne 0`)"
+                )
+        if re.search(r"\b(?:root|TARGET_ROOT)\s*=\s*\"?\$\{?1(?::-|})", code):
+            errs.append(
+                f"{rel}: unguarded positional `$1` root override is forbidden in migrations"
+            )
         res = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             errs.append(f"{rel}: bash -n syntax error: {res.stderr.strip()}")
@@ -492,7 +688,7 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
     agent_src = root / "crates" / "quack-agent" / "src"
     if agent_src.is_dir():
         for p in sorted(agent_src.rglob("*.rs")):
-            src = _strip_rust_tests(p.read_text(encoding="utf-8", errors="replace"))
+            src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
             for hw_path in ("/dev/gpiochip", "/sys/class/gpio", "/dev/fb0"):
                 if hw_path in src:
                     errs.append(f"{p.relative_to(root)}: board-specific path `{hw_path}` forbidden in quack-agent")
@@ -561,12 +757,18 @@ def run_self_test() -> int:
         (
             "guarded_image_decode",
             check_guarded_image_decode,
-            lambda r: _write_file(r / "crates/quack-agent/src/x.rs", "fn f(b: &[u8]) { let _ = image::load_from_memory(b); }\n"),
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/x.rs",
+                "// check_image_header_bounds mentioned only in comment\nfn f(b: &[u8]) { let _ = image::load_from_memory(b); }\n",
+            ),
         ),
         (
             "subprocess_env_clear",
             check_subprocess_env_clear,
-            lambda r: _write_file(r / "crates/quack/src/x.rs", 'fn f() { let _ = Command::new("python3").status(); }\n'),
+            lambda r: _write_file(
+                r / "crates/quack/src/x.rs",
+                '#[cfg(test)]\nuse quack_agent::security::is_safe_subprocess_env_key;\n\nfn trailing_prod() { let _ = Command::new("python3").status(); }\n',
+            ),
         ),
         (
             "no_v1alpha_or_non_blocking_voice",
@@ -582,6 +784,11 @@ def run_self_test() -> int:
             "ipv6_ssrf_centralized",
             check_ipv6_ssrf_centralized,
             lambda r: _write_file(r / "crates/quack-agent/src/foo.rs", "fn f(ip: Ipv6Addr) { let _ = ip.to_ipv4(); }\n"),
+        ),
+        (
+            "ipv6_ssrf_centralized_mapped",
+            check_ipv6_ssrf_centralized,
+            lambda r: _write_file(r / "crates/quack-agent/src/bar.rs", "fn f(ip: Ipv6Addr) { let _ = ip.to_ipv4_mapped(); }\n"),
         ),
         (
             "no_floating_latest_models",
@@ -630,6 +837,29 @@ def run_self_test() -> int:
             "os_migrations_contract",
             check_os_migrations_contract,
             lambda r: _write_file(r / "os/migrations/0099-bad.sh", "#!/bin/bash\necho hi\n", mode=0o755),
+        ),
+        (
+            "os_migrations_contract_mode_0666",
+            check_os_migrations_contract,
+            lambda r: _write_file(r / "os/migrations/0098-world-writable.sh", "set -eu\n", mode=0o666),
+        ),
+        (
+            "os_migrations_contract_unguarded_target_root",
+            check_os_migrations_contract,
+            lambda r: _write_file(
+                r / "os/migrations/0097-unguarded-root.sh",
+                'set -eu\nTARGET_ROOT="${QUACK_TARGET_ROOT:-}"\n',
+                mode=0o644,
+            ),
+        ),
+        (
+            "os_migrations_contract_unguarded_pos1",
+            check_os_migrations_contract,
+            lambda r: _write_file(
+                r / "os/migrations/0096-pos1.sh",
+                "set -eu\nroot=${1:-/}\n",
+                mode=0o644,
+            ),
         ),
         (
             "brand_token_parity_and_pure_mark",

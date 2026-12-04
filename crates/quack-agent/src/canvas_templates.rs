@@ -566,13 +566,12 @@ pub fn validate_audio_cue(cue: &str) -> Result<(), String> {
 }
 
 pub fn is_safe_slug(raw: &str, max_len: usize) -> bool {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > max_len {
+    if raw.is_empty() || raw.len() > max_len || raw != raw.trim() {
         return false;
     }
-    s.bytes()
+    raw.bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && raw.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 fn validate_text_field(field: &str, value: &str, min_chars: usize, max_chars: usize) -> Result<(), String> {
@@ -2002,5 +2001,16 @@ mod tests {
         };
         bad.steps[0].emoji = "<script>alert(1)</script>".into();
         assert!(validate_fast_pack(&FastPackPayload::CookingGuide(bad)).is_err());
+    }
+
+    #[test]
+    fn is_safe_slug_rejects_padded_whitespace_and_control_chars() {
+        assert!(is_safe_slug("brush-teeth_1", 64));
+        assert!(!is_safe_slug(" brush-teeth", 64));
+        assert!(!is_safe_slug("brush-teeth ", 64));
+        assert!(!is_safe_slug("\tbrush-teeth\n", 64));
+        assert!(!is_safe_slug("", 64));
+        assert!(!is_safe_slug("../escape", 64));
+        assert!(!is_safe_slug("Upper", 64));
     }
 }

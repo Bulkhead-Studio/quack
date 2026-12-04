@@ -320,24 +320,60 @@ pub const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
     "DISPLAY",
 ];
 
+/// Tighter 6-key allowlist for network/CLI helpers (e.g., `yt-dlp`) that must not inherit
+/// desktop display, GPU/Mesa, WebKit, or audio session environment variables.
+pub const MINIMAL_SUBPROCESS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "LANG",
+];
+
 /// Returns `true` if `key` is safe to pass from the parent process into a child subprocess.
 pub fn is_safe_subprocess_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
     SAFE_SUBPROCESS_ENV_KEYS.contains(&key)
         || extra_prefixes.iter().any(|prefix| key.starts_with(prefix))
 }
 
-/// Clears `cmd`'s environment and copies only allowlisted non-secret keys (plus optional
-/// prefix-matched keys such as `"UXPLAY_"`).
-pub fn apply_safe_subprocess_env(cmd: &mut std::process::Command, extra_prefixes: &[&str]) {
+/// Clears `cmd`'s environment and copies only keys present in `allowed_keys` (plus optional
+/// prefix-matched keys).
+pub fn apply_allowlisted_subprocess_env(
+    cmd: &mut std::process::Command,
+    allowed_keys: &[&str],
+    extra_prefixes: &[&str],
+) {
     cmd.env_clear();
     for (key, val) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|k| is_safe_subprocess_env_key(k, extra_prefixes))
-        {
+        if key.to_str().is_some_and(|k| {
+            allowed_keys.contains(&k) || extra_prefixes.iter().any(|p| k.starts_with(p))
+        }) {
             cmd.env(key, val);
         }
     }
+}
+
+/// Async (`tokio::process::Command`) sibling of [`apply_allowlisted_subprocess_env`].
+pub fn apply_allowlisted_tokio_subprocess_env(
+    cmd: &mut tokio::process::Command,
+    allowed_keys: &[&str],
+    extra_prefixes: &[&str],
+) {
+    cmd.env_clear();
+    for (key, val) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| {
+            allowed_keys.contains(&k) || extra_prefixes.iter().any(|p| k.starts_with(p))
+        }) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+/// Clears `cmd`'s environment and copies only allowlisted non-secret keys (plus optional
+/// prefix-matched keys such as `"UXPLAY_"`).
+pub fn apply_safe_subprocess_env(cmd: &mut std::process::Command, extra_prefixes: &[&str]) {
+    apply_allowlisted_subprocess_env(cmd, SAFE_SUBPROCESS_ENV_KEYS, extra_prefixes);
 }
 
 /// Async (`tokio::process::Command`) sibling of [`apply_safe_subprocess_env`].
@@ -345,15 +381,7 @@ pub fn apply_safe_tokio_subprocess_env(
     cmd: &mut tokio::process::Command,
     extra_prefixes: &[&str],
 ) {
-    cmd.env_clear();
-    for (key, val) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|k| is_safe_subprocess_env_key(k, extra_prefixes))
-        {
-            cmd.env(key, val);
-        }
-    }
+    apply_allowlisted_tokio_subprocess_env(cmd, SAFE_SUBPROCESS_ENV_KEYS, extra_prefixes);
 }
 
 #[cfg(test)]
@@ -516,5 +544,37 @@ mod tests {
                 "{secret} must never leak to child subprocesses"
             );
         }
+        assert!(!MINIMAL_SUBPROCESS_ENV_KEYS.contains(&"DISPLAY"));
+        assert!(!MINIMAL_SUBPROCESS_ENV_KEYS.contains(&"GST_PLUGIN_PATH_1_0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_child_env_scrubs_secrets_and_respects_tight_allowlist() {
+        // Test through an intermediate shell that sets a secret + display + allowed vars, then
+        // verifies our Rust sanitizer strips disallowed vars when spawning a child `/usr/bin/env`.
+        let mut cmd = std::process::Command::new("/usr/bin/env");
+        // Seed a synthetic secret & unrelated var directly before sanitizing; `env_clear()` must wipe them.
+        cmd.env("GEMINI_API_KEY", "secret-should-not-leak")
+            .env("DISPLAY", ":99")
+            .env("QUACK_FAKE_SECRET", "top-secret");
+        apply_allowlisted_subprocess_env(&mut cmd, MINIMAL_SUBPROCESS_ENV_KEYS, &[]);
+        let out = cmd.output().expect("spawn /usr/bin/env");
+        assert!(out.status.success());
+        let env_text = String::from_utf8_lossy(&out.stdout);
+        for line in env_text.lines() {
+            let key = line.split('=').next().unwrap_or("");
+            assert!(
+                MINIMAL_SUBPROCESS_ENV_KEYS.contains(&key),
+                "unexpected env key leaked into minimal child: {key}"
+            );
+            assert_ne!(key, "GEMINI_API_KEY");
+            assert_ne!(key, "DISPLAY");
+            assert_ne!(key, "QUACK_FAKE_SECRET");
+        }
+        assert!(
+            env_text.lines().any(|l| l.starts_with("PATH=")),
+            "PATH should be preserved when present in parent env"
+        );
     }
 }

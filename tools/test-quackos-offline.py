@@ -2271,6 +2271,74 @@ def check_migration_0009_rename(tmp: Path) -> str:
     return "0009 migrated /etc+/opt+/var/lib+/var/cache + drop-ins + aliases + retired updater + 203/EXEC fallbacks"
 
 
+def check_migration_0010_root_guard(tmp: Path) -> str:
+    """Verify 0010 preserves build-quackos.sh explicit rootfs arg while guarding QUACK_TARGET_ROOT."""
+    mig_0010 = REPO_ROOT / "os" / "migrations" / "0010-disable-raw-splash-watcher.sh"
+    if not mig_0010.is_file():
+        raise AssertionError("missing os/migrations/0010-disable-raw-splash-watcher.sh")
+
+    mig_text = mig_0010.read_text(encoding="utf-8")
+    if "EUID" not in mig_text or "unset QUACK_TARGET_ROOT" not in mig_text:
+        raise AssertionError("0010 must guard QUACK_TARGET_ROOT on non-root EUID and unset it for root")
+
+    # 1. Explicit absolute $ROOTFS path (os/build-quackos.sh:111 image-build contract)
+    build_root = tmp / "mig0010-build-root"
+    wants = build_root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+    wants.mkdir(parents=True, exist_ok=True)
+    stale_link = wants / "quack-splash-sync.path"
+    stale_link.write_text("stale", encoding="utf-8")
+    r_build = subprocess.run(
+        ["bash", str(mig_0010), str(build_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_build.returncode != 0:
+        raise AssertionError(f"0010 explicit rootfs build invocation failed: {r_build.stderr}")
+    if stale_link.exists():
+        raise AssertionError("0010 did not remove quack-splash-sync.path in explicit build rootfs")
+
+    # 2. Non-root QUACK_TARGET_ROOT staged replay
+    if os.geteuid() != 0:
+        staged_root = tmp / "mig0010-staged-root"
+        staged_wants = staged_root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+        staged_wants.mkdir(parents=True, exist_ok=True)
+        staged_link = staged_wants / "quack-splash-sync.path"
+        staged_link.write_text("stale", encoding="utf-8")
+        r_env = subprocess.run(
+            ["bash", str(mig_0010)],
+            env=dict(os.environ, QUACK_TARGET_ROOT=str(staged_root)),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_env.returncode != 0:
+            raise AssertionError(f"0010 QUACK_TARGET_ROOT replay failed: {r_env.stderr}")
+        if staged_link.exists():
+            raise AssertionError("0010 did not remove quack-splash-sync.path under QUACK_TARGET_ROOT")
+
+    # 3. Negative control: relative or missing positional $1 must be rejected (exit 2)
+    r_bad_rel = subprocess.run(
+        ["bash", str(mig_0010), "relative/bad/path"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_bad_rel.returncode == 0:
+        raise AssertionError("0010 accepted relative positional rootfs path")
+
+    r_bad_missing = subprocess.run(
+        ["bash", str(mig_0010), str(tmp / "does-not-exist-0010")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_bad_missing.returncode == 0:
+        raise AssertionError("0010 accepted non-existent positional rootfs path")
+
+    return "0010 explicit build rootfs, non-root QUACK_TARGET_ROOT replay, and invalid-$1 rejection verified"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2441,6 +2509,15 @@ def main() -> int:
                 "migration-0009-rename",
                 "13. Migration 0009 home-companion->quack",
                 lambda: check_migration_0009_rename(tmp),
+            ),
+        ),
+        (
+            "migration-0010-root-guard",
+            "14. Migration 0010 rootfs & EUID guard",
+            make_simple_runner(
+                "migration-0010-root-guard",
+                "14. Migration 0010 rootfs & EUID guard",
+                lambda: check_migration_0010_root_guard(tmp),
             ),
         ),
     ]
