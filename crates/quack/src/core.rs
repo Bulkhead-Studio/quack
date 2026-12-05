@@ -620,7 +620,10 @@ const FOLLOWUP_PREROLL_FRAMES: usize = 28;
 /// Digital zero-PCM prefix (`4 × 20 ms = 80 ms`) sent immediately before replayed Speaking
 /// barge-in pre-roll so Gemini Live's `START_OF_ACTIVITY_INTERRUPTS` sees a clean
 /// silence-to-speech onset edge and emits `VoiceEvent::Interrupted` reliably.
-const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 4;
+/// Digital silence frames (8 x 20 ms = 160 ms) prepended on local `Speaking` barge-in before
+/// replaying `speaking_barge_in_preroll`, giving Gemini Live's server-side VAD a clean
+/// silence-to-speech onset edge after an active `Speaking` uplink hold.
+const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 8;
 /// Rolling pre-speech raw PCM pre-roll (`16 × 20 ms = 320 ms`) buffered while
 /// [`ListeningAudioGate`] sends digital silence (`0i16`) during pre-speech ambient noise.
 const PRE_SPEECH_PREROLL_FRAMES: usize = 16;
@@ -881,10 +884,14 @@ pub struct Core {
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
     /// retract, follow-up pre-roll onset confirmation, and sustained-speech follow-up extension.
     vad: audio::NeuralVad,
-    /// Rolling 300 ms (15 x 20 ms) post-AEC3 pre-roll held during `Phase::Speaking` so raw
+    /// Rolling 1,000 ms (50 x 20 ms) post-AEC3 pre-roll held during `Phase::Speaking` so raw
     /// residual echo / cold-boot AEC3 burps never hit Gemini Live's server VAD directly, while a
-    /// confirmed local neural-VAD barge-in replays the full interrupting utterance from onset.
-    speaking_barge_in_preroll: VecDeque<CaptureFrame>,
+    /// confirmed local neural-VAD barge-in (even when 220 ms VAD confirmation finishes on the
+    /// second word after 700–900 ms) replays the entire interrupting command from consonant onset.
+    /// Post-AEC3 20 ms frames buffered locally while `Speaking`/`Thinking` render is active,
+    /// tagged with whether armed playback VAD saw sustained human speech (`>= 32 ms`) on that
+    /// frame so barge-in replay trims leading TTS onset echo while preserving consonant onset.
+    speaking_barge_in_preroll: VecDeque<(CaptureFrame, bool)>,
     /// Rolling 360 ms (`18 × 20 ms`) pre-roll held during unconfirmed follow-up listening
     /// (`followup == true && !followup_speech_confirmed`) until neural VAD confirms `>= 260 ms`
     /// of sustained human speech.
@@ -901,6 +908,11 @@ pub struct Core {
     mic_pause_started_at: Option<Instant>,
     /// Timestamp when `Phase::Thinking` was entered (or refreshed on tool progress).
     thinking_started_at: Option<Instant>,
+    thinking_render_started_at: Option<Instant>,
+    /// Last timestamp when mixer speaker output exceeded `-55 dBFS`, used to freeze downward
+    /// VAD noise-floor adaptation while AEC3's residual echo suppressor (+ 500 ms reverb tail)
+    /// is actively attenuating room noise (including right after the wake chime).
+    last_playback_active_at: Option<Instant>,
     /// True once the current live conversation turn produced spoken output or active media.
     active_voice_turn_answered: bool,
     /// Armed when an answered turn returns to `Home`, so the next fresh wake from `Home` clears
@@ -909,7 +921,37 @@ pub struct Core {
     sunrise_dismissed: bool,
     sunrise_activity_seq: u64,
     sunrise_last_pct: Option<u8>,
-    music_sleep_fade_start: Option<Instant>,
+    // Capture provider and playback session epoch with the fade so natural playlist track
+    // advancement finishes the fade, while a source switch or explicit restart resets gain.
+    music_sleep_fade_start: Option<(Instant, (Option<String>, u64))>,
+}
+
+/// Pick the starting frame in `speaking_barge_in_preroll` to replay on local barge-in:
+/// walk backward from the triggering speech frame, bridging short intra-phrase pauses up to
+/// 120 ms (6 frames, e.g. `"Stop the [pause] music"`), stop at any wider non-speech gap so
+/// earlier residual TTS echo blips are trimmed off, and back up 80 ms (4 frames) for consonant onset.
+fn barge_in_preroll_start_index(preroll: &VecDeque<(CaptureFrame, bool)>) -> usize {
+    const MAX_INTRA_PHRASE_GAP_FRAMES: usize = 6;
+    const CONSONANT_LEAD_IN_FRAMES: usize = 4;
+    let Some(last_speech) = preroll.iter().rposition(|(_, speech)| *speech) else {
+        return preroll.len().saturating_sub(20);
+    };
+    let mut onset = last_speech;
+    let mut gap = 0usize;
+    let mut idx = last_speech;
+    while idx > 0 {
+        idx -= 1;
+        if preroll[idx].1 {
+            onset = idx;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > MAX_INTRA_PHRASE_GAP_FRAMES {
+                break;
+            }
+        }
+    }
+    onset.saturating_sub(CONSONANT_LEAD_IN_FRAMES)
 }
 
 fn alarm_to_summary(a: &Alarm) -> quack_agent::AlarmSummary {
@@ -1100,13 +1142,15 @@ impl Core {
             quack_voice: None,
             duplex: DuplexTurnController::default(),
             vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
-            speaking_barge_in_preroll: VecDeque::with_capacity(15),
+            speaking_barge_in_preroll: VecDeque::with_capacity(50),
             followup_preroll: VecDeque::with_capacity(FOLLOWUP_PREROLL_FRAMES),
             listening_gate: ListeningAudioGate::new(),
             quack_pending_ready: VecDeque::new(),
             enroll_active: false,
             mic_pause_started_at: None,
             thinking_started_at: None,
+            thinking_render_started_at: None,
+            last_playback_active_at: None,
             active_voice_turn_answered: false,
             clear_resume_on_next_home_wake: false,
             sunrise_dismissed: false,
@@ -1561,6 +1605,7 @@ impl Core {
         if p != self.phase {
             log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
             self.phase = p;
+            self.thinking_render_started_at = None;
             self.speaking_barge_in_preroll.clear();
             self.followup_preroll.clear();
             self.listening_gate.reset();
@@ -1871,6 +1916,7 @@ impl Core {
             if let Some(m) = self.d.music.as_ref() {
                 m.drop_session();
             }
+            self.cancel_music_sleep_fade();
             self.set_airplay_now_playing(None);
             self.quack.stop_local_music();
             self.quack.stop_youtube_receiver();
@@ -2150,38 +2196,77 @@ impl Core {
         if self.phase != Phase::Listening && !quack_bg_stream {
             return;
         }
-        const SPEAKING_BARGE_IN_PREROLL_FRAMES: usize = 15;
+        const SPEAKING_BARGE_IN_PREROLL_FRAMES: usize = 50;
         let in_speaking = self.phase == Phase::Speaking;
         let unconfirmed_followup = self.phase == Phase::Listening
             && self.duplex.is_followup()
             && !self.duplex.is_followup_speech_confirmed();
-        if in_speaking {
+        let speaker_audible = self.d.player.output_level().rms_dbfs > -55.0;
+        let voice_audible = self.d.player.voice_output_rms_dbfs() > -40.0;
+        let non_media_audible = self.d.player.non_media_output_rms_dbfs() > -55.0;
+        if speaker_audible {
+            self.last_playback_active_at = Some(now);
+        }
+        let aec_playback_active = speaker_audible
+            || self
+                .last_playback_active_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+        if in_speaking && voice_audible && self.duplex.on_speaking_render_started(now) {
+            self.vad.reset();
+        }
+        let thinking_render = self.phase == Phase::Thinking && non_media_audible;
+        if thinking_render {
+            self.thinking_render_started_at.get_or_insert(now);
+        } else if self.thinking_render_started_at.take().is_some() {
+            self.vad.reset();
+            self.speaking_barge_in_preroll.clear();
+        }
+        if in_speaking || thinking_render {
             // Hold post-AEC3 frames locally during Speaking instead of streaming raw residual echo
             // directly to Gemini Live's server VAD. Once local neural VAD confirms human double-talk
-            // barge-in (~220 ms), flush local speaker in 0 ms, prepend 80 ms of digital silence for
-            // a clean `START_OF_ACTIVITY_INTERRUPTS` onset edge, and replay this 300 ms pre-roll so
-            // Gemini receives every interrupting syllable from consonant onset with zero echo false-stops.
+            // barge-in (~220 ms), flush local speaker in 0 ms, prepend 160 ms of digital silence for
+            // a clean `START_OF_ACTIVITY_INTERRUPTS` onset edge, and replay from 160 ms before the
+            // first armed sustained speech frame so leading TTS grace-window echo is never sent to
+            // Gemini Live while every interrupting syllable from consonant onset is preserved.
+            let thinking_armed = self.cfg.aec_enabled && self.thinking_render_started_at
+                .is_some_and(|onset| now.duration_since(onset) >= self.duplex.policy().speaking_barge_in_grace);
+            let barge_in_armed =
+                !wake_preroll && (thinking_armed || self.duplex.can_local_barge_in(now, self.cfg.aec_enabled));
+            let mut vad_update = None;
+            if barge_in_armed {
+                vad_update = Some(self.vad.feed_during_playback(&f.samples));
+            }
             if !wake_preroll {
+                let speech_candidate = vad_update.is_some() && self.vad.last_chunk_voiced();
                 if self.speaking_barge_in_preroll.len() >= SPEAKING_BARGE_IN_PREROLL_FRAMES {
                     self.speaking_barge_in_preroll.pop_front();
                 }
-                self.speaking_barge_in_preroll.push_back(f.clone());
+                self.speaking_barge_in_preroll.push_back((f.clone(), speech_candidate));
             }
-            if !wake_preroll && self.duplex.can_local_barge_in(now, self.cfg.aec_enabled) {
-                let update = self.vad.feed(&f.samples);
-                if let DuplexVadAction::LocalBargeInSpeaking { epoch } =
-                    self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled)
-                {
+            if let Some(update) = vad_update {
+                let epoch = self.duplex.epoch();
+                let interrupted = if thinking_armed && update.barge_in_triggered {
+                    self.duplex.on_interrupted(now);
+                    true
+                } else {
+                    matches!(self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled),
+                        DuplexVadAction::LocalBargeInSpeaking { .. })
+                };
+                if interrupted {
+                    let start_idx = barge_in_preroll_start_index(&self.speaking_barge_in_preroll);
+                    let replay_count = self.speaking_barge_in_preroll.len().saturating_sub(start_idx);
                     log::info!(
                         event = "quack_local_barge_in_speaking",
                         epoch = epoch,
                         peak_prob = update.peak_prob as f64,
                         sustained_ms = update.sustained_speech_ms as u64,
-                        preroll_frames = self.speaking_barge_in_preroll.len() as u64;
-                        "Local neural VAD barge-in during Speaking (prob={:.2}, sustained={}ms); flushing speaker and replaying {} pre-roll frames",
+                        preroll_frames = replay_count as u64,
+                        trimmed_frames = start_idx as u64;
+                        "Local neural VAD barge-in during Speaking (prob={:.2}, sustained={}ms); flushing speaker and replaying {} pre-roll frames (trimmed {} leading echo frames)",
                         update.peak_prob,
                         update.sustained_speech_ms,
-                        self.speaking_barge_in_preroll.len()
+                        replay_count,
+                        start_idx
                     );
                     if let Some(handle) = self.quack_voice.as_ref() {
                         handle.local_barge_in(&self.quack);
@@ -2189,7 +2274,7 @@ impl Core {
                         for _ in 0..SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES {
                             handle.push_pcm(&silence);
                         }
-                        for pre in self.speaking_barge_in_preroll.drain(..) {
+                        for (pre, _) in self.speaking_barge_in_preroll.drain(..).skip(start_idx) {
                             handle.push_capture_frame(&pre, true);
                         }
                     } else {
@@ -2213,7 +2298,11 @@ impl Core {
                     self.followup_preroll.pop_front();
                 }
                 self.followup_preroll.push_back(f.clone());
-                let update = self.vad.feed(&f.samples);
+                let update = if aec_playback_active {
+                    self.vad.feed_during_playback(&f.samples)
+                } else {
+                    self.vad.feed(&f.samples)
+                };
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
                 if self.duplex.is_followup_speech_confirmed() {
                     let flushed = self.followup_preroll.len();
@@ -2239,7 +2328,11 @@ impl Core {
                 // Always feed neural VAD during live `Phase::Listening` so wake/barge-in dead-air
                 // retract, follow-up extension, and bidirectional `ListeningAudioGate` run
                 // deterministically.
-                let update = self.vad.feed(&f.samples);
+                let update = if aec_playback_active {
+                    self.vad.feed_during_playback(&f.samples)
+                } else {
+                    self.vad.feed(&f.samples)
+                };
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
                 if let Some(handle) = self.quack_voice.as_ref() {
                     match self.listening_gate.process(&f, update) {
@@ -2857,6 +2950,16 @@ impl Core {
         use crate::airplay::Remote;
         use quack_agent::music::MusicTransportAction;
 
+        if action == MusicTransportAction::Stop && let Some((_, owner)) = &self.music_sleep_fade_start {
+            let stopping_owner = match target.strip_prefix("provider:") {
+                Some(id) => owner.0.as_deref() == Some(id),
+                None if target == "airplay" => self.now_playing.is_some(),
+                None => true,
+            };
+            if stopping_owner {
+                self.cancel_music_sleep_fade();
+            }
+        }
         let airplay = self.d.music.as_ref().filter(|airplay| {
             self.now_playing
                 .as_ref()
@@ -3165,6 +3268,16 @@ impl Core {
         self.tick();
     }
 
+    /// Epoch of the currently active `DuplexState::Speaking`, or `None` when not speaking.
+    pub fn duplex_speaking_epoch(&self) -> Option<u64> {
+        self.duplex.speaking_epoch()
+    }
+
+    /// Epoch of the most recent `DuplexState::Speaking` interrupted directly by barge-in.
+    pub fn duplex_last_interrupted_speaking_epoch(&self) -> Option<u64> {
+        self.duplex.last_interrupted_speaking_epoch()
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         self.ring_due();
@@ -3285,10 +3398,46 @@ impl Core {
         }
     }
 
+    fn music_fade_owner(&self) -> Option<(Option<String>, u64)> {
+        let music_svc = &self.quack.runtime().ctx.music;
+        let music = music_svc.now_playing();
+        music.playing.then(|| (music.active_provider_id, music_svc.playback_session_epoch()))
+    }
+
+    fn release_music_sleep_fade(&mut self) {
+        if self.music_sleep_fade_start.take().is_some() {
+            if let Some(v) = &self.d.volume {
+                v.apply_rail_gains(&self.d.player, self.night(), self.cfg.night_voice_cap_pct);
+            } else {
+                self.d.player.set_rail_gain(audio::AudioRail::Media, 1.0);
+            }
+        }
+    }
+
+    fn cancel_music_sleep_fade(&mut self) {
+        if self.music_sleep_fade_start.is_some() {
+            let ambient = &self.quack.runtime().ctx.ambient;
+            let state = ambient.state();
+            if state.fade_started && state.sleep_target == Some(quack_agent::ambient::SleepTarget::Music) {
+                ambient.set_sleep_timer(quack_agent::ambient::SleepTarget::Music, None, 0);
+            }
+            self.release_music_sleep_fade();
+        }
+    }
+
     fn tick_ambient_and_music_sleep(&mut self, now: Instant) {
         let night_active = self.night();
         let cap = self.cfg.night_voice_cap_pct;
         let unix_ms = (now_unix() * 1000.0) as u64;
+        if let Some((_, owner)) = &self.music_sleep_fade_start {
+            let ambient = &self.quack.runtime().ctx.ambient;
+            let timer = ambient.state();
+            if !timer.fade_started || timer.sleep_target != Some(quack_agent::ambient::SleepTarget::Music) {
+                self.release_music_sleep_fade();
+            } else if self.music_fade_owner().as_ref() != Some(owner) {
+                self.cancel_music_sleep_fade();
+            }
+        }
         let action = self
             .quack
             .runtime()
@@ -3300,23 +3449,23 @@ impl Core {
                 target: quack_agent::ambient::SleepTarget::Music,
                 ..
             } => {
-                self.music_sleep_fade_start = Some(now);
+                self.music_sleep_fade_start = self.music_fade_owner().map(|owner| (now, owner));
+                if self.music_sleep_fade_start.is_none() {
+                    self.quack.runtime().ctx.ambient.set_sleep_timer(
+                        quack_agent::ambient::SleepTarget::Music, None, unix_ms,
+                    );
+                }
             }
             quack_agent::ambient::SleepTimerAction::SilentStop { target, .. } => {
-                self.music_sleep_fade_start = None;
-                if let Some(v) = &self.d.volume {
-                    v.apply_rail_gains(&self.d.player, night_active, cap);
-                } else {
-                    self.d.player.set_rail_gain(audio::AudioRail::Media, 1.0);
-                }
+                self.release_music_sleep_fade();
                 if target == quack_agent::ambient::SleepTarget::Music {
                     self.quack.stop_local_music();
                 }
             }
             _ => {}
         }
-        if let Some(start) = self.music_sleep_fade_start {
-            let t = (now.saturating_duration_since(start).as_secs_f32() / 30.0).clamp(0.0, 1.0);
+        if let Some((start, _)) = &self.music_sleep_fade_start {
+            let t = (now.saturating_duration_since(*start).as_secs_f32() / 30.0).clamp(0.0, 1.0);
             let base_media = self
                 .d
                 .volume
@@ -6517,6 +6666,215 @@ mod tests {
             gate.process(&mk_frame(100, 777), mk_vad(false, 20)),
             ListeningGateOutput::Raw
         ));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn thinking_holds_render_echo_until_the_mixer_is_quiet() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core();
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+        let clip = Arc::new(audio::Clip { samples: vec![8000; 960] });
+        core.d.player.play(&clip);
+        core.d.player.render_frames(480, 1);
+        assert!(core.d.player.output_level().rms_dbfs > -55.0);
+        let frame = |i, sample| CaptureFrame {
+            index: i, samples: vec![sample; 320].into(), level: audio::Level::of(&[sample]),
+        };
+        core.on_mic(frame(0, 3000), false);
+        assert_eq!(core.speaking_barge_in_preroll.len(), 1);
+        core.d.player.render_frames(48_000, 1);
+        core.d.player.render_frames(480, 1);
+        assert!(core.d.player.output_level().rms_dbfs <= -55.0);
+        core.on_mic(frame(1, 1000), false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while voice.pcm_bytes().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(voice.pcm_bytes(), 1000i16.to_le_bytes().repeat(320));
+        assert!(core.speaking_barge_in_preroll.is_empty());
+    }
+
+    #[test]
+    fn barge_in_preroll_start_index_trims_leading_echo_across_real_vad_hangover_gap() {
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        // Pick an active voiced slice (>= -22 dBFS) from the real speech fixture.
+        let active_chunks: Vec<Vec<i16>> = speech_samples
+            .chunks_exact(320)
+            .filter(|c| audio::Level::of(c).rms_dbfs > -22.0)
+            .take(12)
+            .map(|c| c.to_vec())
+            .collect();
+        assert!(active_chunks.len() >= 10, "need >= 200 ms active speech frames");
+
+        let mut vad = audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in());
+        let silence = vec![0i16; 320];
+        let mut preroll = VecDeque::new();
+        let mut idx = 0u64;
+        let mut push_frame = |vad: &mut audio::NeuralVad, samples: &[i16], armed: bool| -> audio::VadFrameUpdate {
+            let upd = if armed {
+                vad.feed_during_playback(samples)
+            } else {
+                audio::VadFrameUpdate::default()
+            };
+            let speech = armed && vad.last_chunk_voiced();
+            preroll.push_back((
+                CaptureFrame {
+                    index: idx,
+                    samples: samples.to_vec().into(),
+                    level: audio::Level::of(samples),
+                },
+                speech,
+            ));
+            idx += 1;
+            upd
+        };
+
+        // 1. 4 frames (80 ms) grace window (unarmed).
+        for _ in 0..4 {
+            push_frame(&mut vad, &silence, false);
+        }
+        // 2. 6 frames (120 ms) echo blip that wakes up real NeuralVad + its 250 ms hangover.
+        let mut saw_echo_voiced = false;
+        for c in &active_chunks[..6] {
+            let _ = push_frame(&mut vad, c, true);
+            saw_echo_voiced |= vad.last_chunk_voiced();
+        }
+        assert!(saw_echo_voiced, "echo burst must register as voiced on real NeuralVad");
+        // 3. 11 frames (220 ms) quiet gap: `voice_active` stays true via 250 ms hangover,
+        //    yet `last_chunk_voiced()` drops immediately to false!
+        let mut hangover_masked_gap = false;
+        let mut unvoiced_gap_frames = 0usize;
+        for _ in 0..11 {
+            let upd = push_frame(&mut vad, &silence, true);
+            hangover_masked_gap |= upd.voice_active;
+            if !vad.last_chunk_voiced() {
+                unvoiced_gap_frames += 1;
+            }
+        }
+        assert!(
+            hangover_masked_gap,
+            "real NeuralVad 250 ms hangover must keep voice_active=true across the 220 ms gap"
+        );
+        assert!(
+            unvoiced_gap_frames >= 9,
+            "instantaneous last_chunk_voiced must clear across the 220 ms gap (got {unvoiced_gap_frames})"
+        );
+        // 4. User barge-in utterance after the 220 ms gap: 8 frames speech + 2 frames pause + 8 frames speech.
+        let utterance_start = 4 + 6 + 11;
+        for c in &active_chunks[..8] {
+            push_frame(&mut vad, c, true);
+        }
+        for _ in 0..2 {
+            push_frame(&mut vad, &silence, true);
+        }
+        for c in &active_chunks[..8] {
+            push_frame(&mut vad, c, true);
+        }
+
+        let start = barge_in_preroll_start_index(&preroll);
+        assert!(
+            start >= 10 && start <= utterance_start,
+            "must trim echo blip (frames 4..10) across 220 ms hangover gap while preserving consonant lead-in before frame {utterance_start}, got start={start}"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn thinking_streams_speech_over_background_media_while_holding_voice_or_earcon_render() {
+        for aec_enabled in [false, true] {
+            let (_dir, mut core, voice) = spawn_pcm_tap_core();
+            core.cfg.aec_enabled = aec_enabled;
+            core.handle(CoreEvent::QuackVoiceThinking);
+            assert_eq!(core.phase, Phase::Thinking);
+
+            // Loud ducked background media on `AudioRail::Media` must NEVER divert Thinking uplink.
+            let media_clip = Arc::new(audio::Clip { samples: vec![8000; 4800] });
+            core.d.player.play_on_rail(&media_clip, audio::AudioRail::Media);
+            core.d.player.render_frames(480, 1);
+            assert!(core.d.player.output_level().rms_dbfs > -55.0);
+            assert!(core.d.player.non_media_output_rms_dbfs() <= -119.0);
+            let frame = CaptureFrame {
+                index: 0,
+                samples: vec![1200i16; 320].into(),
+                level: audio::Level::of(&[1200]),
+            };
+            core.on_mic(frame, false);
+            assert!(
+                core.speaking_barge_in_preroll.is_empty(),
+                "background Media must not engage Thinking render hold (aec_enabled={aec_enabled})"
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while voice.pcm_bytes().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(voice.pcm_bytes(), 1200i16.to_le_bytes().repeat(320));
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn media_handoff_releases_ambient_and_restores_gain() {
+        use quack_agent::ambient::SleepTarget;
+        use quack_agent::music::{ClockConfidence, MusicProviderKind};
+        let (_dir, mut core, _) = spawn_plain_test_core();
+        let rt = Arc::clone(core.quack.runtime());
+        let play_on = |provider, kind, label, title| {
+            rt.ctx.music.ingest_receiver_state(
+                provider, kind, label, title, "Artist",
+                None, None, true, 0, None, 0, ClockConfidence::Exact, None,
+            )
+        };
+        let start = Instant::now();
+
+        // 1. Natural track advancement on the same active player preserves the sleep fade
+        //    through expiry (`SilentStop`) instead of restoring full gain on Track 2.
+        play_on("spotify", MusicProviderKind::Spotify, "Spotify", "Track 1");
+        let unix_ms = (now_unix() * 1000.0) as u64;
+        rt.ctx.ambient.set_sleep_timer(SleepTarget::Music, Some(1), unix_ms - 35_000);
+        core.tick_ambient_and_music_sleep(start);
+        assert!(core.music_sleep_fade_start.is_some());
+        core.tick_ambient_and_music_sleep(start + Duration::from_secs(15));
+        assert!(core.d.player.rail_gain(audio::AudioRail::Media) < 0.1);
+        // Same provider naturally advances to Track 2 while playing.
+        play_on("spotify", MusicProviderKind::Spotify, "Spotify", "Track 2");
+        core.tick_ambient_and_music_sleep(start + Duration::from_secs(20));
+        assert!(
+            core.music_sleep_fade_start.is_some(),
+            "natural playlist advancement must not cancel active music sleep fade"
+        );
+        assert!(core.d.player.rail_gain(audio::AudioRail::Media) < 0.05);
+        assert!(rt.ctx.ambient.state().sleep_end_ms.is_some());
+        // Clean up before handoff cases.
+        rt.ctx.music.stop_local();
+        rt.ctx.ambient.stop();
+        core.tick_ambient_and_music_sleep(start + Duration::from_secs(21));
+
+        // 2. Switching playback provider or stopping/restarting cancels the sleep fade and restores gain.
+        for handoff in [false, true] {
+            play_on("spotify", MusicProviderKind::Spotify, "Spotify", "First");
+            let unix_ms = (now_unix() * 1000.0) as u64;
+            rt.ctx.ambient.set_sleep_timer(SleepTarget::Music, Some(1), unix_ms - 35_000);
+            core.tick_ambient_and_music_sleep(start);
+            core.tick_ambient_and_music_sleep(start + Duration::from_secs(29));
+            assert!(core.d.player.rail_gain(audio::AudioRail::Media) < 0.01);
+            if handoff {
+                play_on("youtube", MusicProviderKind::YouTubeMusic, "YouTube Music", "Other Source");
+            } else {
+                rt.ctx.music.stop_local();
+                rt.ctx.ambient.stop();
+            }
+            core.tick_ambient_and_music_sleep(start + Duration::from_secs(30));
+            assert!(core.music_sleep_fade_start.is_none());
+            assert_eq!(core.d.player.rail_gain(audio::AudioRail::Media), 1.0);
+            assert_eq!(rt.ctx.ambient.state().sleep_end_ms, None);
+        }
     }
 
     #[cfg(feature = "qa")]

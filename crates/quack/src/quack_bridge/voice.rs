@@ -24,6 +24,7 @@ pub(crate) fn conversation_end_preserves_resume(output: &Value) -> bool {
 }
 
 /// Deterministic resume-token teardown guard for live voice turns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn should_clear_resume_token_on_exit(
     outcome_ok: bool,
     recognition_transport: bool,
@@ -32,13 +33,56 @@ pub(crate) fn should_clear_resume_token_on_exit(
     preserve_idle: bool,
     conversation_ended: bool,
     clear_wedged_resume: bool,
+    go_away_rotated: bool,
 ) -> bool {
-    !outcome_ok
+    (!outcome_ok && !go_away_rotated)
         || recognition_transport
         || memory_socket_used
         || clear_wedged_resume
         || (cancelled && !preserve_idle)
         || (conversation_ended && !preserve_idle)
+}
+
+pub(crate) struct InFlightTool {
+    pub(crate) canonical_tool: String,
+    pub(crate) canonical_args: Value,
+    pub(crate) wire_name: String,
+    pub(crate) handle: tokio::task::JoinHandle<()>,
+}
+
+fn is_superseded_by_media_stop(canonical_tool: &str, canonical_args: &Value) -> bool {
+    match canonical_tool {
+        "music.play"
+        | "youtube.play"
+        | "sounds.play"
+        | "sounds.replay"
+        | "sounds.different"
+        | "sounds.ambient" => true,
+        "music.control" | "youtube.control" => matches!(
+            canonical_args.get("action").and_then(Value::as_str),
+            Some("play" | "resume" | "next" | "previous" | "toggle")
+        ),
+        _ => false,
+    }
+}
+
+/// Remove and return only in-flight media/music/YouTube/sound playback-starting tools superseded
+/// by a successful `media.stop`, leaving unrelated concurrent tools (e.g. `timer`, `home.set`) running.
+pub(crate) fn take_superseded_media_tools(
+    in_flight: &mut HashMap<String, InFlightTool>,
+) -> Vec<(String, InFlightTool)> {
+    let superseded_ids: Vec<String> = in_flight
+        .iter()
+        .filter(|(_, tool)| is_superseded_by_media_stop(&tool.canonical_tool, &tool.canonical_args))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut removed = Vec::with_capacity(superseded_ids.len());
+    for id in superseded_ids {
+        if let Some(tool) = in_flight.remove(&id) {
+            removed.push((id, tool));
+        }
+    }
+    removed
 }
 
 /// Final trace status label recorded when a live voice turn closes.
@@ -139,30 +183,12 @@ const LIVE_CAPTION_BYTES: usize = 16 * 1024;
 fn resolve_initial_household_lang(
     wake_language_hint: Option<&str>,
     locale: &quack_agent::state::LocaleConfig,
-) -> String {
-    let normalized = locale.clone().normalized();
-    if let Some(hint) = wake_language_hint
-        .map(quack_agent::state::normalize_lang_tag)
-        .filter(|h| !h.is_empty())
-        && let Some(matched) = normalized
-            .spoken_languages
-            .iter()
-            .find(|s| s.eq_ignore_ascii_case(&hint))
-    {
-        return matched.clone();
-    }
-    if let Some(matched) = normalized
-        .spoken_languages
-        .iter()
-        .find(|s| s.eq_ignore_ascii_case(&normalized.ui_language))
-    {
-        return matched.clone();
-    }
-    normalized
-        .spoken_languages
-        .first()
+) -> Option<String> {
+    let hint = quack_agent::state::normalize_lang_tag(wake_language_hint?);
+    locale.spoken_languages.iter()
+        .find(|lang| lang.eq_ignore_ascii_case(&hint)
+            && !(hint == "en" && locale.spoken_languages.len() > 1))
         .cloned()
-        .unwrap_or_else(|| "en".to_string())
 }
 
 fn set_tool_reply_language(
@@ -170,71 +196,66 @@ fn set_tool_reply_language(
     args: &Value,
     heard: &str,
     spoken: &[String],
-    fallback_lang: Option<&str>,
 ) {
     let Some(result) = output.as_object_mut() else { return };
-    if result.contains_key("reply_lang") {
-        return;
-    }
     let lang = args["lang"]
         .as_str()
         .map(str::trim)
         .filter(|tag| spoken.iter().any(|s| s == tag))
-        .or_else(|| quack_agent::asr_filter::transcript_reply_language(heard, spoken))
-        .or_else(|| {
-            fallback_lang.and_then(|fb| {
-                let fb_norm = fb.trim();
-                spoken
-                    .iter()
-                    .find(|s| s.eq_ignore_ascii_case(fb_norm))
-                    .or_else(|| spoken.first())
-                    .map(String::as_str)
-            })
-        });
+        .or_else(|| quack_agent::asr_filter::transcript_reply_language(heard, spoken));
     if let Some(lang) = lang {
         result.insert("reply_lang".into(), Value::from(lang));
+    } else {
+        // A tool may have localized its UI using the default household language.
+        result.remove("reply_lang");
     }
 }
 
 /// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
 #[derive(Default)]
 struct TurnToolLoopGuard {
-    identical_counts: HashMap<(String, String), u32>,
+    committed_ok: HashMap<(String, String), bool>,
     media_control_count: u32,
 }
 
 impl TurnToolLoopGuard {
     fn reset(&mut self) {
-        self.identical_counts.clear();
+        self.committed_ok.clear();
         self.media_control_count = 0;
     }
 
-    /// Returns `true` when the call should be short-circuited as a loop; otherwise records it.
-    fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> bool {
+    fn record_success(&mut self, tool: &str, args: &Value) {
+        if let Some(committed) = self.committed_ok.get_mut(&(tool.to_owned(), args.to_string())) {
+            *committed = true;
+        }
+    }
+
+    /// Return an honest receipt for an already committed, pending, failed, or excess call.
+    fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> Option<Value> {
         let is_guarded = matches!(
             canonical_tool,
             "youtube.control" | "music.control" | "media.stop" | "speaker.volume"
         );
         if !is_guarded {
-            return false;
+            return None;
         }
-        let is_media_transport = matches!(
-            canonical_tool,
-            "youtube.control" | "music.control" | "media.stop"
-        );
-        let key = (
-            canonical_tool.to_string(),
-            serde_json::to_string(canonical_args).unwrap_or_default(),
-        );
-        let identical_count = self.identical_counts.get(&key).copied().unwrap_or(0);
-        if identical_count >= 1 || (is_media_transport && self.media_control_count >= 3) {
-            return true;
+        let key = (canonical_tool.to_owned(), canonical_args.to_string());
+        let is_media_transport = canonical_tool != "speaker.volume";
+        let committed = self.committed_ok.get(&key).copied();
+        if committed.is_some() || (is_media_transport && self.media_control_count >= 3) {
+            let ok = committed == Some(true);
+            return Some(json!({
+                "ok": ok,
+                "deduplicated": true,
+                "status": if ok { "already_applied" } else { "duplicate_or_blocked" },
+                "retryable": false,
+            }));
         }
-        *self.identical_counts.entry(key).or_insert(0) += 1;
+        self.committed_ok.insert(key, false);
         if is_media_transport {
             self.media_control_count += 1;
         }
-        false
+        None
     }
 }
 
@@ -335,9 +356,17 @@ impl Drop for VoiceActivity {
 /// never drops frames even during slow/cold TLS + WebSocket handshakes.
 pub const LIVE_VOICE_PCM_CHANNEL_CAPACITY: usize = 256;
 
-/// Maximum PCM16 bytes coalesced into a single uplink burst when draining queued connect backlog
-/// (16,000 B = 500 ms at 16 kHz mono PCM16). Steady-state live frames flush immediately at 40 ms.
+/// Maximum PCM16 bytes coalesced into a single uplink burst when draining queued cold-connect
+/// backlog (16,000 B = 500 ms at 16 kHz mono PCM16). Steady-state live frames flush immediately at
+/// 40 ms.
 pub const LIVE_VOICE_MAX_BURST_BYTES: usize = 16_000;
+
+/// Coalesced uplink chunk size (1,920 B = 60 ms) and byte budget (60 x 20 ms = 1,200 ms) used when
+/// pacing a post-`local_barge_in` silence-prefix + pre-roll replay at ~3x realtime so Gemini Live's
+/// streaming server-side VAD reliably triggers `START_OF_ACTIVITY_INTERRUPTS` on short commands
+/// without slowing cold-connect backlog drains.
+const BARGE_IN_PREROLL_BURST_BYTES: usize = 1_920;
+const BARGE_IN_PREROLL_PACE_BUDGET_BYTES: usize = 60 * 640;
 
 // Trim silence before speech without dropping any admitted frames after onset.
 const SPEAKER_LEAD_IN_DBFS: f32 = -48.0;
@@ -519,6 +548,7 @@ pub struct LiveVoiceTurnHandle {
     pub(super) speech_seen_before_idle: Arc<AtomicBool>,
     pub(super) cancel_wake: Arc<tokio::sync::Notify>,
     pub(super) local_barge_in: Arc<AtomicBool>,
+    pub(super) barge_in_pace_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) barge_in_wake: Arc<tokio::sync::Notify>,
     pub(super) voice_stream: Arc<Mutex<Option<Arc<Stream>>>>,
     pub(super) dropped_pcm_frames: Arc<AtomicU64>,
@@ -660,6 +690,8 @@ impl LiveVoiceTurnHandle {
     /// Immediately flushes local speaker playback on post-AEC3 neural-VAD barge-in while keeping
     /// the live WebSocket session and mic uplink open so the provider hears the user cleanly.
     pub fn local_barge_in(&self, controller: &QuackApplianceController) {
+        self.barge_in_pace_bytes
+            .store(BARGE_IN_PREROLL_PACE_BUDGET_BYTES, Ordering::Release);
         self.local_barge_in.store(true, Ordering::Release);
         self.barge_in_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
@@ -791,6 +823,8 @@ impl QuackApplianceController {
         let wake_bg = Arc::clone(&cancel_wake);
         let local_barge_in = Arc::new(AtomicBool::new(false));
         let local_barge_in_bg = Arc::clone(&local_barge_in);
+        let barge_in_pace_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barge_in_pace_bg = Arc::clone(&barge_in_pace_bytes);
         let barge_in_wake = Arc::new(tokio::sync::Notify::new());
         let barge_in_wake_bg = Arc::clone(&barge_in_wake);
         let voice_stream: Arc<Mutex<Option<Arc<Stream>>>> = Arc::new(Mutex::new(None));
@@ -866,6 +900,7 @@ impl QuackApplianceController {
                 UplinkClosed,
                 Job(Result<JobEvent, tokio::sync::broadcast::error::RecvError>),
                 InboxWake,
+                GoAwayRotate,
                 LocalBargeIn,
                 Cancelled,
             }
@@ -951,7 +986,8 @@ impl QuackApplianceController {
 
             // Gate audio uplink on `setupComplete` (`SessionReady` or first non-error server
             // event for mocks), then coalesce queued one-shot connect backlog into bursts up to
-            // `LIVE_VOICE_MAX_BURST_BYTES` (500 ms) so opening words never drop or crawl.
+            // `LIVE_VOICE_MAX_BURST_BYTES` (500 ms), while pacing post-`local_barge_in` pre-roll
+            // replays in `BARGE_IN_PREROLL_BURST_BYTES` (60 ms) chunks at ~3x realtime.
             let setup_ready = Arc::new(AtomicBool::new(false));
             let setup_ready_notify = Arc::new(tokio::sync::Notify::new());
             let uplink_session = Arc::clone(&session);
@@ -960,6 +996,7 @@ impl QuackApplianceController {
             let uplink_cancel_wake = Arc::clone(&wake_bg);
             let uplink_ready = Arc::clone(&setup_ready);
             let uplink_ready_notify = Arc::clone(&setup_ready_notify);
+            let uplink_barge_in_pace = Arc::clone(&barge_in_pace_bg);
             let (uplink_err_tx, uplink_err_rx) = tokio::sync::oneshot::channel::<String>();
             let mut uplink_err_rx_opt = Some(uplink_err_rx);
             let uplink_task = tokio::spawn(async move {
@@ -977,12 +1014,30 @@ impl QuackApplianceController {
                     if uplink_cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    while chunk.len() < LIVE_VOICE_MAX_BURST_BYTES {
+                    let pace_rem = uplink_barge_in_pace.load(Ordering::Acquire);
+                    let burst_cap = if pace_rem > 0 {
+                        BARGE_IN_PREROLL_BURST_BYTES
+                    } else {
+                        LIVE_VOICE_MAX_BURST_BYTES
+                    };
+                    while chunk.len() < burst_cap {
                         match pcm_rx.try_recv() {
                             Ok(next) => chunk.extend_from_slice(&next),
                             Err(_) => break,
                         }
                     }
+                    let pace_after = if pace_rem > 0 {
+                        let next_rem = pace_rem.saturating_sub(chunk.len());
+                        let _ = uplink_barge_in_pace.compare_exchange(
+                            pace_rem,
+                            next_rem,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        chunk.len() >= BARGE_IN_PREROLL_BURST_BYTES
+                    } else {
+                        false
+                    };
                     if uplink_memory_blocked.load(Ordering::Acquire) {
                         break;
                     }
@@ -994,6 +1049,9 @@ impl QuackApplianceController {
                         }
                         break;
                     }
+                    if pace_after && !uplink_cancel.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
                 }
             });
 
@@ -1003,7 +1061,7 @@ impl QuackApplianceController {
                 tokio::sync::mpsc::unbounded_channel::<StartedToolCall>();
             let (tool_res_tx, mut tool_res_rx) =
                 tokio::sync::mpsc::unbounded_channel::<CompletedToolCall>();
-            let mut in_flight_tools: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+            let mut in_flight_tools: HashMap<String, InFlightTool> = HashMap::new();
             let mut seen_tool_calls = VoiceToolCallIds::default();
             let mut restart_confirmation_requested = false;
             let inbox_notify = runtime.ctx.voice_inbox.notify_handle();
@@ -1012,14 +1070,14 @@ impl QuackApplianceController {
             let mut audio_drain_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
             let mut audio_drain_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut go_away_received = false;
+            let mut go_away_deadline: Option<tokio::time::Instant> = None;
+            let mut go_away_rotated = false;
             let mut turn_complete_pending = false;
             let mut provider_turn = 0u64;
+            // A server interruption can acknowledge the rotation already performed locally.
+            let mut local_barge_in_generation = None;
+            let mut pending_interrupted_turn_complete = false;
             let mut tool_loop_guard = TurnToolLoopGuard::default();
-            let mut last_confirmed_household_lang = resolve_initial_household_lang(
-                wake_language_hint.as_deref(),
-                &runtime.ctx.locale(),
-            );
-
             let mut heard = String::new();
             let mut finalized_input = false;
             let mut memory_socket_used = false;
@@ -1034,6 +1092,7 @@ impl QuackApplianceController {
             let mut voice_sound = None;
             let mut sound_job: Option<PendingSoundJob> = None;
             let mut succeeded_domain_tool_in_turn = false;
+            let mut media_stop_succeeded_turn: Option<u64> = None;
             let mut pending_not_addressed_calls: Vec<PendingNotAddressedCall> = Vec::new();
             let mut pending_not_addressed_audio: Vec<Vec<u8>> = Vec::new();
             let mut pending_not_addressed_captions: Vec<String> = Vec::new();
@@ -1055,7 +1114,7 @@ impl QuackApplianceController {
             let mut provider_responded_in_turn = false;
             let mut saw_user_input_transcript = false;
             let mut spurious_pre_output_interrupt = false;
-            let mut resume_unavailable = false;
+            let mut resume_temporarily_unavailable = false;
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
@@ -1077,13 +1136,115 @@ impl QuackApplianceController {
                 }
             };
 
-            loop {
+            'live: loop {
+                // Every tool response uses the same transport failure path, including replies
+                // emitted from nested cancellation and deferred-call loops.
+                macro_rules! send_response {
+                    ($id:expr, $name:expr, $output:expr $(,)?) => {
+                        if let Err(err) = session.send_tool_response($id, $name, $output).await {
+                            log::warn!(event = "quack_voice_tool_response_error", turn_id = turn_id;
+                                "Gemini Live tool response send failed: {err}");
+                            timer.trace.ws_close_code = extract_ws_close_code(&err);
+                            timer.trace.error_kind = Some(classify_voice_error(&err));
+                            outcome_ok = false;
+                            abort_playback = true;
+                            break 'live;
+                        }
+                    };
+                }
+                macro_rules! settle_pending_not_addressed_if_ready {
+                    () => {
+                        let pending_na_ids: Vec<&str> = pending_not_addressed_calls
+                            .iter()
+                            .map(|c| c.call_id.as_str())
+                            .collect();
+                        if in_flight_tools.is_empty()
+                            && !pending_not_addressed_calls.is_empty()
+                            && !session.has_pending_batch_siblings(&pending_na_ids)
+                        {
+                            let pending = std::mem::take(&mut pending_not_addressed_calls);
+                            if succeeded_domain_tool_in_turn {
+                                defer_end_until_reply = true;
+                                for call in pending {
+                                    send_response!(
+                                        &call.call_id,
+                                        &call.wire_name,
+                                        deferred_not_addressed_response(),
+                                    );
+                                }
+                                let buffered_captions =
+                                    std::mem::take(&mut pending_not_addressed_captions);
+                                let buffered_audio =
+                                    std::mem::take(&mut pending_not_addressed_audio);
+                                if !suppress_post_tool_sound_audio
+                                    && !suppress_post_tool_chime_audio
+                                    && !suppress_post_tool_noise_output
+                                {
+                                    let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                    for delta in buffered_captions {
+                                        append_live_caption(&mut answer, &delta);
+                                        let safe = quack_agent::asr_filter::sanitize_output_caption_for_locale(
+                                            &answer,
+                                            &spoken_langs,
+                                        )
+                                        .unwrap_or_default();
+                                        dialogue(DialogueUpdate::Answer(safe));
+                                    }
+                                    for bytes in buffered_audio {
+                                        push_voice_pcm_chunk(
+                                            &player,
+                                            &stream_bg,
+                                            &mut audio_feeder,
+                                            &core_tx,
+                                            &mut speaking_notified,
+                                            &mut timer,
+                                            bytes,
+                                        );
+                                    }
+                                }
+                            } else {
+                                pending_not_addressed_captions.clear();
+                                pending_not_addressed_audio.clear();
+                                for call in pending {
+                                    let res = runtime
+                                        .invoke_for_voice(
+                                            &memory_request,
+                                            &call.wire_name,
+                                            call.arguments,
+                                        )
+                                        .await;
+                                    timer
+                                        .trace
+                                        .tools
+                                        .push(runtime.voice_tool_trace(&res, call.started_ms));
+                                    send_response!(&call.call_id, &call.wire_name, res.output);
+                                }
+                                preserve_resume_bg.store(true, Ordering::Release);
+                                not_addressed_closed = true;
+                                abort_playback = true;
+                                pill_bridge.clear();
+                                abort_active_voice_playback(
+                                    &mut audio_drain_task,
+                                    &mut audio_drain_rx,
+                                    &mut audio_feeder,
+                                    &stream_bg,
+                                );
+                                break 'live;
+                            }
+                        }
+                    };
+                }
+
                 if cancel_bg.load(Ordering::Acquire)
                     || !runtime.ctx.sessions.is_turn_current(turn_id)
                 {
                     break;
                 }
-                let turn_idle = !thinking_notified
+                let turn_idle = heard.trim().is_empty()
+                    && !provider_responded_in_turn
+                    && pending_sound.is_none() && draining_sound.is_none()
+                    && audio_feeder.is_none() && !turn_complete_pending
+                    && !thinking_notified
                     && !speaking_notified
                     && audio_drain_rx.is_none()
                     && in_flight_tools.is_empty()
@@ -1100,6 +1261,11 @@ impl QuackApplianceController {
                         biased;
                         _ = wake_bg.notified() => LoopAction::Cancelled,
                         _ = barge_in_wake_bg.notified() => LoopAction::LocalBargeIn,
+                        _ = async {
+                            if !turn_idle && let Some(at) = go_away_deadline {
+                                tokio::time::sleep_until(at).await;
+                            }
+                        }, if go_away_received => LoopAction::GoAwayRotate,
                         uplink_res = async {
                             match uplink_err_rx_opt.as_mut() {
                                 Some(rx) => rx.await,
@@ -1174,6 +1340,7 @@ impl QuackApplianceController {
                 {
                     sound_post_turn_fence = false;
                 }
+                let is_local_barge_in = matches!(action, LoopAction::LocalBargeIn);
                 let mut voice_event = None;
                 match action {
                     LoopAction::Cancelled => break,
@@ -1283,51 +1450,16 @@ impl QuackApplianceController {
                         if !local_barge_in_bg.swap(false, Ordering::AcqRel) {
                             continue;
                         }
-                        silent_ack_close_deadline = None;
-                        pending_sound_release_deadline = None;
-                        sound_post_turn_fence = false;
-                        opening_guard.reset();
-                        consecutive_zero_pcm_bytes = 0;
-                        if let Some(handle) = audio_drain_task.take() {
-                            handle.abort();
+                        voice_event = Some(Ok(Some(VoiceEvent::Interrupted)));
+                    }
+                    LoopAction::GoAwayRotate => {
+                        go_away_rotated = true;
+                        if !turn_idle {
+                            abort_playback = true;
+                            outcome_ok = false;
+                            timer.trace.error_kind = Some("go_away_interrupted".to_string());
                         }
-                        let was_draining = audio_drain_rx.take().is_some();
-                        turn_complete_pending = false;
-                        if let Some(mut feeder) = audio_feeder.take() {
-                            feeder.tx.take();
-                            feeder.task.abort();
-                        }
-                        if let Some(st) = stream_bg.lock().unwrap().take() {
-                            st.abort();
-                        }
-                        if was_draining {
-                            dialogue(DialogueUpdate::PlaybackSettled);
-                        }
-                        if let Some(id) = pending_sound.take().or_else(|| draining_sound.take()) {
-                            runtime.ctx.sounds.stop_audio_for_presentation(id);
-                            ui_dirty.mark();
-                        }
-                        sound_boundary.store(0, Ordering::Release);
-                        speaking_notified = false;
-                        // After TurnComplete only local playback remained. The next provider
-                        // output already belongs to the interrupting speaker.
-                        local_barge_in_suppress_output = !was_draining;
-                        suppress_post_tool_chime_audio = false;
-                        suppress_post_tool_noise_output = false;
-                        post_tool_output_suppressed = false;
-                        pending_turn_closure = None;
-                        succeeded_domain_tool_in_turn = false;
-                        pending_not_addressed_calls.clear();
-                        pending_not_addressed_audio.clear();
-                        pending_not_addressed_captions.clear();
-                        defer_end_until_reply = false;
-                        turn_tool_outcomes.clear();
-                        pill_bridge.clear();
-                        prefetch_deadline = None;
-                        prefetcher.reset();
-                        capture_bg.lock().unwrap().cancel();
-                        timer.mark_barge_in();
-                        ui_dirty.mark();
+                        break;
                     }
                     LoopAction::AudioDrained => {
                         silent_ack_close_deadline = None;
@@ -1389,42 +1521,26 @@ impl QuackApplianceController {
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
                         }
-                        if go_away_received {
-                            log::info!(
-                                event = "quack_voice_go_away_rotate",
-                                turn_id = turn_id;
-                                "rotating Gemini Live session cleanly at idle boundary after GoAway"
-                            );
-                            break;
-                        }
-                        if !thinking_notified && in_flight_tools.is_empty()
-                            && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
-                                runtime.ctx.settings.get().focus_mode,
-                                Some(turn_id),
-                            )
-                        {
-                            let _ = session.send_text(&msg).await;
-                        }
                     }
                     LoopAction::Job(event) => match event {
                         // Sounds readiness already has its own passive UI notification. Pushing a
                         // second provider prompt can elicit a second spoken introduction.
                         Ok(JobEvent::Ready(job)) if job.kind == "sounds.create" => {}
+                        Ok(JobEvent::Failed(job)) if job.turn_id != 0 && job.turn_id != turn_id => {}
                         Ok(event) => runtime.ctx.voice_inbox.push_job_event(event),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     },
                     LoopAction::InboxWake => {
-                        if !thinking_notified
-                            && !speaking_notified
-                            && audio_drain_rx.is_none()
-                            && in_flight_tools.is_empty()
-                            && let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle(
-                                runtime.ctx.settings.get().focus_mode,
-                                Some(turn_id),
-                            )
-                        {
-                            let _ = session.send_text(&msg).await;
+                        if turn_idle {
+                            let canvas = runtime.ctx.canvas.snapshot();
+                            let session_id = canvas.session_id.to_string();
+                            let active_canvas = canvas.active.then_some((session_id.as_str(), canvas.round_id));
+                            if let Some(msg) = runtime.ctx.voice_inbox.drain_when_idle_scoped(
+                                runtime.ctx.settings.get().focus_mode, Some(turn_id), active_canvas,
+                            ) {
+                                let _ = session.send_text(&msg).await;
+                            }
                         }
                     }
                     LoopAction::ToolStarted(started) => {
@@ -1457,7 +1573,7 @@ impl QuackApplianceController {
                                     && completed.res.output["status"] != "creating_different"
                                     && completed.res.output["status"] != "needs_create"
                             });
-                        if !tracked
+                        if !tracked || local_barge_in_bg.load(Ordering::Acquire)
                             || (late && (next_input_complete || !heard.is_empty()
                                 || (!turn_complete_pending && audio_drain_rx.is_none())
                                 || completed.provider_turn.checked_add(1) != Some(provider_turn)))
@@ -1473,6 +1589,28 @@ impl QuackApplianceController {
                                 || (completed.res.ok && !memory_request.tools_current()))
                         {
                             continue;
+                        }
+                        if !late && completed.res.ok && completed.res.output["ok"] != false
+                            && !crate::duplex::receipt_needs_confirmation(&completed.res.output)
+                        {
+                            tool_loop_guard.record_success(&completed.res.tool, &completed.canonical_args);
+                            if completed.res.tool == "media.stop" {
+                                media_stop_succeeded_turn = Some(provider_turn);
+                                for (superseded_id, superseded_tool) in
+                                    take_superseded_media_tools(&mut in_flight_tools)
+                                {
+                                    superseded_tool.handle.abort();
+                                    send_response!(
+                                        &superseded_id,
+                                        &superseded_tool.wire_name,
+                                        json!({
+                                            "ok": false,
+                                            "superseded": true,
+                                            "reason": "media.stop"
+                                        }),
+                                    );
+                                }
+                            }
                         }
                         if !late {
                             timer.mark_tool_done();
@@ -1645,28 +1783,15 @@ impl QuackApplianceController {
                                 let _ = ui_tx.send(UiCommand::QuackRestartRequested);
                             }
                             let locale = runtime.ctx.locale();
-                            if let Some(lang) = quack_agent::asr_filter::transcript_reply_language(
-                                &heard,
-                                &locale.spoken_languages,
-                            ) {
-                                last_confirmed_household_lang = lang.to_string();
-                            }
                             if locale.follow_spoken_language {
                                 set_tool_reply_language(
                                     &mut completed.res.output,
                                     &completed.arguments,
                                     &heard,
                                     &locale.spoken_languages,
-                                    Some(&last_confirmed_household_lang),
                                 );
                             }
-                            let _ = session
-                                .send_tool_response(
-                                    &completed.call_id,
-                                    &completed.wire_name,
-                                    completed.res.output,
-                                )
-                                .await;
+                            send_response!(&completed.call_id, &completed.wire_name, completed.res.output);
                             if pending_sound.is_some()
                                 && in_flight_tools.is_empty()
                                 && audio_feeder.is_none()
@@ -1695,7 +1820,14 @@ impl QuackApplianceController {
                                 );
                             }
                         }
-                        if in_flight_tools.is_empty() && !pending_not_addressed_calls.is_empty() {
+                        let pending_na_ids: Vec<&str> = pending_not_addressed_calls
+                            .iter()
+                            .map(|c| c.call_id.as_str())
+                            .collect();
+                        if in_flight_tools.is_empty()
+                            && !pending_not_addressed_calls.is_empty()
+                            && !session.has_pending_batch_siblings(&pending_na_ids)
+                        {
                             let pending = std::mem::take(&mut pending_not_addressed_calls);
                             if succeeded_domain_tool_in_turn {
                                 defer_end_until_reply = true;
@@ -1703,13 +1835,11 @@ impl QuackApplianceController {
                                     && runtime.ctx.sessions.is_turn_current(turn_id)
                                 {
                                     for call in pending {
-                                        let _ = session
-                                            .send_tool_response(
+                                        send_response!(
                                                 &call.call_id,
                                                 &call.wire_name,
                                                 deferred_not_addressed_response(),
-                                            )
-                                            .await;
+                                            );
                                     }
                                 }
                                 let buffered_captions =
@@ -1759,13 +1889,11 @@ impl QuackApplianceController {
                                     if !cancel_bg.load(Ordering::Acquire)
                                         && runtime.ctx.sessions.is_turn_current(turn_id)
                                     {
-                                        let _ = session
-                                            .send_tool_response(
+                                        send_response!(
                                                 &call.call_id,
                                                 &call.wire_name,
                                                 res.output,
-                                            )
-                                            .await;
+                                            );
                                     }
                                 }
                                 preserve_resume_bg.store(true, Ordering::Release);
@@ -1831,7 +1959,10 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::ResumeToken(tok))) => {
                             mark_setup_ready();
-                            resume_unavailable = false;
+                            if tok.trim().is_empty() {
+                                continue;
+                            }
+                            resume_temporarily_unavailable = false;
                             if !recognition_transport
                                 && !memory_socket_used
                                 && !memory_request.used_memory()
@@ -1844,8 +1975,7 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::ResumeUnavailable)) => {
                             mark_setup_ready();
-                            resume_unavailable = true;
-                            runtime.ctx.clear_resume_token();
+                            resume_temporarily_unavailable = true;
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
                             let spoken_langs = runtime.ctx.locale().spoken_languages;
@@ -1853,6 +1983,7 @@ impl QuackApplianceController {
                                 quack_agent::sanitize_input_transcript(&delta, &spoken_langs)
                                     .unwrap_or_default();
                             if !delta_safe.trim().is_empty() {
+                                media_stop_succeeded_turn = None;
                                 saw_user_input_transcript = true;
                                 silent_ack_close_deadline = None;
                                 silent_ack_request_end = None;
@@ -1891,12 +2022,6 @@ impl QuackApplianceController {
                             let safe_heard =
                                 quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                     .unwrap_or_default();
-                            if let Some(lang) = quack_agent::asr_filter::transcript_reply_language(
-                                &heard,
-                                &spoken_langs,
-                            ) {
-                                last_confirmed_household_lang = lang.to_string();
-                            }
                             if !saw_user_input_transcript && !safe_heard.trim().is_empty() {
                                 saw_user_input_transcript = true;
                                 silent_ack_close_deadline = None;
@@ -1944,14 +2069,6 @@ impl QuackApplianceController {
                                 let safe_heard =
                                     quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                         .unwrap_or_default();
-                                if let Some(lang) =
-                                    quack_agent::asr_filter::transcript_reply_language(
-                                        &heard,
-                                        &spoken_langs,
-                                    )
-                                {
-                                    last_confirmed_household_lang = lang.to_string();
-                                }
                                 if !safe_heard.trim().is_empty() {
                                     saw_user_input_transcript = true;
                                     silent_ack_close_deadline = None;
@@ -2024,6 +2141,8 @@ impl QuackApplianceController {
                                 }
                                 continue;
                             }
+                            pending_interrupted_turn_complete = false;
+                            local_barge_in_generation = None;
                             let delta = event.spoken_caption_delta().unwrap();
                             let flushed_opening_pcm = opening_guard.on_output_transcript(
                                 delta,
@@ -2133,6 +2252,8 @@ impl QuackApplianceController {
                                 }
                                 continue;
                             }
+                            pending_interrupted_turn_complete = false;
+                            local_barge_in_generation = None;
                             if !bytes.is_empty()
                                 && count_consecutive_zero_pcm_bytes(
                                     &mut consecutive_zero_pcm_bytes,
@@ -2223,6 +2344,8 @@ impl QuackApplianceController {
                             }
                             // A repeated provider call ID cannot reopen the same effect,
                             // change listening state, or provoke another response generation.
+                            // Transport batch admission already excludes duplicates, so simply
+                            // ignore duplicate deliveries without mutating any original pending batch.
                             match seen_tool_calls.accept(&call_id) {
                                 Ok(true) => {}
                                 Ok(false) => continue,
@@ -2231,10 +2354,30 @@ impl QuackApplianceController {
                                     break;
                                 }
                             }
-                            silent_ack_close_deadline = None;
-                            silent_ack_request_end = Some(heard.len());
-                            pending_sound_release_deadline = None;
+                            if !arguments.is_object() {
+                                log::warn!(
+                                    event = "quack_voice_invalid_tool_arguments",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    wire_name = name.as_str(),
+                                    call_id = call_id.as_str();
+                                    "Rejected non-object tool arguments for {name}"
+                                );
+                                send_response!(
+                                    &call_id,
+                                    &name,
+                                    json!({
+                                        "ok": false,
+                                        "error": "invalid_arguments",
+                                        "message": "Tool arguments must be a JSON object."
+                                    }),
+                                );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
                             local_barge_in_suppress_output = false;
+                            pending_interrupted_turn_complete = false;
+                            local_barge_in_generation = None;
                             let started_ms = timer.elapsed_ms();
                             let (canonical_tool, canonical_args) =
                                 quack_agent::voice_facade::resolve_voice_facade_call(
@@ -2242,6 +2385,8 @@ impl QuackApplianceController {
                                     arguments.clone(),
                                 )
                                 .unwrap_or_else(|_| (name.clone(), arguments.clone()));
+                            let canonical_tool = runtime.resolve_tool(&canonical_tool)
+                                .map(|tool| tool.name().to_owned()).unwrap_or(canonical_tool);
                             let is_not_addressed = canonical_tool == "conversation.end"
                                 && canonical_args["reason"]
                                     .as_str()
@@ -2251,18 +2396,24 @@ impl QuackApplianceController {
                                 if succeeded_domain_tool_in_turn {
                                     // A succeeded domain tool in this turn owns its reply.
                                     defer_end_until_reply = true;
-                                    let _ = session
-                                        .send_tool_response(
+                                    send_response!(
                                             &call_id,
                                             &name,
                                             deferred_not_addressed_response(),
-                                        )
-                                        .await;
+                                        );
+                                    settle_pending_not_addressed_if_ready!();
                                     continue;
                                 }
-                                if !in_flight_tools.is_empty() {
-                                    // Wait for in-flight domain tools to finish before deciding
-                                    // whether to defer (if one succeeds) or exit silently (if all fail).
+                                let mut check_ids: Vec<&str> = pending_not_addressed_calls
+                                    .iter()
+                                    .map(|c| c.call_id.as_str())
+                                    .collect();
+                                check_ids.push(call_id.as_str());
+                                if !in_flight_tools.is_empty()
+                                    || session.has_pending_batch_siblings(&check_ids)
+                                {
+                                    // Wait for in-flight or queued sibling batch calls to finish
+                                    // before deciding whether to defer or exit silently.
                                     pending_not_addressed_calls.push(PendingNotAddressedCall {
                                         call_id,
                                         wire_name: name,
@@ -2271,16 +2422,28 @@ impl QuackApplianceController {
                                     });
                                     continue;
                                 }
-                                // No domain tool succeeded and none are in flight: exit silently immediately.
-                                let res = runtime
-                                    .invoke_for_voice(&memory_request, &name, arguments)
-                                    .await;
-                                timer.trace.tools.push(
-                                    runtime.voice_tool_trace(&res, started_ms),
-                                );
-                                let _ = session
-                                    .send_tool_response(&call_id, &name, res.output)
-                                    .await;
+                                // No domain tool succeeded and no in-flight/batch siblings remain:
+                                // settle any buffered `not_addressed` batch siblings too, then exit silently.
+                                let mut to_close = std::mem::take(&mut pending_not_addressed_calls);
+                                to_close.push(PendingNotAddressedCall {
+                                    call_id,
+                                    wire_name: name,
+                                    arguments,
+                                    started_ms,
+                                });
+                                for call in to_close {
+                                    let res = runtime
+                                        .invoke_for_voice(
+                                            &memory_request,
+                                            &call.wire_name,
+                                            call.arguments,
+                                        )
+                                        .await;
+                                    timer.trace.tools.push(
+                                        runtime.voice_tool_trace(&res, call.started_ms),
+                                    );
+                                    send_response!(&call.call_id, &call.wire_name, res.output);
+                                }
                                 preserve_resume_bg.store(true, Ordering::Release);
                                 not_addressed_closed = true;
                                 abort_playback = true;
@@ -2292,6 +2455,29 @@ impl QuackApplianceController {
                                     &stream_bg,
                                 );
                                 break;
+                            }
+                            if media_stop_succeeded_turn == Some(provider_turn)
+                                && is_superseded_by_media_stop(&canonical_tool, &canonical_args)
+                            {
+                                log::info!(
+                                    event = "quack_voice_playback_superseded_by_media_stop",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    tool = canonical_tool.as_str(),
+                                    call_id = call_id.as_str();
+                                    "Superseded queued playback tool {canonical_tool} after media.stop in turn {provider_turn}"
+                                );
+                                send_response!(
+                                    &call_id,
+                                    &name,
+                                    json!({
+                                        "ok": false,
+                                        "superseded": true,
+                                        "reason": "media.stop"
+                                    }),
+                                );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
                             }
                             if sound_post_turn_fence
                                 && !saw_user_input_transcript
@@ -2315,8 +2501,7 @@ impl QuackApplianceController {
                                     call_id = call_id.as_str();
                                     "Blocked post-turn duplicate sound call while Sound Pack still owns speaker"
                                 );
-                                let _ = session
-                                    .send_tool_response(
+                                send_response!(
                                         &call_id,
                                         &name,
                                         json!({
@@ -2325,11 +2510,11 @@ impl QuackApplianceController {
                                             "status": "already_playing",
                                             "instruction": "Sound is already playing for this request. Stay silent."
                                         }),
-                                    )
-                                    .await;
+                                    );
+                                settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
-                            if tool_loop_guard.check_and_record(&canonical_tool, &canonical_args) {
+                            if let Some(receipt) = tool_loop_guard.check_and_record(&canonical_tool, &canonical_args) {
                                 log::warn!(
                                     event = "quack_voice_tool_loop_blocked",
                                     turn_id = turn_id,
@@ -2339,20 +2524,22 @@ impl QuackApplianceController {
                                     call_id = call_id.as_str();
                                     "Blocked repeated/looping tool call {canonical_tool} in turn {provider_turn}"
                                 );
-                                let _ = session
-                                    .send_tool_response(
+                                send_response!(
                                         &call_id,
                                         &name,
-                                        json!({
-                                            "ok": true,
-                                            "deduplicated": true,
-                                            "status": "already_applied",
-                                            "instruction": "Action already executed this turn. Stop calling this tool."
-                                        }),
-                                    )
-                                    .await;
+                                        receipt,
+                                    );
+                                settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
+                            // Only clear armed silent-ack / pending-sound release deadlines once
+                            // a non-fenced, non-deduplicated tool is actually admitted; blocked
+                            // duplicate calls (e.g., repeated `media_stop` caught by
+                            // `tool_loop_guard`) must never cancel the armed close and stall
+                            // the appliance in `Thinking`.
+                            silent_ack_close_deadline = None;
+                            silent_ack_request_end = Some(heard.len());
+                            pending_sound_release_deadline = None;
                             let inactive_canvas_misfire = matches!(
                                 canonical_tool.as_str(),
                                 "canvas.interact" | "canvas.close"
@@ -2399,39 +2586,25 @@ impl QuackApplianceController {
                                     canonical_args: canonical_args.clone(),
                                 });
                             }
-                            let needs_sound_lang = matches!(
-                                name.as_str(),
-                                "sounds_play"
-                                    | "sounds.play"
-                                    | "sounds_create"
+                            if matches!(
+                                canonical_tool.as_str(),
+                                "sounds.play"
                                     | "sounds.create"
-                                    | "sounds_different"
                                     | "sounds.different"
-                            ) || (name == "sounds"
-                                && arguments
-                                    .get("action")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|a| matches!(a, "play" | "create" | "different")));
-                            if needs_sound_lang
-                                && let Some(args) = arguments.as_object_mut()
-                            {
-                                let has_model_lang = args
+                                    | "web.search"
+                                    | "canvas.show"
+                            ) && let Some(obj) = arguments.as_object_mut()
+                                && obj
                                     .get("lang")
                                     .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.trim().is_empty());
-                                if !has_model_lang {
-                                    let spoken_langs = runtime.ctx.locale().spoken_languages;
-                                    let safe_heard =
-                                        quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
-                                            .unwrap_or_default();
-                                    args.insert(
-                                        "lang".to_string(),
-                                        json!(runtime.ctx.language_for_transcript_with_hint(
-                                            &safe_heard,
-                                            wake_language_hint.as_deref()
-                                        )),
-                                    );
-                                }
+                                    .is_none_or(|s| s.trim().is_empty())
+                                && let Some(lang) =
+                                    quack_agent::asr_filter::transcript_reply_language(
+                                        &heard,
+                                        &runtime.ctx.locale().spoken_languages,
+                                    )
+                            {
+                                obj.insert("lang".to_string(), json!(lang));
                             }
                             remove_model_confirmation(&mut arguments);
                             // Only `memory` (handled above with atomic input cutoff) seals on
@@ -2442,6 +2615,7 @@ impl QuackApplianceController {
                             let call_id_bg = call_id.clone();
                             let wire_name_bg = name.clone();
                             let args_bg = arguments.clone();
+                            let canonical_args_for_track = canonical_args.clone();
                             let handle = tokio::spawn(async move {
                                 let res = rt_bg
                                     .invoke_for_voice(&request_bg, &wire_name_bg, args_bg.clone())
@@ -2458,72 +2632,48 @@ impl QuackApplianceController {
                                     memory_request: request_bg,
                                 });
                             });
-                            if let Some(prev) = in_flight_tools.insert(call_id, handle) {
-                                prev.abort();
+                            if let Some(prev) = in_flight_tools.insert(
+                                call_id,
+                                InFlightTool {
+                                    canonical_tool,
+                                    canonical_args: canonical_args_for_track,
+                                    wire_name: name,
+                                    handle,
+                                },
+                            ) {
+                                prev.handle.abort();
                             }
                             silent_tool_turn_complete_skipped = false;
                             post_tool_output_suppressed = false;
                         }
                         Ok(Some(VoiceEvent::ToolCallCancelled(ids))) => {
-                            for id in ids {
-                                pending_not_addressed_calls.retain(|call| call.call_id != id);
-                                if let Some(handle) = in_flight_tools.remove(&id) {
-                                    handle.abort();
+                            for id in &ids {
+                                pending_not_addressed_calls.retain(|call| call.call_id != *id);
+                                if let Some(tool) = in_flight_tools.remove(id) {
+                                    tool.handle.abort();
                                 }
                             }
-                            if in_flight_tools.is_empty()
-                                && !pending_not_addressed_calls.is_empty()
-                            {
-                                let pending = std::mem::take(&mut pending_not_addressed_calls);
-                                if succeeded_domain_tool_in_turn {
-                                    defer_end_until_reply = true;
-                                    for call in pending {
-                                        let _ = session
-                                            .send_tool_response(
-                                                &call.call_id,
-                                                &call.wire_name,
-                                                deferred_not_addressed_response(),
-                                            )
-                                            .await;
-                                    }
-                                } else {
-                                    pending_not_addressed_captions.clear();
-                                    pending_not_addressed_audio.clear();
-                                    for call in pending {
-                                        let res = runtime
-                                            .invoke_for_voice(
-                                                &memory_request,
-                                                &call.wire_name,
-                                                call.arguments,
-                                            )
-                                            .await;
-                                        timer.trace.tools.push(
-                                            runtime.voice_tool_trace(&res, call.started_ms),
-                                        );
-                                        let _ = session
-                                            .send_tool_response(
-                                                &call.call_id,
-                                                &call.wire_name,
-                                                res.output,
-                                            )
-                                            .await;
-                                    }
-                                    preserve_resume_bg.store(true, Ordering::Release);
-                                    not_addressed_closed = true;
-                                    abort_playback = true;
-                                    pill_bridge.clear();
-                                    abort_active_voice_playback(
-                                        &mut audio_drain_task,
-                                        &mut audio_drain_rx,
-                                        &mut audio_feeder,
-                                        &stream_bg,
-                                    );
-                                    break;
-                                }
+                            if let Err(err) = session.settle_tool_call_batch(&ids).await {
+                                log::warn!(
+                                    event = "quack_voice_tool_cancel_settle_error",
+                                    turn_id = turn_id,
+                                    error = err.as_str();
+                                    "Failed flushing remaining batched tool responses after cancellation: {err}"
+                                );
+                                timer.trace.ws_close_code = extract_ws_close_code(&err);
+                                timer.trace.error_kind = Some(classify_voice_error(&err));
+                                outcome_ok = false;
+                                break;
                             }
+                            settle_pending_not_addressed_if_ready!();
                         }
                         Ok(Some(VoiceEvent::GoAway { time_left_ms })) => {
                             go_away_received = true;
+                            let delay = time_left_ms.map_or(10_000, |ms| ms.saturating_sub(5_000).max(1_000));
+                            let now = tokio::time::Instant::now();
+                            let deadline = now.checked_add(Duration::from_millis(delay))
+                                .unwrap_or(now + Duration::from_secs(10));
+                            go_away_deadline = Some(go_away_deadline.map_or(deadline, |at| at.min(deadline)));
                             timer.trace.go_away = true;
                             log::warn!(
                                 event = "quack_voice_go_away",
@@ -2532,6 +2682,18 @@ impl QuackApplianceController {
                             );
                         }
                         Ok(Some(VoiceEvent::Interrupted)) => {
+                            if !is_local_barge_in && local_barge_in_generation.take() == Some(provider_turn) {
+                                local_barge_in_suppress_output = false;
+                                continue;
+                            }
+                            let interrupted_playback = audio_drain_rx.is_some();
+                            if interrupted_playback {
+                                dialogue(DialogueUpdate::PlaybackSettled);
+                            }
+                            pending_interrupted_turn_complete = !is_local_barge_in || !interrupted_playback;
+                            prefetch_deadline = None;
+                            prefetcher.reset();
+                            silent_ack_request_end = None;
                             // Full-duplex server barge-in: abort tools and flush speaker audio in
                             // <1 ms, advance monotonic turn fencing, and keep the live WebSocket
                             // session open so Gemini answers the user's interruption seamlessly.
@@ -2553,9 +2715,10 @@ impl QuackApplianceController {
                             timer.trace.go_away = go_away_received;
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
+                            local_barge_in_generation = is_local_barge_in.then_some(provider_turn);
                             tool_loop_guard.reset();
-                            for (_, handle) in in_flight_tools.drain() {
-                                handle.abort();
+                            for (_, tool) in in_flight_tools.drain() {
+                                tool.handle.abort();
                             }
                             if let Some(handle) = audio_drain_task.take() {
                                 handle.abort();
@@ -2601,7 +2764,7 @@ impl QuackApplianceController {
                             defer_end_until_reply = false;
                             turn_tool_outcomes.clear();
                             pill_bridge.clear();
-                            local_barge_in_suppress_output = false;
+                            local_barge_in_suppress_output = is_local_barge_in && !interrupted_playback;
                             sound_boundary.store(0, Ordering::Release);
                             opening_guard.reset();
                             consecutive_zero_pcm_bytes = 0;
@@ -2627,9 +2790,18 @@ impl QuackApplianceController {
                                 memory_input_blocked_bg.clone(),
                                 CaptureWindow::Cancelled,
                             );
-                            let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
+                            if !is_local_barge_in {
+                                let _ = core_tx.send(CoreEvent::QuackVoiceInterrupted);
+                            }
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
+                            if std::mem::take(&mut pending_interrupted_turn_complete)
+                                && !provider_responded_in_turn && in_flight_tools.is_empty()
+                                && audio_feeder.is_none() && answer.is_empty()
+                            {
+                                local_barge_in_suppress_output = false;
+                                continue;
+                            }
                             pending_sound_release_deadline = None;
                             mark_setup_ready();
                             local_barge_in_suppress_output = false;
@@ -2713,6 +2885,9 @@ impl QuackApplianceController {
                                     &stream_bg,
                                 );
                                 break;
+                            }
+                            if std::mem::take(&mut resume_temporarily_unavailable) {
+                                runtime.ctx.clear_resume_token();
                             }
                             provider_turn = provider_turn.wrapping_add(1);
                             tool_loop_guard.reset();
@@ -2954,8 +3129,8 @@ impl QuackApplianceController {
                 dialogue(DialogueUpdate::ForgetThread);
             }
             uplink_task.abort();
-            for (_, handle) in in_flight_tools.drain() {
-                handle.abort();
+            for (_, tool) in in_flight_tools.drain() {
+                tool.handle.abort();
             }
             if let Some(id) = pending_sound.or(draining_sound).or_else(|| {
                 cancel_bg.load(Ordering::Acquire).then_some(voice_sound).flatten()
@@ -2966,8 +3141,8 @@ impl QuackApplianceController {
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire) || idle_timeout_closed;
             let idle_after_confirmed_speech =
                 speech_seen_before_idle_bg.load(Ordering::Acquire);
-            let clear_wedged_resume = resume_unavailable
-                || (turn_was_resumed
+            let clear_wedged_resume = resume_temporarily_unavailable
+                || (!go_away_rotated && turn_was_resumed
                     && !provider_responded_in_turn
                     && !not_addressed_closed
                     && (spurious_pre_output_interrupt
@@ -2980,7 +3155,7 @@ impl QuackApplianceController {
                     spurious_interrupt = spurious_pre_output_interrupt,
                     saw_transcript = saw_user_input_transcript,
                     idle_after_speech = idle_after_confirmed_speech,
-                    resume_unavailable = resume_unavailable;
+                    resume_unavailable = resume_temporarily_unavailable;
                     "Clearing wedged/non-resumable Gemini Live ResumeToken so next turn connects fresh"
                 );
             }
@@ -2993,6 +3168,7 @@ impl QuackApplianceController {
                     preserve_idle,
                     runtime.ctx.is_conversation_ended(turn_id),
                     clear_wedged_resume,
+                    go_away_rotated,
                 ) {
                     runtime.ctx.clear_resume_token();
                 }
@@ -3069,6 +3245,7 @@ impl QuackApplianceController {
             speech_seen_before_idle,
             cancel_wake,
             local_barge_in,
+            barge_in_pace_bytes,
             barge_in_wake,
             voice_stream,
             dropped_pcm_frames,
@@ -3389,10 +3566,11 @@ fn effective_turn_language_key(
     runtime: &QuackRuntime,
     wake_language_hint: Option<&str>,
 ) -> String {
-    if let Some(hint) = wake_language_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("hint:{}", hint.to_ascii_lowercase());
+    let locale = runtime.ctx.locale();
+    if let Some(hint) = resolve_initial_household_lang(wake_language_hint, &locale) {
+        return format!("hint:{hint}");
     }
-    let spoken = runtime.ctx.locale().spoken_languages;
+    let spoken = locale.spoken_languages;
     if spoken.is_empty() {
         "default".to_string()
     } else {
@@ -3769,7 +3947,7 @@ fn build_committed_tool_pill(
 ) -> (String, bool, Option<VoiceToolUndoAction>) {
     let tool = res.tool.as_str();
     let needs_confirmation =
-        res.output.get("status").and_then(Value::as_str) == Some("confirmation_required");
+        crate::duplex::receipt_needs_confirmation(&res.output);
 
     if !res.ok {
         let base = match tool {
@@ -4031,53 +4209,38 @@ mod capture_tests {
             ("123", None),
         ] {
             let mut output = json!({"timer": {"duration_secs": 180}});
-            set_tool_reply_language(&mut output, &json!({}), heard, &spoken, None);
+            set_tool_reply_language(&mut output, &json!({}), heard, &spoken);
             assert_eq!(output["reply_lang"].as_str(), expected, "{heard}");
         }
         let mut output = json!({});
-        set_tool_reply_language(&mut output, &json!({"lang": "he"}), "Set a timer", &spoken, None);
+        set_tool_reply_language(&mut output, &json!({"lang": "he"}), "Set a timer", &spoken);
         assert_eq!(output["reply_lang"], "he");
-        set_tool_reply_language(&mut output, &json!({"lang": "ru"}), "", &spoken, None);
-        assert_eq!(output["reply_lang"], "he");
+        set_tool_reply_language(&mut output, &json!({"lang": "ru"}), "", &spoken);
+        assert_eq!(output["reply_lang"], "ru");
+        set_tool_reply_language(&mut output, &json!({}), "", &spoken);
+        assert!(output.get("reply_lang").is_none());
         let mut ambiguous = json!({});
         set_tool_reply_language(
             &mut ambiguous,
             &json!({"lang": "fr"}),
             "Tre minuti",
             &["it".into(), "en".into()],
-            None,
         );
         assert!(ambiguous.get("reply_lang").is_none());
     }
 
     #[test]
-    fn tool_reply_language_falls_back_to_confirmed_household_lang_on_noisy_input() {
-        let spoken = vec!["en".into(), "he".into(), "ru".into()];
+    fn generic_wake_and_talk_share_multilingual_resume_key() {
         let locale = quack_agent::state::LocaleConfig {
-            ui_language: "en".into(),
-            spoken_languages: spoken.clone(),
+            ui_language: "he".into(),
+            spoken_languages: vec!["en".into(), "he".into()],
             follow_spoken_language: true,
         };
-        assert_eq!(
-            resolve_initial_household_lang(Some("he"), &locale),
-            "he"
-        );
-        // Out-of-locale wake hint falls back to ui_language in spoken_languages.
-        assert_eq!(
-            resolve_initial_household_lang(Some("es"), &locale),
-            "en"
-        );
-
-        for noisy in ["Esos celos se mató a", "ما شاء الله", "123", ""] {
-            let mut out = json!({"ok": true});
-            set_tool_reply_language(&mut out, &json!({}), noisy, &spoken, Some("he"));
-            assert_eq!(out["reply_lang"], "he", "noisy={noisy:?}");
-
-            // Invalid fallback not in spoken_languages clamps to spoken[0].
-            let mut clamped = json!({"ok": true});
-            set_tool_reply_language(&mut clamped, &json!({}), noisy, &spoken, Some("es"));
-            assert_eq!(clamped["reply_lang"], "en", "clamped noisy={noisy:?}");
-        }
+        assert_eq!(resolve_initial_household_lang(Some("he"), &locale).as_deref(), Some("he"));
+        assert_eq!(resolve_initial_household_lang(Some("en"), &locale), resolve_initial_household_lang(None, &locale));
+        let mut reply = json!({});
+        set_tool_reply_language(&mut reply, &json!({}), "", &locale.spoken_languages);
+        assert!(reply.get("reply_lang").is_none());
     }
 
     fn write_consent_0600(dir: &std::path::Path, bytes: &[u8]) {
@@ -4460,9 +4623,11 @@ mod capture_tests {
         closed: AtomicBool,
         absorbs_subturn: bool,
         fail_send_pcm_err: std::sync::Mutex<Option<String>>,
+        fail_tool_response: bool,
         pending_meta_asr_output: AtomicBool,
         tool_response_count: std::sync::atomic::AtomicUsize,
         tool_responses: std::sync::Mutex<Vec<(String, String, Value)>>,
+        pending_batch_ids: std::sync::Mutex<Vec<String>>,
     }
 
     #[cfg(feature = "qa")]
@@ -4475,10 +4640,17 @@ mod capture_tests {
                 closed: AtomicBool::new(false),
                 absorbs_subturn: false,
                 fail_send_pcm_err: std::sync::Mutex::new(None),
+                fail_tool_response: false,
                 pending_meta_asr_output: AtomicBool::new(false),
                 tool_response_count: std::sync::atomic::AtomicUsize::new(0),
                 tool_responses: std::sync::Mutex::new(Vec::new()),
+                pending_batch_ids: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn register_batch(&self, ids: &[&str]) {
+            *self.pending_batch_ids.lock().unwrap() =
+                ids.iter().map(|s| (*s).to_string()).collect();
         }
 
         fn with_absorbs_subturn_complete(mut self) -> Self {
@@ -4537,12 +4709,29 @@ mod capture_tests {
             name: &str,
             response: Value,
         ) -> Result<(), String> {
+            if self.fail_tool_response {
+                return Err("WebSocket closed".into());
+            }
+            self.pending_batch_ids
+                .lock()
+                .unwrap()
+                .retain(|id| id != call_id);
             self.tool_responses
                 .lock()
                 .unwrap()
                 .push((call_id.to_string(), name.to_string(), response));
             self.tool_response_count.fetch_add(1, Ordering::Release);
             Ok(())
+        }
+        fn has_pending_batch_siblings(&self, call_ids: &[&str]) -> bool {
+            let batch = self.pending_batch_ids.lock().unwrap();
+            let intersects = batch
+                .iter()
+                .any(|id| call_ids.iter().any(|c| *c == id.as_str()));
+            intersects
+                && batch
+                    .iter()
+                    .any(|id| !call_ids.iter().any(|c| *c == id.as_str()))
         }
         async fn interrupt(&self) -> Result<(), String> {
             Ok(())
@@ -4559,6 +4748,36 @@ mod capture_tests {
             self.closed.store(true, Ordering::Release);
             Ok(())
         }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn failed_tool_response_closes_transport_and_records_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let controller = QuackApplianceController::from_config(&cfg).unwrap();
+        let session = Arc::new(ScriptedResultVoiceSession {
+            fail_tool_response: true,
+            ..ScriptedResultVoiceSession::new()
+        });
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::ToolCall {
+            name: "clock_now".into(), call_id: "broken-send".into(), arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _) = std::sync::mpsc::channel();
+        let _handle = controller.start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None).unwrap();
+        loop {
+            if let CoreEvent::QuackVoiceDone { ok, .. } = core_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                assert!(!ok);
+                break;
+            }
+        }
+        assert!(session.is_closed());
+        assert!(controller.runtime().ctx.traces.recent(4).iter().any(|trace|
+            trace.status == "error" && trace.error_kind.as_deref() == Some("ws_closed")));
     }
 
     #[cfg(feature = "qa")]
@@ -4716,19 +4935,8 @@ mod capture_tests {
             );
         }
 
-        // Server Interrupted arrives, followed by a fresh answer on the same socket.
+        let replacement_turn = controller.runtime().ctx.sessions.current_turn_id();
         session.push_ok(VoiceEvent::Interrupted);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut saw_interrupted = false;
-        while Instant::now() < deadline {
-            if matches!(core_rx.try_recv(), Ok(CoreEvent::QuackVoiceInterrupted)) {
-                saw_interrupted = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(saw_interrupted, "expected QuackVoiceInterrupted");
-
         session.push_ok(VoiceEvent::OutputTranscript("Okay, timer set!".into()));
         session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
         session.push_ok(VoiceEvent::TurnComplete);
@@ -4746,6 +4954,7 @@ mod capture_tests {
             "fresh reply after local_barge_in + Interrupted must speak cleanly"
         );
 
+        assert_eq!(controller.runtime().ctx.sessions.current_turn_id(), replacement_turn);
         handle.cancel(&controller);
     }
 
@@ -5240,6 +5449,59 @@ mod capture_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn go_away_rotates_on_idle_deadline_and_preserves_valid_checkpoint_on_midturn_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let controller = QuackApplianceController::from_config(&cfg).unwrap();
+
+        for active in [false, true] {
+            let (core_tx, core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+            let session = Arc::new(ScriptedResultVoiceSession::new());
+            controller.inject_qa_voice(session.clone());
+            let _handle = controller.start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None).unwrap();
+            session.push_ok(VoiceEvent::SessionReady);
+            session.push_ok(VoiceEvent::ResumeToken("previous-checkpoint".into()));
+            if active {
+                session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Current request".into())));
+                session.push_ok(VoiceEvent::ResumeUnavailable);
+                session.push_ok(VoiceEvent::OutputTranscript("Checking that now".into()));
+                loop {
+                    if let UiCommand::Dialogue { update: DialogueUpdate::Answer(answer), .. } =
+                        ui_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                        && answer.contains("Checking")
+                    {
+                        break;
+                    }
+                }
+                assert_eq!(controller.runtime().ctx.sessions.resume_token().as_deref(), Some("previous-checkpoint"));
+            }
+            session.push_ok(VoiceEvent::ResumeToken("fresh-checkpoint".into()));
+            let start = Instant::now();
+            // The idle case has a long deadline. The active case never receives TurnComplete.
+            session.push_ok(VoiceEvent::GoAway { time_left_ms: Some(if active { 1_500 } else { 60_000 }) });
+            loop {
+                if let CoreEvent::QuackVoiceDone { ok, .. } = core_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                    assert_eq!(
+                        ok, !active,
+                        "idle GoAway rotation succeeds quietly; active mid-turn GoAway interruption must report ok=false"
+                    );
+                    break;
+                }
+            }
+            assert!(session.is_closed());
+            if active {
+                assert!(start.elapsed() >= Duration::from_secs(1));
+                let latest = controller.runtime().ctx.traces.recent(1);
+                assert_eq!(latest.first().and_then(|t| t.error_kind.as_deref()), Some("go_away_interrupted"));
+            }
+            assert_eq!(controller.runtime().ctx.sessions.resume_token().as_deref(), Some("fresh-checkpoint"));
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn resume_unavailable_clears_resume_token() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::default();
@@ -5629,26 +5891,45 @@ mod capture_tests {
     }
 
     #[test]
+    fn cancelled_or_failed_call_never_returns_already_applied() {
+        let args = json!({"action":"pause"});
+        let mut guard = TurnToolLoopGuard::default();
+        assert!(guard.check_and_record("youtube.control", &args).is_none());
+        let blocked = guard.check_and_record("youtube.control", &args).unwrap();
+        assert_eq!(blocked["ok"], false);
+        assert_ne!(blocked["status"], "already_applied");
+
+        guard.record_success("youtube.control", &args);
+        let applied = guard.check_and_record("youtube.control", &args).unwrap();
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["status"], "already_applied");
+
+        guard.reset();
+        assert!(guard.check_and_record("youtube.control", &args).is_none());
+        assert_eq!(guard.check_and_record("youtube.control", &args).unwrap()["ok"], false);
+    }
+
+    #[test]
     fn turn_tool_loop_guard_blocks_repeated_and_excess_media_calls_per_turn() {
         let mut guard = TurnToolLoopGuard::default();
         // First pause runs; identical pause calls 2..15 in the same turn are blocked.
-        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "pause" })));
+        assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })).is_none());
         for _ in 0..14 {
-            assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })));
+            assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })).is_some());
         }
         // Up to 3 distinct media transport calls per turn are allowed; 4th is blocked.
-        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "resume" })));
-        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "next" })));
-        assert!(guard.check_and_record("youtube.control", &json!({ "action": "previous" })));
-        assert!(guard.check_and_record("media.stop", &json!({})));
+        assert!(guard.check_and_record("youtube.control", &json!({ "action": "resume" })).is_none());
+        assert!(guard.check_and_record("youtube.control", &json!({ "action": "next" })).is_none());
+        assert!(guard.check_and_record("youtube.control", &json!({ "action": "previous" })).is_some());
+        assert!(guard.check_and_record("media.stop", &json!({})).is_some());
 
         // Non-guarded tools are unaffected.
-        assert!(!guard.check_and_record("clock.now", &json!({})));
-        assert!(!guard.check_and_record("clock.now", &json!({})));
+        assert!(guard.check_and_record("clock.now", &json!({})).is_none());
+        assert!(guard.check_and_record("clock.now", &json!({})).is_none());
 
         // New provider turn resets counts cleanly.
         guard.reset();
-        assert!(!guard.check_and_record("youtube.control", &json!({ "action": "pause" })));
+        assert!(guard.check_and_record("youtube.control", &json!({ "action": "pause" })).is_none());
     }
 
     #[cfg(feature = "qa")]
@@ -6106,6 +6387,456 @@ mod capture_tests {
             controller.runtime().ctx.sessions.resume_token().as_deref(),
             Some("warm-after-duck-sound"),
             "post-sound ambient VAD false trigger without transcript must NOT wipe ResumeToken"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn non_object_tool_arguments_return_invalid_arguments_receipt_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("איזה קול עושה ברווז?".into()));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "bad-arr".into(),
+            name: "sounds".into(),
+            arguments: json!(["duck"]),
+        });
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "bad-str".into(),
+            name: "sounds".into(),
+            arguments: json!("duck"),
+        });
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "bad-null".into(),
+            name: "web_search".into(),
+            arguments: Value::Null,
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 3);
+        for (id, _, payload) in &responses {
+            assert_eq!(payload["ok"], json!(false), "call {id} must return ok=false");
+            assert_eq!(
+                payload["error"],
+                json!("invalid_arguments"),
+                "call {id} must return invalid_arguments"
+            );
+        }
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+
+    #[test]
+    fn take_superseded_media_tools_only_aborts_media_and_preserves_unrelated_tools() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut in_flight: HashMap<String, InFlightTool> = HashMap::new();
+            let mk = |canonical: &str, args: Value, wire: &str| InFlightTool {
+                canonical_tool: canonical.to_string(),
+                canonical_args: args,
+                wire_name: wire.to_string(),
+                handle: tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }),
+            };
+            in_flight.insert("c-music".into(), mk("music.play", json!({"query": "jazz"}), "music"));
+            in_flight.insert("c-yt".into(), mk("youtube.play", json!({"query": "lofi"}), "youtube"));
+            in_flight.insert("c-resume".into(), mk("music.control", json!({"action": "resume"}), "music"));
+            in_flight.insert("c-yt-next".into(), mk("youtube.control", json!({"action": "next"}), "youtube"));
+            in_flight.insert("c-sound".into(), mk("sounds.play", json!({"subject": "duck"}), "sounds"));
+            in_flight.insert("c-ambient".into(), mk("sounds.ambient", json!({"preset": "rain"}), "sounds"));
+            in_flight.insert("c-pause".into(), mk("music.control", json!({"action": "pause"}), "music"));
+            in_flight.insert("c-timer".into(), mk("timer.set", json!({"duration_secs": 60}), "timer"));
+            in_flight.insert("c-home".into(), mk("home.set", json!({"entity_id": "light.kitchen"}), "home_control"));
+
+            let superseded = take_superseded_media_tools(&mut in_flight);
+            let mut superseded_ids: Vec<&str> = superseded.iter().map(|(id, _)| id.as_str()).collect();
+            superseded_ids.sort_unstable();
+            assert_eq!(
+                superseded_ids,
+                vec!["c-ambient", "c-music", "c-resume", "c-sound", "c-yt", "c-yt-next"]
+            );
+            assert!(in_flight.contains_key("c-pause"), "pause control is not playback-starting");
+            assert!(in_flight.contains_key("c-timer"), "unrelated timer must remain in flight");
+            assert!(in_flight.contains_key("c-home"), "unrelated home_control must remain in flight");
+
+            for (_, tool) in superseded {
+                tool.handle.abort();
+            }
+            for (_, tool) in in_flight.drain() {
+                tool.handle.abort();
+            }
+        });
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn compound_media_stop_and_timer_settles_both_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Stop the music and set a 1 minute timer.".into()));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-stop".into(),
+            name: "media_stop".into(),
+            arguments: json!({}),
+        });
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-timer".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 60, "label": "tea" }),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 2, "both media_stop and timer receipts must be sent");
+        assert!(
+            responses.iter().any(|(id, _, p)| id == "c-timer" && p["ok"] != json!(false)),
+            "timer receipt must succeed alongside media_stop: {responses:?}"
+        );
+        assert!(
+            !controller.runtime().ctx.timers.list().is_empty(),
+            "timer set alongside media_stop must commit"
+        );
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn media_stop_first_in_batch_supersedes_later_queued_music_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Stop the music.".into()));
+        // Stop arrives and settles FIRST before the sibling `music(play)` is dequeued in the same turn.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-stop-first".into(),
+            name: "media_stop".into(),
+            arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Now the queued sibling `music(play)` arrives in the same `provider_turn`.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-play-second".into(),
+            name: "music".into(),
+            arguments: json!({ "action": "play", "query": "jazz" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 2);
+        let play_resp = responses
+            .iter()
+            .find(|(id, _, _)| id == "c-play-second")
+            .expect("queued music.play must receive a settled receipt");
+        assert_eq!(play_resp.2["ok"], json!(false));
+        assert_eq!(play_resp.2["superseded"], json!(true));
+        assert_eq!(play_resp.2["reason"], json!("media.stop"));
+        assert!(!controller.runtime().ctx.music.now_playing().playing);
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn not_addressed_first_in_batch_waits_for_sibling_and_settles_both_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.register_batch(&["c-na", "c-timer"]);
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Set a 1 minute timer.".into()));
+        // `conversation_end(not_addressed)` arrives FIRST in the multi-call batch before `c-timer`.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-na".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !session.is_closed(),
+            "quiet dismissal first in a multi-call batch must NOT close the socket before sibling arrives"
+        );
+        // Now sibling `timer` arrives and commits.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-timer".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 60, "label": "batch" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 2, "both sibling timer and deferred not_addressed must settle");
+        assert!(responses.iter().any(|(id, _, p)| id == "c-timer" && p["ok"] != json!(false)));
+        assert!(responses.iter().any(|(id, _, p)| {
+            id == "c-na"
+                && p["status"] == json!("deferred_until_reply_spoken")
+                && p["conversation_ended"] == json!(false)
+        }));
+        assert!(!controller.runtime().ctx.timers.list().is_empty());
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn not_addressed_sandwich_batch_flushes_all_three_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.register_batch(&["c-na-1", "c-timer", "c-na-2"]);
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Set a 1 minute timer.".into()));
+        // `[not_addressed A, timer, not_addressed B]` where `timer` commits before `B` is dequeued:
+        // `A` stays deferred until `B` arrives; `B` must recheck and flush `A` too so the batch
+        // cannot strand all three receipts.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-na-1".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-timer".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 60, "label": "sandwich" }),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        // Wait for `c-timer` to finish and settle while `c-na-2` has not yet been dequeued.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            session.tool_response_count.load(Ordering::Acquire),
+            1,
+            "c-na-1 must wait while c-na-2 is still an unreceived batch sibling"
+        );
+        // Now dequeue final `not_addressed` sibling `c-na-2`.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-na-2".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(
+            responses.len(),
+            3,
+            "all three receipts (`c-na-1`, `c-timer`, `c-na-2`) must flush"
+        );
+        assert!(responses.iter().any(|(id, _, p)| id == "c-timer" && p["ok"] != json!(false)));
+        for na_id in ["c-na-1", "c-na-2"] {
+            assert!(
+                responses.iter().any(|(id, _, p)| {
+                    id == na_id
+                        && p["status"] == json!("deferred_until_reply_spoken")
+                        && p["conversation_ended"] == json!(false)
+                }),
+                "deferred not_addressed receipt missing for {na_id}"
+            );
+        }
+        assert!(!session.is_closed(), "committed timer must keep session open to speak confirmation");
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn duplicate_silent_ack_media_stop_preserves_close_deadline_without_thinking_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Stop the music.".into()));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-stop-1".into(),
+            name: "media_stop".into(),
+            arguments: json!({}),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let started = Instant::now();
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_response_count.load(Ordering::Acquire) < 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+
+        // Provider emits a second duplicate `media_stop` with a NEW call_id ~120 ms later
+        // (caught by `tool_loop_guard` as `already_applied`), and sends no `TurnComplete`.
+        std::thread::sleep(Duration::from_millis(120));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "call-stop-2".into(),
+            name: "media_stop".into(),
+            arguments: json!({}),
+        });
+
+        let close_deadline = Instant::now() + Duration::from_millis(1_800);
+        let mut saw_done = false;
+        while Instant::now() < close_deadline {
+            match core_rx.try_recv() {
+                Ok(CoreEvent::QuackVoiceDone { ok: true, .. }) => {
+                    saw_done = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(
+            saw_done,
+            "duplicate media_stop caught by tool_loop_guard must NOT cancel SilentAckCloseTimeout or stall Thinking (elapsed={:?})",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "expected silent-ack close within <1.5s, got {:?}",
+            started.elapsed()
+        );
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 2);
+        assert!(
+            responses
+                .iter()
+                .any(|(id, _, p)| id == "call-stop-2" && p["status"] == json!("already_applied"))
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn not_addressed_first_in_batch_flushes_when_final_sibling_has_invalid_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.register_batch(&["c-na", "c-bad"]);
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("background chatter".into()));
+        // Quiet dismissal arrives first, followed by a malformed final sibling (`arguments` array).
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-na".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c-bad".into(),
+            name: "sounds".into(),
+            arguments: json!(["not-an-object"]),
+        });
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !session.is_closed() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.is_closed(), "quiet dismissal must close after malformed final sibling settles");
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 2, "both invalid sibling and deferred not_addressed must flush");
+        assert!(
+            responses
+                .iter()
+                .any(|(id, _, p)| id == "c-bad" && p["error"] == json!("invalid_arguments"))
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|(id, _, p)| id == "c-na" && p["conversation_ended"] == json!(true))
         );
     }
 }

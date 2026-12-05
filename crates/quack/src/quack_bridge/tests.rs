@@ -1381,6 +1381,91 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn local_barge_in_fences_stale_tool_completion_before_server_interrupt() {
+        let dir = TestDir::new("local-barge-stale-tool");
+        let cfg = test_config(&dir.0);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.0.clone());
+        rt_cfg.home_adapter = Some(Arc::new(GatedHomeAction {
+            home: quack_agent::state::MockHomeAdapter::sample_household(),
+            started: started_tx,
+            proceed: Mutex::new(proceed_rx),
+        }));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::ToolCall {
+            call_id: "old-home".into(),
+            name: "home_control".into(),
+            arguments: json!({ "action":"set", "entity_id":"light.kitchen", "command":"off" }),
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.local_barge_in(&controller);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.runtime().ctx.sessions.current_turn_id() == handle.turn_id() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let replacement = controller.runtime().ctx.sessions.current_turn_id();
+        assert_ne!(replacement, handle.turn_id());
+        proceed_tx.send(()).unwrap();
+        session.push(VoiceEvent::InputTranscript("Set a timer".into()));
+        session.push(VoiceEvent::Interrupted);
+        session.push(VoiceEvent::ToolCall {
+            call_id: "new-clock".into(), name: "clock_now".into(), arguments: json!({}),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_responses().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert_eq!(responses[0].0, "new-clock");
+        assert_eq!(responses[0].2["reply_lang"], "en");
+        assert_eq!(controller.runtime().ctx.sessions.current_turn_id(), replacement);
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn interrupted_completion_cannot_finalize_replacement_input() {
+        use crate::core::DialogueUpdate;
+        let dir = TestDir::new("stale-interrupted-complete");
+        let controller = QuackApplianceController::from_config(&test_config(&dir.0)).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller.start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None).unwrap();
+        session.push(VoiceEvent::OutputTranscript("Old answer".into()));
+        session.push(VoiceEvent::Interrupted);
+        session.push(VoiceEvent::InputTranscript("Set a timer".into()));
+        session.push(VoiceEvent::TurnComplete);
+        session.push(VoiceEvent::InputTranscript(" for five minutes".into()));
+        loop {
+            match ui_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                UiCommand::Dialogue { update: DialogueUpdate::Heard(s), .. } if s.contains("five minutes") => {
+                    assert_eq!(s, "Set a timer for five minutes");
+                    break;
+                }
+                UiCommand::Dialogue { update: DialogueUpdate::Complete { .. }, .. } => panic!("stale completion finalized replacement speech"),
+                _ => {}
+            }
+        }
+        assert_eq!(controller.runtime().ctx.traces.recent(5).len(), 1);
+        assert!(!core_rx.try_iter().any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening)));
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn provider_caption_boundary_does_not_wait_for_an_old_tool() {
         use crate::core::DialogueUpdate;
 
@@ -1631,7 +1716,7 @@ mod voice_canvas_tests {
         assert_eq!(texts.len(), 1, "expected [System Update] injection: {texts:?}");
         assert!(texts[0].contains("[System Update]"), "{texts:?}");
         assert!(texts[0].contains("Space Quiz"), "{texts:?}");
-        assert!(texts[0].contains("Mars tapped"), "{texts:?}");
+        assert!(!texts[0].contains("Mars tapped"), "closed Canvas prompt escaped: {texts:?}");
 
         // Now engage FocusMode::Sleep and verify queued updates are suppressed & cleared.
         let sleep_res = controller.invoke_sync(
@@ -2554,7 +2639,7 @@ mod voice_canvas_tests {
 
         // With `preserve_resume: true` -> `preserve_idle = true`, resume token is preserved!
         assert!(!should_clear_resume_token_on_exit(
-            true, false, false, false, true, true, false
+            true, false, false, false, true, true, false, false
         ));
         assert_eq!(
             live_voice_trace_status(false, true, true, false, true),
@@ -2563,25 +2648,34 @@ mod voice_canvas_tests {
 
         // Normal `conversation.end` (goodbye, `preserve_idle = false`) clears resume token.
         assert!(should_clear_resume_token_on_exit(
-            true, false, false, false, false, true, false
+            true, false, false, false, false, true, false, false
         ));
         assert_eq!(
             live_voice_trace_status(false, false, false, false, true),
             "ok"
         );
 
+        // Active GoAway rotation retains a valid checkpoint even though the interrupted turn is !ok,
+        // unless clear_wedged_resume (e.g. ResumeUnavailable) invalidated it.
+        assert!(!should_clear_resume_token_on_exit(
+            false, false, false, false, false, false, false, true
+        ));
+        assert!(should_clear_resume_token_on_exit(
+            false, false, false, false, false, false, true, true
+        ));
+
         // Errors, recognition isolation, wedged resumed turns, or memory socket ALWAYS clear resume token.
         assert!(should_clear_resume_token_on_exit(
-            false, false, false, false, true, true, false
+            false, false, false, false, true, true, false, false
         ));
         assert!(should_clear_resume_token_on_exit(
-            true, true, false, false, true, true, false
+            true, true, false, false, true, true, false, false
         ));
         assert!(should_clear_resume_token_on_exit(
-            true, false, true, false, true, true, false
+            true, false, true, false, true, true, false, false
         ));
         assert!(should_clear_resume_token_on_exit(
-            true, false, false, false, true, false, true
+            true, false, false, false, true, false, true, false
         ));
     }
 
@@ -3157,10 +3251,11 @@ mod voice_canvas_tests {
 
     #[cfg(feature = "qa")]
     #[test]
-    fn media_stop_tool_during_voice_turn_still_emits_quack_voice_done_for_initial_turn_id() {
+    fn stop_emits_one_response_then_closes_silently() {
         let dir = TestDir::new("media-stop-voice-done");
         let cfg = test_config(&dir.0);
-        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let runtime = QuackRuntimeConfig::new(dir.0.clone());
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
         controller.set_qa_close_on_terminal_turn(true);
         let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
         let player = audio.player();
@@ -3176,6 +3271,8 @@ mod voice_canvas_tests {
         let initial_turn_id = handle.turn_id();
 
         session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::ResumeToken("warm-stop".into()));
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Stop".into())));
         session.push(VoiceEvent::ToolCall {
             call_id: "c-media-stop".into(),
             name: "media.stop".into(),
@@ -3185,13 +3282,17 @@ mod voice_canvas_tests {
         while Instant::now() < deadline && session.tool_responses().is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        session.push(VoiceEvent::TurnComplete);
-        session.close_stream();
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].0, "c-media-stop");
+        assert_eq!(responses[0].2["stopped"], true);
+        // Leave the transport open. The silent acknowledgement timer owns closure.
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut emitted = None;
         while Instant::now() < deadline {
             while let Ok(evt) = core_rx.try_recv() {
+                assert!(!matches!(evt, CoreEvent::QuackVoiceSpeaking | CoreEvent::QuackVoiceChimeAck | CoreEvent::QuackVoiceResumeListening));
                 if let CoreEvent::QuackVoiceDone { turn_id, ok } = evt {
                     emitted = Some((turn_id, ok));
                 }
@@ -3204,8 +3305,65 @@ mod voice_canvas_tests {
         assert_eq!(
             emitted,
             Some((initial_turn_id, true)),
-            "media.stop calling sessions.barge_in() must never suppress QuackVoiceDone"
+            "FamilyVoice stop must settle its originating turn"
         );
+        assert!(session.is_closed());
+        assert_eq!(session.tool_responses().len(), 1);
+        assert_eq!(controller.runtime().ctx.sessions.resume_token().as_deref(), Some("warm-stop"));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn stop_preserves_unrelated_in_flight_home_control_and_settles_both_receipts() {
+        let dir = TestDir::new("media-stop-preserves-home");
+        let cfg = test_config(&dir.0);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut runtime = QuackRuntimeConfig::new(dir.0.clone());
+        runtime.home_adapter = Some(Arc::new(GatedHomeAction {
+            home: quack_agent::state::MockHomeAdapter::sample_household(),
+            started: started_tx,
+            proceed: Mutex::new(release_rx),
+        }));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let player = audio.player();
+        player.set_silent_tap(true, 48_000 * 4);
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push(VoiceEvent::SessionReady);
+        session.push(VoiceEvent::InputTranscriptComplete(Some("Stop the music and turn off the kitchen light".into())));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-home".into(), name: "home_control".into(),
+            arguments: json!({ "action":"set", "entity_id":"light.kitchen", "command":"off" }),
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.push(VoiceEvent::ToolCall {
+            call_id: "c-media-stop".into(),
+            name: "media.stop".into(),
+            arguments: json!({}),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_responses()[0].0, "c-media-stop");
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses().len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let responses = session.tool_responses();
+        assert_eq!(responses.len(), 2, "unrelated home_control must NOT be dropped by media.stop");
+        assert!(responses.iter().any(|(id, _, _)| id == "c-media-stop"));
+        assert!(responses.iter().any(|(id, _, p)| id == "c-home" && p["ok"] != json!(false)));
     }
 }
 
@@ -3714,12 +3872,14 @@ mod wave2_bridge_tests {
         driver.poll(&prepared.screen, crate::core::Phase::Home);
         assert!(prepared.screen.get_music_playing());
 
+        controller.runtime.ctx.ambient.start("rain", None, false, 0).unwrap();
         let mut airplay = crate::airplay::NowPlaying::default();
         airplay.source = "Phone".into();
         airplay.title = "AirPlay Track".into();
         airplay.set_playing(true);
         controller.set_airplay_music(Some(airplay));
         driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!controller.runtime.ctx.ambient.state().active);
         assert_eq!(prepared.screen.get_music_title().as_str(), "AirPlay Track");
         assert!(controller.runtime.ctx.sounds.active().is_none());
         assert_eq!(controller.runtime.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
@@ -3753,6 +3913,12 @@ mod wave2_bridge_tests {
                 .any(|e| matches!(e, CoreEvent::QuackMediaPlaying(true))),
             "mirror_active must set QuackMediaPlaying(true)"
         );
+        controller.set_airplay_music(None);
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "media.stop", json!({})).ok);
+        driver.project_music(&prepared.screen);
+        assert!(core_rx.try_iter().any(|e| matches!(e, CoreEvent::Ui(UiEvent::MirrorStop))));
+        driver.project_music(&prepared.screen);
+        assert!(!core_rx.try_iter().any(|e| matches!(e, CoreEvent::Ui(UiEvent::MirrorStop))));
         Screen::set_mirror(&prepared.screen, false, "", 0, 0);
         driver.poll(&prepared.screen, crate::core::Phase::Home);
 

@@ -50,6 +50,13 @@ pub struct ToolTurnOutcome {
     pub settings_keys: Vec<String>,
 }
 
+pub(crate) fn receipt_needs_confirmation(output: &Value) -> bool {
+    matches!(
+        output.get("status").and_then(Value::as_str),
+        Some("confirmation_required" | "pending_confirmation")
+    ) || output.get("pending_confirmation").and_then(Value::as_bool) == Some(true)
+}
+
 impl ToolTurnOutcome {
     /// Construct a `ToolTurnOutcome` from canonical tool name, arguments, and invocation output.
     pub fn from_invocation(
@@ -59,8 +66,7 @@ impl ToolTurnOutcome {
         output: &Value,
         sound_started: bool,
     ) -> Self {
-        let needs_confirmation =
-            output.get("status").and_then(Value::as_str) == Some("confirmation_required");
+        let needs_confirmation = receipt_needs_confirmation(output);
         let cache_miss = output.get("status").and_then(Value::as_str) == Some("cache_miss");
         let silent_media_started = canonical_tool == "music.play"
             && ok
@@ -315,9 +321,16 @@ pub const BARGE_IN_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(4_000);
 /// clinks/coughs never promote).
 pub const WAKE_SPEECH_CONFIRM_MS: u32 = 260;
 
-/// Sustained neural-VAD speech streak (ms) required to confirm a follow-up utterance and flush
-/// the `360 ms` pre-roll ring to Gemini Live, blocking `<250 ms` baby grunts / kitchen clinks.
+/// Sustained neural-VAD speech streak (ms) required to confirm a post-Sound-Pack follow-up
+/// utterance (`media_origin = true`) and flush the pre-roll ring to Gemini Live, blocking
+/// `< 250 ms` baby grunts / kitchen clinks.
 pub const FOLLOWUP_SPEECH_CONFIRM_MS: u32 = 260;
+
+/// Sustained neural-VAD speech streak (ms) required to confirm a conversational follow-up
+/// utterance (`media_origin = false`), letting crisp 1-syllable adult commands (`"Stop."`,
+/// `"Стоп."`, `"Yes."`, ~112 ms voiced vowel nucleus) confirm cleanly while rejecting brief
+/// `< 96 ms` clicks/taps and keeping `media_origin = true` baby-grunt protection at `260 ms`.
+pub const CONVERSATION_FOLLOWUP_SPEECH_CONFIRM_MS: u32 = 96;
 
 /// Single bounded completion grace granted ONCE when genuine `>= 260 ms` human speech is
 /// confirmed near the end of a brief post-Sound-Pack follow-up window (`media_origin = true`).
@@ -415,6 +428,7 @@ pub enum DuplexVadAction {
 #[derive(Debug, Clone)]
 pub struct DuplexTurnController {
     state: DuplexState,
+    speaking_render_started_at: Option<Instant>,
     epoch: u64,
     policy: FollowupPolicy,
     /// True while Gemini mic uplink is paused (either pre-media `QuackVoicePauseMic`,
@@ -426,6 +440,10 @@ pub struct DuplexTurnController {
     /// Optional acoustic tail unmute timestamp after a Sound Pack finishes so decaying hardware
     /// FIFO / room reverb never reaches Gemini Live as phantom follow-up syllables.
     uplink_unmute_at: Option<Instant>,
+    /// Epoch of the most recent `DuplexState::Speaking` interrupted directly by a barge-in
+    /// transition (never updated by natural follow-up drain or by `on_interrupted` arriving
+    /// after `Speaking` already transitioned to `Listening`, `Thinking`, or `Idle`).
+    last_interrupted_speaking_epoch: Option<u64>,
 }
 
 impl Default for DuplexTurnController {
@@ -438,11 +456,13 @@ impl DuplexTurnController {
     pub fn new(policy: FollowupPolicy) -> Self {
         Self {
             state: DuplexState::Idle,
+            speaking_render_started_at: None,
             epoch: 0,
             policy,
             mic_uplink_paused: false,
             explicit_mic_pause: false,
             uplink_unmute_at: None,
+            last_interrupted_speaking_epoch: None,
         }
     }
 
@@ -452,6 +472,19 @@ impl DuplexTurnController {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Epoch of the currently active `DuplexState::Speaking`, or `None` when not speaking.
+    pub fn speaking_epoch(&self) -> Option<u64> {
+        match self.state {
+            DuplexState::Speaking { epoch, .. } => Some(epoch),
+            _ => None,
+        }
+    }
+
+    /// Epoch of the most recent `DuplexState::Speaking` interrupted directly by barge-in.
+    pub fn last_interrupted_speaking_epoch(&self) -> Option<u64> {
+        self.last_interrupted_speaking_epoch
     }
 
     pub fn check_epoch(&self, expected: u64) -> bool {
@@ -594,6 +627,19 @@ impl DuplexTurnController {
         }
     }
 
+    /// Anchor the onset guard to the first audible voice mixer period of this reply.
+    /// Returns `true` on the first anchor for this speaking turn so callers can clear stale VAD state.
+    pub fn on_speaking_render_started(&mut self, now: Instant) -> bool {
+        if matches!(self.state, DuplexState::Speaking { .. })
+            && self.speaking_render_started_at.is_none()
+        {
+            self.speaking_render_started_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
     /// True when local neural-VAD barge-in is armed for the current state (requires `aec_enabled`
     /// and elapsed speaker-onset grace window so AEC3 has converged).
     pub fn can_local_barge_in(&self, now: Instant, aec_enabled: bool) -> bool {
@@ -601,10 +647,9 @@ impl DuplexTurnController {
             return false;
         }
         match self.state {
-            DuplexState::Speaking { started_at, .. } => {
+            DuplexState::Speaking { .. } => {
                 !self.mic_uplink_paused
-                    && now.saturating_duration_since(started_at)
-                        >= self.policy.speaking_barge_in_grace
+                    && self.is_wake_barge_in_past_grace(now)
             }
             DuplexState::MediaPlaying { started_at, .. } => {
                 now.saturating_duration_since(started_at) >= self.policy.media_barge_in_grace
@@ -618,7 +663,8 @@ impl DuplexTurnController {
     pub fn is_wake_barge_in_past_grace(&self, now: Instant) -> bool {
         match self.state {
             DuplexState::Speaking { started_at, .. } => {
-                now.saturating_duration_since(started_at) >= self.policy.speaking_barge_in_grace
+                now.saturating_duration_since(self.speaking_render_started_at.unwrap_or(started_at))
+                    >= self.policy.speaking_barge_in_grace
             }
             DuplexState::MediaPlaying { started_at, .. } => {
                 now.saturating_duration_since(started_at) >= self.policy.media_barge_in_grace
@@ -710,6 +756,9 @@ impl DuplexTurnController {
     }
 
     fn resume_barge_in(&mut self, now: Instant) -> u64 {
+        if let DuplexState::Speaking { epoch, .. } = self.state {
+            self.last_interrupted_speaking_epoch = Some(epoch);
+        }
         self.enter_followup_listening(
             now,
             false,
@@ -745,6 +794,7 @@ impl DuplexTurnController {
         // so high-gain far-field echo cannot interrupt the lead-in and cancel the pending sound.
         self.mic_uplink_paused = self.explicit_mic_pause || !aec_enabled;
         self.uplink_unmute_at = None;
+        self.speaking_render_started_at = None;
         self.state = DuplexState::Speaking {
             epoch,
             started_at: now,
@@ -919,8 +969,13 @@ impl DuplexTurnController {
                 {
                     *no_speech_deadline = None;
                 }
+                let confirm_ms = if media_origin {
+                    FOLLOWUP_SPEECH_CONFIRM_MS
+                } else {
+                    CONVERSATION_FOLLOWUP_SPEECH_CONFIRM_MS
+                };
                 let newly_confirmed = !*followup_speech_confirmed
-                    && update.sustained_speech_ms >= FOLLOWUP_SPEECH_CONFIRM_MS;
+                    && update.sustained_speech_ms >= confirm_ms;
                 if newly_confirmed {
                     *followup_speech_confirmed = true;
                     if media_origin {
@@ -952,11 +1007,8 @@ impl DuplexTurnController {
                     DuplexVadAction::None
                 }
             }
-            DuplexState::Speaking { epoch, started_at } => {
-                if !aec_enabled
-                    || self.mic_uplink_paused
-                    || now.saturating_duration_since(started_at)
-                        < self.policy.speaking_barge_in_grace
+            DuplexState::Speaking { epoch, .. } => {
+                if !self.can_local_barge_in(now, aec_enabled)
                     || !update.barge_in_triggered
                 {
                     return DuplexVadAction::None;
@@ -1053,6 +1105,34 @@ mod tests {
             sustained_speech_ms: if followup { 336 } else { 240 },
             barge_in_triggered: barge_in,
             followup_speech_triggered: followup,
+        }
+    }
+
+    #[test]
+    fn delayed_render_anchors_speaking_grace_once() {
+        let mut ctrl = DuplexTurnController::default();
+        let ipc = Instant::now();
+        ctrl.on_speaking(ipc, true);
+        let onset = ipc + Duration::from_secs(1);
+        assert!(ctrl.on_speaking_render_started(onset));
+        let grace = ctrl.policy().speaking_barge_in_grace;
+        let early = onset + grace - Duration::from_millis(1);
+        assert!(!ctrl.on_speaking_render_started(early));
+        assert!(!ctrl.can_local_barge_in(early, true));
+        assert_eq!(ctrl.on_vad_frame(early, vad_speech(true, true), true), DuplexVadAction::None);
+        assert!(ctrl.can_local_barge_in(onset + grace, true));
+        assert!(matches!(ctrl.on_vad_frame(onset + grace, vad_speech(true, true), true),
+            DuplexVadAction::LocalBargeInSpeaking { .. }));
+    }
+
+    #[test]
+    fn unconfirmed_home_write_requires_spoken_followup() {
+        use serde_json::json;
+        for receipt in [json!({"pending_confirmation":true}), json!({"status":"pending_confirmation"})] {
+            let outcome = ToolTurnOutcome::from_invocation("home.set", &json!({"entity_id":"light.lamp"}), true, &receipt, false);
+            assert!(outcome.needs_confirmation);
+            assert_eq!(classify_voice_ack("Home", std::slice::from_ref(&outcome), &[]), VoiceAckMode::Spoken);
+            assert_eq!(classify_turn_closure(&[outcome]), TurnClosurePolicy::KeepBoundedFollowUp);
         }
     }
 

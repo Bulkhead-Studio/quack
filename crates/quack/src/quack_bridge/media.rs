@@ -267,6 +267,7 @@ impl QuackApplianceController {
             self.runtime.ctx.music.set_external_session(None);
             self.stop_local_music();
             self.runtime.ctx.sounds.close();
+            self.runtime.ctx.ambient.stop();
             let _ = self.runtime.ctx.youtube.stop();
             self.stop_youtube_receiver();
         }
@@ -420,6 +421,9 @@ impl QuackUiDriver {
         use quack_agent::music::MusicProviderKind;
 
         let mirror_active = screen.get_mirror_active();
+        if self.controller.runtime.ctx.take_media_stop_requested() && mirror_active {
+            let _ = self.core_tx.send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
+        }
         if mirror_active && !self.last_mirror_active {
             // AirPlay Mirror owns the display/audio path exclusively until torn down.
             self.controller.stop_local_music();
@@ -427,6 +431,7 @@ impl QuackUiDriver {
                 trim_allocator_heap();
             }
             self.controller.runtime.ctx.sounds.close();
+            self.controller.runtime.ctx.ambient.stop();
             let _ = self.controller.runtime.ctx.youtube.stop();
             self.controller.stop_youtube_receiver();
         }
@@ -493,6 +498,7 @@ impl QuackUiDriver {
                 trim_allocator_heap();
             }
             self.controller.runtime.ctx.sounds.close();
+            self.controller.runtime.ctx.ambient.stop();
             let _ = self.controller.runtime.ctx.youtube.stop();
             self.controller.stop_youtube_receiver();
             self.controller.runtime.ctx.screensaver.stop();
@@ -540,6 +546,9 @@ impl QuackUiDriver {
                 trim_allocator_heap();
             }
             self.controller.runtime.ctx.sounds.close();
+            if self.controller.runtime.ctx.ambient.state().active {
+                self.controller.runtime.ctx.ambient.stop();
+            }
             let _ = self.controller.runtime.ctx.youtube.stop();
             self.controller.stop_youtube_receiver();
             if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
@@ -1332,6 +1341,7 @@ impl QuackUiDriver {
                     trim_allocator_heap();
                 }
                 self.controller.runtime.ctx.sounds.close();
+                self.controller.runtime.ctx.ambient.stop();
                 self.controller.stop_local_music();
                 self.last_local_music_active = false;
                 self.last_local_music_playing = false;
