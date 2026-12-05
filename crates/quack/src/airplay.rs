@@ -29,7 +29,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -405,6 +405,8 @@ struct Dacp {
     active_remote: String,
     /// Resolved once per session.
     addr: Option<SocketAddr>,
+    /// UxPlay session epoch observed when these DACP credentials were reported.
+    uxplay_epoch: u64,
 }
 
 struct State {
@@ -454,6 +456,8 @@ struct Inner {
     transport_key: Mutex<Option<String>>,
     drop_ack: AtomicU64,
     pcm_drop_seq: AtomicU64,
+    pcm_io_lock: Mutex<()>,
+    pcm_pipe_fd: AtomicI32,
     stop: AtomicBool,
     /// The child was stopped on purpose (drop_session): start it again without waiting.
     quick: AtomicBool,
@@ -528,6 +532,8 @@ impl Music {
             transport_key: Mutex::new(None),
             drop_ack: AtomicU64::new(0),
             pcm_drop_seq: AtomicU64::new(0),
+            pcm_io_lock: Mutex::new(()),
+            pcm_pipe_fd: AtomicI32::new(-1),
             stop: AtomicBool::new(false),
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -611,6 +617,8 @@ impl Music {
             transport_key: Mutex::new(Some(transport_key.clone())),
             drop_ack: AtomicU64::new(0),
             pcm_drop_seq: AtomicU64::new(0),
+            pcm_io_lock: Mutex::new(()),
+            pcm_pipe_fd: AtomicI32::new(-1),
             stop: AtomicBool::new(false),
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -821,6 +829,7 @@ impl Music {
             id: dacp_id.to_string(),
             active_remote: active_remote.to_string(),
             addr: Some(addr),
+            uxplay_epoch: st.latest_uxplay_epoch,
         });
         (self.0.events)(MusicEvent::Now(st.now.clone()));
         gen_id
@@ -1100,6 +1109,7 @@ impl Music {
     /// newer audio session generation, a newer UxPlay epoch, or an active mirror session owns the receiver.
     pub fn drop_session_for_gen(&self, expected_gen: u64) -> bool {
         let versioned = expected_gen != 0;
+        let _io = lock(&self.0.pcm_io_lock);
         let sent = {
             let mut st = lock(&self.0.state);
             if versioned {
@@ -1114,10 +1124,12 @@ impl Music {
                     return false;
                 }
             }
+            self.drain_pcm_pipe_locked(&_io);
             let target_epoch = if versioned { st.session_uxplay_epoch } else { 0 };
             self.clear_active_connection_locked(&mut st);
             self.write_uxplay_drop_locked(target_epoch, versioned)
         };
+        drop(_io);
         self.spawn_uxplay_drop_watchdog(sent, versioned);
         true
     }
@@ -1126,23 +1138,50 @@ impl Music {
     /// Returns `true` if the matching mirror session was dropped (or no mirror is active), or
     /// `false` if a newer `mirror_gen` or newer UxPlay epoch is currently active.
     pub fn drop_mirror_for_gen(&self, expected_mirror_gen: u64) -> bool {
+        self.drop_mirror_for_gen_inner(expected_mirror_gen, None)
+    }
+
+    /// Versioned stall recovery for a stuck HLS mirror stream, bound to the exact observed
+    /// `mirror_gen` and `video_transport.session` so a newer sender cannot be dropped.
+    pub(crate) fn drop_stalled_mirror(
+        &self,
+        expected_mirror_gen: u64,
+        expected_video_session: u64,
+    ) -> bool {
+        if expected_mirror_gen == 0 || expected_video_session == 0 {
+            return false;
+        }
+        self.drop_mirror_for_gen_inner(expected_mirror_gen, Some(expected_video_session))
+    }
+
+    fn drop_mirror_for_gen_inner(
+        &self,
+        expected_mirror_gen: u64,
+        expected_video_session: Option<u64>,
+    ) -> bool {
         let versioned = expected_mirror_gen != 0;
+        let _io = lock(&self.0.pcm_io_lock);
         let sent = {
             let mut st = lock(&self.0.state);
             if versioned {
                 if !st.mirroring {
-                    return true;
+                    return expected_video_session.is_none();
                 }
                 if st.mirror_gen != expected_mirror_gen
                     || st.latest_uxplay_epoch > st.mirror_uxplay_epoch
+                    || expected_video_session.is_some_and(|sess| {
+                        st.video_transport.is_none_or(|vt| vt.session != sess)
+                    })
                 {
                     return false;
                 }
             }
+            self.drain_pcm_pipe_locked(&_io);
             let target_epoch = if versioned { st.mirror_uxplay_epoch } else { 0 };
             self.clear_active_connection_locked(&mut st);
             self.write_uxplay_drop_locked(target_epoch, versioned)
         };
+        drop(_io);
         self.spawn_uxplay_drop_watchdog(sent, versioned);
         true
     }
@@ -1311,7 +1350,7 @@ impl Music {
                         let m = self.clone();
                         std::thread::Builder::new()
                             .name("airplay-pcm".into())
-                            .spawn(move || m.read_pcm(&mut std::fs::File::from(pcm)))
+                            .spawn(move || m.read_pcm_fd(pcm))
                     };
                     if let Some(out) = out {
                         for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -1333,17 +1372,7 @@ impl Music {
                     c.wait().map(|s| s.to_string()).unwrap_or_default()
                 })
                 .unwrap_or_default();
-            self.close_stream();
-            self.set_mirroring(false);
-            self.end_session();
-            {
-                let mut st = lock(&self.0.state);
-                st.latest_uxplay_epoch = 0;
-                st.session_uxplay_epoch = 0;
-                st.mirror_uxplay_epoch = 0;
-                st.drop_fence_active = false;
-                st.drop_fence_epoch = 0;
-            }
+            self.end_session_all(false, true);
             if self.0.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -1435,6 +1464,151 @@ impl Music {
         Ok((child, rd, transport_key))
     }
 
+    fn drain_pcm_pipe_locked(&self, _io_guard: &std::sync::MutexGuard<'_, ()>) {
+        const MAX_DRAIN_BYTES: usize = 256 * 1024;
+        let fd = self.0.pcm_pipe_fd.load(Ordering::Acquire);
+        if fd < 0 {
+            return;
+        }
+        let mut discard = [0u8; 8192];
+        let mut drained = 0usize;
+        while drained < MAX_DRAIN_BYTES {
+            let n = unsafe { libc::read(fd, discard.as_mut_ptr().cast(), discard.len()) };
+            if n > 0 {
+                drained += n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn drain_pcm_pipe_and_bump_seq_if_fenced(&self) {
+        let _io = lock(&self.0.pcm_io_lock);
+        let mut st = lock(&self.0.state);
+        if st.drop_fence_active {
+            self.drain_pcm_pipe_locked(&_io);
+            st.pcm_drop_seq = st.pcm_drop_seq.wrapping_add(1);
+            self.0.pcm_drop_seq.store(st.pcm_drop_seq, Ordering::Release);
+        }
+    }
+
+    /// Acquires `pcm_io_lock -> state` when `drop_fence_active` may be cleared so buffered stale
+    /// bytes in fd 3 are drained atomically with clearing the fence and advancing `pcm_drop_seq`.
+    fn lock_state_for_fence_check(
+        &self,
+    ) -> (
+        Option<std::sync::MutexGuard<'_, ()>>,
+        std::sync::MutexGuard<'_, State>,
+    ) {
+        loop {
+            let need_io = lock(&self.0.state).drop_fence_active;
+            let io = need_io.then(|| lock(&self.0.pcm_io_lock));
+            let st = lock(&self.0.state);
+            if st.drop_fence_active && io.is_none() {
+                continue;
+            }
+            return (io, st);
+        }
+    }
+
+    fn clear_drop_fence_locked(
+        &self,
+        io_guard: Option<&std::sync::MutexGuard<'_, ()>>,
+        st: &mut State,
+    ) {
+        if let Some(io) = io_guard {
+            self.drain_pcm_pipe_locked(io);
+        }
+        st.drop_fence_active = false;
+        st.pcm_drop_seq = st.pcm_drop_seq.wrapping_add(1);
+        self.0.pcm_drop_seq.store(st.pcm_drop_seq, Ordering::Release);
+    }
+
+    fn read_pcm_fd(&self, fd: OwnedFd) {
+        let raw = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if flags != -1 {
+            let _ = unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+        struct FdGuard<'a> {
+            inner: &'a Inner,
+            _fd: OwnedFd,
+        }
+        impl Drop for FdGuard<'_> {
+            fn drop(&mut self) {
+                let _io = lock(&self.inner.pcm_io_lock);
+                self.inner.pcm_pipe_fd.store(-1, Ordering::Release);
+            }
+        }
+        {
+            let _io = lock(&self.0.pcm_io_lock);
+            self.0.pcm_pipe_fd.store(raw, Ordering::Release);
+        }
+        let _guard = FdGuard {
+            inner: &self.0,
+            _fd: fd,
+        };
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: raw,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+                if (pfd.revents & libc::POLLNVAL) != 0 {
+                    return;
+                }
+                continue;
+            }
+            let (n, seq_before_read) = {
+                let _io = lock(&self.0.pcm_io_lock);
+                let seq = self.0.pcm_drop_seq.load(Ordering::Acquire);
+                let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) {
+                        continue;
+                    }
+                    return;
+                }
+                (n, seq)
+            };
+            if n == 0 {
+                return;
+            }
+            #[cfg(test)]
+            {
+                let hook = lock(&self.0.after_pcm_read_hook).take();
+                if let Some(cb) = hook {
+                    cb();
+                }
+            }
+            self.on_pcm_with_seq(&buf[..n as usize], Some(seq_before_read));
+        }
+    }
+
+    #[cfg(test)]
     fn read_pcm(&self, out: &mut impl Read) {
         let mut buf = vec![0u8; 8192];
         loop {
@@ -1546,7 +1720,11 @@ impl Music {
     /// Discard buffered audio after a seek or when the sender ends playback.
     /// Both RAOP audio and direct HLS use the same fd 3 and MixBus stream.
     fn flush_stream(&self) {
+        let _io = lock(&self.0.pcm_io_lock);
         let mut st = lock(&self.0.state);
+        self.drain_pcm_pipe_locked(&_io);
+        st.pcm_drop_seq = st.pcm_drop_seq.wrapping_add(1);
+        self.0.pcm_drop_seq.store(st.pcm_drop_seq, Ordering::Release);
         if let Some(s) = st.stream.take() {
             s.abort();
             st.now.audio_latency_ms = 0;
@@ -1559,17 +1737,13 @@ impl Music {
     }
 
     fn set_mirroring(&self, on: bool) {
-        self.set_mirroring_inner(on, true);
-    }
-
-    fn set_mirroring_inner(&self, on: bool, resync_surviving_audio: bool) {
-        let mut st = lock(&self.0.state);
         if on {
+            let (_io, mut st) = self.lock_state_for_fence_check();
             if st.drop_fence_active {
                 if st.drop_fence_epoch != 0 && st.latest_uxplay_epoch <= st.drop_fence_epoch {
                     return;
                 }
-                st.drop_fence_active = false;
+                self.clear_drop_fence_locked(_io.as_ref(), &mut st);
             }
             if st.mirroring {
                 if st.latest_uxplay_epoch == 0 || st.mirror_uxplay_epoch == st.latest_uxplay_epoch {
@@ -1584,6 +1758,7 @@ impl Music {
             let ev = Some((st.now.source.clone(), video_socket(&self.0.dir)));
             (self.0.events)(MusicEvent::Mirror(ev, mirror_gen));
         } else {
+            let mut st = lock(&self.0.state);
             if !st.mirroring {
                 return;
             }
@@ -1591,8 +1766,7 @@ impl Music {
             st.mirroring = false;
             st.mirror_uxplay_epoch = 0;
             let mut emit_resynced_audio = None;
-            if resync_surviving_audio
-                && st.session
+            if st.session
                 && ended_mirror_epoch != 0
                 && ended_mirror_epoch == st.latest_uxplay_epoch
                 && st.session_uxplay_epoch < st.latest_uxplay_epoch
@@ -1614,16 +1788,51 @@ impl Music {
         }
     }
 
-    fn end_session(&self) {
+    /// Atomically tears down active mirror, audio stream (without emitting transient `Now`),
+    /// DACP credentials, session state, and stale pipe bytes under `pcm_io_lock -> state`.
+    fn end_session_all(&self, abort_stream: bool, reset_epochs: bool) {
+        let _io = lock(&self.0.pcm_io_lock);
         let mut st = lock(&self.0.state);
-        st.dacp = None;
-        st.session_uxplay_epoch = 0;
+        self.drain_pcm_pipe_locked(&_io);
         st.pcm_drop_seq = st.pcm_drop_seq.wrapping_add(1);
         self.0.pcm_drop_seq.store(st.pcm_drop_seq, Ordering::Release);
+        if st.mirroring {
+            st.mirroring = false;
+            st.mirror_uxplay_epoch = 0;
+            st.pending_video_seek = None;
+            if st.video_transport.take().is_some() {
+                (self.0.events)(MusicEvent::MirrorTransport(None));
+            }
+            log::info!(event = "airplay_mirror", on = false; "AirPlay: screen mirroring off");
+            (self.0.events)(MusicEvent::Mirror(None, 0));
+        }
+        if let Some(s) = st.stream.take() {
+            if abort_stream {
+                s.abort();
+                log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
+            } else {
+                s.finish();
+                log::info!(event = "airplay_audio", state = "stop"; "AirPlay: no audio");
+            }
+            st.now.audio_latency_ms = 0;
+            if SPECTRUM {
+                let (b, p) = st.spectrum.silence();
+                (self.0.events)(MusicEvent::Spectrum(b, p));
+            }
+        }
+        st.dacp = None;
+        st.session_uxplay_epoch = 0;
         if std::mem::take(&mut st.session) {
             st.session_gen = st.session_gen.wrapping_add(1).max(1);
             st.now = NowPlaying::default();
             (self.0.events)(MusicEvent::Gone);
+        }
+        if reset_epochs {
+            st.latest_uxplay_epoch = 0;
+            st.session_uxplay_epoch = 0;
+            st.mirror_uxplay_epoch = 0;
+            st.drop_fence_active = false;
+            st.drop_fence_epoch = 0;
         }
     }
 
@@ -1642,17 +1851,18 @@ impl Music {
                             Some((sess, pos, since))
                                 if sess == vt.session && pos == quantized_tenths =>
                             {
-                                since.elapsed() >= Duration::from_secs(12)
+                                (since.elapsed() >= Duration::from_secs(12))
+                                    .then_some((st.mirror_gen, vt.session))
                             }
                             _ => {
                                 last_hls_pos = Some((vt.session, quantized_tenths, Instant::now()));
-                                false
+                                None
                             }
                         }
                     }
                     _ => {
                         last_hls_pos = None;
-                        false
+                        None
                     }
                 };
                 (idle, stalled)
@@ -1660,13 +1870,14 @@ impl Music {
             if idle {
                 self.close_stream();
             }
-            if hls_stalled {
+            if let Some((mirror_gen, video_session)) = hls_stalled {
                 last_hls_pos = None;
-                log::warn!(
-                    event = "airplay_hls_stall";
-                    "AirPlay HLS playback stalled mid-stream for >12s; dropping session to recover"
-                );
-                self.drop_session();
+                if self.drop_stalled_mirror(mirror_gen, video_session) {
+                    log::warn!(
+                        event = "airplay_hls_stall";
+                        "AirPlay HLS playback stalled mid-stream for >12s; dropping session to recover"
+                    );
+                }
             }
         }
     }
@@ -1676,6 +1887,7 @@ impl Music {
         if let Some(dropped) = line.strip_prefix("@hc dropped ") {
             if is_drop_ack(dropped, transport_key) {
                 self.0.drop_ack.fetch_add(1, Ordering::Release);
+                self.drain_pcm_pipe_and_bump_seq_if_fenced();
             }
             return;
         }
@@ -1710,19 +1922,21 @@ impl Music {
                 log::info!(event = "airplay_dacp"; "AirPlay: the sender has a remote");
                 let resolve_id = id.clone();
                 let dacp_gen = {
-                    let mut st = lock(&self.0.state);
+                    let (_io, mut st) = self.lock_state_for_fence_check();
                     if st.drop_fence_active {
                         if st.drop_fence_epoch != 0 && st.latest_uxplay_epoch > st.drop_fence_epoch
                         {
-                            st.drop_fence_active = false;
+                            self.clear_drop_fence_locked(_io.as_ref(), &mut st);
                         } else {
                             return;
                         }
                     }
-                    let changed_sender = st
-                        .dacp
-                        .as_ref()
-                        .is_some_and(|d| d.id != id || d.active_remote != active_remote);
+                    let changed_sender = st.dacp.as_ref().is_some_and(|d| {
+                        d.id != id
+                            || d.active_remote != active_remote
+                            || (st.latest_uxplay_epoch != 0
+                                && d.uxplay_epoch != st.latest_uxplay_epoch)
+                    });
                     if !st.session || changed_sender {
                         st.session = true;
                         Self::advance_session_gen_locked(&mut st);
@@ -1731,6 +1945,7 @@ impl Music {
                         id,
                         active_remote,
                         addr: None,
+                        uxplay_epoch: st.latest_uxplay_epoch,
                     });
                     if changed_sender && st.now.is_audio_session() {
                         (self.0.events)(MusicEvent::Now(st.now.clone()));
@@ -1753,9 +1968,7 @@ impl Music {
             }
             Event::End => {
                 log::info!(event = "airplay_session", state = "end"; "AirPlay: session over");
-                self.set_mirroring_inner(false, false);
-                self.flush_stream();
-                self.end_session();
+                self.end_session_all(true, false);
             }
             Event::Mirror(on) => self.set_mirroring(on),
             Event::MirrorTransport(v) => {
@@ -1775,7 +1988,7 @@ impl Music {
             }
             Event::Flush | Event::Stop => self.flush_stream(),
             ev => {
-                let mut st = lock(&self.0.state);
+                let (_io, mut st) = self.lock_state_for_fence_check();
                 if st.drop_fence_active {
                     let allows_reopen = if st.drop_fence_epoch != 0 {
                         st.latest_uxplay_epoch > st.drop_fence_epoch
@@ -1793,7 +2006,7 @@ impl Music {
                     if !allows_reopen {
                         return;
                     }
-                    st.drop_fence_active = false;
+                    self.clear_drop_fence_locked(_io.as_ref(), &mut st);
                 }
                 let was_session = st.session;
                 let prev_source = st.now.source.clone();
@@ -1808,10 +2021,18 @@ impl Music {
                 let new_epoch = matches!(ev, Event::Client(_))
                     && st.latest_uxplay_epoch != 0
                     && st.session_uxplay_epoch != st.latest_uxplay_epoch;
-                if !was_session
-                    || (!prev_source.is_empty() && st.now.source != prev_source)
-                    || new_epoch
-                {
+                let source_changed = !prev_source.is_empty() && st.now.source != prev_source;
+                if !was_session || source_changed || new_epoch {
+                    if new_epoch
+                        || source_changed
+                        || (matches!(ev, Event::Client(_)) && !was_session)
+                    {
+                        if st.dacp.as_ref().is_some_and(|d| {
+                            d.uxplay_epoch != st.latest_uxplay_epoch || st.latest_uxplay_epoch == 0
+                        }) {
+                            st.dacp = None;
+                        }
+                    }
                     Self::advance_session_gen_locked(&mut st);
                     if let Some(MusicEvent::Now(ref mut n)) = out {
                         n.session_gen = st.session_gen;
@@ -3191,11 +3412,10 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let rd_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wr_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let mut rd_file = std::fs::File::from(rd_fd);
         let mut wr_file = std::fs::File::from(wr_fd);
 
         let music_r = music.clone();
-        let pcm_thread = std::thread::spawn(move || music_r.read_pcm(&mut rd_file));
+        let pcm_thread = std::thread::spawn(move || music_r.read_pcm_fd(rd_fd));
 
         // 2. Establish active session on epoch 2 (`@hc session` + `@hc client`), then play PCM.
         music.qa_push_line(&format!("@hc session {transport_key} 2"), &transport_key);
@@ -3209,7 +3429,7 @@ mod tests {
         wr_file.write_all(&[3u8; 64]).unwrap();
         play2_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("read_pcm must read chunk 3");
+            .expect("read_pcm_fd must read chunk 3");
         // Set next read hook BEFORE releasing chunk 3 so we pause on chunk 4 while chunk 3 completes.
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -3221,17 +3441,20 @@ mod tests {
         wr_file.write_all(&[4u8; 64]).unwrap();
         entered_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("read_pcm must pause on in-flight pre-Stop chunk 4");
+            .expect("read_pcm_fd must pause on in-flight pre-Stop chunk 4");
         assert!(music.playing());
         let gen2 = music.session_gen();
         let seq_before_stop = music.qa_pcm_drop_seq();
 
-        // 3. While chunk 4 is paused in `read_pcm` after reading with `seq_before_read == 0`,
-        //    drop `gen2`, deliver replacement `@hc session 3` + `@hc client Phone 3`
-        //    (clearing `drop_fence_active` under the new `gen3`), then let chunk 4 proceed!
+        // 3. While chunk 4 is paused in `read_pcm_fd` (and with UNREAD stale bytes queued in fd 3
+        //    both before Stop and while fenced), drop `gen2`, deliver `@hc session 3` + `@hc client
+        //    Phone 3`, release chunk 4, and verify BOTH the in-flight chunk AND the queued unread
+        //    bytes in fd 3 are dropped/drained without reopening playback, before chunk 5 plays `gen3`.
+        wr_file.write_all(&[6u8; 64]).unwrap();
         assert!(music.drop_session_for_gen(gen2));
         assert!(!music.session() && !music.playing());
         assert_ne!(music.qa_pcm_drop_seq(), seq_before_stop);
+        wr_file.write_all(&[7u8; 64]).unwrap();
         music.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
         music.qa_push_line("@hc client Phone 3", &transport_key);
         let gen3 = music.session_gen();
@@ -3245,21 +3468,193 @@ mod tests {
             let _ = post5_rel_rx.recv();
         });
         release_tx.send(()).unwrap();
+        assert!(
+            post5_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "unread stale bytes queued in fd 3 before replacement must be drained, not read"
+        );
+        assert!(
+            !music.playing(),
+            "stale pre-Stop in-flight PCM chunk and unread pipe bytes must not set playing=true"
+        );
+
         wr_file.write_all(&[5u8; 64]).unwrap();
         post5_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("read_pcm must finish chunk 4 before reading post-Stop chunk 5");
-        assert!(
-            !music.playing(),
-            "stale pre-Stop in-flight PCM chunk read before drop must be dropped by pcm_drop_seq"
-        );
-
+            .expect("read_pcm_fd must read fresh post-Stop chunk 5");
+        let (end_entered_tx, end_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (end_rel_tx, end_rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        music.set_after_pcm_read_hook(move || {
+            let _ = end_entered_tx.send(());
+            let _ = end_rel_rx.recv();
+        });
         post5_rel_tx.send(()).unwrap();
+        wr_file.write_all(&[8u8; 64]).unwrap();
+        end_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read_pcm_fd must pause on chunk 8 before @hc end");
+        assert!(music.playing());
+
+        // 4. While chunk 8 is in-flight right before `on_pcm_with_seq`, deliver `@hc end`:
+        //    `end_session_all` must atomically close the stream, emit Gone (never trailing Now),
+        //    and prevent chunk 8 from reopening the stream when released.
+        wr_file.write_all(&[9u8; 64]).unwrap();
+        events.lock().unwrap().clear();
+        music.qa_push_line("@hc end", &transport_key);
+        let (after_end_tx, after_end_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        music.set_after_pcm_read_hook(move || {
+            let _ = after_end_tx.send(());
+        });
+        end_rel_tx.send(()).unwrap();
+        // Unread [9u8; 64] was drained on `@hc end`, so wait briefly for chunk 8 to complete
+        // and verify `after_end_rx` is not even triggered by drained bytes.
+        assert!(after_end_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        assert!(!music.session() && !music.playing());
+        assert!(
+            lock(&music.0.state).stream.is_none(),
+            "in-flight PCM during @hc end must never leave an orphaned open stream"
+        );
+        let end_evs = events.lock().unwrap();
+        assert!(end_evs.iter().any(|ev| matches!(ev, MusicEvent::Gone)));
+        assert!(
+            !end_evs.iter().any(|ev| matches!(ev, MusicEvent::Now(_))),
+            "@hc end must never emit a transient Now after/during end_session_all: {end_evs:?}"
+        );
+        drop(end_evs);
+
         drop(wr_file);
         pcm_thread.join().unwrap();
+    }
+
+    #[test]
+    fn child_exit_and_end_session_all_emit_no_transient_now_and_reset_epochs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_c = Arc::clone(&events);
+        let player = Player::headless(48_000);
+        let (music, transport_key) =
+            Music::new_headless_qa("Quack", dir.path(), player, move |ev| {
+                events_c.lock().unwrap().push(ev);
+            })
+            .unwrap();
+
+        music.qa_push_line(&format!("@hc session {transport_key} 7"), &transport_key);
+        music.qa_push_line("@hc client Phone 1", &transport_key);
+        music.qa_push_pcm(&[1u8; 64]);
+        music.qa_push_line(&format!("@hc session {transport_key} 8"), &transport_key);
+        music.qa_push_line("@hc mirror start", &transport_key);
+        assert!(music.is_mirroring() && music.session() && music.playing());
+
+        events.lock().unwrap().clear();
+        music.end_session_all(false, true);
+        assert!(!music.is_mirroring() && !music.session() && !music.playing());
+        let st = lock(&music.0.state);
+        assert!(st.stream.is_none());
+        assert_eq!(st.latest_uxplay_epoch, 0);
+        assert_eq!(st.session_uxplay_epoch, 0);
+        assert_eq!(st.mirror_uxplay_epoch, 0);
+        assert!(!st.drop_fence_active);
+        drop(st);
+
+        let evs = events.lock().unwrap();
         assert!(
-            music.playing(),
-            "fresh post-Stop PCM chunk for replacement gen3 must open stream and play"
+            evs.iter().any(|ev| matches!(ev, MusicEvent::Mirror(None, 0)))
+                && evs.iter().any(|ev| matches!(ev, MusicEvent::Gone)),
+            "child exit must emit Mirror(None, 0) and Gone: {evs:?}"
         );
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, MusicEvent::Now(_))),
+            "child exit with active audio + mirror must never emit transient MusicEvent::Now: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn replacement_client_clears_prior_dacp_credentials_without_dacp_event() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let player = Player::headless(48_000);
+        let (music, transport_key) =
+            Music::new_headless_qa("Quack", dir.path(), player, |_| ()).unwrap();
+
+        music.qa_push_line(&format!("@hc session {transport_key} 1"), &transport_key);
+        music.qa_push_line("@hc client Phone 1", &transport_key);
+        music.qa_push_line("@hc dacp 1111 ar1", &transport_key);
+        let gen1 = music.session_gen();
+        assert!(lock(&music.0.state).dacp.is_some());
+
+        // Replacement client connects on epoch 2 BEFORE its own `@hc dacp` arrives:
+        // stale Phone 1 DACP credentials MUST be cleared immediately.
+        music.qa_push_line(&format!("@hc session {transport_key} 2"), &transport_key);
+        music.qa_push_line("@hc client Phone 2", &transport_key);
+        let gen2 = music.session_gen();
+        assert!(gen2 > gen1);
+        assert!(
+            lock(&music.0.state).dacp.is_none(),
+            "new sender must never inherit previous phone's DACP credentials"
+        );
+        assert_eq!(
+            music.send_remote_for_gen(gen2, Remote::Pause),
+            Err("no remote from this sender".to_string())
+        );
+
+        // Order check: `@hc dacp` arriving BEFORE `@hc client` on epoch 3 must NOT be wiped.
+        music.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
+        music.qa_push_line("@hc dacp 3333 ar3", &transport_key);
+        music.qa_push_line("@hc client Phone 3", &transport_key);
+        let st = lock(&music.0.state);
+        assert_eq!(st.dacp.as_ref().map(|d| d.id.as_str()), Some("3333"));
+    }
+
+    #[test]
+    fn drop_stalled_mirror_is_fenced_by_mirror_gen_and_video_session() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let player = Player::headless(48_000);
+        let (music, transport_key) =
+            Music::new_headless_qa("Quack", dir.path(), player, |_| ()).unwrap();
+
+        let mut cat = Command::new("sh")
+            .arg("-c")
+            .arg("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let mut cat_stdout = cat.stdout.take().unwrap();
+        music.attach_test_child(cat, transport_key.clone());
+
+        music.qa_push_line(&format!("@hc session {transport_key} 7"), &transport_key);
+        music.qa_push_line("@hc mirror start", &transport_key);
+        music.qa_push_line(
+            &format!("@hc video-state {transport_key} 101 12.000 120.000 0.000 120.000 1"),
+            &transport_key,
+        );
+        let mirror_gen1 = lock(&music.0.state).mirror_gen;
+        assert!(!music.drop_stalled_mirror(mirror_gen1, 999));
+        assert!(music.is_mirroring());
+
+        // Replacement Mirror 2 arrives on epoch 8 with session 202 before stall worker fires:
+        // stale `(mirror_gen1, 101)` must be rejected without touching Mirror 2.
+        music.qa_push_line(&format!("@hc session {transport_key} 8"), &transport_key);
+        music.qa_push_line("@hc mirror start", &transport_key);
+        music.qa_push_line(
+            &format!("@hc video-state {transport_key} 202 1.000 60.000 0.000 60.000 1"),
+            &transport_key,
+        );
+        let mirror_gen2 = lock(&music.0.state).mirror_gen;
+        assert!(mirror_gen2 > mirror_gen1);
+        assert!(!music.drop_stalled_mirror(mirror_gen1, 101));
+        assert!(music.is_mirroring());
+
+        // Matching stalled `(mirror_gen2, 202)` drops cleanly with versioned epoch 8.
+        assert!(music.drop_stalled_mirror(mirror_gen2, 202));
+        assert!(!music.is_mirroring());
+        if let Some(mut c) = lock(&music.0.child).take() {
+            drop(c.stdin.take());
+            let _ = c.wait();
+        }
+        let mut written = String::new();
+        cat_stdout.read_to_string(&mut written).unwrap();
+        assert_eq!(written, format!("drop {transport_key} 8\n"));
     }
 }
