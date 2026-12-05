@@ -188,11 +188,13 @@ cmd = sys.argv[2:]
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 proc = None
 cancelled = 0
+forwarded = False
 
 def _forward(signum, _frame):
-    global cancelled
+    global cancelled, forwarded
     cancelled = signum
     if proc is not None and proc.poll() is None:
+        forwarded = True
         try:
             os.killpg(proc.pid, signum)
         except ProcessLookupError:
@@ -218,7 +220,8 @@ try:
         )
     finally:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
-    if cancelled and proc.poll() is None:
+    if cancelled and not forwarded and proc.poll() is None:
+        forwarded = True
         try:
             os.killpg(proc.pid, cancelled)
         except ProcessLookupError:

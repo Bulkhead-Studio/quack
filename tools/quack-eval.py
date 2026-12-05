@@ -1528,23 +1528,34 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
     c1_artifacts = [str(p) for p in (c1_scores_path, turns_path) if p.is_file()]
     try:
         c1_payload = (
-            c1_scores_path.read_text(encoding="utf-8")
-            if c1_scores_path.is_file()
-            else c1_res.stdout
+            c1_res.stdout
+            if (c1_res.stdout or "").strip()
+            else (
+                c1_scores_path.read_text(encoding="utf-8")
+                if c1_scores_path.is_file()
+                else ""
+            )
         )
         c1_scorecard = json.loads(c1_payload)
-        c1_passed = int(c1_scorecard.get("passed", 0))
-        c1_skipped = int(c1_scorecard.get("skipped", 0))
-        c1_failed = int(c1_scorecard.get("failed", 0))
         c1_subchecks = c1_scorecard.get("gates", [])
-        c1_subcheck_skipped = any(
-            isinstance(sc, dict) and sc.get("status") == "skip" for sc in c1_subchecks
+        c1_subcheck_passed = sum(
+            1 for sc in c1_subchecks if isinstance(sc, dict) and sc.get("status") == "pass"
         )
+        c1_subcheck_skipped = sum(
+            1 for sc in c1_subchecks if isinstance(sc, dict) and sc.get("status") == "skip"
+        )
+        c1_subcheck_failed = sum(
+            1 for sc in c1_subchecks if isinstance(sc, dict) and sc.get("status") == "fail"
+        )
+        c1_passed = int(c1_scorecard["passed"]) if "passed" in c1_scorecard else c1_subcheck_passed
+        c1_skipped = int(c1_scorecard["skipped"]) if "skipped" in c1_scorecard else c1_subcheck_skipped
+        c1_failed = int(c1_scorecard["failed"]) if "failed" in c1_scorecard else c1_subcheck_failed
         c1_ok = (
             c1_res.returncode == 0
             and c1_failed == 0
+            and c1_subcheck_failed == 0
             and c1_skipped == 0
-            and not c1_subcheck_skipped
+            and c1_subcheck_skipped == 0
             and c1_passed > 0
             and c1_scores_path.is_file()
         )

@@ -644,14 +644,22 @@ def compute_voice_consistency(
     *, allow_container: bool = False,
 ) -> dict[str, Any]:
     """Compute cross-turn assistant voice consistency via CAM++ (or explicit spectral fallback)."""
-    existing: list[Path] = []
+    existing: list[tuple[Path, int, array]] = []
     failed_extractions: list[str] = []
     for p in turn_wavs:
         key = f"{p.parent.parent.name}/{p.name}"
-        if p.is_file() and p.stat().st_size > 44:
-            existing.append(p)
-        else:
+        if not p.is_file() or p.stat().st_size <= 44:
             failed_extractions.append(key)
+            continue
+        try:
+            sr_p, _, mono_p = read_wav_pcm16(p)
+        except Exception:
+            failed_extractions.append(key)
+            continue
+        if len(mono_p) == 0:
+            failed_extractions.append(key)
+            continue
+        existing.append((p, sr_p, mono_p))
     speaker_bin = locate_quack_speaker_binary()
 
     embeddings: list[tuple[str, list[float]]] = []
@@ -672,8 +680,7 @@ def compute_voice_consistency(
 
     eligible_count = len(failed_extractions)
     if tier == "campplus_192d":
-        for p in existing:
-            sr_p, _, mono_p = read_wav_pcm16(p)
+        for p, sr_p, mono_p in existing:
             if len(mono_p) < int(0.4 * max(1, sr_p)):
                 continue
             if not any(s != 0 for s in mono_p):
@@ -691,16 +698,18 @@ def compute_voice_consistency(
             embeddings = []
 
     if tier == "spectral_fallback":
-        for p in existing:
+        for p, _, _ in existing:
             emb = _extract_spectral_mfcc_embedding(p)
             if emb is not None:
                 embeddings.append((f"{p.parent.parent.name}/{p.name}", emb))
+
+    total_eligible = eligible_count if tier == "campplus_192d" else len(existing) + len(failed_extractions)
 
     if len(embeddings) < 2:
         return {
             "tier": tier,
             "turn_count": len(embeddings),
-            "eligible_turn_count": eligible_count if tier == "campplus_192d" else len(existing) + len(failed_extractions),
+            "eligible_turn_count": total_eligible,
             "failed_extractions": failed_extractions,
             "pair_count": 0,
             "min_cosine": None,
@@ -709,7 +718,7 @@ def compute_voice_consistency(
             "passed": not failed_extractions,
             "skipped": not failed_extractions,
             "reason": (
-                f"CAM++ extraction failed on {len(failed_extractions)}/{eligible_count} eligible clip(s)"
+                f"{'CAM++' if tier == 'campplus_192d' else tier} extraction failed on {len(failed_extractions)}/{total_eligible} eligible clip(s)"
                 if failed_extractions
                 else "fewer than 2 voiced assistant turns"
             ),
@@ -729,7 +738,7 @@ def compute_voice_consistency(
     out_cons: dict[str, Any] = {
         "tier": tier,
         "turn_count": len(embeddings),
-        "eligible_turn_count": eligible_count if tier == "campplus_192d" else len(embeddings),
+        "eligible_turn_count": total_eligible,
         "failed_extractions": failed_extractions,
         "pair_count": len(pairs),
         "min_cosine": round(min_cos, 4),
@@ -740,7 +749,10 @@ def compute_voice_consistency(
         "worst_pair": min(pairs, key=lambda x: x["cosine"]),
     }
     if failed_extractions:
-        out_cons["reason"] = f"CAM++ extraction failed on {len(failed_extractions)}/{eligible_count} eligible clip(s)"
+        out_cons["reason"] = (
+            f"{'CAM++' if tier == 'campplus_192d' else tier} extraction failed on "
+            f"{len(failed_extractions)}/{total_eligible} eligible clip(s)"
+        )
     return out_cons
 
 
@@ -3747,6 +3759,16 @@ def run_self_test() -> dict[str, Any]:
             quiet_voice,
             _synthesize_tone_pcm16(1.2, [(220.0, 0.003)], noise_amp=0.0, seed=13),
         )
+        zero_meta_wav = tmp / "zero_meta.wav"
+        fmt_payload = struct.pack("<HHIIHH", 1, 1, SAMPLE_RATE_16K, SAMPLE_RATE_16K * 2, 2, 16)
+        list_payload = b"INFO" + b"INAM" + struct.pack("<I", 12) + b"empty-meta\x00\x00"
+        riff_body = (
+            b"WAVE"
+            + b"fmt " + struct.pack("<I", len(fmt_payload)) + fmt_payload
+            + b"LIST" + struct.pack("<I", len(list_payload)) + list_payload
+            + b"data" + struct.pack("<I", 0)
+        )
+        zero_meta_wav.write_bytes(b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body)
         from unittest.mock import patch
         vec_match = [1.0, 0.0, 0.0]
         called_paths: list[Path] = []
@@ -3759,16 +3781,29 @@ def run_self_test() -> dict[str, Any]:
         }):
             cons_partial_fail = compute_voice_consistency([same_a, same_b, diff_voice])
             cons_missing_fail = compute_voice_consistency([same_a, same_b, tmp / "missing.wav"])
+            cons_zero_meta_fail = compute_voice_consistency([same_a, same_b, zero_meta_wav])
             cons_quiet_ok = compute_voice_consistency([same_a, same_b, quiet_voice])
+        with patch.dict(globals(), {"locate_quack_speaker_binary": lambda: None}):
+            cons_spec_missing = compute_voice_consistency([same_a, same_b, tmp / "missing.wav"])
         cons_ok = (
             cons_same["passed"] is True
             and cons_diff["passed"] is False
             and cons_same["tier"] in ("campplus_192d", "spectral_fallback")
             and cons_partial_fail["tier"] == "campplus_192d"
             and len(cons_partial_fail.get("failed_extractions") or []) == 1
+            and cons_partial_fail["eligible_turn_count"] == 3
             and cons_partial_fail["passed"] is False
             and cons_missing_fail["passed"] is False
             and len(cons_missing_fail.get("failed_extractions") or []) == 1
+            and cons_missing_fail["eligible_turn_count"] == 3
+            and zero_meta_wav.stat().st_size > 44
+            and cons_zero_meta_fail["passed"] is False
+            and len(cons_zero_meta_fail.get("failed_extractions") or []) == 1
+            and cons_zero_meta_fail["eligible_turn_count"] == 3
+            and cons_spec_missing["tier"] == "spectral_fallback"
+            and cons_spec_missing["passed"] is False
+            and len(cons_spec_missing.get("failed_extractions") or []) == 1
+            and cons_spec_missing["eligible_turn_count"] == 3
             and cons_quiet_ok["passed"] is True
             and quiet_voice in called_paths
         )
