@@ -102,7 +102,7 @@ else
     [ -n "$ROOTFS" ] || { usage >&2; die "--rootfs is required unless --dry-run is set" 2; }
     mkdir -p "$ROOTFS"
 fi
-ROOTFS="$(cd -- "$ROOTFS" && pwd)"
+ROOTFS="$(CDPATH='' cd -- "$ROOTFS" && pwd)"
 
 # shellcheck source=/dev/null
 source "$BOARD_DIR/board.env"

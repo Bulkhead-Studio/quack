@@ -1521,6 +1521,7 @@ def check_static_shell_and_privilege_guards(tmp: Path) -> str:
     rb_rel = subprocess.run(
         ["bash", str(build_script), "--board", "qemu-virt", "--rootfs", rel_name, "--skip-splash"],
         cwd=str(tmp),
+        env=dict(os.environ, CDPATH=f".:{tmp}"),
         capture_output=True,
         text=True,
         check=False,
@@ -2339,9 +2340,25 @@ def check_migration_0010_root_guard(tmp: Path) -> str:
         # Running as root: first verify QUACK_TARGET_ROOT is safely ignored (only outside live systemd host),
         # then replay non-root staged execution via `su`/`runuser` if available.
         if not Path("/run/systemd/system").is_dir():
+            fakebin = tmp / "mig0010-fakebin"
+            fakebin.mkdir(parents=True, exist_ok=True)
+            rm_log = tmp / "mig0010-rm.log"
+            for tool_name in ("rm", "systemctl"):
+                shim = fakebin / tool_name
+                shim.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'printf "%s\\n" "$*" >> "{rm_log}"\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
             r_root_env = subprocess.run(
                 ["bash", str(mig_0010)],
-                env=dict(os.environ, QUACK_TARGET_ROOT=str(staged_root)),
+                env=dict(
+                    os.environ,
+                    QUACK_TARGET_ROOT=str(staged_root),
+                    PATH=f"{fakebin}:{os.environ.get('PATH', '')}",
+                ),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -2350,6 +2367,9 @@ def check_migration_0010_root_guard(tmp: Path) -> str:
                 raise AssertionError(f"0010 root replay failed: {r_root_env.stderr}")
             if not staged_link.exists():
                 raise AssertionError("0010 honored QUACK_TARGET_ROOT while running as EUID 0")
+            logged = rm_log.read_text(encoding="utf-8") if rm_log.is_file() else ""
+            if "/etc/systemd/system/multi-user.target.wants/quack-splash-sync.path" not in logged or str(staged_root) in logged:
+                raise AssertionError(f"0010 root replay did not target live /etc cleanly: {logged!r}")
         su_bin = shutil.which("runuser") or shutil.which("su")
         if su_bin:
             os.chmod(tmp, 0o755)
@@ -2404,7 +2424,7 @@ def check_migration_0010_root_guard(tmp: Path) -> str:
     # 4. Verify build-quackos.sh canonicalizes relative paths cleanly before calling 0010.
     build_sh = REPO_ROOT / "os" / "build-quackos.sh"
     build_src = build_sh.read_text(encoding="utf-8")
-    if 'ROOTFS="$(cd -- "$ROOTFS" && pwd)"' not in build_src:
+    if 'ROOTFS="$(CDPATH=\'\' cd -- "$ROOTFS" && pwd)"' not in build_src:
         raise AssertionError("os/build-quackos.sh must canonicalize relative --rootfs before calling migration 0010")
 
     return "0010 explicit build rootfs, relative --rootfs canonicalization, staged replay, and exit-2 $1 guards verified"

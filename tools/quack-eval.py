@@ -1717,7 +1717,7 @@ def main() -> int:
             f"Total ({total_ms:.1f}ms): {passed} passed, {skipped} skipped, {failed} failed"
         )
 
-    return 0 if failed == 0 else 1
+    return 0 if failed == 0 and not (skipped > 0 and (passed == 0 or args.scope == "voice-live")) else 1
 
 
 if __name__ == "__main__":

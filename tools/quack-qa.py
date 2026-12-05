@@ -477,6 +477,18 @@ def _speaker_helper_env(
     return env
 
 
+def _speaker_bin_requires_container(speaker_bin: Path) -> bool:
+    try:
+        with speaker_bin.open("rb") as binary:
+            header = binary.read(20)
+        if header.startswith(b"\x7fELF"):
+            arm64 = int.from_bytes(header[18:20], "little") == 183
+            return sys.platform != "linux" or (arm64 and os.uname().machine != "aarch64")
+    except OSError:
+        return False
+    return False
+
+
 def _extract_campplus_embedding(speaker_bin: Path | None, wav_path: Path, allow_container: bool = False) -> list[float] | None:
     sr, _, mono = read_wav_pcm16(wav_path)
     if sr != SAMPLE_RATE_16K:
@@ -491,13 +503,7 @@ def _extract_campplus_embedding(speaker_bin: Path | None, wav_path: Path, allow_
         mono = array("h", mono[:max_samples])
     raw = _ensure_little_endian(mono)
     try:
-        container_binary = speaker_bin is None
-        if speaker_bin is not None:
-            with speaker_bin.open("rb") as binary:
-                header = binary.read(20)
-            if header.startswith(b"\x7fELF"):
-                arm64 = int.from_bytes(header[18:20], "little") == 183
-                container_binary = sys.platform != "linux" or (arm64 and os.uname().machine != "aarch64")
+        container_binary = speaker_bin is None or _speaker_bin_requires_container(speaker_bin)
         if container_binary:
             if not allow_container:
                 return None
@@ -652,17 +658,30 @@ def compute_voice_consistency(
             bundled = probe.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             pass
-    tier = "campplus_192d" if speaker_bin or bundled else "spectral_fallback"
+    runnable_speaker = speaker_bin is not None and (
+        allow_container or not _speaker_bin_requires_container(speaker_bin)
+    )
+    tier = "campplus_192d" if runnable_speaker or bundled else "spectral_fallback"
 
+    eligible_count = 0
+    failed_extractions: list[str] = []
     if tier == "campplus_192d":
         for p in existing:
             sr_p, _, mono_p = read_wav_pcm16(p)
             if len(mono_p) < int(0.4 * max(1, sr_p)):
                 continue
+            rms_p = math.sqrt(sum(s * s for s in mono_p) / max(1, len(mono_p)))
+            rms_dbfs_p = 20.0 * math.log10(rms_p / 32768.0) if rms_p > 0 else -120.0
+            if rms_dbfs_p <= -45.0:
+                continue
+            eligible_count += 1
+            key = f"{p.parent.parent.name}/{p.name}"
             emb = _extract_campplus_embedding(speaker_bin, p, allow_container)
             if emb is not None:
-                embeddings.append((f"{p.parent.parent.name}/{p.name}", emb))
-        if len(embeddings) < 2:
+                embeddings.append((key, emb))
+            else:
+                failed_extractions.append(key)
+        if len(embeddings) < 2 and not failed_extractions:
             # Only fall back if fewer than 2 non-trivial clips yielded CAM++ embeddings.
             tier = "spectral_fallback"
             embeddings = []
@@ -677,13 +696,19 @@ def compute_voice_consistency(
         return {
             "tier": tier,
             "turn_count": len(embeddings),
+            "eligible_turn_count": eligible_count if tier == "campplus_192d" else len(existing),
+            "failed_extractions": failed_extractions,
             "pair_count": 0,
             "min_cosine": None,
             "mean_cosine": None,
             "threshold": min_cosine_threshold,
-            "passed": True,
-            "skipped": True,
-            "reason": "fewer than 2 voiced assistant turns",
+            "passed": not failed_extractions,
+            "skipped": not failed_extractions,
+            "reason": (
+                f"CAM++ extraction failed on {len(failed_extractions)}/{eligible_count} eligible clip(s)"
+                if failed_extractions
+                else "fewer than 2 voiced assistant turns"
+            ),
         }
 
     pairs: list[dict[str, Any]] = []
@@ -696,17 +721,23 @@ def compute_voice_consistency(
 
     min_cos = min(sims)
     mean_cos = statistics.fmean(sims)
-    return {
+    passed = (min_cos >= min_cosine_threshold) and (not failed_extractions)
+    out_cons: dict[str, Any] = {
         "tier": tier,
         "turn_count": len(embeddings),
+        "eligible_turn_count": eligible_count if tier == "campplus_192d" else len(embeddings),
+        "failed_extractions": failed_extractions,
         "pair_count": len(pairs),
         "min_cosine": round(min_cos, 4),
         "mean_cosine": round(mean_cos, 4),
         "threshold": min_cosine_threshold,
-        "passed": min_cos >= min_cosine_threshold,
+        "passed": passed,
         "skipped": False,
         "worst_pair": min(pairs, key=lambda x: x["cosine"]),
     }
+    if failed_extractions:
+        out_cons["reason"] = f"CAM++ extraction failed on {len(failed_extractions)}/{eligible_count} eligible clip(s)"
+    return out_cons
 
 
 # ---------------------------------------------------------------------------
@@ -1261,7 +1292,13 @@ def evaluate_tier1_story_gates(
             reasons.append("audio_tap WAV missing or empty")
         elif float(duplex_signals.get("duration_ms") or 0.0) <= 0.0:
             reasons.append(f"audio_tap duration_ms={duplex_signals.get('duration_ms')} <= 0")
-    if (require_media_capture or "mp4_created" in duplex_signals) and int(duplex_signals.get("frames_captured") or 0) > 0:
+    frames_captured = int(duplex_signals.get("frames_captured") or 0)
+    if require_media_capture:
+        if frames_captured <= 0:
+            reasons.append("no video frames captured (frames_captured=0)")
+        elif duplex_signals.get("mp4_created") is not True:
+            reasons.append("session.mp4 was not created from captured frames")
+    elif "mp4_created" in duplex_signals and frames_captured > 0:
         if duplex_signals.get("mp4_created") is not True:
             reasons.append("session.mp4 was not created from captured frames")
 
@@ -1770,6 +1807,21 @@ def _evaluate_live_story_result(
     return len(errors) == 0, errors
 
 
+def _prepare_clean_silent_capture(client: McpClient, out_dir: Path, frames_dir: Path) -> None:
+    """Purge stale media capture files and enforce an active 0 dB silent qa.lease."""
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for old_frame in frames_dir.glob("frame_*.png"):
+        old_frame.unlink(missing_ok=True)
+    for stale_name in ("frames_manifest.json", "manifest.json"):
+        (frames_dir / stale_name).unlink(missing_ok=True)
+    for stale_root in ("frames_manifest.json", "session.mp4", "session_duplex.wav", "audio_tap.wav"):
+        (out_dir / stale_root).unlink(missing_ok=True)
+
+    lease_res = client.call("qa.lease", action="acquire", audible=False, ttl_secs=300)
+    if not isinstance(lease_res, dict) or lease_res.get("silent_0db") is not True:
+        raise RuntimeError(f"0 dB silent qa.lease was not active after acquire: {lease_res}")
+
+
 def execute_story(
     client: McpClient,
     story: dict[str, Any],
@@ -1830,7 +1882,7 @@ def execute_story(
     has_audit_layout = "qa.audit_layout" in tools
     has_speak_audio = "qa.speak_audio" in tools
 
-    client.call("qa.lease", action="acquire", audible=False, ttl_secs=300)
+    _prepare_clean_silent_capture(client, out_dir, frames_dir)
     try:
         if has_record_av:
             client.call("qa.record_av", action="start", fps=10, max_frames=200)
@@ -2616,7 +2668,7 @@ def evaluate_voice_v2_gates(
         ("v2-zero-false-wakes", "false_wake_count"),
     ]:
         value = metrics.get(field)
-        measured = gid != "v2-zero-false-wakes" or metrics.get("wake_tested") is True
+        measured = gid != "v2-zero-false-wakes" or metrics.get("neg_wake_tested") is True
         check(gid, type(value) is int and value == 0 and measured, f"{field}={value}, measured={measured}")
     for gid, field, low, high in [
         ("v2-tool-accuracy", "tool_accuracy_rate", V2_MIN_TOOL_ACCURACY, 1),
@@ -2628,7 +2680,8 @@ def evaluate_voice_v2_gates(
         check(gid, measured and type(value) in (int, float) and low <= value <= high,
               f"{field}={value}, required [{low}, {high}], measured={measured}")
     check("v2-voice-consistency", consistency.get("passed") is True and consistency.get("skipped") is False
-          and consistency.get("tier") == "campplus_192d", str(consistency))
+          and consistency.get("tier") == "campplus_192d" and not consistency.get("failed_extractions"),
+          str(consistency))
     return gates, all(g.status == "pass" for g in gates)
 
 
@@ -3075,8 +3128,9 @@ def run_explore_cmd(args: argparse.Namespace) -> int:
     defects: list[dict[str, Any]] = []
     visited: list[dict[str, Any]] = []
     steps_used = 0
+    frames_dir = out_dir / "frames"
 
-    client.call("qa.lease", action="acquire", audible=False, ttl_secs=300)
+    _prepare_clean_silent_capture(client, out_dir, frames_dir)
     try:
         has_rec_av = "qa.record_av" in tools
         has_audit = "qa.audit_layout" in tools
@@ -3156,8 +3210,6 @@ def run_explore_cmd(args: argparse.Namespace) -> int:
             except Exception as exc:
                 defects.append({"orientation": "transition", "locale": "en", "page": "music+voice", "error": str(exc)})
 
-        frames_dir = out_dir / "frames"
-        frames_dir.mkdir(parents=True, exist_ok=True)
         tap_wav = out_dir / "audio_tap.wav"
         if has_rec_av:
             rec_meta = client.call("qa.record_av", action="stop", save_dir=_mcp_path(out_dir))
@@ -3573,6 +3625,11 @@ def run_self_test() -> dict[str, Any]:
             {"silent_lease_active": True, "wav_exists": True, "duration_ms": 0.0, "mp4_created": False, "frames_captured": 5},
             require_media_capture=True,
         )
+        zero_frames_ok, _ = evaluate_tier1_story_gates(
+            [{"summary": {"blockers": 0, "majors": 0}}], [],
+            {"silent_lease_active": True, "wav_exists": True, "duration_ms": 500.0, "frames_captured": 0, "mp4_created": False},
+            require_media_capture=True,
+        )
         clean_live = {"status": "pass", "hw_nonzero_samples": 0, "sessions": [{"id": "s1"}], "failures": []}
         live_ok, live_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=False)
         live_neg_ok, live_neg_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=True)
@@ -3601,6 +3658,7 @@ def run_self_test() -> dict[str, Any]:
             and not empty_summary_ok
             and not failed_audit_ok
             and not zero_wav_ok
+            and not zero_frames_ok
             and ok_clean
             and (not ok_bad_layout)
             and (not ok_negctrl)
@@ -3646,10 +3704,20 @@ def run_self_test() -> dict[str, Any]:
         )
         cons_same = compute_voice_consistency([same_a, same_b])
         cons_diff = compute_voice_consistency([same_a, diff_voice])
+        from unittest.mock import patch
+        vec_match = [1.0, 0.0, 0.0]
+        with patch.dict(globals(), {
+            "locate_quack_speaker_binary": lambda: Path("/usr/bin/true"),
+            "_extract_campplus_embedding": lambda _b, path, _ac: None if path == diff_voice else vec_match,
+        }):
+            cons_partial_fail = compute_voice_consistency([same_a, same_b, diff_voice])
         cons_ok = (
             cons_same["passed"] is True
             and cons_diff["passed"] is False
             and cons_same["tier"] in ("campplus_192d", "spectral_fallback")
+            and cons_partial_fail["tier"] == "campplus_192d"
+            and len(cons_partial_fail.get("failed_extractions") or []) == 1
+            and cons_partial_fail["passed"] is False
         )
         gates.append(
             GateResult(
@@ -3679,6 +3747,7 @@ def run_self_test() -> dict[str, Any]:
             "premature_turn_complete_count": 0,
             "ttfa_p95_ms": 1150.0,
             "wake_tested": True,
+            "neg_wake_tested": True,
             "wake_recall": 0.98,
             "false_wake_count": 0,
         }
@@ -3688,6 +3757,7 @@ def run_self_test() -> dict[str, Any]:
             {"status": "blocked"},
             {"hw_nonzero_samples": 1},
             {"wake_tested": False},
+            {"neg_wake_tested": False},
             {"hw_nonzero_samples": None},
             {"tool_accuracy_rate": 0.50},
             {"wedged_resume_count": 1},
@@ -3708,7 +3778,11 @@ def run_self_test() -> dict[str, Any]:
         _, fallback_ok = evaluate_voice_v2_gates(
             base_ok_metrics, {"passed": True, "skipped": False, "tier": "spectral_fallback"}
         )
-        v2_ok = v2_clean_ok and neg_all_failed and (not cons_fail_ok) and (not fallback_ok)
+        _, partial_fail_gate_ok = evaluate_voice_v2_gates(
+            base_ok_metrics,
+            {"passed": True, "skipped": False, "tier": "campplus_192d", "failed_extractions": ["s1/turn_03.wav"]},
+        )
+        v2_ok = v2_clean_ok and neg_all_failed and (not cons_fail_ok) and (not fallback_ok) and (not partial_fail_gate_ok)
         gates.append(
             GateResult(
                 id="selftest-voice-v2-gates",

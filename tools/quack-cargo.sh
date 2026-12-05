@@ -187,18 +187,25 @@ lock_path = sys.argv[1]
 cmd = sys.argv[2:]
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 proc = None
+cancelled = 0
 
 def _forward(signum, _frame):
+    global cancelled
+    cancelled = signum
     if proc is not None and proc.poll() is None:
         try:
             os.killpg(proc.pid, signum)
         except ProcessLookupError:
             pass
+    else:
+        raise SystemExit(128 + signum)
 
 signal.signal(signal.SIGTERM, _forward)
 signal.signal(signal.SIGINT, _forward)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
+    if cancelled:
+        raise SystemExit(128 + cancelled)
     proc = subprocess.Popen(cmd, stdin=sys.stdin, start_new_session=True)
     rc = proc.wait()
     if rc < 0:
