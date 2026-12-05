@@ -136,6 +136,8 @@ pub struct RuntimeContext {
     pub room: Option<String>,
     /// When true, `sounds.play` requires real media files on disk (never plays synthetic stubs).
     strict_disk_packs: AtomicBool,
+    /// A governed media stop is pending for playback owned by the appliance bridge.
+    media_stop_requested: AtomicBool,
     /// `turn_id` on which `conversation.end` was most recently invoked.
     conversation_ended_turn_id: AtomicU64,
     /// Last successful Home entity listing (fetched at, entities).
@@ -210,6 +212,10 @@ impl RuntimeContext {
 
     pub fn alarm_backend(&self) -> Option<Arc<dyn AlarmToolBackend>> {
         self.alarm_backend.read().unwrap().clone()
+    }
+
+    pub fn take_media_stop_requested(&self) -> bool {
+        self.media_stop_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn strict_disk_packs(&self) -> bool {
@@ -1055,6 +1061,7 @@ impl QuackRuntime {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
+            media_stop_requested: AtomicBool::new(false),
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
             home_action_version: AtomicU64::new(0),
@@ -2694,8 +2701,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "media.stop",
-            "Immediately stop active audio/Sounds, YouTube, and Canvas playback and fence stale turns (System 1 Stop).",
-            move |_tctx, _args| {
+            "Immediately stop active audio/Sounds, YouTube, and Canvas playback (System 1 Stop).",
+            move |tctx, _args| {
                 let c = c.clone();
                 async move {
                     let stopped_sound = c.sounds.stop();
@@ -2703,7 +2710,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let stopped_youtube = c.youtube.stop();
                     let stopped_music = c.music.stop_local();
                     let stopped_canvas = c.canvas.close();
-                    let new_turn_id = c.sessions.barge_in();
+                    c.media_stop_requested.store(true, Ordering::Release);
+                    let new_turn_id = if CallerPrincipal::from_user_id(tctx.user_id()) == CallerPrincipal::FamilyVoice {
+                        // Keep the voice turn alive through its silent tool response.
+                        c.sessions.current_turn_id()
+                    } else {
+                        c.sessions.barge_in()
+                    };
                     Ok(json!({
                         "stopped": true,
                         "stopped_sound": stopped_sound,
@@ -4101,18 +4114,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let raw_reason = args
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let preserve_resume =
-                        raw_reason.is_some_and(|r| r.eq_ignore_ascii_case("not_addressed"));
-                    let reason = if preserve_resume {
-                        "not_addressed"
-                    } else {
-                        "done"
+                    let reason = match args.get("reason") {
+                        None => "done",
+                        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("done") => "done",
+                        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("not_addressed") => "not_addressed",
+                        Some(_) => return Err(tool_err("conversation.end reason must be done or not_addressed")),
                     };
+                    let preserve_resume = reason == "not_addressed";
                     let turn_id = c.mark_conversation_ended_with_options(preserve_resume);
                     Ok(json!({
                         "status": "ended",
@@ -7377,7 +7385,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .web_search
                         .search(query, lang.as_deref())
                         .await
-                        .map_err(tool_err)?;
+                        .map_err(|message| AdkError::new(
+                            ErrorComponent::Tool,
+                            ErrorCategory::Unavailable,
+                            "quack.tool.web_search_provider",
+                            message,
+                        ))?;
                     Ok(json!({
                         "status": "ok",
                         "query": res.query,
@@ -7532,7 +7545,7 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         attrs.remove(crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR);
                     }
                     Ok(json!({
-                        "status": "applied",
+                        "status": if pending_confirmation { "pending_confirmation" } else { "applied" },
                         "observed": observed,
                         "pending_confirmation": pending_confirmation,
                     }))
@@ -7823,7 +7836,7 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         lower.trim(),
         "goodbye" | "bye" | "that's all" | "thats all" | "להתראות" | "ביי" | "пока" | "до свидания"
     ) {
-        return Some(("conversation.end".into(), json!({ "reason": "goodbye" })));
+        return Some(("conversation.end".into(), json!({ "reason": "done" })));
     }
 
     // Current local time
@@ -8644,7 +8657,7 @@ mod tests {
         let invalid = runtime.invoke(CallerPrincipal::FamilyVoice, "focus.set", json!({"mode": "unknown"})).await;
         assert!(!invalid.ok);
         assert_eq!(runtime.ctx.settings.get().focus_mode, FocusMode::Off);
-        assert!(runtime.prompt_preview(None).contains("`focus_set`"));
+        assert!(runtime.prompt_preview(None).contains(r#"device_control(action="focus", mode="#));
     }
 
     #[tokio::test]
@@ -8923,6 +8936,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_conversation_end_reason_preserves_the_live_turn_and_resume_token() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let turn = rt.ctx.sessions.begin_turn();
+        rt.ctx.sessions.set_resume_token("keep-this-token");
+        for reason in [json!("goodbye"), json!(""), json!(false), Value::Null] {
+            let end = rt.invoke(CallerPrincipal::FamilyVoice, "conversation_end", json!({"reason": reason})).await;
+            assert!(!end.ok);
+            assert_eq!(end.output["code"], "quack.tool.invalid_input");
+            assert!(!rt.ctx.is_conversation_ended(turn));
+            assert_eq!(rt.ctx.effective_resume_token().as_deref(), Some("keep-this-token"));
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_provider_failure_is_distinct_from_invalid_input() {
+        let dir = tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.web_search_provider = Some(Arc::new(crate::web_search::FixtureWebSearchProvider::new([])));
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let result = rt.invoke(CallerPrincipal::FamilyVoice, "web_search", json!({"query":"today's hours"})).await;
+        assert!(!result.ok);
+        assert_eq!(result.output["code"], "quack.tool.web_search_provider");
+        assert_eq!(result.output["category"], ErrorCategory::Unavailable.to_string());
+        let empty = rt.invoke(CallerPrincipal::FamilyVoice, "web_search", json!({"query":" "})).await;
+        assert!(!empty.ok);
+        assert_eq!(empty.output["code"], "quack.tool.invalid_input");
+    }
+
+    #[tokio::test]
+    async fn media_stop_preserves_its_voice_turn_and_fences_an_external_stop() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let turn = rt.ctx.sessions.begin_turn();
+        assert!(!rt.ctx.take_media_stop_requested());
+        let voice = rt.invoke(CallerPrincipal::FamilyVoice, "media_stop", json!({})).await;
+        assert!(voice.ok, "{:?}", voice.output);
+        assert_eq!(voice.output["new_turn_id"], turn);
+        assert_eq!(rt.ctx.sessions.current_turn_id(), turn);
+        assert!(rt.ctx.take_media_stop_requested());
+        assert!(!rt.ctx.take_media_stop_requested());
+
+        let touch = rt.invoke(CallerPrincipal::TouchUi, "media.stop", json!({})).await;
+        assert!(touch.ok, "{:?}", touch.output);
+        assert_eq!(touch.output["new_turn_id"], turn + 1);
+        assert_eq!(rt.ctx.sessions.current_turn_id(), turn + 1);
+        assert!(rt.ctx.take_media_stop_requested());
+    }
+
+    #[tokio::test]
+    async fn home_set_reports_pending_confirmation_until_observed() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockHomeAdapter::sample_household());
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.home_adapter = Some(mock.clone());
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let marker = crate::home_ha::PENDING_ASYNC_CONFIRM_ATTR;
+        for (pending, status) in [(true, "pending_confirmation"), (false, "applied")] {
+            let mut lamp = mock.get_entity("light.kitchen").unwrap();
+            lamp.attributes[marker] = json!(pending);
+            mock.upsert_entity(lamp);
+            let result = rt.invoke(CallerPrincipal::TouchUi, "home.set",
+                json!({"entity_id": "light.kitchen", "action": "on"})).await;
+            assert!(result.ok, "{:?}", result.output);
+            assert_eq!(result.output["status"], status);
+            assert_eq!(result.output["pending_confirmation"], pending);
+            assert_eq!(result.output["observed"]["entity_id"], "light.kitchen");
+            assert!(result.output["observed"]["attributes"].get(marker).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools() {
         let dir = tempdir().unwrap();
         let mut cfg = QuackRuntimeConfig::new(dir.path());
@@ -8956,7 +9041,7 @@ mod tests {
             .invoke(
                 CallerPrincipal::FamilyVoice,
                 "conversation_end",
-                json!({ "reason": "goodbye" }),
+                json!({ "reason": "done" }),
             )
             .await;
         assert!(end.ok, "{:?}", end.output);

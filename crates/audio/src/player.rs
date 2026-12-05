@@ -363,6 +363,18 @@ impl Player {
         self.0.output_level()
     }
 
+    /// RMS dBFS of the [`AudioRail::Voice`] rail alone in the last mixed period (after master
+    /// volume and mute), isolated from concurrent [`AudioRail::Media`] or earcon playback.
+    pub fn voice_output_rms_dbfs(&self) -> f32 {
+        self.0.voice_output_rms_dbfs()
+    }
+
+    /// RMS dBFS of non-media playback (`Voice`, `Earcon`, `Alarm`) in the last mixed period,
+    /// isolated from background [`AudioRail::Media`] playback.
+    pub fn non_media_output_rms_dbfs(&self) -> f32 {
+        self.0.non_media_output_rms_dbfs()
+    }
+
     /// Engage or release the hardware zero-decibel silence gate + mono PCM tap.
     pub fn set_silent_tap(&self, silent: bool, capacity_frames: usize) {
         self.0.set_silent_tap(silent, capacity_frames);

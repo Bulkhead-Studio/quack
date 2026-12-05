@@ -333,9 +333,10 @@ mod imp {
     /// Maximum duration (10 ms frames = 300 ms) of an isolated cold click/tick burst that resets
     /// a cold AEC3 filter once silent.
     const COLD_CHIME_MAX_BURST_FRAMES_10MS: u32 = 30;
-    /// Cumulative active broadband (non-tonal) playback frames (10 ms each = 800 ms) required
-    /// before AEC3 is considered permanently converged and cold-burst resets are disabled.
-    const COLD_CONVERGENCE_TOTAL_FRAMES_10MS: u32 = 80;
+    /// Cumulative active broadband (non-tonal) playback frames (10 ms each = 1.35 s broadband,
+    /// ~1.9–2.1 s real speech) required before AEC3 is considered permanently converged and
+    /// cold-leak correlation suppression is disabled (covering Turn-1 initial-phase echo leaks).
+    const COLD_CONVERGENCE_TOTAL_FRAMES_10MS: u32 = 135;
     /// Silent far-end frames (10 ms each) after an unconverged cold chime burst before resetting
     /// AEC3 back to its clean initial state (250 ms).
     const COLD_BURST_SILENCE_RESET_FRAMES_10MS: u32 = 25;
@@ -352,10 +353,18 @@ mod imp {
     /// Minimum post-AEC3 20 ms RMS (~ -36.5 dBFS) before checking cold echo-leak correlation.
     const COLD_LEAK_RMS_THRESH: f32 = 0.015;
     /// Peak delay-aligned normalized cross-correlation above which a loud cold post-AEC3 frame is
-    /// dominated by un-cancelled direct speaker echo (pure echo scores 0.56..0.96 vs 0.12..0.39
-    /// for 0 dB double-talk human speech).
-    const COLD_LEAK_CORR_THRESH: f32 = 0.52;
-    /// Attenuation factor (-26 dB) applied to cold-phase frames flagged as un-cancelled echo leaks.
+    /// dominated by un-cancelled direct speaker echo (pure echo scores 0.68..0.96 vs 0.12..0.55
+    /// for active double-talk human barge-in speech).
+    const COLD_LEAK_CORR_THRESH: f32 = 0.64;
+    /// Stricter cross-correlation + ERL-consistency guard kept active after AEC3 convergence so
+    /// sudden +20 dB ducked-music-to-TTS jumps into nonlinear micro-speaker saturation cannot dump
+    /// raw echo (`far >= -28 dBFS`, `y <= 0.85 * far`, `corr = 0.79..0.92`) into local barge-in
+    /// VAD, while leaving uncorrelated human double-talk and speech over ducked music untouched.
+    const WARM_LEAK_CORR_THRESH: f32 = 0.78;
+    /// Minimum far-end 20 ms RMS (~ -28 dBFS) for warm-phase echo-leak suppression (ducked music
+    /// at -30 dBFS cannot produce a -20 dBFS echo leak).
+    const WARM_LEAK_FAR_RMS_THRESH: f32 = 0.04;
+    /// Attenuation factor (-26 dB) applied to frames flagged as un-cancelled echo leaks.
     const COLD_LEAK_ATTENUATION: f32 = 0.05;
 
     fn is_periodic_tonal_frame(frame: &[f32; AEC_FRAME_SAMPLES], energy: f32) -> bool {
@@ -448,7 +457,7 @@ mod imp {
             self.burst_active_frames = 0;
             self.burst_tonal_frames = 0;
             self.silent_after_burst_frames = 0;
-            self.direct_tail_remaining_10ms = 0;
+            // Direct capture still has a physical room tail after the filter is rebuilt.
             self.cold_far_hist.fill(0.0);
             self.cold_cap_prev.fill(0.0);
             self.cold_leak_hold_10ms = 0;
@@ -457,14 +466,13 @@ mod imp {
 
         fn mark_converged(&mut self) {
             self.converged = true;
-            // Free cold-phase far-end ring buffer once AEC3 is permanently converged.
-            self.cold_far_hist = Vec::new();
-            self.cold_cap_prev.fill(0.0);
+            // Keep the 12.8 KB far-end history ring active at `WARM_LEAK_CORR_THRESH` to catch
+            // sudden post-ducking (+20 dB) nonlinear speaker echo bursts without touching double-talk.
             self.cold_leak_hold_10ms = 0;
         }
 
         fn push_cold_far_hist(&mut self) {
-            if self.converged || self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
+            if self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
                 return;
             }
             let keep = COLD_FAR_HIST_SAMPLES - AEC_FRAME_SAMPLES;
@@ -472,13 +480,18 @@ mod imp {
             self.cold_far_hist[keep..].copy_from_slice(&self.ref_frame);
         }
 
-        /// Suppresses Turn-1 un-cancelled speaker echo bursts when WebRTC AEC3's default
-        /// `DominantNearendDetection` (`use_during_initial_phase = true`) false-triggers before
-        /// the linear adaptive filter has converged. Bypassed completely once `self.converged`.
+        /// Suppresses un-cancelled speaker echo leaks when WebRTC AEC3's `DominantNearendDetection`
+        /// false-triggers during cold initial phase (`COLD_LEAK_CORR_THRESH = 0.64`) or after a
+        /// sudden +20 dB post-ducking TTS onset (`WARM_LEAK_CORR_THRESH = 0.72`).
         fn suppress_cold_unconverged_echo_leak(&mut self) {
-            if self.converged || self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
+            if self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
                 return;
             }
+            let corr_thresh = if self.converged {
+                WARM_LEAK_CORR_THRESH
+            } else {
+                COLD_LEAK_CORR_THRESH
+            };
             let raw_post = self.cap_frame;
             let mut cap_win = [0.0f32; AEC_FRAME_SAMPLES * 2];
             cap_win[..AEC_FRAME_SAMPLES].copy_from_slice(&self.cold_cap_prev);
@@ -504,6 +517,7 @@ mod imp {
                 // Subsample dot product by 2 (160 taps per lag) for ~0.02 ms overhead.
                 let y_sub_sq: f32 = cap_win.iter().step_by(2).map(|&s| s * s).sum();
                 let mut best_corr = 0.0f32;
+                let mut best_x_rms = 0.0f32;
                 if y_sub_sq > 1e-8 {
                     let y_norm = y_sub_sq.sqrt();
                     let end = self.cold_far_hist.len();
@@ -525,12 +539,15 @@ mod imp {
                             let c = (dot / (x_sq.sqrt() * y_norm)).abs();
                             if c > best_corr {
                                 best_corr = c;
+                                best_x_rms = (x_sq / (win / 2) as f32).sqrt();
                             }
                         }
                         lag += step;
                     }
                 }
-                if best_corr >= COLD_LEAK_CORR_THRESH {
+                let erl_consistent = !self.converged
+                    || (best_x_rms >= WARM_LEAK_FAR_RMS_THRESH && y_rms <= best_x_rms * 0.85);
+                if best_corr >= corr_thresh && erl_consistent {
                     self.cold_leak_hold_10ms = 2;
                 }
             }
@@ -742,6 +759,25 @@ mod imp {
             self.converged
         }
     }
+
+    #[test]
+    fn direct_tail_survives_cold_tonal_reset() {
+        let mut aec = Aec3::new(16_000).unwrap();
+        let tone = std::array::from_fn::<_, AEC_FRAME_SAMPLES, _>(|i| {
+            if i % 16 < 8 { 4000i16 } else { -4000i16 }
+        });
+        let silence = [0; AEC_FRAME_SAMPLES];
+        let mut capture = silence;
+        aec.process_frame(&tone, &mut capture, None).unwrap();
+        assert_eq!(aec.burst_active_frames, 1);
+        for _ in 0..COLD_BURST_SILENCE_RESET_FRAMES_10MS {
+            aec.process_frame(&silence, &mut capture, None).unwrap();
+        }
+        assert_eq!(aec.burst_active_frames, 0);
+        assert_eq!(aec.direct_tail_remaining_10ms,
+            TAIL_FRAMES_10MS - COLD_BURST_SILENCE_RESET_FRAMES_10MS);
+    }
+
 }
 
 #[cfg(not(any(feature = "webrtc", feature = "webrtc-system")))]

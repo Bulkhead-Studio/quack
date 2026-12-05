@@ -575,14 +575,15 @@ fn has_unconfigured_spanish_markers(
         return true;
     }
 
-    let has_ene = text.chars().any(|c| matches!(c, 'ñ' | 'Ñ'));
-    let has_spanish_accent = text
-        .chars()
-        .any(|c| matches!(c, 'á' | 'é' | 'í' | 'ó' | 'ú' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú'));
-
+    let mut has_ene = false;
+    let mut has_spanish_accent = false;
     let mut stopword_hits: HashSet<&str> = HashSet::new();
     let mut strict_hits: HashSet<&str> = HashSet::new();
     for word in words {
+        if !is_english_diacritic_loanword(word) {
+            has_ene |= word.contains('ñ');
+            has_spanish_accent |= word.chars().any(|c| matches!(c, 'á' | 'é' | 'í' | 'ó' | 'ú'));
+        }
         if is_spanish_stopword(word) {
             stopword_hits.insert(word.as_str());
         }
@@ -597,23 +598,12 @@ fn has_unconfigured_spanish_markers(
     if !allowed.other_romance && has_spanish_accent && !stopword_hits.is_empty() {
         return true;
     }
-    if words.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "gracias"
-                | "bueno"
-                | "buenas"
-                | "perdón"
-                | "perdon"
-                | "disculpa"
-                | "esos"
-                | "celos"
-                | "mierda"
-                | "joder"
-                | "coño"
-                | "carajo"
-        )
-    }) {
+    if matches!(words, [word] if matches!(word.as_str(), "gracias" | "bueno" | "vale"))
+        || words.iter().any(|word| matches!(
+            word.as_str(),
+            "buenas" | "perdón" | "perdon" | "disculpa" | "esos" | "celos" | "mierda" | "joder" | "coño" | "carajo"
+        ))
+    {
         return true;
     }
     if !allowed.portuguese
@@ -621,9 +611,6 @@ fn has_unconfigured_spanish_markers(
             .windows(2)
             .any(|pair| pair[0] == "por" && pair[1] == "favor")
     {
-        return true;
-    }
-    if words.len() <= 2 && words.iter().any(|w| w == "vale") {
         return true;
     }
     strict_hits.len() >= 2
@@ -707,9 +694,7 @@ fn is_strict_italian_word(word: &str) -> bool {
 fn is_italian_function_word(word: &str) -> bool {
     matches!(
         word,
-        "a" | "di"
-            | "da"
-            | "in"
+        "di" | "da"
             | "il"
             | "lo"
             | "la"
@@ -749,9 +734,8 @@ fn has_unconfigured_italian_markers(words: &[String], allowed: &AllowedScripts) 
     if allowed.italian {
         return false;
     }
-    if words
-        .iter()
-        .any(|w| matches!(w.as_str(), "grazie" | "prego" | "scusa"))
+    if matches!(words, [word] if word == "ciao")
+        || words.iter().any(|w| matches!(w.as_str(), "grazie" | "prego" | "scusa"))
     {
         return true;
     }
@@ -759,9 +743,6 @@ fn has_unconfigured_italian_markers(words: &[String], allowed: &AllowedScripts) 
         .windows(2)
         .any(|pair| pair[0] == "per" && pair[1] == "favore")
     {
-        return true;
-    }
-    if words.len() <= 2 && words.iter().any(|w| w == "ciao") {
         return true;
     }
     let mut strict_hits: HashSet<&str> = HashSet::new();
@@ -781,9 +762,11 @@ fn has_unconfigured_french_markers(words: &[String], allowed: &AllowedScripts) -
     if allowed.french {
         return false;
     }
-    if words
-        .iter()
-        .any(|w| matches!(w.as_str(), "merci" | "bonjour" | "bonsoir"))
+    if matches!(words, [word] if matches!(word.as_str(), "merci" | "bonjour" | "bonsoir"))
+        || words.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "merci" | "bonjour" | "bonsoir")
+                && matches!(pair[1].as_str(), "beaucoup" | "madame" | "monsieur" | "bien" | "tout")
+        })
     {
         return true;
     }
@@ -813,12 +796,11 @@ fn has_unconfigured_german_markers(words: &[String], allowed: &AllowedScripts) -
     if allowed.german {
         return false;
     }
-    if words.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "danke" | "bitte" | "entschuldigung" | "tschüss" | "tschuss"
-        )
-    }) {
+    if matches!(words, [word] if matches!(word.as_str(), "danke" | "bitte"))
+        || words.iter().any(|w| matches!(w.as_str(), "entschuldigung" | "tschüss" | "tschuss"))
+        || words.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "danke" | "bitte") && pair[1] == "sehr"
+        }) {
         return true;
     }
     words
@@ -877,24 +859,27 @@ pub fn sanitize_output_caption_for_locale(
         return None;
     }
     let allowed = AllowedScripts::from_languages(spoken_languages);
-    for ch in cleaned.chars() {
-        if let Some(script) = classify_char_script(ch)
-            && script != ScriptKind::Latin
-            && !allowed.allows_script(script)
-        {
-            return None;
-        }
-    }
-    Some(cleaned)
+    let words = extract_lowercase_alpha_words(&cleaned);
+    locale_suppression_reason(&cleaned, &words, &allowed).is_none().then_some(cleaned)
 }
 
-/// A script can identify a reply language only when it singles out one household language.
+/// Infer a unique household language from script, allowing Latin names in non-Latin speech.
 pub fn transcript_reply_language<'a>(raw: &str, spoken: &'a [String]) -> Option<&'a str> {
     let clean = sanitize_input_transcript(raw, spoken)?;
-    let mut letters = clean.chars().filter(|c| c.is_alphabetic()).filter_map(classify_char_script);
-    let script = letters.next()?;
-    if letters.next()? != script || letters.any(|other| other != script) {
+    let letters = clean.chars().filter(|c| c.is_alphabetic());
+    if letters.clone().nth(1).is_none() {
         return None;
+    }
+    let mut non_latin = letters.filter_map(classify_char_script).filter(|&s| s != ScriptKind::Latin);
+    let script = non_latin.next().unwrap_or(ScriptKind::Latin);
+    if non_latin.any(|s| s != script) {
+        return None;
+    }
+    if spoken.len() > 1 && script == ScriptKind::Latin {
+        let word = clean.trim_matches(|c: char| !c.is_alphabetic());
+        if word.eq_ignore_ascii_case("stop") || word.eq_ignore_ascii_case("ok") {
+            return None;
+        }
     }
     let mut candidates = spoken.iter().filter(|lang| {
         AllowedScripts::from_languages(std::slice::from_ref(*lang)).allows_script(script)
@@ -918,30 +903,10 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
 
     let allowed = AllowedScripts::from_languages(spoken_languages);
 
-    for ch in cleaned.chars() {
-        if let Some(script) = classify_char_script(ch)
-            && script != ScriptKind::Latin
-            && !allowed.allows_script(script)
-        {
-            return AsrFilterOutcome::Suppressed {
-                reason: "disallowed_script",
-            };
-        }
-    }
-
     let words = extract_lowercase_alpha_words(&cleaned);
-
-    if has_unconfigured_accented_latin(&words, &allowed)
-        || has_unconfigured_spanish_markers(&cleaned, &words, &allowed)
-        || has_unconfigured_italian_markers(&words, &allowed)
-        || has_unconfigured_french_markers(&words, &allowed)
-        || has_unconfigured_german_markers(&words, &allowed)
-    {
-        return AsrFilterOutcome::Suppressed {
-            reason: "unconfigured_latin_locale",
-        };
+    if let Some(reason) = locale_suppression_reason(&cleaned, &words, &allowed) {
+        return AsrFilterOutcome::Suppressed { reason };
     }
-
     if is_short_noise_fragment(&cleaned, &words, &allowed) {
         return AsrFilterOutcome::Suppressed {
             reason: "short_fragment",
@@ -951,12 +916,72 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
     AsrFilterOutcome::Accepted(cleaned)
 }
 
+fn locale_suppression_reason(cleaned: &str, words: &[String], allowed: &AllowedScripts) -> Option<&'static str> {
+    if cleaned.chars().filter_map(classify_char_script)
+        .any(|script| script != ScriptKind::Latin && !allowed.allows_script(script))
+    {
+        return Some("disallowed_script");
+    }
+    (has_unconfigured_accented_latin(words, allowed)
+        || has_unconfigured_spanish_markers(cleaned, words, allowed)
+        || has_unconfigured_italian_markers(words, allowed)
+        || has_unconfigured_french_markers(words, allowed)
+        || has_unconfigured_german_markers(words, allowed))
+        .then_some("unconfigured_latin_locale")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn en_he_ru() -> Vec<String> {
         vec!["en".into(), "he".into(), "ru".into()]
+    }
+
+    #[test]
+    fn infers_the_unique_household_script_in_a_code_switched_request() {
+        let langs = en_he_ru();
+        for (text, expected) in [
+            ("תשים בבקשה timer לחמש דקות", Some("he")),
+            ("תנגן Coldplay", Some("he")),
+            ("включи music", Some("ru")),
+            ("Set a timer", Some("en")),
+            ("תנגן музыку", None),
+            ("Stop.", None),
+            ("OK.", None),
+        ] {
+            assert_eq!(transcript_reply_language(text, &langs), expected, "{text}");
+        }
+        assert_eq!(transcript_reply_language("Stop.", &["en".into()]), Some("en"));
+        assert_eq!(transcript_reply_language("включи music", &["ru".into(), "uk".into()]), None);
+    }
+
+    #[test]
+    fn english_loanwords_titles_and_brands_survive_both_caption_filters() {
+        let langs = en_he_ru();
+        for text in [
+            "What is a prima donna?", "Tell me about a bambino", "Speak in sotto voce",
+            "What is a cosa nostra?", "Play Café de Flore", "Hit the piñata de...",
+            "Play Danke Schoen", "Play Bonjour Tristesse", "Play Kinder Bueno",
+            "Translate gracias", "Play Ciao", "Translate merci", "Translate bitte",
+        ] {
+            assert_eq!(sanitize_input_transcript(text, &langs).as_deref(), Some(text), "{text}");
+            assert_eq!(sanitize_output_caption_for_locale(text, &langs).as_deref(), Some(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn unconfigured_latin_replies_are_suppressed_in_both_directions() {
+        for (lang, text) in [
+            ("es", "Gracias."), ("es", "Bueno."), ("de", "Danke."), ("de", "Bitte."),
+            ("it", "Ciao."), ("fr", "Bonjour."), ("fr", "Merci."),
+            ("es", "¡Claro! Son las tres."), ("it", "Sono le tre."),
+            ("fr", "Merci beaucoup."), ("de", "Guten Abend."),
+        ] {
+            assert_eq!(sanitize_input_transcript(text, &en_he_ru()), None, "{text}");
+            assert_eq!(sanitize_output_caption_for_locale(text, &en_he_ru()), None, "{text}");
+            assert_eq!(sanitize_output_caption_for_locale(text, &[lang.into()]).as_deref(), Some(text));
+        }
     }
 
     #[test]

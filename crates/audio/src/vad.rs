@@ -39,13 +39,16 @@ const NOISE_FLOOR_INITIAL_DBFS: f32 = -55.0;
 /// Maximum raw neural speech probability (`prob < 0.25`) eligible to update the ambient noise
 /// floor estimator so human speech never pulls the floor upward.
 const NOISE_FLOOR_UPDATE_MAX_PROB: f32 = 0.25;
-/// Slow upward EMA factor per 16 ms chunk so brief non-speech transients never spike the floor.
-const NOISE_FLOOR_ALPHA_UP: f32 = 0.03;
+/// Slow upward EMA factor per 16 ms chunk so ambient room noise converges within ~1 s while
+/// brief non-speech transients never spike the floor.
+const NOISE_FLOOR_ALPHA_UP: f32 = 0.05;
 /// Fast downward EMA factor per 16 ms chunk so the floor recovers rapidly when room noise stops.
 const NOISE_FLOOR_ALPHA_DOWN: f32 = 0.15;
 /// Required SNR margin above the adaptive ambient noise floor for voiced speech and barge-in.
+/// `8.0 dB` keeps barge-in immunity above `±5–6 dB` 16 ms pink-noise/AGC crest peaks in `-34 dBFS`
+/// noisy kitchens while leaving quiet bedrooms (`max(-32.0, -55 + 8) = -32.0 dBFS`) unchanged.
 const ADAPTIVE_VOICED_MARGIN_DB: f32 = 4.5;
-const ADAPTIVE_BARGE_IN_MARGIN_DB: f32 = 6.0;
+const ADAPTIVE_BARGE_IN_MARGIN_DB: f32 = 8.0;
 
 /// Brief unvoiced gap bridged across plosive / stop-consonant closures (3 chunks = 48 ms)
 /// inside continuous human speech without merging separate transient clinks or baby coos.
@@ -138,6 +141,7 @@ pub struct NeuralVad {
     pending: [i16; VAD_FRAME_SAMPLES],
     pending_len: usize,
     voice_active: bool,
+    last_chunk_voiced: bool,
     hangover_remaining_ms: u32,
     sustained_speech_ms: u32,
     unvoiced_gap_ms: u32,
@@ -175,6 +179,7 @@ impl NeuralVad {
             pending: [0; VAD_FRAME_SAMPLES],
             pending_len: 0,
             voice_active: false,
+            last_chunk_voiced: false,
             hangover_remaining_ms: 0,
             sustained_speech_ms: 0,
             unvoiced_gap_ms: 0,
@@ -199,6 +204,12 @@ impl NeuralVad {
         self.barge_in_speech_ms
     }
 
+    /// Instantaneous per-frame voiced speech indicator from the most recent `feed*` call,
+    /// without the 250 ms trailing hangover applied to [`VadFrameUpdate::voice_active`].
+    pub fn last_chunk_voiced(&self) -> bool {
+        self.last_chunk_voiced
+    }
+
     /// Current adaptive ambient noise floor estimate in dBFS (`[-65.0, -30.0]`).
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.noise_floor_dbfs
@@ -218,6 +229,7 @@ impl NeuralVad {
         self.detector.reset();
         self.pending_len = 0;
         self.voice_active = false;
+        self.last_chunk_voiced = false;
         self.hangover_remaining_ms = 0;
         self.sustained_speech_ms = 0;
         self.unvoiced_gap_ms = 0;
@@ -226,9 +238,22 @@ impl NeuralVad {
     }
 
     /// Feeds an arbitrary slice of 16 kHz mono PCM16 samples with zero heap allocations.
-    pub fn feed(&mut self, mut samples: &[i16]) -> VadFrameUpdate {
+    pub fn feed(&mut self, samples: &[i16]) -> VadFrameUpdate {
+        self.feed_inner(samples, true)
+    }
+
+    /// Feeds post-AEC3 capture samples during active far-end playback (or its reverb tail),
+    /// freezing downward noise-floor adaptation so AEC3's residual echo suppressor squelching
+    /// room noise down to `-55..-60 dBFS` cannot erase the true room ambient floor and trigger
+    /// false barge-ins when AEC3 releases at turn end.
+    pub fn feed_during_playback(&mut self, samples: &[i16]) -> VadFrameUpdate {
+        self.feed_inner(samples, false)
+    }
+
+    fn feed_inner(&mut self, mut samples: &[i16], allow_floor_down: bool) -> VadFrameUpdate {
         let mut peak_prob = 0.0f32;
         let mut any_voice_active = false;
+        let mut any_chunk_voiced = false;
         let mut ran_chunk = false;
         let mut barge_in_triggered = false;
         let mut followup_speech_triggered = false;
@@ -243,9 +268,11 @@ impl NeuralVad {
             if self.pending_len == VAD_FRAME_SAMPLES {
                 self.pending_len = 0;
                 let chunk = self.pending;
-                let (prob, barge_hit, followup_hit) = self.process_chunk(&chunk);
+                let (prob, chunk_voiced, barge_hit, followup_hit) =
+                    self.process_chunk(&chunk, allow_floor_down);
                 ran_chunk = true;
                 any_voice_active |= self.voice_active;
+                any_chunk_voiced |= chunk_voiced;
                 peak_prob = peak_prob.max(prob);
                 barge_in_triggered |= barge_hit;
                 followup_speech_triggered |= followup_hit;
@@ -254,9 +281,11 @@ impl NeuralVad {
 
         while samples.len() >= VAD_FRAME_SAMPLES {
             let (head, tail) = samples.split_at(VAD_FRAME_SAMPLES);
-            let (prob, barge_hit, followup_hit) = self.process_chunk(head);
+            let (prob, chunk_voiced, barge_hit, followup_hit) =
+                self.process_chunk(head, allow_floor_down);
             ran_chunk = true;
             any_voice_active |= self.voice_active;
+            any_chunk_voiced |= chunk_voiced;
             peak_prob = peak_prob.max(prob);
             barge_in_triggered |= barge_hit;
             followup_speech_triggered |= followup_hit;
@@ -266,6 +295,9 @@ impl NeuralVad {
         if !samples.is_empty() {
             self.pending[..samples.len()].copy_from_slice(samples);
             self.pending_len = samples.len();
+        }
+        if ran_chunk {
+            self.last_chunk_voiced = any_chunk_voiced;
         }
 
         VadFrameUpdate {
@@ -281,22 +313,37 @@ impl NeuralVad {
         }
     }
 
-    fn process_chunk(&mut self, chunk: &[i16]) -> (f32, bool, bool) {
+    fn process_chunk(&mut self, chunk: &[i16], allow_floor_down: bool) -> (f32, bool, bool, bool) {
         let score = self.detector.predict(chunk);
         let prob = score.as_f32();
         let rms_dbfs = Level::of(chunk).rms_dbfs;
-        if prob < NOISE_FLOOR_UPDATE_MAX_PROB && rms_dbfs.is_finite() {
-            let target = rms_dbfs.clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
-            let alpha = if target < self.noise_floor_dbfs {
-                NOISE_FLOOR_ALPHA_DOWN
-            } else {
-                NOISE_FLOOR_ALPHA_UP
-            };
-            self.noise_floor_dbfs = (self.noise_floor_dbfs
-                + alpha * (target - self.noise_floor_dbfs))
-                .clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
-        }
         let threshold = self.cfg.speech_threshold.clamp(0.0, 1.0);
+        // Update ambient noise floor on unambiguous non-speech (`prob < 0.25`) in both directions
+        // (unless downward adaptation is frozen during AEC3 playback suppression), AND allow slow
+        // upward-only adaptation on steady below-threshold room/motor hum (`prob < threshold`,
+        // `<= -30 dBFS`) while no speech or hangover is active, so 60/120 Hz range-hood / fridge
+        // hum never freezes the floor at quiet-bedroom `-55 dBFS`.
+        if rms_dbfs.is_finite() {
+            let target = rms_dbfs.clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
+            let clear_non_speech = prob < NOISE_FLOOR_UPDATE_MAX_PROB;
+            let steady_hum_upward = !self.voice_active
+                && self.sustained_speech_ms == 0
+                && prob < threshold
+                && rms_dbfs <= NOISE_FLOOR_MAX_DBFS
+                && target > self.noise_floor_dbfs;
+            if (clear_non_speech || steady_hum_upward)
+                && (allow_floor_down || target > self.noise_floor_dbfs)
+            {
+                let alpha = if target < self.noise_floor_dbfs {
+                    NOISE_FLOOR_ALPHA_DOWN
+                } else {
+                    NOISE_FLOOR_ALPHA_UP
+                };
+                self.noise_floor_dbfs = (self.noise_floor_dbfs
+                    + alpha * (target - self.noise_floor_dbfs))
+                    .clamp(NOISE_FLOOR_MIN_DBFS, NOISE_FLOOR_MAX_DBFS);
+            }
+        }
         let base_voice_floor = self.cfg.barge_in_min_rms_dbfs.min(DEFAULT_VOICE_FLOOR_DBFS);
         let voiced_floor = base_voice_floor.max(self.noise_floor_dbfs + self.cfg.voiced_margin_db);
         let barge_in_floor = self
@@ -341,7 +388,7 @@ impl NeuralVad {
         let followup_hit = chunk_voiced
             && self.sustained_speech_ms >= self.cfg.followup_min_speech_ms.max(VAD_FRAME_MS);
 
-        (prob, barge_in_hit, followup_hit)
+        (prob, chunk_voiced, barge_in_hit, followup_hit)
     }
 }
 
@@ -770,6 +817,58 @@ mod tests {
         assert!(
             upd.voice_active,
             "voice_active must stay true when chunk 1 of a 20 ms frame is voiced and chunk 2 is silent"
+        );
+    }
+
+    #[test]
+    fn kitchen_mains_hum_adapts_floor_upward_without_false_barge_in() {
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        let pink = synth_pink_noise(2_000, 0x417C_6012, -36.0);
+        // Superpose 60 Hz + 120 Hz kitchen motor/fridge hum on pink noise at ~ -34 dBFS total.
+        let mut hum_kitchen: Vec<i16> = pink
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let t = i as f32 / VAD_SAMPLE_RATE as f32;
+                let hum = (2.0 * std::f32::consts::PI * 60.0 * t).sin() * 0.55
+                    + (2.0 * std::f32::consts::PI * 120.0 * t).sin() * 0.30;
+                (f32::from(p) + hum * 520.0).clamp(-32768.0, 32767.0) as i16
+            })
+            .collect();
+        // Normalize exact RMS to -34.0 dBFS so the steady floor target is deterministic.
+        let rms = (hum_kitchen.iter().map(|&s| (s as f64).powi(2)).sum::<f64>()
+            / hum_kitchen.len() as f64)
+            .sqrt()
+            .max(1.0);
+        let gain = 32768.0 * 10f64.powf(-34.0 / 20.0) / rms;
+        for s in &mut hum_kitchen {
+            *s = (f64::from(*s) * gain).clamp(-32768.0, 32767.0) as i16;
+        }
+        for chunk in hum_kitchen.chunks_exact(FRAME_SAMPLES) {
+            let upd = vad.feed(chunk);
+            assert!(
+                !upd.barge_in_triggered,
+                "steady -34 dBFS kitchen mains hum must never trigger local barge-in"
+            );
+        }
+        assert!(
+            vad.noise_floor_dbfs() >= -39.0 && vad.noise_floor_dbfs() <= -30.0,
+            "steady -34 dBFS kitchen hum must lift noise_floor_dbfs above cold -55 dBFS, got {:.2}",
+            vad.noise_floor_dbfs()
+        );
+
+        // During AEC3 playback suppression (`feed_during_playback`), artificially squelched
+        // `-58 dBFS` frames must NOT drag the learned kitchen noise floor back down.
+        let floor_before_playback = vad.noise_floor_dbfs();
+        let aec_squelched = synth_pink_noise(800, 0x417C_6013, -58.0);
+        for chunk in aec_squelched.chunks_exact(FRAME_SAMPLES) {
+            let _ = vad.feed_during_playback(chunk);
+        }
+        assert!(
+            vad.noise_floor_dbfs() >= floor_before_playback - 0.01,
+            "feed_during_playback must freeze downward floor pull ({:.2} -> {:.2})",
+            floor_before_playback,
+            vad.noise_floor_dbfs()
         );
     }
 }

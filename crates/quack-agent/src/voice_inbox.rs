@@ -272,6 +272,38 @@ impl VoiceInbox {
         active_turn_id: Option<u64>,
         now: Instant,
     ) -> Option<String> {
+        self.drain_matching_canvas(focus, active_turn_id, now, |_, _| true)
+    }
+
+    /// Drain only Canvas prompts from the currently open session and round.
+    pub fn drain_when_idle_scoped(
+        &self,
+        focus: FocusMode,
+        active_turn_id: Option<u64>,
+        active_canvas: Option<(&str, u64)>,
+    ) -> Option<String> {
+        self.drain_when_idle_scoped_at(focus, active_turn_id, active_canvas, Instant::now())
+    }
+
+    pub fn drain_when_idle_scoped_at(
+        &self,
+        focus: FocusMode,
+        active_turn_id: Option<u64>,
+        active_canvas: Option<(&str, u64)>,
+        now: Instant,
+    ) -> Option<String> {
+        self.drain_matching_canvas(focus, active_turn_id, now, |session, round| {
+            Some((session, round)) == active_canvas
+        })
+    }
+
+    fn drain_matching_canvas(
+        &self,
+        focus: FocusMode,
+        active_turn_id: Option<u64>,
+        now: Instant,
+        matches_canvas: impl Fn(&str, u64) -> bool,
+    ) -> Option<String> {
         if focus.is_sleep() {
             let mut inner = self.inner.lock().unwrap();
             inner.events.clear();
@@ -283,6 +315,7 @@ impl VoiceInbox {
             let mut inner = self.inner.lock().unwrap();
             let job_events: Vec<VoiceInboxEvent> = inner.events.drain(..).collect();
 
+            inner.canvas_prompts.retain(|session, entry| matches_canvas(session, entry.round_id));
             let ready_keys: Vec<String> = inner
                 .canvas_prompts
                 .iter()
@@ -567,6 +600,24 @@ mod tests {
         assert!(drained.contains("Canvas touch (round 3): Final tap"));
         assert!(!drained.contains("First tap"));
         assert!(!drained.contains("Second tap"));
+        assert_eq!(inbox.pending_count(), 0);
+    }
+
+    #[test]
+    fn scoped_drain_discards_stale_and_closed_canvas_prompts_before_debounce() {
+        let inbox = VoiceInbox::new();
+        let now = Instant::now();
+        let ready = now + Duration::from_secs(1);
+        inbox.push_canvas_prompt_at("other", 2, "Wrong session", json!({}), now);
+        inbox.push_canvas_prompt_at("open", 1, "Wrong round", json!({}), now);
+        assert!(inbox.drain_when_idle_scoped_at(FocusMode::Off, None, Some(("open", 2)), now).is_none());
+        assert_eq!(inbox.pending_count(), 0);
+
+        inbox.push_canvas_prompt_at("open", 2, "Current answer", json!({}), now);
+        let msg = inbox.drain_when_idle_scoped_at(FocusMode::Off, None, Some(("open", 2)), ready).unwrap();
+        assert!(msg.contains("Current answer"));
+        inbox.push_canvas_prompt_at("open", 2, "Closed canvas", json!({}), now);
+        assert!(inbox.drain_when_idle_scoped(FocusMode::Off, None, None).is_none());
         assert_eq!(inbox.pending_count(), 0);
     }
 

@@ -229,6 +229,8 @@ pub(crate) struct MixBus {
     rail_gains: [AtomicU32; AudioRail::COUNT],
     out_rms: AtomicU32,
     out_peak: AtomicU32,
+    voice_rms: AtomicU32,
+    non_media_rms: AtomicU32,
     next_id: AtomicU64,
 }
 
@@ -255,6 +257,8 @@ impl MixBus {
             rail_gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             out_rms: AtomicU32::new((-120f32).to_bits()),
             out_peak: AtomicU32::new(0f32.to_bits()),
+            voice_rms: AtomicU32::new((-120f32).to_bits()),
+            non_media_rms: AtomicU32::new((-120f32).to_bits()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -291,6 +295,8 @@ impl MixBus {
             }
             self.out_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             self.out_peak.store(0f32.to_bits(), Ordering::Relaxed);
+            self.voice_rms.store((-120f32).to_bits(), Ordering::Relaxed);
+            self.non_media_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             {
                 *lock(&self.tap) = TapState::default();
             }
@@ -398,6 +404,14 @@ impl MixBus {
             rms_dbfs: f32::from_bits(self.out_rms.load(Ordering::Relaxed)),
             peak: f32::from_bits(self.out_peak.load(Ordering::Relaxed)),
         }
+    }
+
+    pub fn voice_output_rms_dbfs(&self) -> f32 {
+        f32::from_bits(self.voice_rms.load(Ordering::Relaxed))
+    }
+
+    pub fn non_media_output_rms_dbfs(&self) -> f32 {
+        f32::from_bits(self.non_media_rms.load(Ordering::Relaxed))
     }
 
     /// Output frames mixed so far.
@@ -667,6 +681,9 @@ impl MixBus {
         acc_other.resize(frames, 0.0);
         tmp.clear();
         tmp.resize(frames, 0.0);
+        let mut voice_sum = 0f64;
+        let mut non_media_other_sum = 0f64;
+        let mut alarm_sum = 0f64;
 
         for v in voices.iter_mut() {
             if v.fade.is_some_and(|f| !f.log) && v.first.is_none() {
@@ -715,13 +732,26 @@ impl MixBus {
                 }
             }
             let rg = rail_gains[v.rail.index()];
-            let dst = if v.rail == AudioRail::Alarm {
+            let is_voice_rail = v.rail == AudioRail::Voice;
+            let is_alarm_rail = v.rail == AudioRail::Alarm;
+            let is_non_media_other = v.rail != AudioRail::Media && !is_alarm_rail;
+            let dst = if is_alarm_rail {
                 &mut acc_alarm[first..first + n]
             } else {
                 &mut acc_other[first..first + n]
             };
             for (a, &s) in dst.iter_mut().zip(&buf[..n]) {
-                *a += s * rg;
+                let scaled = s * rg;
+                *a += scaled;
+                let sq = f64::from(scaled) * f64::from(scaled);
+                if is_voice_rail {
+                    voice_sum += sq;
+                }
+                if is_non_media_other {
+                    non_media_other_sum += sq;
+                } else if is_alarm_rail {
+                    alarm_sum += sq;
+                }
             }
             if stopped {
                 v.done = Some(Done::Stopped);
@@ -806,6 +836,18 @@ impl MixBus {
         );
         self.out_peak.store(
             (peak as f32 / 32768.0).min(1.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.voice_rms.store(
+            (crate::stats::dbfs(voice_sum * f64::from(other_vol) * f64::from(other_vol), frames as u64)
+                as f32)
+                .to_bits(),
+            Ordering::Relaxed,
+        );
+        let non_media_sum = non_media_other_sum * f64::from(other_vol) * f64::from(other_vol)
+            + alarm_sum * f64::from(alarm_vol) * f64::from(alarm_vol);
+        self.non_media_rms.store(
+            (crate::stats::dbfs(non_media_sum, frames as u64) as f32).to_bits(),
             Ordering::Relaxed,
         );
         res
@@ -1451,5 +1493,49 @@ mod tests {
         assert_eq!(after_snap.nonzero_frames, 0, "must be pure digital silence post-fade");
         assert_eq!(after_snap.peak, 0.0);
         m.set_silent_tap(false, 0);
+    }
+
+    #[test]
+    fn voice_output_rms_ignores_background_media_rail() {
+        let m = MixBus::new(48_000, 1.0);
+        let clip = Arc::new(Clip { samples: vec![8000; 960] });
+        m.add_clip_on_rail(SourceId(1), Arc::clone(&clip), 1, Duration::ZERO, None, AudioRail::Media);
+        let mut hw = vec![0i16; 960];
+        m.render(&mut hw, 1);
+        assert!(m.output_level().rms_dbfs > -20.0, "total output must reflect Media clip");
+        assert!(
+            m.voice_output_rms_dbfs() <= -119.0,
+            "voice_output_rms_dbfs must ignore Media rail, got {}",
+            m.voice_output_rms_dbfs()
+        );
+        assert!(
+            m.non_media_output_rms_dbfs() <= -119.0,
+            "non_media_output_rms_dbfs must ignore Media rail, got {}",
+            m.non_media_output_rms_dbfs()
+        );
+        m.add_clip_on_rail(SourceId(2), Arc::clone(&clip), 1, Duration::ZERO, None, AudioRail::Earcon);
+        m.render(&mut hw, 1);
+        assert!(
+            m.voice_output_rms_dbfs() <= -119.0,
+            "voice_output_rms_dbfs must ignore Earcon rail, got {}",
+            m.voice_output_rms_dbfs()
+        );
+        assert!(
+            m.non_media_output_rms_dbfs() > -20.0,
+            "non_media_output_rms_dbfs must reflect Earcon rail, got {}",
+            m.non_media_output_rms_dbfs()
+        );
+        m.add_clip_on_rail(SourceId(3), clip, 1, Duration::ZERO, None, AudioRail::Voice);
+        m.render(&mut hw, 1);
+        assert!(
+            m.voice_output_rms_dbfs() > -20.0,
+            "voice_output_rms_dbfs must reflect Voice rail, got {}",
+            m.voice_output_rms_dbfs()
+        );
+        assert!(
+            m.non_media_output_rms_dbfs() > -20.0,
+            "non_media_output_rms_dbfs must reflect Voice rail, got {}",
+            m.non_media_output_rms_dbfs()
+        );
     }
 }

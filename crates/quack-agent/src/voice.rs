@@ -588,6 +588,17 @@ pub trait VoiceSession: Send + Sync {
     async fn send_text(&self, text: &str) -> Result<(), String>;
     async fn send_tool_response(&self, call_id: &str, name: &str, response: Value)
     -> Result<(), String>;
+    /// Settle (drop/cancel) tool call IDs cancelled via `VoiceEvent::ToolCallCancelled`, removing
+    /// any buffered responses for those IDs and flushing any completed sibling batch on a
+    /// cancellation-safe write path.
+    async fn settle_tool_call_batch(&self, _call_ids: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Returns `true` when any pending multi-call `toolCall` batch intersecting `call_ids` still
+    /// has unanswered sibling IDs outside `call_ids`.
+    fn has_pending_batch_siblings(&self, _call_ids: &[&str]) -> bool {
+        false
+    }
     async fn interrupt(&self) -> Result<(), String>;
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String>;
     async fn close(&self) -> Result<(), String>;
@@ -812,6 +823,11 @@ impl VoiceSession for AdkRealtimeVoiceSession {
 type RawWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+struct PendingToolResponseBatch {
+    pending_ids: Vec<String>,
+    responses: Vec<Value>,
+}
+
 pub struct TungsteniteGeminiLiveSession {
     sink: Mutex<futures_util::stream::SplitSink<RawWs, Message>>,
     source: Mutex<futures_util::stream::SplitStream<RawWs>>,
@@ -822,6 +838,12 @@ pub struct TungsteniteGeminiLiveSession {
     pending_meta_asr_output: AtomicBool,
     connected: AtomicBool,
     uplink: std::sync::Mutex<PcmUplinkBatcher>,
+    /// Tracks multi-call `toolCall.functionCalls` batches so sibling tool responses flush in a
+    /// single `toolResponse` WebSocket frame rather than triggering duplicate spoken replies.
+    pending_tool_batches: std::sync::Mutex<Vec<PendingToolResponseBatch>>,
+    /// Mirrors `VoiceToolCallIds` admission so previously-seen or over-length call IDs never
+    /// enter a pending batch and strand valid siblings.
+    admitted_batch_ids: std::sync::Mutex<VoiceToolCallIds>,
 }
 
 /// Whether a Gemini Live model accepts `generationConfig.thinkingConfig.thinkingBudget`.
@@ -1142,6 +1164,25 @@ impl TungsteniteGeminiLiveSession {
             }
         }
 
+        let mut admitted_ids = VoiceToolCallIds::default();
+        let mut initial_batches = Vec::new();
+        for ev in &initial_queue {
+            if let VoiceEvent::ToolCall { call_id, .. } = ev
+                && matches!(admitted_ids.accept(call_id), Ok(true))
+            {
+                initial_batches.push(call_id.clone());
+            }
+        }
+        let pending_tool_batches = if initial_batches.len() >= 2 {
+            let cap = initial_batches.len();
+            vec![PendingToolResponseBatch {
+                pending_ids: initial_batches,
+                responses: Vec::with_capacity(cap),
+            }]
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             sink: Mutex::new(sink),
             source: Mutex::new(source),
@@ -1152,6 +1193,8 @@ impl TungsteniteGeminiLiveSession {
             pending_meta_asr_output: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             uplink: std::sync::Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
+            pending_tool_batches: std::sync::Mutex::new(pending_tool_batches),
+            admitted_batch_ids: std::sync::Mutex::new(admitted_ids),
         })
     }
 
@@ -1176,6 +1219,54 @@ impl TungsteniteGeminiLiveSession {
 
     async fn send_json(&self, val: &Value) -> Result<(), String> {
         self.send_text_frame(val.to_string()).await
+    }
+
+    fn record_tool_call_batch(&self, events: &[VoiceEvent]) {
+        let mut admitted = self.admitted_batch_ids.lock().unwrap();
+        let mut ids = Vec::new();
+        for ev in events {
+            if let VoiceEvent::ToolCall { call_id, .. } = ev
+                && matches!(admitted.accept(call_id), Ok(true))
+            {
+                ids.push(call_id.clone());
+            }
+        }
+        drop(admitted);
+        if ids.len() >= 2 {
+            let cap = ids.len();
+            self.pending_tool_batches
+                .lock()
+                .unwrap()
+                .push(PendingToolResponseBatch {
+                    pending_ids: ids,
+                    responses: Vec::with_capacity(cap),
+                });
+        }
+    }
+
+    fn cancel_tool_call_batch_ids(&self, cancelled: &[String]) -> Vec<Vec<Value>> {
+        let mut batches = self.pending_tool_batches.lock().unwrap();
+        let mut ready = Vec::new();
+        let mut idx = 0;
+        while idx < batches.len() {
+            batches[idx]
+                .pending_ids
+                .retain(|id| !cancelled.iter().any(|c| c == id));
+            batches[idx].responses.retain(|resp| {
+                resp.get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| !cancelled.iter().any(|c| c == id))
+            });
+            if batches[idx].pending_ids.is_empty() {
+                let done = batches.remove(idx);
+                if !done.responses.is_empty() {
+                    ready.push(done.responses);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        ready
     }
 
     #[cfg(test)]
@@ -1233,6 +1324,12 @@ impl TungsteniteGeminiLiveSession {
                     stripped_meta_asr_only = true;
                 }
             }
+            // The bridge clears the previous transcript on interruption. Keep same-frame
+            // input from the speaker who just barged in on the new side of that boundary.
+            let interrupted = sc.get("interrupted").and_then(Value::as_bool) == Some(true);
+            if interrupted {
+                events.push(VoiceEvent::Interrupted);
+            }
             if let Some(t) = sc
                 .get("inputTranscription")
                 .and_then(|o| o.get("text"))
@@ -1244,17 +1341,7 @@ impl TungsteniteGeminiLiveSession {
             if sc.pointer("/inputTranscription/finished").and_then(Value::as_bool) == Some(true) {
                 events.push(VoiceEvent::InputTranscriptComplete(None));
             }
-            if sc
-                .get("interrupted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                events.push(VoiceEvent::Interrupted);
-            } else if sc
-                .get("turnComplete")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            if !interrupted && sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
                 events.push(VoiceEvent::TurnComplete);
             }
         }
@@ -1362,16 +1449,63 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         response: Value,
     ) -> Result<(), String> {
         let payload = normalize_gemini_live_tool_response(response);
-        self.send_json(&json!({
-            "toolResponse": {
-                "functionResponses": [{
-                    "id": call_id,
-                    "name": name,
-                    "response": payload
-                }]
+        let entry = json!({
+            "id": call_id,
+            "name": name,
+            "response": payload
+        });
+        let to_send: Option<Vec<Value>> = {
+            let mut batches = self.pending_tool_batches.lock().unwrap();
+            if let Some(pos) = batches
+                .iter()
+                .position(|b| b.pending_ids.iter().any(|id| id == call_id))
+            {
+                batches[pos].pending_ids.retain(|id| id != call_id);
+                batches[pos].responses.push(entry);
+                if batches[pos].pending_ids.is_empty() {
+                    Some(batches.remove(pos).responses)
+                } else {
+                    None
+                }
+            } else {
+                Some(vec![entry])
             }
-        }))
-        .await
+        };
+        if let Some(responses) = to_send {
+            self.send_json(&json!({
+                "toolResponse": {
+                    "functionResponses": responses
+                }
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn settle_tool_call_batch(&self, call_ids: &[String]) -> Result<(), String> {
+        for responses in self.cancel_tool_call_batch_ids(call_ids) {
+            self.send_json(&json!({
+                "toolResponse": {
+                    "functionResponses": responses
+                }
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn has_pending_batch_siblings(&self, call_ids: &[&str]) -> bool {
+        let batches = self.pending_tool_batches.lock().unwrap();
+        batches.iter().any(|b| {
+            let intersects = b
+                .pending_ids
+                .iter()
+                .any(|id| call_ids.iter().any(|c| *c == id.as_str()));
+            intersects
+                && b.pending_ids
+                    .iter()
+                    .any(|id| !call_ids.iter().any(|c| *c == id.as_str()))
+        })
     }
 
     async fn interrupt(&self) -> Result<(), String> {
@@ -1393,9 +1527,12 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     }
                     VoiceEvent::AudioPcm24k(_)
                     | VoiceEvent::OutputTranscript(_)
-                    | VoiceEvent::Interrupted
                     | VoiceEvent::ToolCallCancelled(_) => {
                         self.pending_tool_turn_complete.store(false, Ordering::Release);
+                    }
+                    VoiceEvent::Interrupted => {
+                        self.pending_tool_turn_complete.store(false, Ordering::Release);
+                        self.pending_tool_batches.lock().unwrap().clear();
                     }
                     VoiceEvent::TurnComplete
                         if self.pending_tool_turn_complete.swap(false, Ordering::AcqRel) =>
@@ -1419,6 +1556,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     if meta_asr_only {
                         self.pending_meta_asr_output.store(true, Ordering::Release);
                     }
+                    self.record_tool_call_batch(&parsed);
                     let mut q = self.queue.lock().await;
                     for e in parsed {
                         q.push_back(e);
@@ -1431,6 +1569,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     if meta_asr_only {
                         self.pending_meta_asr_output.store(true, Ordering::Release);
                     }
+                    self.record_tool_call_batch(&parsed);
                     let mut q = self.queue.lock().await;
                     for e in parsed {
                         q.push_back(e);
@@ -1458,6 +1597,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
 
     async fn close(&self) -> Result<(), String> {
         self.connected.store(false, Ordering::SeqCst);
+        self.pending_tool_batches.lock().unwrap().clear();
         let mut sink = self.sink.lock().await;
         let _ = sink.send(Message::Close(None)).await;
         Ok(())
@@ -3200,6 +3340,17 @@ mod tests {
     }
 
     #[test]
+    fn interruption_precedes_same_frame_input_and_completion() {
+        let events = TungsteniteGeminiLiveSession::parse_frame(
+            r#"{"serverContent":{"inputTranscription":{"text":"stop","finished":true},"interrupted":true,"turnComplete":true}}"#,
+        ).unwrap();
+        assert!(matches!(events.as_slice(), [
+            VoiceEvent::Interrupted, VoiceEvent::InputTranscript(text),
+            VoiceEvent::InputTranscriptComplete(None)
+        ] if text == "stop"), "{events:?}");
+    }
+
+    #[test]
     fn interrupted_and_turn_complete_in_same_frame_emits_only_interrupted() {
         let events = TungsteniteGeminiLiveSession::parse_frame(
             r#"{"serverContent":{"interrupted":true,"turnComplete":true}}"#,
@@ -3349,6 +3500,246 @@ mod tests {
             }
         }
         assert!(saw_tc2, "expected final post-tool TurnComplete for turn 2");
+        let _ = s.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_call_tool_call_batches_function_responses_into_one_tool_response_frame() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // setup
+            ws.send(Message::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await
+                .unwrap();
+
+            // 1. Multi-call batch: cancel + set in ONE toolCall message.
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "c-cancel", "name": "timer", "args": {"action": "cancel", "id": "timer-1"}},
+                            {"id": "c-set", "name": "timer", "args": {"action": "set", "duration_secs": 300}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let msg = ws.next().await.unwrap().unwrap();
+            let parsed: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let responses = parsed
+                .pointer("/toolResponse/functionResponses")
+                .and_then(Value::as_array)
+                .expect("expected batched toolResponse.functionResponses array");
+            assert_eq!(
+                responses.len(),
+                2,
+                "sibling functionCalls from one toolCall must flush in ONE toolResponse frame"
+            );
+            assert_eq!(responses[0]["id"], json!("c-cancel"));
+            assert_eq!(responses[1]["id"], json!("c-set"));
+
+            // 2. Partial cancellation (removing buffered reply for cancelled sibling + flushing remaining):
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "c-keep", "name": "timer", "args": {"action": "list"}},
+                            {"id": "c-drop", "name": "music", "args": {"action": "play"}},
+                            {"id": "c-drop2", "name": "music", "args": {"action": "pause"}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ws.send(Message::Text(
+                json!({"toolCallCancellation": {"ids": ["c-drop", "c-drop2"]}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let msg2 = ws.next().await.unwrap().unwrap();
+            let parsed2: Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+            let responses2 = parsed2
+                .pointer("/toolResponse/functionResponses")
+                .and_then(Value::as_array)
+                .expect("expected flushed non-cancelled toolResponse");
+            assert_eq!(responses2.len(), 1, "cancelled buffered reply c-drop must be stripped");
+            assert_eq!(responses2[0]["id"], json!("c-keep"));
+
+            // 3. Previously-seen ID (`c-cancel`) + over-length ID paired with new valid sibling (`c-fresh`):
+            //    only `c-fresh` is admitted so `c-fresh` flushes immediately without stranding.
+            let huge_id = "x".repeat(MAX_VOICE_TOOL_CALL_ID_BYTES + 10);
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "c-cancel", "name": "timer", "args": {"action": "list"}},
+                            {"id": huge_id, "name": "timer", "args": {"action": "list"}},
+                            {"id": "c-fresh", "name": "clock_now", "args": {}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let msg3 = ws.next().await.unwrap().unwrap();
+            let parsed3: Value = serde_json::from_str(msg3.to_text().unwrap()).unwrap();
+            let responses3 = parsed3
+                .pointer("/toolResponse/functionResponses")
+                .and_then(Value::as_array)
+                .expect("expected immediate flush for valid sibling alongside rejected IDs");
+            assert_eq!(responses3.len(), 1);
+            assert_eq!(responses3[0]["id"], json!("c-fresh"));
+            // 4. Duplicate delivery of `c-dup-a` while batch `[c-dup-a, c-dup-b]` is still pending
+            //    must NOT cancel or remove `c-dup-a`'s buffered receipt before `c-dup-b` settles.
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "c-dup-a", "name": "timer", "args": {"action": "set", "duration_secs": 60}},
+                            {"id": "c-dup-b", "name": "clock_now", "args": {}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "c-dup-a", "name": "timer", "args": {"action": "set", "duration_secs": 60}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let msg4 = ws.next().await.unwrap().unwrap();
+            let parsed4: Value = serde_json::from_str(msg4.to_text().unwrap()).unwrap();
+            let responses4 = parsed4
+                .pointer("/toolResponse/functionResponses")
+                .and_then(Value::as_array)
+                .expect("expected intact [c-dup-a, c-dup-b] batch after duplicate delivery");
+            assert_eq!(responses4.len(), 2, "duplicate delivery must not strip original c-dup-a receipt");
+            assert_eq!(responses4[0]["id"], json!("c-dup-a"));
+            assert_eq!(responses4[1]["id"], json!("c-dup-b"));
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let url = format!("ws://{addr}");
+        let s = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .unwrap()
+            .session;
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-cancel"
+        ));
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-set"
+        ));
+        s.send_tool_response("c-cancel", "timer", json!({"ok": true}))
+            .await
+            .unwrap();
+        s.send_tool_response("c-set", "timer", json!({"ok": true}))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-keep"
+        ));
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-drop"
+        ));
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-drop2"
+        ));
+        // Buffer both c-keep and c-drop; then cancel c-drop and c-drop2 via cancel-safe settle.
+        s.send_tool_response("c-keep", "timer", json!({"ok": true}))
+            .await
+            .unwrap();
+        s.send_tool_response("c-drop", "music", json!({"ok": true}))
+            .await
+            .unwrap();
+        let cancelled = match s.next_event(Duration::from_secs(2)).await.unwrap() {
+            Some(VoiceEvent::ToolCallCancelled(ids)) => ids,
+            other => panic!("expected ToolCallCancelled, got {other:?}"),
+        };
+        s.settle_tool_call_batch(&cancelled).await.unwrap();
+
+        // Drain the 3 calls from frame 3 (duplicate c-cancel, over-length ID, valid c-fresh).
+        for _ in 0..3 {
+            let _ = s.next_event(Duration::from_secs(2)).await.unwrap();
+        }
+        // Only c-fresh is dispatched by bridge -> must flush immediately without waiting for rejected IDs.
+        s.send_tool_response("c-fresh", "clock_now", json!({"ok": true}))
+            .await
+            .unwrap();
+
+        // Case 4: Batch [c-dup-a, c-dup-b]; buffer c-dup-a, observe duplicate c-dup-a while batch
+        // still pending (`has_pending_batch_siblings`), ignore duplicate, then finish c-dup-b.
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-dup-a"
+        ));
+        assert!(s.has_pending_batch_siblings(&["c-dup-a"]));
+        assert!(!s.has_pending_batch_siblings(&["c-dup-a", "c-dup-b"]));
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-dup-b"
+        ));
+        s.send_tool_response("c-dup-a", "timer", json!({"ok": true}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref call_id, .. }) if call_id == "c-dup-a"
+        ));
+        // Duplicate c-dup-a is simply ignored without calling settle_tool_call_batch.
+        s.send_tool_response("c-dup-b", "clock_now", json!({"ok": true}))
+            .await
+            .unwrap();
+
         let _ = s.close().await;
         server.await.unwrap();
     }

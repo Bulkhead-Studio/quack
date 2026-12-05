@@ -1328,6 +1328,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
         ),
         // --- Core Singletons ---
         ab_case(
+            "ab_app_open_games",
+            "en",
+            "Open the games",
+            "app_open",
+            json!({ "app": "games" }),
+            json!({ "app": "play" }),
+            "app.open",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
             "ab_app_open_sounds",
             "en",
             "Open the Sounds app",
@@ -1472,6 +1485,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             "web_search",
             json!({ "query": "Mount Everest height", "lang": "en" }),
             json!({ "query": "Mount Everest height", "lang": "en" }),
+            "web.search",
+            true,
+            Some("ok"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_web_search_current_hours",
+            "he",
+            "בדוק מתי המוזיאון פתוח היום",
+            "web_search",
+            json!({ "query": "  museum hours today  ", "lang": "he", "confirmed": true }),
+            json!({ "query": "museum hours today", "lang": "he" }),
             "web.search",
             true,
             Some("ok"),
@@ -1684,7 +1710,7 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
         }
         if matches!(
             case.expected_canonical_tool.as_str(),
-            "speaker.volume" | "youtube.control"
+            "speaker.volume" | "youtube.control" | "app.open" | "web.search"
         ) && canon_args != case.granular_args
         {
             reasons.push(format!(

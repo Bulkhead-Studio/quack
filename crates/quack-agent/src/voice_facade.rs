@@ -123,14 +123,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     );
 
     if runtime.music_configured() {
-        let desc = if runtime.youtube_configured() {
-            "Spotify/Apple/AirPlay music (non-YouTube)."
-        } else {
-            "Play/control music, sleep timer, transfer, lyrics."
-        };
         defs.push(
             ToolDefinition::new("music")
-                .with_description(desc)
+                .with_description("Songs, playlists and audio, including YouTube Music.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -149,7 +144,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("YouTube playback/search.")
+                .with_description("YouTube video playback/search.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -253,7 +248,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "properties": {
                     "app": {
                         "type": "string",
-                        "enum": ["clock", "apps", "sounds", "home", "youtube", "airplay", "photos", "cameras", "weather", "play", "settings", "timers"]
+                        "enum": ["clock", "apps", "sounds", "home", "youtube", "airplay", "photos", "cameras", "weather", "games", "settings", "timers"]
                     }
                 },
                 "required": ["app"]
@@ -275,7 +270,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Live web search.")
+                .with_description("Search web for current news, prices, scores, or verifiable facts.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -960,7 +955,13 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                 other => Err(format!("unsupported device_control action '{other}'")),
             }
         }
-        "app_open" => Ok(("app.open".into(), strip_confirmed(args))),
+        "app_open" => {
+            let mut obj = as_object_clean(args)?;
+            if non_empty_str(&obj, "app") == Some("games") {
+                obj.insert("app".into(), json!("play"));
+            }
+            Ok(("app.open".into(), Value::Object(obj)))
+        }
         "weather" => {
             let obj = as_object_clean(args)?;
             let action = non_empty_str(&obj, "action")
@@ -1046,7 +1047,9 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
         "conversation_end" => {
             let obj = as_object_clean(args)?;
             let mut out = Map::new();
-            if let Some(reason) = non_empty_str(&obj, "reason") {
+            if obj.contains_key("reason") {
+                let reason = non_empty_str(&obj, "reason")
+                    .ok_or_else(|| "conversation_end reason must be done or not_addressed".to_string())?;
                 out.insert("reason".into(), json!(reason.to_ascii_lowercase()));
             }
             Ok(("conversation.end".into(), Value::Object(out)))
@@ -1736,6 +1739,16 @@ mod tests {
         assert!(defs.iter().any(|d| d.name == "web_search"));
         assert!(defs.iter().any(|d| d.name == "memory"));
         assert_eq!(defs.len(), 21);
+        let app = defs.iter().find(|d| d.name == "app_open").unwrap();
+        let names = app.parameters.as_ref().unwrap()["properties"]["app"]["enum"].as_array().unwrap();
+        assert!(names.contains(&json!("games")));
+        assert!(!names.contains(&json!("play")));
+        for alias in ["games", "play"] {
+            assert_eq!(
+                resolve_voice_facade_call("app_open", json!({"app": alias, "confirmed": true})).unwrap(),
+                ("app.open".into(), json!({"app": "play"}))
+            );
+        }
 
         let metrics = measure_tool_definitions(&defs);
         assert!(

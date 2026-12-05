@@ -2827,6 +2827,10 @@ pub struct MusicService {
     clock: Mutex<PlaybackClock>,
     active_challenge: Mutex<Option<AccountLinkChallenge>>,
     state_revision: AtomicU64,
+    /// Monotonic playback session epoch: advances on explicit new `play()`, provider switches,
+    /// or restarting after stopped/paused, but stays stable across natural track advancement on
+    /// the same active player so a music sleep fade completes cleanly across playlist tracks.
+    playback_session_epoch: AtomicU64,
 }
 
 impl MusicService {
@@ -2877,6 +2881,7 @@ impl MusicService {
             clock: Mutex::new(PlaybackClock::default()),
             active_challenge: Mutex::new(None),
             state_revision: AtomicU64::new(0),
+            playback_session_epoch: AtomicU64::new(0),
         })
     }
 
@@ -2907,6 +2912,7 @@ impl MusicService {
             clock: Mutex::new(PlaybackClock::default()),
             active_challenge: Mutex::new(None),
             state_revision: AtomicU64::new(0),
+            playback_session_epoch: AtomicU64::new(0),
         }
     }
 
@@ -3100,8 +3106,24 @@ impl MusicService {
         self.state_revision.load(Ordering::Acquire)
     }
 
+    pub fn playback_session_epoch(&self) -> u64 {
+        self.playback_session_epoch.load(Ordering::Acquire)
+    }
+
     pub fn set_external_session(&self, session: Option<ExternalPlaybackSummary>) {
-        *self.external_session.lock().unwrap() = session;
+        let mut ext = self.external_session.lock().unwrap();
+        let new_session = match (&*ext, &session) {
+            (Some(prev), Some(next)) => {
+                next.playing && (!prev.playing || prev.provider_id != next.provider_id)
+            }
+            (None, Some(next)) => next.playing,
+            _ => false,
+        };
+        *ext = session;
+        drop(ext);
+        if new_session {
+            self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.state_revision.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -3573,6 +3595,7 @@ impl MusicService {
                 };
                 *self.clock.lock().unwrap() =
                     PlaybackClock::anchored(0, true, 100, state.clock_confidence);
+                self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
                 self.state_revision.fetch_add(1, Ordering::AcqRel);
                 state.clone()
             } else {
@@ -3910,7 +3933,11 @@ impl MusicService {
             .map(|a| a.display_name)
             .or_else(|| zeroconf_username.map(String::from));
         let mut state = self.now_playing.lock().unwrap();
+        let was_playing = state.playing;
         let owner_changed = state.active_provider_id.as_deref() != Some(provider_id);
+        if playing && (!was_playing || owner_changed) {
+            self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if owner_changed || matched_account.is_some() {
             state.active_account_name = matched_account;
         }
