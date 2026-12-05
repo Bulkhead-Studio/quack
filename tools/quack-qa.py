@@ -678,6 +678,7 @@ def compute_voice_consistency(
             failed_extractions.append(key)
             continue
         existing.append((p, sr_p, mono_p))
+    prevalidation_failures = len(failed_extractions)
     speaker_bin = locate_quack_speaker_binary()
 
     embeddings: list[tuple[str, list[float]]] = []
@@ -696,7 +697,7 @@ def compute_voice_consistency(
     )
     tier = "campplus_192d" if runnable_speaker or bundled else "spectral_fallback"
 
-    eligible_count = len(failed_extractions)
+    eligible_count = prevalidation_failures
     if tier == "campplus_192d":
         for p, sr_p, mono_p in existing:
             if len(mono_p) < int(0.4 * max(1, sr_p)):
@@ -730,7 +731,7 @@ def compute_voice_consistency(
             else:
                 failed_extractions.append(key)
 
-    total_eligible = eligible_count if tier == "campplus_192d" else len(existing) + len(failed_extractions)
+    total_eligible = eligible_count if tier == "campplus_192d" else len(existing) + prevalidation_failures
 
     if len(embeddings) < 2:
         return {
@@ -3819,9 +3820,19 @@ def run_self_test() -> dict[str, Any]:
             cons_zero_meta_fail = compute_voice_consistency([same_a, same_b, zero_meta_wav])
             cons_trunc_fail = compute_voice_consistency([same_a, same_b, trunc_wav])
             cons_quiet_ok = compute_voice_consistency([same_a, same_b, quiet_voice])
+        silent_valid_wav = tmp / "silent_valid.wav"
+        write_wav_pcm16(silent_valid_wav, [0] * SAMPLE_RATE_16K)
+        real_spectral = _extract_spectral_mfcc_embedding
+        def _raising_spectral(path: Path, pcm: tuple[int, Any] | None = None) -> list[float] | None:
+            if path == diff_voice:
+                raise RuntimeError("boom")
+            return real_spectral(path, pcm=pcm)
         with patch.dict(globals(), {"locate_quack_speaker_binary": lambda: None}):
             cons_spec_missing = compute_voice_consistency([same_a, same_b, tmp / "missing.wav"])
             cons_spec_trunc = compute_voice_consistency([same_a, same_b, trunc_wav])
+            cons_spec_silent = compute_voice_consistency([silent_valid_wav])
+            with patch.dict(globals(), {"_extract_spectral_mfcc_embedding": _raising_spectral}):
+                cons_spec_raise = compute_voice_consistency([same_a, same_b, diff_voice])
         cons_ok = (
             cons_same["passed"] is True
             and cons_diff["passed"] is False
@@ -3848,6 +3859,16 @@ def run_self_test() -> dict[str, Any]:
             and cons_spec_trunc["passed"] is False
             and len(cons_spec_trunc.get("failed_extractions") or []) == 1
             and cons_spec_trunc["eligible_turn_count"] == 3
+            and cons_spec_silent["tier"] == "spectral_fallback"
+            and cons_spec_silent["passed"] is False
+            and cons_spec_silent["turn_count"] == 0
+            and len(cons_spec_silent.get("failed_extractions") or []) == 1
+            and cons_spec_silent["eligible_turn_count"] == 1
+            and cons_spec_raise["tier"] == "spectral_fallback"
+            and cons_spec_raise["passed"] is False
+            and cons_spec_raise["turn_count"] == 2
+            and len(cons_spec_raise.get("failed_extractions") or []) == 1
+            and cons_spec_raise["eligible_turn_count"] == 3
             and cons_quiet_ok["passed"] is True
             and quiet_voice in called_paths
         )
