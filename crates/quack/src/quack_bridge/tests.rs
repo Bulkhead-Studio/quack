@@ -4272,6 +4272,7 @@ mod wave2_bridge_tests {
     #[test]
     fn project_youtube_after_dial_or_voice_stop_preserves_newer_dial_launch_and_callback_avoids_controller_drop() {
         use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::youtube::YouTubeStatus;
         use std::net::Ipv4Addr;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
@@ -4298,12 +4299,21 @@ mod wave2_bridge_tests {
         let mut cfg = Config::default();
         cfg.paths.state_dir = dir.display().to_string();
         cfg.audio.backend = "null".into();
+        let (innertube_port, player_gate, innertube_task) = {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = std_listener.local_addr().unwrap().port();
+            drop(std_listener);
+            (port, Arc::new(tokio::sync::Notify::new()), None::<tokio::task::JoinHandle<()>>)
+        };
+        let _ = innertube_task;
         let youtube = Arc::new(
             YouTubeService::with_backend(
                 Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
                 YouTubeViewerBackend::NativeGStreamer,
                 None,
             )
+            .unwrap()
+            .with_innertube_base_url(format!("http://127.0.0.1:{innertube_port}"))
             .unwrap(),
         );
         youtube.set_viewer_ready(true);
@@ -4311,6 +4321,37 @@ mod wave2_bridge_tests {
         runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
         let controller = QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
 
+        let innertube_task = {
+            let listener = controller
+                .tokio_rt
+                .block_on(tokio::net::TcpListener::bind(("127.0.0.1", innertube_port)))
+                .unwrap();
+            let gate = Arc::clone(&player_gate);
+            controller.tokio_rt.spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let gate = Arc::clone(&gate);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if !req.contains("/api/lounge/") {
+                            gate.notified().await;
+                        }
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    });
+                }
+            })
+        };
+
+        let _yt_test_guard = controller
+            .tokio_rt
+            .block_on(crate::youtube_player::NATIVE_YT_TEST_LOCK.lock());
+        let _ = crate::youtube_player::take_stop_requested();
         let yt_player = controller.ensure_youtube_player(None);
         let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
         let (core_tx, _core_rx) = std::sync::mpsc::channel();
@@ -4379,6 +4420,10 @@ mod wave2_bridge_tests {
 
         driver.project_youtube(&prepared.screen);
         assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "stop_youtube_receiver_for_idle_revision must not arm STOP_REQUESTED after DIAL stop"
+        );
+        assert!(
             controller
                 .dial
                 .lock()
@@ -4425,6 +4470,10 @@ mod wave2_bridge_tests {
         let ev_v3 = events.try_recv().unwrap();
         driver.project_youtube(&prepared.screen);
         assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "stop_youtube_receiver_for_idle_revision must not arm STOP_REQUESTED after voice stop + POST"
+        );
+        assert!(
             controller
                 .dial
                 .lock()
@@ -4451,6 +4500,10 @@ mod wave2_bridge_tests {
         driver.project_youtube(&prepared.screen);
         let _ = youtube.control("stop", None).unwrap();
         driver.project_youtube(&prepared.screen);
+        assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "non-DIAL stop reconciliation must not arm global STOP_REQUESTED"
+        );
         let get_stopped = controller.tokio_rt.block_on(send_dial_http(
             dial_addr,
             format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
@@ -4459,6 +4512,282 @@ mod wave2_bridge_tests {
             get_stopped.contains("<state>stopped</state>"),
             "non-DIAL stop with no pending POST must reconcile DIAL to stopped: {get_stopped}"
         );
+
+        // 1C. Earlier voice stop + completed pairingCode= DIAL launch must keep <state>running</state>
+        // across project_youtube, while a subsequent voice stop clears DIAL to <state>stopped</state>.
+        let _ = youtube.control("stop", None).unwrap();
+        let post_pair = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: close\r\n\r\npairingCode=pair-abc123"
+            ),
+        ));
+        assert!(post_pair.starts_with("HTTP/1.1 201"));
+        let ev_pair = events.try_recv().unwrap();
+        let url_pair = match ev_pair {
+            crate::dial::DialEvent::LaunchYouTube { ref url, .. } => url.clone(),
+            crate::dial::DialEvent::StopYouTube { .. } => panic!("expected LaunchYouTube"),
+        };
+        let params_pair = crate::dial::parse_launch_params(&url_pair);
+        assert_eq!(params_pair.pairing_code.as_deref(), Some("pair-abc123"));
+        let revs_pair = (youtube.launch_revision(), youtube.stop_revision());
+        crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+            ev_pair.clone(),
+            params_pair,
+            revs_pair,
+            controller.tokio_rt.handle(),
+            &youtube,
+            &yt_player,
+            &controller.dial,
+            controller.stop_competing_media_callback(),
+            Arc::new(|| {}),
+        );
+        for _ in 0..50 {
+            if !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch(),
+            "pairingCode DIAL launch should finish offline via closed mock port"
+        );
+        driver.project_youtube(&prepared.screen);
+        assert!(!crate::youtube_player::take_stop_requested());
+        let get_pair_running = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(
+            get_pair_running.contains("<state>running</state>"),
+            "completed pairingCode DIAL launch after earlier stop must keep DIAL running: {get_pair_running}"
+        );
+        let _ = youtube.control("stop", None).unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(!crate::youtube_player::take_stop_requested());
+        let get_pair_stopped = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(
+            get_pair_stopped.contains("<state>stopped</state>"),
+            "subsequent voice stop must clear completed pairingCode DIAL launch: {get_pair_stopped}"
+        );
+
+        // Earlier voice stop + completed empty-body POST /apps/YouTube launch follows the same rule.
+        let _ = youtube.control("stop", None).unwrap();
+        let post_empty = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        ));
+        assert!(post_empty.starts_with("HTTP/1.1 201"));
+        let ev_empty = events.try_recv().unwrap();
+        let url_empty = match ev_empty {
+            crate::dial::DialEvent::LaunchYouTube { ref url, .. } => url.clone(),
+            crate::dial::DialEvent::StopYouTube { .. } => panic!("expected LaunchYouTube"),
+        };
+        let params_empty = crate::dial::parse_launch_params(&url_empty);
+        assert!(params_empty.video_id.is_none() && params_empty.pairing_code.is_none());
+        let revs_empty = (youtube.launch_revision(), youtube.stop_revision());
+        crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+            ev_empty.clone(),
+            params_empty,
+            revs_empty,
+            controller.tokio_rt.handle(),
+            &youtube,
+            &yt_player,
+            &controller.dial,
+            controller.stop_competing_media_callback(),
+            Arc::new(|| {}),
+        );
+        for _ in 0..50 {
+            if !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch()
+        );
+        driver.project_youtube(&prepared.screen);
+        assert!(!crate::youtube_player::take_stop_requested());
+        let get_empty_running = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(
+            get_empty_running.contains("<state>running</state>"),
+            "completed empty-body DIAL launch after earlier stop must keep DIAL running: {get_empty_running}"
+        );
+        let _ = youtube.control("stop", None).unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(!crate::youtube_player::take_stop_requested());
+        let get_empty_stopped = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(
+            get_empty_stopped.contains("<state>stopped</state>"),
+            "subsequent voice stop must clear completed empty-body DIAL launch: {get_empty_stopped}"
+        );
+
+        // Superseded-by-mid-dispatch voice stop: POST pairingCode -> voice stop + project_youtube
+        // (skipped while pending_launch_seq is set) -> dispatch_dial_launch runs against stale revs
+        // -> atomic cancel clears DIAL back to <state>stopped</state>.
+        let post_stale = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\npairingCode=pair-stale"
+            ),
+        ));
+        assert!(post_stale.starts_with("HTTP/1.1 201"));
+        let ev_stale = events.try_recv().unwrap();
+        let url_stale = match ev_stale {
+            crate::dial::DialEvent::LaunchYouTube { ref url, .. } => url.clone(),
+            crate::dial::DialEvent::StopYouTube { .. } => panic!("expected LaunchYouTube"),
+        };
+        let params_stale = crate::dial::parse_launch_params(&url_stale);
+        assert_eq!(params_stale.pairing_code.as_deref(), Some("pair-stale"));
+        let revs_stale = (youtube.launch_revision(), youtube.stop_revision());
+        let _ = youtube.control("stop", None).unwrap();
+        driver.project_youtube(&prepared.screen);
+        crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+            ev_stale.clone(),
+            params_stale,
+            revs_stale,
+            controller.tokio_rt.handle(),
+            &youtube,
+            &yt_player,
+            &controller.dial,
+            controller.stop_competing_media_callback(),
+            Arc::new(|| {}),
+        );
+        for _ in 0..50 {
+            if !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch()
+        );
+        assert!(!crate::youtube_player::take_stop_requested());
+        let get_stale_stopped = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(
+            get_stale_stopped.contains("<state>stopped</state>"),
+            "pairingCode DIAL launch superseded mid-dispatch by voice stop must resolve to stopped: {get_stale_stopped}"
+        );
+
+        // 1D. Delayed stop_youtube_receiver_for_idle_revision once qkLullaby02 is active/playing
+        // must never arm STOP_REQUESTED or stop qkLullaby02 across UI projection, and all idle
+        // reconciliation branches (handled >= stop_rev, yt_player == None, yt_player == Some) must
+        // never arm global STOP_REQUESTED while clearing active state when truly idle.
+        let (idle_l, idle_s) = (youtube.launch_revision(), youtube.stop_revision());
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkLullaby02"), None))
+            .unwrap();
+        let (play_l, play_s) = (youtube.launch_revision(), youtube.stop_revision());
+        driver.project_youtube(&prepared.screen);
+        assert!(yt_player.activate_for_test("qkLullaby02", play_l, play_s));
+        assert!(crate::youtube_player::is_active());
+        controller.stop_youtube_receiver_for_idle_revision(idle_l, idle_s);
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "stale idle reconciliation must not arm STOP_REQUESTED while qkLullaby02 is active"
+        );
+        assert!(crate::youtube_player::is_active());
+        let active_pb = youtube.playback_state();
+        assert_eq!(active_pb.video_id.as_deref(), Some("qkLullaby02"));
+        assert_eq!(active_pb.status, YouTubeStatus::Playing);
+
+        #[cfg(feature = "qa")]
+        crate::ui::webview::qa_set_youtube_active(true);
+        let _ = youtube.control("stop", None).unwrap();
+        let (idle_l2, idle_s2) = (youtube.launch_revision(), youtube.stop_revision());
+        let prev_handled = controller.handled_youtube_stop_revision.load(Ordering::Acquire);
+        assert!(prev_handled < idle_s2);
+
+        // Branch 1: handled_youtube_stop_revision >= stop_rev
+        controller
+            .handled_youtube_stop_revision
+            .store(idle_s2, Ordering::Release);
+        controller.stop_youtube_receiver_for_idle_revision(idle_l2, idle_s2);
+        assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "Branch 1 (handled >= stop_rev) must never arm global STOP_REQUESTED"
+        );
+
+        // Branch 2 with yt_player == None
+        controller
+            .handled_youtube_stop_revision
+            .store(idle_s2.saturating_sub(1), Ordering::Release);
+        let saved_player = controller.youtube_player.lock().unwrap().take();
+        controller.stop_youtube_receiver_for_idle_revision(idle_l2, idle_s2);
+        *controller.youtube_player.lock().unwrap() = saved_player;
+        assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "Branch 2 (yt_player == None) must never arm global STOP_REQUESTED"
+        );
+
+        // Branch 2 with yt_player == Some(...)
+        controller
+            .handled_youtube_stop_revision
+            .store(prev_handled, Ordering::Release);
+        controller.stop_youtube_receiver_for_idle_revision(idle_l2, idle_s2);
+        assert!(!crate::youtube_player::is_active());
+        assert!(
+            !crate::youtube_player::take_stop_requested(),
+            "Branch 2 (yt_player == Some) must stop via stop_player_if_service_idle without STOP_REQUESTED"
+        );
+        #[cfg(feature = "qa")]
+        assert!(!crate::ui::webview::youtube_active());
+        driver.project_youtube(&prepared.screen);
 
         // 2. Shutdown lock-order safety: stop_competing_media_callback holds Weak/leaf handles only,
         // runs cleanly under YouTubeService::playback while alive, and becomes a no-op once controller drops.
@@ -4472,6 +4801,9 @@ mod wave2_bridge_tests {
 
         drop(driver);
         drop(yt_player);
+        innertube_task.abort();
+        player_gate.notify_waiters();
+        drop(_yt_test_guard);
         drop(controller);
         assert!(
             weak_ctrl.upgrade().is_none(),

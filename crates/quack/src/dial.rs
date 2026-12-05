@@ -143,6 +143,7 @@ struct AppState {
     seq: u64,
     pending_stop_seq: Option<u64>,
     pending_launch_seq: Option<u64>,
+    launched_at_stop_rev: Option<u64>,
 }
 
 struct HttpApp {
@@ -251,11 +252,10 @@ impl DialServer {
         Some(f())
     }
 
-    /// Execute `f` while holding `self.state` iff `event` is current, and consume
-    /// `pending_stop_seq` or `pending_launch_seq` atomically in the same critical section.
-    pub fn consume_if_event_current<R>(
+    fn consume_if_event_current_inner<R>(
         &self,
         event: &DialEvent,
+        launched_at_stop_rev: Option<u64>,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let mut state = self.state.lock().unwrap();
@@ -269,16 +269,43 @@ impl DialServer {
             }
             DialEvent::LaunchYouTube { seq, .. } if state.pending_launch_seq == Some(*seq) => {
                 state.pending_launch_seq = None;
+                state.launched_at_stop_rev = launched_at_stop_rev;
             }
             _ => {}
         }
         Some(out)
     }
 
+    /// Execute `f` while holding `self.state` iff `event` is current, and consume
+    /// `pending_stop_seq` or `pending_launch_seq` atomically in the same critical section.
+    pub fn consume_if_event_current<R>(
+        &self,
+        event: &DialEvent,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.consume_if_event_current_inner(event, None, f)
+    }
+
+    /// Consume a current `LaunchYouTube` event and record the YouTube service `stop_rev`
+    /// at which that launch completed, so earlier voice stops cannot clear the finished DIAL app.
+    pub fn consume_launch_at_stop_rev<R>(
+        &self,
+        event: &DialEvent,
+        stop_rev: u64,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.consume_if_event_current_inner(event, Some(stop_rev), f)
+    }
+
     #[cfg(test)]
     pub fn state_lock_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
         let state = Arc::clone(&self.state);
         Arc::new(move || state.try_lock().is_err())
+    }
+
+    #[cfg(test)]
+    pub fn has_pending_launch(&self) -> bool {
+        self.state.lock().unwrap().pending_launch_seq.is_some()
     }
 
     /// Update persistent YouTube Lounge `screenId` advertised inside `GET /apps/YouTube` `<additionalData>`.
@@ -295,12 +322,7 @@ impl DialServer {
         }
     }
 
-    /// Call when the bridge closes YouTube itself or cannot complete a DIAL launch.
-    pub fn mark_youtube_stopped(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.pending_stop_seq.is_some() {
-            return;
-        }
+    fn clear_youtube_state_locked(state: &mut AppState) {
         let seq = if state.launch.is_some() {
             state.seq.wrapping_add(1)
         } else {
@@ -316,25 +338,26 @@ impl DialServer {
         };
     }
 
-    /// Mark YouTube stopped in DIAL only when neither a DIAL stop nor a newer DIAL launch is pending.
-    pub fn mark_youtube_stopped_if_no_pending_launch(&self) {
+    /// Call when the bridge closes YouTube itself or cannot complete a DIAL launch.
+    pub fn mark_youtube_stopped(&self) {
         let mut state = self.state.lock().unwrap();
-        if state.pending_stop_seq.is_some() || state.pending_launch_seq.is_some() {
+        if state.pending_stop_seq.is_some() {
             return;
         }
-        let seq = if state.launch.is_some() {
-            state.seq.wrapping_add(1)
-        } else {
-            state.seq
-        };
-        let screen_id = state.lounge_screen_id.clone();
-        *state = AppState {
-            launch: None,
-            additional_data: BTreeMap::new(),
-            lounge_screen_id: screen_id,
-            seq,
-            ..AppState::default()
-        };
+        Self::clear_youtube_state_locked(&mut state);
+    }
+
+    /// Mark YouTube stopped in DIAL only when neither a DIAL stop/launch is pending nor this
+    /// completed launch already observed `stop_rev` or newer.
+    pub fn mark_youtube_stopped_for_stop_rev(&self, stop_rev: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending_stop_seq.is_some()
+            || state.pending_launch_seq.is_some()
+            || state.launched_at_stop_rev.is_some_and(|rev| rev >= stop_rev)
+        {
+            return;
+        }
+        Self::clear_youtube_state_locked(&mut state);
     }
 
     /// Clear a pending DIAL launch iff `event` is a `LaunchYouTube` event that is still current.
@@ -744,6 +767,7 @@ impl HttpApp {
                     state.additional_data.clear();
                     state.pending_stop_seq = None;
                     state.pending_launch_seq = Some(next_seq);
+                    state.launched_at_stop_rev = None;
                 }
                 (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())
             }

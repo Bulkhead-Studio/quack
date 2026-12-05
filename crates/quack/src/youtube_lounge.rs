@@ -330,15 +330,23 @@ impl YouTubeLounge {
                     .as_ref()
                     .is_some_and(|srv| srv.event_is_current(&dial_event))
             };
-            let clear_pending_launch = || {
-                if let Some(srv) = dial.lock().unwrap().as_ref() {
-                    let _ = srv.consume_if_event_current(&dial_event, || ());
-                }
-            };
             let cancel_stale_or_failed_launch = || {
                 if let Some(srv) = dial.lock().unwrap().as_ref() {
                     let _ = srv.cancel_launch_if_event_current(&dial_event);
                 }
+            };
+            let complete_non_video_launch = || {
+                youtube.with_playback_locked(|_pb, _cur_l, cur_s| {
+                    let guard = dial.lock().unwrap();
+                    let Some(srv) = guard.as_ref() else {
+                        return;
+                    };
+                    if cur_s != expected_revs.1 {
+                        let _ = srv.cancel_launch_if_event_current(&dial_event);
+                    } else {
+                        let _ = srv.consume_launch_at_stop_rev(&dial_event, expected_revs.1, || ());
+                    }
+                });
             };
             if let Some(ref vid) = params.video_id {
                 if !is_dial_current()
@@ -357,10 +365,14 @@ impl YouTubeLounge {
                         |commit| {
                             let guard = dial.lock().unwrap();
                             if let Some(srv) = guard.as_ref() {
-                                let _ = srv.consume_if_event_current(&dial_event, || {
-                                    commit();
-                                    stop_competing();
-                                });
+                                let _ = srv.consume_launch_at_stop_rev(
+                                    &dial_event,
+                                    expected_revs.1,
+                                    || {
+                                        commit();
+                                        stop_competing();
+                                    },
+                                );
                             }
                         },
                     )
@@ -394,6 +406,10 @@ impl YouTubeLounge {
                 if !is_dial_current() {
                     return;
                 }
+                if youtube.stop_revision() != expected_revs.1 {
+                    cancel_stale_or_failed_launch();
+                    return;
+                }
                 if let Ok(Some(sid)) = youtube.lounge_get_screen_by_pairing_code(code).await {
                     log::info!(
                         event = "dial_pairing_resolved",
@@ -401,9 +417,9 @@ impl YouTubeLounge {
                         "DIAL pairingCode resolved via YouTube Lounge"
                     );
                 }
-                clear_pending_launch();
+                complete_non_video_launch();
             } else {
-                clear_pending_launch();
+                complete_non_video_launch();
             }
         });
     }

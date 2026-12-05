@@ -359,6 +359,13 @@ impl YouTubePlayer {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn activate_for_test(&self, video_id: &str, launch_rev: u64, stop_rev: u64) -> bool {
+        let mut st = lock(&self.0.state);
+        self.commit_play_locked(&mut st, video_id, false, (launch_rev, stop_rev))
+            .is_some()
+    }
+
     fn spawn_play_tasks(
         &self,
         generation: u64,
@@ -3708,65 +3715,192 @@ mod tests {
         NATIVE_YT_VISIBLE.store(true, Ordering::Release);
 
         // While st.active_video_id is still set BEFORE Eos, active EOS countdown or mismatched
-        // service status/video ID must fence both revisioned and unrevisioned State events cleanly.
+        // service status/video ID must fence both revisioned and true unrevisioned (revs == None)
+        // FirstFrame / State events cleanly.
         let _ = yt.control("pause", None).unwrap();
         yt.set_eos_countdown(Some(5));
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-        player.on_event_for_child(
-            YouTubePlayerEvent::State {
-                state: "playing".into(),
-            },
-            gen1,
-            Some(77),
-            Some("qkLullaby02"),
-            Some((rev, stop)),
-        );
-        player.on_event(
-            YouTubePlayerEvent::State {
-                state: "playing".into(),
-            },
-            gen1,
-        );
-        assert_eq!(yt.playback_state().status, YouTubeStatus::Paused);
-        assert_eq!(yt.playback_state().eos_countdown_secs, Some(5));
-        assert!(!is_visible());
+        for (revs_label, set_unrevisioned) in [("revisioned", false), ("unrevisioned", true)] {
+            {
+                let mut st = lock(&player.0.state);
+                if set_unrevisioned {
+                    st.active_launch_revision = None;
+                    st.active_stop_revision = None;
+                } else {
+                    st.active_launch_revision = Some(rev);
+                    st.active_stop_revision = Some(stop);
+                }
+            }
+            if set_unrevisioned {
+                player.on_event(
+                    YouTubePlayerEvent::FirstFrame {
+                        width: 1280,
+                        height: 720,
+                        latency_ms: 40,
+                    },
+                    gen1,
+                );
+                player.on_event(
+                    YouTubePlayerEvent::State {
+                        state: "playing".into(),
+                    },
+                    gen1,
+                );
+            } else {
+                player.on_event_for_child(
+                    YouTubePlayerEvent::FirstFrame {
+                        width: 1280,
+                        height: 720,
+                        latency_ms: 40,
+                    },
+                    gen1,
+                    Some(77),
+                    Some("qkLullaby02"),
+                    Some((rev, stop)),
+                );
+                player.on_event_for_child(
+                    YouTubePlayerEvent::State {
+                        state: "playing".into(),
+                    },
+                    gen1,
+                    Some(77),
+                    Some("qkLullaby02"),
+                    Some((rev, stop)),
+                );
+            }
+            assert_eq!(yt.playback_state().status, YouTubeStatus::Paused, "{revs_label} playing while paused+EOS");
+            assert_eq!(yt.playback_state().eos_countdown_secs, Some(5));
+            assert!(!is_visible(), "{revs_label} FirstFrame/playing must stay invisible under EOS countdown");
+        }
 
         let _ = yt.control("resume", None).unwrap();
-        {
-            let mut st = lock(&player.0.state);
-            st.paused = false;
+        for (revs_label, set_unrevisioned) in [("revisioned", false), ("unrevisioned", true)] {
+            {
+                let mut st = lock(&player.0.state);
+                st.paused = false;
+                if set_unrevisioned {
+                    st.active_launch_revision = None;
+                    st.active_stop_revision = None;
+                } else {
+                    st.active_launch_revision = Some(rev);
+                    st.active_stop_revision = Some(stop);
+                }
+            }
+            if set_unrevisioned {
+                player.on_event(
+                    YouTubePlayerEvent::State {
+                        state: "paused".into(),
+                    },
+                    gen1,
+                );
+            } else {
+                player.on_event_for_child(
+                    YouTubePlayerEvent::State {
+                        state: "paused".into(),
+                    },
+                    gen1,
+                    Some(77),
+                    Some("qkLullaby02"),
+                    Some((rev, stop)),
+                );
+            }
+            assert_eq!(yt.playback_state().status, YouTubeStatus::Playing, "{revs_label} paused while playing+EOS");
+            assert!(!lock(&player.0.state).paused);
+            assert_eq!(yt.playback_state().eos_countdown_secs, Some(5));
         }
-        player.on_event_for_child(
-            YouTubePlayerEvent::State {
-                state: "paused".into(),
-            },
-            gen1,
-            Some(77),
-            Some("qkLullaby02"),
-            Some((rev, stop)),
-        );
-        player.on_event(
-            YouTubePlayerEvent::State {
-                state: "paused".into(),
-            },
-            gen1,
-        );
-        assert_eq!(yt.playback_state().status, YouTubeStatus::Playing);
-        assert!(!lock(&player.0.state).paused);
-        assert_eq!(yt.playback_state().eos_countdown_secs, Some(5));
 
+        // Unrevisioned mismatched-video check (`qkDuckSng01` in service, player holds `qkLullaby02`, revs == None).
         yt.set_eos_countdown(None);
         let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+        {
+            let mut st = lock(&player.0.state);
+            st.active_video_id = Some("qkLullaby02".into());
+            st.active_launch_revision = None;
+            st.active_stop_revision = None;
+            st.paused = false;
+        }
+        player.on_event(
+            YouTubePlayerEvent::FirstFrame {
+                width: 1280,
+                height: 720,
+                latency_ms: 40,
+            },
+            gen1,
+        );
         player.on_event(
             YouTubePlayerEvent::State {
                 state: "playing".into(),
+            },
+            gen1,
+        );
+        player.on_event(
+            YouTubePlayerEvent::State {
+                state: "paused".into(),
             },
             gen1,
         );
         assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkDuckSng01"));
-        assert!(!is_visible(), "unrevisioned playing must reject mismatched active video_id");
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Playing);
+        assert!(!lock(&player.0.state).paused);
+        assert!(!is_visible(), "unrevisioned events must reject mismatched active video_id");
 
+        // Service Idle (`yt.stop()`) must reject FirstFrame/playing/paused for both revs == None
+        // and matching Some((idle_rev, idle_stop)).
+        assert!(yt.stop());
+        let (idle_rev, idle_stop) = (yt.launch_revision(), yt.stop_revision());
+        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+        for use_matching_revs in [false, true] {
+            {
+                let mut st = lock(&player.0.state);
+                st.active_video_id = Some("qkLullaby02".into());
+                st.paused = false;
+                if use_matching_revs {
+                    st.active_launch_revision = Some(idle_rev);
+                    st.active_stop_revision = Some(idle_stop);
+                } else {
+                    st.active_launch_revision = None;
+                    st.active_stop_revision = None;
+                }
+            }
+            let expected = use_matching_revs.then_some((idle_rev, idle_stop));
+            player.on_event_for_child(
+                YouTubePlayerEvent::FirstFrame {
+                    width: 1280,
+                    height: 720,
+                    latency_ms: 40,
+                },
+                gen1,
+                Some(77),
+                Some("qkLullaby02"),
+                expected,
+            );
+            player.on_event_for_child(
+                YouTubePlayerEvent::State {
+                    state: "playing".into(),
+                },
+                gen1,
+                Some(77),
+                Some("qkLullaby02"),
+                expected,
+            );
+            player.on_event_for_child(
+                YouTubePlayerEvent::State {
+                    state: "paused".into(),
+                },
+                gen1,
+                Some(77),
+                Some("qkLullaby02"),
+                expected,
+            );
+            let pb = yt.playback_state();
+            assert_eq!(pb.status, YouTubeStatus::Idle);
+            assert!(pb.video_id.is_none());
+            assert!(!lock(&player.0.state).paused);
+            assert!(!is_visible());
+        }
+
+        // Restore live playback + up_next + player revisions before exercising EOS countdown.
         let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
         yt.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
             video_id: "qkDuckSng01".into(),
@@ -3778,9 +3912,12 @@ mod tests {
         let (rev, stop) = (yt.launch_revision(), yt.stop_revision());
         {
             let mut st = lock(&player.0.state);
+            st.active_video_id = Some("qkLullaby02".into());
             st.active_launch_revision = Some(rev);
             st.active_stop_revision = Some(stop);
+            st.paused = false;
         }
+        NATIVE_YT_ACTIVE.store(true, Ordering::Release);
         NATIVE_YT_VISIBLE.store(true, Ordering::Release);
 
         // Eos clears visibility and starts 5s EOS countdown on service.

@@ -3967,20 +3967,30 @@ impl MusicService {
         }
 
         let explicit_target = explicit_provider.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_explicit = explicit_target.and_then(|target| self.find_provider(target).ok());
         let targets_local_session = local_active
-            && explicit_target.is_none_or(|target| {
-                observed_active_id
+            && explicit_target.is_none_or(|target| match resolved_explicit.as_ref() {
+                Some(provider) => observed_active_id
                     .as_deref()
-                    .is_some_and(|id| target.eq_ignore_ascii_case(id))
-                    || match self.find_provider(target) {
-                        Ok(provider) => observed_active_id.as_deref() == Some(provider.id()),
-                        Err(_) => observed_provider_kind
-                            .is_some_and(|k| MusicProviderKind::from_alias(target) == Some(k)),
-                    }
+                    .is_some_and(|id| id.eq_ignore_ascii_case(provider.id())),
+                None => {
+                    observed_active_id
+                        .as_deref()
+                        .is_some_and(|id| target.eq_ignore_ascii_case(id))
+                        || observed_provider_kind
+                            .is_some_and(|k| MusicProviderKind::from_alias(target) == Some(k))
+                }
             });
-        let active_id = explicit_target
-            .map(String::from)
-            .or(observed_active_id);
+        let upstream_provider = match explicit_target {
+            Some(_) => resolved_explicit,
+            None => observed_active_id.as_deref().and_then(|pid| {
+                self.providers
+                    .iter()
+                    .find(|p| p.id().eq_ignore_ascii_case(pid))
+                    .cloned()
+                    .or_else(|| self.find_provider(pid).ok())
+            }),
+        };
         if !local_active && explicit_target.is_none() {
             if action == MusicTransportAction::Stop {
                 let hook_guard = self.local_hook_mu.lock().unwrap();
@@ -4124,9 +4134,7 @@ impl MusicService {
         {
             return Ok(self.now_playing());
         }
-        if let Some(ref pid) = active_id
-            && let Ok(provider) = self.find_provider(pid)
-        {
+        if let Some(provider) = upstream_provider {
             let account = self.accounts.active_for(provider.id());
             let fresh_acc = self
                 .ensure_fresh_account(provider.as_ref(), account)
@@ -7637,5 +7645,148 @@ mod tests {
         assert!(active && !paused);
         assert_eq!(play_calls, 1);
         assert_eq!(stop_calls, 0);
+
+        // Part C: Colliding display_name vs id ("front_provider" displays "mock_music" ahead of
+        // native-active "mock_music" displaying "Native Music"): explicit target "mock_music"
+        // must resolve ONCE to Provider 0 and never touch Provider 1 or its native decoder.
+        struct NamedMockMusicProvider {
+            inner: GateableMockMusicProvider,
+            display_name: &'static str,
+            control_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl MusicProvider for NamedMockMusicProvider {
+            fn id(&self) -> &str {
+                self.inner.id()
+            }
+            fn kind(&self) -> MusicProviderKind {
+                self.inner.kind()
+            }
+            fn display_name(&self) -> &str {
+                self.display_name
+            }
+            fn priority(&self) -> u8 {
+                self.inner.priority()
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                self.inner.capabilities()
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                self.inner.discovery_info()
+            }
+            fn has_usable_backend(&self, account: Option<&MusicAccount>) -> bool {
+                self.inner.has_usable_backend(account)
+            }
+            async fn search(
+                &self,
+                query: &str,
+                limit: usize,
+                account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                self.inner.search(query, limit, account).await
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                self.inner.play(track, account).await
+            }
+            async fn control(
+                &self,
+                action: MusicTransportAction,
+                account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                self.control_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.control(action, account).await
+            }
+            async fn start_account_link(
+                &self,
+                label: Option<&str>,
+                lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                self.inner.start_account_link(label, lan_callback_url).await
+            }
+            async fn poll_account_link(
+                &self,
+                challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                self.inner.poll_account_link(challenge_id).await
+            }
+        }
+
+        let dir_c = tempfile::tempdir().unwrap();
+        let accounts_c = Arc::new(MusicAccountStore::open(dir_c.path()).unwrap());
+        let p0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let svc_c = Arc::new(MusicService::with_providers(
+            vec![
+                Arc::new(NamedMockMusicProvider {
+                    inner: GateableMockMusicProvider {
+                        id: "front_provider",
+                        gate: None,
+                        control_gate: None,
+                    },
+                    display_name: "mock_music",
+                    control_calls: Arc::clone(&p0_calls),
+                }),
+                Arc::new(NamedMockMusicProvider {
+                    inner: GateableMockMusicProvider {
+                        id: "mock_music",
+                        gate: None,
+                        control_gate: None,
+                    },
+                    display_name: "Native Music",
+                    control_calls: Arc::clone(&p1_calls),
+                }),
+            ],
+            accounts_c,
+            Some("mock_music".into()),
+            None,
+        ));
+        let decoder_c = FakeNativeDecoder::new();
+        let hook_calls_c = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        svc_c.attach_local_play_hook(decoder_c.play_hook());
+        {
+            let decoder_hook = decoder_c.control_hook();
+            let hook_calls_c = Arc::clone(&hook_calls_c);
+            svc_c.attach_local_control_hook(Arc::new(move |act| {
+                hook_calls_c.fetch_add(1, Ordering::SeqCst);
+                decoder_hook(act);
+            }));
+        }
+        let (_, disp_c, np_c) = svc_c.play("C", Some("Native Music"), None).await.unwrap();
+        assert!(disp_c.started && np_c.playing);
+        assert_eq!(np_c.active_provider_id.as_deref(), Some("mock_music"));
+
+        let np_pause = svc_c.control(MusicTransportAction::Pause, Some("mock_music")).await.unwrap();
+        assert_eq!(p0_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p1_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hook_calls_c.load(Ordering::SeqCst), 0);
+        let (active_c, _, paused_c, play_calls_c, stop_calls_c) = decoder_c.snapshot();
+        assert!(active_c && !paused_c);
+        assert_eq!(play_calls_c, 1);
+        assert_eq!(stop_calls_c, 0);
+        assert_eq!(np_pause.active_provider_id.as_deref(), Some("mock_music"));
+        assert!(np_pause.playing && !np_pause.paused);
+
+        let np_implicit_pause = svc_c.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert_eq!(p0_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hook_calls_c.load(Ordering::SeqCst), 1);
+        let (active_c, _, paused_c, _, _) = decoder_c.snapshot();
+        assert!(active_c && paused_c);
+        assert!(np_implicit_pause.paused && !np_implicit_pause.playing);
+
+        let np_native_play = svc_c
+            .control(MusicTransportAction::Play, Some("Native Music"))
+            .await
+            .unwrap();
+        assert_eq!(p0_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p1_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(hook_calls_c.load(Ordering::SeqCst), 2);
+        let (active_c, _, paused_c, _, _) = decoder_c.snapshot();
+        assert!(active_c && !paused_c);
+        assert!(np_native_play.playing && !np_native_play.paused);
     }
 }

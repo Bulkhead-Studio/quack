@@ -1462,41 +1462,42 @@ impl QuackApplianceController {
         stop_rev: u64,
     ) {
         if self.handled_youtube_stop_revision.load(Ordering::Acquire) >= stop_rev {
-            let still_idle = self.runtime.ctx.youtube.with_playback_locked(|pb, cur_l, cur_s| {
-                cur_l == launch_rev
+            self.runtime.ctx.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+                if cur_l == launch_rev
                     && cur_s == stop_rev
                     && matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
+                {
+                    #[cfg(feature = "qa")]
+                    crate::ui::webview::qa_set_youtube_active(false);
+                }
             });
-            if still_idle {
-                crate::ui::webview::request_close_youtube();
-            }
             return;
         }
         let yt_player = self.youtube_player.lock().unwrap().clone();
-        let stopped = if let Some(yt_player) = yt_player {
-            yt_player.stop_player_if_service_idle(launch_rev, stop_rev, || {
+        if let Some(yt_player) = yt_player {
+            let _ = yt_player.stop_player_if_service_idle(launch_rev, stop_rev, || {
+                #[cfg(feature = "qa")]
+                crate::ui::webview::qa_set_youtube_active(false);
                 let dial = self.dial.lock().unwrap();
                 if let Some(server) = dial.as_ref() {
-                    server.mark_youtube_stopped_if_no_pending_launch();
+                    server.mark_youtube_stopped_for_stop_rev(stop_rev);
                 }
-            })
+            });
         } else {
             self.runtime.ctx.youtube.with_playback_locked(|pb, cur_l, cur_s| {
                 if cur_l != launch_rev
                     || cur_s != stop_rev
                     || !matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
                 {
-                    return false;
+                    return;
                 }
+                #[cfg(feature = "qa")]
+                crate::ui::webview::qa_set_youtube_active(false);
                 let dial = self.dial.lock().unwrap();
                 if let Some(server) = dial.as_ref() {
-                    server.mark_youtube_stopped_if_no_pending_launch();
+                    server.mark_youtube_stopped_for_stop_rev(stop_rev);
                 }
-                true
-            })
-        };
-        if stopped {
-            crate::ui::webview::request_close_youtube();
+            });
         }
     }
 
