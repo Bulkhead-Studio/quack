@@ -298,35 +298,31 @@ impl RuntimeContext {
         stop_now_if_current: impl FnOnce(u64, u64) -> Option<u64>,
         reconcile_idle: impl FnOnce(u64) -> u64,
     ) -> Option<u64> {
-        enum Action {
-            Stale,
-            ReconcileIdle(u64),
-            StopNow,
+        let mut guard = self.music_youtube_stop.lock().unwrap();
+        if self.music.stop_fence_epoch() != expected_stop_fence
+            || self.music.playback_session_epoch() != music_epoch
+        {
+            return None;
         }
-        let action = {
-            let mut guard = self.music_youtube_stop.lock().unwrap();
-            if self.music.stop_fence_epoch() != expected_stop_fence
-                || self.music.playback_session_epoch() != music_epoch
-            {
-                Action::Stale
-            } else {
-                match *guard {
-                    Some((ep, Some(yt_stop_rev), false)) if ep == music_epoch => {
-                        *guard = Some((music_epoch, Some(yt_stop_rev), true));
-                        Action::ReconcileIdle(yt_stop_rev)
-                    }
-                    Some((ep, _, true)) if ep >= music_epoch => Action::Stale,
-                    _ => {
-                        *guard = Some((music_epoch, None, true));
-                        Action::StopNow
-                    }
+        match *guard {
+            Some((ep, Some(yt_stop_rev), false)) if ep == music_epoch => {
+                *guard = Some((music_epoch, Some(yt_stop_rev), true));
+                drop(guard);
+                Some(reconcile_idle(yt_stop_rev))
+            }
+            Some((ep, _, true)) if ep >= music_epoch => None,
+            _ => {
+                // Keep `music_youtube_stop` held across `stop_now_if_current` (canonical order:
+                // `music_youtube_stop -> L1 -> L2 -> L3 -> leaves`) so a concurrent `music.play`
+                // cannot observe an uncommitted claim, skip its own stop, and let UI `StopNow`
+                // advance `stop_revision` beneath the next touch tap.
+                if let Some(yt_stop_rev) = stop_now_if_current(music_epoch, expected_stop_fence) {
+                    *guard = Some((music_epoch, Some(yt_stop_rev), true));
+                    Some(yt_stop_rev)
+                } else {
+                    None
                 }
             }
-        };
-        match action {
-            Action::Stale => None,
-            Action::ReconcileIdle(yt_stop_rev) => Some(reconcile_idle(yt_stop_rev)),
-            Action::StopNow => stop_now_if_current(music_epoch, expected_stop_fence),
         }
     }
 
@@ -4808,12 +4804,35 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let yt_stop_rev = c.youtube.stop_revision();
                     let (track, dispatch, now_playing, ownership) = match c
                         .music
-                        .play_with_history_for_speaker_with_ownership(
+                        .play_with_history_for_speaker_with_commit_fence(
                             query,
                             provider,
                             account,
                             recent.as_deref(),
                             speaker_id.as_deref(),
+                            |track, dispatch, commit_now_playing| {
+                                let is_youtube_wpe =
+                                    track.provider_kind == crate::music::MusicProviderKind::YouTube
+                                        && dispatch.mode == "youtube_wpe"
+                                        && !track.track_id.trim().is_empty();
+                                if !dispatch.started || is_youtube_wpe {
+                                    let _ = commit_now_playing();
+                                } else {
+                                    // Canonical lock order:
+                                    // `music_youtube_stop -> L2 (YouTubeService::playback) -> now_playing -> leaves`
+                                    let mut guard = c.music_youtube_stop.lock().unwrap();
+                                    let _ = c.youtube.stop_if_current(|commit_yt| {
+                                        if let Some(my_epoch) = commit_now_playing() {
+                                            commit_yt();
+                                            let new_stop_rev = c.youtube.stop_revision();
+                                            *guard = Some((my_epoch, Some(new_stop_rev), false));
+                                            let _ = c.sounds.stop();
+                                            let _ = c.ambient.stop();
+                                            let _ = c.settings.set_active_app("airplay");
+                                        }
+                                    });
+                                }
+                            },
                         )
                         .await
                     {
@@ -4869,23 +4888,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         "reason": "media.stop",
                                     }));
                                 }
-                            } else {
-                                let (_, still_active) = c.stop_youtube_once_for_music_epoch_and_run(
-                                    music_epoch,
-                                    stop_epoch,
-                                    || {
-                                        let _ = c.sounds.stop();
-                                        let _ = c.ambient.stop();
-                                        let _ = c.settings.set_active_app("airplay");
-                                    },
-                                );
-                                if !still_active {
-                                    return Ok(json!({
-                                        "ok": false,
-                                        "superseded": true,
-                                        "reason": "media.stop",
-                                    }));
-                                }
+                            } else if c.music.stop_fence_epoch() != stop_epoch
+                                || c.music.playback_session_epoch() != music_epoch
+                            {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "superseded": true,
+                                    "reason": "media.stop",
+                                }));
                             }
                         }
                     }
@@ -12115,6 +12125,159 @@ mod tests {
         assert_eq!(rt_2b.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
         assert_eq!(rt_2b.ctx.youtube.stop_revision(), yt_rev_before_2b);
         assert_eq!(rt_2b.ctx.settings.get().active_app, "airplay");
+
+        // Part 2B-2 (Delegate 24/25): Zero-sleep deterministic proof that `youtube_wpe` holds
+        // `MusicService::now_playing` while committing YouTube playback under `L2`, preventing
+        // `ingest_receiver_state` from slipping between validation and the cross-service commit.
+        let dir2b2 = tempdir().unwrap();
+        let yt_2b2 = Arc::new(
+            YouTubeService::new(
+                Arc::new(GatedWpeCatalog {
+                    started: std::sync::Mutex::new(None),
+                    release: {
+                        let s = Arc::new(tokio::sync::Semaphore::new(0));
+                        s.add_permits(1);
+                        s
+                    },
+                }),
+                None,
+            )
+            .unwrap(),
+        );
+        yt_2b2.set_viewer_ready(true);
+        let provider_wpe_2b2 = Arc::new(GatedMusicProvider {
+            id: "youtube_music",
+            kind: MusicProviderKind::YouTube,
+            mode: "youtube_wpe",
+            started_override: AtomicBool::new(true),
+            play_calls: AtomicUsize::new(1),
+            first_started: std::sync::Mutex::new(None),
+            first_release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let accounts_2b2 = Arc::new(MusicAccountStore::open(dir2b2.path()).unwrap());
+        let music_2b2 = Arc::new(MusicService::with_providers(
+            vec![provider_wpe_2b2],
+            accounts_2b2,
+            Some("youtube_music".into()),
+            None,
+        ));
+        let music_probe_2b2 = Arc::clone(&music_2b2);
+        let mut rt_cfg_2b2 = QuackRuntimeConfig::new(dir2b2.path());
+        rt_cfg_2b2.allow_media_fixtures = true;
+        rt_cfg_2b2.music_service = Some(music_2b2);
+        rt_cfg_2b2.youtube_service = Some(Arc::clone(&yt_2b2));
+        let rt_2b2 = Arc::new(QuackRuntime::new(rt_cfg_2b2).unwrap());
+
+        let hook_ran_2b2 = Arc::new(AtomicBool::new(false));
+        let hook_ran_probe = Arc::clone(&hook_ran_2b2);
+        yt_2b2.set_in_commit_hook(move || {
+            assert!(
+                music_probe_2b2.is_now_playing_locked(),
+                "MusicService::now_playing must be held across youtube_wpe commit under L2"
+            );
+            hook_ran_probe.store(true, Ordering::Release);
+        });
+        let wpe_res_2b2 = rt_2b2
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "duck video" }),
+            )
+            .await;
+        assert!(wpe_res_2b2.ok, "{:?}", wpe_res_2b2.output);
+        assert!(hook_ran_2b2.load(Ordering::Acquire));
+        assert_eq!(
+            rt_2b2.ctx.youtube.playback_state().status,
+            YouTubeStatus::Playing
+        );
+        assert_eq!(rt_2b2.ctx.settings.get().active_app, "youtube");
+    }
+
+    #[test]
+    fn reconcile_music_youtube_stop_holds_lock_across_stop_now() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let youtube = Arc::new(crate::youtube::YouTubeService::with_fixture());
+        youtube.set_viewer_ready(true);
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path());
+        rt_cfg.youtube_service = Some(youtube);
+        let rt = Arc::new(QuackRuntime::new(rt_cfg).unwrap());
+
+        rt.ctx.music.ingest_receiver_state(
+            "spotify",
+            crate::music::MusicProviderKind::Spotify,
+            "Spotify",
+            "Song Lock",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            0,
+            crate::music::ClockConfidence::Exact,
+            None,
+        );
+        let ep = rt.ctx.music.playback_session_epoch();
+        let fence = rt.ctx.music.stop_fence_epoch();
+        let s0 = rt.ctx.youtube.stop_revision();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let rt_reconcile = Arc::clone(&rt);
+        let reconcile_thread = std::thread::spawn(move || {
+            rt_reconcile.ctx.reconcile_music_youtube_stop_for_epoch(
+                ep,
+                fence,
+                |_ep, _fence| {
+                    assert!(
+                        rt_reconcile.ctx.music_youtube_stop.try_lock().is_err(),
+                        "music_youtube_stop lock must be held across StopNow commit"
+                    );
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release timed out");
+                    Some(rt_reconcile.ctx.youtube.stop_with_revision().1)
+                },
+                |rev| rev,
+            )
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let tool_stop_done = Arc::new(AtomicBool::new(false));
+        let rt_tool = Arc::clone(&rt);
+        let b_tool = Arc::clone(&barrier);
+        let done_tool = Arc::clone(&tool_stop_done);
+        let tool_thread = std::thread::spawn(move || {
+            b_tool.wait();
+            let res = rt_tool.ctx.stop_youtube_once_for_music_epoch(ep, fence);
+            done_tool.store(true, Ordering::Release);
+            res
+        });
+
+        barrier.wait();
+        assert!(
+            rt.ctx.music_youtube_stop.try_lock().is_err(),
+            "music_youtube_stop must stay locked while StopNow is uncommitted"
+        );
+        assert!(
+            !tool_stop_done.load(Ordering::Acquire),
+            "stop_youtube_once_for_music_epoch must block until StopNow commits"
+        );
+
+        release_tx.send(()).unwrap();
+        let rec_res = reconcile_thread.join().unwrap();
+        let tool_res = tool_thread.join().unwrap();
+        assert_eq!(rec_res, Some(s0 + 1));
+        assert_eq!(tool_res, None);
+        assert!(tool_stop_done.load(Ordering::Acquire));
+        assert_eq!(rt.ctx.youtube.stop_revision(), s0 + 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

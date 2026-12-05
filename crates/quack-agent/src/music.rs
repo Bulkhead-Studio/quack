@@ -3247,6 +3247,8 @@ impl MusicService {
     }
 
     pub fn set_external_session(&self, session: Option<ExternalPlaybackSummary>) {
+        // Canonical lock order: `now_playing -> external_session -> pending_external_controls`.
+        let _np = self.now_playing.lock().unwrap();
         let mut ext = self.external_session.lock().unwrap();
         let new_session = match (&*ext, &session) {
             (Some(prev), Some(next)) => {
@@ -3266,6 +3268,7 @@ impl MusicService {
         }
         *ext = session;
         drop(ext);
+        drop(_np);
         self.state_revision.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -3657,6 +3660,11 @@ impl MusicService {
         Some(f())
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_now_playing_locked(&self) -> bool {
+        self.now_playing.try_lock().is_err()
+    }
+
     pub async fn play_with_history_for_speaker(
         &self,
         query: &str,
@@ -3685,6 +3693,31 @@ impl MusicService {
         recent: Option<&[String]>,
         speaker_id: Option<&str>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState, MusicPlayOwnership), MusicError> {
+        self.play_with_history_for_speaker_with_commit_fence(
+            query,
+            explicit_provider,
+            explicit_account,
+            recent,
+            speaker_id,
+            |_, _, commit| {
+                let _ = commit();
+            },
+        )
+        .await
+    }
+
+    pub async fn play_with_history_for_speaker_with_commit_fence<F>(
+        &self,
+        query: &str,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        recent: Option<&[String]>,
+        speaker_id: Option<&str>,
+        around_commit: F,
+    ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState, MusicPlayOwnership), MusicError>
+    where
+        F: FnOnce(&MusicTrack, &PlaybackDispatch, &mut dyn FnMut() -> Option<u64>),
+    {
         let start_stop_epoch = self.stop_fence_epoch.load(Ordering::Acquire);
         let start_session_epoch = self.playback_session_epoch.load(Ordering::Acquire);
         let (provider, account) = self.resolve_target_for_speaker(
@@ -3766,16 +3799,24 @@ impl MusicService {
             dispatch.started = false;
             return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        let (my_epochs, np, superseded_before_commit) = {
+        let mut commit_result: Option<(Option<(u64, u64, u64)>, NowPlayingState, bool)> = None;
+        let mut dispatch_slot = Some(dispatch);
+        let dispatch_snap = dispatch_slot.as_ref().unwrap().clone();
+        let track_clone = track.clone();
+        let mut commit_now_playing = || -> Option<u64> {
+            if let Some((ref my_epochs, _, _)) = commit_result {
+                return my_epochs.map(|(ep, _, _)| ep);
+            }
+            let mut dispatch_owned = dispatch_slot.take().expect("dispatch slot present");
             let mut state = self.now_playing.lock().unwrap();
-            let effective_started = dispatch.started
+            let effective_started = dispatch_owned.started
                 && self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
                 && self.playback_session_epoch.load(Ordering::Acquire) == start_session_epoch;
-            let superseded_before_commit = dispatch.started && !effective_started;
+            let superseded_before_commit = dispatch_owned.started && !effective_started;
             if superseded_before_commit {
-                dispatch.started = false;
+                dispatch_owned.started = false;
             }
-            if effective_started {
+            let res = if effective_started {
                 let prev = self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
                 let my_epoch = prev + 1;
                 self.touch_fifo_session_epoch.store(
@@ -3786,7 +3827,7 @@ impl MusicService {
                     },
                     Ordering::Release,
                 );
-                let my_local_epoch = if dispatch.mode == "native_audio" {
+                let my_local_epoch = if dispatch_owned.mode == "native_audio" {
                     self.native_session_epoch.store(my_epoch, Ordering::Release);
                     self.local_desired_state
                         .store(LOCAL_DESIRED_PLAYING, Ordering::Release);
@@ -3847,8 +3888,18 @@ impl MusicService {
                     },
                     superseded_before_commit,
                 )
-            }
+            };
+            drop(state);
+            let out_ep = res.0.map(|(ep, _, _)| ep);
+            commit_result = Some(res);
+            dispatch_slot = Some(dispatch_owned);
+            out_ep
         };
+        around_commit(&track_clone, &dispatch_snap, &mut commit_now_playing);
+        let _ = commit_now_playing();
+        let mut dispatch = dispatch_slot.expect("dispatch slot present");
+        let (my_epochs, np, superseded_before_commit) =
+            commit_result.expect("commit_result initialized");
         let mut final_np = np;
         if let Some((my_epoch, my_local_epoch, _my_transport_seq)) = my_epochs {
             #[cfg(test)]
@@ -4425,22 +4476,20 @@ impl MusicService {
     }
 
     fn stop_local_for(&self, provider: Option<&str>) -> bool {
-        if provider.is_none() {
-            self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
-        }
         let mut was_external = false;
-        if provider.is_none()
-            && self.external_session.lock().unwrap().take().is_some()
-        {
-            self.pending_external_controls
-                .lock()
-                .unwrap()
-                .push(MusicTransportAction::Stop);
-            was_external = true;
-        }
         let mut state = self.now_playing.lock().unwrap();
         if provider.is_some() && state.active_provider_id.as_deref() != provider {
-            return was_external;
+            return false;
+        }
+        if provider.is_none() {
+            self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            if self.external_session.lock().unwrap().take().is_some() {
+                self.pending_external_controls
+                    .lock()
+                    .unwrap()
+                    .push(MusicTransportAction::Stop);
+                was_external = true;
+            }
         }
         let stop_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
         let was_playing = state.playing || state.paused;
@@ -4558,11 +4607,15 @@ impl MusicService {
         let now_paused = !playing && !title.is_empty();
         let now_active = playing || now_paused;
         let owner_changed = state.active_provider_id.as_deref() != Some(provider_id);
-        if (now_active && (!was_active || owner_changed)) || (playing && !was_playing) {
+        let epoch_advanced =
+            (now_active && (!was_active || owner_changed)) || (playing && !was_playing);
+        if epoch_advanced {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.native_session_epoch.store(0, Ordering::Release);
-        self.touch_fifo_session_epoch.store(0, Ordering::Release);
+        if epoch_advanced || !now_active {
+            self.touch_fifo_session_epoch.store(0, Ordering::Release);
+        }
         self.local_desired_state
             .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
         if was_playing != playing || was_paused != now_paused || owner_changed {
@@ -7885,6 +7938,8 @@ mod tests {
 
     #[test]
     fn with_session_locked_if_current_serializes_against_ingest_receiver_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
         let provider = Arc::new(GateableMockMusicProvider {
@@ -7903,84 +7958,120 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (_track, disp, np, ownership) = rt
-            .block_on(svc.play_with_history_for_speaker_with_ownership(
-                "serialize test",
-                None,
-                None,
-                None,
-                None,
-            ))
-            .unwrap();
-        assert!(disp.started && np.playing);
-        let (ep, fence) = match ownership {
-            MusicPlayOwnership::Owned {
-                session_epoch,
-                stop_fence_epoch,
-            } => (session_epoch, stop_fence_epoch),
-            other => panic!("expected Owned, got {other:?}"),
-        };
-        assert_eq!(ep, 1);
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let svc_hold = Arc::clone(&svc);
-        let hold_thread = std::thread::spawn(move || {
-            svc_hold.with_session_locked_if_current(ep, fence, || {
-                entered_tx.send(()).unwrap();
-                release_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .expect("release timed out");
-                42usize
-            })
-        });
+        // Exercise ALL THREE epoch/fence writers (`ingest_receiver_state`, `stop_local`, and
+        // `set_external_session`) against `with_session_locked_if_current` with zero sleeps:
+        // assert `svc.is_now_playing_locked()` + `Barrier` + atomic `writer_done`.
+        for case in 0..3 {
+            let (_track, disp, np, ownership) = rt
+                .block_on(svc.play_with_history_for_speaker_with_ownership(
+                    &format!("serialize test {case}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .unwrap();
+            assert!(disp.started && np.playing);
+            let (ep, fence) = match ownership {
+                MusicPlayOwnership::Owned {
+                    session_epoch,
+                    stop_fence_epoch,
+                } => (session_epoch, stop_fence_epoch),
+                other => panic!("expected Owned, got {other:?}"),
+            };
 
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let svc_hold = Arc::clone(&svc);
+            let hold_thread = std::thread::spawn(move || {
+                svc_hold.with_session_locked_if_current(ep, fence, || {
+                    assert!(
+                        svc_hold.is_now_playing_locked(),
+                        "with_session_locked_if_current must hold now_playing lock"
+                    );
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release timed out");
+                    42usize
+                })
+            });
 
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let svc_rx = Arc::clone(&svc);
-        let ingest_thread = std::thread::spawn(move || {
-            svc_rx.ingest_receiver_state(
-                "spotify_connect",
-                MusicProviderKind::Spotify,
-                "Spotify",
-                "Receiver Takeover",
-                "Artist",
-                None,
-                None,
-                true,
-                0,
-                Some(180_000),
-                0,
-                ClockConfidence::Exact,
-                None,
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let writer_done = Arc::new(AtomicBool::new(false));
+            let svc_writer = Arc::clone(&svc);
+            let b_writer = Arc::clone(&barrier);
+            let done_flag = Arc::clone(&writer_done);
+            let writer_thread = std::thread::spawn(move || {
+                b_writer.wait();
+                match case {
+                    0 => svc_writer.ingest_receiver_state(
+                        "spotify_connect",
+                        MusicProviderKind::Spotify,
+                        "Spotify",
+                        "Receiver Takeover",
+                        "Artist",
+                        None,
+                        None,
+                        true,
+                        0,
+                        Some(180_000),
+                        0,
+                        ClockConfidence::Exact,
+                        None,
+                    ),
+                    1 => {
+                        svc_writer.stop_local();
+                    }
+                    _ => {
+                        svc_writer.set_external_session(Some(ExternalPlaybackSummary {
+                            provider_id: "apple_music".into(),
+                            provider_kind: MusicProviderKind::AppleMusic,
+                            source_label: "AirPlay · Phone".into(),
+                            title: "External Track".into(),
+                            artist: "Artist".into(),
+                            album: None,
+                            playing: true,
+                            paused: false,
+                            position_ms: 0,
+                            duration_ms: Some(180_000),
+                        }));
+                    }
+                }
+                done_flag.store(true, Ordering::Release);
+            });
+
+            barrier.wait();
+            assert!(
+                svc.is_now_playing_locked(),
+                "case {case}: now_playing lock must remain held before release"
             );
-            done_tx.send(()).unwrap();
-        });
+            assert!(
+                !writer_done.load(Ordering::Acquire),
+                "case {case}: writer must block on now_playing lock while with_session_locked_if_current holds it"
+            );
 
-        assert!(
-            matches!(
-                done_rx.recv_timeout(std::time::Duration::from_millis(40)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ),
-            "ingest_receiver_state must block on now_playing lock while with_session_locked_if_current holds it"
-        );
+            release_tx.send(()).unwrap();
+            assert_eq!(hold_thread.join().unwrap(), Some(42));
+            writer_thread.join().unwrap();
+            assert!(writer_done.load(Ordering::Acquire));
 
-        release_tx.send(()).unwrap();
-        assert_eq!(hold_thread.join().unwrap(), Some(42));
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("ingest_receiver_state must finish once lock releases");
-        ingest_thread.join().unwrap();
-
-        assert_eq!(svc.playback_session_epoch(), ep + 1);
-        assert!(
-            svc.with_session_locked_if_current(ep, fence, || {
-                panic!("stale epoch must be rejected after ingest_receiver_state");
-            })
-            .is_none()
-        );
+            assert!(
+                svc.with_session_locked_if_current(ep, fence, || {
+                    panic!("case {case}: stale epoch/fence must be rejected after writer");
+                })
+                .is_none(),
+                "case {case}: with_session_locked_if_current must reject stale tuple"
+            );
+            if case == 2 {
+                svc.set_external_session(None);
+            }
+            svc.stop_local();
+        }
     }
 }

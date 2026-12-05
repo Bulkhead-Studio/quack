@@ -81,6 +81,8 @@ pub enum UiEvent {
         target: String,
         action: quack_agent::music::MusicTransportAction,
     },
+    /// Stop active AirPlay audio only if its session sequence still matches `expected_seq`.
+    AirPlayStopIfSeq(u64),
     /// "Interrompi" on the mirroring page.
     MirrorStop,
     MirrorAction(u64, crate::airplay::VideoAction),
@@ -864,6 +866,7 @@ pub struct Core {
     mic_switch_off: bool,
     airplay_on: bool,
     now_playing: Option<crate::airplay::NowPlaying>,
+    airplay_session_seq: u64,
     external_media_playing: bool,
     /// When AirPlay / Music / YouTube playback began, used to hold local `"Stop"` off while AEC3 converges.
     external_media_started_at: Option<Instant>,
@@ -1127,6 +1130,7 @@ impl Core {
             mic_switch_off: false,
             airplay_on: true,
             now_playing: None,
+            airplay_session_seq: 0,
             external_media_playing: false,
             external_media_started_at: None,
             dnd_until: None,
@@ -2622,6 +2626,14 @@ impl Core {
             }
             UiEvent::ControlTile(k) => self.on_control_tile(&k),
             UiEvent::MusicTransport { target, action } => self.on_music_action(target, action),
+            UiEvent::AirPlayStopIfSeq(expected_seq) => {
+                if self.airplay_session_seq == expected_seq {
+                    self.on_music_action(
+                        "airplay".into(),
+                        quack_agent::music::MusicTransportAction::Stop,
+                    );
+                }
+            }
             UiEvent::MirrorAction(session, action) => {
                 if let Some(m) = &self.d.music {
                     m.video_action(session, action);
@@ -2983,8 +2995,31 @@ impl Core {
     }
 
     fn set_airplay_now_playing(&mut self, now_playing: Option<crate::airplay::NowPlaying>) {
+        let prev_audio = self
+            .now_playing
+            .as_ref()
+            .is_some_and(crate::airplay::NowPlaying::is_audio_session);
+        let prev_playing = self
+            .now_playing
+            .as_ref()
+            .is_some_and(|n| n.is_audio_session() && n.playing);
+        let prev_source = self.now_playing.as_ref().map(|n| n.source.as_str());
+        let next_audio = now_playing
+            .as_ref()
+            .is_some_and(crate::airplay::NowPlaying::is_audio_session);
+        let next_playing = now_playing
+            .as_ref()
+            .is_some_and(|n| n.is_audio_session() && n.playing);
+        let next_source = now_playing.as_ref().map(|n| n.source.as_str());
+        if prev_audio != next_audio
+            || (!prev_playing && next_playing)
+            || (prev_audio && next_audio && prev_source != next_source)
+        {
+            self.airplay_session_seq = self.airplay_session_seq.wrapping_add(1).max(1);
+        }
         self.now_playing = now_playing.clone();
-        self.quack.set_airplay_music(now_playing.clone());
+        self.quack
+            .set_airplay_music_with_seq(now_playing.clone(), self.airplay_session_seq);
         self.ui(UiCommand::Music(now_playing));
         self.sync_mic_guards();
     }
@@ -7013,6 +7048,32 @@ mod tests {
         core.handle(CoreEvent::Ui(UiEvent::Stop));
         assert!(core.now_playing.is_none());
         assert!(ui_rx.try_iter().any(|cmd| matches!(cmd, UiCommand::Music(None))));
+
+        // 7. Versioned AirPlayStopIfSeq drops stale stop after replacement AirPlay session arrives.
+        let mut ap1 = crate::airplay::NowPlaying::default();
+        ap1.source = "Phone 1".into();
+        ap1.title = "Song 1".into();
+        ap1.set_playing(true);
+        core.set_airplay_now_playing(Some(ap1));
+        let seq1 = core.airplay_session_seq;
+        assert!(seq1 > 0);
+
+        let mut ap2 = crate::airplay::NowPlaying::default();
+        ap2.source = "Phone 2".into();
+        ap2.title = "Song 2".into();
+        ap2.set_playing(true);
+        core.set_airplay_now_playing(Some(ap2));
+        let seq2 = core.airplay_session_seq;
+        assert!(seq2 > seq1);
+
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(seq1)));
+        assert_eq!(
+            core.now_playing.as_ref().map(|n| n.title.as_str()),
+            Some("Song 2"),
+            "stale AirPlayStopIfSeq must not clear replacement AirPlay session"
+        );
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(seq2)));
+        assert!(core.now_playing.is_none());
     }
 
     #[cfg(feature = "qa")]

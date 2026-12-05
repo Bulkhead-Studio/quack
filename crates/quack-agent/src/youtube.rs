@@ -1267,6 +1267,8 @@ pub struct YouTubeService {
     before_stop_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_commit_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    in_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl YouTubeService {
@@ -1328,6 +1330,8 @@ impl YouTubeService {
             before_stop_lock_hook: Mutex::new(None),
             #[cfg(test)]
             before_commit_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            in_commit_hook: Mutex::new(None),
         })
     }
 
@@ -1566,6 +1570,11 @@ impl YouTubeService {
     #[cfg(test)]
     pub fn set_before_commit_lock_hook(&self, hook: impl FnOnce() + Send + 'static) {
         *self.before_commit_lock_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub fn set_in_commit_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.in_commit_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub async fn open_with_search_if_stop_unmodified_and_run<R>(
@@ -2081,6 +2090,10 @@ impl YouTubeService {
                 *self.last_results.lock().unwrap() = results;
             }
             let state = self.commit_video_playback_locked(&mut pb, video, 0, true);
+            #[cfg(test)]
+            if let Some(hook) = self.in_commit_hook.lock().unwrap().take() {
+                hook();
+            }
             let side = on_commit();
             (state, side)
         };
