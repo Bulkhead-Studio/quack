@@ -9431,6 +9431,18 @@ mod wave2_bridge_tests {
         driver.sync_now(&prepared.screen);
         Screen::set_page(&prepared.screen, "home");
 
+        let ap_dir = tempfile::tempdir().unwrap();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let (music_rx, transport_key) = crate::airplay::Music::new_headless_qa(
+            "Quack",
+            ap_dir.path(),
+            player.clone(),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .unwrap();
+
         let mut core = Core::new(
             CoreConfig::default(),
             Deps {
@@ -9444,19 +9456,29 @@ mod wave2_bridge_tests {
                 volume: None,
                 wake_stats: Arc::new(Mutex::new(None)),
                 stop_flag: None,
-                music: None,
+                music: Some(music_rx.clone()),
             },
             Arc::clone(&controller),
             core_tx,
         );
 
-        // AirPlay arrives PAUSED (session_gen=1) before `project_music` sees it (`last_airplay_audio_active == false`).
-        let mut ap = crate::airplay::NowPlaying::default();
-        ap.source = "iPhone Early".into();
-        ap.title = "AirPlay Early".into();
-        ap.session_gen = 1;
-        ap.set_playing(false);
-        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap)));
+        // Case A: AirPlay arrives PAUSED on live receiver before `project_music` sees it, then
+        // `sounds.play` preempts it, and same-gen resume arrives BEFORE `AirPlayStopIfSeq`.
+        music_rx.qa_push_line("@hc client iPhone Early", &transport_key);
+        music_rx.qa_push_line("@hc meta minm AirPlay Early", &transport_key);
+        music_rx.qa_push_line("@hc meta-end", &transport_key);
+        let mut ap_gen1 = None;
+        for ev in ev_rx.try_iter() {
+            if let crate::airplay::MusicEvent::Now(ref np) = ev
+                && np.is_audio_session()
+            {
+                ap_gen1 = Some(np.clone());
+            }
+            core.handle(CoreEvent::Music(ev));
+        }
+        let ap = ap_gen1.expect("live receiver must emit Now for AirPlay Early");
+        let gen1 = ap.session_gen;
+        assert!(gen1 > 0);
         let seq = controller.airplay_session_seq.load(Ordering::Acquire);
         assert!(seq > 0);
         assert_eq!(core.airplay_session_seq, seq);
@@ -9477,10 +9499,7 @@ mod wave2_bridge_tests {
 
         // Same-generation playing resume arrives BEFORE the first UI tick: Core must keep `seq`
         // unchanged and the bridge cleared-seq fence must reject it without closing sound/ambient.
-        let mut ap_resume = crate::airplay::NowPlaying::default();
-        ap_resume.source = "iPhone Early".into();
-        ap_resume.title = "AirPlay Early".into();
-        ap_resume.session_gen = 1;
+        let mut ap_resume = ap;
         ap_resume.set_playing(true);
         core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap_resume)));
         assert_eq!(
@@ -9544,10 +9563,94 @@ mod wave2_bridge_tests {
         for ev in events {
             core.handle(ev);
         }
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
         assert!(
             core.now_playing.is_none(),
             "delivering AirPlayStopIfSeq({seq}) must clear preempted Core now_playing"
         );
+
+        // Case B: Stop reaches Core FIRST (clearing `airplay_dacp_gen` to 0) BEFORE a queued
+        // same-gen `Now(playing=true)` and BEFORE `Gone`: `airplay_stopped_gen` must still
+        // block resurrection of `gen2` while allowing a brand-new `gen3` session afterward.
+        music_rx.qa_push_line("@hc client iPhone Early 2", &transport_key);
+        music_rx.qa_push_line("@hc meta minm Track 2", &transport_key);
+        music_rx.qa_push_line("@hc meta-end", &transport_key);
+        let mut ap_gen2 = None;
+        for ev in ev_rx.try_iter() {
+            if let crate::airplay::MusicEvent::Now(ref np) = ev
+                && np.is_audio_session()
+            {
+                ap_gen2 = Some(np.clone());
+            }
+            core.handle(CoreEvent::Music(ev));
+        }
+        let mut queued_resume = ap_gen2.expect("live receiver must emit Now for Track 2");
+        let gen2 = queued_resume.session_gen;
+        assert!(gen2 > gen1);
+        queued_resume.set_playing(true);
+        let seq2 = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(seq2 > seq);
+        let _ = core_rx.try_iter().count();
+
+        assert!(
+            controller
+                .invoke_sync(
+                    CallerPrincipal::FamilyVoice,
+                    "sounds.play",
+                    json!({ "subject": "bell" }),
+                )
+                .ok
+        );
+        let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+        driver.project_music(&prepared.screen);
+        let stop_events2: Vec<_> = core_rx.try_iter().collect();
+        for ev in stop_events2 {
+            core.handle(ev);
+        }
+        let seq_after_stop = core.airplay_session_seq;
+        // Intentionally do NOT drain `Gone` from `ev_rx` yet: deliver stale queued resume first!
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(
+            queued_resume,
+        )));
+        assert!(
+            core.now_playing.is_none(),
+            "queued same-gen resume after Stop before Gone must not resurrect AirPlay ({gen2})"
+        );
+        assert!(controller.airplay_music.lock().unwrap().is_none());
+        assert_eq!(core.airplay_session_seq, seq_after_stop);
+        assert!(
+            controller
+                .runtime
+                .ctx
+                .sounds
+                .active()
+                .is_some_and(|s| s.playing),
+            "queued same-gen resume after Stop must not close active Sound Pack"
+        );
+        assert!(
+            controller.runtime.ctx.ambient.state().active,
+            "queued same-gen resume after Stop must not stop active ambient"
+        );
+
+        // Drain `Gone`, then connect a genuinely new AirPlay sender `gen3 > gen2`: must succeed.
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+        music_rx.qa_push_line("@hc client iPhone Fresh 3", &transport_key);
+        music_rx.qa_push_line("@hc meta minm Track 3", &transport_key);
+        music_rx.qa_push_line("@hc meta-end", &transport_key);
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert!(
+            core.now_playing
+                .as_ref()
+                .is_some_and(|n| n.title == "Track 3" && n.session_gen > gen2),
+            "fresh AirPlay gen3 after stopped gen2 must connect cleanly"
+        );
+        assert!(core.airplay_session_seq > seq_after_stop);
     }
 
     #[test]
@@ -9684,5 +9787,188 @@ mod wave2_bridge_tests {
             Some("iPad B")
         );
         assert!(controller.airplay_mirror_seq() > 0);
+    }
+
+    #[test]
+    fn delayed_airplay_teardown_never_stops_newer_youtube_wpe_music_launch() {
+        use quack_agent::music::{
+            AccountLinkChallenge, AccountLinkPoll, DiscoveryAdvertisement, MusicAccount,
+            MusicAccountStore, MusicCapabilities, MusicError, MusicProvider, MusicProviderKind,
+            MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use quack_agent::youtube::{YouTubeService, YouTubeStatus};
+
+        struct YouTubeWpeMusicProvider;
+
+        #[async_trait::async_trait]
+        impl MusicProvider for YouTubeWpeMusicProvider {
+            fn id(&self) -> &str {
+                "yt_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTube
+            }
+            fn display_name(&self) -> &str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                1
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: "dQw4w9WgXcQ".into(),
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    title: "YT Music Track".into(),
+                    artist: "Artist".into(),
+                    album: None,
+                    duration_ms: Some(180_000),
+                    cover_url: None,
+                    play_uri: "youtube://dQw4w9WgXcQ".into(),
+                }])
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "youtube_wpe".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: None,
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let accounts = Arc::new(MusicAccountStore::open(&rt_dir).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(YouTubeWpeMusicProvider)],
+            accounts,
+            Some("yt_music".into()),
+            None,
+        ));
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        runtime_cfg.music_service = Some(Arc::clone(&music));
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *controller.before_airplay_teardown_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let ctrl_ap = Arc::clone(&controller);
+        let ap_thread = std::thread::spawn(move || {
+            let mut ap = crate::airplay::NowPlaying::default();
+            ap.source = "iPhone Delayed".into();
+            ap.title = "AirPlay Track".into();
+            ap.session_gen = 1;
+            ap.set_playing(true);
+            ctrl_ap.set_airplay_music(Some(ap));
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("AirPlay commit must pause at before_airplay_teardown_hook");
+        let ap_seq = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(ap_seq > 0);
+
+        // Newer `music.play` YouTube WPE handoff commits while external shadow is still active!
+        let res = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({ "query": "yt_track" }),
+        );
+        assert!(res.ok, "{:?}", res.output);
+        let yt_state = youtube.playback_state();
+        assert_eq!(yt_state.status, YouTubeStatus::Playing);
+        assert_eq!(yt_state.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert!(
+            music.is_external_session_active_for_seq(ap_seq),
+            "reproducing exact interleaving: external shadow remains active after youtube_wpe launch"
+        );
+
+        // Release delayed AirPlay teardown: ownership fence must prevent stopping YouTube WPE!
+        release_tx.send(()).unwrap();
+        ap_thread.join().unwrap();
+
+        let yt_after = youtube.playback_state();
+        assert_eq!(
+            yt_after.status,
+            YouTubeStatus::Playing,
+            "delayed AirPlay teardown must NOT stop newer YouTube WPE launch"
+        );
+        assert_eq!(yt_after.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        let np = music.now_playing();
+        assert!(np.playing && !np.paused);
+        assert_eq!(np.title, "YT Music Track");
     }
 }

@@ -13274,24 +13274,28 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(rt.ctx.music.update_external_session_for_seq(
-            42,
-            true,
-            || {
-                Some(Some(ExternalPlaybackSummary {
-                    provider_id: "apple_music".into(),
-                    provider_kind: MusicProviderKind::AppleMusic,
-                    source_label: "AirPlay · Phone".into(),
-                    title: "AirPlay Takeover".into(),
-                    artist: "Artist".into(),
-                    album: None,
-                    playing: true,
-                    paused: false,
-                    position_ms: 0,
-                    duration_ms: Some(180_000),
-                }))
-            },
-        ));
+        assert!(rt
+            .ctx
+            .music
+            .update_external_session_for_seq(
+                42,
+                true,
+                || {
+                    Some(Some(ExternalPlaybackSummary {
+                        provider_id: "apple_music".into(),
+                        provider_kind: MusicProviderKind::AppleMusic,
+                        source_label: "AirPlay · Phone".into(),
+                        title: "AirPlay Takeover".into(),
+                        artist: "Artist".into(),
+                        album: None,
+                        playing: true,
+                        paused: false,
+                        position_ms: 0,
+                        duration_ms: Some(180_000),
+                    }))
+                },
+            )
+            .is_some());
         assert!(rt.ctx.music.is_external_session_active_for_seq(42));
         assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
         let np_during_wpe = rt.ctx.music.now_playing();

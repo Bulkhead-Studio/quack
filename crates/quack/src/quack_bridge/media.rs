@@ -313,35 +313,48 @@ impl QuackApplianceController {
         let should_teardown = (!was_audio && is_audio)
             || (!was_playing && is_playing)
             || (is_audio && seq != 0 && prev_seq != 0 && seq != prev_seq);
-        let committed = self.runtime.ctx.music.update_external_session_for_seq(seq, is_audio, || {
-            let mut ap = self.airplay_music.lock().unwrap();
-            let cur_seq = self.airplay_session_seq.load(Ordering::Acquire);
-            if seq != 0
-                && ((is_audio && seq <= self.airplay_cleared_seq.load(Ordering::Acquire))
-                    || seq < cur_seq)
-            {
-                return None;
-            }
-            *ap = music;
-            self.airplay_session_seq.store(seq, Ordering::Release);
-            Some(ext)
-        });
-        if !committed {
+        let Some((session_epoch, stop_fence)) =
+            self.runtime.ctx.music.update_external_session_for_seq(seq, is_audio, || {
+                let mut ap = self.airplay_music.lock().unwrap();
+                let cur_seq = self.airplay_session_seq.load(Ordering::Acquire);
+                if seq != 0
+                    && ((is_audio && seq <= self.airplay_cleared_seq.load(Ordering::Acquire))
+                        || seq < cur_seq)
+                {
+                    return None;
+                }
+                *ap = music;
+                self.airplay_session_seq.store(seq, Ordering::Release);
+                Some(ext)
+            })
+        else {
             return;
-        }
+        };
         if should_teardown {
-            *self.active_lyrics.lock().unwrap() = None;
+            #[cfg(test)]
+            {
+                let hook = self.before_airplay_teardown_hook.lock().unwrap().take();
+                if let Some(cb) = hook {
+                    cb();
+                }
+            }
             let _ = self.stop_youtube_receiver_with_guard(|commit_stop| {
                 self.runtime
                     .ctx
                     .music
-                    .with_external_session_locked_if_seq(seq, || {
-                        let new_stop_rev = commit_stop();
-                        self.runtime.ctx.sounds.close();
-                        self.runtime.ctx.ambient.stop();
-                        self.runtime.ctx.screensaver.stop();
-                        (new_stop_rev, ())
-                    })
+                    .with_external_session_locked_if_current(
+                        seq,
+                        session_epoch,
+                        stop_fence,
+                        || {
+                            *self.active_lyrics.lock().unwrap() = None;
+                            let new_stop_rev = commit_stop();
+                            self.runtime.ctx.sounds.close();
+                            self.runtime.ctx.ambient.stop();
+                            self.runtime.ctx.screensaver.stop();
+                            (new_stop_rev, ())
+                        },
+                    )
             });
         }
         self.mark_ui_dirty();

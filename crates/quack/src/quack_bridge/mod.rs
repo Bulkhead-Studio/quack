@@ -244,6 +244,8 @@ pub struct QuackApplianceController {
     airplay_cleared_seq: Arc<AtomicU64>,
     airplay_mirror_seq: Arc<AtomicU64>,
     airplay_mirror_seen_seq: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub(crate) before_airplay_teardown_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
     voice_in_conversation: AtomicBool,
@@ -676,6 +678,8 @@ impl QuackApplianceController {
             airplay_cleared_seq: Arc::new(AtomicU64::new(0)),
             airplay_mirror_seq: Arc::new(AtomicU64::new(0)),
             airplay_mirror_seen_seq: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            before_airplay_teardown_hook: Mutex::new(None),
             music_native_player: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),

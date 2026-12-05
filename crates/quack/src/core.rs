@@ -875,6 +875,7 @@ pub struct Core {
     pub(crate) now_playing: Option<crate::airplay::NowPlaying>,
     pub(crate) airplay_session_seq: u64,
     airplay_dacp_gen: u64,
+    airplay_stopped_gen: u64,
     pub(crate) airplay_mirror_session: Option<(String, std::path::PathBuf)>,
     airplay_mirror_seq: u64,
     airplay_mirror_gen: u64,
@@ -1145,6 +1146,7 @@ impl Core {
             now_playing: None,
             airplay_session_seq: 0,
             airplay_dacp_gen: 0,
+            airplay_stopped_gen: 0,
             airplay_mirror_session: None,
             airplay_mirror_seq: 0,
             airplay_mirror_gen: 0,
@@ -3040,6 +3042,10 @@ impl Core {
                     }
                     MusicTransportAction::Stop => {
                         if airplay.drop_session_for_gen(expected_gen) {
+                            if expected_gen != 0 {
+                                self.airplay_stopped_gen =
+                                    self.airplay_stopped_gen.max(expected_gen);
+                            }
                             self.set_airplay_now_playing(None);
                             self.send_control();
                         }
@@ -3047,6 +3053,9 @@ impl Core {
                     _ => (),
                 }
             } else if action == MusicTransportAction::Stop && self.now_playing.is_some() {
+                if expected_gen != 0 {
+                    self.airplay_stopped_gen = self.airplay_stopped_gen.max(expected_gen);
+                }
                 self.set_airplay_now_playing(None);
                 self.send_control();
             }
@@ -3150,8 +3159,8 @@ impl Core {
         match e.clone() {
             crate::airplay::MusicEvent::Now(mut n) => {
                 if n.session_gen != 0
-                    && self.airplay_dacp_gen != 0
-                    && n.session_gen < self.airplay_dacp_gen
+                    && (n.session_gen <= self.airplay_stopped_gen
+                        || (self.airplay_dacp_gen != 0 && n.session_gen < self.airplay_dacp_gen))
                 {
                     return;
                 }
@@ -3211,6 +3220,10 @@ impl Core {
                 return;
             }
             crate::airplay::MusicEvent::Gone => {
+                if self.airplay_dacp_gen != 0 {
+                    self.airplay_stopped_gen =
+                        self.airplay_stopped_gen.max(self.airplay_dacp_gen);
+                }
                 self.set_airplay_now_playing(None);
                 log::info!(event = "airplay_now", playing = false; "AirPlay: session over")
             }
@@ -7969,6 +7982,7 @@ mod tests {
             let _ = hook_entered_tx.send(());
             let _ = hook_release_rx.recv();
         });
+        let done_before_gen1 = music.dacp_worker_done_count();
         core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
             expected_seq: seq1,
             action: MusicTransportAction::Pause,
@@ -7998,7 +8012,14 @@ mod tests {
         assert!(core.now_playing.as_ref().is_some_and(|n| n.title == "Song 2" && n.playing));
 
         let _ = hook_release_tx.send(());
-        std::thread::sleep(Duration::from_millis(80));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while music.dacp_worker_done_count() <= done_before_gen1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            music.dacp_worker_done_count() > done_before_gen1,
+            "superseded gen1 DACP worker must complete cleanly"
+        );
         for ev in ev_rx.try_iter() {
             core.handle(CoreEvent::Music(ev));
         }
@@ -8037,19 +8058,65 @@ mod tests {
         );
         assert!(phone2_reqs.lock().unwrap().is_empty());
 
-        // Replacement seq2 control still governs Phone 2.
+        // Replacement seq2 control still governs Phone 2, and holding `self.0.state` across
+        // final check + nonblocking write blocks concurrent sender takeover until write finishes.
+        let (in_write_entered_tx, in_write_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (in_write_release_tx, in_write_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let state_locked_during_write = Arc::new(AtomicBool::new(false));
+        let state_locked_during_write_c = Arc::clone(&state_locked_during_write);
+        let music_hook_c = music.clone();
+        music.set_in_dacp_write_lock_hook(move || {
+            state_locked_during_write_c
+                .store(music_hook_c.state_is_locked_for_test(), Ordering::Release);
+            let _ = in_write_entered_tx.send(());
+            let _ = in_write_release_rx.recv();
+        });
+        let done_before_gen2 = music.dacp_worker_done_count();
         core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
             expected_seq: seq2,
             action: MusicTransportAction::Pause,
         }));
+        in_write_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("DACP worker must reach write critical section under state lock");
+        assert!(
+            state_locked_during_write.load(Ordering::Acquire),
+            "self.0.state must remain locked across final check and nonblocking write"
+        );
+        let music_t3 = music.clone();
+        let (p3_done_tx, p3_done_rx) = std::sync::mpsc::sync_channel::<u64>(1);
+        let t3 = std::thread::spawn(move || {
+            let gen3 = music_t3.set_test_session_dacp(
+                "iPhone",
+                "Song 3",
+                true,
+                "3333",
+                "ar3",
+                p1_map_addr,
+            );
+            let _ = p3_done_tx.send(gen3);
+        });
+        assert!(
+            p3_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "concurrent sender takeover must block on self.0.state until DACP write completes"
+        );
+        in_write_release_tx.send(()).unwrap();
+        let gen3 = p3_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Phone 3 takeover must complete once DACP write releases state lock");
+        assert!(gen3 > gen2);
+        let _ = t3.join();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while phone2_reqs.lock().unwrap().is_empty() && Instant::now() < deadline {
+        while (phone2_reqs.lock().unwrap().is_empty()
+            || music.dacp_worker_done_count() <= done_before_gen2)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
             *phone2_reqs.lock().unwrap(),
             vec!["GET /ctrl-int/1/pause HTTP/1.1".to_string()],
-            "replacement seq2 transport must control Phone 2"
+            "replacement seq2 transport must control Phone 2 atomically before Phone 3 takes over"
         );
 
         phone1_done.store(true, Ordering::Release);
