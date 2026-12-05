@@ -3696,9 +3696,17 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
             fb_win.set_size(slint::PhysicalSize::new(width, height));
         }
         Screen::set_screensaver_active(w, false);
-        slint::platform::update_timers_and_animations();
-        std::thread::sleep(Duration::from_millis(20));
-        slint::platform::update_timers_and_animations();
+        for _ in 0..40 {
+            slint::platform::update_timers_and_animations();
+            if w.get_qa_transitions_settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            w.get_qa_transitions_settled(),
+            "{label}: orientation and home state must settle before screensaver fade-in"
+        );
 
         let clock_pixels = |img: &SharedPixelBuffer<Rgba8Pixel>| {
             (
@@ -3710,16 +3718,32 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
         assert!(init_home > 1_000 && init_ss == 0, "{label}: home={init_home}, ss={init_ss}");
 
         Screen::set_screensaver_active(w, true);
-        for step in 0..16 {
-            std::thread::sleep(Duration::from_millis(20));
+        let mut saw_mid_fade_in = false;
+        for step in 0..45 {
+            std::thread::sleep(Duration::from_millis(15));
             slint::platform::update_timers_and_animations();
+            let settled = w.get_qa_transitions_settled();
+            if !settled {
+                saw_mid_fade_in = true;
+            }
             let img = w.window().take_snapshot().expect("fade-in screensaver frame");
             let (home_px, ss_px) = clock_pixels(&img);
             assert!(
                 !(home_px > 0 && ss_px > 0),
                 "{label}: double clock during fade-in step {step}: home={home_px}, ss={ss_px}"
             );
+            if settled && step >= 4 {
+                break;
+            }
         }
+        assert!(
+            saw_mid_fade_in,
+            "{label}: fade-in must observe at least one mid-transition frame (!qa_transitions_settled)"
+        );
+        assert!(
+            w.get_qa_transitions_settled(),
+            "{label}: screensaver fade-in must settle within window"
+        );
         let (active_home, active_ss) = clock_pixels(&w.window().take_snapshot().expect("settled screensaver"));
         assert!(
             active_home == 0 && active_ss > 200,
@@ -3727,16 +3751,32 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
         );
 
         Screen::set_screensaver_active(w, false);
-        for step in 0..15 {
-            std::thread::sleep(Duration::from_millis(20));
+        let mut saw_mid_fade_out = false;
+        for step in 0..45 {
+            std::thread::sleep(Duration::from_millis(15));
             slint::platform::update_timers_and_animations();
+            let settled = w.get_qa_transitions_settled();
+            if !settled {
+                saw_mid_fade_out = true;
+            }
             let img = w.window().take_snapshot().expect("fade-out screensaver frame");
             let (home_px, ss_px) = clock_pixels(&img);
             assert!(
                 !(home_px > 0 && ss_px > 0),
                 "{label}: double clock during fade-out step {step}: home={home_px}, ss={ss_px}"
             );
+            if settled && step >= 4 {
+                break;
+            }
         }
+        assert!(
+            saw_mid_fade_out,
+            "{label}: fade-out must observe at least one mid-transition frame (!qa_transitions_settled)"
+        );
+        assert!(
+            w.get_qa_transitions_settled(),
+            "{label}: screensaver fade-out must settle within window"
+        );
         let (closed_home, closed_ss) = clock_pixels(&w.window().take_snapshot().expect("settled closed home"));
         assert!(
             closed_home > 1_000 && closed_ss == 0,

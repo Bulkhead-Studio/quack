@@ -2071,6 +2071,7 @@ impl QuackApplianceController {
                                     .unwrap_or_default();
                             if !saw_user_input_transcript && !safe_heard.trim().is_empty() {
                                 saw_user_input_transcript = true;
+                                barge_in_fence_until_input = false;
                                 if !trailing_same_utterance {
                                     media_stop_succeeded_turn = None;
                                     silent_ack_close_deadline = None;
@@ -2800,6 +2801,8 @@ impl QuackApplianceController {
                                 local_barge_in_suppress_output = false;
                                 continue;
                             }
+                            let preserve_barge_in_fence =
+                                barge_in_fence_until_input && !saw_user_input_transcript;
                             let interrupted_playback = audio_drain_rx.is_some();
                             if interrupted_playback {
                                 dialogue(DialogueUpdate::PlaybackSettled);
@@ -2837,7 +2840,8 @@ impl QuackApplianceController {
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
                             local_barge_in_generation = is_local_barge_in.then_some(provider_turn);
-                            barge_in_fence_until_input = is_local_barge_in;
+                            barge_in_fence_until_input =
+                                is_local_barge_in || preserve_barge_in_fence;
                             tool_loop_guard.reset();
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
@@ -3040,9 +3044,12 @@ impl QuackApplianceController {
                             timer.trace.resumed = true;
                             timer.mark_ws_ready();
                             turn_was_resumed = true;
+                            let preserve_barge_in_fence = barge_in_fence_until_input
+                                && !saw_user_input_transcript
+                                && !provider_responded_in_turn;
                             provider_responded_in_turn = false;
                             saw_user_input_transcript = false;
-                            barge_in_fence_until_input = false;
+                            barge_in_fence_until_input = preserve_barge_in_fence;
                             silent_ack_request_end = None;
                             silent_ack_uttr_finalized = false;
                             media_stop_succeeded_turn = None;
@@ -6978,12 +6985,23 @@ mod capture_tests {
     #[cfg(feature = "qa")]
     #[test]
     fn queued_stale_tool_call_across_local_barge_in_is_fenced_and_server_interrupted_does_not_double_rotate() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::default();
         cfg.paths.state_dir = dir.path().display().to_string();
-        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let rt_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let consent_path = rt_dir.join("voice-learning-consent");
+        std::fs::write(&consent_path, b"enabled").unwrap();
+        std::fs::set_permissions(&consent_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(rt_dir);
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        assert!(
+            controller.runtime().ctx.voice_memory.enabled(),
+            "test must enable personal voice memory so stale-memory-pre-ack exercises the real guard"
+        );
 
         let (core_tx, core_rx) = std::sync::mpsc::channel();
         let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
@@ -7076,6 +7094,41 @@ mod capture_tests {
             "queued stale ToolCall arriving after server Interrupted ack before replacement speech must stay fenced"
         );
 
+        // A repeated server Interrupted or empty trailing TurnComplete before user input must NOT
+        // clear `barge_in_fence_until_input`.
+        session.push_ok(VoiceEvent::Interrupted);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "stale-timer-second-interrupted".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 30, "label": "second-int-stale" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            controller.runtime().ctx.timers.list().is_empty(),
+            "repeated server Interrupted before replacement speech must preserve barge-in fence"
+        );
+
+        // First TurnComplete drains `pending_interrupted_turn_complete`; second reaches the normal
+        // TurnComplete turn-rotation path without user input and must preserve the fence too.
+        session.push_ok(VoiceEvent::TurnComplete);
+        session.push_ok(VoiceEvent::TurnComplete);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "stale-timer-after-empty-tc".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 25, "label": "empty-tc-stale" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            controller.runtime().ctx.timers.list().is_empty(),
+            "empty trailing TurnComplete before replacement speech must preserve barge-in fence"
+        );
+
         // Once replacement InputTranscript arrives, a real timer ToolCall executes cleanly.
         session.push_ok(VoiceEvent::InputTranscript("Set a two minute timer".into()));
         session.push_ok(VoiceEvent::ToolCall {
@@ -7084,7 +7137,7 @@ mod capture_tests {
             arguments: json!({ "action": "set", "duration_secs": 120, "label": "real" }),
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while session.tool_response_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
+        while session.tool_response_count.load(Ordering::Acquire) < 6 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(

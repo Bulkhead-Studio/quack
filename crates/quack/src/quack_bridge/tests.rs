@@ -4174,6 +4174,9 @@ mod wave2_bridge_tests {
     #[cfg(all(feature = "qa", feature = "fbdev"))]
     #[test]
     fn silent_qa_lease_downgrades_existing_audible_lease_and_enables_silent_tap() {
+        use crate::alarms::Alarms;
+        use crate::core::{Core, CoreConfig, Deps, MicControl};
+        use crate::timers::Timers;
         use crate::ui::renderer::{Kind, prepare_fb};
 
         let base = std::env::temp_dir().join(format!(
@@ -4190,10 +4193,18 @@ mod wave2_bridge_tests {
         let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
         let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
         let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
         let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
-        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx.clone());
 
-        // Seed an active audible lease (silent_tap off).
+        // Seed an active audible lease (silent_tap off) and queue an earlier audible QaSilence
+        // event ahead of the downgrade so Core receives them in causal order.
+        let stale_seq = controller.bump_qa_silence_seq();
+        let stale_ev = CoreEvent::QaSilence {
+            mute: false,
+            tap_frames: 48_000 * 30,
+            seq: stale_seq,
+        };
         driver.qa.lease = Some(super::QaLeaseState {
             audible: true,
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -4215,13 +4226,44 @@ mod wave2_bridge_tests {
         assert_eq!(reply["silent_0db"], json!(true));
         assert!(driver.player.tap_snapshot().silent_gate_active);
         assert!(driver.qa.lease.as_ref().is_some_and(|l| !l.audible));
+
+        // Drive a real Core with the older audible event followed by the queued downgrade event:
+        // Core must ignore the stale mute=false event and keep silent_gate_active true.
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio.player(),
+                ui: ui_tx,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&controller),
+            core_tx,
+        );
+        core.handle(stale_ev);
+        assert!(
+            audio.player().tap_snapshot().silent_gate_active,
+            "stale earlier QaSilence(mute: false) must never undo silent_0db"
+        );
         let mut saw_qa_mute = false;
         while let Ok(ev) = core_rx.try_recv() {
-            if matches!(ev, CoreEvent::QaSilence { mute: true, .. }) {
+            if matches!(ev, CoreEvent::QaSilence { mute: true, seq, .. } if seq > stale_seq) {
                 saw_qa_mute = true;
             }
+            core.handle(ev);
         }
         assert!(saw_qa_mute, "downgrading audible lease must notify Core QaSilence(mute: true)");
+        assert!(
+            audio.player().tap_snapshot().silent_gate_active,
+            "silent_gate_active must remain true after processing all queued CoreEvents"
+        );
 
         driver.release_qa_lease(&prepared.screen, None);
         let _ = std::fs::remove_dir_all(&base);

@@ -278,12 +278,12 @@ impl YouTubePlayer {
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
+            NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
             generation
         };
         self.schedule_reap();
         self.0.youtube.set_eos_countdown(None);
-        NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         (self.0.ui_wake)();
 
         let up_next_this = self.clone();
@@ -374,9 +374,9 @@ impl YouTubePlayer {
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
+            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         }
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         self.0.youtube.update_playback_progress(
             Some(video_id),
             None,
@@ -416,8 +416,8 @@ impl YouTubePlayer {
             self.schedule_reap_locked(&mut st);
             return Err("quack-video-player command queue unavailable".into());
         }
-        drop(st);
         NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
+        drop(st);
         (self.0.ui_wake)();
         Ok(())
     }
@@ -487,20 +487,20 @@ impl YouTubePlayer {
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
+            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         }
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         self.0.youtube.set_eos_countdown(None);
         self.schedule_reap();
         (self.0.ui_wake)();
     }
 
     pub fn shutdown(&self) {
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         let (child, reaper) = {
             let mut st = lock(&self.0.state);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
             st.active_video_id = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
@@ -642,24 +642,33 @@ impl YouTubePlayer {
             return;
         }
         // Child exited.
-        {
+        let vid = {
             let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
-            if let Some(vid) = st.active_video_id.take() {
-                drop(st);
-                self.0.youtube.update_playback_progress(
-                    Some(&vid),
-                    None,
-                    None,
-                    Some(YouTubeStatus::Idle),
-                    None,
-                );
-            }
+            st.paused = false;
+            st.seek_hold = None;
+            st.audio_seek_fence_until = None;
+            st.last_reported_pos_secs = None;
+            st.seek_allow_pos_release = false;
+            st.seek_min_fence_until = None;
+            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+            st.active_video_id.take()
+        };
+        if let Some(vid) = vid {
+            self.0.youtube.update_playback_progress(
+                Some(&vid),
+                None,
+                None,
+                Some(YouTubeStatus::Idle),
+                None,
+            );
         }
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         (self.0.ui_wake)();
     }
 
@@ -677,9 +686,14 @@ impl YouTubePlayer {
                 fps_num,
                 fps_den,
             } => {
-                let mut st = lock(&self.0.state);
-                st.stats.width = width;
-                st.stats.height = height;
+                {
+                    let mut st = lock(&self.0.state);
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    st.stats.width = width;
+                    st.stats.height = height;
+                }
                 log::info!(
                     event = "yt_player_caps",
                     width = width,
@@ -693,13 +707,16 @@ impl YouTubePlayer {
                 height,
                 latency_ms,
             } => {
-                let mut st = lock(&self.0.state);
-                st.stats.width = width;
-                st.stats.height = height;
-                st.stats.first_frame_latency_ms = Some(latency_ms);
-                let visible = !st.audio_only;
-                drop(st);
-                NATIVE_YT_VISIBLE.store(visible, Ordering::Release);
+                {
+                    let mut st = lock(&self.0.state);
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    st.stats.width = width;
+                    st.stats.height = height;
+                    st.stats.first_frame_latency_ms = Some(latency_ms);
+                    NATIVE_YT_VISIBLE.store(!st.audio_only, Ordering::Release);
+                }
                 log::info!(
                     event = "yt_player_first_frame",
                     width = width,
@@ -712,6 +729,9 @@ impl YouTubePlayer {
             YouTubePlayerEvent::Stats { frames, fps } => {
                 {
                     let mut st = lock(&self.0.state);
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
                     st.stats.frames = frames;
                     st.stats.fps = fps;
                 }
@@ -766,15 +786,19 @@ impl YouTubePlayer {
                 }
             }
             YouTubePlayerEvent::State { state } => {
-                let active = lock(&self.0.state).active_video_id.clone();
                 match state.as_str() {
                     "playing" => {
-                        let mut st = lock(&self.0.state);
-                        st.paused = false;
-                        let visible = !st.audio_only;
-                        drop(st);
-                        NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-                        NATIVE_YT_VISIBLE.store(visible, Ordering::Release);
+                        let active = {
+                            let mut st = lock(&self.0.state);
+                            if self.0.generation.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            st.paused = false;
+                            let visible = !st.audio_only;
+                            NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+                            NATIVE_YT_VISIBLE.store(visible, Ordering::Release);
+                            st.active_video_id.clone()
+                        };
                         if let Some(vid) = active {
                             self.0.youtube.update_playback_progress(
                                 Some(&vid),
@@ -787,12 +811,17 @@ impl YouTubePlayer {
                         (self.0.ui_wake)();
                     }
                     "paused" => {
-                        let mut st = lock(&self.0.state);
-                        st.paused = true;
-                        if let Some(stream) = st.audio_stream.take() {
-                            stream.abort();
-                        }
-                        drop(st);
+                        let active = {
+                            let mut st = lock(&self.0.state);
+                            if self.0.generation.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            st.paused = true;
+                            if let Some(stream) = st.audio_stream.take() {
+                                stream.abort();
+                            }
+                            st.active_video_id.clone()
+                        };
                         if let Some(vid) = active {
                             self.0.youtube.update_playback_progress(
                                 Some(&vid),
@@ -811,16 +840,20 @@ impl YouTubePlayer {
                             .playback_state()
                             .eos_countdown_secs
                             .is_some();
-                        let mut st = lock(&self.0.state);
-                        if let Some(stream) = st.audio_stream.take() {
-                            stream.finish();
+                        {
+                            let mut st = lock(&self.0.state);
+                            if self.0.generation.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            if let Some(stream) = st.audio_stream.take() {
+                                stream.finish();
+                            }
+                            st.paused = false;
+                            if !keep_eos_active {
+                                NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+                            }
+                            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                         }
-                        st.paused = false;
-                        drop(st);
-                        if !keep_eos_active {
-                            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-                        }
-                        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                         (self.0.ui_wake)();
                     }
                     _ => {}
@@ -829,30 +862,36 @@ impl YouTubePlayer {
             YouTubePlayerEvent::Eos => {
                 let (vid, audio_only) = {
                     let mut st = lock(&self.0.state);
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
                     if let Some(stream) = st.audio_stream.take() {
                         stream.finish();
                     }
                     st.paused = false;
                     st.seek_hold = None;
+                    NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                     (st.active_video_id.take(), st.audio_only)
                 };
-                NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                 self.handle_eos_with_step(generation, vid, audio_only, Duration::from_secs(1));
             }
             YouTubePlayerEvent::Error { message } => {
                 log::warn!(event = "yt_player_error"; "quack-video-player error: {message}");
                 let vid = {
                     let mut st = lock(&self.0.state);
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
                     st.stats.last_error = Some(message);
                     if let Some(stream) = st.audio_stream.take() {
                         stream.abort();
                     }
                     st.paused = false;
                     st.seek_hold = None;
+                    NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+                    NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                     st.active_video_id.take()
                 };
-                NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-                NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                 if let Some(vid) = vid {
                     self.0.youtube.update_playback_progress(
                         Some(&vid),
@@ -886,11 +925,7 @@ impl YouTubePlayer {
                     }
                     let cur = this.0.youtube.playback_state();
                     if !cur.autoplay_next || cur.eos_countdown_secs.is_none() {
-                        finish_eos_without_autoplay(
-                            &this.0.youtube,
-                            vid.as_deref(),
-                            this.0.ui_wake.as_ref(),
-                        );
+                        this.finish_eos_without_autoplay(generation, vid.as_deref());
                         return;
                     }
                     this.0.youtube.set_eos_countdown(Some(s));
@@ -902,11 +937,7 @@ impl YouTubePlayer {
                 }
                 let cur = this.0.youtube.playback_state();
                 if !cur.autoplay_next || cur.eos_countdown_secs.is_none() {
-                    finish_eos_without_autoplay(
-                        &this.0.youtube,
-                        vid.as_deref(),
-                        this.0.ui_wake.as_ref(),
-                    );
+                    this.finish_eos_without_autoplay(generation, vid.as_deref());
                     return;
                 }
                 this.0.youtube.set_eos_countdown(None);
@@ -915,28 +946,16 @@ impl YouTubePlayer {
                         if let Some(next_vid) = next_pb.video_id {
                             this.play(next_vid, 0, audio_only);
                         } else {
-                            finish_eos_without_autoplay(
-                                &this.0.youtube,
-                                vid.as_deref(),
-                                this.0.ui_wake.as_ref(),
-                            );
+                            this.finish_eos_without_autoplay(generation, vid.as_deref());
                         }
                     }
                     Err(_) => {
-                        finish_eos_without_autoplay(
-                            &this.0.youtube,
-                            vid.as_deref(),
-                            this.0.ui_wake.as_ref(),
-                        );
+                        this.finish_eos_without_autoplay(generation, vid.as_deref());
                     }
                 }
             });
         } else {
-            finish_eos_without_autoplay(
-                &self.0.youtube,
-                vid.as_deref(),
-                self.0.ui_wake.as_ref(),
-            );
+            self.finish_eos_without_autoplay(generation, vid.as_deref());
         }
     }
 
@@ -1008,6 +1027,27 @@ impl YouTubePlayer {
             st.audio_stream = None;
         }
     }
+
+    fn finish_eos_without_autoplay(&self, generation: u64, vid: Option<&str>) {
+        {
+            let _st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+        }
+        self.0.youtube.set_eos_countdown(None);
+        let target = if self.0.youtube.last_results().is_empty() {
+            YouTubeStatus::Idle
+        } else {
+            YouTubeStatus::Browsing
+        };
+        self.0
+            .youtube
+            .update_playback_progress(vid, None, None, Some(target), None);
+        (self.0.ui_wake)();
+    }
 }
 
 /// UI-thread helper polling NV12 frames from `youtube-video.sock` through `Mirror`.
@@ -1056,23 +1096,6 @@ impl UiYouTubeVideo {
         }
         self.last_frame.clone()
     }
-}
-
-fn finish_eos_without_autoplay(
-    youtube: &YouTubeService,
-    vid: Option<&str>,
-    ui_wake: &(dyn Fn() + Send + Sync),
-) {
-    NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-    NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-    youtube.set_eos_countdown(None);
-    let target = if youtube.last_results().is_empty() {
-        YouTubeStatus::Idle
-    } else {
-        YouTubeStatus::Browsing
-    };
-    youtube.update_playback_progress(vid, None, None, Some(target), None);
-    ui_wake();
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1669,9 +1692,8 @@ mod tests {
         assert!(lock(&player.0.state).audio_stream.is_none(), "stale pre-seek report must keep PCM fenced");
         assert!(lock(&player.0.state).seek_hold.is_some());
 
-        // After the minimum 250ms seek fence elapses, an mpv report within 2s of a large jump
-        // (`position_secs=76`) releases both seek_hold and audio_seek_fence_until early.
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        // An immediate (< 250ms) near-target report releases seek_hold yet MUST keep
+        // `audio_seek_fence_until` armed until the 250ms minimum floor elapses.
         player.on_event(
             YouTubePlayerEvent::Position {
                 position_secs: 76,
@@ -1680,20 +1702,39 @@ mod tests {
             gen1,
         );
         assert!(lock(&player.0.state).seek_hold.is_none());
+        assert!(
+            lock(&player.0.state).audio_seek_fence_until.is_some(),
+            "immediate (< 250ms) near-target Position report must not lift PCM fence before floor"
+        );
+        player.on_pcm(gen1, &[1; 1024]);
+        assert!(lock(&player.0.state).audio_stream.is_none());
+
+        // After the minimum 250ms seek fence elapses, an mpv report within 2s of a large jump
+        // (76s -> 120s -> report 121s) releases both seek_hold and audio_seek_fence_until early.
+        player.seek(120);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        player.on_event(
+            YouTubePlayerEvent::Position {
+                position_secs: 121,
+                duration_secs: 180,
+            },
+            gen1,
+        );
+        assert!(lock(&player.0.state).seek_hold.is_none());
         assert!(lock(&player.0.state).audio_seek_fence_until.is_none());
-        assert_eq!(yt.playback_state().position_secs, 76);
+        assert_eq!(yt.playback_state().position_secs, 121);
         player.on_pcm(gen1, &[1; 1024]);
         assert!(
             lock(&player.0.state).audio_stream.is_some(),
-            "reaching seek target must un-fence PCM stream immediately"
+            "reaching seek target after 250ms floor must un-fence PCM stream immediately"
         );
 
-        // Short <= 2s seek (76s -> 77s): a buffered pre-seek Position report (76s) clears seek_hold
+        // Short <= 2s seek (121s -> 122s): a buffered pre-seek Position report (121s) clears seek_hold
         // yet MUST NOT lift the PCM seek fence early!
-        player.seek(77);
+        player.seek(122);
         player.on_event(
             YouTubePlayerEvent::Position {
-                position_secs: 76,
+                position_secs: 121,
                 duration_secs: 180,
             },
             gen1,
@@ -1707,13 +1748,32 @@ mod tests {
         assert!(lock(&player.0.state).audio_stream.is_none());
 
         // Switching to a new video bumps generation while holding state lock; stale gen1 PCM
-        // entering on_pcm after the switch must be dropped cleanly.
+        // and stale gen1 lifecycle events must be dropped cleanly without clearing replacement.
         player.play("qkDuckSng02", 0, false);
         assert_ne!(player.0.generation.load(Ordering::Acquire), gen1);
         player.on_pcm(gen1, &[1; 1024]);
         assert!(
             lock(&player.0.state).audio_stream.is_none(),
             "stale gen1 reader must not open audio_stream for replacement video"
+        );
+        player.on_event(
+            YouTubePlayerEvent::Error {
+                message: "stale".into(),
+            },
+            gen1,
+        );
+        player.on_event(YouTubePlayerEvent::Eos, gen1);
+        player.on_event(
+            YouTubePlayerEvent::State {
+                state: "stopped".into(),
+            },
+            gen1,
+        );
+        player.record_error(gen1, "qkDuckSng01", "stale");
+        assert!(is_active(), "stale gen1 events must not clear NATIVE_YT_ACTIVE");
+        assert_eq!(
+            lock(&player.0.state).active_video_id.as_deref(),
+            Some("qkDuckSng02")
         );
 
         player.seek(81);

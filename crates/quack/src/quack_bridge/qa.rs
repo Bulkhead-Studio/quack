@@ -76,20 +76,32 @@ impl QuackUiDriver {
             if lease.audible || !self.player.tap_snapshot().silent_gate_active {
                 lease.audible = false;
                 crate::signals::WAKE.store(true, Ordering::Relaxed);
-                self.player.set_silent_tap(true, 48_000 * 30);
+                let seq = {
+                    let mut guard = self.controller.qa_silence_lock();
+                    *guard += 1;
+                    self.player.set_silent_tap(true, 48_000 * 30);
+                    *guard
+                };
                 let _ = self.core_tx.send(CoreEvent::QaSilence {
                     mute: true,
                     tap_frames: 48_000 * 30,
+                    seq,
                 });
             }
             return;
         }
         let saved = self.controller.runtime.ctx.settings.get();
         crate::signals::WAKE.store(true, Ordering::Relaxed);
-        self.player.set_silent_tap(true, 48_000 * 30);
+        let seq = {
+            let mut guard = self.controller.qa_silence_lock();
+            *guard += 1;
+            self.player.set_silent_tap(true, 48_000 * 30);
+            *guard
+        };
         let _ = self.core_tx.send(CoreEvent::QaSilence {
             mute: true,
             tap_frames: 48_000 * 30,
+            seq,
         });
         self.qa.lease = Some(QaLeaseState {
             audible: false,
@@ -214,9 +226,11 @@ impl QuackUiDriver {
             json!({ "mode": s.orientation_mode.as_str() }),
         );
         self.invoke_qa_restore("app.open", json!({ "app": s.active_app }));
+        let seq = self.controller.bump_qa_silence_seq();
         if let Err(err) = self.core_tx.send(CoreEvent::QaSilence {
             mute: false,
             tap_frames: 0,
+            seq,
         }) {
             log::warn!("qa.lease release QaSilence send failed: {err}");
         }
@@ -514,9 +528,11 @@ impl QuackUiDriver {
                                 .map(|l| l.saved_settings)
                                 .unwrap_or_else(|| self.controller.runtime.ctx.settings.get());
                             crate::signals::WAKE.store(true, Ordering::Relaxed);
+                            let seq = self.controller.bump_qa_silence_seq();
                             let _ = self.core_tx.send(CoreEvent::QaSilence {
                                 mute: false,
                                 tap_frames: 48_000 * 30,
+                                seq,
                             });
                             self.qa.lease = Some(QaLeaseState {
                                 audible: true,

@@ -283,6 +283,7 @@ pub struct QuackApplianceController {
     qa_close_on_terminal_turn: AtomicBool,
     #[cfg(feature = "qa")]
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
+    qa_silence_seq: Mutex<u64>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
 }
 
@@ -556,6 +557,7 @@ impl QuackApplianceController {
             qa_close_on_terminal_turn: AtomicBool::new(false),
             #[cfg(feature = "qa")]
             qa_home_fixture,
+            qa_silence_seq: Mutex::new(0),
             tokio_rt,
             runtime,
             model: cfg.quack.model.clone(),
@@ -750,6 +752,18 @@ impl QuackApplianceController {
             ui_dirty: controller.ui_dirty.clone(),
         }));
         Ok(controller)
+    }
+
+    pub(crate) fn qa_silence_lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.qa_silence_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn bump_qa_silence_seq(&self) -> u64 {
+        let mut guard = self.qa_silence_lock();
+        *guard += 1;
+        *guard
     }
 
     fn start_camera_discovery(&self, cfg: &Config, production: bool) {

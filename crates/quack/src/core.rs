@@ -160,6 +160,7 @@ pub enum CoreEvent {
     QaSilence {
         mute: bool,
         tap_frames: usize,
+        seq: u64,
     },
     /// QA loopback AirPlay mirror injection.
     #[cfg(feature = "qa")]
@@ -1333,7 +1334,15 @@ impl Core {
                 }
                 self.ui(UiCommand::QuackWakePhrase(summary_phrase));
             }
-            CoreEvent::QaSilence { mute, tap_frames } => {
+            CoreEvent::QaSilence {
+                mute,
+                tap_frames,
+                seq,
+            } => {
+                let latest = self.quack.qa_silence_lock();
+                if seq < *latest {
+                    return;
+                }
                 if mute {
                     // Lock hardware output to bit-exact 0i16 BEFORE lifting user `speaker_muted`
                     // so `AudioTap` observes internal sounds/TTS on `--leave-muted` canaries
@@ -1360,6 +1369,7 @@ impl Core {
                     }
                     self.publish_volume(false);
                 }
+                drop(latest);
             }
             #[cfg(feature = "qa")]
             CoreEvent::QaMirror(m) => match m {
@@ -4390,12 +4400,22 @@ mod tests {
 
         // Acquiring silent QA lease locks 0 dB hardware output before lifting digital speaker_muted
         // so AudioTap captures internal audio while physical output stays bit-exact 0i16.
+        let s1 = quack.bump_qa_silence_seq();
         core.handle(CoreEvent::QaSilence {
             mute: true,
             tap_frames: 48_000,
+            seq: s1,
         });
         assert!(player.is_silent_tap());
         assert!(!player.is_speaker_muted());
+
+        // A stale earlier unmute event (`seq < s1`) must be ignored and leave silent_tap active.
+        core.handle(CoreEvent::QaSilence {
+            mute: false,
+            tap_frames: 0,
+            seq: s1 - 1,
+        });
+        assert!(player.is_silent_tap());
 
         let clip = audio::Clip::from_pcm(&[8_000i16; 1_920], 48_000).unwrap();
         player.play(&clip);
@@ -4409,16 +4429,20 @@ mod tests {
         // Renewing an already-active QA lease must not clobber mid-QA mute tests.
         assert!(core.on_speaker_volume(SpeakerVolumeAction::Mute).unwrap().muted);
         assert!(player.is_speaker_muted());
+        let s2 = quack.bump_qa_silence_seq();
         core.handle(CoreEvent::QaSilence {
             mute: true,
             tap_frames: 48_000,
+            seq: s2,
         });
         assert!(player.is_speaker_muted());
 
         // Releasing QA lease restores persisted mute before releasing silent_tap.
+        let s3 = quack.bump_qa_silence_seq();
         core.handle(CoreEvent::QaSilence {
             mute: false,
             tap_frames: 0,
+            seq: s3,
         });
         assert!(!player.is_silent_tap());
         assert!(player.is_speaker_muted());
