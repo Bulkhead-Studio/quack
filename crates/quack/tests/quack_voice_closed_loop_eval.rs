@@ -7415,6 +7415,8 @@ struct V2SummaryReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_search_ttfa_ms: Option<f64>,
     wake_tested: bool,
+    #[serde(default)]
+    neg_wake_tested: bool,
     wake_recall: Option<f64>,
     false_wake_count: usize,
     sessions: Vec<V2SessionReport>,
@@ -7925,9 +7927,11 @@ fn compute_v2_summary(
         let hits = wake_sessions.iter().filter(|s| s.wake_detected).count();
         Some(hits as f64 / wake_sessions.len() as f64)
     };
-    let has_neg_wake = sessions.iter().any(|s| !s.expected_wake);
     let wake_tested = wake_recall.is_some()
-        && (!has_neg_wake || sessions.iter().any(|s| !s.expected_wake && s.wake_detector_exercised));
+        && wake_sessions.iter().any(|s| s.wake_detector_exercised);
+    let neg_wake_tested = sessions
+        .iter()
+        .any(|s| !s.expected_wake && s.wake_detector_exercised);
     let false_wake_count = sessions.iter().map(|s| s.false_wake_count).sum();
 
     let mut failures = extra_failures;
@@ -8010,6 +8014,7 @@ fn compute_v2_summary(
         ttfa_p95_ms: ttfa_summary.p95_ms,
         web_search_ttfa_ms,
         wake_tested,
+        neg_wake_tested,
         wake_recall,
         false_wake_count,
         sessions,
@@ -8107,10 +8112,26 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
         Vec::new(),
     );
     assert_eq!(ok.status, "pass");
+    assert!(ok.wake_tested && !ok.neg_wake_tested);
     assert_eq!(ok.tool_accuracy_rate, Some(1.0));
     assert_eq!(ok.wake_recall, Some(1.0));
     assert_eq!(ok.ttfa_p50_ms, Some(380.0));
     assert!(ok.failures.is_empty());
+
+    let mut neg_session = clean_session.clone();
+    neg_session.session_id = "s_neg".into();
+    neg_session.expected_wake = false;
+    neg_session.wake_detected = false;
+    neg_session.wake_detector_exercised = true;
+    let with_neg = compute_v2_summary(
+        DEFAULT_GEMINI_LIVE_MODEL,
+        DEFAULT_GEMINI_LIVE_VOICE,
+        vec![clean_session.clone(), neg_session],
+        vec![clean_turn.clone()],
+        Vec::new(),
+    );
+    assert_eq!(with_neg.status, "pass");
+    assert!(with_neg.wake_tested && with_neg.neg_wake_tested);
 
     let mut audible = clean_session.clone();
     audible.hw_nonzero_samples = 1;

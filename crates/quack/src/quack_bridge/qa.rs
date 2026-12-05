@@ -73,6 +73,15 @@ impl QuackUiDriver {
         let ttl = Duration::from_secs(ttl_secs.clamp(10, 600));
         if let Some(lease) = &mut self.qa.lease {
             lease.expires_at = lease.expires_at.max(Instant::now() + ttl);
+            if lease.audible || !self.player.tap_snapshot().silent_gate_active {
+                lease.audible = false;
+                crate::signals::WAKE.store(true, Ordering::Relaxed);
+                self.player.set_silent_tap(true, 48_000 * 30);
+                let _ = self.core_tx.send(CoreEvent::QaSilence {
+                    mute: true,
+                    tap_frames: 48_000 * 30,
+                });
+            }
             return;
         }
         let saved = self.controller.runtime.ctx.settings.get();
@@ -519,7 +528,8 @@ impl QuackUiDriver {
                         }
                         Ok(json!({
                             "active": true,
-                            "silent_0db": !want_audible,
+                            "silent_0db": self.qa.lease.as_ref().is_some_and(|l| !l.audible)
+                                && self.player.tap_snapshot().silent_gate_active,
                             "ttl_secs": ttl,
                         }))
                     }
@@ -529,7 +539,8 @@ impl QuackUiDriver {
                     }
                     "status" => Ok(json!({
                         "active": self.qa.lease.is_some(),
-                        "silent_0db": self.qa.lease.as_ref().is_some_and(|l| !l.audible),
+                        "silent_0db": self.qa.lease.as_ref().is_some_and(|l| !l.audible)
+                            && self.player.tap_snapshot().silent_gate_active,
                         "audio_tap": self.player.tap_snapshot(),
                     })),
                     other => Err(format!("unknown qa.lease action '{other}'")),

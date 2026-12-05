@@ -3636,9 +3636,6 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
 #[test]
 fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
-    if let Some(fb_win) = prepared.fb_window() {
-        fb_win.set_size(slint::PhysicalSize::new(1280, 800));
-    }
     let w = &prepared.screen;
     w.set_still(false);
     w.clear_sounds_fullbleed();
@@ -3679,51 +3676,73 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
     Screen::set_screensaver_slot(w, 1, &slot);
     Screen::set_screensaver_transition_ms(w, 240);
     Screen::set_screensaver_active_slot(w, 0);
-    Screen::set_screensaver_active(w, false);
-    slint::platform::update_timers_and_animations();
 
-    let clock_pixels = |img: &SharedPixelBuffer<Rgba8Pixel>| {
+    for (label, (width, height), home_rect, ss_rect) in [
         (
-            count_bright_pixels(img, 360, 260, 920, 520, 32),
-            count_bright_pixels(img, 36, 660, 400, 790, 32),
-        )
-    };
-    let (init_home, init_ss) = clock_pixels(&w.window().take_snapshot().expect("initial home"));
-    assert!(init_home > 1_000 && init_ss == 0, "home={init_home}, ss={init_ss}");
-
-    Screen::set_screensaver_active(w, true);
-    for step in 0..16 {
+            "landscape",
+            (1280u32, 800u32),
+            (360usize, 260usize, 920usize, 520usize),
+            (36usize, 660usize, 400usize, 790usize),
+        ),
+        (
+            "portrait",
+            (800u32, 1280u32),
+            (180usize, 300usize, 620usize, 980usize),
+            (28usize, 1140usize, 390usize, 1276usize),
+        ),
+    ] {
+        w.set_still(false);
+        if let Some(fb_win) = prepared.fb_window() {
+            fb_win.set_size(slint::PhysicalSize::new(width, height));
+        }
+        Screen::set_screensaver_active(w, false);
+        slint::platform::update_timers_and_animations();
         std::thread::sleep(Duration::from_millis(20));
         slint::platform::update_timers_and_animations();
-        let img = w.window().take_snapshot().expect("fade-in screensaver frame");
-        let (home_px, ss_px) = clock_pixels(&img);
-        assert!(
-            !(home_px > 0 && ss_px > 0),
-            "double clock during fade-in step {step}: home={home_px}, ss={ss_px}"
-        );
-    }
-    let (active_home, active_ss) = clock_pixels(&w.window().take_snapshot().expect("settled screensaver"));
-    assert!(
-        active_home == 0 && active_ss > 200,
-        "settled screensaver must show only bottom-left clock (home={active_home}, ss={active_ss})"
-    );
 
-    Screen::set_screensaver_active(w, false);
-    for step in 0..15 {
-        std::thread::sleep(Duration::from_millis(20));
-        slint::platform::update_timers_and_animations();
-        let img = w.window().take_snapshot().expect("fade-out screensaver frame");
-        let (home_px, ss_px) = clock_pixels(&img);
+        let clock_pixels = |img: &SharedPixelBuffer<Rgba8Pixel>| {
+            (
+                count_bright_pixels(img, home_rect.0, home_rect.1, home_rect.2, home_rect.3, 32),
+                count_bright_pixels(img, ss_rect.0, ss_rect.1, ss_rect.2, ss_rect.3, 32),
+            )
+        };
+        let (init_home, init_ss) = clock_pixels(&w.window().take_snapshot().expect("initial home"));
+        assert!(init_home > 1_000 && init_ss == 0, "{label}: home={init_home}, ss={init_ss}");
+
+        Screen::set_screensaver_active(w, true);
+        for step in 0..16 {
+            std::thread::sleep(Duration::from_millis(20));
+            slint::platform::update_timers_and_animations();
+            let img = w.window().take_snapshot().expect("fade-in screensaver frame");
+            let (home_px, ss_px) = clock_pixels(&img);
+            assert!(
+                !(home_px > 0 && ss_px > 0),
+                "{label}: double clock during fade-in step {step}: home={home_px}, ss={ss_px}"
+            );
+        }
+        let (active_home, active_ss) = clock_pixels(&w.window().take_snapshot().expect("settled screensaver"));
         assert!(
-            !(home_px > 0 && ss_px > 0),
-            "double clock during fade-out step {step}: home={home_px}, ss={ss_px}"
+            active_home == 0 && active_ss > 200,
+            "{label}: settled screensaver must show only bottom-left clock (home={active_home}, ss={active_ss})"
+        );
+
+        Screen::set_screensaver_active(w, false);
+        for step in 0..15 {
+            std::thread::sleep(Duration::from_millis(20));
+            slint::platform::update_timers_and_animations();
+            let img = w.window().take_snapshot().expect("fade-out screensaver frame");
+            let (home_px, ss_px) = clock_pixels(&img);
+            assert!(
+                !(home_px > 0 && ss_px > 0),
+                "{label}: double clock during fade-out step {step}: home={home_px}, ss={ss_px}"
+            );
+        }
+        let (closed_home, closed_ss) = clock_pixels(&w.window().take_snapshot().expect("settled closed home"));
+        assert!(
+            closed_home > 1_000 && closed_ss == 0,
+            "{label}: settled closed home must restore Home Clock only (home={closed_home}, ss={closed_ss})"
         );
     }
-    let (closed_home, closed_ss) = clock_pixels(&w.window().take_snapshot().expect("settled closed home"));
-    assert!(
-        closed_home > 1_000 && closed_ss == 0,
-        "settled closed home must restore Home Clock only (home={closed_home}, ss={closed_ss})"
-    );
     w.set_still(true);
 }
 

@@ -1087,6 +1087,7 @@ impl QuackApplianceController {
             let mut provider_turn = 0u64;
             // A server interruption can acknowledge the rotation already performed locally.
             let mut local_barge_in_generation = None;
+            let mut barge_in_fence_until_input = false;
             let mut pending_interrupted_turn_complete = false;
             let mut tool_loop_guard = TurnToolLoopGuard::default();
             let mut heard = String::new();
@@ -2029,6 +2030,7 @@ impl QuackApplianceController {
                                     silent_ack_request_end = None;
                                 }
                                 saw_user_input_transcript = true;
+                                barge_in_fence_until_input = false;
                                 if !voice_sound_owning_speaker(
                                     &runtime,
                                     pending_sound,
@@ -2125,6 +2127,7 @@ impl QuackApplianceController {
                                         .unwrap_or_default();
                                 if !safe_heard.trim().is_empty() {
                                     saw_user_input_transcript = true;
+                                    barge_in_fence_until_input = false;
                                     if trailing_complete {
                                         silent_ack_uttr_finalized = true;
                                         silent_ack_request_end = Some(heard.len());
@@ -2401,18 +2404,6 @@ impl QuackApplianceController {
                             {
                                 continue;
                             }
-                            if name == "memory"
-                                && (memory_request.enabled() || runtime.ctx.voice_memory.enabled())
-                            {
-                                // Personal/biometric receipt is already request-sensitive, including
-                                // rejected calls and work waiting for the owning phone's approval.
-                                memory_socket_used = true;
-                                runtime.ctx.clear_resume_token();
-                                capture_bg.lock().unwrap().seal_and_block_input(
-                                    audio_drain_rx.is_some() || turn_complete_pending,
-                                    finalized_input,
-                                );
-                            }
                             // A repeated provider call ID cannot reopen the same effect,
                             // change listening state, or provoke another response generation.
                             // Transport batch admission already excludes duplicates, so simply
@@ -2425,30 +2416,10 @@ impl QuackApplianceController {
                                     break;
                                 }
                             }
-                            if !arguments.is_object() {
-                                log::warn!(
-                                    event = "quack_voice_invalid_tool_arguments",
-                                    turn_id = turn_id,
-                                    provider_turn = provider_turn,
-                                    wire_name = name.as_str(),
-                                    call_id = call_id.as_str();
-                                    "Rejected non-object tool arguments for {name}"
-                                );
-                                send_response!(
-                                    &call_id,
-                                    &name,
-                                    json!({
-                                        "ok": false,
-                                        "error": "invalid_arguments",
-                                        "message": "Tool arguments must be a JSON object."
-                                    }),
-                                );
-                                settle_pending_not_addressed_if_ready!();
-                                continue;
-                            }
-                            if local_barge_in_generation == Some(provider_turn)
-                                && !saw_user_input_transcript
-                            {
+                            let fenced_barge_in = (local_barge_in_generation == Some(provider_turn)
+                                || barge_in_fence_until_input)
+                                && !saw_user_input_transcript;
+                            if fenced_barge_in {
                                 log::info!(
                                     event = "quack_voice_tool_call_fenced_by_local_barge_in",
                                     turn_id = turn_id,
@@ -2472,6 +2443,40 @@ impl QuackApplianceController {
                             local_barge_in_suppress_output = false;
                             pending_interrupted_turn_complete = false;
                             local_barge_in_generation = None;
+                            barge_in_fence_until_input = false;
+                            if name == "memory"
+                                && (memory_request.enabled() || runtime.ctx.voice_memory.enabled())
+                            {
+                                // Personal/biometric receipt is already request-sensitive, including
+                                // rejected calls and work waiting for the owning phone's approval.
+                                memory_socket_used = true;
+                                runtime.ctx.clear_resume_token();
+                                capture_bg.lock().unwrap().seal_and_block_input(
+                                    audio_drain_rx.is_some() || turn_complete_pending,
+                                    finalized_input,
+                                );
+                            }
+                            if !arguments.is_object() {
+                                log::warn!(
+                                    event = "quack_voice_invalid_tool_arguments",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    wire_name = name.as_str(),
+                                    call_id = call_id.as_str();
+                                    "Rejected non-object tool arguments for {name}"
+                                );
+                                send_response!(
+                                    &call_id,
+                                    &name,
+                                    json!({
+                                        "ok": false,
+                                        "error": "invalid_arguments",
+                                        "message": "Tool arguments must be a JSON object."
+                                    }),
+                                );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
                             let started_ms = timer.elapsed_ms();
                             let (canonical_tool, canonical_args) =
                                 quack_agent::voice_facade::resolve_voice_facade_call(
@@ -2832,6 +2837,7 @@ impl QuackApplianceController {
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
                             local_barge_in_generation = is_local_barge_in.then_some(provider_turn);
+                            barge_in_fence_until_input = is_local_barge_in;
                             tool_loop_guard.reset();
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
@@ -3036,6 +3042,7 @@ impl QuackApplianceController {
                             turn_was_resumed = true;
                             provider_responded_in_turn = false;
                             saw_user_input_transcript = false;
+                            barge_in_fence_until_input = false;
                             silent_ack_request_end = None;
                             silent_ack_uttr_finalized = false;
                             media_stop_succeeded_turn = None;
@@ -7026,14 +7033,64 @@ mod capture_tests {
             "fenced stale ToolCall must NOT execute side effects"
         );
 
+        // Stale wire memory ToolCall before server Interrupted must also be fenced BEFORE clearing
+        // resume_token or sealing mic input.
+        controller.runtime().ctx.sessions.set_resume_token("res-before-fenced-memory");
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "stale-memory-pre-ack".into(),
+            name: "memory".into(),
+            arguments: json!({ "action": "list" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("res-before-fenced-memory"),
+            "fenced stale memory call must not clear resume token or poison capture"
+        );
+
         // Trailing server Interrupted for the same interrupted turn must absorb cleanly without
-        // double-rotating replacement_turn.
+        // double-rotating replacement_turn, AND still fence stale ToolCalls arriving BEFORE
+        // replacement InputTranscript.
         session.push_ok(VoiceEvent::Interrupted);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             controller.runtime().ctx.sessions.current_turn_id(),
             replacement_turn,
             "trailing server Interrupted after fenced stale ToolCall must not double-rotate"
+        );
+
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "stale-timer-post-ack".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 45, "label": "post-ack-stale" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            controller.runtime().ctx.timers.list().is_empty(),
+            "queued stale ToolCall arriving after server Interrupted ack before replacement speech must stay fenced"
+        );
+
+        // Once replacement InputTranscript arrives, a real timer ToolCall executes cleanly.
+        session.push_ok(VoiceEvent::InputTranscript("Set a two minute timer".into()));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "real-timer-after-speech".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 120, "label": "real" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            controller.runtime().ctx.timers.list().len(),
+            1,
+            "real replacement ToolCall after InputTranscript must execute cleanly"
         );
         handle.cancel(&controller);
     }

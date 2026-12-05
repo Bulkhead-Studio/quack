@@ -169,6 +169,9 @@ struct InnerState {
     last_audio_drop_log: Option<Instant>,
     seek_hold: Option<(u64, Instant)>,
     audio_seek_fence_until: Option<Instant>,
+    last_reported_pos_secs: Option<u64>,
+    seek_allow_pos_release: bool,
+    seek_min_fence_until: Option<Instant>,
 }
 
 struct Inner {
@@ -219,6 +222,9 @@ impl YouTubePlayer {
                 last_audio_drop_log: None,
                 seek_hold: None,
                 audio_seek_fence_until: None,
+                last_reported_pos_secs: None,
+                seek_allow_pos_release: false,
+                seek_min_fence_until: None,
             }),
         }))
     }
@@ -257,19 +263,23 @@ impl YouTubePlayer {
     /// Resolve streams for `video_id` asynchronously and start playback on `quack-video-player`.
     pub fn play(&self, video_id: impl Into<String>, start_pos_secs: u64, audio_only: bool) {
         let video_id = video_id.into();
-        let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        {
+        let generation = {
             let mut st = lock(&self.0.state);
+            let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
             st.active_video_id = Some(video_id.clone());
             st.audio_only = audio_only;
             st.paused = false;
             st.stats = YouTubePlayerStats::default();
             st.seek_hold = None;
             st.audio_seek_fence_until = None;
+            st.last_reported_pos_secs = None;
+            st.seek_allow_pos_release = false;
+            st.seek_min_fence_until = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
-        }
+            generation
+        };
         self.schedule_reap();
         self.0.youtube.set_eos_countdown(None);
         NATIVE_YT_ACTIVE.store(true, Ordering::Release);
@@ -352,9 +362,15 @@ impl YouTubePlayer {
         }
         {
             let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             st.stats.last_error = Some(err.to_string());
             st.active_video_id = None;
             st.paused = false;
+            st.last_reported_pos_secs = None;
+            st.seek_allow_pos_release = false;
+            st.seek_min_fence_until = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -411,6 +427,8 @@ impl YouTubePlayer {
             let mut st = lock(&self.0.state);
             st.paused = true;
             st.seek_hold = None;
+            st.seek_allow_pos_release = false;
+            st.seek_min_fence_until = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -433,7 +451,10 @@ impl YouTubePlayer {
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
+            st.seek_allow_pos_release =
+                st.last_reported_pos_secs.is_none_or(|p| p.abs_diff(position_secs) > 2);
             st.seek_hold = Some((position_secs, armed_at));
+            st.seek_min_fence_until = Some(armed_at + Duration::from_millis(250));
             st.audio_seek_fence_until = Some(armed_at + PCM_SEEK_FENCE);
         }
         self.send_command(format!("seek {position_secs}\n"));
@@ -444,6 +465,8 @@ impl YouTubePlayer {
                 let mut st = lock(&inner.state);
                 if st.seek_hold == Some((position_secs, armed_at)) {
                     st.seek_hold = None;
+                    st.seek_allow_pos_release = false;
+                    st.seek_min_fence_until = None;
                     st.audio_seek_fence_until = None;
                 }
             }
@@ -451,13 +474,16 @@ impl YouTubePlayer {
     }
 
     pub fn stop(&self) {
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut st = lock(&self.0.state);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
             st.active_video_id = None;
             st.paused = false;
             st.seek_hold = None;
             st.audio_seek_fence_until = None;
+            st.last_reported_pos_secs = None;
+            st.seek_allow_pos_release = false;
+            st.seek_min_fence_until = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -702,11 +728,24 @@ impl YouTubePlayer {
             } => {
                 let (active, report_pos) = {
                     let mut st = lock(&self.0.state);
+                    if self.0.generation.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    st.last_reported_pos_secs = Some(position_secs);
                     let pos = match st.seek_hold {
                         Some((target, armed_at)) => {
                             if position_secs.abs_diff(target) <= 2 || armed_at.elapsed() >= SEEK_HOLD {
+                                let can_unfence = armed_at.elapsed() >= SEEK_HOLD
+                                    || (st.seek_allow_pos_release
+                                        && st
+                                            .seek_min_fence_until
+                                            .is_none_or(|t| Instant::now() >= t));
                                 st.seek_hold = None;
-                                st.audio_seek_fence_until = None;
+                                st.seek_allow_pos_release = false;
+                                st.seek_min_fence_until = None;
+                                if can_unfence {
+                                    st.audio_seek_fence_until = None;
+                                }
                                 Some(position_secs)
                             } else {
                                 None
@@ -914,17 +953,20 @@ impl YouTubePlayer {
                     if self.0.generation.load(Ordering::Acquire) != generation {
                         return;
                     }
-                    self.on_pcm(&buf[..n]);
+                    self.on_pcm(generation, &buf[..n]);
                 }
             }
         }
     }
 
-    fn on_pcm(&self, data: &[u8]) {
+    fn on_pcm(&self, generation: u64, data: &[u8]) {
         if data.is_empty() {
             return;
         }
         let mut st = lock(&self.0.state);
+        if self.0.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         if st.paused || st.active_video_id.is_none() {
             return;
         }
@@ -1581,6 +1623,14 @@ mod tests {
             st.audio_stream = Some(stream);
         }
 
+        player.on_event(
+            YouTubePlayerEvent::Position {
+                position_secs: 20,
+                duration_secs: 180,
+            },
+            gen1,
+        );
+
         // Seeking to 75s must abort the queued PCM audio stream immediately and arm seek_hold
         // plus the 800ms PCM seek fence.
         let _ = yt.control("seek", Some(75)).unwrap();
@@ -1598,7 +1648,7 @@ mod tests {
             assert!(st.audio_seek_fence_until.is_some(), "seek must arm PCM seek fence");
         }
 
-        player.on_pcm(&[1; 1024]);
+        player.on_pcm(gen1, &[1; 1024]);
         assert!(lock(&player.0.state).audio_stream.is_none());
 
         // A stale pre-seek mpv report (`position_secs=20`) must NOT snap playback back to 20s
@@ -1615,12 +1665,13 @@ mod tests {
             75,
             "stale pre-seek position report (20s) must be ignored while seeking to 75s"
         );
-        player.on_pcm(&[1; 1024]);
+        player.on_pcm(gen1, &[1; 1024]);
         assert!(lock(&player.0.state).audio_stream.is_none(), "stale pre-seek report must keep PCM fenced");
         assert!(lock(&player.0.state).seek_hold.is_some());
 
-        // Once mpv reaches within 2s of target (`position_secs=76`), both seek_hold and
-        // audio_seek_fence_until release immediately so post-seek PCM opens without delay.
+        // After the minimum 250ms seek fence elapses, an mpv report within 2s of a large jump
+        // (`position_secs=76`) releases both seek_hold and audio_seek_fence_until early.
+        tokio::time::sleep(Duration::from_millis(260)).await;
         player.on_event(
             YouTubePlayerEvent::Position {
                 position_secs: 76,
@@ -1631,10 +1682,38 @@ mod tests {
         assert!(lock(&player.0.state).seek_hold.is_none());
         assert!(lock(&player.0.state).audio_seek_fence_until.is_none());
         assert_eq!(yt.playback_state().position_secs, 76);
-        player.on_pcm(&[1; 1024]);
+        player.on_pcm(gen1, &[1; 1024]);
         assert!(
             lock(&player.0.state).audio_stream.is_some(),
             "reaching seek target must un-fence PCM stream immediately"
+        );
+
+        // Short <= 2s seek (76s -> 77s): a buffered pre-seek Position report (76s) clears seek_hold
+        // yet MUST NOT lift the PCM seek fence early!
+        player.seek(77);
+        player.on_event(
+            YouTubePlayerEvent::Position {
+                position_secs: 76,
+                duration_secs: 180,
+            },
+            gen1,
+        );
+        assert!(lock(&player.0.state).seek_hold.is_none());
+        assert!(
+            lock(&player.0.state).audio_seek_fence_until.is_some(),
+            "<= 2s seek must not release PCM fence early on un-keyed Position report"
+        );
+        player.on_pcm(gen1, &[1; 1024]);
+        assert!(lock(&player.0.state).audio_stream.is_none());
+
+        // Switching to a new video bumps generation while holding state lock; stale gen1 PCM
+        // entering on_pcm after the switch must be dropped cleanly.
+        player.play("qkDuckSng02", 0, false);
+        assert_ne!(player.0.generation.load(Ordering::Acquire), gen1);
+        player.on_pcm(gen1, &[1; 1024]);
+        assert!(
+            lock(&player.0.state).audio_stream.is_none(),
+            "stale gen1 reader must not open audio_stream for replacement video"
         );
 
         player.seek(81);
@@ -1647,6 +1726,7 @@ mod tests {
             }
         }).await.expect("seek hold expires without another mpv report");
 
+        player.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }

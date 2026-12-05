@@ -1271,7 +1271,11 @@ impl TungsteniteGeminiLiveSession {
                 .position(|b| b.pending_ids.iter().any(|id| id == &call_id))
             {
                 batches[pos].pending_ids.retain(|id| id != &call_id);
-                batches[pos].responses.push(entry);
+                if matches!(name.as_str(), "media_stop" | "media.stop") {
+                    ready.push(entry);
+                } else {
+                    batches[pos].responses.push(entry);
+                }
                 if batches[pos].pending_ids.is_empty() {
                     ready.extend(batches.remove(pos).responses);
                 }
@@ -3983,6 +3987,80 @@ mod tests {
         ])
         .await
         .unwrap();
+        s.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage_tool_responses_flushes_media_stop_immediately_without_waiting_for_slow_sibling() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            { "id": "c-home", "name": "home_control", "args": {} },
+                            { "id": "c-stop", "name": "media_stop", "args": {} }
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let v1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            let r1 = v1["toolResponse"]["functionResponses"]
+                .as_array()
+                .expect("media_stop must flush immediately");
+            assert_eq!(r1.len(), 1);
+            assert_eq!(r1[0]["id"], json!("c-stop"));
+
+            let msg2 = ws.next().await.unwrap().unwrap();
+            let v2: Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+            let r2 = v2["toolResponse"]["functionResponses"]
+                .as_array()
+                .expect("sibling home_control must flush once completed");
+            assert_eq!(r2.len(), 1);
+            assert_eq!(r2[0]["id"], json!("c-home"));
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let url = format!("ws://{addr}");
+        let s = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .unwrap()
+            .session;
+        let _ = s.next_event(Duration::from_secs(2)).await.unwrap();
+        let e1 = s.next_event(Duration::from_secs(2)).await.unwrap().unwrap();
+        let e2 = s.next_event(Duration::from_secs(2)).await.unwrap().unwrap();
+        assert!(matches!(e1, VoiceEvent::ToolCall { .. }));
+        assert!(matches!(e2, VoiceEvent::ToolCall { .. }));
+
+        s.send_tool_response_batch(vec![("c-stop".into(), "media_stop".into(), json!({"ok": true}))])
+            .await
+            .unwrap();
+        s.send_tool_response_batch(vec![("c-home".into(), "home_control".into(), json!({"ok": true}))])
+            .await
+            .unwrap();
         s.close().await.unwrap();
         server.await.unwrap();
     }

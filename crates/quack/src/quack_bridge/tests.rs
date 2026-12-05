@@ -4170,4 +4170,60 @@ mod wave2_bridge_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(all(feature = "qa", feature = "fbdev"))]
+    #[test]
+    fn silent_qa_lease_downgrades_existing_audible_lease_and_enables_silent_tap() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+
+        let base = std::env::temp_dir().join(format!(
+            "quack-qa-lease-downgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut config = Config::default();
+        config.paths.state_dir = base.display().to_string();
+        config.audio.backend = "null".into();
+
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), core_tx);
+
+        // Seed an active audible lease (silent_tap off).
+        driver.qa.lease = Some(super::QaLeaseState {
+            audible: true,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            saved_settings: controller.runtime.ctx.settings.get(),
+        });
+        assert!(!driver.player.tap_snapshot().silent_gate_active);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        driver.handle_qa_request(
+            &prepared.screen,
+            crate::quack_qa::Request {
+                name: "qa.lease".into(),
+                args: json!({ "action": "acquire", "audible": false, "ttl_secs": 120 }),
+                reply: tx,
+            },
+        );
+        let reply = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(reply["active"], json!(true));
+        assert_eq!(reply["silent_0db"], json!(true));
+        assert!(driver.player.tap_snapshot().silent_gate_active);
+        assert!(driver.qa.lease.as_ref().is_some_and(|l| !l.audible));
+        let mut saw_qa_mute = false;
+        while let Ok(ev) = core_rx.try_recv() {
+            if matches!(ev, CoreEvent::QaSilence { mute: true, .. }) {
+                saw_qa_mute = true;
+            }
+        }
+        assert!(saw_qa_mute, "downgrading audible lease must notify Core QaSilence(mute: true)");
+
+        driver.release_qa_lease(&prepared.screen, None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
