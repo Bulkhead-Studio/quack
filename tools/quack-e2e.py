@@ -2989,7 +2989,7 @@ def run_workflows(
                       not (hidden_character_controls & settings_labels),
                       f"found={hidden_character_controls & settings_labels}")
 
-                # Anti-gold regression guard on default ivory non-semantic screens (DESIGN.md).
+                # Anti-gold regression guard on default ivory non-semantic screens (`brand/tokens.json`).
                 anti_gold_targets = (
                     "01-idle-clock",
                     "03-control-tray-open",

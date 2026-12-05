@@ -116,8 +116,89 @@ def _strip_rust_comments(src: str) -> str:
     return "".join(out)
 
 
+def _peek_next_ident(src: str, pos: int) -> tuple[str, int]:
+    """Return (ident, end_pos) skipping whitespace/comments from pos, or ('', pos)."""
+    n = len(src)
+    i = pos
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i = _scan_rust_block_comment(src, i)
+        else:
+            break
+    if i < n and (src[i].isalpha() or src[i] == "_"):
+        j = i + 1
+        while j < n and (src[j].isalnum() or src[j] == "_"):
+            j += 1
+        return src[i:j], j
+    return "", i
+
+
+def _skip_rust_outer_attrs_and_ws(src: str, pos: int) -> int:
+    """Advance past whitespace, comments, and stacked #[...] outer attributes."""
+    n = len(src)
+    i = pos
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i = _scan_rust_block_comment(src, i)
+        elif ch == "#" and i + 1 < n and src[i + 1] == "[":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                cj = src[j]
+                if cj == '"':
+                    j = _scan_rust_string(src, j)
+                    continue
+                if cj == "[":
+                    depth += 1
+                elif cj == "]":
+                    depth -= 1
+                j += 1
+            i = j
+        else:
+            break
+    return i
+
+
+def _classify_cfg_test_target(src: str, pos: int) -> str:
+    """Return 'semicolon', 'item', or 'member' for the Rust syntax following #[cfg(test)]."""
+    i = _skip_rust_outer_attrs_and_ws(src, pos)
+    kw, after_kw = _peek_next_ident(src, i)
+    if kw == "pub":
+        k = _skip_rust_outer_attrs_and_ws(src, after_kw)
+        if k < len(src) and src[k] == "(":
+            pdepth = 1
+            k += 1
+            while k < len(src) and pdepth > 0:
+                if src[k] == "(":
+                    pdepth += 1
+                elif src[k] == ")":
+                    pdepth -= 1
+                k += 1
+        kw, after_kw = _peek_next_ident(src, k)
+    if kw in ("use", "type", "static"):
+        return "semicolon"
+    if kw == "const":
+        nxt, _ = _peek_next_ident(src, after_kw)
+        return "item" if nxt in ("fn", "unsafe", "extern") else "semicolon"
+    if kw in ("mod", "fn", "async", "unsafe", "extern", "trait", "impl", "macro_rules", "struct", "enum"):
+        return "item"
+    return "member"
+
+
 def _strip_rust_tests(src: str) -> str:
-    """Remove only `#[cfg(test)]`-annotated items (blocks or `;` items) while preserving all trailing production code and line numbers."""
+    """Remove only `#[cfg(test)]`-annotated items, fields, variants, or `;` statements while preserving line numbers."""
     n = len(src)
     out: list[str] = []
     i = 0
@@ -125,7 +206,6 @@ def _strip_rust_tests(src: str) -> str:
 
     while i < n:
         ch = src[i]
-        # Skip comments & strings verbatim so we never trigger on `#[cfg(test)]` inside them.
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             nl = src.find("\n", i + 2)
             end = n if nl < 0 else nl
@@ -154,10 +234,12 @@ def _strip_rust_tests(src: str) -> str:
             if m:
                 start = i
                 j = m.end()
-                # Consume any stacked outer attributes + the annotated item up to its matching `}` or `;`.
+                kind = _classify_cfg_test_target(src, j)
+                j = _skip_rust_outer_attrs_and_ws(src, j)
                 brace_depth = 0
                 paren_depth = 0
                 bracket_depth = 0
+                angle_depth = 0
                 seen_brace = False
                 while j < n:
                     cj = src[j]
@@ -191,6 +273,20 @@ def _strip_rust_tests(src: str) -> str:
                         bracket_depth += 1
                     elif cj == "]" and bracket_depth > 0:
                         bracket_depth -= 1
+                    elif kind == "member" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                        if cj == "<" and not (j + 1 < n and src[j + 1] in ("<", "=")):
+                            angle_depth += 1
+                        elif cj == ">" and angle_depth > 0 and not (j > 0 and src[j - 1] in ("-", "=")):
+                            angle_depth -= 1
+                        elif cj == "{":
+                            seen_brace = True
+                            brace_depth += 1
+                        elif cj == "}":
+                            # Unmatched `}` closes the enclosing struct/enum/block; stop BEFORE it.
+                            break
+                        elif cj in (",", ";") and angle_depth == 0:
+                            j += 1
+                            break
                     elif cj == "{":
                         if paren_depth == 0 and bracket_depth == 0:
                             seen_brace = True
@@ -198,12 +294,21 @@ def _strip_rust_tests(src: str) -> str:
                     elif cj == "}":
                         if brace_depth > 0:
                             brace_depth -= 1
-                            if seen_brace and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                            if (
+                                kind == "item"
+                                and seen_brace
+                                and brace_depth == 0
+                                and paren_depth == 0
+                                and bracket_depth == 0
+                            ):
                                 j += 1
                                 break
-                    elif cj == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0 and not seen_brace:
-                        j += 1
-                        break
+                        elif kind == "member":
+                            break
+                    elif cj == ";" and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                        if kind == "semicolon" or (kind == "item" and not seen_brace) or kind == "member":
+                            j += 1
+                            break
                     j += 1
                 out.append(_blank_preserving_newlines(src[start:j]))
                 i = j
@@ -257,54 +362,69 @@ def check_no_danger_accept_invalid_certs(root: pathlib.Path) -> list[str]:
 
 
 def check_guarded_image_decode(root: pathlib.Path) -> list[str]:
-    """Every production image::load_from_memory must follow a header-dimension bomb check."""
+    """Every production image::load_from_memory must follow a header-dimension bomb check in the same function."""
     errs: list[str] = []
+    decode_pat = re.compile(r"\bimage::load_from_memory(?:_with_format)?\s*\(")
+    fn_pat = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*")
+    guard_pat = re.compile(r"(?:\bcheck_image_header_bounds\s*\(|\.into_dimensions\s*\()")
     for p in _iter_rust_prod_files(root):
         src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
-        lines = src.splitlines()
-        for idx, line in enumerate(lines):
-            if "image::load_from_memory" not in line:
-                continue
-            window = "\n".join(lines[max(0, idx - 20) : idx + 1])
-            if "check_image_header_bounds" not in window and "into_dimensions" not in window:
+        fn_starts = [m.start() for m in fn_pat.finditer(src)]
+        for m in decode_pat.finditer(src):
+            pos = m.start()
+            fn_start = max((s for s in fn_starts if s <= pos), default=0)
+            window = src[fn_start:pos]
+            if not guard_pat.search(window):
                 errs.append(
-                    f"{p.relative_to(root)}:{idx + 1}: unguarded image::load_from_memory() "
-                    "(must check ImageReader::into_dimensions() or check_image_header_bounds() first)"
+                    f"{p.relative_to(root)}:{_line_of(src, pos)}: unguarded image::load_from_memory() "
+                    "(must invoke ImageReader::into_dimensions() or check_image_header_bounds() in the same function first)"
                 )
     return errs
 
 
 def check_subprocess_env_clear(root: pathlib.Path) -> list[str]:
-    """Every production Command::new (outside self-re-exec & PID-1 quack-init) must sanitize env."""
+    """Every production Command::new (outside self-re-exec & PID-1 quack-init) must sanitize its own command env."""
     errs: list[str] = []
     pat = re.compile(r"\bCommand::new\s*\(([^)]*)\)")
+    helper_pat = re.compile(
+        r"\.env_clear\s*\(|\bapply_(?:safe|allowlisted)(?:_tokio)?_subprocess_env\s*\("
+    )
     for p in _iter_rust_prod_files(root):
         rel = p.relative_to(root).as_posix()
         if rel.startswith("crates/quack-init/"):
             continue
         src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
-        lines = src.splitlines()
-        for idx, line in enumerate(lines):
-            m = pat.search(line)
-            if not m:
-                continue
+        matches = list(pat.finditer(src))
+        for idx, m in enumerate(matches):
             arg = m.group(1).strip()
-            window = "\n".join(lines[idx : min(len(lines), idx + 10)])
-            # Self re-exec (`Command::new(exe)...exec()`) preserves process env intentionally.
-            if arg in ("exe", "&exe") and ".exec()" in window:
+            start = m.start()
+            # Scan forward only up to the next Command::new or `.exec()`/`.status()`/`.output()`/`.spawn()` terminal call
+            # (or 800 chars max), so unrelated later statements never satisfy an earlier Command::new.
+            next_cmd = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
+            chunk = src[start : min(next_cmd, start + 800)]
+            if arg in ("exe", "&exe") and ".exec()" in chunk:
                 continue
-            if (
-                "env_clear(" in window
-                or "apply_safe_subprocess_env(" in window
-                or "apply_safe_tokio_subprocess_env(" in window
-                or "apply_allowlisted_subprocess_env(" in window
-                or "apply_allowlisted_tokio_subprocess_env(" in window
-            ):
+            # If Command::new(...) is immediately invoked inline (ends with `;` containing `.status`/`.output`/`.spawn`),
+            # only inspect up to that statement `;`; otherwise allow variable binding + apply_*_subprocess_env up to invoke.
+            semi = chunk.find(";")
+            stmt = chunk[: semi + 1] if semi >= 0 else chunk
+            if helper_pat.search(stmt):
                 continue
-            errs.append(
-                f"{rel}:{idx + 1}: Command::new({arg}) without env_clear() / apply_safe_subprocess_env() "
-                "(leaks GEMINI_API_KEY/HA_TOKEN to child)"
-            )
+            if semi >= 0 and re.search(r"\.(?:spawn|output|status|exec)\s*\(", stmt):
+                errs.append(
+                    f"{rel}:{_line_of(src, start)}: Command::new({arg}) without env_clear() / apply_safe_subprocess_env() "
+                    "(leaks GEMINI_API_KEY/HA_TOKEN to child)"
+                )
+                continue
+            tail = chunk
+            term = re.search(r"\.(?:spawn|output|status|exec)\s*\([^;]*;", tail)
+            if term:
+                tail = tail[: term.end()]
+            if not helper_pat.search(tail):
+                errs.append(
+                    f"{rel}:{_line_of(src, start)}: Command::new({arg}) without env_clear() / apply_safe_subprocess_env() "
+                    "(leaks GEMINI_API_KEY/HA_TOKEN to child)"
+                )
     return errs
 
 
@@ -414,20 +534,23 @@ def check_no_banned_ui_patterns(root: pathlib.Path) -> list[str]:
 
 
 def check_no_refcell_borrow_in_scrutinee(root: pathlib.Path) -> list[str]:
-    """Catch `if let ... .borrow_mut()` / `match ... .borrow_mut()` in UI code (panic=abort)."""
+    """Catch single- or multi-line `if let` / `while let` / `match` scrutinees holding `.borrow_mut()`."""
     errs: list[str] = []
     ui_src = root / "crates" / "quack" / "src" / "ui"
     if not ui_src.is_dir():
         return errs
-    pat = re.compile(r"\b(?:if\s+let|while\s+let|match)\b[^\n{]*\.borrow_mut\s*\(")
+    pat = re.compile(
+        r"\b(?:if|while)\s+let\b[^;{=]*=\s*[^;{]*\.borrow_mut\s*\("
+        r"|\bmatch\b[^{;]*\.borrow_mut\s*\(",
+        re.DOTALL,
+    )
     for p in sorted(ui_src.rglob("*.rs")):
         src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
-        for idx, line in enumerate(src.splitlines(), start=1):
-            if pat.search(line):
-                errs.append(
-                    f"{p.relative_to(root)}:{idx}: RefCell::borrow_mut() held in match/if-let scrutinee "
-                    "(extract via take_due_pending_with / inner block before callbacks)"
-                )
+        for m in pat.finditer(src):
+            errs.append(
+                f"{p.relative_to(root)}:{_line_of(src, m.start())}: RefCell::borrow_mut() held in match/if-let scrutinee "
+                "(extract via take_due_pending_with / inner block before callbacks)"
+            )
     return errs
 
 
@@ -558,12 +681,44 @@ def check_systemd_kill_who_main(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def _strip_shell_functions(lines: list[str]) -> list[str]:
+    """Return top-level shell lines with helper function bodies (`name() { ... }`) excluded."""
+    out: list[str] = []
+    in_fn = False
+    depth = 0
+    fn_start_re = re.compile(r"^\s*(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?:\(\s*\))?\s*\{\s*$")
+    for raw in lines:
+        code_part = raw.split("#", 1)[0]
+        if not in_fn and fn_start_re.match(code_part):
+            in_fn = True
+            depth = code_part.count("{") - code_part.count("}")
+            if depth <= 0:
+                in_fn = False
+                depth = 0
+            continue
+        if in_fn:
+            depth += code_part.count("{") - code_part.count("}")
+            if depth <= 0:
+                in_fn = False
+                depth = 0
+            continue
+        out.append(code_part)
+    return out
+
+
 def check_os_migrations_contract(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     mig_dir = root / "os" / "migrations"
     if not mig_dir.is_dir():
         return errs
     name_re = re.compile(r"^\d{4}-[a-z0-9][a-z0-9-]*\.sh$")
+    uid_guard_re = re.compile(
+        r"(?:\$\{?EUID\b|\$\(\s*id\s+-u\s*\)|`id\s+-u`)[^\n#]*(?:-ne\s+0|!=\s*\"?0\"?)"
+    )
+    pos1_root_assign_re = re.compile(
+        r"^\s*(?:export\s+)?[A-Za-z_]*root[A-Za-z0-9_]*\s*=\s*\"?\$\{?1\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
     for p in sorted(mig_dir.iterdir()):
         rel = p.relative_to(root).as_posix()
         if p.name.startswith("."):
@@ -584,14 +739,19 @@ def check_os_migrations_contract(root: pathlib.Path) -> list[str]:
         code_lines = [ln.split("#", 1)[0] for ln in lines if not ln.lstrip().startswith("#")]
         code = "\n".join(code_lines)
         if "QUACK_TARGET_ROOT" in code:
-            if not re.search(r"\bEUID\b|id\s+-u", code):
+            if not uid_guard_re.search(code):
                 errs.append(
-                    f"{rel}: QUACK_TARGET_ROOT must be gated on non-root UID (`${{EUID:-$(id -u)}} -ne 0`)"
+                    f"{rel}: QUACK_TARGET_ROOT must be gated on an actual non-root UID check (`EUID`/`id -u` `-ne 0`)"
                 )
-        if re.search(r"\b(?:root|TARGET_ROOT)\s*=\s*\"?\$\{?1(?::-|})", code):
-            errs.append(
-                f"{rel}: unguarded positional `$1` root override is forbidden in migrations"
-            )
+        top_code = "\n".join(_strip_shell_functions(lines))
+        for m in pos1_root_assign_re.finditer(top_code):
+            prefix = top_code[: m.start()]
+            has_abs_case = bool(re.search(r'case\s+"?\$1"?\s+in\b[\s\S]{0,200}/\*\)\s*$', prefix))
+            has_dir_check = bool(re.search(r'\[\s+!\s+-d\s+"?\$1"?\s+\]|-d\s+"?\$1"?', prefix))
+            if not (has_abs_case and has_dir_check):
+                errs.append(
+                    f"{rel}: unguarded positional `$1` root override is forbidden in migrations"
+                )
         res = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             errs.append(f"{rel}: bash -n syntax error: {res.stderr.strip()}")
@@ -600,13 +760,6 @@ def check_os_migrations_contract(root: pathlib.Path) -> list[str]:
 
 def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
-    tokens_path = root / "brand" / "tokens.json"
-    if not tokens_path.is_file():
-        return errs
-    tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
-    colors: dict[str, str] = tokens.get("colors", {})
-    presets: dict[str, dict[str, str]] = tokens.get("accent_presets", {})
-    radii: dict[str, Any] = tokens.get("radii", {})
 
     # 1. Pure Monolith Duck SVG check (single <path>, flat solid fill, no gradients/eyes/strokes).
     for mark_name in ("quack-mark.svg", "quack-mark-gold.svg", "quack-mark-dark.svg"):
@@ -620,7 +773,24 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
             if banned in svg:
                 errs.append(f"brand/{mark_name}: forbidden detail `{banned}` on flat monolith mark")
 
-    # 2. Slint tokens.slint parity with brand/tokens.json.
+    # 2. Core quack-agent crate stays free of board-specific Linux GPIO/framebuffer paths.
+    agent_src = root / "crates" / "quack-agent" / "src"
+    if agent_src.is_dir():
+        for p in sorted(agent_src.rglob("*.rs")):
+            src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
+            for hw_path in ("/dev/gpiochip", "/sys/class/gpio", "/dev/fb0"):
+                if hw_path in src:
+                    errs.append(f"{p.relative_to(root)}: board-specific path `{hw_path}` forbidden in quack-agent")
+
+    tokens_path = root / "brand" / "tokens.json"
+    if not tokens_path.is_file():
+        return errs
+    tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
+    colors: dict[str, str] = tokens.get("colors", {})
+    presets: dict[str, dict[str, str]] = tokens.get("accent_presets", {})
+    radii: dict[str, Any] = tokens.get("radii", {})
+
+    # 3. Slint tokens.slint parity with brand/tokens.json.
     slint_path = root / "crates" / "spike-ui" / "ui" / "design" / "tokens.slint"
     if slint_path.is_file():
         slint = slint_path.read_text(encoding="utf-8", errors="replace")
@@ -659,7 +829,7 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
             if not m or m.group(1) != expected_px:
                 errs.append(f"tokens.slint: `{sprop}` does not match brand/tokens.json radii.{rkey} ({expected_px})")
 
-    # 3. WPE Canvas quack-base.css parity with brand/tokens.json.
+    # 4. WPE Canvas quack-base.css parity with brand/tokens.json.
     css_path = root / "crates" / "quack-agent" / "assets" / "canvas" / "quack-base.css"
     if css_path.is_file():
         css = css_path.read_text(encoding="utf-8", errors="replace")
@@ -683,15 +853,6 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
             if not m or m.group(1).strip().lower() != expected.lower():
                 found = m.group(1).strip() if m else "<missing>"
                 errs.append(f"quack-base.css: `{var}` is {found} != brand/tokens.json ({expected})")
-
-    # 4. Core quack-agent crate stays free of board-specific Linux GPIO/framebuffer paths.
-    agent_src = root / "crates" / "quack-agent" / "src"
-    if agent_src.is_dir():
-        for p in sorted(agent_src.rglob("*.rs")):
-            src = _rust_prod_code(p.read_text(encoding="utf-8", errors="replace"))
-            for hw_path in ("/dev/gpiochip", "/sys/class/gpio", "/dev/fb0"):
-                if hw_path in src:
-                    errs.append(f"{p.relative_to(root)}: board-specific path `{hw_path}` forbidden in quack-agent")
 
     return errs
 
@@ -742,58 +903,76 @@ def _write_file(path: pathlib.Path, content: str, mode: int | None = None) -> No
 
 
 def run_self_test() -> int:
-    """Negative-control falsification: prove every rule catches a synthetic violation."""
-    cases: list[tuple[str, Callable[[pathlib.Path], list[str]], Callable[[pathlib.Path], None]]] = [
+    """Negative-control falsification: prove every rule (and edge case) fails loudly with its expected diagnostic."""
+    cases: list[tuple[str, Callable[[pathlib.Path], list[str]], Callable[[pathlib.Path], None], str]] = [
         (
             "no_swallowed_invoke_sync",
             check_no_swallowed_invoke_sync,
             lambda r: _write_file(r / "crates/quack/src/x.rs", "fn f() { let _ = invoke_sync(); }\n"),
+            "swallowed invoke_sync error",
+        ),
+        (
+            "cfg_test_struct_field_does_not_hide_prod_fn",
+            check_no_swallowed_invoke_sync,
+            lambda r: _write_file(
+                r / "crates/quack/src/x.rs",
+                "struct S { #[cfg(test)] dbg_count: usize } fn real_prod() { let _ = invoke_sync(); }\n",
+            ),
+            "swallowed invoke_sync error",
         ),
         (
             "no_danger_accept_invalid_certs",
             check_no_danger_accept_invalid_certs,
             lambda r: _write_file(r / "crates/quack-agent/src/x.rs", "fn f() { client.danger_accept_invalid_certs(true); }\n"),
+            "forbidden danger_accept_invalid_certs",
         ),
         (
             "guarded_image_decode",
             check_guarded_image_decode,
             lambda r: _write_file(
                 r / "crates/quack-agent/src/x.rs",
-                "// check_image_header_bounds mentioned only in comment\nfn f(b: &[u8]) { let _ = image::load_from_memory(b); }\n",
+                "fn prev() { check_image_header_bounds(&[]); }\nfn f(b: &[u8]) { let _ = image::load_from_memory(b); }\n",
             ),
+            "unguarded image::load_from_memory",
         ),
         (
             "subprocess_env_clear",
             check_subprocess_env_clear,
             lambda r: _write_file(
                 r / "crates/quack/src/x.rs",
-                '#[cfg(test)]\nuse quack_agent::security::is_safe_subprocess_env_key;\n\nfn trailing_prod() { let _ = Command::new("python3").status(); }\n',
+                '#[cfg(test)]\nuse quack_agent::security::is_safe_subprocess_env_key;\n\nfn trailing_prod() { let _ = Command::new("python3").status(); let mut other = Command::new("ok"); other.env_clear(); }\n',
             ),
+            "without env_clear() / apply_safe_subprocess_env()",
         ),
         (
             "no_v1alpha_or_non_blocking_voice",
             check_no_v1alpha_or_non_blocking_voice,
             lambda r: _write_file(r / "crates/quack-agent/src/voice.rs", 'const X: &str = "enableAffectiveDialog";\n'),
+            "forbidden v1alpha/non-blocking token",
         ),
         (
             "no_banned_webrtc_aec3_config",
             check_no_banned_webrtc_aec3_config,
             lambda r: _write_file(r / "crates/audio/src/apm.rs", "fn f() { let _ = HighPassFilter::default(); }\n"),
+            "forbidden HighPassFilter::default()",
         ),
         (
             "ipv6_ssrf_centralized",
             check_ipv6_ssrf_centralized,
             lambda r: _write_file(r / "crates/quack-agent/src/foo.rs", "fn f(ip: Ipv6Addr) { let _ = ip.to_ipv4(); }\n"),
+            "direct `.to_ipv4()` outside security.rs",
         ),
         (
             "ipv6_ssrf_centralized_mapped",
             check_ipv6_ssrf_centralized,
             lambda r: _write_file(r / "crates/quack-agent/src/bar.rs", "fn f(ip: Ipv6Addr) { let _ = ip.to_ipv4_mapped(); }\n"),
+            "direct `.to_ipv4_mapped()` outside security.rs",
         ),
         (
             "no_floating_latest_models",
             check_no_floating_latest_models,
             lambda r: _write_file(r / "crates/quack-agent/src/voice.rs", 'const M: &str = "gemini-3.8-flash-latest";\n'),
+            "floating `-latest` model alias",
         ),
         (
             "orient_stage_opaque",
@@ -802,99 +981,159 @@ def run_self_test() -> int:
                 r / "crates/spike-ui/ui/companion.slint",
                 "orient-stage := Rectangle {\n    opacity: 0.5;\n}\n",
             ),
+            "orient-stage must stay opaque",
         ),
         (
             "no_banned_ui_patterns",
             check_no_banned_ui_patterns,
             lambda r: _write_file(r / "crates/spike-ui/ui/x.slint", 'text: "TV code: 482-910";\n'),
+            "banned placeholder string",
         ),
         (
             "no_refcell_borrow_in_scrutinee",
             check_no_refcell_borrow_in_scrutinee,
             lambda r: _write_file(r / "crates/quack/src/ui/x.rs", "fn f() { if let Some(x) = self.inner.borrow_mut().take() {} }\n"),
+            "RefCell::borrow_mut() held in match/if-let scrutinee",
+        ),
+        (
+            "no_refcell_borrow_in_multiline_match",
+            check_no_refcell_borrow_in_scrutinee,
+            lambda r: _write_file(
+                r / "crates/quack/src/ui/y.rs",
+                "fn f() {\n    match self\n        .inner\n        .borrow_mut()\n        .next()\n    {\n        _ => {}\n    }\n}\n",
+            ),
+            "RefCell::borrow_mut() held in match/if-let scrutinee",
         ),
         (
             "systemd_hardening",
             check_systemd_hardening,
             lambda r: _write_file(r / "packaging/quack.service", "[Service]\nNoNewPrivileges=yes\n"),
+            "missing hardening directive",
         ),
         (
             "camera_run_dir_0755_root",
             check_camera_run_dir_0755_root,
             lambda r: _write_file(r / "packaging/install.sh", "d /run/quack-camera 0775 root quack -\n"),
+            "must stay 0755 root root",
         ),
         (
             "no_tailscale_funnel",
             check_no_tailscale_funnel,
             lambda r: _write_file(r / "packaging/t.sh", "tailscale funnel 8080\n"),
+            "forbidden `tailscale funnel`",
         ),
         (
             "systemd_kill_who_main",
             check_systemd_kill_who_main,
             lambda r: _write_file(r / "tools/sig.sh", "systemctl kill -s USR1 quack.service\n"),
+            "`systemctl kill` must pass `--kill-who=main`",
         ),
         (
-            "os_migrations_contract",
+            "os_migrations_contract_shebang_mode",
             check_os_migrations_contract,
             lambda r: _write_file(r / "os/migrations/0099-bad.sh", "#!/bin/bash\necho hi\n", mode=0o755),
+            "must not include a `#!` shebang",
         ),
         (
             "os_migrations_contract_mode_0666",
             check_os_migrations_contract,
             lambda r: _write_file(r / "os/migrations/0098-world-writable.sh", "set -eu\n", mode=0o666),
+            "exact mode 0644",
         ),
         (
-            "os_migrations_contract_unguarded_target_root",
+            "os_migrations_contract_unrelated_uid_read",
             check_os_migrations_contract,
             lambda r: _write_file(
                 r / "os/migrations/0097-unguarded-root.sh",
-                'set -eu\nTARGET_ROOT="${QUACK_TARGET_ROOT:-}"\n',
+                'set -eu\nuid=$(id -u)\nTARGET_ROOT="${QUACK_TARGET_ROOT:-}"\n',
                 mode=0o644,
             ),
+            "actual non-root UID check",
         ),
         (
-            "os_migrations_contract_unguarded_pos1",
+            "os_migrations_contract_direct_pos1",
             check_os_migrations_contract,
             lambda r: _write_file(
                 r / "os/migrations/0096-pos1.sh",
-                "set -eu\nroot=${1:-/}\n",
+                'set -eu\nTARGET_ROOT="$1"\n',
                 mode=0o644,
             ),
+            "unguarded positional `$1` root override",
         ),
         (
-            "brand_token_parity_and_pure_mark",
+            "brand_pure_mark_circle",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: _write_file(
+                r / "brand/quack-mark.svg",
+                '<svg><path d="M0 0"/><circle cx="1" cy="1" r="1"/></svg>\n',
+            ),
+            "forbidden detail `<circle`",
+        ),
+        (
+            "brand_tokens_slint_mismatch",
             check_brand_token_parity_and_pure_mark,
             lambda r: (
                 _write_file(
                     r / "brand/tokens.json",
                     json.dumps(
                         {
-                            "colors": {"stage": "#03050d", "obsidian": "#000000", "surface": "#101116"},
+                            "colors": {"stage": "#03050d", "surface": "#101116"},
                             "accent_presets": {},
                             "radii": {"card": 14, "tile": 16},
                         }
                     ),
                 ),
                 _write_file(
-                    r / "brand/quack-mark.svg",
-                    '<svg><path d="M0 0"/><circle cx="1" cy="1" r="1"/></svg>\n',
-                ),
-                _write_file(
                     r / "crates/spike-ui/ui/design/tokens.slint",
-                    "out property <color> bg: #ffffff;\n",
+                    "property <color> bg: #ffffff;\n",
                 ),
             ),
+            "tokens.slint:",
+        ),
+        (
+            "brand_tokens_css_mismatch",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: (
+                _write_file(
+                    r / "brand/tokens.json",
+                    json.dumps(
+                        {
+                            "colors": {"obsidian": "#000000", "surface": "#101116"},
+                            "accent_presets": {},
+                            "radii": {"card": 14, "tile": 16},
+                        }
+                    ),
+                ),
+                _write_file(
+                    r / "crates/quack-agent/assets/canvas/quack-base.css",
+                    ":root { --bg: #ffffff; }\n",
+                ),
+            ),
+            "quack-base.css:",
+        ),
+        (
+            "quack_agent_no_board_hw_path",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/bad_hw.rs",
+                'const P: &str = "/dev/gpiochip0";\n',
+            ),
+            "board-specific path `/dev/gpiochip` forbidden",
         ),
     ]
 
     failed = 0
-    for name, fn, setup in cases:
+    for name, fn, setup, expected_substr in cases:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:
             root = pathlib.Path(td)
             setup(root)
             errs = fn(root)
-            if not errs:
-                print(f"self-test FAIL: {name} did NOT catch synthetic negative-control violation", file=sys.stderr)
+            joined = "\n".join(errs)
+            if not errs or expected_substr not in joined:
+                print(
+                    f"self-test FAIL: {name} expected {expected_substr!r}, got {errs!r}",
+                    file=sys.stderr,
+                )
                 failed += 1
     if failed:
         return 1

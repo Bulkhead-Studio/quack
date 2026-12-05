@@ -561,7 +561,7 @@ export component CompanionWindow inherits Window {
     in property <bool> gpu-renderer: false;
     in property <float> flip-debug-t: -1.0;
     in property <string> flip-debug-prev-minutes: "";
-    // Chime-only startup welcome & staggered main-screen entrance (`0.0..1.64 s`, `-1.0` = settled, DESIGN.md).
+    // Chime-only startup welcome & staggered main-screen entrance (`0.0..1.64 s`, `-1.0` = settled, brand/tokens.json).
     in property <float> startup-t: -1.0;
     in property <float> startup-rms: 0.0;
     callback startup-dismissed();
@@ -1942,7 +1942,7 @@ export component CompanionWindow inherits Window {
         property <bool> minimal-eyebrow: root.clock-face == "minimal" || root.clock-face == "night";
         property <length> card-w: min(640px, root.desk-width - 80px);
         property <bool> lp-armed: false;
-        // Staggered spring-out entrance choreography from the chime-only startup welcome (1.14..1.64 s, DESIGN.md).
+        // Staggered spring-out entrance choreography from the chime-only startup welcome (1.14..1.64 s, brand/tokens.json).
         property <bool> boot-anim: root.startup-t >= 0.0 && root.startup-t < 1.64 && !root.still && !root.is-night;
         property <float> boot-eyebrow-raw: clamp((root.startup-t - 1.14) / 0.30, 0.0, 1.0);
         property <float> boot-eyebrow: self.boot-anim
@@ -6524,7 +6524,7 @@ export component CompanionWindow inherits Window {
         title: root.mic-hud-text;
     }
 
-    // ---- Chime-only Pure Monolith Duck startup welcome (0.00..1.24 s, DESIGN.md).
+    // ---- Chime-only Pure Monolith Duck startup welcome (0.00..1.24 s, brand/tokens.json).
     if root.startup-t >= 0.0 && root.startup-t < 1.24 && !root.still && !root.is-night: QuackStartupOverlay {
         x: 0px;
         y: 0px;

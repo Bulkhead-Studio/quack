@@ -166,7 +166,7 @@ fi
 cp packaging/quack.service packaging/quack-web.service packaging/quack-sound-packs.service \
     packaging/quack.nft packaging/btproxy.nft packaging/btproxy-limits.conf \
     packaging/99-quack-backlight.rules packaging/quack-audio-reboot.sh \
-    packaging/quack.toml.in "$STAGE/packaging/"
+    packaging/quack-companion-tailscale.sh packaging/quack.toml.in "$STAGE/packaging/"
 install -m 0755 packaging/install.sh "$STAGE/install.sh"
 cp packaging/INSTALL.md "$STAGE/INSTALL.md"
 cp LICENSE "$STAGE/LICENSE"

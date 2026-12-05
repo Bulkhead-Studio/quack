@@ -154,10 +154,11 @@ def verify_build_knowledge(rec: CheckRecorder, tmpdir: Path) -> Path:
         len(knowledge.get("boards", [])) >= 2,
         f"boards={len(knowledge.get('boards', []))}",
     )
+    disk_skills = sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md"))
     rec.check(
-        "extracted_skills_valid",
-        isinstance(knowledge.get("skills"), list),
-        f"skills={len(knowledge.get('skills', []))}",
+        "extracted_skills_match_disk",
+        isinstance(knowledge.get("skills"), list) and len(knowledge.get("skills", [])) == len(disk_skills),
+        f"skills={len(knowledge.get('skills', []))}, disk={len(disk_skills)}",
     )
 
     llms_txt = (out1 / "llms.txt").read_text(encoding="utf-8")
@@ -244,7 +245,34 @@ def verify_http_and_mcp(rec: CheckRecorder, bundle_dir: Path) -> None:
         status, _hdrs, _body = _http_request(host, port, "GET", "/../AGENTS.md")
         rec.check("get_path_traversal_blocked", status in (403, 404), f"status={status}")
 
-        # Grounded ask #1: Release installation & config validation
+        # Grounded ask #1: Camera Plugin Protocol v1 (extracted from Rust source)
+        status, _hdrs, body = _http_request(
+            host,
+            port,
+            "POST",
+            "/api/ask",
+            body=json.dumps({"question": "How does Quack Camera Plugin Protocol v1 work?"}).encode("utf-8"),
+        )
+        ask_cam = json.loads(body.decode("utf-8"))
+        cites_cam = ask_cam.get("citations", [])
+        sha = ask_cam.get("commit_sha", "")
+        rec.check(
+            "ask_camera_protocol_grounded",
+            status == 200
+            and ask_cam.get("grounded") is True
+            and ask_cam.get("refused") is False
+            and any(
+                c.get("path") == "crates/quack-agent/src/cameras_providers.rs"
+                and c.get("start_line", 0) >= 1
+                and c.get("end_line", 0) >= c.get("start_line", 0)
+                and sha in c.get("url", "")
+                for c in cites_cam
+            )
+            and "v1/cameras" in ask_cam.get("answer", ""),
+            repr(ask_cam),
+        )
+
+        # Grounded ask #2: Release installation & config validation
         status, _hdrs, body = _http_request(
             host,
             port,
@@ -254,7 +282,6 @@ def verify_http_and_mcp(rec: CheckRecorder, bundle_dir: Path) -> None:
         )
         ask1 = json.loads(body.decode("utf-8"))
         cites1 = ask1.get("citations", [])
-        sha = ask1.get("commit_sha", "")
         rec.check(
             "ask_install_check_config_grounded",
             status == 200
@@ -396,11 +423,17 @@ def verify_http_and_mcp(rec: CheckRecorder, bundle_dir: Path) -> None:
         }
         rec.check("mcp_http_tools_list", st == 200 and tool_names == expected_tools, repr(tool_names))
 
+        disk_skills = sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md"))
+        skill_validator = (
+            (lambda t: "quack-setup" in t)
+            if disk_skills
+            else (lambda t: "No markdown skills are installed" in t)
+        )
         tool_calls = [
             ("quack_docs_overview", {}, lambda t: "# Project Quack" in t),
-            ("quack_docs_search", {"query": "Tailscale Serve", "limit": 3}, lambda t: "SECURITY.md" in t or "INSTALL.md" in t),
+            ("quack_docs_search", {"query": "Camera Plugin Protocol", "limit": 3}, lambda t: "cameras_providers.rs" in t and "v1/cameras" in t),
             ("quack_docs_read", {"path": "AGENTS.md"}, lambda t: "check-invariants.py" in t),
-            ("quack_docs_skill", {"name": "quack-setup"}, lambda t: "No markdown skills" in t or "quack-setup" in t),
+            ("quack_docs_skill", {"name": "quack-setup"}, skill_validator),
             ("quack_docs_architecture", {"format": "mermaid"}, lambda t: "graph" in t.lower() or "flowchart" in t.lower()),
         ]
         for idx, (t_name, t_args, validator) in enumerate(tool_calls, start=10):

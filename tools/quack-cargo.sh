@@ -182,15 +182,35 @@ EOF
     if [[ "$CONTAINER_RT" == "container" ]]; then
         local lock_path=${QUACK_CARGO_LOCK:-/tmp/quack-apple-container-cargo.lock}
         printf '%s\n' "$payload" | python3 -c '
-import fcntl, os, subprocess, sys
+import fcntl, os, signal, subprocess, sys
 lock_path = sys.argv[1]
 cmd = sys.argv[2:]
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+proc = None
+
+def _forward(signum, _frame):
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signum)
+        except ProcessLookupError:
+            pass
+
+signal.signal(signal.SIGTERM, _forward)
+signal.signal(signal.SIGINT, _forward)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
-    res = subprocess.run(cmd, stdin=sys.stdin)
-    raise SystemExit(res.returncode)
+    proc = subprocess.Popen(cmd, stdin=sys.stdin, start_new_session=True)
+    rc = proc.wait()
+    if rc < 0:
+        raise SystemExit(128 + (-rc))
+    raise SystemExit(rc)
 finally:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=5)
+        except Exception:
+            pass
     os.close(fd)
 ' "$lock_path" "${run_cmd[@]}"
     else

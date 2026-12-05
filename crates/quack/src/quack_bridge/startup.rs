@@ -6,10 +6,10 @@
 
 use super::*;
 
-/// Embedded chime-only startup welcome WAV decoded once on boot (`DESIGN.md`).
+/// Embedded chime-only startup welcome WAV decoded once on boot (`brand/tokens.json`).
 pub(super) const STARTUP_CHIME_WAV: &[u8] = include_bytes!("../../../../brand/startup/chime.wav");
 
-/// Total startup welcome + staggered home-screen entrance duration in seconds (`DESIGN.md`).
+/// Total startup welcome + staggered home-screen entrance duration in seconds (`brand/tokens.json`).
 pub const STARTUP_WELCOME_DURATION_SECS: f32 = 1.64;
 
 /// Sampling rate (Hz) for the precomputed startup chime RMS envelope.
@@ -128,7 +128,7 @@ pub(super) fn schedule_startup_chime(
 }
 
 impl QuackUiDriver {
-    /// Starts the chime-only Pure Monolith Duck startup welcome + staggered home entrance (`DESIGN.md`).
+    /// Starts the chime-only Pure Monolith Duck startup welcome + staggered home entrance (`brand/tokens.json`).
     pub fn begin_startup_welcome(&mut self, screen: &impl Screen, allow_animation: bool) -> bool {
         self.begin_startup_welcome_with_silence(screen, allow_animation, startup_audio_silenced())
     }

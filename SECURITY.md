@@ -9,6 +9,7 @@ Project Quack's security controls are enforced directly in code, systemd unit fi
 
 - **SSRF, TLS, auth & secret isolation:** [`crates/quack-agent/src/security.rs`](crates/quack-agent/src/security.rs), [`crates/quack-agent/src/companion.rs`](crates/quack-agent/src/companion.rs), [`crates/quack-agent/src/backup.rs`](crates/quack-agent/src/backup.rs).
 - **OS & service confinement:** [`packaging/`](packaging/) systemd units, [`packaging/install.sh`](packaging/install.sh), [`packaging/quack-companion-tailscale.sh`](packaging/quack-companion-tailscale.sh) (private Tailscale Serve only; never public Funnel).
+- **LAN HTTP & router perimeter:** Phone Companion HTTP (`:8080`) is strictly for trusted private LANs; never port-forward `:8080` on a router and use Tailscale Serve for remote tailnet access.
 - **Automated CI gates:** [`tools/check-invariants.py`](tools/check-invariants.py) (`--self-test` negative controls), [`tools/check-private.sh`](tools/check-private.sh), and [`tools/check-spdx.sh`](tools/check-spdx.sh).
 
 ## Reporting a Vulnerability

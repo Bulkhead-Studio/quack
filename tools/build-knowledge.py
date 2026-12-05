@@ -494,6 +494,35 @@ def build_code_extracted_chunks(
             }
         )
 
+    cam_rel = "crates/quack-agent/src/cameras_providers.rs"
+    cam_file = repo_root / cam_rel
+    if cam_file.is_file():
+        cam_lines = read_text_lf(cam_file).splitlines()
+        marker_idx = next(
+            (i for i, ln in enumerate(cam_lines) if "HttpPluginProvider" in ln and "Camera Plugin Protocol v1" in ln),
+            None,
+        )
+        if marker_idx is not None:
+            start_ln = marker_idx + 1
+            end_ln = min(len(cam_lines), start_ln + 290)
+            snippets = [
+                "Quack Camera Plugin Protocol v1 (`HttpPluginProvider`, vendor-neutral HTTP+JSON):",
+                "- Discovery: `GET v1/cameras` -> `{ cameras: [{ id, name, room, aliases, main_url, sub_url, snapshot_url, has_main_stream, has_sub_stream, has_snapshot, rtsp_transport, has_audio, always_on }] }`",
+                "- Stream resolution: `POST v1/cameras/{external_id}/stream` `{ quality }` -> `{ transport, url, rtsp_transport, expires_in_seconds }` (`rtsp`, `rtsps`, `hls`, `http`, `https`)",
+                "- Snapshots: `GET v1/cameras/{external_id}/snapshot` (SSRF-validated http/https target, rejects `${VAR}` literals and path traversal in `external_id`)",
+            ]
+            chunks.append(
+                {
+                    "id": f"{cam_rel}#{start_ln}-{end_ln}",
+                    "path": cam_rel,
+                    "kind": "code-extracted",
+                    "heading": "Quack Camera Plugin Protocol v1 (HttpPluginProvider)",
+                    "start_line": start_ln,
+                    "end_line": end_ln,
+                    "text": "\n".join(snippets),
+                }
+            )
+
     return chunks
 
 

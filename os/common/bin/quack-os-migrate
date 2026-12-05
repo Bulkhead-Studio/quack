@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# Idempotent sequential OS migration runner for QuackOS (see .agents/skills/quack-os-board/SKILL.md).
+# Idempotent sequential OS migration runner for QuackOS (see os/migrations/).
 # Acquires a non-blocking flock on an inherited file descriptor, validates
 # migration filenames strictly, executes pending NNNN-*.sh scripts in order,
 # atomically records completion markers, and honors EX_TEMPFAIL (75) deferrals.

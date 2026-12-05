@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
-"""Offline QuackOS simulation & verification suite (.agents/skills/quack-os-board/SKILL.md).
+"""Offline QuackOS simulation & verification suite (`os/boards/`, `os/migrations/`).
 
 Runs entirely offline without Unit 01 hardware:
   1. Generates boot splash assets via tools/build-boot-splash.py --previews,
@@ -1512,6 +1512,25 @@ def check_static_shell_and_privilege_guards(tmp: Path) -> str:
 
         assert not watcher.is_symlink(), "overlay enabled raw splash watcher"
 
+    # Also verify relative --rootfs path canonicalization in build-quackos.sh (with 0010 guard active).
+    rel_name = "board-check-qemu-rel"
+    qv_rel = tmp / rel_name
+    rel_watcher = qv_rel / "etc/systemd/system/multi-user.target.wants/quack-splash-sync.path"
+    rel_watcher.parent.mkdir(parents=True)
+    rel_watcher.symlink_to("../quack-splash-sync.path")
+    rb_rel = subprocess.run(
+        ["bash", str(build_script), "--board", "qemu-virt", "--rootfs", rel_name, "--skip-splash"],
+        cwd=str(tmp),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if rb_rel.returncode != 0:
+        raise AssertionError(
+            f"build-quackos.sh --board qemu-virt with relative --rootfs failed: {rb_rel.stderr or rb_rel.stdout}"
+        )
+    assert not rel_watcher.is_symlink(), "relative --rootfs build must disable raw splash watcher via 0010"
+
     qcom_rel = Path("etc/systemd/system.conf.d/60-quack-qcom-watchdog.conf")
     fw_rel = Path("etc/systemd/system/quack-fw-loader.service")
     if not (ts_root / qcom_rel).is_file() or not (ts_root / fw_rel).is_file():
@@ -2298,13 +2317,13 @@ def check_migration_0010_root_guard(tmp: Path) -> str:
     if stale_link.exists():
         raise AssertionError("0010 did not remove quack-splash-sync.path in explicit build rootfs")
 
-    # 2. Non-root QUACK_TARGET_ROOT staged replay
+    # 2. Non-root QUACK_TARGET_ROOT staged replay + root safeguard verification
+    staged_root = tmp / "mig0010-staged-root"
+    staged_wants = staged_root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+    staged_wants.mkdir(parents=True, exist_ok=True)
+    staged_link = staged_wants / "quack-splash-sync.path"
+    staged_link.write_text("stale", encoding="utf-8")
     if os.geteuid() != 0:
-        staged_root = tmp / "mig0010-staged-root"
-        staged_wants = staged_root / "etc" / "systemd" / "system" / "multi-user.target.wants"
-        staged_wants.mkdir(parents=True, exist_ok=True)
-        staged_link = staged_wants / "quack-splash-sync.path"
-        staged_link.write_text("stale", encoding="utf-8")
         r_env = subprocess.run(
             ["bash", str(mig_0010)],
             env=dict(os.environ, QUACK_TARGET_ROOT=str(staged_root)),
@@ -2316,16 +2335,60 @@ def check_migration_0010_root_guard(tmp: Path) -> str:
             raise AssertionError(f"0010 QUACK_TARGET_ROOT replay failed: {r_env.stderr}")
         if staged_link.exists():
             raise AssertionError("0010 did not remove quack-splash-sync.path under QUACK_TARGET_ROOT")
+    else:
+        # Running as root: first verify QUACK_TARGET_ROOT is safely ignored (only outside live systemd host),
+        # then replay non-root staged execution via `su`/`runuser` if available.
+        if not Path("/run/systemd/system").is_dir():
+            r_root_env = subprocess.run(
+                ["bash", str(mig_0010)],
+                env=dict(os.environ, QUACK_TARGET_ROOT=str(staged_root)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r_root_env.returncode != 0:
+                raise AssertionError(f"0010 root replay failed: {r_root_env.stderr}")
+            if not staged_link.exists():
+                raise AssertionError("0010 honored QUACK_TARGET_ROOT while running as EUID 0")
+        su_bin = shutil.which("runuser") or shutil.which("su")
+        if su_bin:
+            os.chmod(tmp, 0o755)
+            os.chmod(staged_root, 0o777)
+            os.chmod(staged_wants, 0o777)
+            os.chmod(staged_link, 0o666)
+            shell_cmd = f"QUACK_TARGET_ROOT={shlex.quote(str(staged_root))} bash {shlex.quote(str(mig_0010))}"
+            cmd_nonroot = (
+                [su_bin, "-u", "nobody", "--", "bash", "-c", shell_cmd]
+                if Path(su_bin).name == "runuser"
+                else [su_bin, "-s", "/bin/bash", "nobody", "-c", shell_cmd]
+            )
+            r_nr = subprocess.run(cmd_nonroot, capture_output=True, text=True, check=False)
+            if r_nr.returncode != 0:
+                raise AssertionError(f"0010 non-root QUACK_TARGET_ROOT replay failed: {r_nr.stderr}")
+            if staged_link.exists():
+                raise AssertionError("0010 did not remove quack-splash-sync.path in non-root staged replay")
 
-    # 3. Negative control: relative or missing positional $1 must be rejected (exit 2)
+    # 3. Negative control: existing relative positional $1 must be rejected with exit 2 (not merely missing path)
+    rel_existing = tmp / "relative-existing-root"
+    rel_wants = rel_existing / "etc" / "systemd" / "system" / "multi-user.target.wants"
+    rel_wants.mkdir(parents=True, exist_ok=True)
+    rel_sentinel = rel_wants / "quack-splash-sync.path"
+    rel_sentinel.write_text("keep", encoding="utf-8")
     r_bad_rel = subprocess.run(
-        ["bash", str(mig_0010), "relative/bad/path"],
+        ["bash", str(mig_0010), "relative-existing-root"],
+        cwd=str(tmp),
         capture_output=True,
         text=True,
         check=False,
     )
-    if r_bad_rel.returncode == 0:
-        raise AssertionError("0010 accepted relative positional rootfs path")
+    if r_bad_rel.returncode != 2:
+        raise AssertionError(
+            f"0010 must exit 2 for existing relative positional $1, got {r_bad_rel.returncode}: {r_bad_rel.stderr}"
+        )
+    if "must be an absolute path" not in r_bad_rel.stderr:
+        raise AssertionError(f"0010 relative $1 stderr missing absolute-path error: {r_bad_rel.stderr!r}")
+    if not rel_sentinel.exists():
+        raise AssertionError("0010 modified existing relative rootfs despite rejecting it")
 
     r_bad_missing = subprocess.run(
         ["bash", str(mig_0010), str(tmp / "does-not-exist-0010")],
@@ -2333,10 +2396,18 @@ def check_migration_0010_root_guard(tmp: Path) -> str:
         text=True,
         check=False,
     )
-    if r_bad_missing.returncode == 0:
-        raise AssertionError("0010 accepted non-existent positional rootfs path")
+    if r_bad_missing.returncode != 2:
+        raise AssertionError(
+            f"0010 must exit 2 for non-existent positional $1, got {r_bad_missing.returncode}: {r_bad_missing.stderr}"
+        )
 
-    return "0010 explicit build rootfs, non-root QUACK_TARGET_ROOT replay, and invalid-$1 rejection verified"
+    # 4. Verify build-quackos.sh canonicalizes relative paths cleanly before calling 0010.
+    build_sh = REPO_ROOT / "os" / "build-quackos.sh"
+    build_src = build_sh.read_text(encoding="utf-8")
+    if 'ROOTFS="$(cd -- "$ROOTFS" && pwd)"' not in build_src:
+        raise AssertionError("os/build-quackos.sh must canonicalize relative --rootfs before calling migration 0010")
+
+    return "0010 explicit build rootfs, relative --rootfs canonicalization, staged replay, and exit-2 $1 guards verified"
 
 
 def main() -> int:

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrea Mattera
 #
-# Assemble and verify a QuackOS board overlay on top of a Debian 13 rootfs (see .agents/skills/quack-os-board/SKILL.md).
+# Assemble and verify a QuackOS board overlay on top of a Debian 13 rootfs (see os/boards/).
 
 set -euo pipefail
 
@@ -102,6 +102,7 @@ else
     [ -n "$ROOTFS" ] || { usage >&2; die "--rootfs is required unless --dry-run is set" 2; }
     mkdir -p "$ROOTFS"
 fi
+ROOTFS="$(cd -- "$ROOTFS" && pwd)"
 
 # shellcheck source=/dev/null
 source "$BOARD_DIR/board.env"

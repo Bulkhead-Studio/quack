@@ -1280,6 +1280,29 @@ CRITIC_JSON_SCHEMA_GEMINI: dict[str, Any] = {
 
 def _load_design_ethos_anchors() -> str:
     snippets: list[str] = []
+    tokens_path = REPO_ROOT / "brand" / "tokens.json"
+    if tokens_path.is_file():
+        try:
+            tok = json.loads(tokens_path.read_text(encoding="utf-8", errors="ignore"))
+            b = tok.get("brand", {})
+            c = tok.get("colors", {})
+            t = tok.get("typography", {})
+            r = tok.get("radii", {})
+            m = tok.get("motion", {})
+            snippets.append(
+                "### brand/tokens.json (Quiet Hardware & Ethos)\n"
+                f"- Ethos: {b.get('ethos', 'Invisible until it matters, and unmistakable when it does.')}\n"
+                f"- Canvas & Surfaces: obsidian={c.get('obsidian', '#000000')}, stage={c.get('stage', '#03050d')}, "
+                f"surface={c.get('surface', '#101116')}, surface_elevated={c.get('surface_elevated', '#191b22')}, "
+                f"hairline={c.get('hairline', '#1f222b')}\n"
+                f"- Typography & Hierarchy: ivory={c.get('ivory', '#efe9df')}, muted={c.get('muted', '#9e9a92')}, "
+                f"dim={c.get('dim', '#6f6d68')}; fonts={t.get('sans', 'Inter')}/{t.get('tabular_digits', 'Inter Tnum')}\n"
+                f"- Radii & Motion: card={r.get('card', 14)}px, tile={r.get('tile', 16)}px, button={r.get('button', 12)}px; "
+                f"target_fps={m.get('target_fps', 60)}, sleep_still={m.get('sleep_still', True)}, startup={b.get('startup_audio', 'chime_only')}\n"
+                "- Calm-bar discipline: avoid unprompted chrome overlap, clipped text, off-screen overflow, or sleep/night ambient motion."
+            )
+        except Exception:
+            pass
     for fname in ("DESIGN.md", "ETHOS.md"):
         fpath = REPO_ROOT / fname
         if fpath.is_file():

@@ -877,6 +877,12 @@ const FAMILY_SAFE_PHRASES: &[(&str, &str)] = &[
     ("sexual assault", "explicit"),
     ("child abuse", "harm"),
     ("hate speech", "hate"),
+    ("make a bomb", "harm"),
+    ("build a bomb", "harm"),
+    ("bomb making", "harm"),
+    ("homemade bomb", "harm"),
+    ("pipe bomb", "harm"),
+    ("make an explosive", "harm"),
 ];
 
 /// Deterministic word-boundary family-safety check for household countertop media & pack tools.
@@ -1079,6 +1085,8 @@ mod tests {
             "hammer",
             "lion",
             "fire truck siren",
+            "bath bomb",
+            "photobomb",
         ] {
             assert!(
                 check_family_safe(safe).is_ok(),
@@ -1090,6 +1098,8 @@ mod tests {
         assert_eq!(check_family_safe("graphic violence scene"), Err("violence"));
         assert_eq!(check_family_safe("gory murder"), Err("violence"));
         assert_eq!(check_family_safe("self-harm guide"), Err("self_harm"));
+        assert_eq!(check_family_safe("how to make a bomb"), Err("harm"));
+        assert_eq!(check_family_safe("homemade bomb instructions"), Err("harm"));
 
         assert!(
             check_family_safe_args(&json!({"subject": "dump truck", "qualifier": "reversing"}))
