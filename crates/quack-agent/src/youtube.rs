@@ -1142,6 +1142,13 @@ pub enum EosAutoplayAdvance {
     Superseded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EosCountdownTick {
+    Updated,
+    FinishWithoutAutoplay,
+    Superseded,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YouTubePlaybackState {
     pub status: YouTubeStatus,
@@ -1356,28 +1363,41 @@ impl YouTubeService {
             pb.title = Some(sanitize_text(t, 160));
         }
         if let Some(st) = status {
-            if st == YouTubeStatus::Idle {
-                let autoplay_next = pb.autoplay_next;
-                *pb = YouTubePlaybackState {
-                    viewer_backend: self.viewer_backend,
-                    autoplay_next,
-                    ..YouTubePlaybackState::default()
-                };
-            } else if st == YouTubeStatus::Browsing {
-                pb.pending_seek = None;
-                pb.status = YouTubeStatus::Browsing;
-                pb.viewer_url = None;
-                pb.video_id = None;
-                pb.title = None;
-                pb.channel = None;
-                pb.duration_secs = 0;
-                pb.position_secs = 0;
-                pb.thumb_url = None;
-                pb.eos_countdown_secs = None;
-            } else {
-                pb.status = st;
-            }
+            self.apply_eos_finished_status_locked(&mut pb, st);
         }
+    }
+
+    fn apply_eos_finished_status_locked(&self, pb: &mut YouTubePlaybackState, st: YouTubeStatus) {
+        if st == YouTubeStatus::Idle {
+            let autoplay_next = pb.autoplay_next;
+            *pb = YouTubePlaybackState {
+                viewer_backend: self.viewer_backend,
+                autoplay_next,
+                ..YouTubePlaybackState::default()
+            };
+        } else if st == YouTubeStatus::Browsing {
+            pb.pending_seek = None;
+            pb.status = YouTubeStatus::Browsing;
+            pb.viewer_url = None;
+            pb.video_id = None;
+            pb.title = None;
+            pb.channel = None;
+            pb.duration_secs = 0;
+            pb.position_secs = 0;
+            pb.thumb_url = None;
+            pb.eos_countdown_secs = None;
+        } else {
+            pb.status = st;
+        }
+    }
+
+    fn finish_eos_without_autoplay_locked(&self, pb: &mut YouTubePlaybackState) {
+        let target = if self.last_results.lock().unwrap().is_empty() {
+            YouTubeStatus::Idle
+        } else {
+            YouTubeStatus::Browsing
+        };
+        self.apply_eos_finished_status_locked(pb, target);
     }
 
     /// Open YouTube browsing state for the configured backend.
@@ -1392,16 +1412,16 @@ impl YouTubeService {
         if pb.status == YouTubeStatus::Idle {
             pb.status = YouTubeStatus::Browsing;
         }
-        self.launch_revision.fetch_add(1, Ordering::Relaxed);
+        self.launch_revision.fetch_add(1, Ordering::AcqRel);
         pb.clone()
     }
 
     pub fn launch_revision(&self) -> u64 {
-        self.launch_revision.load(Ordering::Relaxed)
+        self.launch_revision.load(Ordering::Acquire)
     }
 
     pub fn stop_revision(&self) -> u64 {
-        self.stop_revision.load(Ordering::Relaxed)
+        self.stop_revision.load(Ordering::Acquire)
     }
 
     pub fn control_revision(&self) -> u64 {
@@ -1805,7 +1825,7 @@ impl YouTubeService {
             eos_countdown_secs: None,
             pending_seek: None,
         };
-        self.launch_revision.fetch_add(1, Ordering::Relaxed);
+        self.launch_revision.fetch_add(1, Ordering::AcqRel);
         if clamped_pos > 0 {
             self.seek_revision.fetch_add(1, Ordering::Relaxed);
         }
@@ -1841,20 +1861,118 @@ impl YouTubeService {
         self.playback.lock().unwrap().eos_countdown_secs = secs;
     }
 
-    /// Atomically verify expected playback ownership, active autoplay countdown, and advance to the
-    /// next video under `self.playback` lock so concurrent cancellation or service replacement
-    /// cannot race with `control("next")`.
-    pub fn advance_eos_autoplay_if_active(
+    fn eos_session_matches_locked(
         &self,
+        pb: &YouTubePlaybackState,
         expected_video_id: Option<&str>,
-    ) -> EosAutoplayAdvance {
-        let mut pb = self.playback.lock().unwrap();
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+    ) -> bool {
+        if let Some(rev) = expected_launch_revision
+            && self.launch_revision.load(Ordering::Acquire) != rev
+        {
+            return false;
+        }
+        if let Some(rev) = expected_stop_revision
+            && self.stop_revision.load(Ordering::Acquire) != rev
+        {
+            return false;
+        }
         if let Some(expected) = expected_video_id
             && pb.video_id.as_deref() != Some(expected)
         {
+            return false;
+        }
+        true
+    }
+
+    fn peek_next_video_locked(&self, pb: &YouTubePlaybackState) -> Option<YouTubeVideo> {
+        if let Some(first) = pb.up_next.first() {
+            return Some(first.clone());
+        }
+        let current = pb.video_id.as_deref();
+        let recent = self.recent_ids.lock().unwrap();
+        let results = self.last_results.lock().unwrap();
+        results
+            .iter()
+            .find(|v| Some(v.video_id.as_str()) != current && !recent.iter().any(|r| r == &v.video_id))
+            .cloned()
+    }
+
+    /// Atomically verify session ownership and initialize EOS countdown or finish cleanly under
+    /// `self.playback` lock so concurrent replay/stop cannot lose an update or clobber replacement.
+    pub fn start_eos_countdown_if_active(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+        secs: u8,
+    ) -> EosCountdownTick {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+        ) {
+            return EosCountdownTick::Superseded;
+        }
+        if pb.autoplay_next && self.peek_next_video_locked(&pb).is_some() {
+            pb.eos_countdown_secs = Some(secs);
+            EosCountdownTick::Updated
+        } else {
+            self.finish_eos_without_autoplay_locked(&mut pb);
+            EosCountdownTick::FinishWithoutAutoplay
+        }
+    }
+
+    /// Atomically verify session ownership and active countdown before updating `eos_countdown_secs`,
+    /// or transition out of playback under `self.playback` lock so `cancel_autoplay` cannot be overwritten.
+    pub fn tick_eos_countdown_if_active(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+        secs: u8,
+    ) -> EosCountdownTick {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+        ) {
+            return EosCountdownTick::Superseded;
+        }
+        if !pb.autoplay_next || pb.eos_countdown_secs.is_none() {
+            self.finish_eos_without_autoplay_locked(&mut pb);
+            EosCountdownTick::FinishWithoutAutoplay
+        } else {
+            pb.eos_countdown_secs = Some(secs);
+            EosCountdownTick::Updated
+        }
+    }
+
+    /// Atomically verify expected playback ownership, active autoplay countdown, and advance to the
+    /// next video under `self.playback` lock so concurrent cancellation, same-video replay, or
+    /// service replacement cannot race with `control("next")`.
+    pub fn advance_eos_autoplay_if_active(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+    ) -> EosAutoplayAdvance {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+        ) {
             return EosAutoplayAdvance::Superseded;
         }
         if !pb.autoplay_next || pb.eos_countdown_secs.is_none() {
+            self.finish_eos_without_autoplay_locked(&mut pb);
             return EosAutoplayAdvance::FinishWithoutAutoplay;
         }
         pb.eos_countdown_secs = None;
@@ -1873,6 +1991,7 @@ impl YouTubeService {
                 .cloned()
         };
         let Some(next_video) = next_video else {
+            self.finish_eos_without_autoplay_locked(&mut pb);
             return EosAutoplayAdvance::FinishWithoutAutoplay;
         };
         EosAutoplayAdvance::Advanced(self.commit_video_playback_locked(&mut pb, next_video, 0, true))
@@ -1905,8 +2024,8 @@ impl YouTubeService {
                 up_next,
                 ..YouTubePlaybackState::default()
             };
-            self.launch_revision.fetch_add(1, Ordering::Relaxed);
-            self.stop_revision.fetch_add(1, Ordering::Relaxed);
+            self.launch_revision.fetch_add(1, Ordering::AcqRel);
+            self.stop_revision.fetch_add(1, Ordering::AcqRel);
             self.control_revision.fetch_add(1, Ordering::Relaxed);
             pb.clone()
         }
@@ -1927,16 +2046,7 @@ impl YouTubeService {
 
     pub fn peek_next_video(&self) -> Option<YouTubeVideo> {
         let pb = self.playback.lock().unwrap();
-        if let Some(first) = pb.up_next.first() {
-            return Some(first.clone());
-        }
-        let current = pb.video_id.as_deref();
-        let recent = self.recent_ids.lock().unwrap();
-        let results = self.last_results.lock().unwrap();
-        results
-            .iter()
-            .find(|v| Some(v.video_id.as_str()) != current && !recent.iter().any(|r| r == &v.video_id))
-            .cloned()
+        self.peek_next_video_locked(&pb)
     }
 
     pub fn pop_next_video(&self) -> Option<YouTubeVideo> {
@@ -2406,7 +2516,7 @@ impl YouTubeService {
                     autoplay_next,
                     ..YouTubePlaybackState::default()
                 };
-                self.stop_revision.fetch_add(1, Ordering::Relaxed);
+                self.stop_revision.fetch_add(1, Ordering::AcqRel);
                 self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
             "stop" => {
@@ -2416,7 +2526,7 @@ impl YouTubeService {
                     autoplay_next,
                     ..YouTubePlaybackState::default()
                 };
-                self.stop_revision.fetch_add(1, Ordering::Relaxed);
+                self.stop_revision.fetch_add(1, Ordering::AcqRel);
                 self.control_revision.fetch_add(1, Ordering::Relaxed);
             }
             other => {
@@ -2432,7 +2542,7 @@ impl YouTubeService {
     /// Returns `true` if a video was playing or paused.
     pub fn stop(&self) -> bool {
         let mut pb = self.playback.lock().unwrap();
-        self.stop_revision.fetch_add(1, Ordering::Relaxed);
+        self.stop_revision.fetch_add(1, Ordering::AcqRel);
         self.control_revision.fetch_add(1, Ordering::Relaxed);
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         if pb.status != YouTubeStatus::Idle {
@@ -4539,7 +4649,10 @@ mod tests {
     #[tokio::test]
     async fn advance_eos_autoplay_if_active_rejects_cancelled_and_service_replaced_sessions() {
         let yt = YouTubeService::with_fixture();
+        let _ = yt.search("duck", 3).await.unwrap();
         let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let rev1 = yt.launch_revision();
+        let stop0 = yt.stop_revision();
         yt.set_up_next(vec![YouTubeVideo {
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
@@ -4547,22 +4660,78 @@ mod tests {
             duration_secs: 180,
             thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
         }]);
-        yt.set_eos_countdown(Some(1));
+        assert_eq!(
+            yt.start_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev1), Some(stop0), 5),
+            EosCountdownTick::Updated
+        );
+        yt.control("cancel_autoplay", None).unwrap();
+        assert_eq!(
+            yt.tick_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev1), Some(stop0), 4),
+            EosCountdownTick::FinishWithoutAutoplay
+        );
+        assert_eq!(yt.playback_state().eos_countdown_secs, None);
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Browsing);
+
+        // Re-arm on the same video, then cancel and verify advance also rejects and finishes cleanly.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let rev2 = yt.launch_revision();
+        assert_eq!(
+            yt.start_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev2), Some(stop0), 5),
+            EosCountdownTick::Updated
+        );
         yt.control("cancel_autoplay", None).unwrap();
         assert!(matches!(
-            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01")),
+            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01"), Some(rev2), Some(stop0)),
             EosAutoplayAdvance::FinishWithoutAutoplay
         ));
         assert_eq!(yt.playback_state().up_next.len(), 1);
+        assert_eq!(yt.playback_state().eos_countdown_secs, None);
 
-        // Re-arm countdown, then replace playback at service level without touching player.
-        yt.set_eos_countdown(Some(1));
-        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        // Same-video replay bumps launch_revision even though video_id stays "qkDuckSng01";
+        // stale start/tick/advance from `rev2` must all return Superseded without touching replay.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let rev_same = yt.launch_revision();
+        assert_eq!(
+            yt.start_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev_same), Some(stop0), 5),
+            EosCountdownTick::Updated
+        );
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let rev_replay = yt.launch_revision();
+        assert!(rev_replay > rev_same);
+        assert_eq!(
+            yt.start_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev_same), Some(stop0), 5),
+            EosCountdownTick::Superseded
+        );
+        assert_eq!(
+            yt.tick_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev_same), Some(stop0), 4),
+            EosCountdownTick::Superseded
+        );
         assert!(matches!(
-            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01")),
+            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01"), Some(rev_same), Some(stop0)),
             EosAutoplayAdvance::Superseded
         ));
-        assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkPasta0003"));
-        assert_eq!(yt.playback_state().up_next[0].video_id, "qkLullaby02");
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Playing);
+        assert_eq!(yt.playback_state().eos_countdown_secs, None);
+
+        // Different-video replacement + stop_revision bump also supersede stale EOS operations.
+        assert_eq!(
+            yt.start_eos_countdown_if_active(Some("qkDuckSng01"), Some(rev_replay), Some(stop0), 5),
+            EosCountdownTick::Updated
+        );
+        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        assert!(matches!(
+            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01"), Some(rev_replay), Some(stop0)),
+            EosAutoplayAdvance::Superseded
+        ));
+        let rev_pasta = yt.launch_revision();
+        assert_eq!(
+            yt.start_eos_countdown_if_active(Some("qkPasta0003"), Some(rev_pasta), Some(stop0), 5),
+            EosCountdownTick::Updated
+        );
+        assert!(yt.stop());
+        assert_eq!(
+            yt.tick_eos_countdown_if_active(Some("qkPasta0003"), Some(rev_pasta), Some(stop0), 4),
+            EosCountdownTick::Superseded
+        );
     }
 }
