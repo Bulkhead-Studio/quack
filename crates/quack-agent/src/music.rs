@@ -4002,7 +4002,11 @@ impl MusicService {
                     same_local_epoch
                         && seq_ok
                         && desired_now == LOCAL_DESIRED_STOPPED
-                        && (decoder_ready || self.local_decoder_active.load(Ordering::Acquire))
+                        && if observed_local_epoch == 0 {
+                            decoder_ready
+                        } else {
+                            self.local_decoder_active.swap(false, Ordering::AcqRel)
+                        }
                 }
                 MusicTransportAction::Pause => {
                     same_local_epoch && decoder_ready && desired_now == LOCAL_DESIRED_PAUSED
@@ -6808,6 +6812,51 @@ mod tests {
         assert_eq!(play_calls_after_d, 3, "stopped play D must never install its decoder");
         assert_eq!(stop_calls_after_d, 1, "Stop hook must not double-fire after pre-install Stop");
         assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+
+        // Part D: E is playing, F pauses before install, Stop commits state and waits at
+        // `control_before_hook`, then F installs/cleans up BEFORE Stop reaches `local_hook_mu`:
+        // Stop hook must fire ONCE from installer cleanup and NOT a second time from delayed Stop.
+        let (_, d_e, _) = svc.play("E", Some("mock_music"), None).await.unwrap();
+        assert!(d_e.started);
+        assert!(decoder.snapshot().0);
+
+        let (f_reached_tx, f_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (f_release_tx, f_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
+            f_reached_tx.send(()).unwrap();
+            f_release_rx.recv().unwrap();
+        }));
+        let svc_f = Arc::clone(&svc);
+        let play_f = tokio::spawn(async move { svc_f.play("F", Some("mock_fast"), None).await });
+        f_reached_rx.recv().unwrap();
+
+        let (stop_reached_tx, stop_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (stop_release_tx, stop_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.control_before_hook.lock().unwrap() = Some(Box::new(move || {
+            stop_reached_tx.send(()).unwrap();
+            stop_release_rx.recv().unwrap();
+        }));
+        let svc_stop = Arc::clone(&svc);
+        let stop_task = tokio::spawn(async move {
+            svc_stop.control(MusicTransportAction::Stop, None).await
+        });
+        stop_reached_rx.recv().unwrap();
+
+        f_release_tx.send(()).unwrap();
+        let (_tf, disp_f, _) = play_f.await.unwrap().unwrap();
+        assert!(!disp_f.started, "fenced play F must report started=false");
+        let (active_after_f, _, _, play_calls_after_f, stop_calls_after_f) = decoder.snapshot();
+        assert!(!active_after_f);
+        assert_eq!(play_calls_after_f, 4);
+        assert_eq!(stop_calls_after_f, 2, "fenced installer must stop old Track E decoder once");
+
+        stop_release_tx.send(()).unwrap();
+        let _ = stop_task.await.unwrap().unwrap();
+        assert_eq!(
+            decoder.snapshot().4,
+            2,
+            "delayed pre-install Stop must not fire Stop hook a second time"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6868,6 +6917,28 @@ mod tests {
     async fn idle_explicit_provider_play_does_not_hide_paused_external_session() {
         let dir = tempfile::tempdir().unwrap();
         let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+
+        // First prove idle explicit-provider Play never creates phantom active local state
+        // even when no external session or receiver update runs concurrently.
+        let idle_svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            Arc::clone(&accounts),
+            Some("mock_music".into()),
+            None,
+        ));
+        let idle_np = idle_svc
+            .control(MusicTransportAction::Play, Some("mock_music"))
+            .await
+            .unwrap();
+        assert!(
+            !idle_np.playing && !idle_np.paused,
+            "idle explicit Play must not mark local playback active"
+        );
+
         let ctrl_entered = Arc::new(tokio::sync::Notify::new());
         let ctrl_release = Arc::new(tokio::sync::Notify::new());
         let svc = Arc::new(MusicService::with_providers(

@@ -1475,6 +1475,15 @@ impl YouTubeService {
         (pb.clone(), self.control_revision(), self.seek_revision())
     }
 
+    pub fn playback_with_revisions(&self) -> (YouTubePlaybackState, u64, u64) {
+        let pb = self.playback.lock().unwrap();
+        (
+            pb.clone(),
+            self.launch_revision.load(Ordering::Acquire),
+            self.stop_revision.load(Ordering::Acquire),
+        )
+    }
+
     pub fn playback_state(&self) -> YouTubePlaybackState {
         self.playback.lock().unwrap().clone()
     }
@@ -1749,6 +1758,17 @@ impl YouTubeService {
         video_id: &str,
         position_secs: u64,
     ) -> Result<YouTubePlaybackState, String> {
+        let (pb, _, _) = self
+            .play_cast_video_with_revisions(video_id, position_secs)
+            .await?;
+        Ok(pb)
+    }
+
+    pub async fn play_cast_video_with_revisions(
+        &self,
+        video_id: &str,
+        position_secs: u64,
+    ) -> Result<(YouTubePlaybackState, u64, u64), String> {
         let vid = video_id.trim();
         if !is_valid_youtube_video_id(vid) {
             return Err(format!("invalid YouTube video_id '{vid}'"));
@@ -1778,7 +1798,7 @@ impl YouTubeService {
                 thumb_url: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
             }
         };
-        Ok(self.commit_video_playback(video, position_secs))
+        Ok(self.commit_video_playback_with_revisions(video, position_secs, true))
     }
 
     fn commit_video_playback(
@@ -1795,8 +1815,22 @@ impl YouTubeService {
         position_secs: u64,
         push_outgoing_to_history: bool,
     ) -> YouTubePlaybackState {
+        self.commit_video_playback_with_revisions(video, position_secs, push_outgoing_to_history)
+            .0
+    }
+
+    fn commit_video_playback_with_revisions(
+        &self,
+        video: YouTubeVideo,
+        position_secs: u64,
+        push_outgoing_to_history: bool,
+    ) -> (YouTubePlaybackState, u64, u64) {
         let mut pb = self.playback.lock().unwrap();
-        self.commit_video_playback_locked(&mut pb, video, position_secs, push_outgoing_to_history)
+        let playback =
+            self.commit_video_playback_locked(&mut pb, video, position_secs, push_outgoing_to_history);
+        let launch_rev = self.launch_revision.load(Ordering::Acquire);
+        let stop_rev = self.stop_revision.load(Ordering::Acquire);
+        (playback, launch_rev, stop_rev)
     }
 
     fn commit_video_playback_locked(
@@ -2048,13 +2082,33 @@ impl YouTubeService {
         expected_launch_revision: u64,
         expected_stop_revision: u64,
     ) -> bool {
+        self.run_if_revisions(
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+            || (),
+        )
+        .is_some()
+    }
+
+    /// Execute `f` while holding `self.playback` if and only if session ownership still matches.
+    pub fn run_if_revisions<R>(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         let pb = self.playback.lock().unwrap();
-        self.eos_session_matches_locked(
+        if !self.eos_session_matches_locked(
             &pb,
             expected_video_id,
             Some(expected_launch_revision),
             Some(expected_stop_revision),
-        )
+        ) {
+            return None;
+        }
+        Some(f())
     }
 
     pub fn clear_eos_countdown_if_revisions(

@@ -278,12 +278,10 @@ impl YouTubePlayer {
         }
     }
 
-    fn revs_still_owned(&self, video_id: &str, expected_revs: Option<(u64, u64)>) -> bool {
-        expected_revs.is_none_or(|(launch_rev, stop_rev)| {
-            self.0
-                .youtube
-                .matches_playback_revisions(Some(video_id), launch_rev, stop_rev)
-        })
+    fn revs_still_owned(&self, video_id: &str, expected_revs: (u64, u64)) -> bool {
+        self.0
+            .youtube
+            .matches_playback_revisions(Some(video_id), expected_revs.0, expected_revs.1)
     }
 
     fn commit_play_locked(
@@ -291,28 +289,20 @@ impl YouTubePlayer {
         st: &mut InnerState,
         video_id: &str,
         audio_only: bool,
-        expected_revs: Option<(u64, u64)>,
-    ) -> Option<(u64, Option<(u64, u64)>)> {
-        let tracked_revs = match expected_revs {
-            Some((launch_rev, stop_rev)) => {
-                if !self.0.youtube.clear_eos_countdown_if_revisions(
-                    Some(video_id),
-                    launch_rev,
-                    stop_rev,
-                ) {
-                    return None;
-                }
-                Some((launch_rev, stop_rev))
-            }
-            None => self
-                .0
-                .youtube
-                .clear_eos_countdown_for_video_and_revisions(video_id),
-        };
+        expected_revs: (u64, u64),
+    ) -> Option<u64> {
+        let (launch_rev, stop_rev) = expected_revs;
+        if !self
+            .0
+            .youtube
+            .clear_eos_countdown_if_revisions(Some(video_id), launch_rev, stop_rev)
+        {
+            return None;
+        }
         let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
         st.active_video_id = Some(video_id.to_owned());
-        st.active_launch_revision = tracked_revs.map(|(l, _)| l);
-        st.active_stop_revision = tracked_revs.map(|(_, s)| s);
+        st.active_launch_revision = Some(launch_rev);
+        st.active_stop_revision = Some(stop_rev);
         st.audio_only = audio_only;
         st.paused = false;
         st.stats = YouTubePlayerStats::default();
@@ -327,7 +317,7 @@ impl YouTubePlayer {
         self.schedule_reap_locked(st);
         NATIVE_YT_ACTIVE.store(true, Ordering::Release);
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-        Some((generation, tracked_revs))
+        Some(generation)
     }
 
     fn spawn_play_tasks(
@@ -336,28 +326,21 @@ impl YouTubePlayer {
         video_id: String,
         start_pos_secs: u64,
         audio_only: bool,
-        expected_revs: Option<(u64, u64)>,
+        expected_revs: (u64, u64),
     ) {
         let up_next_this = self.clone();
         let up_next_vid = video_id.clone();
         self.0.tokio_rt.spawn(async move {
             let up_next = up_next_this.0.youtube.fetch_up_next(&up_next_vid).await;
-            if up_next_this.0.generation.load(Ordering::Acquire) == generation {
-                let updated = match expected_revs {
-                    Some((launch_rev, stop_rev)) => up_next_this.0.youtube.set_up_next_if_revisions(
-                        Some(&up_next_vid),
-                        launch_rev,
-                        stop_rev,
-                        up_next,
-                    ),
-                    None => {
-                        up_next_this.0.youtube.set_up_next(up_next);
-                        true
-                    }
-                };
-                if updated {
-                    (up_next_this.0.ui_wake)();
-                }
+            if up_next_this.0.generation.load(Ordering::Acquire) == generation
+                && up_next_this.0.youtube.set_up_next_if_revisions(
+                    Some(&up_next_vid),
+                    expected_revs.0,
+                    expected_revs.1,
+                    up_next,
+                )
+            {
+                (up_next_this.0.ui_wake)();
             }
         });
 
@@ -371,30 +354,15 @@ impl YouTubePlayer {
             }
             match resolved {
                 Ok(streams) => {
-                    let updated = match expected_revs {
-                        Some((launch_rev, stop_rev)) => {
-                            this.0.youtube.update_playback_progress_if_revisions(
-                                Some(&video_id),
-                                launch_rev,
-                                stop_rev,
-                                None,
-                                streams.duration_secs,
-                                None,
-                                streams.title.as_deref(),
-                            )
-                        }
-                        None => {
-                            this.0.youtube.update_playback_progress(
-                                Some(&video_id),
-                                None,
-                                streams.duration_secs,
-                                None,
-                                streams.title.as_deref(),
-                            );
-                            true
-                        }
-                    };
-                    if !updated {
+                    if !this.0.youtube.update_playback_progress_if_revisions(
+                        Some(&video_id),
+                        expected_revs.0,
+                        expected_revs.1,
+                        None,
+                        streams.duration_secs,
+                        None,
+                        streams.title.as_deref(),
+                    ) {
                         return;
                     }
                     if let Err(err) = this.launch_streams(
@@ -425,17 +393,41 @@ impl YouTubePlayer {
         });
     }
 
-    /// Resolve streams for `video_id` asynchronously and start playback on `quack-video-player`.
+    /// Resolve streams for `video_id` asynchronously ONLY when service state currently owns
+    /// `video_id`, pinning `play_for_revisions` to the observed `(launch_revision, stop_revision)`.
     pub fn play(&self, video_id: impl Into<String>, start_pos_secs: u64, audio_only: bool) {
         let video_id = video_id.into();
-        let Some((generation, expected_revs)) = ({
-            let mut st = lock(&self.0.state);
-            self.commit_play_locked(&mut st, &video_id, audio_only, None)
-        }) else {
+        let Some((launch_rev, stop_rev)) = self
+            .0
+            .youtube
+            .clear_eos_countdown_for_video_and_revisions(&video_id)
+        else {
             return;
+        };
+        let _ = self.play_for_revisions(video_id, start_pos_secs, audio_only, launch_rev, stop_rev);
+    }
+
+    /// Resolve streams and launch `quack-video-player` ONLY while service ownership matches
+    /// `(launch_rev, stop_rev)` for `video_id`.
+    pub fn play_for_revisions(
+        &self,
+        video_id: impl Into<String>,
+        start_pos_secs: u64,
+        audio_only: bool,
+        launch_rev: u64,
+        stop_rev: u64,
+    ) -> bool {
+        let video_id = video_id.into();
+        let expected_revs = (launch_rev, stop_rev);
+        let Some(generation) = ({
+            let mut st = lock(&self.0.state);
+            self.commit_play_locked(&mut st, &video_id, audio_only, expected_revs)
+        }) else {
+            return false;
         };
         (self.0.ui_wake)();
         self.spawn_play_tasks(generation, video_id, start_pos_secs, audio_only, expected_revs);
+        true
     }
 
     fn schedule_reap_locked(&self, st: &mut InnerState) {
@@ -457,7 +449,9 @@ impl YouTubePlayer {
 
     #[cfg(test)]
     fn record_error(&self, generation: u64, video_id: &str, err: &str) {
-        self.record_error_with_revs(generation, video_id, err, None);
+        let launch_rev = self.0.youtube.launch_revision();
+        let stop_rev = self.0.youtube.stop_revision();
+        self.record_error_with_revs(generation, video_id, err, (launch_rev, stop_rev));
     }
 
     fn record_error_with_revs(
@@ -465,7 +459,7 @@ impl YouTubePlayer {
         generation: u64,
         video_id: &str,
         err: &str,
-        expected_revs: Option<(u64, u64)>,
+        expected_revs: (u64, u64),
     ) {
         if self.0.generation.load(Ordering::Acquire) != generation {
             return;
@@ -491,28 +485,15 @@ impl YouTubePlayer {
             NATIVE_YT_ACTIVE.store(false, Ordering::Release);
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         }
-        match expected_revs {
-            Some((launch_rev, stop_rev)) => {
-                let _ = self.0.youtube.update_playback_progress_if_revisions(
-                    Some(video_id),
-                    launch_rev,
-                    stop_rev,
-                    None,
-                    None,
-                    Some(YouTubeStatus::Idle),
-                    None,
-                );
-            }
-            None => {
-                self.0.youtube.update_playback_progress(
-                    Some(video_id),
-                    None,
-                    None,
-                    Some(YouTubeStatus::Idle),
-                    None,
-                );
-            }
-        }
+        let _ = self.0.youtube.update_playback_progress_if_revisions(
+            Some(video_id),
+            expected_revs.0,
+            expected_revs.1,
+            None,
+            None,
+            Some(YouTubeStatus::Idle),
+            None,
+        );
         (self.0.ui_wake)();
     }
 
@@ -523,21 +504,18 @@ impl YouTubePlayer {
         streams: &ResolvedYouTubeStreams,
         start_pos_secs: u64,
         audio_only: bool,
-        expected_revs: Option<(u64, u64)>,
+        expected_revs: (u64, u64),
     ) -> Result<(), String> {
         if self.0.generation.load(Ordering::Acquire) != generation
             || !self.revs_still_owned(video_id, expected_revs)
         {
             return Ok(());
         }
-        self.ensure_child_running(generation, audio_only)?;
+        self.ensure_child_running(generation, video_id, audio_only, expected_revs)?;
         let mut st = lock(&self.0.state);
         if self.0.generation.load(Ordering::Acquire) != generation
-            || !self.revs_still_owned(video_id, expected_revs)
+            || st.active_video_id.as_deref() != Some(video_id)
         {
-            return Ok(());
-        }
-        if st.active_video_id.as_deref() != Some(video_id) {
             return Ok(());
         }
         let position = st.seek_hold.map_or(start_pos_secs, |(target, _)| target);
@@ -545,12 +523,30 @@ impl YouTubePlayer {
         if st.paused {
             cmd.push_str("pause\n");
         }
-        let child = st.child.as_ref().ok_or("quack-video-player exited unexpectedly")?;
-        if child.commands.try_send(cmd).is_err() {
-            self.schedule_reap_locked(&mut st);
-            return Err("quack-video-player command queue unavailable".into());
+        let send_result = self.0.youtube.run_if_revisions(
+            Some(video_id),
+            expected_revs.0,
+            expected_revs.1,
+            || {
+                let Some(child) = st.child.as_ref() else {
+                    return Err("quack-video-player exited unexpectedly");
+                };
+                if child.commands.try_send(cmd).is_err() {
+                    return Err("quack-video-player command queue unavailable");
+                }
+                NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
+                Ok(())
+            },
+        );
+        match send_result {
+            None => return Ok(()),
+            Some(Err("quack-video-player command queue unavailable")) => {
+                self.schedule_reap_locked(&mut st);
+                return Err("quack-video-player command queue unavailable".into());
+            }
+            Some(Err(msg)) => return Err(msg.into()),
+            Some(Ok(())) => {}
         }
-        NATIVE_YT_VISIBLE.store(!audio_only, Ordering::Release);
         drop(st);
         (self.0.ui_wake)();
         Ok(())
@@ -664,16 +660,29 @@ impl YouTubePlayer {
         }
     }
 
-    fn ensure_child_running(&self, generation: u64, audio_only: bool) -> Result<(), String> {
+    fn ensure_child_running(
+        &self,
+        generation: u64,
+        video_id: &str,
+        audio_only: bool,
+        expected_revs: (u64, u64),
+    ) -> Result<(), String> {
         let reaper = lock(&self.0.state).reaping.take();
         if let Some(r) = reaper {
             let _ = r.join();
         }
-        if self.0.generation.load(Ordering::Acquire) != generation {
+        if self.0.generation.load(Ordering::Acquire) != generation
+            || !self.revs_still_owned(video_id, expected_revs)
+        {
             return Ok(());
         }
         let needs_spawn = {
             let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation
+                || !self.revs_still_owned(video_id, expected_revs)
+            {
+                return Ok(());
+            }
             if let Some(ref mut proc_handle) = st.child {
                 match proc_handle.child.try_wait() {
                     Ok(None) => false,
@@ -746,16 +755,22 @@ impl YouTubePlayer {
             .name("yt-player-pcm".into())
             .spawn(move || this_pcm.read_pcm(audio_rd, generation));
 
-        let stale = {
+        let orphan = {
             let mut st = lock(&self.0.state);
-            if self.0.generation.load(Ordering::Acquire) != generation {
-                Some(ChildProcess { child, commands })
-            } else {
-                st.child = Some(ChildProcess { child, commands });
-                None
+            let mut installed = Some(ChildProcess { child, commands });
+            if self.0.generation.load(Ordering::Acquire) == generation {
+                let _ = self.0.youtube.run_if_revisions(
+                    Some(video_id),
+                    expected_revs.0,
+                    expected_revs.1,
+                    || {
+                        st.child = installed.take();
+                    },
+                );
             }
+            installed
         };
-        if let Some(orphan) = stale {
+        if let Some(orphan) = orphan {
             let reaper = reap_child_async(None, orphan, self.video_sock());
             self.attach_reaper(reaper);
         }
@@ -1218,9 +1233,9 @@ impl YouTubePlayer {
                                 &mut st,
                                 next_vid,
                                 audio_only,
-                                Some((*launch_revision, *stop_revision)),
+                                (*launch_revision, *stop_revision),
                             )
-                            .map(|(next_gen, tracked)| (next_gen, next_vid.to_owned(), tracked))
+                            .map(|next_gen| (next_gen, next_vid.to_owned(), (*launch_revision, *stop_revision)))
                         } else {
                             Self::clear_native_eos_flags();
                             None
@@ -2045,7 +2060,8 @@ mod tests {
 
         // Switching to a new video bumps generation while holding state lock; stale gen1 PCM
         // and stale gen1 lifecycle events must be dropped cleanly without clearing replacement.
-        player.play("qkDuckSng02", 0, false);
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        player.play("qkLullaby02", 0, false);
         assert_ne!(player.0.generation.load(Ordering::Acquire), gen1);
         player.on_pcm(gen1, &[1; 1024]);
         assert!(
@@ -2069,7 +2085,7 @@ mod tests {
         assert!(is_active(), "stale gen1 events must not clear NATIVE_YT_ACTIVE");
         assert_eq!(
             lock(&player.0.state).active_video_id.as_deref(),
-            Some("qkDuckSng02")
+            Some("qkLullaby02")
         );
 
         player.seek(81);
@@ -2426,24 +2442,144 @@ mod tests {
             .expect("EOS task should spawn");
         adv_b_rx.recv().unwrap();
 
-        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let rev_after_same_video_replay = yt.launch_revision();
         yt.set_eos_countdown(Some(3));
         rel_b_tx.send(()).unwrap();
         h_b.await.unwrap();
 
         assert_eq!(player.0.generation.load(Ordering::Acquire), gen_a);
+        let pb_b = yt.playback_state();
         assert_eq!(
-            yt.playback_state().video_id.as_deref(),
-            Some("qkPasta0003"),
-            "superseded handoff must preserve service replacement playback"
+            pb_b.video_id.as_deref(),
+            Some("qkLullaby02"),
+            "superseded handoff must preserve service replay of the same advanced video"
         );
+        assert_eq!(yt.launch_revision(), rev_after_same_video_replay);
         assert_eq!(
-            yt.playback_state().eos_countdown_secs,
+            pb_b.eos_countdown_secs,
             Some(3),
             "superseded handoff must not clear newer replacement countdown"
         );
 
-        player.stop();
+        player.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_direct_play_and_launch_streams_after_service_replay_or_stop_never_enqueue_load() {
+        use quack_agent::youtube::{
+            FixtureYouTubeProvider, ResolvedYouTubeStreams, YouTubeViewerBackend,
+        };
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-direct-launch-fence-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://127.0.0.1:{closed_port}"))
+            .unwrap(),
+        );
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        // 1. Stale UI/cast direct launch pinned to (rev1, stop1) is rejected once same video
+        // replays (`rev2 > rev1`), and untracked `play()` fails closed after `stop()`.
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (_pb1, rev1, stop1) = yt.playback_with_revisions();
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (_pb2, rev2, stop2) = yt.playback_with_revisions();
+        assert!(rev2 > rev1);
+        let gen0 = player.0.generation.load(Ordering::Acquire);
+        assert!(
+            !player.play_for_revisions("qkLullaby02", 0, false, rev1, stop1),
+            "stale direct launch must be rejected after same-video service replay"
+        );
+        assert_eq!(player.0.generation.load(Ordering::Acquire), gen0);
+
+        assert!(yt.stop());
+        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+        player.play("qkLullaby02", 0, false);
+        assert_eq!(player.0.generation.load(Ordering::Acquire), gen0);
+        assert!(
+            !is_active(),
+            "direct play() must fail closed when service no longer owns video_id"
+        );
+
+        // 2. Active native player whose service session is then replayed with the SAME video
+        // must not enqueue `load` or mark NATIVE_YT_VISIBLE in `launch_streams`.
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (_pb_live, rev_live, stop_live) = yt.playback_with_revisions();
+        assert!(player.play_for_revisions("qkLullaby02", 0, false, rev_live, stop_live));
+        let gen_live = player.0.generation.load(Ordering::Acquire);
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep dummy child");
+        let (tx, rx) = sync_channel::<String>(4);
+        {
+            let mut st = lock(&player.0.state);
+            st.child = Some(ChildProcess { child, commands: tx });
+        }
+        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+
+        // Service-level same-video replay leaves player.0.generation == gen_live,
+        // yet bumps launch_revision above rev_live.
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        assert_eq!(player.0.generation.load(Ordering::Acquire), gen_live);
+        let dummy_streams = ResolvedYouTubeStreams {
+            video_url: Some("https://192.0.2.50/v.mp4".into()),
+            audio_url: Some("https://192.0.2.50/a.m4a".into()),
+            muxed_url: None,
+            duration_secs: Some(180),
+            title: Some("Lullaby".into()),
+            user_agent: None,
+        };
+        player
+            .launch_streams(
+                gen_live,
+                "qkLullaby02",
+                &dummy_streams,
+                0,
+                false,
+                (rev_live, stop_live),
+            )
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "superseded launch_streams must never enqueue load command"
+        );
+        assert!(
+            !NATIVE_YT_VISIBLE.load(Ordering::Acquire),
+            "superseded launch_streams must never mark NATIVE_YT_VISIBLE"
+        );
+        let _ = rev2;
+        let _ = stop2;
+
+        player.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

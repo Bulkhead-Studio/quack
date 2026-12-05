@@ -291,15 +291,26 @@ impl YouTubeLounge {
         tokio_rt.spawn(async move {
             if let Some(ref vid) = params.video_id {
                 stop_competing();
-                if let Err(err) = youtube.play_cast_video(vid, params.position_secs).await {
-                    log::warn!(event = "dial_cast_play_failed", video_id = vid.as_str(); "{err}");
-                    return;
+                let (_pb, launch_rev, stop_rev) =
+                    match youtube.play_cast_video_with_revisions(vid, params.position_secs).await {
+                        Ok(res) => res,
+                        Err(err) => {
+                            log::warn!(event = "dial_cast_play_failed", video_id = vid.as_str(); "{err}");
+                            return;
+                        }
+                    };
+                if player.play_for_revisions(
+                    vid.clone(),
+                    params.position_secs,
+                    false,
+                    launch_rev,
+                    stop_rev,
+                ) {
+                    if let Some(ref srv) = *dial.lock().unwrap() {
+                        srv.mark_youtube_running(vid);
+                    }
+                    ui_wake();
                 }
-                player.play(vid.clone(), params.position_secs, false);
-                if let Some(ref srv) = *dial.lock().unwrap() {
-                    srv.mark_youtube_running(vid);
-                }
-                ui_wake();
             } else if let Some(ref code) = params.pairing_code {
                 if let Ok(Some(sid)) = youtube.lounge_get_screen_by_pairing_code(code).await {
                     log::info!(

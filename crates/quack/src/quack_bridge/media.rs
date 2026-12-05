@@ -1340,11 +1340,10 @@ impl QuackUiDriver {
             self.controller.stop_youtube_receiver();
         }
 
-        let launch_rev = youtube.launch_revision();
+        let (state, launch_rev, stop_rev) = youtube.playback_with_revisions();
         let just_launched = launch_rev != self.last_youtube_launch_revision;
         if just_launched {
             self.last_youtube_launch_revision = launch_rev;
-            let state = youtube.playback_state();
             if state.status != YouTubeStatus::Idle {
                 if self.sound.clear(&self.player) {
                     trim_allocator_heap();
@@ -1389,8 +1388,14 @@ impl QuackUiDriver {
                     let yt_player = self
                         .controller
                         .ensure_youtube_player(Some(self.player.clone()));
-                    yt_player.play(vid.clone(), state.position_secs, false);
-                    if let Some(ref srv) = *self.controller.dial.lock().unwrap() {
+                    if yt_player.play_for_revisions(
+                        vid.clone(),
+                        state.position_secs,
+                        false,
+                        launch_rev,
+                        stop_rev,
+                    ) && let Some(ref srv) = *self.controller.dial.lock().unwrap()
+                    {
                         srv.mark_youtube_running(vid);
                     }
                 }
