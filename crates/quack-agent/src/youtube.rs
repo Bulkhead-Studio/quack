@@ -2205,6 +2205,11 @@ impl YouTubeService {
         )
     }
 
+    #[doc(hidden)]
+    pub fn is_playback_locked(&self) -> bool {
+        self.playback.try_lock().is_err()
+    }
+
     pub fn matches_playback_revisions(
         &self,
         expected_video_id: Option<&str>,
@@ -2880,6 +2885,32 @@ impl YouTubeService {
             };
         }
         was_active
+    }
+
+    /// Atomically transition playback to `Idle` and bump `stop_revision` ONLY if `run_if_current`
+    /// invokes the commit callback while holding `self.playback`.
+    pub fn stop_if_current(
+        &self,
+        run_if_current: impl FnOnce(&mut dyn FnMut()),
+    ) -> Option<YouTubePlaybackState> {
+        let mut pb = self.playback.lock().unwrap();
+        let mut stopped = None;
+        let mut commit = || {
+            if stopped.is_some() {
+                return;
+            }
+            let autoplay_next = pb.autoplay_next;
+            *pb = YouTubePlaybackState {
+                viewer_backend: self.viewer_backend,
+                autoplay_next,
+                ..YouTubePlaybackState::default()
+            };
+            self.stop_revision.fetch_add(1, Ordering::AcqRel);
+            self.control_revision.fetch_add(1, Ordering::Relaxed);
+            stopped = Some(pb.clone());
+        };
+        run_if_current(&mut commit);
+        stopped
     }
 
     /// Generate a fresh YouTube Lounge `screenId`.

@@ -250,12 +250,30 @@ impl DialServer {
         Some(f())
     }
 
-    /// Clear `pending_stop_seq` once the bridge finishes applying `DialEvent::StopYouTube { seq }`.
-    pub fn finish_stop_event(&self, seq: u64) {
+    /// Execute `f` while holding `self.state` iff `event` is current, and consume
+    /// `pending_stop_seq` atomically in the same critical section when `event` is `StopYouTube`.
+    pub fn consume_if_event_current<R>(
+        &self,
+        event: &DialEvent,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         let mut state = self.state.lock().unwrap();
-        if state.pending_stop_seq == Some(seq) {
+        if !Self::event_matches_state(&state, event) {
+            return None;
+        }
+        let out = f();
+        if let DialEvent::StopYouTube { seq } = event
+            && state.pending_stop_seq == Some(*seq)
+        {
             state.pending_stop_seq = None;
         }
+        Some(out)
+    }
+
+    #[cfg(test)]
+    pub fn state_lock_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let state = Arc::clone(&self.state);
+        Arc::new(move || state.try_lock().is_err())
     }
 
     /// Update persistent YouTube Lounge `screenId` advertised inside `GET /apps/YouTube` `<additionalData>`.
@@ -1130,9 +1148,7 @@ mod tests {
                 .starts_with("HTTP/1.1 200")
         );
         let stop_ev = events.try_recv().unwrap();
-        let DialEvent::StopYouTube { seq: stop_seq } = stop_ev else {
-            panic!("expected StopYouTube event");
-        };
+        assert!(matches!(stop_ev, DialEvent::StopYouTube { .. }));
         assert!(!server.event_is_current(&ev1));
         assert!(server.event_is_current(&stop_ev));
 
@@ -1146,7 +1162,7 @@ mod tests {
                 .contains("<state>stopped</state>")
         );
 
-        server.finish_stop_event(stop_seq);
+        assert!(server.consume_if_event_current(&stop_ev, || ()).is_some());
         assert!(server.event_is_current(&stop_ev));
 
         // ABA relaunch of the exact same video URL gets a fresh sequence number so ev1 remains stale.

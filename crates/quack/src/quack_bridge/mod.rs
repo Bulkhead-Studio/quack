@@ -922,21 +922,22 @@ impl QuackApplianceController {
             }
             while let Some(event) = events.recv().await {
                 let Some(owner) = dial.upgrade() else { break };
-                let is_current = {
-                    let guard = owner.lock().unwrap();
-                    let Some(server) = guard.as_ref() else { break };
-                    server.event_is_current(&event)
-                };
-                if !is_current {
-                    continue;
-                }
                 match event {
                     crate::dial::DialEvent::LaunchYouTube { url, seq } => {
+                        let dial_event = crate::dial::DialEvent::LaunchYouTube { url: url.clone(), seq };
+                        let is_current = {
+                            let guard = owner.lock().unwrap();
+                            let Some(server) = guard.as_ref() else { break };
+                            server.event_is_current(&dial_event)
+                        };
+                        if !is_current {
+                            continue;
+                        }
                         let expected_revs = (youtube.launch_revision(), youtube.stop_revision());
                         let params = crate::dial::parse_launch_params(&url);
                         let ui_wake_dirty = dirty.clone();
                         crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
-                            crate::dial::DialEvent::LaunchYouTube { url, seq },
+                            dial_event,
                             params,
                             expected_revs,
                             &tokio_rt,
@@ -948,10 +949,15 @@ impl QuackApplianceController {
                         );
                     }
                     crate::dial::DialEvent::StopYouTube { seq } => {
-                        let _ = youtube.control("stop", None);
-                        yt_player.stop();
-                        if let Some(server) = owner.lock().unwrap().as_ref() {
-                            server.finish_stop_event(seq);
+                        let stop_ev = crate::dial::DialEvent::StopYouTube { seq };
+                        let stopped = yt_player.stop_if_current(|commit_stop| {
+                            let guard = owner.lock().unwrap();
+                            if let Some(server) = guard.as_ref() {
+                                let _ = server.consume_if_event_current(&stop_ev, commit_stop);
+                            }
+                        });
+                        if !stopped {
+                            continue;
                         }
                     }
                 }

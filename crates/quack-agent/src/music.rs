@@ -2844,6 +2844,9 @@ pub struct MusicService {
     /// Monotonic local native-audio decoder ownership epoch: advances ONLY when a `native_audio`
     /// `play*()` commits under `now_playing` (never on external AirPlay/receiver updates).
     local_playback_epoch: AtomicU64,
+    /// `playback_session_epoch` currently owned by a `native_audio` session (`0` when idle or
+    /// owned by an external/remote receiver), updated under `now_playing`.
+    native_session_epoch: AtomicU64,
     /// Monotonic `local_playback_epoch` most recently reached under `local_hook_mu` by
     /// `native_audio` installation (never reset to 0). Prevents controls committed before the
     /// new track's decoder installs from mutating an older track's decoder.
@@ -2929,6 +2932,7 @@ impl MusicService {
             state_revision: AtomicU64::new(0),
             playback_session_epoch: AtomicU64::new(0),
             local_playback_epoch: AtomicU64::new(0),
+            native_session_epoch: AtomicU64::new(0),
             local_decoder_installed_epoch: AtomicU64::new(0),
             local_decoder_active: AtomicBool::new(false),
             last_local_stop_hook_epoch_plus_one: AtomicU64::new(0),
@@ -2980,6 +2984,7 @@ impl MusicService {
             state_revision: AtomicU64::new(0),
             playback_session_epoch: AtomicU64::new(0),
             local_playback_epoch: AtomicU64::new(0),
+            native_session_epoch: AtomicU64::new(0),
             local_decoder_installed_epoch: AtomicU64::new(0),
             local_decoder_active: AtomicBool::new(false),
             last_local_stop_hook_epoch_plus_one: AtomicU64::new(0),
@@ -3712,10 +3717,12 @@ impl MusicService {
                 let prev = self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
                 let my_epoch = prev + 1;
                 let my_local_epoch = if dispatch.mode == "native_audio" {
+                    self.native_session_epoch.store(my_epoch, Ordering::Release);
                     self.local_desired_state
                         .store(LOCAL_DESIRED_PLAYING, Ordering::Release);
                     self.local_playback_epoch.fetch_add(1, Ordering::AcqRel) + 1
                 } else {
+                    self.native_session_epoch.store(0, Ordering::Release);
                     self.local_desired_state
                         .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
                     self.local_playback_epoch.load(Ordering::Acquire)
@@ -3819,6 +3826,7 @@ impl MusicService {
                                 state.paused = false;
                                 state.position_ms = 0;
                                 *self.clock.lock().unwrap() = PlaybackClock::default();
+                                self.native_session_epoch.store(0, Ordering::Release);
                                 self.local_desired_state
                                     .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
                                 self.state_revision.fetch_add(1, Ordering::AcqRel);
@@ -4015,7 +4023,10 @@ impl MusicService {
                 }
                 return Ok(self.now_playing());
             }
+            let is_native_owner = observed_local_epoch == 0
+                || self.native_session_epoch.load(Ordering::Acquire) == observed_session_epoch;
             if action == MusicTransportAction::Stop {
+                self.native_session_epoch.store(0, Ordering::Release);
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
             }
             self.apply_transport(&mut state, action);
@@ -4029,7 +4040,9 @@ impl MusicService {
                 }
                 other => other,
             };
-            let desired = if state.playing {
+            let desired = if action == MusicTransportAction::Stop || !is_native_owner {
+                LOCAL_DESIRED_STOPPED
+            } else if state.playing {
                 LOCAL_DESIRED_PLAYING
             } else if state.paused {
                 LOCAL_DESIRED_PAUSED
@@ -4065,7 +4078,7 @@ impl MusicService {
                         true,
                     );
                 }
-            } else {
+            } else if is_native_owner {
                 let allow_hook = match hook_action {
                     MusicTransportAction::Pause => {
                         same_local_epoch && decoder_ready && desired_now == LOCAL_DESIRED_PAUSED
@@ -4247,6 +4260,7 @@ impl MusicService {
         self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
         let stop_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
         let was_playing = state.playing || state.paused;
+        self.native_session_epoch.store(0, Ordering::Release);
         self.local_desired_state
             .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
         if was_playing {
@@ -4317,6 +4331,7 @@ impl MusicService {
         }
         let stop_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
         let was_playing = state.playing || state.paused;
+        self.native_session_epoch.store(0, Ordering::Release);
         self.local_desired_state
             .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
         if was_playing {
@@ -4432,6 +4447,7 @@ impl MusicService {
         if (now_active && (!was_active || owner_changed)) || (playing && !was_playing) {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        self.native_session_epoch.store(0, Ordering::Release);
         self.local_desired_state
             .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
         if was_playing != playing || was_paused != now_paused || owner_changed {
@@ -4468,9 +4484,7 @@ impl MusicService {
         }
         if self.local_decoder_active.load(Ordering::Acquire) {
             let hook_guard = self.local_hook_mu.lock().unwrap();
-            if self.local_playback_epoch.load(Ordering::Acquire) == stop_local_epoch
-                && self.local_desired_state.load(Ordering::Acquire) == LOCAL_DESIRED_STOPPED
-            {
+            if self.local_playback_epoch.load(Ordering::Acquire) == stop_local_epoch {
                 self.fire_local_stop_hook_once_locked(&hook_guard, stop_local_epoch, false);
             }
         }
@@ -7434,5 +7448,84 @@ mod tests {
         let (active_after, _, _, _, stop_calls) = decoder.snapshot();
         assert!(!active_after);
         assert_eq!(stop_calls, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receiver_ingest_followed_by_receiver_play_still_stops_superseded_native_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let decoder = FakeNativeDecoder::new();
+        svc.attach_local_play_hook(decoder.play_hook());
+        svc.attach_local_control_hook(decoder.control_hook());
+
+        let (_, disp_a, np_a) = svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(disp_a.started && np_a.playing);
+        assert!(decoder.snapshot().0);
+        let paused_a = svc.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert!(paused_a.paused);
+        assert!(decoder.snapshot().2, "native decoder should be paused before receiver handoff");
+
+        let (rx_reached_tx, rx_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (rx_release_tx, rx_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.receiver_before_hook.lock().unwrap() = Some(Box::new(move || {
+            rx_reached_tx.send(()).unwrap();
+            rx_release_rx.recv().unwrap();
+        }));
+
+        let svc_rx = Arc::clone(&svc);
+        let rx_thread = std::thread::spawn(move || {
+            svc_rx.ingest_receiver_state(
+                "spotify",
+                MusicProviderKind::Spotify,
+                "Spotify",
+                "Paused Remote",
+                "Remote Artist",
+                None,
+                None,
+                false,
+                1_000,
+                Some(200_000),
+                100,
+                ClockConfidence::Exact,
+                None,
+            );
+        });
+        rx_reached_rx.recv().unwrap();
+
+        // A `Play` targeting the newly published Spotify receiver advances the receiver state to
+        // playing BEFORE `ingest_receiver_state` reaches its post-lock native decoder stop. That
+        // control must NOT resume/claim native ownership or suppress stopping the superseded native decoder.
+        let played = svc.control(MusicTransportAction::Play, None).await.unwrap();
+        assert_eq!(played.active_provider_id.as_deref(), Some("spotify"));
+        assert!(played.playing && !played.paused);
+        let snap_mid = decoder.snapshot();
+        assert!(
+            snap_mid.0 && snap_mid.2,
+            "receiver Play must neither unpause nor disturb superseded native decoder before stop"
+        );
+
+        rx_release_tx.send(()).unwrap();
+        rx_thread.join().unwrap();
+
+        let (active_after, _, paused_after, play_calls, stop_calls) = decoder.snapshot();
+        assert!(
+            !active_after && !paused_after,
+            "superseded native decoder must be stopped even after intervening receiver Play"
+        );
+        assert_eq!(play_calls, 1);
+        assert_eq!(stop_calls, 1);
+        let final_np = svc.now_playing();
+        assert_eq!(final_np.active_provider_id.as_deref(), Some("spotify"));
+        assert!(final_np.playing);
     }
 }

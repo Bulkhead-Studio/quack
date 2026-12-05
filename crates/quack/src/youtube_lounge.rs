@@ -103,7 +103,6 @@ fn launch_player_for_revisions(
     launch_rev: u64,
     stop_rev: u64,
     dial: Option<&Arc<Mutex<Option<DialServer>>>>,
-    stop_competing: Option<&(dyn Fn() + Send + Sync)>,
     ui_wake: &(dyn Fn() + Send + Sync),
 ) -> bool {
     let launched = match player {
@@ -117,9 +116,6 @@ fn launch_player_for_revisions(
         None => youtube.matches_playback_revisions(Some(video_id), launch_rev, stop_rev),
     };
     if launched {
-        if let Some(stop) = stop_competing {
-            stop();
-        }
         if let Some(dial_lock) = dial
             && let Some(ref srv) = *dial_lock.lock().unwrap()
         {
@@ -152,7 +148,10 @@ pub async fn apply_lounge_command(
                     current_time_secs,
                     start_revs.0,
                     start_revs.1,
-                    |commit| commit(),
+                    |commit| {
+                        commit();
+                        stop_competing();
+                    },
                 )
                 .await
                 && launch_player_for_revisions(
@@ -163,7 +162,6 @@ pub async fn apply_lounge_command(
                     launch_rev,
                     stop_rev,
                     dial,
-                    Some(stop_competing),
                     ui_wake,
                 )
             {
@@ -230,7 +228,6 @@ pub async fn apply_lounge_command(
                         launch_rev,
                         stop_rev,
                         dial,
-                        None,
                         ui_wake,
                     )
                     .then_some(true);
@@ -349,7 +346,10 @@ impl YouTubeLounge {
                         |commit| {
                             let guard = dial.lock().unwrap();
                             if let Some(srv) = guard.as_ref() {
-                                let _ = srv.run_if_event_current(&dial_event, commit);
+                                let _ = srv.run_if_event_current(&dial_event, || {
+                                    commit();
+                                    stop_competing();
+                                });
                             }
                         },
                     )
@@ -365,7 +365,7 @@ impl YouTubeLounge {
                 if !is_dial_current() {
                     return;
                 }
-                if launch_player_for_revisions(
+                let _ = launch_player_for_revisions(
                     Some(&player),
                     &youtube,
                     vid,
@@ -373,13 +373,8 @@ impl YouTubeLounge {
                     launch_rev,
                     stop_rev,
                     None,
-                    None,
-                    &|| {},
-                ) && is_dial_current()
-                {
-                    stop_competing();
-                    ui_wake();
-                }
+                    &*ui_wake,
+                );
             } else if let Some(ref code) = params.pairing_code {
                 if !is_dial_current() {
                     return;
@@ -749,11 +744,12 @@ mod tests {
     #[tokio::test]
     async fn superseded_dial_launch_and_lounge_playlist_never_commit_or_stop_competing() {
         use std::net::Ipv4Addr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
 
         struct GateCatalog {
+            gate_enabled: AtomicBool,
             entered: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
         }
@@ -772,8 +768,10 @@ mod tests {
                 &self,
                 video_id: &str,
             ) -> Result<Option<quack_agent::youtube::YouTubeVideo>, String> {
-                self.entered.notify_one();
-                self.release.notified().await;
+                if self.gate_enabled.load(Ordering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
                 Ok(Some(quack_agent::youtube::YouTubeVideo {
                     video_id: video_id.to_string(),
                     title: "Gated Video".into(),
@@ -793,17 +791,24 @@ mod tests {
         }
 
         let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let catalog = Arc::new(GateCatalog {
+            gate_enabled: AtomicBool::new(true),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
         let yt = Arc::new(
             YouTubeService::with_backend(
-                Arc::new(GateCatalog {
-                    entered: Arc::clone(&entered),
-                    release: Arc::clone(&release),
-                }),
+                catalog.clone(),
                 YouTubeViewerBackend::NativeGStreamer,
                 None,
             )
+            .unwrap()
+            .with_innertube_base_url(format!("http://127.0.0.1:{closed_port}"))
             .unwrap(),
         );
         yt.set_viewer_ready(true);
@@ -881,9 +886,7 @@ mod tests {
         .await;
         assert!(del_resp.starts_with("HTTP/1.1 200"));
         let stop_ev = events.try_recv().unwrap();
-        let crate::dial::DialEvent::StopYouTube { seq: stop_seq } = stop_ev else {
-            panic!("expected StopYouTube event");
-        };
+        assert!(matches!(stop_ev, crate::dial::DialEvent::StopYouTube { .. }));
 
         release.notify_one();
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -906,7 +909,7 @@ mod tests {
                 srv.event_is_current(&stop_ev),
                 "StopYouTube must stay current while pending despite mark_youtube_running"
             );
-            srv.finish_stop_event(stop_seq);
+            assert!(srv.consume_if_event_current(&stop_ev, || ()).is_some());
         }
 
         // Lounge SetPlaylist superseded by stop() during get_video() must not commit or call stop_competing().
@@ -940,6 +943,161 @@ mod tests {
             "superseded Lounge SetPlaylist must not invoke stop_competing"
         );
         assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+
+        // Live DIAL launch invokes `stop_competing` strictly while BOTH `yt.is_playback_locked()`
+        // and `dial` + `DialServer::state` locks hold (zero post-release preemption window).
+        let yt_preempt_dial = Arc::clone(&yt);
+        let dial_preempt_chk = Arc::clone(&dial);
+        let dial_state_locked_probe = dial.lock().unwrap().as_ref().unwrap().state_lock_probe();
+        let dial_state_probe_live = Arc::clone(&dial_state_locked_probe);
+        let locked_during_dial_preempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let locked_during_dial_preempt_cb = Arc::clone(&locked_during_dial_preempt);
+        let stop_competing_dial_live: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let pb_locked = yt_preempt_dial.is_playback_locked();
+            let dial_mutex_locked = dial_preempt_chk.try_lock().is_err();
+            let dial_state_locked = dial_state_probe_live();
+            if pb_locked && dial_mutex_locked && dial_state_locked {
+                locked_during_dial_preempt_cb.store(true, Ordering::SeqCst);
+            }
+        });
+        let post2 = send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkLullaby02"
+            ),
+        )
+        .await;
+        assert!(post2.starts_with("HTTP/1.1 201"));
+        let ev_v2 = events.try_recv().unwrap();
+        let params_v2 = match ev_v2 {
+            crate::dial::DialEvent::LaunchYouTube { ref url, .. } => crate::dial::parse_launch_params(url),
+            crate::dial::DialEvent::StopYouTube { .. } => panic!("expected LaunchYouTube"),
+        };
+        let rev_v2 = (yt.launch_revision(), yt.stop_revision());
+        YouTubeLounge::dispatch_dial_launch(
+            ev_v2,
+            params_v2,
+            rev_v2,
+            &tokio::runtime::Handle::current(),
+            &yt,
+            &player,
+            &dial,
+            stop_competing_dial_live,
+            Arc::new(|| {}),
+        );
+        entered.notified().await;
+        release.notify_one();
+        for _ in 0..40 {
+            if locked_during_dial_preempt.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            locked_during_dial_preempt.load(Ordering::SeqCst),
+            "DIAL stop_competing must execute atomically while holding both playback and DIAL state locks"
+        );
+
+        // Live Lounge SetPlaylist invokes `stop_competing` strictly while `yt.is_playback_locked()`.
+        let locked_during_lounge_preempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let locked_during_lounge_cb = Arc::clone(&locked_during_lounge_preempt);
+        let yt_preempt_lounge = Arc::clone(&yt);
+        let yt_l2 = Arc::clone(&yt);
+        let player_l2 = player.clone();
+        let l2_task = tokio::spawn(async move {
+            apply_lounge_command(
+                YouTubeLoungeCommand::SetPlaylist {
+                    video_id: "dQw4w9WgXcQ".into(),
+                    current_time_secs: 3,
+                    list_id: None,
+                },
+                &yt_l2,
+                Some(&player_l2),
+                None,
+                &move || {
+                    if yt_preempt_lounge.is_playback_locked() {
+                        locked_during_lounge_cb.store(true, Ordering::SeqCst);
+                    }
+                },
+                &|| {},
+            )
+            .await
+        });
+        entered.notified().await;
+        release.notify_one();
+        assert_eq!(l2_task.await.unwrap(), Some(true));
+        assert!(
+            locked_during_lounge_preempt.load(Ordering::SeqCst),
+            "Lounge stop_competing must execute atomically while holding playback lock"
+        );
+
+        // Stale StopYouTube superseded by a newer POST must NOT stop replacement playback when checked
+        // atomically through `player.stop_if_current` + `consume_if_event_current`.
+        catalog.gate_enabled.store(false, Ordering::Release);
+        let del2 = send_dial_http(
+            dial_addr,
+            format!(
+                "DELETE /apps/YouTube/run HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(del2.starts_with("HTTP/1.1 200"));
+        let stale_stop_ev = events.try_recv().unwrap();
+        let post3 = send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        )
+        .await;
+        assert!(post3.starts_with("HTTP/1.1 201"));
+        let _post3_ev = events.try_recv().unwrap();
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let stale_stopped = player.stop_if_current(|commit_stop| {
+            let guard = dial.lock().unwrap();
+            if let Some(srv) = guard.as_ref() {
+                let _ = srv.consume_if_event_current(&stale_stop_ev, commit_stop);
+            }
+        });
+        assert!(!stale_stopped, "stale StopYouTube superseded by POST must not stop replacement");
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkDuckSng01"));
+
+        // Live DELETE StopYouTube stops service + player and clears pending_stop_seq atomically.
+        let del3 = send_dial_http(
+            dial_addr,
+            format!(
+                "DELETE /apps/YouTube/run HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(del3.starts_with("HTTP/1.1 200"));
+        let live_stop_ev = events.try_recv().unwrap();
+        let live_stopped = player.stop_if_current(|commit_stop| {
+            let guard = dial.lock().unwrap();
+            if let Some(srv) = guard.as_ref() {
+                let _ = srv.consume_if_event_current(&live_stop_ev, || {
+                    assert!(yt.is_playback_locked());
+                    assert!(dial_state_locked_probe());
+                    commit_stop();
+                });
+            }
+        });
+        assert!(live_stopped, "live StopYouTube must stop service + player atomically");
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        dial.lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mark_youtube_running("qkDuckSng01");
+        assert!(
+            send_dial_http(
+                dial_addr,
+                format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await
+            .contains("<state>running</state>"),
+            "consume_if_event_current must clear pending_stop_seq after StopYouTube completes"
+        );
 
         player.shutdown();
         let _ = fs::remove_dir_all(&p_dir);
