@@ -457,6 +457,7 @@ impl ContinuousSessionRecorder {
         let turns_dir = out_dir.join("turns");
         std::fs::create_dir_all(&turns_dir)
             .map_err(|e| format!("create_dir_all {}: {e}", turns_dir.display()))?;
+        prune_stale_turn_wavs(&turns_dir)?;
         let mut turn_wavs = Vec::with_capacity(self.turns.len());
         for (idx, pcm) in self.turns.iter().enumerate() {
             if pcm.is_empty() {
@@ -7310,6 +7311,8 @@ struct V2TurnSpec {
     require_expected_lang_script: bool,
     #[serde(default)]
     diagnostic_only: bool,
+    #[serde(default)]
+    reject_out_of_lang_asr: bool,
     id: String,
     wav_path: PathBuf,
     #[serde(default = "default_v2_turn_kind")]
@@ -7409,6 +7412,8 @@ struct V2SummaryReport {
     tool_accuracy_rate: Option<f64>,
     ttfa_p50_ms: Option<f64>,
     ttfa_p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_search_ttfa_ms: Option<f64>,
     wake_tested: bool,
     wake_recall: Option<f64>,
     false_wake_count: usize,
@@ -7518,6 +7523,39 @@ fn json_subset(expected: &Value, actual: &Value) -> bool {
     }
 }
 
+fn contains_term_or_phrase(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    if needle_lower.chars().all(|c| c.is_alphanumeric() || c == '\'') {
+        return haystack_lower.match_indices(needle_lower).any(|(start, matched)| {
+            let before_ok = haystack_lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '\'');
+            let after_ok = haystack_lower[start + matched.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '\'');
+            before_ok && after_ok
+        });
+    }
+    haystack_lower.contains(needle_lower)
+}
+
+fn prune_stale_turn_wavs(dir: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("turn_") && name.ends_with("_assistant.wav") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 impl V2TurnSpec {
     fn expectations(&self, calls: &[Value], output: &str) -> (Option<bool>, bool, bool) {
         let matching: Vec<_> = calls.iter().filter(|call| self.expected_tool_args.as_ref()
@@ -7525,7 +7563,11 @@ impl V2TurnSpec {
         let matched = resolve_v2_tool_matched(self.expected_tool.as_deref(), &self.accepted_tools, &matching);
         let forbidden = self.forbidden_tools.iter().any(|name| resolve_v2_tool_matched(Some(name), &[], calls) == Some(true));
         let lower = output.to_lowercase();
-        let contains = |words: &[String]| words.iter().any(|w| !w.is_empty() && lower.contains(&w.to_lowercase()));
+        let contains = |words: &[String]| {
+            words
+                .iter()
+                .any(|w| contains_term_or_phrase(&lower, &w.to_lowercase()))
+        };
         let recall = (self.expected_output_contains_any.is_empty() || contains(&self.expected_output_contains_any))
             && self.expected_output_contains_all_groups.iter().all(|g| contains(g));
         (matched, forbidden, recall)
@@ -7546,6 +7588,21 @@ fn v2_manifest_rejects_drift_and_turn_expectations_are_independent() {
     assert_eq!(turn.expectations(&[good], "Seven minutes for PASTA"), (Some(true), false, true));
     let bad = [json!({"name":"timer","args":{"duration_secs":300}}), json!({"name":"music","args":{"duration_secs":420}})];
     assert_eq!(turn.expectations(&bad, "Pasta timer"), (Some(false), true, false));
+
+    // Word-boundary check: single refusal word `"not"` must not match substring in `"another"`.
+    let refusal: V2TurnSpec = serde_json::from_value(json!({
+        "id": "replay", "wav_path": "a.wav",
+        "expected_output_contains_all_groups": [["not", "unable"]]
+    })).unwrap();
+    assert_eq!(
+        refusal.expectations(&[], "Here is another rainstorm sound."),
+        (None, false, false),
+        "substring 'not' inside 'another' must not satisfy refusal expectations"
+    );
+    assert_eq!(
+        refusal.expectations(&[], "I am not able to play that sound right now."),
+        (None, false, true)
+    );
 }
 
 fn has_non_household_script(text: &str) -> bool {
@@ -7853,6 +7910,12 @@ fn compute_v2_summary(
         .filter_map(|t| t.eos_to_first_audio_ms.or_else(|| t.ttfa_ms.map(|m| m as f64)))
         .collect();
     let ttfa_summary = compute_percentile_summary(&ttfa_samples);
+    let web_search_ttfa_samples: Vec<f64> = turns
+        .iter()
+        .filter(|t| t.expected_tool.as_deref() == Some("web_search"))
+        .filter_map(|t| t.eos_to_first_audio_ms.or_else(|| t.ttfa_ms.map(|m| m as f64)))
+        .collect();
+    let web_search_ttfa_ms = compute_percentile_summary(&web_search_ttfa_samples).p95_ms;
 
     let wake_sessions: Vec<&V2SessionReport> =
         sessions.iter().filter(|s| s.expected_wake).collect();
@@ -7862,7 +7925,9 @@ fn compute_v2_summary(
         let hits = wake_sessions.iter().filter(|s| s.wake_detected).count();
         Some(hits as f64 / wake_sessions.len() as f64)
     };
-    let wake_tested = wake_recall.is_some() && sessions.iter().any(|s| !s.expected_wake && s.wake_detector_exercised);
+    let has_neg_wake = sessions.iter().any(|s| !s.expected_wake);
+    let wake_tested = wake_recall.is_some()
+        && (!has_neg_wake || sessions.iter().any(|s| !s.expected_wake && s.wake_detector_exercised));
     let false_wake_count = sessions.iter().map(|s| s.false_wake_count).sum();
 
     let mut failures = extra_failures;
@@ -7943,6 +8008,7 @@ fn compute_v2_summary(
         tool_accuracy_rate,
         ttfa_p50_ms: ttfa_summary.p50_ms,
         ttfa_p95_ms: ttfa_summary.p95_ms,
+        web_search_ttfa_ms,
         wake_tested,
         wake_recall,
         false_wake_count,
@@ -8437,10 +8503,8 @@ fn run_v2_session_job(
 
         if turn.idle_gap_ms_before > 0 || turn.reconnect_with_resume || (turn_idx > 0 && app.snap()["state"] == "home") {
             if turn_idx > 0 && (turn.reconnect_with_resume || turn.idle_gap_ms_before >= 4_000) {
-                let saved_tok = monitor
-                    .last_resume_token()
-                    .or_else(|| app.controller.runtime().ctx.sessions.resume_token());
                 app.stop_voice(Some(&monitor));
+                let saved_tok = app.controller.runtime().ctx.sessions.resume_token();
 
                 let gap_ticks = (turn.idle_gap_ms_before / u64::from(FRAME_MS)).max(1);
                 for tick in 0..gap_ticks {
@@ -8516,9 +8580,7 @@ fn run_v2_session_job(
                     app.core.tick_timers();
                 }
                 if app.snap()["state"] == "home" {
-                    let saved_tok = monitor
-                        .last_resume_token()
-                        .or_else(|| app.controller.runtime().ctx.sessions.resume_token());
+                    let saved_tok = app.controller.runtime().ctx.sessions.resume_token();
                     resumed_requested = saved_tok.is_some();
                     let (new_v, new_m, conn_resumed, fb_reason) =
                         connect_live_session_v2_for_appliance(
@@ -8563,6 +8625,7 @@ fn run_v2_session_job(
         monitor.set_record_uplink_pcm(true);
         monitor.reset_turn();
         let rec_turn_idx = recorder.lock().unwrap().begin_turn();
+        let turn_speaker_start = recorder.lock().unwrap().right_16k.len();
         let ev_idx_start = recorder.lock().unwrap().events.len();
         let traces_before = app.controller.runtime().ctx.traces.counters().total_turns;
         let turn_start = Instant::now();
@@ -8832,6 +8895,19 @@ fn run_v2_session_job(
                     || (fault == Some("sounds_create_mp3_decode_error")
                         && !output_transcript.is_empty()
                         && recall_ok)));
+        let speaker_silent_on_ack = if !(silent_ack && !rendered_speech) {
+            true
+        } else {
+            let rec = recorder.lock().unwrap();
+            let slice = &rec.right_16k[turn_speaker_start.min(rec.right_16k.len())..];
+            if !session_spec.background_media {
+                rms_dbfs_i16(slice) < -50.0
+            } else if slice.len() >= 3_200 {
+                rms_dbfs_i16(&slice[slice.len() - 3_200..]) < -55.0
+            } else {
+                true
+            }
+        };
         if silent_ack && !rendered_speech {
             // Silent-ack turns suppress provider wire audio before the speaker; clear the raw
             // wire capture slice so voice-consistency and audio critics do not judge muted blips.
@@ -8848,14 +8924,16 @@ fn run_v2_session_job(
         };
         let critical_ok = ws_error.is_none() && !wedged_resume && !dead_silence && !thinking_stall
             && !self_barge_in && !clipped_turn && !phantom_output && !forbidden_hit
-            && premature_turn_complete_count == 0 && !out_of_household_output_lang && replay_rejected;
-        let stop_settled = !session_spec.background_media || turn.expected_tool.as_deref() != Some("media_stop")
+            && premature_turn_complete_count == 0 && !out_of_household_output_lang
+            && !(turn.reject_out_of_lang_asr && out_of_household_input_asr)
+            && replay_rejected;
+        let stop_settled = turn.expected_tool.as_deref() != Some("media_stop")
             || (!app.background_music_playing() && app.recent_speaker_rms_dbfs < -55.0);
         let expected_search_executed = turn.expected_tool.as_deref() != Some("web_search")
             || (new_traces.iter().any(|tr| tr.tools.iter().any(|tool| tool.tool == "web.search" && tool.ok))
                 && eos_to_first_audio_ms.is_some_and(|ms| ms <= 6_500.0));
         let expectations_met = stop_settled && expected_search_executed && tool_matched.unwrap_or(true) && recall_ok
-            && (!turn.expect_silent_ack || (silent_ack && !rendered_speech))
+            && (!turn.expect_silent_ack || (silent_ack && !rendered_speech && speaker_silent_on_ack))
             && (!turn.expect_barge_in || barge_tracker.passed());
         let passed = critical_ok && (expectations_met || turn.diagnostic_only);
 
@@ -9064,6 +9142,7 @@ fn live_native_duplex_v2_suite() {
     // scanning `<out>/turns/` directly (e.g. CAM++ voice consistency) find every turn clip.
     let flat_turns_dir = out_dir.join("turns");
     std::fs::create_dir_all(&flat_turns_dir).expect("create <out>/turns");
+    let _ = prune_stale_turn_wavs(&flat_turns_dir);
     let mut flat_idx = 1usize;
     for sr in &session_reports {
         for opt_wav in sr.turn_wavs.iter().flatten() {

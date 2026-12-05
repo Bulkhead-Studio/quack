@@ -62,7 +62,11 @@ done < "$script_dir/sherpa-notices.lock"
 
 tar -xjf "${sherpa_build}.tar.bz2"
 tar -xjf "${segment_build}.tar.bz2" "$segment_build/model.onnx" "$segment_build/LICENSE"
-unzip -q "${ort_build}.zip"
+if command -v unzip >/dev/null 2>&1; then
+    unzip -q "${ort_build}.zip"
+else
+    python3 -m zipfile -e "${ort_build}.zip" .
+fi
 cmp -- "$sherpa_build/lib/libonnxruntime.so" "$ort_build/lib/libonnxruntime.so"
 install -m 0644 "$sherpa_build/lib/libsherpa-onnx-c-api.so" "$ort_build/lib/libonnxruntime.so" bundle/lib/
 install -m 0644 "$repo/LICENSE" bundle/licenses/quack-GPL-3.0

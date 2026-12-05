@@ -1662,6 +1662,8 @@ def main() -> int:
 
     if args.scope == "voice-v2":
         cmd = [sys.executable, "tools/quack-qa.py", "voice-bench", "--provider", "gemini", "--json"]
+        if os.environ.get("QUACK_VOICE_LIVE_EVAL") == "1":
+            cmd.append("--critic")
         if args.out:
             cmd.extend(["--out", args.out])
         gates.append(run_simple_gate("voice-v2", cmd, shlex.join(cmd)))

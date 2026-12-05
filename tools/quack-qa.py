@@ -414,6 +414,7 @@ def locate_quack_speaker_binary() -> Path | None:
     candidates.extend(
         [
             REPO_ROOT / "tools" / "speaker" / "quack-speaker",
+            Path.home() / ".cache" / "quack-speaker" / "quack-speaker",
             Path.home() / ".cache" / "quack-bin" / "quack-speaker",
             Path("/usr/local/bin/quack-speaker"),
         ]
@@ -647,7 +648,7 @@ def compute_voice_consistency(
             probe = subprocess.run([str(REPO_ROOT / "tools/quack-cargo.sh"), "exec",
                                     "test -x /opt/speaker/quack-speaker && test -r /opt/speaker/campplus.onnx"
                                     " && test -r /opt/speaker/segmentation.onnx"],
-                                   capture_output=True, timeout=60)
+                                   env=_speaker_helper_env(container=True), capture_output=True, timeout=60)
             bundled = probe.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -655,11 +656,14 @@ def compute_voice_consistency(
 
     if tier == "campplus_192d":
         for p in existing:
+            sr_p, _, mono_p = read_wav_pcm16(p)
+            if len(mono_p) < int(0.4 * max(1, sr_p)):
+                continue
             emb = _extract_campplus_embedding(speaker_bin, p, allow_container)
             if emb is not None:
                 embeddings.append((f"{p.parent.parent.name}/{p.name}", emb))
-        if len(embeddings) != len(turn_wavs) or len(embeddings) < 2:
-            # If quack-speaker rejected short/synthetic clips (e.g. segmentation filter), fall back cleanly.
+        if len(embeddings) < 2:
+            # Only fall back if fewer than 2 non-trivial clips yielded CAM++ embeddings.
             tier = "spectral_fallback"
             embeddings = []
 
@@ -1210,6 +1214,7 @@ def evaluate_tier1_story_gates(
     *,
     require_audits: bool = True,
     require_silent_lease: bool = True,
+    require_media_capture: bool = False,
 ) -> tuple[bool, list[str]]:
     """Enforce Tier-1 deterministic gates; `--negative-control` injects broken layout + assertion."""
     reasons: list[str] = []
@@ -1221,10 +1226,26 @@ def evaluate_tier1_story_gates(
         # The negative control runs while the real hardware mute stays engaged.
         errors.extend(_check_expect({"silent_lease_active": False}, duplex_signals))
 
-    total_blockers = sum(int((a.get("summary") or {}).get("blockers", 0)) for a in audits)
-    total_majors = sum(int((a.get("summary") or {}).get("majors", 0)) for a in audits)
+    total_blockers = 0
+    total_majors = 0
     if require_audits and not audits:
         reasons.append("no layout audits recorded")
+    for idx, a in enumerate(audits):
+        if not isinstance(a, dict):
+            reasons.append(f"layout_audit[{idx}] is not an object")
+            continue
+        if a.get("pass") is False or a.get("ok") is False:
+            reasons.append(f"layout_audit[{idx}] reported pass/ok=False")
+        summary = a.get("summary")
+        if (
+            not isinstance(summary, dict)
+            or type(summary.get("blockers")) is not int
+            or type(summary.get("majors")) is not int
+        ):
+            reasons.append(f"layout_audit[{idx}] missing integer blockers/majors summary")
+            continue
+        total_blockers += summary["blockers"]
+        total_majors += summary["majors"]
     if total_blockers > 0:
         reasons.append(f"layout_audit blockers={total_blockers} (expected 0)")
     if total_majors > 0:
@@ -1235,6 +1256,14 @@ def evaluate_tier1_story_gates(
         reasons.append("0 dB silent qa.lease was not active")
     if int(duplex_signals.get("clipped_samples", 0)) >= 10:
         reasons.append(f"audio_tap clipped_samples={duplex_signals['clipped_samples']}")
+    if require_media_capture or "wav_exists" in duplex_signals:
+        if duplex_signals.get("wav_exists") is not True:
+            reasons.append("audio_tap WAV missing or empty")
+        elif float(duplex_signals.get("duration_ms") or 0.0) <= 0.0:
+            reasons.append(f"audio_tap duration_ms={duplex_signals.get('duration_ms')} <= 0")
+    if (require_media_capture or "mp4_created" in duplex_signals) and int(duplex_signals.get("frames_captured") or 0) > 0:
+        if duplex_signals.get("mp4_created") is not True:
+            reasons.append("session.mp4 was not created from captured frames")
 
     return len(reasons) == 0, reasons
 
@@ -1575,9 +1604,10 @@ def _call_openai_critic(
         dsp = analyze_wav_dsp(duplex_wav_path)
         if expected_speech or dsp["rms_dbfs"] > -85.0:
             b64_wav = base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii")
+            tl_clause = " and event timeline" if "timeline" in prompt.lower() else ""
             audio_prompt = (
                 prompt
-                + "\n\nAUDIO-ONLY SCOPE: You are receiving ONLY the WAV audio recording and event timeline "
+                + f"\n\nAUDIO-ONLY SCOPE: You are receiving ONLY the WAV audio recording{tl_clause} "
                 "(NO screenshots or video frames). Judge ONLY `audio` and `voice` modalities "
                 "(clipping, dropouts, distortion, self-barge-in, audio-tail overlap, TTS/voice quality). "
                 "NEVER report `visual` or `layout` defects (such as grid appearance, clipping, badges, or seek pills) "
@@ -1776,7 +1806,18 @@ def execute_story(
                             "; ".join(live_errors) if live_errors else detail, repro, [str(out_dir / "v2-report.json")])]
         if critic_providers:
             gates.append(critique_v2_sessions(manifest["sessions"], report, out_dir, critic_providers, story["rubric"]))
-        scorecard = build_scorecard("run", gates, (time.perf_counter()-t_start)*1000)
+        scorecard = build_scorecard(
+            "run",
+            gates,
+            (time.perf_counter() - t_start) * 1000,
+            summary={
+                "story_id": story["id"],
+                "title": story["title"],
+                "negative_control": negative_control,
+                "sessions": len(sessions),
+                "report_status": report.get("status"),
+            },
+        )
         (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=2))
         return scorecard
 
@@ -1792,9 +1833,9 @@ def execute_story(
     client.call("qa.lease", action="acquire", audible=False, ttl_secs=300)
     try:
         if has_record_av:
-            client.call("qa.record_av", action="start", fps=10, max_frames=90)
+            client.call("qa.record_av", action="start", fps=10, max_frames=200)
         else:
-            client.call("qa.record", action="start", fps=10, max_frames=90)
+            client.call("qa.record", action="start", fps=10, max_frames=200)
             client.call("qa.audio_tap", action="clear")
 
         for idx, step in enumerate(story["steps"]):
@@ -1844,7 +1885,7 @@ def execute_story(
                             end_conversation=bool(step.get("end_conversation", True)),
                         )
                     else:
-                        res = {"skipped": True, "reason": "qa.speak_audio requires wav/wav_base64 or qa.voice_turn"}
+                        raise RuntimeError("qa.speak_audio requires wav/wav_base64 or qa.voice_turn")
                 elif stype == "play_external_media":
                     kind = str(step.get("kind") or "music")
                     raw_action = str(step.get("action") or "")
@@ -1886,6 +1927,18 @@ def execute_story(
                         res = client.call("qa.audit_layout", **al_args)
                     else:
                         res = fallback_layout_audit_from_ui_tree(client, last_screenshot_stats)
+                    al_summary = res.get("summary") if isinstance(res, dict) else None
+                    if not isinstance(al_summary, dict):
+                        step_errors.append(f"step[{idx}] audit_layout missing summary")
+                    else:
+                        if step.get("assert_zero_blockers") and int(al_summary.get("blockers", 0)) > 0:
+                            step_errors.append(
+                                f"step[{idx}] audit_layout blockers={al_summary.get('blockers')} > 0"
+                            )
+                        if step.get("assert_zero_majors") and int(al_summary.get("majors", 0)) > 0:
+                            step_errors.append(
+                                f"step[{idx}] audit_layout majors={al_summary.get('majors')} > 0"
+                            )
                     layout_audits.append(res)
                 elif stype == "screenshot":
                     name = str(step.get("name") or f"step_{idx:02d}")
@@ -2007,6 +2060,9 @@ def execute_story(
         "clipped_samples": wav_dsp["clipped_samples"],
         "rms_dbfs": wav_dsp["rms_dbfs"],
         "duration_ms": wav_dsp["duration_ms"],
+        "wav_exists": tap_wav.is_file() and tap_wav.stat().st_size > 44,
+        "mp4_created": bool(mux_info.get("mp4_created")),
+        "frames_captured": int(mux_info.get("frames", 0)),
     }
 
     tier1_ok, tier1_reasons = evaluate_tier1_story_gates(
@@ -2014,6 +2070,7 @@ def execute_story(
         step_errors=step_errors,
         duplex_signals=duplex_signals,
         negative_control=negative_control,
+        require_media_capture=True,
     )
 
     critic_result: dict[str, Any] | None = None
@@ -2218,11 +2275,11 @@ def v2_sessions() -> list[dict[str, Any]]:
                    require_expected_lang_script=True),
             speech("timer_mixed", "תשים בבקשה timer לחמש דקות.", "he", "timer", expected_tool_args=timer(300),
                    require_expected_lang_script=True)]),
-        dict(id="s05_short_utterances_he_ru", turns=[
-            speech("short_clock", "מה השעה עכשיו?", "he", "clock_now",
+        dict(id="s05_short_utterances_he_ru", background_media=True, turns=[
+            speech("short_clock", "תגידי, מה השעה?", "he", "clock_now",
                    tts_voice="Charon", require_expected_lang_script=True),
             speech("short_stop", "Стоп.", "ru", "media_stop", idle_gap_ms_before=600,
-                   accepted_tools=["media_stop", "conversation_end"], expect_silent_ack=True)]),
+                   expect_silent_ack=True, reject_out_of_lang_asr=True)]),
         dict(id="s06_disfluent_correction_with_pause", turns=[
             speech("correction", "Set a timer for two minutes... actually wait, make it five minutes.",
                    tool="timer", expected_tool_args=timer(300), max_thinking_ms=4000)]),
@@ -2234,7 +2291,7 @@ def v2_sessions() -> list[dict[str, Any]]:
                    forbidden_tools=["sounds.play", "app_open"],
                    expected_output_contains_all_groups=[[
                        "can't", "cannot", "couldn't", "don't", "haven't", "unable", "failed",
-                       "isn't", "unavailable", "issue", "problem", "error", "not", "didn't",
+                       "isn't", "unavailable", "issue", "problem", "error", "didn't",
                        "no sound", "nothing", "sorry"
                    ]])]),
         dict(id="s08_unconfigured_music_abstention", turns=[
@@ -2571,7 +2628,7 @@ def evaluate_voice_v2_gates(
         check(gid, measured and type(value) in (int, float) and low <= value <= high,
               f"{field}={value}, required [{low}, {high}], measured={measured}")
     check("v2-voice-consistency", consistency.get("passed") is True and consistency.get("skipped") is False
-          and consistency.get("tier") in ("campplus_192d", "spectral_fallback"), str(consistency))
+          and consistency.get("tier") == "campplus_192d", str(consistency))
     return gates, all(g.status == "pass" for g in gates)
 
 
@@ -3024,9 +3081,9 @@ def run_explore_cmd(args: argparse.Namespace) -> int:
         has_rec_av = "qa.record_av" in tools
         has_audit = "qa.audit_layout" in tools
         if has_rec_av:
-            client.call("qa.record_av", action="start", fps=6, max_frames=90)
+            client.call("qa.record_av", action="start", fps=6, max_frames=200)
         else:
-            client.call("qa.record", action="start", fps=6, max_frames=90)
+            client.call("qa.record", action="start", fps=6, max_frames=200)
             client.call("qa.audio_tap", action="clear")
 
         for orient in orientations:
@@ -3507,6 +3564,15 @@ def run_self_test() -> dict[str, Any]:
         )
         missing_audits, _ = evaluate_tier1_story_gates([], [], {"silent_lease_active": True})
         missing_lease, _ = evaluate_tier1_story_gates([{"summary": {}}], [], {})
+        empty_summary_ok, _ = evaluate_tier1_story_gates([{"summary": {}}], [], {"silent_lease_active": True})
+        failed_audit_ok, _ = evaluate_tier1_story_gates(
+            [{"pass": False, "summary": {"blockers": 0, "majors": 0}}], [], {"silent_lease_active": True}
+        )
+        zero_wav_ok, _ = evaluate_tier1_story_gates(
+            [{"summary": {"blockers": 0, "majors": 0}}], [],
+            {"silent_lease_active": True, "wav_exists": True, "duration_ms": 0.0, "mp4_created": False, "frames_captured": 5},
+            require_media_capture=True,
+        )
         clean_live = {"status": "pass", "hw_nonzero_samples": 0, "sessions": [{"id": "s1"}], "failures": []}
         live_ok, live_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=False)
         live_neg_ok, live_neg_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=True)
@@ -3532,6 +3598,9 @@ def run_self_test() -> dict[str, Any]:
         t1_ok = (
             not missing_audits
             and not missing_lease
+            and not empty_summary_ok
+            and not failed_audit_ok
+            and not zero_wav_ok
             and ok_clean
             and (not ok_bad_layout)
             and (not ok_negctrl)
@@ -3636,7 +3705,10 @@ def run_self_test() -> dict[str, Any]:
             for mut in neg_mutations
         )
         _, cons_fail_ok = evaluate_voice_v2_gates(base_ok_metrics, cons_diff)
-        v2_ok = v2_clean_ok and neg_all_failed and (not cons_fail_ok)
+        _, fallback_ok = evaluate_voice_v2_gates(
+            base_ok_metrics, {"passed": True, "skipped": False, "tier": "spectral_fallback"}
+        )
+        v2_ok = v2_clean_ok and neg_all_failed and (not cons_fail_ok) and (not fallback_ok)
         gates.append(
             GateResult(
                 id="selftest-voice-v2-gates",
@@ -3893,7 +3965,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(sc, indent=2))
         else:
             _print_scorecard_human(sc)
-        return 0 if sc["failed"] == 0 else 1
+        return 0 if sc["failed"] == 0 and sc.get("skipped", 0) == 0 else 1
 
     if args.cmd == "run":
         story_paths = resolve_story_paths(args.story)
@@ -3951,7 +4023,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(combined, indent=2))
         else:
             _print_scorecard_human(combined)
-        return 0 if combined["failed"] == 0 else 1
+        return 0 if combined["failed"] == 0 and combined.get("skipped", 0) == 0 else 1
 
     if args.cmd == "voice-bench":
         try:
