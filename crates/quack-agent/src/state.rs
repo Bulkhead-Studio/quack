@@ -1421,6 +1421,22 @@ impl SettingsStore {
         Ok(settings)
     }
 
+    /// Synchronize an observed UI route change (e.g. direct touch navigation on the Slint shell)
+    /// into `active_app` in memory WITHOUT bumping `app_open_seq` or writing to flash.
+    /// Returns `true` when `active_app` changed.
+    pub fn sync_observed_active_app(&self, app: &str) -> bool {
+        let trimmed = app.trim();
+        if trimmed.is_empty() || retired_character_app(trimmed) {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if guard.current.active_app == trimmed {
+            return false;
+        }
+        guard.current.active_app = trimmed.to_string();
+        true
+    }
+
     pub fn undo(&self) -> Result<DeviceSettings, String> {
         self.undo_with_maintenance_access(true)
     }

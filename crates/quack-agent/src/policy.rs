@@ -1041,6 +1041,27 @@ pub fn validate_remix_reference_path(
     Ok(canonical_target)
 }
 
+/// Hard structural privacy guard for mid-session non-personal Screen Eyes.
+///
+/// Returns `true` ONLY when the active surface is NOT Photo Frame / Screensaver / Camera Wall
+/// AND `visual_path` is a canonical regular file inside `packs_dir` with non-personal provenance.
+/// Personal family photos, iCloud albums, user uploads, and camera frames NEVER pass this gate.
+pub fn is_non_personal_screen_frame_allowed(
+    active_app: &str,
+    packs_dir: &std::path::Path,
+    visual_path: &std::path::Path,
+    provenance: Option<&str>,
+) -> bool {
+    let low_app = active_app.trim().to_ascii_lowercase();
+    if matches!(
+        low_app.as_str(),
+        "photos" | "screensaver" | "photo-frame" | "photo_frame" | "cameras" | "camera" | "camera-wall" | "camera_wall"
+    ) {
+        return false;
+    }
+    validate_remix_reference_path(packs_dir, visual_path, provenance).is_ok()
+}
+
 fn check_family_safe_value(v: &Value) -> Result<(), &'static str> {
     match v {
         Value::String(s) => check_family_safe(s),

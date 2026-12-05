@@ -21,6 +21,12 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 64;
 /// Maximum number of recent events retained in the in-memory ring buffer.
 pub const RECENT_EVENTS_CAPACITY: usize = 32;
 
+/// Maximum number of recent screen/media moments retained in the temporal context timeline.
+pub const SCREEN_TIMELINE_CAPACITY: usize = 16;
+
+/// Coalesce window (ms) to suppress duplicate consecutive `(surface, summary)` timeline moments.
+const SCREEN_MOMENT_COALESCE_MS: u64 = 2_000;
+
 /// Minimum dwell time (ms) before an `"away"` transition auto-dismisses an unengaged moment.
 pub const AWAY_DISMISS_GRACE_MS: u64 = 4_000;
 
@@ -59,10 +65,23 @@ pub enum QuackEvent {
     UserInteracted {
         surface: String,
     },
+    ScreenChanged {
+        surface: String,
+        summary: String,
+    },
     Custom {
         topic: String,
         payload: serde_json::Value,
     },
+}
+
+/// One concise non-personal screen or media moment tracked for temporal voice awareness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenMoment {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub surface: String,
+    pub summary: String,
 }
 
 /// Sequenced and timestamped wrapper around a published [`QuackEvent`].
@@ -136,6 +155,7 @@ pub struct EventBusSnapshot {
 struct EventBusInner {
     total_published: u64,
     recent_events: VecDeque<EventEnvelope>,
+    screen_timeline: VecDeque<ScreenMoment>,
     active_moment: Option<AmbientMoment>,
     last_morning_weather_date: Option<String>,
 }
@@ -204,6 +224,76 @@ impl QuackEventBus {
         };
         let _ = self.sender.send(envelope.clone());
         envelope
+    }
+
+    /// Records a concise non-personal screen/media moment in the 16-entry `ScreenTimeline`
+    /// and broadcasts `QuackEvent::ScreenChanged` so active voice sessions receive silent diffs.
+    pub fn record_screen_moment(
+        &self,
+        surface: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Option<ScreenMoment> {
+        self.record_screen_moment_at(surface, summary, Self::now_epoch_ms())
+    }
+
+    /// Deterministic timestamp variant of [`Self::record_screen_moment`].
+    pub fn record_screen_moment_at(
+        &self,
+        surface: impl Into<String>,
+        summary: impl Into<String>,
+        now_ms: u64,
+    ) -> Option<ScreenMoment> {
+        let surface = crate::policy::sanitize_text(surface.into().trim(), 48);
+        let summary = crate::policy::sanitize_text(summary.into().trim(), 160);
+        if surface.is_empty() || summary.is_empty() {
+            return None;
+        }
+        let (moment, envelope) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = inner.screen_timeline.back()
+                && last.surface == surface
+                && last.summary == summary
+                && now_ms.saturating_sub(last.timestamp_ms) < SCREEN_MOMENT_COALESCE_MS
+            {
+                return None;
+            }
+            let envelope = inner.record_event(
+                QuackEvent::ScreenChanged {
+                    surface: surface.clone(),
+                    summary: summary.clone(),
+                },
+                now_ms,
+            );
+            let moment = ScreenMoment {
+                seq: envelope.seq,
+                timestamp_ms: now_ms,
+                surface,
+                summary,
+            };
+            while inner.screen_timeline.len() >= SCREEN_TIMELINE_CAPACITY {
+                inner.screen_timeline.pop_front();
+            }
+            inner.screen_timeline.push_back(moment.clone());
+            (moment, envelope)
+        };
+        let _ = self.sender.send(envelope);
+        Some(moment)
+    }
+
+    /// Returns up to `limit` most recent screen/media moments formatted with relative ages
+    /// (newest first), e.g. `"12s ago: Sound Pack Tractor (photo 2/4)"`.
+    pub fn recent_screen_moments(&self, limit: usize, now_ms: u64) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .screen_timeline
+            .iter()
+            .rev()
+            .take(limit.min(SCREEN_TIMELINE_CAPACITY))
+            .map(|m| format!("{}: {}", format_relative_age(now_ms, m.timestamp_ms), m.summary))
+            .collect()
     }
 
     /// Records and broadcasts `event`, then evaluates deterministic ambient moment rules.
@@ -395,6 +485,7 @@ impl QuackEventBus {
             }
             QuackEvent::WeatherUpdated { .. }
             | QuackEvent::UserInteracted { .. }
+            | QuackEvent::ScreenChanged { .. }
             | QuackEvent::Custom { .. } => None,
         }
     }
@@ -412,6 +503,19 @@ impl QuackEventBus {
 
     fn is_away_zone(zone: &str) -> bool {
         zone.trim().eq_ignore_ascii_case("away")
+    }
+}
+
+fn format_relative_age(now_ms: u64, ts_ms: u64) -> String {
+    let delta_secs = now_ms.saturating_sub(ts_ms) / 1_000;
+    if delta_secs < 3 {
+        "just now".to_string()
+    } else if delta_secs < 60 {
+        format!("{delta_secs}s ago")
+    } else if delta_secs < 3_600 {
+        format!("{}m ago", delta_secs / 60)
+    } else {
+        format!("{}h ago", delta_secs / 3_600)
     }
 }
 
@@ -741,5 +845,36 @@ mod tests {
         };
         let kind_json = serde_json::to_value(&kind).expect("serialize AmbientMomentKind");
         assert_eq!(kind_json["kind"], "weather_alert");
+    }
+
+    #[test]
+    fn screen_timeline_caps_at_16_coalesces_duplicates_and_formats_relative_ages() {
+        let bus = QuackEventBus::new();
+        let mut rx = bus.subscribe();
+
+        // Coalesce identical consecutive (surface, summary) within 2 s.
+        assert!(bus.record_screen_moment_at("sounds", "Sound Pack Tractor (photo 1/4)", 10_000).is_some());
+        assert!(bus.record_screen_moment_at("sounds", "Sound Pack Tractor (photo 1/4)", 11_500).is_none());
+        assert!(bus.record_screen_moment_at("sounds", "Sound Pack Tractor (photo 2/4)", 11_800).is_some());
+
+        // Fill past SCREEN_TIMELINE_CAPACITY (16) and verify FIFO eviction keeps the newest 16.
+        for i in 0..20u64 {
+            bus.record_screen_moment_at("apps", format!("Moment {i}"), 20_000 + i * 5_000);
+        }
+        let newest_ts = 20_000 + 19 * 5_000;
+        let moments = bus.recent_screen_moments(20, newest_ts + 12_000);
+        assert_eq!(moments.len(), SCREEN_TIMELINE_CAPACITY);
+        assert_eq!(moments[0], "12s ago: Moment 19");
+        assert_eq!(moments[1], "17s ago: Moment 18");
+        assert_eq!(moments.last().unwrap(), "1m ago: Moment 4");
+
+        // Broadcast emitted QuackEvent::ScreenChanged for each non-coalesced moment (2 + 20 = 22).
+        let mut count = 0usize;
+        while let Ok(env) = rx.try_recv() {
+            if matches!(env.event, QuackEvent::ScreenChanged { .. }) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 22);
     }
 }

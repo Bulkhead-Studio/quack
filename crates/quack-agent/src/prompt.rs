@@ -763,6 +763,27 @@ pub struct PromptContextSnapshot {
     pub family_summary: Option<String>,
     #[serde(default)]
     pub active_canvas: Option<String>,
+    /// Compact hardware/display telemetry (`vol=65%, bright=80%, landscape`).
+    #[serde(default)]
+    pub device_telemetry: Option<String>,
+    /// Live Music now-playing summary (title, artist, source, playing/paused, lyrics).
+    #[serde(default)]
+    pub active_music: Option<String>,
+    /// Live YouTube playback summary (title, channel, status, position).
+    #[serde(default)]
+    pub active_youtube: Option<String>,
+    /// Open Camera Wall summary (slot names only; NEVER URLs or credentials).
+    #[serde(default)]
+    pub active_cameras: Option<String>,
+    /// Cached local weather one-liner (location, temp, condition).
+    #[serde(default)]
+    pub weather_summary: Option<String>,
+    /// Active continuous/timed ambient sleep soundscape summary.
+    #[serde(default)]
+    pub active_ambient: Option<String>,
+    /// Concise relative-time recent screen & media moments (max 6 rendered).
+    #[serde(default)]
+    pub recent_timeline: Vec<String>,
     #[serde(default)]
     pub locale: LocaleConfig,
     /// Optional ISO-639-1 spoken language hint from the triggering wake word.
@@ -904,8 +925,38 @@ impl PromptAssembler {
             snapshot.focus_mode.as_str(),
             snapshot.muted,
         ));
+        if let Some(ref telemetry) = snapshot.device_telemetry
+            && !telemetry.trim().is_empty()
+        {
+            out.push_str(&format!("- device: {}\n", sanitize_text(telemetry, 128)));
+        }
         if let Some(ref sound) = snapshot.active_sound {
-            out.push_str(&format!("- active_sound: {}\n", sanitize_text(sound, 128)));
+            out.push_str(&format!("- active_sound: {}\n", sanitize_text(sound, 192)));
+        }
+        if let Some(ref music) = snapshot.active_music
+            && !music.trim().is_empty()
+        {
+            out.push_str(&format!("- active_music: {}\n", sanitize_text(music, 192)));
+        }
+        if let Some(ref yt) = snapshot.active_youtube
+            && !yt.trim().is_empty()
+        {
+            out.push_str(&format!("- active_youtube: {}\n", sanitize_text(yt, 192)));
+        }
+        if let Some(ref ambient) = snapshot.active_ambient
+            && !ambient.trim().is_empty()
+        {
+            out.push_str(&format!("- active_ambient: {}\n", sanitize_text(ambient, 128)));
+        }
+        if let Some(ref cams) = snapshot.active_cameras
+            && !cams.trim().is_empty()
+        {
+            out.push_str(&format!("- active_cameras: {}\n", sanitize_text(cams, 160)));
+        }
+        if let Some(ref wx) = snapshot.weather_summary
+            && !wx.trim().is_empty()
+        {
+            out.push_str(&format!("- weather: {}\n", sanitize_text(wx, 128)));
         }
         if !snapshot.active_timers.is_empty() {
             let joined = snapshot
@@ -935,7 +986,14 @@ impl PromptAssembler {
             out.push_str(&format!("- Family: {}\n", sanitize_text(family, 240)));
         }
         if let Some(ref canvas) = snapshot.active_canvas {
-            out.push_str(&format!("- active_canvas: {}\n", sanitize_text(canvas, 320)));
+            out.push_str(&format!("- active_canvas: {}\n", sanitize_text(canvas, 384)));
+        }
+
+        if !snapshot.recent_timeline.is_empty() {
+            out.push_str("\n# Recent Activity\n");
+            for item in snapshot.recent_timeline.iter().take(6) {
+                out.push_str(&format!("- {}\n", sanitize_text(item, 160)));
+            }
         }
 
         out.push_str("\n# Local Sounds Packs\n");

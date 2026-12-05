@@ -425,6 +425,27 @@ pub(super) fn quack_app_to_slint_page(app: &str) -> Option<&'static str> {
     }
 }
 
+/// Inverse mapping from live Slint page routes back to canonical `active_app` labels
+/// so touch navigation always updates the voice model's `# Live Device State`.
+pub(super) fn slint_page_to_quack_app(page: &str) -> &'static str {
+    match page.trim().to_ascii_lowercase().as_str() {
+        "home" | "" => "clock",
+        "apps" | "launcher" => "apps",
+        "sounds-library" | "sounds" => "sounds",
+        "home-app" | "casa" => "home",
+        "youtube" => "youtube",
+        "airplay" | "music" => "music",
+        "play" | "quack-play" => "play",
+        "timers" => "timers",
+        "quack-settings" | "settings" => "settings",
+        "wake-words" | "wake_words" => "wake-words",
+        "weather" => "weather",
+        "cameras" => "cameras",
+        "photos" => "photos",
+        _ => "clock",
+    }
+}
+
 pub(super) fn settings_changed_only_volume(previous: &DeviceSettings, next: &DeviceSettings) -> bool {
     let mut with_next_volume = previous.clone();
     with_next_volume.revision = next.revision;

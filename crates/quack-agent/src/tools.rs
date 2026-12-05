@@ -1562,6 +1562,9 @@ impl QuackRuntime {
         {
             self.ctx.home_refresh.notify_one();
         }
+        if ok {
+            self.record_screen_moment_for_tool(&canonical_name, &final_output);
+        }
 
         ToolInvocationResult {
             tool: canonical_name,
@@ -1569,6 +1572,171 @@ impl QuackRuntime {
             duration_ms: started.elapsed().as_millis() as u64,
             output: final_output,
         }
+    }
+
+    fn record_screen_moment_for_tool(&self, tool: &str, output: &Value) {
+        match tool {
+            "sounds.play" | "sounds.replay" | "sounds.different" | "sounds.remix" => {
+                if let Some(p) = self.ctx.sounds.active() {
+                    let photo = if p.image_count > 1 {
+                        format!(" (photo {}/{})", p.image_index + 1, p.image_count)
+                    } else {
+                        String::new()
+                    };
+                    let variant = p
+                        .variant_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| format!(" [{v}]"))
+                        .unwrap_or_default();
+                    self.ctx.events.record_screen_moment(
+                        "sounds",
+                        format!("Sound Pack {}{variant}{photo}", p.title),
+                    );
+                }
+            }
+            "sounds.close" => {
+                self.ctx
+                    .events
+                    .record_screen_moment("clock", "Closed Sound Pack");
+            }
+            "sounds.ambient" => {
+                let amb = self.ctx.ambient.state();
+                if amb.active {
+                    let label = amb.label.or(amb.preset_id).unwrap_or_else(|| "Ambient".into());
+                    self.ctx
+                        .events
+                        .record_screen_moment("ambient", format!("Ambient soundscape: {label}"));
+                } else {
+                    self.ctx
+                        .events
+                        .record_screen_moment("ambient", "Stopped ambient soundscape");
+                }
+            }
+            "app.open" => {
+                if let Some(app) = output.get("app").and_then(Value::as_str) {
+                    let label = match app {
+                        "photos" => "Opened Photo Frame".to_string(),
+                        "sounds" => "Opened Sounds Library".to_string(),
+                        "clock" => "Returned to Clock".to_string(),
+                        other => format!("Opened {other}"),
+                    };
+                    self.ctx.events.record_screen_moment(app, label);
+                }
+            }
+            "canvas.show" => {
+                let cs = self.ctx.canvas.snapshot();
+                if cs.active {
+                    self.ctx.events.record_screen_moment(
+                        "canvas",
+                        format!("Canvas activity: {}", cs.title),
+                    );
+                }
+            }
+            "canvas.close" => {
+                self.ctx
+                    .events
+                    .record_screen_moment("clock", "Closed Canvas activity");
+            }
+            "music.play" | "music.pause" | "music.resume" | "music.stop" => {
+                let np = self.ctx.music.now_playing();
+                if !np.title.trim().is_empty() {
+                    let state = if np.playing && !np.paused {
+                        "Playing"
+                    } else if np.paused {
+                        "Paused"
+                    } else {
+                        "Stopped"
+                    };
+                    let artist = if np.artist.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" by {}", np.artist)
+                    };
+                    self.ctx.events.record_screen_moment(
+                        "music",
+                        format!("Music ({state}): {}{artist}", np.title),
+                    );
+                }
+            }
+            "youtube.play" | "youtube.close" => {
+                let yt = self.ctx.youtube.playback_state();
+                if let Some(title) = yt.title.as_deref().filter(|t| !t.trim().is_empty())
+                    && matches!(yt.status, crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused)
+                {
+                    self.ctx
+                        .events
+                        .record_screen_moment("youtube", format!("YouTube: {title}"));
+                } else if tool == "youtube.close" {
+                    self.ctx
+                        .events
+                        .record_screen_moment("clock", "Closed YouTube");
+                }
+            }
+            "cameras.open" => {
+                let cams = self.ctx.cameras.lock().unwrap();
+                if cams.is_open() {
+                    let names: Vec<String> = cams.active_slots().map(|c| c.name.clone()).collect();
+                    let label = if names.is_empty() {
+                        "Opened Camera Wall".to_string()
+                    } else {
+                        format!("Camera Wall: {}", names.join(", "))
+                    };
+                    self.ctx.events.record_screen_moment("cameras", label);
+                }
+            }
+            "cameras.close" => {
+                self.ctx
+                    .events
+                    .record_screen_moment("clock", "Closed Camera Wall");
+            }
+            _ => {}
+        }
+    }
+
+    /// Compact single-line summary of the live screen & media state for mid-session silent voice updates.
+    /// Never contains personal photo filenames, album PII, or camera URLs/credentials.
+    pub fn live_screen_context_delta(&self) -> String {
+        let settings = self.ctx.settings.get();
+        let mut parts = vec![format!("active_app={}", settings.active_app)];
+        if let Some(p) = self.ctx.sounds.active() {
+            let mut s = format!(
+                "sound={} (id={}, cat={}, photo={}/{}, playing={})",
+                p.title,
+                p.pack_id,
+                p.category.as_deref().unwrap_or("everyday"),
+                p.image_index + 1,
+                p.image_count.max(1),
+                p.playing
+            );
+            if let Some(v) = p.variant_label.as_deref().filter(|v| !v.trim().is_empty()) {
+                s.push_str(&format!(", variant={v}"));
+            }
+            parts.push(s);
+        }
+        let cs = self.ctx.canvas.snapshot();
+        if cs.active {
+            parts.push(format!("canvas={} (round={}/{})", cs.title, cs.round_index + 1, cs.total_rounds.max(1)));
+        }
+        let np = self.ctx.music.now_playing();
+        if !np.title.trim().is_empty() && (np.playing || np.paused) {
+            parts.push(format!(
+                "music={} ({})",
+                np.title,
+                if np.paused { "paused" } else { "playing" }
+            ));
+        }
+        let yt = self.ctx.youtube.playback_state();
+        if matches!(yt.status, crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused)
+            && let Some(title) = yt.title.as_deref().filter(|t| !t.trim().is_empty())
+        {
+            parts.push(format!("youtube={title}"));
+        }
+        if settings.active_app == "photos" {
+            parts.push("photos=Photo Frame active (personal photos stay strictly on-device)".into());
+        }
+        parts.join(" | ")
     }
 
     /// Assemble the system prompt, refreshing the Home listing on a stale or cold cache.
@@ -1608,18 +1776,123 @@ impl QuackRuntime {
         entities: Vec<HomeEntity>,
     ) -> String {
         let settings = self.ctx.settings.get();
-        let active_sound = self
-            .ctx
-            .sounds
-            .active()
-            .map(|p| format!("{} (take={}, playing={})", p.title, p.take_id, p.playing));
+        let active_sound = self.ctx.sounds.active().map(|p| {
+            let mut desc = format!(
+                "{} (id={}, cat={}, photo={}/{}, take={}, playing={})",
+                p.title,
+                p.pack_id,
+                p.category.as_deref().unwrap_or("everyday"),
+                p.image_index + 1,
+                p.image_count.max(1),
+                p.take_id,
+                p.playing
+            );
+            if let Some(v) = p
+                .variant_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                desc.push_str(&format!(" [variant={v}]"));
+            }
+            desc
+        });
         let active_timers = self
             .ctx
             .timers
             .list()
             .into_iter()
-            .map(|t| format!("{} ({}s)", t.label, t.duration_secs))
+            .map(|t| {
+                let rem = t.remaining_secs();
+                if t.is_paused() {
+                    format!("{} ({}s left, paused)", t.label, rem)
+                } else {
+                    format!("{} ({}s left)", t.label, rem)
+                }
+            })
             .collect();
+        let orient = self.ctx.orientation_snapshot();
+        let device_telemetry = Some(format!(
+            "vol={}%, bright={}%, {}",
+            settings.volume, settings.brightness, orient.active_stance
+        ));
+        let active_music = {
+            let np = self.ctx.music.now_playing();
+            if !np.title.trim().is_empty() && (np.playing || np.paused) {
+                let state = if np.paused { "paused" } else { "playing" };
+                let artist = if np.artist.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", np.artist)
+                };
+                let src = if np.source_label.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(", source={}", np.source_label)
+                };
+                let lyrics = if np.lyrics_visible { ", lyrics=open" } else { "" };
+                Some(format!("{}{artist} ({state}{src}{lyrics})", np.title))
+            } else {
+                None
+            }
+        };
+        let active_youtube = {
+            let yt = self.ctx.youtube.playback_state();
+            if matches!(
+                yt.status,
+                crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused
+            ) && let Some(title) = yt.title.as_deref().filter(|t| !t.trim().is_empty())
+            {
+                let st = match yt.status {
+                    crate::youtube::YouTubeStatus::Playing => "playing",
+                    crate::youtube::YouTubeStatus::Paused => "paused",
+                    _ => "active",
+                };
+                let ch = yt
+                    .channel
+                    .as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                    .map(|c| format!(" — {c}"))
+                    .unwrap_or_default();
+                Some(format!("{title}{ch} ({st}, {}s/{}s)", yt.position_secs, yt.duration_secs))
+            } else {
+                None
+            }
+        };
+        let active_cameras = {
+            let cams = self.ctx.cameras.lock().unwrap();
+            if cams.is_open() {
+                let slots: Vec<String> = cams.active_slots().map(|c| c.name.clone()).collect();
+                if slots.is_empty() {
+                    Some("Camera Wall open".to_string())
+                } else {
+                    Some(format!("Camera Wall open [{}]", slots.join(", ")))
+                }
+            } else {
+                None
+            }
+        };
+        let weather_summary = self.ctx.weather.snapshot().map(|w| {
+            format!(
+                "{}: {:.0}°{}, {}",
+                w.location, w.temperature, w.unit, w.condition
+            )
+        });
+        let active_ambient = {
+            let amb = self.ctx.ambient.state();
+            if amb.active {
+                let label = amb.label.or(amb.preset_id).unwrap_or_else(|| "Ambient".into());
+                Some(if amb.continuous {
+                    format!("{label} (continuous)")
+                } else {
+                    format!("{label} (sleep timer)")
+                })
+            } else {
+                None
+            }
+        };
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let recent_timeline = self.ctx.events.recent_screen_moments(6, now_ms);
         let sounds_packs = self
             .ctx
             .sounds
@@ -1669,8 +1942,22 @@ impl QuackRuntime {
             let cs = self.ctx.canvas.snapshot();
             if cs.active {
                 let cmds: Vec<&str> = cs.commands.iter().map(|c| c.name.as_str()).collect();
+                let live_ui = self
+                    .ctx
+                    .voice_inbox
+                    .latest_canvas_state()
+                    .filter(|s| s.session_id == cs.session_id.to_string())
+                    .map(|s| {
+                        let compact = s.payload.to_string();
+                        if compact.is_empty() || compact == "null" || compact == "{}" {
+                            String::new()
+                        } else {
+                            format!(", live_ui={}", crate::policy::sanitize_text(&compact, 140))
+                        }
+                    })
+                    .unwrap_or_default();
                 Some(format!(
-                    "{} (tier={}, round_id={}, score={}/{}, commands=[{}])",
+                    "{} (tier={}, round_id={}, score={}/{}, commands=[{}]{live_ui})",
                     cs.title,
                     cs.tier,
                     cs.round_id,
@@ -1713,6 +2000,13 @@ impl QuackRuntime {
             photos_summary,
             family_summary,
             active_canvas,
+            device_telemetry,
+            active_music,
+            active_youtube,
+            active_cameras,
+            weather_summary,
+            active_ambient,
+            recent_timeline,
             locale,
             wake_language_hint: effective_wake_hint,
             voice_memory_mode,
@@ -13644,5 +13938,81 @@ duration_ms = 3200
         assert!(row.aliases_he.contains("טרקטור"), "reconcile clobbered Hebrew alias: {:?}", row);
         assert_eq!(row.category, "animals", "legacy 'farm' must normalize cleanly");
         assert_eq!(row.duration_ms, 3200);
+    }
+
+    #[tokio::test]
+    async fn phase3_omniscient_prompt_context_includes_live_timers_canvas_media_and_timeline() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Active Sound Pack with variant_label + multi-photo index.
+        rt.ctx.sounds.register_pack(crate::state::SoundPackEntry {
+            id: "tractor".into(),
+            subject: "tractor".into(),
+            title: "Tractor".into(),
+            category: Some("vehicles".into()),
+            images: vec![
+                crate::state::SoundImage::new("t-1", "packs/tractor/1.jpg"),
+                crate::state::SoundImage {
+                    variant_label: Some("Red Farm Tractor".into()),
+                    ..crate::state::SoundImage::new("t-2", "packs/tractor/2.jpg")
+                },
+            ],
+            takes: vec![crate::state::SoundTake::new("t-a1", "packs/tractor/1.wav")],
+            ..Default::default()
+        });
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "Red Farm Tractor", "lang": "en" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        // 2. Timer showing real remaining seconds (and paused state).
+        let t = rt.ctx.timers.set(180, Some("Pasta".into())).unwrap();
+        let _ = rt.ctx.timers.pause(&t.id);
+
+        // 3. Active Canvas + VoiceInbox live UI state snapshot.
+        let show = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "pack_id": "builtin-guess-sound", "lang": "en" }),
+            )
+            .await;
+        assert!(show.ok, "{:?}", show.output);
+        let cs = rt.ctx.canvas.snapshot();
+        assert!(cs.active, "builtin-animal-quiz must open synchronously");
+        rt.ctx.voice_inbox.update_canvas_state(
+            cs.session_id.to_string(),
+            cs.round_id,
+            json!({ "round": 1, "prompt": "Which animal says quack?" }),
+        );
+
+        // 4. Active Ambient soundscape & observed active app sync.
+        let _ = rt.ctx.ambient.start("rain", Some(30), false, 1_000);
+        assert!(rt.ctx.settings.sync_observed_active_app("weather"));
+        assert!(!rt.ctx.settings.sync_observed_active_app("weather"));
+        assert!(rt.ctx.settings.sync_observed_active_app("sounds"));
+        assert!(!rt.ctx.settings.sync_observed_active_app("sounds"));
+
+        let prompt = rt.prompt_preview_cached(None);
+        assert!(prompt.contains("active_app: sounds"), "{prompt}");
+        assert!(prompt.contains("device: vol="), "{prompt}");
+        assert!(
+            prompt.contains("Tractor (id=tractor, cat=vehicles, photo=2/2")
+                && prompt.contains("[variant=Red Farm Tractor]"),
+            "active_sound must carry id, category, photo index, and variant_label: {prompt}"
+        );
+        assert!(prompt.contains("Pasta (") && prompt.contains("s left, paused)"), "{prompt}");
+        assert!(prompt.contains("Which animal says quack?"), "VoiceInbox live canvas state missing: {prompt}");
+        assert!(prompt.contains("active_ambient:"), "{prompt}");
+        assert!(prompt.contains("# Recent Activity"), "{prompt}");
+        assert!(prompt.contains("Sound Pack Tractor [Red Farm Tractor] (photo 2/2)"), "{prompt}");
+
+        let delta = rt.live_screen_context_delta();
+        assert!(delta.contains("active_app=sounds") && delta.contains("variant=Red Farm Tractor"), "{delta}");
     }
 }
