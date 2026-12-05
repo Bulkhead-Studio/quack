@@ -376,6 +376,8 @@ pub struct Ui<S: Screen> {
     pub screen: S,
     /// AirPlay screen mirroring: the video socket's client while a sender mirrors.
     mirror: RefCell<Option<super::mirror_video::Mirror>>,
+    /// Sequence of the active AirPlay mirror session displayed on this UI thread (`0` if none).
+    mirror_seq: Cell<u64>,
     /// The sender's picture's aspect ratio: UxPlay reports it before mirroring starts.
     mirror_aspect: Cell<Option<f32>>,
     character: Option<Rc<Character>>,
@@ -640,6 +642,7 @@ impl<S: Screen> Ui<S> {
         let ui = Rc::new(Ui {
             screen,
             mirror: RefCell::new(None),
+            mirror_seq: Cell::new(0),
             mirror_aspect: Cell::new(None),
             character,
             opts,
@@ -1377,10 +1380,13 @@ impl<S: Screen> Ui<S> {
         if stuck {
             log::warn!(event = "mirror", state = "stuck"; "mirroring: no frame in {} s, the session is closed (the sender can start again)", MIRROR_NO_FRAME.as_secs());
             let stale = self.mirror.borrow_mut().take();
+            let seq = self.mirror_seq.replace(0);
             if let Some(mut m) = stale {
                 m.disconnect("no frame");
             }
-            let _ = self.core.send(CoreEvent::Ui(UiEvent::MirrorStop));
+            if seq != 0 {
+                let _ = self.core.send(CoreEvent::Ui(UiEvent::MirrorStopIfSeq(seq)));
+            }
             return;
         }
         let frame = self.mirror.borrow_mut().as_mut().and_then(|m| m.poll());
@@ -1553,12 +1559,13 @@ impl<S: Screen> Ui<S> {
                 crate::quack_qa::reset_mirror_frames();
                 match m {
                     // The page opens on its "arriving" line; the first frame gives its size.
-                    Some((source, path)) => {
+                    Some((source, path, seq)) => {
                         let mut m = super::mirror_video::Mirror::new(path);
                         if let Some(a) = self.mirror_aspect.get() {
                             m.set_aspect(a);
                         }
                         *self.mirror.borrow_mut() = Some(m);
+                        self.mirror_seq.set(seq);
                         self.set_mirror(Some(MirrorInfo {
                             source,
                             width: 0,
@@ -1567,6 +1574,7 @@ impl<S: Screen> Ui<S> {
                     }
                     None => {
                         let prev = self.mirror.borrow_mut().take();
+                        self.mirror_seq.set(0);
                         if let Some(mut m) = prev {
                             m.disconnect("mirroring over");
                         }
@@ -1889,6 +1897,91 @@ mod wake_backlight_tests {
             Some(400),
             "passive wake into Listening in 0.2 lux room must target 400, not 4095"
         );
+
+        drop(ui);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_mirror_watchdog_emits_versioned_mirror_stop_if_seq_and_preserves_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "quack-mirror-watchdog-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bl_path = dir.join("brightness");
+        std::fs::write(&bl_path, "600").unwrap();
+        std::fs::write(dir.join("max_brightness"), "4095").unwrap();
+
+        let prepared = super::super::renderer::prepare_fb(
+            super::super::renderer::Kind::Headless,
+            Path::new(""),
+            0,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opts = UiOptions {
+            locales: locale::repo_locales(),
+            language: "en".into(),
+            sample_weather: false,
+            demo: None,
+            screen: ScreenOptions {
+                backlight: dir.display().to_string(),
+                auto: None,
+                animations: false,
+                ..Default::default()
+            },
+            state_dir: Some(dir.clone()),
+            ha_linked: false,
+            ha_host: None,
+            setup_at_start: false,
+            first_start: crate::settings::FirstStart {
+                language: false,
+                home_assistant: false,
+            },
+            link: None,
+            quack_managed_character: true,
+        };
+        let ui = Ui::new(prepared.screen, None, opts, tx).unwrap();
+
+        ui.apply(UiCommand::MirrorVideo(Some((
+            "iPhone".into(),
+            dir.join("mirror-a.sock"),
+            11,
+        ))));
+        assert_eq!(ui.mirror_seq.get(), 11);
+        ui.mirror.borrow_mut().as_mut().unwrap().force_stuck_for_test();
+        ui.poll_mirror();
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(events.as_slice(), [CoreEvent::Ui(UiEvent::MirrorStopIfSeq(11))]),
+            "poll_mirror watchdog must emit only MirrorStopIfSeq(11) (count={})",
+            events.len()
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::MirrorStop))),
+            "poll_mirror watchdog must never emit bare MirrorStop"
+        );
+        assert_eq!(ui.mirror_seq.get(), 0);
+        assert!(ui.mirror.borrow().is_none());
+
+        // Second tick must emit nothing.
+        ui.poll_mirror();
+        assert_eq!(rx.try_iter().count(), 0);
+
+        // Replacement mirror binds new seq=12 and clearing resets to 0.
+        ui.apply(UiCommand::MirrorVideo(Some((
+            "iPad".into(),
+            dir.join("mirror-b.sock"),
+            12,
+        ))));
+        assert_eq!(ui.mirror_seq.get(), 12);
+        ui.apply(UiCommand::MirrorVideo(None));
+        assert_eq!(ui.mirror_seq.get(), 0);
 
         drop(ui);
         let _ = std::fs::remove_dir_all(&dir);

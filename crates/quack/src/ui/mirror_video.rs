@@ -411,6 +411,12 @@ impl Mirror {
         self.frames == 0 && self.started.is_some_and(|t| t.elapsed() > after)
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_stuck_for_test(&mut self) {
+        self.frames = 0;
+        self.started = Some(Instant::now() - Duration::from_secs(60));
+    }
+
     /// True if at least one frame was drawn, playback is not paused, and no new frame arrived within `after`.
     pub fn frames_stalled(&self, after: Duration) -> bool {
         self.frames_stalled_at(Instant::now(), after)

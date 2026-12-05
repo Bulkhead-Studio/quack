@@ -677,11 +677,14 @@ impl NativeAudioPlayer {
     }
 
     pub fn is_active(&self) -> bool {
-        self.active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| !s.stop.load(Ordering::Acquire))
+        self.active.lock().unwrap().as_ref().is_some_and(|s| {
+            !s.stop.load(Ordering::Acquire)
+                || s.stream
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|stream| !stream.queued().is_zero())
+        })
     }
 
     pub fn pause(&self, paused: bool) {
@@ -900,12 +903,15 @@ impl NativeAudioPlayer {
                         }
                         thread::sleep(Duration::from_millis(25));
                     }
-                    if !stop.load(Ordering::Acquire)
-                        && let Some(stream) = stream_holder.lock().unwrap().take()
                     {
-                        stream.finish();
-                    } else if let Some(stream) = stream_holder.lock().unwrap().take() {
-                        stream.abort();
+                        let mut guard = stream_holder.lock().unwrap();
+                        if !stop.load(Ordering::Acquire) {
+                            if let Some(ref stream) = *guard {
+                                stream.finish();
+                            }
+                        } else if let Some(stream) = guard.take() {
+                            stream.abort();
+                        }
                     }
                     stop.store(true, Ordering::Release);
                     return;
@@ -990,12 +996,15 @@ impl NativeAudioPlayer {
         *child_pid.lock().unwrap() = None;
         let _ = proc_child.kill();
         let _ = proc_child.wait();
-        if !stop.load(Ordering::Acquire)
-            && let Some(stream) = stream_holder.lock().unwrap().take()
         {
-            stream.finish();
-        } else if let Some(stream) = stream_holder.lock().unwrap().take() {
-            stream.abort();
+            let mut guard = stream_holder.lock().unwrap();
+            if !stop.load(Ordering::Acquire) {
+                if let Some(ref stream) = *guard {
+                    stream.finish();
+                }
+            } else if let Some(stream) = guard.take() {
+                stream.abort();
+            }
         }
         stop.store(true, Ordering::Release);
     }
@@ -1698,6 +1707,121 @@ mod tests {
         );
 
         native.stop();
+        srv_done.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn native_audio_player_stop_after_short_wav_eof_aborts_queued_pcm() {
+        use std::io::BufRead;
+        let mut wav_short = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_short), spec).unwrap();
+            // 200 ms (< NATIVE_AUDIO_PREBUFFER_FRAMES = 12,000), so worker hits EOF before render.
+            for i in 0..9_600 {
+                let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 8_000.0)
+                    as i16;
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_done = Arc::new(AtomicBool::new(false));
+        let srv_done_t = Arc::clone(&srv_done);
+        let srv = thread::spawn(move || {
+            while !srv_done_t.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                if srv_done_t.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut reader = io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_short.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&wav_short);
+            }
+        });
+
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+        let native = Arc::new(NativeAudioPlayer::with_allow_loopback(player.clone(), true));
+        let url = format!("http://{addr}/short.wav");
+
+        native.play_url(&url).expect("short WAV must start");
+        // Wait deterministically until the short-WAV worker exits on EOF before any MixBus render.
+        let eof_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !native
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.stop.load(Ordering::Acquire))
+        {
+            assert!(
+                std::time::Instant::now() < eof_deadline,
+                "timed out waiting for short-WAV worker EOF"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            native.is_active(),
+            "post-EOF stream with queued PCM in MixBus must still report active"
+        );
+        native.stop();
+        assert!(!native.is_active());
+        player.clear_tap();
+        let _ = player.render_frames(12_000, 1);
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "Stop after worker EOF must abort queued mixer PCM with zero rendered frames"
+        );
+
+        // Negative control: without Stop, post-EOF queued PCM renders normally.
+        native.play_url(&url).expect("short WAV must start again");
+        let eof_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !native
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.stop.load(Ordering::Acquire))
+        {
+            assert!(
+                std::time::Instant::now() < eof_deadline,
+                "timed out waiting for short-WAV worker EOF (negative control)"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "negative control: without Stop, post-EOF queued PCM renders"
+        );
+        native.stop();
+
         srv_done.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         let _ = srv.join();

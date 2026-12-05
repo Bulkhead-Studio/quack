@@ -9016,49 +9016,77 @@ mod wave2_bridge_tests {
         let http_addr = listener.local_addr().unwrap();
         let srv_done = Arc::new(AtomicBool::new(false));
         let srv_done_t = Arc::clone(&srv_done);
-        let (hung_release_tx, hung_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (hung_release_tx, hung_release_rx) = std::sync::mpsc::sync_channel::<()>(2);
+        let hung_release_rx = Arc::new(Mutex::new(hung_release_rx));
+        let slow_entered_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>> =
+            Arc::new(Mutex::new(None));
+        let slow_entered_tx_srv = Arc::clone(&slow_entered_tx);
+        let (slow_release_tx, slow_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let slow_release_rx = Arc::new(Mutex::new(slow_release_rx));
         let srv = std::thread::spawn(move || {
             while !srv_done_t.load(Ordering::Acquire) {
-                let Ok((mut s, _)) = listener.accept() else {
+                let Ok((s, _)) = listener.accept() else {
                     break;
                 };
                 if srv_done_t.load(Ordering::Acquire) {
                     break;
                 }
-                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
-                let mut req_line = String::new();
-                let _ = reader.read_line(&mut req_line);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    if line.trim().is_empty() {
-                        break;
+                let wav_tone = wav_tone.clone();
+                let wav_empty = wav_empty.clone();
+                let hung_release_rx = Arc::clone(&hung_release_rx);
+                let slow_entered_tx_srv = Arc::clone(&slow_entered_tx_srv);
+                let slow_release_rx = Arc::clone(&slow_release_rx);
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        line.clear();
                     }
-                    line.clear();
-                }
-                if req_line.contains("/track1.wav") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        wav_tone.len()
-                    );
-                    let _ = s.write_all(hdr.as_bytes());
-                    let _ = s.write_all(&wav_tone);
-                } else if req_line.contains("/empty.wav") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        wav_empty.len()
-                    );
-                    let _ = s.write_all(hdr.as_bytes());
-                    let _ = s.write_all(&wav_empty);
-                } else if req_line.contains("/hung.wav") {
-                    let _ = hung_release_rx.recv_timeout(Duration::from_secs(2));
-                    let _ = s.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                } else {
-                    let _ = s.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
+                    if req_line.contains("/track1.wav") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav_tone.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&wav_tone);
+                    } else if req_line.contains("/empty.wav") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav_empty.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&wav_empty);
+                    } else if req_line.contains("/hung.wav") {
+                        let _ = hung_release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if req_line.contains("/slow_404.wav") {
+                        if let Some(tx) = slow_entered_tx_srv.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = slow_release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2));
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                });
             }
         });
 
@@ -9132,6 +9160,8 @@ mod wave2_bridge_tests {
                     "/empty.wav"
                 } else if track.track_id.contains("hung") {
                     "/hung.wav"
+                } else if track.track_id.contains("slow_404") {
+                    "/slow_404.wav"
                 } else {
                     "/missing.wav"
                 };
@@ -9198,7 +9228,7 @@ mod wave2_bridge_tests {
         let native = Arc::new(NativeAudioPlayer::with_startup_timeout(
             player.clone(),
             true,
-            Duration::from_millis(120),
+            Duration::from_millis(600),
         ));
         // Wire BOTH production hooks identically to production boot (`quack_bridge/mod.rs`).
         music.attach_local_control_hook(native.control_hook());
@@ -9246,6 +9276,60 @@ mod wave2_bridge_tests {
             );
         }
         let _ = hung_release_tx.send(());
+
+        // Overlapping failed replacements `Track 1 -> B(slow_404) -> C(missing)` via production
+        // `music.play` hooks must ALSO preserve Track 1 metadata, active native slot, and PCM.
+        let (slow_ent_tx, slow_ent_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *slow_entered_tx.lock().unwrap() = Some(slow_ent_tx);
+        let ctrl_b = Arc::clone(&controller);
+        let t_b = std::thread::spawn(move || {
+            ctrl_b.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "slow_404" }),
+            )
+        });
+        slow_ent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("B(slow_404) must enter HTTP startup inside NativeAudioPlayer::play_url");
+
+        let ctrl_c = Arc::clone(&controller);
+        let t_c = std::thread::spawn(move || {
+            ctrl_c.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "missing" }),
+            )
+        });
+        let c_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while music.now_playing().title != "Title missing" {
+            assert!(
+                std::time::Instant::now() < c_deadline,
+                "timed out waiting for C(missing) to commit provisional state"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        slow_release_tx.send(()).unwrap();
+        assert!(!t_b.join().unwrap().ok, "B(slow_404) must fail music.play");
+        assert!(!t_c.join().unwrap().ok, "C(missing) must fail music.play");
+
+        assert!(
+            native.is_active(),
+            "A -> B(fail) -> C(fail): Track 1 must remain active"
+        );
+        let np_abc = music.now_playing();
+        assert!(
+            np_abc.playing && !np_abc.paused,
+            "A -> B(fail) -> C(fail): Track 1 metadata playing lost: {np_abc:?}"
+        );
+        assert_eq!(np_abc.title, "Title track1");
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "A -> B(fail) -> C(fail): Track 1 PCM must continue uninterrupted"
+        );
 
         // Subsequent Pause, Play, and Stop controls still govern preserved Track 1.
         let np_pause = controller
@@ -9366,18 +9450,20 @@ mod wave2_bridge_tests {
             core_tx,
         );
 
-        // AirPlay arrives before `project_music` ever sees it (`last_airplay_audio_active == false`).
+        // AirPlay arrives PAUSED (session_gen=1) before `project_music` sees it (`last_airplay_audio_active == false`).
         let mut ap = crate::airplay::NowPlaying::default();
         ap.source = "iPhone Early".into();
         ap.title = "AirPlay Early".into();
-        ap.set_playing(true);
+        ap.session_gen = 1;
+        ap.set_playing(false);
         core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap)));
         let seq = controller.airplay_session_seq.load(Ordering::Acquire);
         assert!(seq > 0);
+        assert_eq!(core.airplay_session_seq, seq);
         assert!(!driver.last_airplay_audio_active);
         let _ = core_rx.try_iter().count();
 
-        // `sounds.play` + `ambient.start` preempt AirPlay BEFORE the first UI tick runs.
+        // `sounds.play` + `ambient.start` preempt paused AirPlay BEFORE the first UI tick runs.
         assert!(
             controller
                 .invoke_sync(
@@ -9388,6 +9474,45 @@ mod wave2_bridge_tests {
                 .ok
         );
         let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+
+        // Same-generation playing resume arrives BEFORE the first UI tick: Core must keep `seq`
+        // unchanged and the bridge cleared-seq fence must reject it without closing sound/ambient.
+        let mut ap_resume = crate::airplay::NowPlaying::default();
+        ap_resume.source = "iPhone Early".into();
+        ap_resume.title = "AirPlay Early".into();
+        ap_resume.session_gen = 1;
+        ap_resume.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap_resume)));
+        assert_eq!(
+            core.airplay_session_seq, seq,
+            "same-generation AirPlay resume must not allocate a fresh airplay_session_seq"
+        );
+        assert!(
+            controller.runtime.ctx.music.is_external_seq_cleared(seq),
+            "sounds.play preemption must mark AirPlay seq {seq} cleared immediately"
+        );
+        assert!(
+            controller
+                .airplay_music
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| !s.playing),
+            "cleared-seq fence must reject same-gen resume update without flipping playing=true before first UI tick"
+        );
+        assert!(
+            controller
+                .runtime
+                .ctx
+                .sounds
+                .active()
+                .is_some_and(|s| s.playing),
+            "same-generation resume after sounds.play preemption must not close Sound Pack"
+        );
+        assert!(
+            controller.runtime.ctx.ambient.state().active,
+            "same-generation resume after sounds.play preemption must not stop ambient"
+        );
 
         driver.project_music(&prepared.screen);
         assert!(
@@ -9415,6 +9540,13 @@ mod wave2_bridge_tests {
                 .iter()
                 .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(s)) if *s == seq)),
             "sounds.play preemption must emit AirPlayStopIfSeq({seq})"
+        );
+        for ev in events {
+            core.handle(ev);
+        }
+        assert!(
+            core.now_playing.is_none(),
+            "delivering AirPlayStopIfSeq({seq}) must clear preempted Core now_playing"
         );
     }
 

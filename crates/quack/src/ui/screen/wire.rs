@@ -332,9 +332,13 @@ impl<S: Screen> Ui<S> {
                 ui.refresh_home();
             }
         });
+        let ui = Rc::downgrade(self);
         let tx = self.core.clone();
         self.screen.on_mirror_stop(move || {
-            let _ = tx.send(CoreEvent::Ui(UiEvent::MirrorStop));
+            let seq = ui.upgrade().map(|u| u.mirror_seq.get()).unwrap_or(0);
+            if seq != 0 {
+                let _ = tx.send(CoreEvent::Ui(UiEvent::MirrorStopIfSeq(seq)));
+            }
         });
         let tx = self.core.clone();
         self.screen.on_mirror_action(move |session, action| {

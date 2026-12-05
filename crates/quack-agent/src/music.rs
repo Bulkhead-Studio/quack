@@ -2824,6 +2824,15 @@ struct PersonalAccountLease {
     last_active_epoch: u64,
 }
 
+#[derive(Clone, Debug)]
+struct InstalledNativeBackup {
+    state: NowPlayingState,
+    clock: PlaybackClock,
+    was_touch_fifo: bool,
+    local_desired_state: u8,
+    installed_local_epoch: u64,
+}
+
 const LOCAL_DESIRED_STOPPED: u8 = 0;
 const LOCAL_DESIRED_PLAYING: u8 = 1;
 const LOCAL_DESIRED_PAUSED: u8 = 2;
@@ -2863,6 +2872,12 @@ pub struct MusicService {
     personal_lease: Mutex<Option<PersonalAccountLease>>,
     now_playing: Mutex<NowPlayingState>,
     external_session: Mutex<ExternalSessionSlot>,
+    /// Last confirmed installed native track metadata (locked strictly under `now_playing`),
+    /// surviving across overlapping failed replacements (`A -> B(fail) -> C(fail)`).
+    installed_native_backup: Mutex<Option<InstalledNativeBackup>>,
+    /// Lock-free mirror of `installed_native_backup.installed_local_epoch` (`0` when empty),
+    /// readable inside `local_hook_mu` without acquiring `now_playing`.
+    installed_native_backup_local_epoch: AtomicU64,
     pending_external_controls: Mutex<Vec<PendingExternalControl>>,
     pending_lyrics_open: Mutex<Option<bool>>,
     clock: Mutex<PlaybackClock>,
@@ -2969,6 +2984,8 @@ impl MusicService {
             personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
             external_session: Mutex::new(ExternalSessionSlot::default()),
+            installed_native_backup: Mutex::new(None),
+            installed_native_backup_local_epoch: AtomicU64::new(0),
             pending_external_controls: Mutex::new(Vec::new()),
             pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
@@ -3027,6 +3044,8 @@ impl MusicService {
             personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
             external_session: Mutex::new(ExternalSessionSlot::default()),
+            installed_native_backup: Mutex::new(None),
+            installed_native_backup_local_epoch: AtomicU64::new(0),
             pending_external_controls: Mutex::new(Vec::new()),
             pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
@@ -3303,6 +3322,40 @@ impl MusicService {
     ///
     /// Rejects stale publications BEFORE calling `sync` when `seq != 0` and either an audio
     /// session has already been cleared at `>= seq` or a newer sequence (`> seq`) has landed.
+    fn clear_installed_native_backup_locked(&self) {
+        *self.installed_native_backup.lock().unwrap() = None;
+        self.installed_native_backup_local_epoch
+            .store(0, Ordering::Release);
+    }
+
+    fn save_installed_native_backup_locked(&self, backup: InstalledNativeBackup) {
+        self.installed_native_backup_local_epoch
+            .store(backup.installed_local_epoch, Ordering::Release);
+        *self.installed_native_backup.lock().unwrap() = Some(backup);
+    }
+
+    fn take_installed_native_backup_if_local_epoch_locked(
+        &self,
+        installed_local_epoch: u64,
+    ) -> Option<InstalledNativeBackup> {
+        let taken = {
+            let mut slot = self.installed_native_backup.lock().unwrap();
+            let matches = installed_local_epoch != 0
+                && slot
+                    .as_ref()
+                    .is_some_and(|b| b.installed_local_epoch == installed_local_epoch);
+            if matches {
+                slot.take()
+            } else {
+                *slot = None;
+                None
+            }
+        };
+        self.installed_native_backup_local_epoch
+            .store(0, Ordering::Release);
+        taken
+    }
+
     pub fn update_external_session_for_seq(
         &self,
         seq: u64,
@@ -3341,8 +3394,10 @@ impl MusicService {
         // so a concurrent `stop_local_if_epoch(stale_epoch)` or in-flight control cannot steal it.
         if new_session {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
+            self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
+            self.clear_installed_native_backup_locked();
             if self.native_session_epoch.swap(0, Ordering::AcqRel) != 0
                 || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_STOPPED
                 || state.playing
@@ -3379,20 +3434,6 @@ impl MusicService {
         true
     }
 
-    /// Clear any older or matching `external_session` shadow before tearing down local playback
-    /// for an incoming external session `seq` without advancing `cleared_seq` past `seq`.
-    pub fn clear_external_session_for_replacement(&self, incoming_seq: u64) {
-        let _np = self.now_playing.lock().unwrap();
-        let mut slot = self.external_session.lock().unwrap();
-        if slot.summary.is_some() && (incoming_seq == 0 || slot.seq <= incoming_seq) {
-            slot.summary = None;
-            slot.seq = 0;
-            drop(slot);
-            drop(_np);
-            self.state_revision.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
     /// True when the stored external session shadow is still playing or paused and matches
     /// `seq` (or for unversioned `seq == 0` callers, when any external session is active).
     pub fn is_external_session_active_for_seq(&self, seq: u64) -> bool {
@@ -3402,6 +3443,29 @@ impl MusicService {
             .as_ref()
             .is_some_and(|s| s.playing || s.paused);
         active && (seq == 0 || slot.seq == seq)
+    }
+
+    pub fn is_external_seq_cleared(&self, seq: u64) -> bool {
+        seq != 0 && seq <= self.external_session.lock().unwrap().cleared_seq
+    }
+
+    /// Run `f()` while holding canonical `now_playing -> external_session` locks ONLY if external
+    /// session `seq` is currently active and uncleared.
+    pub fn with_external_session_locked_if_seq<R>(
+        &self,
+        seq: u64,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _np = self.now_playing.lock().unwrap();
+        let slot = self.external_session.lock().unwrap();
+        let active = slot
+            .summary
+            .as_ref()
+            .is_some_and(|s| s.playing || s.paused);
+        if !active || (seq != 0 && (slot.seq != seq || seq <= slot.cleared_seq)) {
+            return None;
+        }
+        Some(f())
     }
 
     /// Clear external session shadow and caller bridge state only when `(expected_session_epoch,
@@ -3931,6 +3995,7 @@ impl MusicService {
             if self.touch_fifo_session_epoch.load(Ordering::Acquire) == expected_epoch {
                 self.touch_fifo_session_epoch.store(0, Ordering::Release);
             }
+            self.clear_installed_native_backup_locked();
             self.local_desired_state
                 .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
             self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
@@ -4106,13 +4171,7 @@ impl MusicService {
             dispatch.started = false;
             return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        struct PriorNativeRollback {
-            state: NowPlayingState,
-            clock: PlaybackClock,
-            was_touch_fifo: bool,
-            local_desired_state: u8,
-        }
-        let (my_epochs, prior_native, np, superseded_before_commit) = {
+        let (my_epochs, np, superseded_before_commit) = {
             let mut state = self.now_playing.lock().unwrap();
             let effective_started = dispatch.started
                 && self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
@@ -4125,26 +4184,35 @@ impl MusicService {
                 let prev = self.playback_session_epoch.load(Ordering::Acquire);
                 let prev_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
                 let prev_local_desired = self.local_desired_state.load(Ordering::Acquire);
-                let prior_native = if dispatch.mode == "native_audio"
-                    && prev != 0
-                    && prev_local_epoch != 0
-                    && self.native_session_epoch.load(Ordering::Acquire) == prev
-                    && self.local_decoder_active.load(Ordering::Acquire)
-                    && self.local_decoder_installed_epoch.load(Ordering::Acquire)
-                        == prev_local_epoch
-                    && (state.playing || state.paused)
-                    && prev_local_desired != LOCAL_DESIRED_STOPPED
-                {
-                    Some(PriorNativeRollback {
-                        state: state.clone(),
-                        clock: self.clock.lock().unwrap().clone(),
-                        was_touch_fifo: self.touch_fifo_session_epoch.load(Ordering::Acquire)
-                            == prev,
-                        local_desired_state: prev_local_desired,
-                    })
+                if dispatch.mode == "native_audio" {
+                    if prev != 0
+                        && prev_local_epoch != 0
+                        && self.pending_handoff_session_epoch.load(Ordering::Acquire) != prev
+                        && self.native_session_epoch.load(Ordering::Acquire) == prev
+                        && self.local_decoder_active.load(Ordering::Acquire)
+                        && self.local_decoder_installed_epoch.load(Ordering::Acquire)
+                            == prev_local_epoch
+                        && (state.playing || state.paused)
+                        && prev_local_desired != LOCAL_DESIRED_STOPPED
+                    {
+                        self.save_installed_native_backup_locked(InstalledNativeBackup {
+                            state: state.clone(),
+                            clock: self.clock.lock().unwrap().clone(),
+                            was_touch_fifo: self.touch_fifo_session_epoch.load(Ordering::Acquire)
+                                == prev,
+                            local_desired_state: prev_local_desired,
+                            installed_local_epoch: prev_local_epoch,
+                        });
+                    } else if self
+                        .installed_native_backup_local_epoch
+                        .load(Ordering::Acquire)
+                        != self.local_decoder_installed_epoch.load(Ordering::Acquire)
+                    {
+                        self.clear_installed_native_backup_locked();
+                    }
                 } else {
-                    None
-                };
+                    self.clear_installed_native_backup_locked();
+                }
                 self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
                 let my_epoch = prev + 1;
                 self.pending_handoff_session_epoch.store(
@@ -4197,13 +4265,11 @@ impl MusicService {
                 self.notify_epoch_mutation();
                 (
                     Some((my_epoch, my_local_epoch, my_transport_seq)),
-                    prior_native,
                     state.clone(),
                     false,
                 )
             } else {
                 (
-                    None,
                     None,
                     NowPlayingState {
                         active_provider_id: Some(provider.id().to_string()),
@@ -4267,13 +4333,20 @@ impl MusicService {
                                         != my_local_epoch
                                     || self.local_desired_state.load(Ordering::Acquire)
                                         == LOCAL_DESIRED_STOPPED;
-                            if (superseded_in_hook || prior_native.is_none())
+                            let installed_ep =
+                                self.local_decoder_installed_epoch.load(Ordering::Acquire);
+                            let backup_valid = self.local_decoder_active.load(Ordering::Acquire)
+                                && installed_ep != 0
+                                && self
+                                    .installed_native_backup_local_epoch
+                                    .load(Ordering::Acquire)
+                                    == installed_ep;
+                            if (superseded_in_hook || !backup_valid)
                                 && self.local_playback_epoch.load(Ordering::Acquire)
                                     == my_local_epoch
                             {
-                                // Only stop any active decoder when no live prior native track is
-                                // eligible for preservation (or a stop/external takeover
-                                // superseded this replacement mid-startup).
+                                // Only stop any active decoder when no live backup matches the
+                                // installed decoder (or a stop/external takeover superseded us).
                                 self.local_decoder_installed_epoch
                                     .store(my_local_epoch, Ordering::Release);
                                 self.fire_local_stop_hook_once_locked(
@@ -4292,7 +4365,18 @@ impl MusicService {
                                 && self.local_desired_state.load(Ordering::Acquire)
                                     != LOCAL_DESIRED_STOPPED
                             {
-                                if let Some(prior) = prior_native {
+                                let installed_ep =
+                                    self.local_decoder_installed_epoch.load(Ordering::Acquire);
+                                let restored = if self.local_decoder_active.load(Ordering::Acquire)
+                                {
+                                    self.take_installed_native_backup_if_local_epoch_locked(
+                                        installed_ep,
+                                    )
+                                } else {
+                                    self.clear_installed_native_backup_locked();
+                                    None
+                                };
+                                if let Some(prior) = restored {
                                     *state = prior.state;
                                     *self.clock.lock().unwrap() = prior.clock;
                                     self.native_session_epoch.store(my_epoch, Ordering::Release);
@@ -4585,6 +4669,7 @@ impl MusicService {
             if action == MusicTransportAction::Stop {
                 self.native_session_epoch.store(0, Ordering::Release);
                 self.pending_handoff_session_epoch.store(0, Ordering::Release);
+                self.clear_installed_native_backup_locked();
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
                 #[cfg(test)]
                 self.notify_epoch_mutation();
@@ -4823,6 +4908,7 @@ impl MusicService {
         let was_playing = state.playing || state.paused;
         self.native_session_epoch.store(0, Ordering::Release);
         self.touch_fifo_session_epoch.store(0, Ordering::Release);
+        self.clear_installed_native_backup_locked();
         self.local_desired_state
             .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
         if was_playing {
@@ -4909,6 +4995,7 @@ impl MusicService {
         let was_playing = state.playing || state.paused;
         self.native_session_epoch.store(0, Ordering::Release);
         self.touch_fifo_session_epoch.store(0, Ordering::Release);
+        self.clear_installed_native_backup_locked();
         self.local_desired_state
             .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
         if was_playing {
@@ -5030,6 +5117,7 @@ impl MusicService {
         }
         self.pending_handoff_session_epoch.store(0, Ordering::Release);
         self.native_session_epoch.store(0, Ordering::Release);
+        self.clear_installed_native_backup_locked();
         if epoch_advanced || !now_active {
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
         }
@@ -8837,6 +8925,126 @@ mod tests {
         assert!(stop_thread.join().unwrap());
         assert!(b_task.await.unwrap().is_err());
         assert!(!decoder.snapshot().0, "concurrent stop_local must stop Track A");
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_failed_native_replacements_a_b_c_preserve_track_a() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let decoder = Arc::new(FakeNativeDecoder::new());
+        let inner_play = decoder.play_hook();
+        let b_should_succeed = Arc::new(AtomicBool::new(false));
+        let b_entered: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let b_release: Arc<
+            std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        > = Arc::new(std::sync::Mutex::new(None));
+        let b_should_succeed_c = Arc::clone(&b_should_succeed);
+        let b_entered_c = Arc::clone(&b_entered);
+        let b_release_c = Arc::clone(&b_release);
+        svc.attach_local_play_hook(Arc::new(move |url| {
+            if url.contains("track-B") {
+                if let Some(tx) = b_entered_c.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = b_release_c.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                if b_should_succeed_c.load(Ordering::Acquire) {
+                    inner_play(url)
+                } else {
+                    Err("track-B 404".into())
+                }
+            } else if url.contains("track-C") {
+                Err("track-C 404".into())
+            } else {
+                inner_play(url)
+            }
+        }));
+        svc.attach_local_control_hook(decoder.control_hook());
+
+        // Case 1: Track A active -> Track B commits & pauses inside hook -> Track C commits while
+        // B holds `local_hook_mu`, then BOTH B and C fail: Track A stays active & controllable.
+        let (_, disp_a, _) = svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(disp_a.started);
+        let (b_ent_tx, b_ent_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (b_rel_tx, b_rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *b_entered.lock().unwrap() = Some(b_ent_tx);
+        *b_release.lock().unwrap() = Some(b_rel_rx);
+
+        let svc_b = Arc::clone(&svc);
+        let b_task = tokio::spawn(async move { svc_b.play("B", Some("mock_music"), None).await });
+        b_ent_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        let (c_com_tx, c_com_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = c_com_tx.send(());
+        }));
+        let svc_c = Arc::clone(&svc);
+        let c_task = tokio::spawn(async move { svc_c.play("C", Some("mock_music"), None).await });
+        c_com_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        b_rel_tx.send(()).unwrap();
+        assert!(b_task.await.unwrap().is_err());
+        assert!(c_task.await.unwrap().is_err());
+
+        let (active, url, paused, play_calls, _) = decoder.snapshot();
+        assert!(active, "A -> B(fail) -> C(fail) must preserve Track A decoder");
+        assert_eq!(url.as_deref(), Some("http://192.0.2.20/track-A.ogg"));
+        assert!(!paused);
+        assert_eq!(play_calls, 1);
+        let np = svc.now_playing();
+        assert!(np.playing && !np.paused);
+        assert_eq!(np.title, "Title A");
+
+        let np_pause = svc.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert!(np_pause.paused && decoder.snapshot().2);
+        let np_play = svc.control(MusicTransportAction::Play, None).await.unwrap();
+        assert!(np_play.playing && !decoder.snapshot().2);
+
+        // Case 2: If B actually succeeds while C is queued and then C fails, stale backup for A
+        // must NOT overwrite/preserve orphaned B without stopping B.
+        b_should_succeed.store(true, Ordering::Release);
+        let (b2_ent_tx, b2_ent_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (b2_rel_tx, b2_rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *b_entered.lock().unwrap() = Some(b2_ent_tx);
+        *b_release.lock().unwrap() = Some(b2_rel_rx);
+
+        let svc_b2 = Arc::clone(&svc);
+        let b2_task = tokio::spawn(async move { svc_b2.play("B", Some("mock_music"), None).await });
+        b2_ent_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        let (c2_com_tx, c2_com_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = c2_com_tx.send(());
+        }));
+        let svc_c2 = Arc::clone(&svc);
+        let c2_task = tokio::spawn(async move { svc_c2.play("C", Some("mock_music"), None).await });
+        c2_com_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        b2_rel_tx.send(()).unwrap();
+        assert!(b2_task.await.unwrap().is_ok());
+        assert!(c2_task.await.unwrap().is_err());
+        assert!(!decoder.snapshot().0, "orphaned Track B must be stopped when Track C fails");
         assert!(!svc.now_playing().playing && !svc.now_playing().paused);
     }
 }

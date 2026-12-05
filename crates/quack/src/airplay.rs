@@ -416,8 +416,10 @@ struct State {
     /// When the stream opened, until its queue was logged (latency check).
     opened: Option<Instant>,
     now: NowPlaying,
-    /// Monotonic generation incremented on every new audio/mirror session or sender change.
+    /// Monotonic generation incremented on every new audio session or sender change.
     session_gen: u64,
+    /// Monotonic generation incremented exclusively on screen-mirror start (`Event::Mirror(true)`).
+    mirror_gen: u64,
     /// A sender is connected (from its first sign of life to the end of the session).
     session: bool,
     /// The sender mirrors its screen.
@@ -447,8 +449,8 @@ struct Inner {
     #[cfg(test)]
     before_dacp_send_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
-    dacp_test_sender:
-        Mutex<Option<Arc<dyn Fn(SocketAddr, &str, &str) -> Result<u16, String> + Send + Sync>>>,
+    dacp_test_addr_map:
+        Mutex<Option<Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>>,
 }
 
 /// Handle kept by the core: duck, Stop, shutdown. Cheap to clone.
@@ -484,6 +486,7 @@ impl Music {
                 opened: None,
                 now: NowPlaying::default(),
                 session_gen: 0,
+                mirror_gen: 0,
                 session: false,
                 mirroring: false,
                 video_transport: None,
@@ -501,7 +504,7 @@ impl Music {
             #[cfg(test)]
             before_dacp_send_hook: Mutex::new(None),
             #[cfg(test)]
-            dacp_test_sender: Mutex::new(None),
+            dacp_test_addr_map: Mutex::new(None),
         }));
         {
             let m = m.clone();
@@ -549,6 +552,7 @@ impl Music {
                 opened: None,
                 now: NowPlaying::default(),
                 session_gen: 0,
+                mirror_gen: 0,
                 session: false,
                 mirroring: false,
                 video_transport: None,
@@ -566,7 +570,7 @@ impl Music {
             #[cfg(test)]
             before_dacp_send_hook: Mutex::new(None),
             #[cfg(test)]
-            dacp_test_sender: Mutex::new(None),
+            dacp_test_addr_map: Mutex::new(None),
         }));
         Ok((m, transport_key))
     }
@@ -636,11 +640,11 @@ impl Music {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_dacp_test_sender(
+    pub(crate) fn set_dacp_test_addr_map(
         &self,
-        sender: Arc<dyn Fn(SocketAddr, &str, &str) -> Result<u16, String> + Send + Sync>,
+        mapper: Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>,
     ) {
-        *lock(&self.0.dacp_test_sender) = Some(sender);
+        *lock(&self.0.dacp_test_addr_map) = Some(mapper);
     }
 
     #[cfg(test)]
@@ -829,41 +833,7 @@ impl Music {
         let _ = self.drop_session_for_gen(0);
     }
 
-    /// Versioned `drop_session` fenced to `expected_gen` (`0` = unconditional).
-    /// Returns `true` if the target session was dropped (or was already inactive), or `false` if a
-    /// newer session generation is active.
-    pub fn drop_session_for_gen(&self, expected_gen: u64) -> bool {
-        {
-            let mut st = lock(&self.0.state);
-            if expected_gen != 0 {
-                if (st.session || st.mirroring) && st.session_gen != expected_gen {
-                    return false;
-                }
-                if !st.session && !st.mirroring {
-                    return true;
-                }
-            }
-            st.session_gen = st.session_gen.wrapping_add(1).max(1);
-            if st.mirroring {
-                st.mirroring = false;
-                st.pending_video_seek = None;
-                if st.video_transport.take().is_some() {
-                    (self.0.events)(MusicEvent::MirrorTransport(None));
-                }
-                log::info!(event = "airplay_mirror", on = false; "AirPlay: screen mirroring off");
-                (self.0.events)(MusicEvent::Mirror(None, 0));
-            }
-            if let Some(s) = st.stream.take() {
-                s.abort();
-                st.now.audio_latency_ms = 0;
-                log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
-            }
-            st.dacp = None;
-            if std::mem::take(&mut st.session) {
-                st.now = NowPlaying::default();
-                (self.0.events)(MusicEvent::Gone);
-            }
-        }
+    fn send_uxplay_drop(&self) {
         log::info!(event = "airplay_session", state = "dropped"; "AirPlay: session closed from the device");
         let key = lock(&self.0.transport_key).clone();
         let sent = key.and_then(|key| {
@@ -895,6 +865,72 @@ impl Music {
             self.0.quick.store(true, Ordering::Relaxed);
             self.kill_child();
         }
+    }
+
+    fn clear_active_connection_locked(&self, st: &mut State) {
+        st.session_gen = st.session_gen.wrapping_add(1).max(1);
+        st.mirror_gen = st.mirror_gen.wrapping_add(1).max(1);
+        if st.mirroring {
+            st.mirroring = false;
+            st.pending_video_seek = None;
+            if st.video_transport.take().is_some() {
+                (self.0.events)(MusicEvent::MirrorTransport(None));
+            }
+            log::info!(event = "airplay_mirror", on = false; "AirPlay: screen mirroring off");
+            (self.0.events)(MusicEvent::Mirror(None, 0));
+        }
+        if let Some(s) = st.stream.take() {
+            s.abort();
+            st.now.audio_latency_ms = 0;
+            log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
+        }
+        st.dacp = None;
+        if std::mem::take(&mut st.session) {
+            st.now = NowPlaying::default();
+            (self.0.events)(MusicEvent::Gone);
+        }
+    }
+
+    /// Versioned `drop_session` fenced to `expected_gen` (`0` = unconditional).
+    /// Returns `true` if the target session was dropped (or was already inactive), or `false` if a
+    /// newer audio session generation or an active mirror session owns the receiver.
+    pub fn drop_session_for_gen(&self, expected_gen: u64) -> bool {
+        {
+            let mut st = lock(&self.0.state);
+            if expected_gen != 0 {
+                if !st.session && st.mirroring {
+                    return false;
+                }
+                if (st.session || st.mirroring) && st.session_gen != expected_gen {
+                    return false;
+                }
+                if !st.session && !st.mirroring {
+                    return true;
+                }
+            }
+            self.clear_active_connection_locked(&mut st);
+        }
+        self.send_uxplay_drop();
+        true
+    }
+
+    /// Versioned mirror stop fenced to `expected_mirror_gen` (`0` = unconditional).
+    /// Returns `true` if the matching mirror session was dropped (or no mirror is active), or
+    /// `false` if a newer `mirror_gen` is currently mirroring.
+    pub fn drop_mirror_for_gen(&self, expected_mirror_gen: u64) -> bool {
+        {
+            let mut st = lock(&self.0.state);
+            if expected_mirror_gen != 0 {
+                if st.mirroring && st.mirror_gen != expected_mirror_gen {
+                    return false;
+                }
+                if !st.mirroring {
+                    return true;
+                }
+            }
+            self.clear_active_connection_locked(&mut st);
+        }
+        self.send_uxplay_drop();
         true
     }
 
@@ -932,6 +968,36 @@ impl Music {
                 a
             }
         };
+        let validated = validate_dacp_addr(addr)?;
+        #[cfg(test)]
+        let connect_addr = {
+            let map = lock(&self.0.dacp_test_addr_map).clone();
+            map.map_or(validated, |f| f(validated))
+        };
+        #[cfg(not(test))]
+        let connect_addr = validated;
+
+        let mut s = match TcpStream::connect_timeout(&connect_addr, DACP_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut st = lock(&self.0.state);
+                if st.session_gen == target_gen
+                    && let Some(d) = st
+                        .dacp
+                        .as_mut()
+                        .filter(|d| d.id == dacp.id && d.active_remote == dacp.active_remote)
+                {
+                    d.addr = None;
+                }
+                if !st.session || st.session_gen != target_gen {
+                    return Ok(false);
+                }
+                return Err(format!("{validated}: {e}"));
+            }
+        };
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(DACP_TIMEOUT));
+        let _ = s.set_write_timeout(Some(DACP_TIMEOUT));
         #[cfg(test)]
         {
             let hook = lock(&self.0.before_dacp_send_hook).take();
@@ -939,7 +1005,10 @@ impl Music {
                 cb();
             }
         }
-        {
+        let req = dacp_request(validated, cmd.command(), &dacp.active_remote);
+        // Perform the final generation + sender check and transmit the HTTP request atomically
+        // under `self.0.state` so no replacement sender can land between validation and write.
+        let write_res = {
             let st = lock(&self.0.state);
             if !st.session
                 || st.session_gen != target_gen
@@ -950,18 +1019,32 @@ impl Music {
             {
                 return Ok(false);
             }
-        }
-        #[cfg(test)]
-        let test_sender = lock(&self.0.dacp_test_sender).clone();
-        #[cfg(test)]
-        let status = if let Some(sender) = test_sender {
-            let validated = validate_dacp_addr(addr)?;
-            sender(validated, cmd.command(), &dacp.active_remote)
-        } else {
-            dacp_get(addr, cmd.command(), &dacp.active_remote)
+            let _ = s.set_nonblocking(true);
+            let res = s.write(req.as_bytes()).and_then(|n| {
+                if n == req.len() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "partial nonblocking DACP request write",
+                    ))
+                }
+            });
+            let _ = s.set_nonblocking(false);
+            res
         };
-        #[cfg(not(test))]
-        let status = dacp_get(addr, cmd.command(), &dacp.active_remote);
+        let status: Result<u16, String> = match write_res {
+            Ok(()) => {
+                let mut head = [0u8; 64];
+                s.read(&mut head)
+                    .map_err(|e| format!("{validated}: {e}"))
+                    .and_then(|n| {
+                        http_status(&head[..n])
+                            .ok_or_else(|| format!("{validated}: not an HTTP answer"))
+                    })
+            }
+            Err(e) => Err(format!("{validated}: {e}")),
+        };
         if status.is_err() {
             // The sender may have moved to another port: resolve again next time.
             let mut st = lock(&self.0.state);
@@ -1234,7 +1317,8 @@ impl Music {
         }
         st.mirroring = on;
         let mirror_gen = if on {
-            Self::advance_session_gen_locked(&mut st)
+            st.mirror_gen = st.mirror_gen.wrapping_add(1).max(1);
+            st.mirror_gen
         } else {
             st.pending_video_seek = None;
             0
@@ -1866,6 +1950,7 @@ pub fn parse_resolved(json: &str) -> Option<SocketAddr> {
 }
 
 /// One DACP command; the HTTP status.
+#[cfg(test)]
 fn dacp_get(addr: SocketAddr, cmd: &str, active_remote: &str) -> Result<u16, String> {
     let addr = validate_dacp_addr(addr)?;
     let mut s =
