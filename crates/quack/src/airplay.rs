@@ -254,8 +254,9 @@ pub enum MusicEvent {
     Now(NowPlaying),
     /// The session ended: nothing to show any more.
     Gone,
-    /// The sender did not take a remote command (no DACP, session gone), tagged with `session_gen`.
-    RemoteFailed(Remote, u64),
+    /// The sender did not take a remote command (no DACP, session gone), tagged with
+    /// `(session_gen, uxplay_epoch)`.
+    RemoteFailed(Remote, u64, u64),
     /// Screen mirroring: the sender's name, the frames' socket (`None` = over), and `session_gen`.
     Mirror(Option<(String, PathBuf)>, u64),
     /// The mirrored picture's aspect ratio (the frames may be padded to whole macroblocks).
@@ -935,10 +936,55 @@ impl Music {
                         }
                     }
                     if still_current {
-                        (m.0.events)(MusicEvent::RemoteFailed(cmd, target_gen));
+                        (m.0.events)(MusicEvent::RemoteFailed(cmd, target_gen, target_epoch));
                     }
                 }
             });
+    }
+
+    /// Applies the local mute fallback for a failed DACP command only while `expected_gen`
+    /// and `expected_epoch` remain current under `self.0.state`. Returns the new muted state.
+    pub fn apply_remote_failed_mute(
+        &self,
+        cmd: Remote,
+        expected_gen: u64,
+        expected_epoch: u64,
+    ) -> Option<bool> {
+        let mut st = lock(&self.0.state);
+        if !st.session
+            || (expected_gen != 0 && st.session_gen != expected_gen)
+            || st.session_uxplay_epoch != expected_epoch
+            || (st.latest_uxplay_epoch != 0 && st.latest_uxplay_epoch != expected_epoch)
+        {
+            return None;
+        }
+        let target_muted = match cmd {
+            Remote::PlayPause => !st.muted,
+            Remote::Pause => {
+                if st.muted {
+                    return None;
+                }
+                true
+            }
+            Remote::Play => {
+                if !st.muted {
+                    return None;
+                }
+                false
+            }
+            _ => return None,
+        };
+        if target_muted {
+            if let Some(s) = st.stream.take() {
+                s.abort();
+            }
+            st.muted = true;
+            log::info!(event = "airplay_stop"; "AirPlay: muted until the sender plays again");
+        } else {
+            st.muted = false;
+            log::info!(event = "airplay_stop", muted = false; "AirPlay: back on");
+        }
+        Some(target_muted)
     }
 
     /// A sender is connected (music or a mirrored screen).
@@ -1385,11 +1431,16 @@ impl Music {
                             }
                         });
                     }
-                    let reader = self
-                        .start_pcm_reader(pcm)
-                        .inspect_err(|e| log::warn!(event = "airplay_error"; "AirPlay: pcm reader thread: {e}"))
-                        .ok();
-                    if let Some(out) = out {
+                    let reader = match self.start_pcm_reader(pcm) {
+                        Ok(handle) => Some(handle),
+                        Err(e) => {
+                            log::warn!(event = "airplay_error"; "AirPlay: pcm reader thread: {e}");
+                            None
+                        }
+                    };
+                    if reader.is_some()
+                        && let Some(out) = out
+                    {
                         for line in BufReader::new(out).lines().map_while(Result::ok) {
                             self.on_line(&line, &transport_key);
                         }
@@ -1581,6 +1632,7 @@ impl Music {
         }
     }
 
+    #[cfg(test)]
     fn read_pcm_fd(&self, fd: OwnedFd) {
         self.read_pcm_fd_with_ready(fd, None);
     }
@@ -1591,8 +1643,15 @@ impl Music {
         let handle = std::thread::Builder::new()
             .name("airplay-pcm".into())
             .spawn(move || m.read_pcm_fd_with_ready(fd, Some(ready_tx)))?;
-        let _ = ready_rx.recv();
-        Ok(handle)
+        match ready_rx.recv() {
+            Ok(()) => Ok(handle),
+            Err(_) => {
+                let _ = handle.join();
+                Err(std::io::Error::other(
+                    "airplay PCM reader failed to register nonblocking fd",
+                ))
+            }
+        }
     }
 
     fn read_pcm_fd_with_ready(
@@ -4192,6 +4251,8 @@ mod tests {
         let listener_addr = listener.local_addr().unwrap();
         let first_req_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let first_req_c = Arc::clone(&first_req_bytes);
+        let (req2_received_tx, req2_received_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (send_err_tx, send_err_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut s1, _)) = listener.accept() {
                 let _ = s1.set_read_timeout(Some(Duration::from_millis(200)));
@@ -4205,7 +4266,10 @@ mod tests {
                 let _ = s2.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut buf = [0u8; 512];
                 let _ = s2.read(&mut buf);
-                // Return invalid HTTP response so second `send_remote_for_gen` fails cleanly.
+                let _ = req2_received_tx.send(());
+                let _ = send_err_rx.recv();
+                // Return invalid HTTP response AFTER epoch advances so `send_remote_for_gen`
+                // finishes Lock 4, enters `if res.is_err()`, and exercises rollback gating.
                 let _ = s2.write_all(b"GARBAGE\r\n\r\n");
             }
         });
@@ -4237,23 +4301,18 @@ mod tests {
         assert_eq!(music.send_remote_for_gen(surviving_gen, Remote::Pause), Ok(true));
         assert!(!first_req_bytes.lock().unwrap().is_empty());
 
-        // Start `remote_for_gen` with optimistic pause flip, then advance epoch BEFORE failure completes.
+        // Start `remote_for_gen` with optimistic pause flip: let request 2 pass Lock 4 and write
+        // to the socket, then advance epoch BEFORE server sends malformed response (`res.is_err()`).
         let done_rx = music.subscribe_dacp_worker_done_for_test();
-        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        music.set_before_dacp_send_hook(move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-        });
         {
             let mut st = lock(&music.0.state);
             st.now.set_playing(true);
         }
         events.lock().unwrap().clear();
         music.remote_for_gen(surviving_gen, Remote::Pause);
-        entered_rx
+        req2_received_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("remote_for_gen worker must reach before_dacp_send_hook");
+            .expect("second remote_for_gen request must pass Lock 4 and reach server");
         assert!(!lock(&music.0.state).now.playing);
 
         // Epoch 3 arrives (`@hc session` before `@hc client`): `remote()` (`expected_gen == 0`) must
@@ -4263,7 +4322,7 @@ mod tests {
         music.remote(Remote::Play);
         assert!(!lock(&music.0.state).now.playing);
 
-        release_tx.send(()).unwrap();
+        send_err_tx.send(()).unwrap();
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(surviving_gen));
         assert!(
             !lock(&music.0.state).now.playing,
@@ -4274,9 +4333,25 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|ev| matches!(ev, MusicEvent::RemoteFailed(_, _))),
+                .any(|ev| matches!(ev, MusicEvent::RemoteFailed(_, _, _))),
             "stale DACP error after epoch advance must not emit RemoteFailed"
         );
+        assert_eq!(
+            music.apply_remote_failed_mute(Remote::Pause, surviving_gen, 2),
+            None,
+            "core mute fallback must refuse stale epoch when latest_uxplay_epoch moved on"
+        );
+        assert!(!music.muted());
+
+        // Current epoch applies `apply_remote_failed_mute` cleanly.
+        music.qa_push_line(&format!("@hc session {transport_key} 4"), &transport_key);
+        music.qa_push_line("@hc client Phone 4", &transport_key);
+        let gen4 = music.session_gen();
+        assert_eq!(
+            music.apply_remote_failed_mute(Remote::Pause, gen4, 4),
+            Some(true)
+        );
+        assert!(music.muted());
 
         server_thread.join().unwrap();
     }
@@ -4296,14 +4371,19 @@ mod tests {
             })
             .unwrap();
 
+        let wait_playing = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if music.playing() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("music did not enter playing state before deadline");
+        };
+
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
-        assert_ne!(flags, -1);
-        assert_eq!(
-            unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) },
-            0
-        );
         let rd_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let mut wr_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
 
@@ -4311,9 +4391,17 @@ mod tests {
         let pcm_thread = music
             .start_pcm_reader(rd_fd)
             .expect("start_pcm_reader must register O_NONBLOCK fd cleanly");
+        let registered_fd = music.0.pcm_pipe_fd.load(Ordering::Acquire);
         assert!(
-            music.0.pcm_pipe_fd.load(Ordering::Acquire) >= 0,
+            registered_fd >= 0,
             "pcm_pipe_fd must be published before supervise begins reading stdout"
+        );
+        let flags = unsafe { libc::fcntl(registered_fd, libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "start_pcm_reader must configure O_NONBLOCK itself"
         );
 
         music.qa_push_line(&format!("@hc session {transport_key} 1"), &transport_key);
@@ -4324,8 +4412,7 @@ mod tests {
         });
         wr_file.write_all(&[1u8; 64]).unwrap();
         c1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(music.playing());
+        wait_playing();
 
         let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (rel_tx, rel_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -4346,7 +4433,7 @@ mod tests {
         assert!(!lock(&music.0.state).drop_fence_active);
 
         rel_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(20));
         assert!(!music.playing());
 
         let (c2_tx, c2_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -4355,8 +4442,7 @@ mod tests {
         });
         wr_file.write_all(&[10u8; 64]).unwrap();
         c2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(music.playing());
+        wait_playing();
 
         drop(wr_file);
         pcm_thread.join().unwrap();

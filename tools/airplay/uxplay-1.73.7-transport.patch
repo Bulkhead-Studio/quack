@@ -765,11 +765,12 @@ index 30c0864..cd1d306 100644
 +    }
      return (unsigned int) gst_bus_add_watch(renderer_type[id]->bus,(GstBusFunc)
 diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
-index 8823cdf..5502982 100644
+index 8823cdf..031c37f 100644
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
-@@ -55,2 +55,15 @@ static gboolean hls_seek_enabled = FALSE;
+@@ -55,2 +55,16 @@ static gboolean hls_seek_enabled = FALSE;
  static gboolean hls_playing = FALSE;
++static gboolean hls_stopped = FALSE;
 +static gboolean hls_started_once = FALSE;
 +static gboolean hls_buffering_paused = FALSE;
 +/* Distinguish an explicit pause from GStreamer pausing during a buffer refill. */
@@ -784,7 +785,7 @@ index 8823cdf..5502982 100644
 +static gboolean hls_seek_timer_active = FALSE;
 +static void (*hls_seek_flush_cb)(void) = NULL;
  static gboolean hls_buffer_empty = FALSE;
-@@ -98,2 +111,41 @@ struct video_renderer_s {
+@@ -98,2 +112,41 @@ struct video_renderer_s {
  static video_renderer_t *renderer = NULL;
 +
 +void video_renderer_set_hls_flush_cb(void (*cb)(void)) {
@@ -808,7 +809,7 @@ index 8823cdf..5502982 100644
 +    gboolean sought = FALSE;
 +    g_rec_mutex_lock(&video_renderer_mutex);
 +    g_mutex_lock(&hls_seek_mutex);
-+    if (gen == hls_seek_gen && renderer && hls_video && hls_pending_target >= 0.0) {
++    if (gen == hls_seek_gen && renderer && hls_video && !hls_stopped && hls_pending_target >= 0.0) {
 +        double target = hls_pending_target;
 +        GstSeekFlags flags = hls_pending_flags;
 +        flush_cb = hls_seek_flush_cb;
@@ -826,18 +827,19 @@ index 8823cdf..5502982 100644
 +    return G_SOURCE_REMOVE;
 +}
  static video_renderer_t *renderer_type[NCODECS] = {0};
-@@ -335,2 +387,3 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -335,2 +388,3 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
      bool rtp = (bool) strlen(rtp_pipeline);
 +    g_rec_mutex_lock(&video_renderer_mutex);
      hls_video = (uri != NULL);
-@@ -343,2 +396,6 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -343,2 +397,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
      hls_playing = FALSE;
++    hls_stopped = FALSE;
 +    hls_started_once = FALSE;
 +    hls_buffering_paused = FALSE;
 +    g_atomic_int_set(&hls_pause_requested, FALSE);
 +    hls_clear_pending_seek();
      hls_seek_start = -1;
-@@ -424,5 +481,8 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -424,5 +483,8 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
              g_object_get(renderer_type[i]->pipeline, "flags", &flags, NULL);
 -            flags |= GST_PLAY_FLAG_DOWNLOAD;
 -            flags |= GST_PLAY_FLAG_BUFFERING;    // set by default in playbin3, but not in playbin2; is it needed?
@@ -848,16 +850,16 @@ index 8823cdf..5502982 100644
 +            /* Cap HLS adaptive stream bitrate (~3 Mbps) so 1280x800 displays select ~720p30 instead of 1440p60. */
 +            g_object_set(renderer_type[i]->pipeline, "connection-speed", (guint64)3000, NULL);
              //g_object_set (G_OBJECT (renderer_type[i]->pipeline), "uri", uri, NULL);
-@@ -580,2 +640,3 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -580,2 +642,3 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
      }
 +    g_rec_mutex_unlock(&video_renderer_mutex);
  }
-@@ -583,7 +644,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+@@ -583,7 +646,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
  void video_renderer_pause() {
 -    if (!renderer) {
 -        return;
 +    g_rec_mutex_lock(&video_renderer_mutex);
-+    if (renderer) {
++    if (renderer && !(hls_video && hls_stopped)) {
 +        if (hls_video) g_atomic_int_set(&hls_pause_requested, TRUE);
 +        GstStateChangeReturn ret = gst_element_set_state(renderer->pipeline, GST_STATE_PAUSED);
 +        logger_log(logger, LOGGER_DEBUG, "video renderer pause: %s", gst_element_state_change_return_get_name(ret));
@@ -866,7 +868,7 @@ index 8823cdf..5502982 100644
 -    logger_log(logger, LOGGER_DEBUG, "video renderer pause: %s", gst_element_state_change_return_get_name(ret));
 +    g_rec_mutex_unlock(&video_renderer_mutex);
  }
-@@ -591,17 +654,25 @@ void video_renderer_pause() {
+@@ -591,17 +656,25 @@ void video_renderer_pause() {
  void video_renderer_resume() {
 -    if (!renderer) {
 -        return;
@@ -880,7 +882,7 @@ index 8823cdf..5502982 100644
 -    if (renderer->appsrc) {
 -        gst_video_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
 +    g_rec_mutex_lock(&video_renderer_mutex);
-+    if (renderer) {
++    if (renderer && !(hls_video && hls_stopped)) {
 +        if (hls_video) g_atomic_int_set(&hls_pause_requested, FALSE);
 +        gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
 +        GstState state;
@@ -903,7 +905,7 @@ index 8823cdf..5502982 100644
 +}
 +static void video_renderer_start_locked() {
      GstState state;
-@@ -609,7 +680,9 @@ void video_renderer_start() {
+@@ -609,7 +682,9 @@ void video_renderer_start() {
      if (hls_video) {
 +        hls_clear_pending_seek();
 +        if (!renderer) {
@@ -916,7 +918,7 @@ index 8823cdf..5502982 100644
 -	logger_log(logger, LOGGER_DEBUG, "video renderer_start: state %s", state_name);
 +        logger_log(logger, LOGGER_DEBUG, "video renderer_start: HLS preroll started asynchronously");
          return;
-@@ -632,4 +705,11 @@ void video_renderer_start() {
+@@ -632,4 +707,11 @@ void video_renderer_start() {
  *  if use_x11 is true, called every 100 ms after playbin state is READY until the x11 window is found*/
 +static bool waiting_for_x11_window_locked();
  bool waiting_for_x11_window() {
@@ -929,7 +931,7 @@ index 8823cdf..5502982 100644
 +static bool waiting_for_x11_window_locked() {
 +    if (!hls_video || !renderer) {
          return false;
-@@ -651,3 +731,10 @@ bool waiting_for_x11_window() {
+@@ -651,3 +733,10 @@ bool waiting_for_x11_window() {
  /* use this to cycle the jpeg renderer to remove expired coverart when no new coverart has replaced it */
 +static int video_renderer_cycle_locked();
  int video_renderer_cycle() {
@@ -940,12 +942,12 @@ index 8823cdf..5502982 100644
 +}
 +static int video_renderer_cycle_locked() {
      if (!renderer || !strstr(renderer->codec, jpeg)) {
-@@ -671,3 +758,3 @@ int video_renderer_cycle() {
+@@ -671,3 +760,3 @@ int video_renderer_cycle() {
          while (state != target_state) {
 -            ret = gst_element_get_state(renderer->pipeline, &state, &pending_state, 1000 * GST_MSECOND);
 +            ret = gst_element_get_state(renderer->pipeline, &state, &pending_state, 100 * GST_MSECOND);
              if (ret == GST_STATE_CHANGE_SUCCESS) {
-@@ -686,2 +773,9 @@ int video_renderer_cycle() {
+@@ -686,2 +775,9 @@ int video_renderer_cycle() {
                             gst_element_state_get_name(target_state));
 +                if (target_state == GST_STATE_PLAYING) {
 +                    break;
@@ -955,7 +957,7 @@ index 8823cdf..5502982 100644
 +                    return -1;
 +                }
              }
-@@ -692,3 +786,9 @@ int video_renderer_cycle() {
+@@ -692,3 +788,9 @@ int video_renderer_cycle() {
 
 +static void video_renderer_display_jpeg_locked(const void *data, int *data_len);
  void video_renderer_display_jpeg(const void *data, int *data_len) {
@@ -965,7 +967,7 @@ index 8823cdf..5502982 100644
 +}
 +static void video_renderer_display_jpeg_locked(const void *data, int *data_len) {
      GstBuffer *buffer = NULL;
-@@ -705,3 +805,6 @@ void video_renderer_display_jpeg(const void *data, int *data_len) {
+@@ -705,3 +807,6 @@ void video_renderer_display_jpeg(const void *data, int *data_len) {
 
 -uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *nal_count, uint64_t *ntp_time) {
 +static uint64_t video_renderer_render_buffer_locked(unsigned char* data, int *data_len, int *nal_count, uint64_t *ntp_time) {
@@ -973,7 +975,7 @@ index 8823cdf..5502982 100644
 +        return 0;
 +    }
      GstBuffer *buffer = NULL;
-@@ -760,2 +863,9 @@ uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *n
+@@ -760,2 +865,9 @@ uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *n
 
 +uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *nal_count, uint64_t *ntp_time) {
 +    g_rec_mutex_lock(&video_renderer_mutex);
@@ -983,11 +985,15 @@ index 8823cdf..5502982 100644
 +}
 +
  void video_renderer_flush() {
-@@ -764,2 +874,3 @@ void video_renderer_flush() {
+@@ -764,5 +876,6 @@ void video_renderer_flush() {
  void video_renderer_hls_ready() {
 +    g_rec_mutex_lock(&video_renderer_mutex);
      GstState state;
-@@ -774,2 +885,28 @@ void video_renderer_hls_ready() {
+     GstStateChangeReturn ret;
+-    if (renderer && hls_video) {
++    if (renderer && hls_video && !hls_stopped) {
+         logger_log(logger, LOGGER_DEBUG,"video_renderer_hls_ready");
+@@ -774,2 +887,37 @@ void video_renderer_hls_ready() {
      }
 +    g_rec_mutex_unlock(&video_renderer_mutex);
 +}
@@ -996,6 +1002,7 @@ index 8823cdf..5502982 100644
 +    g_rec_mutex_lock(&video_renderer_mutex);
 +    hls_clear_pending_seek();
 +    hls_requested_start_position = 0;
++    hls_stopped = TRUE;
 +    if (hls_video) {
 +        for (int i = 0; i < n_renderers; i++) {
 +            if (renderer_type[i] && renderer_type[i]->pipeline) {
@@ -1010,24 +1017,32 @@ index 8823cdf..5502982 100644
 +
 +void video_renderer_set_hls_start(float position) {
 +    g_rec_mutex_lock(&video_renderer_mutex);
-+    int pos_in_micros = (int) (position * SECOND_IN_MICROSECS);
-+    hls_requested_start_position = (gint64) (pos_in_micros * GST_USECOND);
-+    logger_log(logger, LOGGER_DEBUG, "register HLS video start position %f %lld", position,
++    if (position > 0.0f && position == position) {
++        double ns = (double) position * (double) GST_SECOND;
++        if (ns >= (double) G_MAXINT64) {
++            hls_requested_start_position = G_MAXINT64;
++        } else {
++            hls_requested_start_position = (gint64) ns;
++        }
++    } else {
++        hls_requested_start_position = 0;
++    }
++    logger_log(logger, LOGGER_DEBUG, "register HLS video start position %f %" G_GINT64_FORMAT, position,
 +               hls_requested_start_position);
 +    g_rec_mutex_unlock(&video_renderer_mutex);
  }
-@@ -777,2 +914,4 @@ void video_renderer_hls_ready() {
+@@ -777,2 +925,4 @@ void video_renderer_hls_ready() {
  void video_renderer_stop() {
 +    g_rec_mutex_lock(&video_renderer_mutex);
 +    hls_clear_pending_seek();
      if (renderer) {
-@@ -784,3 +923,4 @@ void video_renderer_stop() {
+@@ -784,3 +934,4 @@ void video_renderer_stop() {
          //gst_element_set_state (renderer->playbin, GST_STATE_NULL);
 -     }
 +    }
 +    g_rec_mutex_unlock(&video_renderer_mutex);
  }
-@@ -793,3 +933,9 @@ void video_renderer_set_device_model(const char *model, const char *name) {
+@@ -793,3 +944,9 @@ void video_renderer_set_device_model(const char *model, const char *name) {
 
 +static void video_renderer_set_track_metadata_locked(const char *title, const char *artist, const char *album);
  void video_renderer_set_track_metadata(const char *title, const char *artist, const char *album) {
@@ -1037,11 +1052,12 @@ index 8823cdf..5502982 100644
 +}
 +static void video_renderer_set_track_metadata_locked(const char *title, const char *artist, const char *album) {
      // Track metadata display superimposed on coverart is now supported in GStreamer renderer
-@@ -859,7 +1005,15 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
+@@ -859,7 +1016,16 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
  void video_renderer_destroy() {
 +    g_rec_mutex_lock(&video_renderer_mutex);
 +    hls_clear_pending_seek();
 +    hls_requested_start_position = 0;
++    hls_stopped = TRUE;
      for (int i = 0; i < n_renderers; i++) {
          if (renderer_type[i]) {
 -            video_renderer_destroy_instance(renderer_type[i]);
@@ -1054,7 +1070,7 @@ index 8823cdf..5502982 100644
 +    n_renderers = 0;
 +    g_rec_mutex_unlock(&video_renderer_mutex);
  }
-@@ -908,3 +1062,10 @@ static void hls_video_seek_to_start_position(GstElement *pipeline) {
+@@ -908,3 +1074,10 @@ static void hls_video_seek_to_start_position(GstElement *pipeline) {
 
 +static gboolean gstreamer_video_pipeline_bus_callback_locked(GstBus *bus, GstMessage *message, void *loop);
  static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *message, void *loop) {
@@ -1065,7 +1081,13 @@ index 8823cdf..5502982 100644
 +}
 +static gboolean gstreamer_video_pipeline_bus_callback_locked(GstBus *bus, GstMessage *message, void *loop) {
      GstState old_state, new_state;
-@@ -987,13 +1148,35 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+@@ -938,2 +1111,5 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+     video_renderer_t *renderer = renderer_type[type];
++    if (hls_video && hls_stopped) {
++        return TRUE;
++    }
+
+@@ -987,13 +1163,35 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
              gst_message_parse_buffering(message, &percent);
 -            hls_buffer_empty = TRUE;
 -            hls_buffer_full = FALSE;
@@ -1109,14 +1131,14 @@ index 8823cdf..5502982 100644
 +                        hls_buffer_full = TRUE;
 +                    }
                  }
-@@ -1055,4 +1238,5 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+@@ -1055,4 +1253,5 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
                  break;
 -            } 
 +            }
              hls_playing = TRUE;
 +            hls_started_once = TRUE;
              GstQuery *query = NULL;
-@@ -1137,3 +1321,10 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+@@ -1137,3 +1336,10 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
 
 +static int video_renderer_choose_codec_locked(bool video_is_jpeg, bool video_is_h265);
  int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
@@ -1127,7 +1149,7 @@ index 8823cdf..5502982 100644
 +}
 +static int video_renderer_choose_codec_locked (bool video_is_jpeg, bool video_is_h265) {
      video_renderer_t *renderer_used = NULL;
-@@ -1190,3 +1381,10 @@ int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
+@@ -1190,3 +1396,10 @@ int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
 
 +static bool video_get_playback_info_locked(double *duration, double *position, double *seek_start, double *seek_duration, float *rate, bool *buffer_empty, bool *buffer_full);
  bool video_get_playback_info(double *duration, double *position, double *seek_start, double *seek_duration, float *rate, bool *buffer_empty, bool *buffer_full) {
@@ -1138,7 +1160,7 @@ index 8823cdf..5502982 100644
 +}
 +static bool video_get_playback_info_locked(double *duration, double *position, double *seek_start, double *seek_duration, float *rate, bool *buffer_empty, bool *buffer_full) {
      gint64 pos = 0;
-@@ -1230,2 +1428,20 @@ bool video_get_playback_info(double *duration, double *position, double *seek_st
+@@ -1230,2 +1443,20 @@ bool video_get_playback_info(double *duration, double *position, double *seek_st
      }
 +    g_mutex_lock(&hls_seek_mutex);
 +    if (hls_pending_target >= 0.0) {
@@ -1159,9 +1181,13 @@ index 8823cdf..5502982 100644
 +    }
 +    g_mutex_unlock(&hls_seek_mutex);
 
-@@ -1247,4 +1463,9 @@ void video_renderer_seek(float position) {
+@@ -1247,4 +1478,13 @@ void video_renderer_seek(float position) {
      gint64 seek_position = (gint64) (pos_in_micros * GST_USECOND);
 +    g_rec_mutex_lock(&video_renderer_mutex);
++    if (hls_video && hls_stopped) {
++        g_rec_mutex_unlock(&video_renderer_mutex);
++        return;
++    }
 +    hls_clear_pending_seek();
      /* don't seek to within 1  microsecond  of beginning or end of video */
 -    if (hls_duration < 2000) return;
@@ -1170,11 +1196,11 @@ index 8823cdf..5502982 100644
 +        return;
 +    }
      seek_position =  seek_position < 1000 ? 1000 : seek_position;
-@@ -1257,2 +1478,3 @@ void video_renderer_seek(float position) {
+@@ -1257,2 +1497,3 @@ void video_renderer_seek(float position) {
      if (result) {
 +        g_atomic_int_set(&hls_pause_requested, FALSE);
          g_print("seek succeeded\n");
-@@ -1262,7 +1484,72 @@ void video_renderer_seek(float position) {
+@@ -1262,7 +1503,72 @@ void video_renderer_seek(float position) {
      }
 +    g_rec_mutex_unlock(&video_renderer_mutex);
  }
@@ -1182,7 +1208,7 @@ index 8823cdf..5502982 100644
 +/* Parent-only HLS controls. Preserve the playback state on a local seek, coalesce rapid
 + * +/-10s taps against an optimistic pending target, and snap keyframes in the seek direction. */
 +static bool video_renderer_hls_control_locked(int action, int fraction) {
-+    if (!renderer || !hls_video) return false;
++    if (!renderer || !hls_video || hls_stopped) return false;
 +    double duration, position, start, span;
 +    float rate;
 +    bool empty, full;
@@ -1249,7 +1275,7 @@ index 8823cdf..5502982 100644
 +        return 0;
 +    }
      return (unsigned int) gst_bus_add_watch(renderer_type[id]->bus,(GstBusFunc)
-@@ -1271,4 +1558,11 @@ unsigned int video_renderer_listen(void *loop, int id) {
+@@ -1271,4 +1577,11 @@ unsigned int video_renderer_listen(void *loop, int id) {
 
 +static bool video_renderer_eos_watch_locked();
  bool video_renderer_eos_watch() {
@@ -1260,9 +1286,9 @@ index 8823cdf..5502982 100644
 +    return eos;
 +}
 +static bool video_renderer_eos_watch_locked() {
-+    if (hls_video && renderer && renderer->eos) {
++    if (hls_video && !hls_stopped && renderer && renderer->eos) {
          renderer->eos = FALSE;
-@@ -1280,8 +1574,9 @@ bool video_renderer_eos_watch() {
+@@ -1280,8 +1593,9 @@ bool video_renderer_eos_watch() {
  void video_renderer_hls_set_volume(double volume) {
 -    if (!renderer || strcmp(renderer->codec, hls)) {
 -       return;
@@ -1294,7 +1320,7 @@ index 6c4d23e..4e4a3d1 100644
  void video_renderer_resume ();
  int video_renderer_cycle ();
 diff --git a/uxplay.cpp b/uxplay.cpp
-index a0a4004..6705f17 100644
+index a0a4004..3d6c2dd 100644
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
 @@ -26,2 +26,5 @@
@@ -1303,7 +1329,7 @@ index a0a4004..6705f17 100644
 +#include <cstdlib>
 +#include <mutex>
  #include <ctype.h>
-@@ -174,3 +177,32 @@ static bool hc_events = false;
+@@ -174,3 +177,33 @@ static bool hc_events = false;
  static std::string hc_dir = "";
 -static std::atomic_bool hc_hls_active{false};
 +static std::atomic<gint64> hc_hls_session{0};
@@ -1319,6 +1345,7 @@ index a0a4004..6705f17 100644
 +static guint64 hc_pending_eos_video_gen = 0;
 +static guint64 hc_eos_armed_video_gen = 0;
 +static float hc_pending_start_position = 0.0f;
++static bool hc_hls_cleanup_pending = false;
 +static const char *hc_hls_key = NULL;
 +static GMainLoop *hc_active_loop = NULL;
 +
@@ -1337,7 +1364,7 @@ index a0a4004..6705f17 100644
 +    g_main_context_invoke(NULL, hc_reset_wake_cb, NULL);
 +}
 
-@@ -194,5 +226,12 @@ static void hc_event(const char *fmt, ...) {
+@@ -194,5 +227,12 @@ static void hc_event(const char *fmt, ...) {
  }
 +static void hc_bump_conn_epoch_locked() {
 +    guint64 ep = hc_conn_epoch.fetch_add(1) + 1;
@@ -1351,7 +1378,7 @@ index a0a4004..6705f17 100644
 +    if (hc_hls_session.exchange(0)) {
 +        if (hc_hls_key) hc_event("video-state %s off", hc_hls_key);
          hc_event("mirror stop");
-@@ -572,8 +611,11 @@ static gboolean feedback_callback(gpointer loop) {
+@@ -572,8 +612,11 @@ static gboolean feedback_callback(gpointer loop) {
                   "   the default limit n = %d seconds, can be changed with the \"-reset n\" option", MISSED_FEEDBACK_LIMIT);
 -            if (!nofreeze) {
 -                close_window = false; /* leave "frozen" window open if reset_video is false */
@@ -1368,11 +1395,11 @@ index a0a4004..6705f17 100644
 -            relaunch_video = true;
 -            full_video_reset = true;
              g_main_loop_quit((GMainLoop *) loop);
-@@ -591,2 +633,3 @@ static gboolean feedback_callback(gpointer loop) {
+@@ -591,2 +634,3 @@ static gboolean feedback_callback(gpointer loop) {
  static gboolean reset_callback(gpointer loop) {
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
      if (reset_loop) {
-@@ -613,3 +656,8 @@ static void cleanup();
+@@ -613,3 +657,8 @@ static void cleanup();
  static gboolean handle_signal(gpointer data) {
 -    relaunch_video = false;
 +    {
@@ -1382,7 +1409,7 @@ index a0a4004..6705f17 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit(gmainloop);
-@@ -641,3 +689,8 @@ static void CtrlHandler(int signum) {
+@@ -641,3 +690,8 @@ static void CtrlHandler(int signum) {
  static gboolean sigint_callback(gpointer loop) {
 -    relaunch_video = false;
 +    {
@@ -1392,7 +1419,7 @@ index a0a4004..6705f17 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit((GMainLoop *) loop);
-@@ -647,3 +700,8 @@ static gboolean sigint_callback(gpointer loop) {
+@@ -647,3 +701,8 @@ static gboolean sigint_callback(gpointer loop) {
  static gboolean sigterm_callback(gpointer loop) {
 -    relaunch_video = false;
 +    {
@@ -1402,7 +1429,7 @@ index a0a4004..6705f17 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit((GMainLoop *) loop);
-@@ -653,3 +711,8 @@ static gboolean sigterm_callback(gpointer loop) {
+@@ -653,3 +712,8 @@ static gboolean sigterm_callback(gpointer loop) {
  static gboolean sighup_callback(gpointer loop) {
 -    relaunch_video = false;
 +    {
@@ -1412,7 +1439,7 @@ index a0a4004..6705f17 100644
 +        reset_httpd = false;
 +    }
      g_main_loop_quit((GMainLoop *) loop);
-@@ -660,7 +723,15 @@ static gboolean sighup_callback(gpointer loop) {
+@@ -660,7 +724,15 @@ static gboolean sighup_callback(gpointer loop) {
  static void display_progress(uint32_t start, uint32_t curr, uint32_t end) {
 -    if (curr < start || curr > end) {
 +    // RTP is a wrapping 32-bit sample counter. Unsigned subtraction also
@@ -1431,7 +1458,7 @@ index a0a4004..6705f17 100644
 +    int duration = duration_samples / 44100;
 +    int position = position_samples / 44100;
      int remain = duration - position;
-@@ -689,9 +760,193 @@ static gboolean progress_callback (gpointer loop) {
+@@ -689,9 +761,193 @@ static gboolean progress_callback (gpointer loop) {
 
 +#ifndef _WIN32
 +/* Only the parent can write this pipe. The session token prevents queued commands from
@@ -1631,7 +1658,7 @@ index a0a4004..6705f17 100644
 +            hc_eos_armed_video_gen = eos_gen;
 +        }
      }
-@@ -706,31 +961,43 @@ static void main_loop()  {
+@@ -706,31 +962,43 @@ static void main_loop()  {
      GMainLoop *loop = g_main_loop_new(NULL,FALSE);
 -    relaunch_video = false;
 -    monitor_progress = false;
@@ -1651,7 +1678,7 @@ index a0a4004..6705f17 100644
 -                n_video_renderers++;
 +    {
 +        std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
-+        if ((use_video && (hc_pending_play_seq != hc_rendered_play_seq || !url.empty())) || reset_httpd || reset_loop) {
++        if ((use_video && (hc_pending_play_seq != hc_rendered_play_seq || !url.empty() || hc_hls_cleanup_pending)) || reset_httpd || reset_loop) {
 +            if (use_video && (hc_pending_play_seq != hc_rendered_play_seq || !url.empty())) {
 +                preserve_connections = true;
              }
@@ -1702,7 +1729,7 @@ index a0a4004..6705f17 100644
 +                gst_video_bus_watch_id[i] = (guint) video_renderer_listen((void *)loop, i);
 +            }
          }
-@@ -765,3 +1032,30 @@ static void main_loop()  {
+@@ -765,3 +1033,30 @@ static void main_loop()  {
  #endif
 -    g_main_loop_run(loop);
 +#ifndef _WIN32
@@ -1719,7 +1746,7 @@ index a0a4004..6705f17 100644
 +    {
 +        std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +        hc_active_loop = loop;
-+        should_run = !reset_loop && !reset_httpd && (!use_video || hc_pending_play_seq == hc_rendered_play_seq);
++        should_run = !reset_loop && !reset_httpd && (!use_video || (hc_pending_play_seq == hc_rendered_play_seq && !hc_hls_cleanup_pending));
 +    }
 +    if (should_run) {
 +        g_main_loop_run(loop);
@@ -1734,7 +1761,7 @@ index a0a4004..6705f17 100644
 +    if (hc_report_watch) g_source_remove(hc_report_watch);
 +#endif
 
-@@ -2165,5 +2459,9 @@ static bool check_blocked_client(char *deviceid) {
+@@ -2165,5 +2460,9 @@ static bool check_blocked_client(char *deviceid) {
  extern "C" void video_reset(void *cls, reset_type_t type) {
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
      if (type != RESET_TYPE_ON_VIDEO_PLAY) {
@@ -1745,11 +1772,16 @@ index a0a4004..6705f17 100644
      }
 +    bool from_nohold = (type == RESET_TYPE_NOHOLD);
      switch (type) {
-@@ -2174,2 +2472,3 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2174,2 +2473,4 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
              raop_destroy_airplay_video(raop, -1);
 +            hc_pending_start_position = 0.0f;
++            hc_hls_cleanup_pending = false;
          }
-@@ -2187,2 +2486,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2177,2 +2478,3 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+         LOGD("video_reset: type= HLS_eos");
++        hc_hls_cleanup_pending = false;
+         if (use_video) {
+@@ -2187,2 +2489,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
              close_window = false;  // we already closed the window
 +            full_video_reset = false;
 +        }
@@ -1757,15 +1789,16 @@ index a0a4004..6705f17 100644
 +        if (from_nohold) {
 +            hc_rendered_play_seq = hc_pending_play_seq;
          }
-@@ -2210,5 +2514,6 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2210,5 +2517,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
              url.erase();
 +            hc_pending_start_position = 0.0f;
 +            hc_rendered_play_seq = hc_pending_play_seq;
++            hc_hls_cleanup_pending = false;
              raop_destroy_airplay_video(raop, -1);
          }
 -        hc_hls_stop();
          raop_remove_hls_connections(raop);
-@@ -2225,3 +2530,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
+@@ -2225,3 +2534,7 @@ extern "C" void video_reset(void *cls, reset_type_t type) {
      }
 -    reset_loop = true;
 +    if (type != RESET_TYPE_ON_VIDEO_PLAY) {
@@ -1774,7 +1807,7 @@ index a0a4004..6705f17 100644
 +    }
 +    hc_wake_reset_loop();
  }
-@@ -2236,2 +2545,7 @@ extern "C" int video_set_codec(void *cls, video_codec_t codec) {
+@@ -2236,2 +2549,7 @@ extern "C" int video_set_codec(void *cls, video_codec_t codec) {
      }
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +    if (hc_dropping_connections.load()) {
@@ -1782,7 +1815,7 @@ index a0a4004..6705f17 100644
 +    }
 +    hc_bump_conn_epoch_locked();
      hc_event("mirror start");
-@@ -2265,4 +2579,9 @@ extern "C" const char *passwd(void *cls, int *len){
+@@ -2265,4 +2583,9 @@ extern "C" const char *passwd(void *cls, int *len){
  extern "C" void export_dacp(void *cls, const char *active_remote, const char *dacp_id) {
 -    hc_event("dacp %s %s", dacp_id, active_remote);
 -      if (dacpfile.length()) {
@@ -1794,7 +1827,7 @@ index a0a4004..6705f17 100644
 +    }
 +    if (dacpfile.length() && dacp_id && active_remote) {
          FILE *fp = fopen(dacpfile.c_str(), "w");
-@@ -2288,6 +2607,26 @@ extern "C" void conn_destroy (void *cls) {
+@@ -2288,6 +2611,27 @@ extern "C" void conn_destroy (void *cls) {
      if (open_connections == 0) {
 -        hc_event("end");
 -        remote_clock_offset = 0;
@@ -1802,7 +1835,7 @@ index a0a4004..6705f17 100644
 -            audio_renderer_stop();
 +        {
 +            std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
-+            hc_conn_epoch.fetch_add(1);
++            guint64 ended_epoch = hc_conn_epoch.fetch_add(1) + 1;
 +            hc_active_hls_video_gen = 0;
 +            hc_pending_eos_video_gen = 0;
 +            hc_eos_armed_video_gen = 0;
@@ -1818,26 +1851,27 @@ index a0a4004..6705f17 100644
 +                hc_pending_start_position = 0.0f;
 +                hc_rendered_play_seq = hc_pending_play_seq;
 +                hc_rendered_is_hls = false;
-+                full_video_reset = true;
++                hc_hls_cleanup_pending = true;
++                hc_relaunch_epoch.store(ended_epoch);
 +                relaunch_video = true;
 +                hc_hls_stop();
 +                hc_wake_reset_loop();
 +            }
 +            hc_event("end");
          }
-@@ -2308,2 +2647,6 @@ extern "C" void conn_feedback (void *cls) {
+@@ -2308,2 +2652,6 @@ extern "C" void conn_feedback (void *cls) {
  extern "C" void conn_reset (void *cls, int reason) {
 +    if (hc_dropping_connections.load()) {
 +        return;
 +    }
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
      switch (reason) {
-@@ -2324,3 +2667,3 @@ extern "C" void conn_reset (void *cls, int reason) {
+@@ -2324,3 +2672,3 @@ extern "C" void conn_reset (void *cls, int reason) {
      relaunch_video = true;
 -    reset_loop = true;
 +    hc_wake_reset_loop();
  }
-@@ -2342,8 +2685,14 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
+@@ -2342,8 +2690,14 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
      }
 -    if (*admit && name) {
 -        hc_event("client %s", hc_clean(name, strlen(name)).c_str());
@@ -1858,27 +1892,27 @@ index a0a4004..6705f17 100644
 +            video_renderer_set_device_model(model, name);
 +        }
      }
-@@ -2509,2 +2858,6 @@ extern "C" void audio_set_volume (void *cls, float volume) {
+@@ -2509,2 +2863,6 @@ extern "C" void audio_set_volume (void *cls, float volume) {
  extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *spf, bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +    if (hc_dropping_connections.load()) {
 +        return;
 +    }
      unsigned char type;
-@@ -2529,3 +2882,4 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
+@@ -2529,3 +2887,4 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
      if (use_audio) {
 -      audio_renderer_start(ct);
 +        hc_event("audio-start");
 +        audio_renderer_start(ct);
      }
-@@ -2583,4 +2937,5 @@ extern "C" void audio_stop_coverart_rendering(void *cls) {
+@@ -2583,4 +2942,5 @@ extern "C" void audio_stop_coverart_rendering(void *cls) {
       * pipeline for its time (about 2 s with -async) must not play out after the pause. */
 +    std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
      if (hc_events && use_audio) {
 -        audio_renderer_flush();
 +        audio_renderer_stop();
      }
-@@ -2686,15 +3041,26 @@ extern "C" bool check_register(void *cls, const char *client_pk) {
+@@ -2686,15 +3046,28 @@ extern "C" bool check_register(void *cls, const char *client_pk) {
  extern "C" void on_video_play(void *cls, const char* location, const float start_position) {
 -    /* start_position needs to be implemented */
 -    video_renderer_set_start(start_position);
@@ -1894,12 +1928,14 @@ index a0a4004..6705f17 100644
      relaunch_video = true;
      preserve_connections = true;
 +    hc_relaunch_epoch.store(0);
++    hc_hls_cleanup_pending = false;
      LOGI("********************on_video_play: location = %s*** start position %f ********************", url.c_str(), start_position);
      if (hc_events && use_video) {
 -        hc_event("flush");
 -        hc_event("mirror-size reset");
 -        hc_hls_active = true;
 -        hc_event("mirror start");
++        hc_bump_conn_epoch_locked();
 +        hc_hls_session = 0;
 +        if (hc_hls_key) hc_event("video-state %s off", hc_hls_key);
 +        hc_event("stop");
@@ -1911,13 +1947,13 @@ index a0a4004..6705f17 100644
 +    hc_pending_eos_video_gen = 0;
 +    hc_eos_armed_video_gen = 0;
      video_reset(cls, RESET_TYPE_ON_VIDEO_PLAY);
-@@ -3239,2 +3605,5 @@ int main (int argc, char *argv[]) {
+@@ -3239,2 +3612,5 @@ int main (int argc, char *argv[]) {
 
 +#ifndef _WIN32
 +    if (hc_events) hc_hls_key = g_getenv("QUACK_UXPLAY_HLS_KEY");
 +#endif
      video_renderer_set_hc_hls_audio(hc_events && use_audio && audiosink.find("fdsink fd=3") != std::string::npos);
-@@ -3335,26 +3704,66 @@ int main (int argc, char *argv[]) {
+@@ -3335,26 +3711,70 @@ int main (int argc, char *argv[]) {
      compression_type = 0;
 -    close_window = new_window_closing_behavior;
      main_loop();
@@ -1949,15 +1985,19 @@ index a0a4004..6705f17 100644
 +            std::lock_guard<std::recursive_mutex> guard(hc_drop_mu);
 +            reset_loop = false;
 +            guint64 expected_relaunch = hc_relaunch_epoch.exchange(0);
-+            if (do_reset_httpd || expected_relaunch == 0 || hc_conn_epoch.load() == expected_relaunch ||
-+                (use_video && (hc_pending_play_seq != hc_rendered_play_seq || !url.empty()))) {
-+                if (use_audio) {
++            bool epoch_matches = (do_reset_httpd || expected_relaunch == 0 || hc_conn_epoch.load() == expected_relaunch);
++            bool has_new_hls = (use_video && (hc_pending_play_seq != hc_rendered_play_seq || !url.empty()));
++            bool do_hls_cleanup = (use_video && hc_hls_cleanup_pending);
++            if (epoch_matches || has_new_hls || do_hls_cleanup) {
++                if (use_audio && (epoch_matches || has_new_hls)) {
 +                    audio_renderer_stop();
 +                }
-+                if (use_video && (close_window || preserve_connections || full_video_reset ||
-+                                  hc_pending_play_seq != hc_rendered_play_seq || !url.empty())) {
++                if (use_video && (do_hls_cleanup || has_new_hls ||
++                                  (epoch_matches && (close_window || preserve_connections || full_video_reset)))) {
++                    hc_hls_cleanup_pending = false;
 +                    video_renderer_destroy();
-+                    if (!preserve_connections && url.empty() && hc_pending_play_seq == hc_rendered_play_seq) {
++                    if (epoch_matches && !do_hls_cleanup && !preserve_connections &&
++                        url.empty() && hc_pending_play_seq == hc_rendered_play_seq) {
 +                        raop_remove_known_connections(raop);
 +                    }
 +                    bool is_hls = !url.empty();

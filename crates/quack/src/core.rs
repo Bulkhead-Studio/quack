@@ -3188,18 +3188,24 @@ impl Core {
                 self.on_volume_inner(VolumeRequest::Exact(p), false);
                 return;
             }
-            crate::airplay::MusicEvent::RemoteFailed(cmd, failed_gen) => {
+            crate::airplay::MusicEvent::RemoteFailed(cmd, failed_gen, failed_epoch) => {
                 if failed_gen != 0 && self.airplay_dacp_gen != failed_gen {
                     return;
                 }
-                // No remote on this sender: pause/play becomes a local mute.
-                let muted = self.d.music.as_ref().is_some_and(|m| m.muted());
-                match cmd {
-                    crate::airplay::Remote::PlayPause => self.music_mute_toggle(),
-                    crate::airplay::Remote::Pause if !muted => self.music_mute_toggle(),
-                    crate::airplay::Remote::Play if muted => self.music_mute_toggle(),
-                    _ => {}
+                // No remote on this sender: pause/play becomes a local mute if ownership is current.
+                let Some(muted) = self
+                    .d
+                    .music
+                    .as_ref()
+                    .and_then(|m| m.apply_remote_failed_mute(cmd, failed_gen, failed_epoch))
+                else {
+                    return;
+                };
+                if let Some(n) = &mut self.now_playing {
+                    n.set_playing(!muted);
+                    self.set_airplay_now_playing(self.now_playing.clone());
                 }
+                self.send_control();
                 return;
             }
             crate::airplay::MusicEvent::MirrorTransport(v) => {
