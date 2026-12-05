@@ -1394,7 +1394,8 @@ impl YouTubeService {
         };
         if !self.eos_session_matches_locked(&pb, Some(expected_video_id), exp_launch, exp_stop)
             || pb.eos_countdown_secs.is_some()
-            || !matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+            || !matches!(status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+            || pb.status != status
         {
             return false;
         }
@@ -1514,11 +1515,11 @@ impl YouTubeService {
     }
 
     pub fn control_revision(&self) -> u64 {
-        self.control_revision.load(Ordering::Relaxed)
+        self.control_revision.load(Ordering::Acquire)
     }
 
     pub fn seek_revision(&self) -> u64 {
-        self.seek_revision.load(Ordering::Relaxed)
+        self.seek_revision.load(Ordering::Acquire)
     }
 
     pub fn playback_control_snapshot(&self) -> (YouTubePlaybackState, u64, u64) {
@@ -2001,7 +2002,7 @@ impl YouTubeService {
         };
         self.launch_revision.fetch_add(1, Ordering::AcqRel);
         if clamped_pos > 0 {
-            self.seek_revision.fetch_add(1, Ordering::Relaxed);
+            self.seek_revision.fetch_add(1, Ordering::AcqRel);
         }
         pb.clone()
     }
@@ -2231,13 +2232,24 @@ impl YouTubeService {
         )
     }
 
-    /// Execute `f` while holding `self.playback`, passing current state and revisions.
+    /// Execute `f` while holding `self.playback`, passing current state and `(launch, stop)` revisions.
     pub fn with_playback_locked<R>(&self, f: impl FnOnce(&YouTubePlaybackState, u64, u64) -> R) -> R {
+        self.with_playback_all_revisions_locked(|pb, l, s, _, _| f(pb, l, s))
+    }
+
+    /// Execute `f` while holding `self.playback`, passing current state and
+    /// `(launch_rev, stop_rev, control_rev, seek_rev)`.
+    pub fn with_playback_all_revisions_locked<R>(
+        &self,
+        f: impl FnOnce(&YouTubePlaybackState, u64, u64, u64, u64) -> R,
+    ) -> R {
         let pb = self.playback.lock().unwrap();
         f(
             &pb,
             self.launch_revision.load(Ordering::Acquire),
             self.stop_revision.load(Ordering::Acquire),
+            self.control_revision.load(Ordering::Acquire),
+            self.seek_revision.load(Ordering::Acquire),
         )
     }
 
@@ -2376,7 +2388,7 @@ impl YouTubeService {
             };
             self.launch_revision.fetch_add(1, Ordering::AcqRel);
             self.stop_revision.fetch_add(1, Ordering::AcqRel);
-            self.control_revision.fetch_add(1, Ordering::Relaxed);
+            self.control_revision.fetch_add(1, Ordering::AcqRel);
             pb.clone()
         }
     }
@@ -2781,6 +2793,17 @@ impl YouTubeService {
         action: &str,
         position_secs: Option<i64>,
     ) -> Result<(YouTubePlaybackState, u64, u64), String> {
+        self.control_with_all_revisions(action, position_secs)
+            .map(|(pb, launch_rev, stop_rev, _, _)| (pb, launch_rev, stop_rev))
+    }
+
+    /// Control active YouTube playback and return `(state, launch_rev, stop_rev, control_rev, seek_rev)`
+    /// captured atomically under `self.playback`.
+    pub fn control_with_all_revisions(
+        &self,
+        action: &str,
+        position_secs: Option<i64>,
+    ) -> Result<(YouTubePlaybackState, u64, u64, u64, u64), String> {
         let normalized = action.trim().to_ascii_lowercase();
         let mut pb = self.playback.lock().unwrap();
         match normalized.as_str() {
@@ -2813,7 +2836,7 @@ impl YouTubeService {
                     return Err("no active YouTube video to pause".into());
                 }
                 pb.status = YouTubeStatus::Paused;
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "resume" | "play" => {
                 if pb.video_id.is_none() {
@@ -2821,7 +2844,7 @@ impl YouTubeService {
                 }
                 if normalized == "play" { pb.pending_seek = None; }
                 pb.status = YouTubeStatus::Playing;
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "seek" => {
                 if pb.video_id.is_none() {
@@ -2841,8 +2864,8 @@ impl YouTubeService {
                     next_pos
                 };
                 pb.pending_seek = Some((pb.position_secs, Instant::now() + Duration::from_secs(3)));
-                self.seek_revision.fetch_add(1, Ordering::Relaxed);
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.seek_revision.fetch_add(1, Ordering::AcqRel);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "seek_delta" => {
                 if pb.video_id.is_none() {
@@ -2862,28 +2885,28 @@ impl YouTubeService {
                     next_pos
                 };
                 pb.pending_seek = Some((pb.position_secs, Instant::now() + Duration::from_secs(3)));
-                self.seek_revision.fetch_add(1, Ordering::Relaxed);
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.seek_revision.fetch_add(1, Ordering::AcqRel);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "toggle_autoplay" => {
                 pb.autoplay_next = !pb.autoplay_next;
                 if !pb.autoplay_next {
                     pb.eos_countdown_secs = None;
                 }
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "autoplay_on" => {
                 pb.autoplay_next = true;
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "autoplay_off" => {
                 pb.autoplay_next = false;
                 pb.eos_countdown_secs = None;
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "cancel_autoplay" => {
                 pb.eos_countdown_secs = None;
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "browse" => {
                 let autoplay_next = pb.autoplay_next;
@@ -2899,7 +2922,7 @@ impl YouTubeService {
                     ..YouTubePlaybackState::default()
                 };
                 self.stop_revision.fetch_add(1, Ordering::AcqRel);
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "stop" => {
                 let autoplay_next = pb.autoplay_next;
@@ -2909,7 +2932,7 @@ impl YouTubeService {
                     ..YouTubePlaybackState::default()
                 };
                 self.stop_revision.fetch_add(1, Ordering::AcqRel);
-                self.control_revision.fetch_add(1, Ordering::Relaxed);
+                self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             other => {
                 return Err(format!(
@@ -2919,15 +2942,23 @@ impl YouTubeService {
         }
         let launch_rev = self.launch_revision.load(Ordering::Acquire);
         let stop_rev = self.stop_revision.load(Ordering::Acquire);
-        Ok((pb.clone(), launch_rev, stop_rev))
+        let control_rev = self.control_revision.load(Ordering::Acquire);
+        let seek_rev = self.seek_revision.load(Ordering::Acquire);
+        Ok((pb.clone(), launch_rev, stop_rev, control_rev, seek_rev))
     }
 
     /// Stop any active YouTube playback (used by single-mixer speaker handoff & `media.stop`).
     /// Returns `true` if a video was playing or paused.
     pub fn stop(&self) -> bool {
+        self.stop_with_revision().0
+    }
+
+    /// Stop any active YouTube playback and return `(was_active, new_stop_revision)`
+    /// captured atomically under `self.playback`.
+    pub fn stop_with_revision(&self) -> (bool, u64) {
         let mut pb = self.playback.lock().unwrap();
-        self.stop_revision.fetch_add(1, Ordering::AcqRel);
-        self.control_revision.fetch_add(1, Ordering::Relaxed);
+        let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.control_revision.fetch_add(1, Ordering::AcqRel);
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         if pb.status != YouTubeStatus::Idle {
             let autoplay_next = pb.autoplay_next;
@@ -2937,7 +2968,7 @@ impl YouTubeService {
                 ..YouTubePlaybackState::default()
             };
         }
-        was_active
+        (was_active, new_stop_rev)
     }
 
     /// Atomically transition playback to `Idle` and bump `stop_revision` ONLY if `run_if_current`
@@ -2946,10 +2977,24 @@ impl YouTubeService {
         &self,
         run_if_current: impl FnOnce(&mut dyn FnMut()),
     ) -> Option<YouTubePlaybackState> {
+        self.stop_if_revisions_and_current(None, |_, commit| run_if_current(commit))
+    }
+
+    /// Atomically transition playback to `Idle` and bump `stop_revision` ONLY when `expected_revs`
+    /// still matches and `run(revs_match, &mut commit)` invokes `commit()` while holding `self.playback`.
+    pub fn stop_if_revisions_and_current(
+        &self,
+        expected_revs: Option<(u64, u64)>,
+        run: impl FnOnce(bool, &mut dyn FnMut()),
+    ) -> Option<YouTubePlaybackState> {
         let mut pb = self.playback.lock().unwrap();
+        let revs_match = expected_revs.is_none_or(|(exp_l, exp_s)| {
+            self.launch_revision.load(Ordering::Acquire) == exp_l
+                && self.stop_revision.load(Ordering::Acquire) == exp_s
+        });
         let mut stopped = None;
         let mut commit = || {
-            if stopped.is_some() {
+            if !revs_match || stopped.is_some() {
                 return;
             }
             let autoplay_next = pb.autoplay_next;
@@ -2959,10 +3004,10 @@ impl YouTubeService {
                 ..YouTubePlaybackState::default()
             };
             self.stop_revision.fetch_add(1, Ordering::AcqRel);
-            self.control_revision.fetch_add(1, Ordering::Relaxed);
+            self.control_revision.fetch_add(1, Ordering::AcqRel);
             stopped = Some(pb.clone());
         };
-        run_if_current(&mut commit);
+        run(revs_match, &mut commit);
         stopped
     }
 
@@ -2992,7 +3037,7 @@ impl YouTubeService {
                 ..YouTubePlaybackState::default()
             };
             let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
-            self.control_revision.fetch_add(1, Ordering::Relaxed);
+            self.control_revision.fetch_add(1, Ordering::AcqRel);
             committed = Some(new_stop_rev);
             new_stop_rev
         };

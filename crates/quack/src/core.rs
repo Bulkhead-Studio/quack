@@ -1911,9 +1911,7 @@ impl Core {
             }
             self.cancel_music_sleep_fade();
             self.set_airplay_now_playing(None);
-            self.quack.stop_local_music();
-            let _ = self.quack.stop_youtube_receiver();
-            self.quack.invoke_touch_media_stop();
+            self.quack.stop_media_offline();
             self.external_media_playing = false;
             self.external_media_started_at = None;
             self.sync_mic_guards();

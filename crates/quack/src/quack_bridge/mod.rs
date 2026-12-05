@@ -286,6 +286,7 @@ pub struct QuackApplianceController {
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
     qa_silence_seq: Mutex<u64>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
+    youtube_nav_cancel: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 
@@ -352,6 +353,9 @@ impl QuackApplianceController {
 
         let (touch_tx, mut touch_rx) =
             tokio::sync::mpsc::unbounded_channel::<TouchCommand>();
+        let (nav_cancel_raw, _) = tokio::sync::watch::channel(());
+        let youtube_nav_cancel = Arc::new(nav_cancel_raw);
+        let worker_nav_cancel = Arc::clone(&youtube_nav_cancel);
         let touch_runtime = Arc::clone(&runtime);
         let ui_dirty = UiDirtyWake::new(true);
         let touch_dirty = ui_dirty.clone();
@@ -374,7 +378,7 @@ impl QuackApplianceController {
             let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel::<(
                 &'static str, Value, tokio::sync::watch::Receiver<()>,
             )>();
-            let (nav_cancel, _) = tokio::sync::watch::channel(());
+            let nav_cancel = worker_nav_cancel;
             let youtube_nav_lock = Arc::new(tokio::sync::Mutex::new(()));
             let nav_lock = Arc::clone(&youtube_nav_lock);
             let nav_runtime = Arc::clone(&touch_runtime);
@@ -573,6 +577,7 @@ impl QuackApplianceController {
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
             ui_dirty,
             touch_tx,
+            youtube_nav_cancel,
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
             screensaver_syncing: Arc::new(AtomicBool::new(false)),
             photos_setup_requested,
@@ -967,7 +972,7 @@ impl QuackApplianceController {
                             .unwrap_or_else(|| (youtube.launch_revision(), youtube.stop_revision()));
                         let params = crate::dial::parse_launch_params(&url);
                         let ui_wake_dirty = dirty.clone();
-                        crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+                        let _ = crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
                             dial_event,
                             params,
                             expected_revs,
@@ -979,19 +984,14 @@ impl QuackApplianceController {
                             Arc::new(move || ui_wake_dirty.mark()),
                         );
                     }
-                    crate::dial::DialEvent::StopYouTube { seq } => {
-                        let stop_ev = crate::dial::DialEvent::StopYouTube { seq };
-                        let stopped = yt_player.stop_if_current(|commit_stop| {
-                            let guard = owner.lock().unwrap();
-                            if let Some(server) = guard.as_ref() {
-                                let _ = server.consume_if_event_current(&stop_ev, || {
-                                    commit_stop();
-                                    handled_yt_stop_rev
-                                        .fetch_max(youtube.stop_revision(), Ordering::AcqRel);
-                                });
-                            }
-                        });
-                        if !stopped {
+                    stop_ev @ crate::dial::DialEvent::StopYouTube { .. } => {
+                        if !Self::handle_dial_stop_event(
+                            &yt_player,
+                            &youtube,
+                            &owner,
+                            &handled_yt_stop_rev,
+                            &stop_ev,
+                        ) {
                             continue;
                         }
                     }
@@ -1358,8 +1358,54 @@ impl QuackApplianceController {
         self.mark_ui_dirty();
     }
 
-    pub(crate) fn invoke_touch_media_stop(&self) {
-        self.invoke_touch("media.stop", json!({}));
+    /// Stop all active local/external media synchronously from the offline stop-word path
+    /// without queuing an asynchronous second `media.stop` (`c.youtube.stop()`) onto `touch_tx`.
+    pub(crate) fn stop_media_offline(&self) {
+        self.youtube_nav_cancel.send_replace(());
+        self.stop_local_music();
+        let _ = self.runtime.ctx.sounds.stop();
+        let _ = self.runtime.ctx.ambient.stop();
+        let _ = self.runtime.ctx.canvas.close();
+        self.runtime.ctx.request_media_stop();
+        let _ = self.runtime.ctx.sessions.barge_in();
+        let _ = self.stop_youtube_receiver();
+        self.mark_ui_dirty();
+    }
+
+    pub(crate) fn handle_dial_stop_event(
+        yt_player: &crate::youtube_player::YouTubePlayer,
+        youtube: &quack_agent::youtube::YouTubeService,
+        dial: &Arc<Mutex<Option<crate::dial::DialServer>>>,
+        handled_yt_stop_rev: &Arc<AtomicU64>,
+        stop_ev: &crate::dial::DialEvent,
+    ) -> bool {
+        let crate::dial::DialEvent::StopYouTube { expected_revs, .. } = stop_ev else {
+            return false;
+        };
+        yt_player.stop_if_revisions_and_current(*expected_revs, |revs_match, commit_stop| {
+            let guard = dial.lock().unwrap();
+            if let Some(server) = guard.as_ref() {
+                let _ = server.consume_if_event_current(stop_ev, || {
+                    if revs_match {
+                        commit_stop();
+                        handled_yt_stop_rev
+                            .fetch_max(youtube.stop_revision(), Ordering::AcqRel);
+                    }
+                });
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_dial_stop_event_for_test(&self, stop_ev: &crate::dial::DialEvent) -> bool {
+        let yt_player = self.ensure_youtube_player(None);
+        Self::handle_dial_stop_event(
+            &yt_player,
+            &self.runtime.ctx.youtube,
+            &self.dial,
+            &self.handled_youtube_stop_revision,
+            stop_ev,
+        )
     }
 
     pub(crate) fn build_snooze_manager(&self) -> Option<wakeword::WakeManager> {

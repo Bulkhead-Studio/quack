@@ -128,7 +128,10 @@ pub enum DialEvent {
         seq: u64,
         expected_revs: Option<(u64, u64)>,
     },
-    StopYouTube { seq: u64 },
+    StopYouTube {
+        seq: u64,
+        expected_revs: Option<(u64, u64)>,
+    },
 }
 
 pub type DialRevisionSource = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
@@ -148,9 +151,10 @@ struct AppState {
     lounge_screen_id: Option<String>,
     seq: u64,
     pending_stop_seq: Option<u64>,
+    pending_stop_revs: Option<(u64, u64)>,
     pending_launch_seq: Option<u64>,
     pending_launch_revs: Option<(u64, u64)>,
-    launched_at_stop_rev: Option<u64>,
+    launched_at_revs: Option<(u64, u64)>,
 }
 
 struct HttpApp {
@@ -251,7 +255,7 @@ impl DialServer {
             DialEvent::LaunchYouTube { url, seq, .. } => {
                 state.seq == *seq && state.launch.as_ref() == Some(url)
             }
-            DialEvent::StopYouTube { seq } => state.seq == *seq && state.launch.is_none(),
+            DialEvent::StopYouTube { seq, .. } => state.seq == *seq && state.launch.is_none(),
         }
     }
 
@@ -272,22 +276,24 @@ impl DialServer {
     fn consume_if_event_current_inner<R>(
         &self,
         event: &DialEvent,
-        launched_at_stop_rev: Option<u64>,
+        launched_at_revs: impl FnOnce(&mut R) -> Option<(u64, u64)>,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let mut state = self.state.lock().unwrap();
         if !Self::event_matches_state(&state, event) {
             return None;
         }
-        let out = f();
+        let mut out = f();
+        let completed_revs = launched_at_revs(&mut out);
         match event {
-            DialEvent::StopYouTube { seq } if state.pending_stop_seq == Some(*seq) => {
+            DialEvent::StopYouTube { seq, .. } if state.pending_stop_seq == Some(*seq) => {
                 state.pending_stop_seq = None;
+                state.pending_stop_revs = None;
             }
             DialEvent::LaunchYouTube { seq, .. } if state.pending_launch_seq == Some(*seq) => {
                 state.pending_launch_seq = None;
                 state.pending_launch_revs = None;
-                state.launched_at_stop_rev = launched_at_stop_rev;
+                state.launched_at_revs = completed_revs;
             }
             _ => {}
         }
@@ -301,7 +307,7 @@ impl DialServer {
         event: &DialEvent,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
-        self.consume_if_event_current_inner(event, None, f)
+        self.consume_if_event_current_inner(event, |_| None, f)
     }
 
     /// Consume a current `LaunchYouTube` event and record the YouTube service `stop_rev`
@@ -312,7 +318,22 @@ impl DialServer {
         stop_rev: u64,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
-        self.consume_if_event_current_inner(event, Some(stop_rev), f)
+        self.consume_if_event_current_inner(event, |_| Some((0, stop_rev)), f)
+    }
+
+    /// Consume a current `LaunchYouTube` event and record the committed `(launch_rev, stop_rev)`
+    /// atomically under `self.state` so later stops or local plays fence cleanly.
+    pub fn consume_launch_at_revisions<R>(
+        &self,
+        event: &DialEvent,
+        f: impl FnOnce() -> (R, (u64, u64)),
+    ) -> Option<R> {
+        self.consume_if_event_current_inner(
+            event,
+            |(_, revs)| Some(*revs),
+            f,
+        )
+        .map(|(out, _)| out)
     }
 
     #[cfg(test)]
@@ -340,7 +361,7 @@ impl DialServer {
     }
 
     /// Mark YouTube as running when playback starts outside DIAL, superseding any staler pending
-    /// or pre-stop launch and recording `(launch_rev, stop_rev)` / `stop_rev` atomically.
+    /// stop/launch or pre-stop completed launch and recording `(launch_rev, stop_rev)` atomically.
     pub fn mark_youtube_running_for_revisions(
         &self,
         video_id: &str,
@@ -348,10 +369,14 @@ impl DialServer {
         stop_rev: u64,
     ) {
         let mut state = self.state.lock().unwrap();
-        if state.pending_stop_seq.is_some() {
+        let superseded_pending_stop = state.pending_stop_seq.is_some()
+            && state
+                .pending_stop_revs
+                .is_some_and(|(dl, ds)| dl < launch_rev || ds < stop_rev);
+        if state.pending_stop_seq.is_some() && !superseded_pending_stop {
             return;
         }
-        let superseded_pending = state.pending_launch_seq.is_some()
+        let superseded_pending_launch = state.pending_launch_seq.is_some()
             && state.pending_launch_revs.is_some_and(|(pl, ps)| {
                 ps < stop_rev
                     || (pl < launch_rev
@@ -362,21 +387,29 @@ impl DialServer {
             });
         let superseded_completed = state.pending_launch_seq.is_none()
             && state.launch.is_some()
-            && state.launched_at_stop_rev.is_some_and(|rev| rev < stop_rev);
-        if state.launch.is_none() || superseded_pending || superseded_completed {
-            if state.launch.is_some() {
+            && state
+                .launched_at_revs
+                .is_some_and(|(prev_l, prev_s)| prev_s < stop_rev || prev_l < launch_rev);
+        if state.launch.is_none()
+            || superseded_pending_stop
+            || superseded_pending_launch
+            || superseded_completed
+        {
+            if state.launch.is_some() || state.pending_stop_seq.is_some() {
                 state.seq = state.seq.wrapping_add(1);
             }
             state.launch = Some(YouTubeLaunchUrl(format!("{YOUTUBE_ORIGIN}/tv?v={video_id}")));
             state.additional_data.clear();
+            state.pending_stop_seq = None;
+            state.pending_stop_revs = None;
             state.pending_launch_seq = None;
             state.pending_launch_revs = None;
-            state.launched_at_stop_rev = Some(stop_rev);
+            state.launched_at_revs = Some((launch_rev, stop_rev));
         }
     }
 
     fn clear_youtube_state_locked(state: &mut AppState) {
-        let seq = if state.launch.is_some() {
+        let seq = if state.launch.is_some() || state.pending_stop_seq.is_some() {
             state.seq.wrapping_add(1)
         } else {
             state.seq
@@ -401,11 +434,15 @@ impl DialServer {
     }
 
     fn mark_youtube_stopped_for_stop_rev_locked(state: &mut AppState, stop_rev: u64) {
+        let protected_pending_stop = state.pending_stop_seq.is_some()
+            && state.pending_stop_revs.is_none_or(|(_, rev)| rev >= stop_rev);
         let protected_pending_launch = state.pending_launch_seq.is_some()
             && state.pending_launch_revs.is_none_or(|(_, rev)| rev >= stop_rev);
-        if state.pending_stop_seq.is_some()
+        if protected_pending_stop
             || protected_pending_launch
-            || state.launched_at_stop_rev.is_some_and(|rev| rev >= stop_rev)
+            || state
+                .launched_at_revs
+                .is_some_and(|(_, rev)| rev >= stop_rev)
         {
             return;
         }
@@ -834,15 +871,18 @@ impl HttpApp {
                     "201 Created"
                 };
                 let expected_revs = self.revisions_source.as_ref().map(|f| f());
-                let launch_stale_after_stop = expected_revs.is_some_and(|(_, cur_s)| {
+                let has_video = parse_launch_params(&url).video_id.is_some();
+                let launch_stale = expected_revs.is_some_and(|(cur_l, cur_s)| {
                     state.launch.is_some()
-                        && state.pending_launch_revs.map_or(
-                            state.launched_at_stop_rev.is_some_and(|rev| rev < cur_s),
-                            |(_, rev)| rev < cur_s,
-                        )
+                        && state
+                            .pending_launch_revs
+                            .or(state.launched_at_revs)
+                            .is_some_and(|(prev_l, prev_s)| {
+                                prev_s < cur_s || (has_video && prev_l < cur_l)
+                            })
                 });
                 if state.launch.is_none()
-                    || launch_stale_after_stop
+                    || launch_stale
                     || (!body.is_empty() && state.launch.as_ref() != Some(&url))
                 {
                     let next_seq = state.seq.wrapping_add(1);
@@ -861,9 +901,10 @@ impl HttpApp {
                     state.launch = Some(url);
                     state.additional_data.clear();
                     state.pending_stop_seq = None;
+                    state.pending_stop_revs = None;
                     state.pending_launch_seq = Some(next_seq);
                     state.pending_launch_revs = expected_revs;
-                    state.launched_at_stop_rev = None;
+                    state.launched_at_revs = None;
                 }
                 (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())
             }
@@ -892,10 +933,14 @@ impl HttpApp {
                 if state.launch.is_none() {
                     return empty("404 Not Found");
                 }
+                let expected_revs = self.revisions_source.as_ref().map(|f| f());
                 let next_seq = state.seq.wrapping_add(1);
                 if self
                     .events
-                    .try_send(DialEvent::StopYouTube { seq: next_seq })
+                    .try_send(DialEvent::StopYouTube {
+                        seq: next_seq,
+                        expected_revs,
+                    })
                     .is_err()
                 {
                     return empty("503 Service Unavailable");
@@ -905,6 +950,7 @@ impl HttpApp {
                     lounge_screen_id: screen_id,
                     seq: next_seq,
                     pending_stop_seq: Some(next_seq),
+                    pending_stop_revs: expected_revs,
                     ..AppState::default()
                 };
                 empty("200 OK")

@@ -175,10 +175,11 @@ pub async fn apply_lounge_command(
             Some(false)
         }
         YouTubeLoungeCommand::Play => {
-            if let Ok((_pb, launch_rev, stop_rev)) = youtube.control_with_revisions("resume", None)
+            if let Ok((_pb, launch_rev, stop_rev, control_rev, _seek_rev)) =
+                youtube.control_with_all_revisions("resume", None)
             {
                 if let Some(p) = player {
-                    let _ = p.resume_for_revisions(launch_rev, stop_rev);
+                    let _ = p.resume_for_revisions(launch_rev, stop_rev, control_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -186,10 +187,11 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::Pause => {
-            if let Ok((_pb, launch_rev, stop_rev)) = youtube.control_with_revisions("pause", None)
+            if let Ok((_pb, launch_rev, stop_rev, control_rev, _seek_rev)) =
+                youtube.control_with_all_revisions("pause", None)
             {
                 if let Some(p) = player {
-                    let _ = p.pause_for_revisions(launch_rev, stop_rev);
+                    let _ = p.pause_for_revisions(launch_rev, stop_rev, control_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -197,11 +199,11 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::SeekTo { position_secs } => {
-            if let Ok((_pb, launch_rev, stop_rev)) =
-                youtube.control_with_revisions("seek", Some(position_secs as i64))
+            if let Ok((_pb, launch_rev, stop_rev, _control_rev, seek_rev)) =
+                youtube.control_with_all_revisions("seek", Some(position_secs as i64))
             {
                 if let Some(p) = player {
-                    let _ = p.seek_for_revisions(position_secs, launch_rev, stop_rev);
+                    let _ = p.seek_for_revisions(position_secs, launch_rev, stop_rev, seek_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -336,7 +338,7 @@ impl YouTubeLounge {
         dial: &Arc<Mutex<Option<DialServer>>>,
         stop_competing: Arc<dyn Fn() + Send + Sync>,
         ui_wake: Arc<dyn Fn() + Send + Sync>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let youtube = Arc::clone(youtube);
         let player = player.clone();
         let dial = Arc::clone(dial);
@@ -353,7 +355,7 @@ impl YouTubeLounge {
                 }
             };
             let complete_non_video_launch = || {
-                youtube.with_playback_locked(|_pb, _cur_l, cur_s| {
+                youtube.with_playback_locked(|_pb, cur_l, cur_s| {
                     let guard = dial.lock().unwrap();
                     let Some(srv) = guard.as_ref() else {
                         return;
@@ -361,7 +363,7 @@ impl YouTubeLounge {
                     if cur_s != expected_revs.1 {
                         let _ = srv.cancel_launch_if_event_current(&dial_event);
                     } else {
-                        let _ = srv.consume_launch_at_stop_rev(&dial_event, expected_revs.1, || ());
+                        let _ = srv.consume_launch_at_revisions(&dial_event, || ((), (cur_l, cur_s)));
                     }
                 });
             };
@@ -382,14 +384,11 @@ impl YouTubeLounge {
                         |commit| {
                             let guard = dial.lock().unwrap();
                             if let Some(srv) = guard.as_ref() {
-                                let _ = srv.consume_launch_at_stop_rev(
-                                    &dial_event,
-                                    expected_revs.1,
-                                    || {
-                                        commit();
-                                        stop_competing();
-                                    },
-                                );
+                                let _ = srv.consume_launch_at_revisions(&dial_event, || {
+                                    commit();
+                                    stop_competing();
+                                    ((), (youtube.launch_revision(), expected_revs.1))
+                                });
                             }
                         },
                     )
@@ -438,7 +437,7 @@ impl YouTubeLounge {
             } else {
                 complete_non_video_launch();
             }
-        });
+        })
     }
 
     pub fn shutdown(&self) {
@@ -914,7 +913,7 @@ mod tests {
         });
         let expected_revs = (yt.launch_revision(), yt.stop_revision());
 
-        YouTubeLounge::dispatch_dial_launch(
+        let _ = YouTubeLounge::dispatch_dial_launch(
             dial_event,
             params,
             expected_revs,
@@ -1025,7 +1024,7 @@ mod tests {
             crate::dial::DialEvent::StopYouTube { .. } => panic!("expected LaunchYouTube"),
         };
         let rev_v2 = (yt.launch_revision(), yt.stop_revision());
-        YouTubeLounge::dispatch_dial_launch(
+        let _ = YouTubeLounge::dispatch_dial_launch(
             ev_v2,
             params_v2,
             rev_v2,

@@ -138,6 +138,9 @@ pub struct RuntimeContext {
     strict_disk_packs: AtomicBool,
     /// A governed media stop is pending for playback owned by the appliance bridge.
     media_stop_requested: AtomicBool,
+    /// `(music_session_epoch, youtube_stop_revision)` recorded when `music.play` stops YouTube so
+    /// the UI projection's `local_just_started` transition reconciles instead of double-stopping.
+    music_youtube_stop: Mutex<Option<(u64, u64)>>,
     /// `turn_id` on which `conversation.end` was most recently invoked.
     conversation_ended_turn_id: AtomicU64,
     /// Last successful Home entity listing (fetched at, entities).
@@ -214,8 +217,31 @@ impl RuntimeContext {
         self.alarm_backend.read().unwrap().clone()
     }
 
+    pub fn request_media_stop(&self) {
+        self.media_stop_requested.store(true, Ordering::Release);
+    }
+
     pub fn take_media_stop_requested(&self) -> bool {
         self.media_stop_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn record_music_youtube_stop(&self, music_epoch: u64, yt_stop_rev: u64) {
+        *self.music_youtube_stop.lock().unwrap() = Some((music_epoch, yt_stop_rev));
+    }
+
+    pub fn take_music_youtube_stop_for_epoch(&self, music_epoch: u64) -> Option<u64> {
+        let mut guard = self.music_youtube_stop.lock().unwrap();
+        match *guard {
+            Some((ep, rev)) if ep == music_epoch => {
+                *guard = None;
+                Some(rev)
+            }
+            Some((ep, _)) if ep < music_epoch => {
+                *guard = None;
+                None
+            }
+            _ => None,
+        }
     }
 
     pub fn strict_disk_packs(&self) -> bool {
@@ -1062,6 +1088,7 @@ impl QuackRuntime {
                 .map(str::to_string),
             strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
             media_stop_requested: AtomicBool::new(false),
+            music_youtube_stop: Mutex::new(None),
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
             home_action_version: AtomicU64::new(0),
@@ -4690,7 +4717,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .map_err(|e| tool_err(format!("YouTube playback failed: {e}")))?;
                         let _ = c.settings.set_active_app("youtube");
                     } else {
-                        let _ = c.youtube.stop();
+                        let music_epoch = c.music.playback_session_epoch();
+                        let (_, yt_stop_rev) = c.youtube.stop_with_revision();
+                        c.record_music_youtube_stop(music_epoch, yt_stop_rev);
                         let _ = c.settings.set_active_app("airplay");
                     }
                     Ok(json!({
