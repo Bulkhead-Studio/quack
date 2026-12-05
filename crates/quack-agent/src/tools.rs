@@ -273,10 +273,21 @@ impl RuntimeContext {
         set_active_app: bool,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
+        self.commit_sound_over_youtube_opt(set_active_app, || publish().map(Some))
+            .map(|opt| opt.expect("unconditional commit_sound_over_youtube returns Some"))
+    }
+
+    /// Like `commit_sound_over_youtube`, but only commits side effects (stopping YouTube,
+    /// ambient, music, and setting `active_app = "sounds"`) when `publish()` returns `Ok(Some(_))`.
+    fn commit_sound_over_youtube_opt<T, E>(
+        &self,
+        set_active_app: bool,
+        publish: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
         let mut outcome = None;
         let _ = self.youtube.stop_if_current(|commit_yt| {
             let res = publish();
-            if res.is_ok() {
+            if matches!(res, Ok(Some(_))) {
                 commit_yt();
                 let _ = self.ambient.stop();
                 let _ = self.music.stop_local();
@@ -1770,19 +1781,30 @@ impl QuackRuntime {
         }
         let cs = self.ctx.canvas.snapshot();
         if cs.active {
-            parts.push(format!("canvas={} (round={}/{})", cs.title, cs.round_index + 1, cs.total_rounds.max(1)));
+            let safe_canvas = crate::policy::redact_live_context_text(&cs.title, 64);
+            parts.push(format!(
+                "canvas={safe_canvas} (round={}/{})",
+                cs.round_index + 1,
+                cs.total_rounds.max(1)
+            ));
         }
         let np = self.ctx.music.now_playing();
         if !np.title.trim().is_empty() && (np.playing || np.paused) {
-            parts.push(format!(
-                "music={} ({})",
-                np.title,
-                if np.paused { "paused" } else { "playing" }
-            ));
+            let safe_music = crate::policy::redact_live_context_text(&np.title, 64);
+            if !safe_music.is_empty() {
+                parts.push(format!(
+                    "music={safe_music} ({})",
+                    if np.paused { "paused" } else { "playing" }
+                ));
+            }
         }
         let yt = self.ctx.youtube.playback_state();
         if matches!(yt.status, crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused)
-            && let Some(title) = yt.title.as_deref().filter(|t| !t.trim().is_empty())
+            && let Some(title) = yt
+                .title
+                .as_deref()
+                .map(|raw| crate::policy::redact_live_context_text(raw, 64))
+                .filter(|t| !t.is_empty())
         {
             parts.push(format!("youtube={title}"));
         }
@@ -1875,18 +1897,21 @@ impl QuackRuntime {
             let np = self.ctx.music.now_playing();
             if !np.title.trim().is_empty() && (np.playing || np.paused) {
                 let state = if np.paused { "paused" } else { "playing" };
-                let artist = if np.artist.trim().is_empty() {
+                let safe_title = crate::policy::redact_live_context_text(&np.title, 80);
+                let safe_artist = crate::policy::redact_live_context_text(&np.artist, 64);
+                let artist = if safe_artist.is_empty() {
                     String::new()
                 } else {
-                    format!(" — {}", np.artist)
+                    format!(" — {safe_artist}")
                 };
-                let src = if np.source_label.trim().is_empty() {
+                let safe_src = crate::policy::redact_live_context_text(&np.source_label, 48);
+                let src = if safe_src.is_empty() {
                     String::new()
                 } else {
-                    format!(", source={}", np.source_label)
+                    format!(", source={safe_src}")
                 };
                 let lyrics = if np.lyrics_visible { ", lyrics=open" } else { "" };
-                Some(format!("{}{artist} ({state}{src}{lyrics})", np.title))
+                Some(format!("{safe_title}{artist} ({state}{src}{lyrics})"))
             } else {
                 None
             }
@@ -1896,7 +1921,11 @@ impl QuackRuntime {
             if matches!(
                 yt.status,
                 crate::youtube::YouTubeStatus::Playing | crate::youtube::YouTubeStatus::Paused
-            ) && let Some(title) = yt.title.as_deref().filter(|t| !t.trim().is_empty())
+            ) && let Some(title) = yt
+                .title
+                .as_deref()
+                .map(|raw| crate::policy::redact_live_context_text(raw, 80))
+                .filter(|t| !t.is_empty())
             {
                 let st = match yt.status {
                     crate::youtube::YouTubeStatus::Playing => "playing",
@@ -1906,7 +1935,8 @@ impl QuackRuntime {
                 let ch = yt
                     .channel
                     .as_deref()
-                    .filter(|c| !c.trim().is_empty())
+                    .map(|raw| crate::policy::redact_live_context_text(raw, 48))
+                    .filter(|c| !c.is_empty())
                     .map(|c| format!(" — {c}"))
                     .unwrap_or_default();
                 Some(format!("{title}{ch} ({st}, {}s/{}s)", yt.position_secs, yt.duration_secs))
@@ -2041,9 +2071,9 @@ impl QuackRuntime {
                         }
                     })
                     .unwrap_or_default();
+                let safe_canvas_title = crate::policy::redact_live_context_text(&cs.title, 80);
                 Some(format!(
-                    "{} (tier={}, round_id={}, score={}/{}, commands=[{}]{live_ui})",
-                    cs.title,
+                    "{safe_canvas_title} (tier={}, round_id={}, score={}/{}, commands=[{}]{live_ui})",
                     cs.tier,
                     cs.round_id,
                     cs.score,
@@ -3240,13 +3270,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         )));
                     }
                     let _ = c.canvas.close();
-                    let had_sound_ambient_bed = c
-                        .sounds
-                        .active()
-                        .is_some_and(|p| p.ambient_bed.is_some());
+                    // Advance presentation fence so any in-flight `sounds.remix` or late play
+                    // cannot reopen Sounds after navigation!
+                    let _ = c.sessions.begin_presentation();
+                    let active_sound_pid = c.sounds.active().map(|p| p.presentation_id);
                     let _ = c.sounds.close();
-                    if had_sound_ambient_bed {
-                        let _ = c.ambient.stop();
+                    if let Some(pid) = active_sound_pid {
+                        let _ = c.ambient.stop_if_owner(pid);
                     }
                     let mut screensaver_started = false;
                     if app == "cameras" {
@@ -3695,15 +3725,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         if let Some(bed_query) = ambient_bed {
                             let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
                             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-                            if let Ok(st) = c.ambient.start(bed_query, None, night_mode, now_ms) {
+                            if let Ok(st) = c.ambient.start_owned(
+                                bed_query,
+                                None,
+                                night_mode,
+                                now_ms,
+                                Some(pres.presentation_id),
+                            ) {
                                 if c.sounds.set_active_ambient_bed(
                                     pres.presentation_id,
                                     st.preset_id.clone(),
                                 ) {
                                     pres.ambient_bed = st.preset_id;
                                 } else {
-                                    // Presentation was superseded before bed attached; stop orphan bed.
-                                    let _ = c.ambient.stop();
+                                    // Presentation was superseded before bed attached; stop ONLY
+                                    // the bed owned by this presentation (never a newer stream!).
+                                    let _ = c.ambient.stop_if_owner(pres.presentation_id);
                                 }
                             }
                         }
@@ -4591,6 +4628,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
+                    // Advance presentation fence so any in-flight `sounds.remix` cannot reopen Sounds.
+                    let _ = c.sessions.begin_presentation();
                     let (stopped_sound, parent_surface) = c.sounds.close();
                     let stopped_ambient = c.ambient.stop();
                     let target_app = if parent_surface == "sounds" || args["return_to_library"] == true {
@@ -4961,9 +5000,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .await
                         .map_err(tool_err)?;
 
-                    let epoch_ms = Utc::now().timestamp_millis().max(0);
                     let variant_label = remix.safe_variant_label.clone();
-                    let new_image_id = format!("{}-remix-{epoch_ms}", pack.id);
+                    let new_image_id = remix.image_id.clone();
                     let mut new_img = crate::state::SoundImage::new(
                         new_image_id.clone(),
                         remix.path.display().to_string(),
@@ -4976,13 +5014,6 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     new_img.focal_y = remix.focal_y;
                     new_img.portrait_mode = "cover".to_string();
 
-                    // Persist losslessly to `<pack_dir>/pack.toml` BEFORE publishing in memory
-                    // so a successful remix never disappears on restart or strips catalog hashes.
-                    c.sounds_pipeline
-                        .persist_remix_to_pack_toml(&remix, &new_image_id)
-                        .await
-                        .map_err(tool_err)?;
-
                     let mut updated_pack = c
                         .sounds
                         .get_pack(&pack.id)
@@ -4991,39 +5022,74 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let new_img_idx = updated_pack.images.len().saturating_sub(1);
                     c.sounds.register_pack(updated_pack.clone());
 
-                    // Immediately project the new remix label into BOTH `variant_labels` AND `tags`
-                    // so SQLite FTS5 `sounds.search` discovers it right away without restart.
-                    if let Ok(Some(mut rec)) = c.pack_index.get(&pack.id) {
-                        let label_present = rec
-                            .variant_labels
-                            .split(',')
-                            .map(str::trim)
-                            .any(|v| v.eq_ignore_ascii_case(&variant_label));
-                        if !label_present {
-                            if !rec.variant_labels.trim().is_empty() {
-                                rec.variant_labels.push_str(", ");
-                            }
-                            rec.variant_labels.push_str(&variant_label);
-                        }
-                        let tag_present = rec
-                            .tags
-                            .split(',')
-                            .map(str::trim)
-                            .any(|v| v.eq_ignore_ascii_case(&variant_label));
-                        if !tag_present {
-                            if !rec.tags.trim().is_empty() {
-                                rec.tags.push_str(", ");
-                            }
-                            rec.tags.push_str(&variant_label);
-                        }
-                        let _ = c.pack_index.upsert(&rec);
-                    }
+                    // Immediately index the new remix label in SQLite FTS5 (`variant_labels` is
+                    // indexed directly in `packs_fts` + prepended so caps never evict the newest remix).
+                    // Propagate index failures so a committed remix is never silently undiscoverable.
+                    let mut rec = match c.pack_index.get(&pack.id).map_err(tool_err)? {
+                        Some(existing) => existing,
+                        None => crate::pack_index::PackRecord {
+                            canonical_id: updated_pack.id.clone(),
+                            subject: updated_pack.subject.clone(),
+                            title: updated_pack.title.clone(),
+                            qualifier: updated_pack.qualifier.clone().unwrap_or_default(),
+                            tags: updated_pack.tags.join(", "),
+                            category: updated_pack
+                                .category
+                                .clone()
+                                .unwrap_or_else(|| "everyday".into()),
+                            generated: updated_pack.generated,
+                            pinned: updated_pack.pinned,
+                            local_path: Some(remix.pack_dir.display().to_string()),
+                            sha256: remix.sha256.clone(),
+                            visual_format: "jpeg".into(),
+                            audio_format: "wav".into(),
+                            ..Default::default()
+                        },
+                    };
+                    let existing_labels: Vec<&str> = rec
+                        .variant_labels
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case(&variant_label))
+                        .collect();
+                    let mut ordered_labels = Vec::with_capacity(existing_labels.len() + 1);
+                    ordered_labels.push(variant_label.as_str());
+                    ordered_labels.extend(existing_labels);
+                    rec.variant_labels = ordered_labels.join(", ");
+                    let existing_tags: Vec<&str> = rec
+                        .tags
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case(&variant_label))
+                        .collect();
+                    let mut ordered_tags = Vec::with_capacity(existing_tags.len() + 1);
+                    ordered_tags.push(variant_label.as_str());
+                    ordered_tags.extend(existing_tags);
+                    rec.tags = ordered_tags.join(", ");
+                    c.pack_index.upsert(&rec).map_err(tool_err)?;
 
-                    // Re-verify presentation ownership right before live display commit.
-                    let still_owner = c.sessions.current_presentation_id() == presentation_id
-                        && c.sessions.current_turn_id() == origin_turn_id
-                        && !c.media_stop_requested.load(Ordering::Acquire);
-                    if !still_owner {
+                    // Atomically verify ownership INSIDE `YouTubeService::playback` + `SoundsCatalog::active`
+                    // locks right at publication time (zero TOCTOU between check and live commit).
+                    let strict_disk = c.strict_disk_packs();
+                    let check_owner = || {
+                        c.sessions.current_presentation_id() == presentation_id
+                            && c.sessions.current_turn_id() == origin_turn_id
+                            && !c.media_stop_requested.load(Ordering::Acquire)
+                    };
+                    let committed = c
+                        .commit_sound_over_youtube_opt(true, || {
+                            c.sounds.play_pack_entry_with_image_if(
+                                presentation_id,
+                                updated_pack,
+                                &lang,
+                                &parent_surface,
+                                strict_disk,
+                                Some(new_img_idx),
+                                check_owner,
+                            )
+                        })
+                        .map_err(tool_err)?;
+                    let Some(pres) = committed else {
                         return Ok(json!({
                             "status": "remixed_superseded",
                             "pack_id": pack.id,
@@ -5033,21 +5099,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             "variant_label": variant_label,
                             "reply_lang": lang,
                         }));
-                    }
-
-                    let strict_disk = c.strict_disk_packs();
-                    let pres = c
-                        .commit_sound_over_youtube(true, || {
-                            c.sounds.play_pack_entry_with_image(
-                                presentation_id,
-                                updated_pack,
-                                &lang,
-                                &parent_surface,
-                                strict_disk,
-                                Some(new_img_idx),
-                            )
-                        })
-                        .map_err(tool_err)?;
+                    };
                     let now_ts = Utc::now().timestamp().max(0) as u64;
                     let _ = c.pack_index.mark_played(&pack.id, now_ts);
 
@@ -14368,7 +14420,7 @@ duration_ms = 3200
         std::fs::write(
             cat_dir.join("pack.toml"),
             "schema_version = 2\nid = \"cat\"\nsubject = \"cat\"\ntitle = \"Cat\"\ncategory = \"animals\"\n\
-             [[photos]]\nid = \"cat-img-1\"\nfile = \"visual.jpg\"\nsha256 = \"deadbeef\"\nauthor = \"Curated Artist\"\nsource = \"wikimedia\"\n\
+             [[ photos ]]\nid = \"cat-img-1\"\nfile = \"visual.jpg\"\nsha256 = \"deadbeef\"\nauthor = \"Curated Artist\"\nsource = \"wikimedia\"\n\
              [[takes]]\nid = \"cat-take-1\"\npath = \"audio.wav\"\nduration_ms = 1000\n",
         )
         .unwrap();
@@ -14414,13 +14466,36 @@ duration_ms = 3200
         );
         let updated_toml = std::fs::read_to_string(cat_dir.join("pack.toml")).unwrap();
         assert!(updated_toml.contains("photos/remix_"), "{updated_toml}");
-        assert!(updated_toml.contains("[[photos]]"), "must preserve [[photos]] layout: {updated_toml}");
+        assert!(updated_toml.contains("[[photos]]"), "must preserve [[photos]] layout even from [[ photos ]]: {updated_toml}");
         assert!(updated_toml.contains("sha256 = \"deadbeef\""), "must preserve existing sha256: {updated_toml}");
         assert!(updated_toml.contains("author = \"Curated Artist\""), "must preserve existing author: {updated_toml}");
         assert!(
             updated_toml.contains("put a birthday hat on the cat"),
             "{updated_toml}"
         );
+        // Active presentation carries exact bound provenance for Screen Eyes (no catalog index drift).
+        let active_pres = rt.ctx.sounds.active().unwrap();
+        assert!(
+            crate::policy::is_trusted_non_personal_visual_provenance(
+                active_pres.image_provenance.as_deref()
+            ),
+            "bound image_provenance must be trusted: {:?}",
+            active_pres.image_provenance
+        );
+        // Pinning after remix must preserve [[ photos ]], sha256, author, and remixed entry losslessly.
+        let _ = rt.ctx.sounds_pipeline.set_pinned("cat", true).unwrap();
+        let pinned_toml = std::fs::read_to_string(cat_dir.join("pack.toml")).unwrap();
+        assert!(pinned_toml.contains("pinned = true"), "{pinned_toml}");
+        assert!(pinned_toml.contains("sha256 = \"deadbeef\""), "{pinned_toml}");
+        assert!(pinned_toml.contains("author = \"Curated Artist\""), "{pinned_toml}");
+        assert!(pinned_toml.contains("photos/remix_"), "{pinned_toml}");
+        // Standalone secret tokens and embedded URLs are stripped before cloud visual egress.
+        let scrubbed = crate::policy::sanitize_for_cloud_visual(
+            "party hat token=topsecret123 (https://private.example/cam)",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(scrubbed, "party hat");
         // Immediate FTS5 discovery of the new remix label without restart.
         let search_hits = rt.ctx.pack_index.search("birthday hat", 5).unwrap().matches;
         assert!(
@@ -14542,6 +14617,36 @@ duration_ms = 3200
         assert_eq!(close_res.output["stopped_sound"], true);
         assert_eq!(close_res.output["stopped_ambient"], true);
         assert!(!rt.ctx.ambient.state().active);
+
+        // Presentation-owned ambient teardown: `stop_if_owner(stale_pid)` MUST NOT kill an
+        // independent user-started ambient stream, while `app.open` stops a Sound-owned bed.
+        let _ = rt.ctx.ambient.start("ocean", None, false, 1000).unwrap();
+        assert!(!rt.ctx.ambient.stop_if_owner(999_999));
+        assert!(rt.ctx.ambient.state().active);
+
+        let play2 = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "duck", "ambient_bed": "rain" }),
+            )
+            .await;
+        assert!(play2.ok, "{:?}", play2.output);
+        assert!(rt.ctx.ambient.state().active);
+        let pid_before_nav = rt.ctx.sessions.current_presentation_id();
+        let nav = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "app.open",
+                json!({ "app": "clock" }),
+            )
+            .await;
+        assert!(nav.ok, "{:?}", nav.output);
+        assert!(!rt.ctx.ambient.state().active, "app.open must stop sound-owned ambient bed");
+        assert!(
+            rt.ctx.sessions.current_presentation_id() > pid_before_nav,
+            "app.open must advance presentation fence so in-flight remixes cannot reopen Sounds"
+        );
     }
 
     #[tokio::test]

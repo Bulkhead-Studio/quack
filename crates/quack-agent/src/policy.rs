@@ -918,8 +918,56 @@ pub fn check_family_safe(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Strip personal/household identifiers (emails, phone numbers, URLs, IPs, household names)
-/// and enforce deterministic family-safety before sending any visual prompt to a cloud provider.
+fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
+    let low = raw_tok.to_ascii_lowercase();
+    let trimmed = raw_tok
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != ':' && c != '/' && c != '.');
+    let is_email = trimmed.contains('@')
+        && trimmed
+            .split_once('@')
+            .is_some_and(|(l, r)| !l.is_empty() && r.contains('.'));
+    let is_url = low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("rtsp://")
+        || low.starts_with("rtmp://")
+        || low.starts_with("ws://")
+        || low.starts_with("wss://")
+        || low.starts_with("file://")
+        || low.starts_with("www.")
+        || low.contains("://");
+    let digit_count = raw_tok.chars().filter(|c| c.is_ascii_digit()).count();
+    let is_phone = digit_count >= 7
+        && raw_tok
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';'));
+    let is_ip = trimmed.parse::<std::net::IpAddr>().is_ok();
+    let is_secret_kv = [
+        "token=",
+        "access_token=",
+        "refresh_token=",
+        "api_key=",
+        "apikey=",
+        "key=",
+        "password=",
+        "passwd=",
+        "pass=",
+        "secret=",
+        "auth=",
+        "bearer=",
+        "sig=",
+        "signature=",
+        "cookie=",
+        "session=",
+        "jwt=",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle));
+    is_email || is_url || is_phone || is_ip || is_secret_kv
+}
+
+/// Strip personal/household identifiers (emails, phone numbers, URLs, IPs, secret key/value
+/// tokens, household names) and enforce deterministic family-safety before sending any visual
+/// prompt to a cloud provider.
 pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result<String, String> {
     let cleaned = sanitize_text(text, 1_500);
     if cleaned.is_empty() {
@@ -929,29 +977,11 @@ pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result
         return Err(format!("visual prompt rejected by family safety ({cat})"));
     }
 
-    // Token-level PII scrubber: strip emails, URLs, IPs, and >=7-digit phone numbers.
-    let mut kept_tokens: Vec<String> = Vec::new();
-    for raw_tok in cleaned.split_whitespace() {
-        let lower = raw_tok.to_ascii_lowercase();
-        let trimmed = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != ':' && c != '/');
-        let is_email = trimmed.contains('@')
-            && trimmed
-                .split_once('@')
-                .is_some_and(|(l, r)| !l.is_empty() && r.contains('.'));
-        let is_url = lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("file://")
-            || lower.starts_with("rtsp://")
-            || lower.starts_with("www.");
-        let digit_count = raw_tok.chars().filter(|c| c.is_ascii_digit()).count();
-        let is_phone = digit_count >= 7 && raw_tok.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';'));
-        let is_ip = trimmed.parse::<std::net::IpAddr>().is_ok();
-        if is_email || is_url || is_phone || is_ip {
-            continue;
-        }
-        kept_tokens.push(raw_tok.to_string());
-    }
-
+    // Unified token-level PII/secret scrubber (strictly at least as strict as live context redaction).
+    let kept_tokens: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|tok| !token_has_private_or_secret_marker(tok))
+        .collect();
     let mut out = kept_tokens.join(" ");
 
     // Strip known household member / room names on word boundaries (case-insensitive).
@@ -998,31 +1028,13 @@ pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result
     Ok(final_out)
 }
 
-/// Redact URLs, emails, query secrets, and control characters from text injected into
-/// `# Recent Activity`, `# Live Device State`, or mid-session silent voice updates.
+/// Redact URLs, emails, IPs, phone numbers, query/header secrets, and control characters from
+/// text injected into `# Recent Activity`, `# Live Device State`, or mid-session silent voice updates.
 pub fn redact_live_context_text(raw: &str, max_chars: usize) -> String {
-    let mut tokens = Vec::new();
-    for tok in raw.split_whitespace() {
-        let low = tok.to_ascii_lowercase();
-        let is_url = low.starts_with("http://")
-            || low.starts_with("https://")
-            || low.starts_with("rtsp://")
-            || low.starts_with("rtmp://")
-            || low.starts_with("ws://")
-            || low.starts_with("wss://")
-            || low.starts_with("file://")
-            || low.contains("://");
-        let is_email = tok.contains('@') && tok.split('@').nth(1).is_some_and(|d| d.contains('.'));
-        let is_secret_kv = low.contains("token=")
-            || low.contains("api_key=")
-            || low.contains("apikey=")
-            || low.contains("password=")
-            || low.contains("secret=");
-        if is_url || is_email || is_secret_kv {
-            continue;
-        }
-        tokens.push(tok);
-    }
+    let tokens: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|tok| !token_has_private_or_secret_marker(tok))
+        .collect();
     sanitize_text(&tokens.join(" "), max_chars)
 }
 
@@ -1127,77 +1139,409 @@ pub fn validate_remix_reference_path(
     Ok(canonical_target)
 }
 
-/// Validate provenance + canonical containment and read the reference image bytes through a
-/// single `O_NOFOLLOW` file descriptor so validation and uploaded bytes are atomically bound
-/// (eliminating TOCTOU filename-swap races).
+#[cfg(unix)]
+mod contained_fs {
+    use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_uint};
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: c_int = 0o40000;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_DIRECTORY: c_int = 0o200000;
+    #[cfg(target_os = "macos")]
+    const O_DIRECTORY: c_int = 0x100000;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_NOFOLLOW: c_int = 0o400000;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: c_int = 0x0100;
+
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: c_int = 0x1000000;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const O_RDONLY: c_int = 0;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const O_WRONLY: c_int = 1;
+
+    #[cfg(target_os = "linux")]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(target_os = "macos")]
+    const O_CREAT: c_int = 0x0200;
+
+    #[cfg(target_os = "linux")]
+    const O_EXCL: c_int = 0o200;
+    #[cfg(target_os = "macos")]
+    const O_EXCL: c_int = 0x0800;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
+        fn renameat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+        ) -> c_int;
+        fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
+        fn fsync(fd: c_int) -> c_int;
+    }
+
+    fn seg_to_cstr(seg: &OsStr) -> Result<CString, String> {
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err("disallowed path segment in contained operation".into());
+        }
+        CString::new(bytes).map_err(|_| "NUL byte in path segment".into())
+    }
+
+    pub(super) fn relative_normal_segments(root: &Path, target: &Path) -> Result<Vec<OsString>, String> {
+        let rel = if target.is_relative() {
+            target
+        } else if let Ok(stripped) = target.strip_prefix(root) {
+            stripped
+        } else {
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| format!("canonicalize trusted root: {e}"))?;
+            target
+                .strip_prefix(&canon_root)
+                .map_err(|_| "path escapes trusted root directory".to_string())?
+        };
+        let mut segs = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let _ = seg_to_cstr(seg)?;
+                    segs.push(seg.to_os_string());
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err("path contains disallowed traversal component".into());
+                }
+            }
+        }
+        if segs.is_empty() {
+            return Err("contained target path must not be empty".into());
+        }
+        Ok(segs)
+    }
+
+    fn open_dir_chain(
+        root: &Path,
+        dir_segments: &[OsString],
+        create_dirs: bool,
+    ) -> Result<OwnedFd, String> {
+        let root_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_CLOEXEC)
+            .open(root)
+            .map_err(|e| format!("open trusted root directory: {e}"))?;
+        let mut cur_fd: OwnedFd = root_file.into();
+        for seg in dir_segments {
+            let c_seg = seg_to_cstr(seg)?;
+            if create_dirs {
+                let rc = unsafe { mkdirat(cur_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(format!("mkdirat '{}': {err}", seg.to_string_lossy()));
+                    }
+                }
+            }
+            let next = unsafe {
+                openat(
+                    cur_fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                )
+            };
+            if next < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "openat contained directory '{}' (symlink/escape blocked): {err}",
+                    seg.to_string_lossy()
+                ));
+            }
+            cur_fd = unsafe { OwnedFd::from_raw_fd(next) };
+        }
+        Ok(cur_fd)
+    }
+
+    pub(super) fn read_file_relative(
+        root: &Path,
+        segments: &[OsString],
+        max_bytes: u64,
+    ) -> Result<(PathBuf, Vec<u8>), String> {
+        let (leaf, parent_segs) = segments
+            .split_last()
+            .ok_or_else(|| "empty contained file path".to_string())?;
+        let dir_fd = open_dir_chain(root, parent_segs, false)?;
+        let c_leaf = seg_to_cstr(leaf)?;
+        let raw_fd = unsafe {
+            openat(
+                dir_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "openat contained file '{}' (symlink/escape blocked): {err}",
+                leaf.to_string_lossy()
+            ));
+        }
+        let mut file = unsafe { File::from_raw_fd(raw_fd) };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("fstat contained file descriptor: {e}"))?;
+        if !meta.is_file() {
+            return Err("contained descriptor is not a regular file".into());
+        }
+        if meta.len() == 0 || meta.len() > max_bytes {
+            return Err(format!(
+                "contained file size out of bounds ({} bytes)",
+                meta.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+        std::io::Read::by_ref(&mut file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read contained file descriptor: {e}"))?;
+        if buf.is_empty() || (buf.len() as u64) > max_bytes {
+            return Err(format!(
+                "contained file byte length out of bounds ({} bytes)",
+                buf.len()
+            ));
+        }
+        let mut resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        for s in segments {
+            resolved.push(s);
+        }
+        Ok((resolved, buf))
+    }
+
+    pub(super) fn write_file_atomic_relative(
+        root: &Path,
+        dir_segments: &[OsString],
+        file_name: &OsStr,
+        bytes: &[u8],
+        create_dirs: bool,
+    ) -> Result<PathBuf, String> {
+        let dir_fd = open_dir_chain(root, dir_segments, create_dirs)?;
+        let c_final = seg_to_cstr(file_name)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{seq}",
+            file_name.to_string_lossy(),
+            std::process::id()
+        );
+        let c_tmp = seg_to_cstr(OsStr::new(&tmp_name))?;
+        let raw_fd = unsafe {
+            openat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o644 as c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("openat atomic temp file '{tmp_name}': {err}"));
+        }
+        let mut tmp_file = unsafe { File::from_raw_fd(raw_fd) };
+        if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+            drop(tmp_file);
+            unsafe {
+                let _ = unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(format!("write/fsync atomic temp file '{tmp_name}': {e}"));
+        }
+        drop(tmp_file);
+
+        let rc = unsafe {
+            renameat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                dir_fd.as_raw_fd(),
+                c_final.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(format!(
+                "renameat '{}' -> '{}': {err}",
+                tmp_name,
+                file_name.to_string_lossy()
+            ));
+        }
+        let _ = unsafe { fsync(dir_fd.as_raw_fd()) };
+
+        let mut final_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        for s in dir_segments {
+            final_path.push(s);
+        }
+        final_path.push(file_name);
+        Ok(final_path)
+    }
+
+    pub(super) fn unlink_file_relative(
+        root: &Path,
+        dir_segments: &[OsString],
+        file_name: &OsStr,
+    ) -> Result<(), String> {
+        let dir_fd = open_dir_chain(root, dir_segments, false)?;
+        let c_name = seg_to_cstr(file_name)?;
+        let rc = unsafe { unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "unlinkat '{}': {err}",
+                    file_name.to_string_lossy()
+                ));
+            }
+        }
+        let _ = unsafe { fsync(dir_fd.as_raw_fd()) };
+        Ok(())
+    }
+}
+
+/// Validate provenance and read a non-personal Sound Pack visual strictly via descriptor-relative
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` traversal from `packs_dir` so neither an ancestor directory
+/// swap nor a leaf symlink swap can ever escape `packs_dir` between check and read.
 pub fn open_validated_non_personal_visual(
     packs_dir: &std::path::Path,
     visual_path: &std::path::Path,
     provenance: Option<&str>,
     max_bytes: u64,
 ) -> Result<(std::path::PathBuf, Vec<u8>), String> {
-    use std::io::Read;
-
-    let canonical_target = validate_remix_reference_path(packs_dir, visual_path, provenance)?;
-    let lstat = std::fs::symlink_metadata(&canonical_target)
-        .map_err(|e| format!("lstat validated non-personal visual: {e}"))?;
-    if !lstat.is_file() || lstat.file_type().is_symlink() {
-        return Err("validated visual is not a regular non-symlink file".into());
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0o100000;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0o400000;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(&canonical_target)
-        .map_err(|e| format!("open validated non-personal visual: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("stat validated visual descriptor: {e}"))?;
-    if !meta.is_file() {
-        return Err("validated visual descriptor is not a regular file".into());
+    if !is_trusted_non_personal_visual_provenance(provenance) {
+        return Err(format!(
+            "remix reference blocked by fail-closed privacy provenance lock ({})",
+            provenance.unwrap_or("missing")
+        ));
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != lstat.dev() || meta.ino() != lstat.ino() {
-            return Err("validated visual changed during open (TOCTOU blocked)".into());
+        let segs = contained_fs::relative_normal_segments(packs_dir, visual_path)?;
+        contained_fs::read_file_relative(packs_dir, &segs, max_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+        let canonical_target = validate_remix_reference_path(packs_dir, visual_path, provenance)?;
+        let mut file = std::fs::File::open(&canonical_target)
+            .map_err(|e| format!("open validated non-personal visual: {e}"))?;
+        let mut buf = Vec::new();
+        file.by_ref()
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read validated visual: {e}"))?;
+        if buf.is_empty() || (buf.len() as u64) > max_bytes {
+            return Err(format!("validated visual byte length out of bounds ({})", buf.len()));
         }
+        Ok((canonical_target, buf))
     }
-    if meta.len() == 0 || meta.len() > max_bytes {
-        return Err(format!(
-            "validated visual size out of bounds ({} bytes)",
-            meta.len()
-        ));
+}
+
+/// Read a file contained strictly under `root` via descriptor-relative `openat(..., O_NOFOLLOW)`.
+pub fn read_contained_file_nofollow(
+    root: &std::path::Path,
+    target_path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        let segs = contained_fs::relative_normal_segments(root, target_path)?;
+        contained_fs::read_file_relative(root, &segs, max_bytes).map(|(_, b)| b)
     }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
-    file.by_ref()
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read validated visual descriptor: {e}"))?;
-    if buf.is_empty() || (buf.len() as u64) > max_bytes {
-        return Err(format!(
-            "validated visual byte length out of bounds ({} bytes)",
-            buf.len()
-        ));
+    #[cfg(not(unix))]
+    {
+        let bytes = std::fs::read(target_path).map_err(|e| format!("read contained file: {e}"))?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err("contained file exceeds max_bytes".into());
+        }
+        Ok(bytes)
     }
-    Ok((canonical_target, buf))
+}
+
+/// Atomically write a file inside `root/<dir_segments>/<file_name>` using descriptor-relative
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` + `renameat` + directory `fsync` so neither `<pack_id>` nor
+/// `photos/` can be swapped to a symlink to redirect writes outside `root`.
+pub fn write_contained_file_atomic(
+    root: &std::path::Path,
+    dir_segments: &[&str],
+    file_name: &str,
+    bytes: &[u8],
+    create_dirs: bool,
+) -> Result<std::path::PathBuf, String> {
+    #[cfg(unix)]
+    {
+        let segs: Vec<std::ffi::OsString> =
+            dir_segments.iter().map(std::ffi::OsString::from).collect();
+        contained_fs::write_file_atomic_relative(
+            root,
+            &segs,
+            std::ffi::OsStr::new(file_name),
+            bytes,
+            create_dirs,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let mut dir = root.to_path_buf();
+        for s in dir_segments {
+            dir.push(s);
+        }
+        if create_dirs {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("create contained dir: {e}"))?;
+        }
+        let final_path = dir.join(file_name);
+        crate::backup::write_file_atomic_durable(&final_path, bytes, 0o644)
+            .map_err(|e| format!("write contained file: {e}"))?;
+        Ok(final_path)
+    }
+}
+
+/// Unlink a file inside `root/<dir_segments>/<file_name>` via descriptor-relative `openat` + `unlinkat`.
+pub fn unlink_contained_file_nofollow(
+    root: &std::path::Path,
+    dir_segments: &[&str],
+    file_name: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let segs: Vec<std::ffi::OsString> =
+            dir_segments.iter().map(std::ffi::OsString::from).collect();
+        contained_fs::unlink_file_relative(root, &segs, std::ffi::OsStr::new(file_name))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut p = root.to_path_buf();
+        for s in dir_segments {
+            p.push(s);
+        }
+        p.push(file_name);
+        let _ = std::fs::remove_file(p);
+        Ok(())
+    }
 }
 
 /// Hard structural privacy guard for mid-session non-personal Screen Eyes.

@@ -53,23 +53,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS packs_fts USING fts5(
     aliases_ru,
     qualifier,
     tags,
+    variant_labels,
     content='packs',
     content_rowid='rowid',
     tokenize='unicode61 remove_diacritics 2'
 );
 CREATE TRIGGER IF NOT EXISTS packs_ai AFTER INSERT ON packs BEGIN
-    INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags)
-    VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags);
+    INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+    VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags, new.variant_labels);
 END;
 CREATE TRIGGER IF NOT EXISTS packs_ad AFTER DELETE ON packs BEGIN
-    INSERT INTO packs_fts(packs_fts, rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags)
-    VALUES ('delete', old.rowid, old.canonical_id, old.subject, old.aliases_en, old.aliases_he, old.aliases_ru, old.qualifier, old.tags);
+    INSERT INTO packs_fts(packs_fts, rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+    VALUES ('delete', old.rowid, old.canonical_id, old.subject, old.aliases_en, old.aliases_he, old.aliases_ru, old.qualifier, old.tags, old.variant_labels);
 END;
 CREATE TRIGGER IF NOT EXISTS packs_au AFTER UPDATE ON packs BEGIN
-    INSERT INTO packs_fts(packs_fts, rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags)
-    VALUES ('delete', old.rowid, old.canonical_id, old.subject, old.aliases_en, old.aliases_he, old.aliases_ru, old.qualifier, old.tags);
-    INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags)
-    VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags);
+    INSERT INTO packs_fts(packs_fts, rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+    VALUES ('delete', old.rowid, old.canonical_id, old.subject, old.aliases_en, old.aliases_he, old.aliases_ru, old.qualifier, old.tags, old.variant_labels);
+    INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+    VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags, new.variant_labels);
 END;
 ";
 
@@ -507,7 +508,7 @@ impl PackIndex {
                 rec.duration_ms as i64,
                 rec.play_count as i64,
                 rec.created_at_unix as i64,
-                sanitize_text(&rec.variant_labels, 256),
+                sanitize_text(&rec.variant_labels, 512),
                 i64::from(rec.generated),
                 i64::from(rec.pinned),
                 rec.size_bytes as i64,
@@ -1442,6 +1443,39 @@ fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
          ON packs(category, generated, pinned, last_played_at, play_count, created_at_unix);",
     )
     .map_err(|e| format!("create idx_packs_cat_sort: {e}"))?;
+    let fts_has_variants: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('packs_fts') WHERE name = 'variant_labels'")
+        .map_err(|e| format!("check packs_fts variant_labels: {e}"))?
+        .exists([])
+        .map_err(|e| format!("query packs_fts variant_labels: {e}"))?;
+    if !fts_has_variants {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS packs_ai;
+             DROP TRIGGER IF EXISTS packs_ad;
+             DROP TRIGGER IF EXISTS packs_au;
+             DROP TABLE IF EXISTS packs_fts;
+             CREATE VIRTUAL TABLE packs_fts USING fts5(
+                 canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels,
+                 content='packs', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER packs_ai AFTER INSERT ON packs BEGIN
+                 INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+                 VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags, new.variant_labels);
+             END;
+             CREATE TRIGGER packs_ad AFTER DELETE ON packs BEGIN
+                 INSERT INTO packs_fts(packs_fts, rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+                 VALUES ('delete', old.rowid, old.canonical_id, old.subject, old.aliases_en, old.aliases_he, old.aliases_ru, old.qualifier, old.tags, old.variant_labels);
+             END;
+             CREATE TRIGGER packs_au AFTER UPDATE ON packs BEGIN
+                 INSERT INTO packs_fts(packs_fts, rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+                 VALUES ('delete', old.rowid, old.canonical_id, old.subject, old.aliases_en, old.aliases_he, old.aliases_ru, old.qualifier, old.tags, old.variant_labels);
+                 INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
+                 VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags, new.variant_labels);
+             END;
+             INSERT INTO packs_fts(packs_fts) VALUES('rebuild');",
+        )
+        .map_err(|e| format!("migrate packs_fts variant_labels: {e}"))?;
+    }
     Ok(())
 }
 

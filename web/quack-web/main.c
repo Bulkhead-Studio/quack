@@ -921,7 +921,7 @@ static void on_canvas_load(const struct hcw_canvas_load *m)
 
 static void on_canvas_command(const struct hcw_canvas_json *m)
 {
-    if (!app.canvas_mode || !app.web_view)
+    if (!app.canvas_mode || !app.web_view || !app.ready)
         return;
     const char *json_ptr = hcw_canvas_json_str(m);
     if (!json_ptr || m->json_len == 0 || memchr(json_ptr, 0, m->json_len) != NULL)

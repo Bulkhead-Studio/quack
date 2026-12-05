@@ -233,6 +233,11 @@ impl CanvasUiState {
             }
         }
 
+        if self.web.is_disconnected() {
+            // Clear Slint's borrowed texture BEFORE forgetting WPE GL textures on helper EOF!
+            self.clear_stage(screen);
+        }
+
         if Some(portrait) != self.last_portrait {
             self.last_portrait = Some(portrait);
             if self.web.is_open() {
@@ -393,7 +398,10 @@ impl CanvasUiState {
             self.clear_stage(screen);
         }
 
-        self.web.idle_teardown_if_due(Instant::now());
+        if self.web.is_disconnected() || self.web.is_idle_teardown_due(Instant::now()) {
+            // Clear Slint's borrowed texture reference BEFORE tearing down WPE GL textures!
+            self.clear_stage(screen);
+        }
 
         // Project Play Library cards when on "play" page (or when dirty / periodic 500 ms).
         let on_play_page = screen.get_page() == "play";
@@ -433,10 +441,8 @@ impl CanvasUiState {
 
     fn clear_stage(&mut self, screen: &impl Screen) {
         // Clear Slint's borrowed texture reference BEFORE tearing down WPE GL textures!
-        if self.last_active {
+        if self.last_active || self.web.is_disconnected() || self.web.is_open() || self.web.wpe_active() {
             screen.set_canvas_stage(&empty_canvas_stage());
-        }
-        if self.last_active || self.web.is_open() || self.web.wpe_active() {
             self.web.close();
         }
         self.last_active = false;

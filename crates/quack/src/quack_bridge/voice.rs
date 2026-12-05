@@ -1674,6 +1674,9 @@ impl QuackApplianceController {
                         {
                             if let Some(id) = presentation_id {
                                 runtime.ctx.sounds.stop_presentation(id);
+                                // Also tear down any ambient bed owned by this cancelled/late presentation
+                                // without touching independent or newer ambient streams.
+                                let _ = runtime.ctx.ambient.stop_if_owner(id);
                                 ui_dirty.mark();
                             }
                             continue;
@@ -2959,13 +2962,10 @@ impl QuackApplianceController {
                             opening_guard.reset();
                             consecutive_zero_pcm_bytes = 0;
                             if let Some(id) = voice_sound.take() {
-                                let had_bed = runtime.ctx.sounds.active().is_some_and(|p| {
-                                    p.presentation_id == id && p.ambient_bed.is_some()
-                                });
                                 runtime.ctx.sounds.stop_audio_for_presentation(id);
-                                if had_bed {
-                                    let _ = runtime.ctx.ambient.stop();
-                                }
+                                // Stop ONLY an ambient bed owned by this presentation (never an
+                                // independent user-started ambient stream or a newer presentation).
+                                let _ = runtime.ctx.ambient.stop_if_owner(id);
                             }
                             next_input_complete = false;
                             capture_bg.lock().unwrap().cancel();
@@ -3948,18 +3948,10 @@ async fn maybe_push_non_personal_screen_eye(
             packs_dir.join(p)
         }
     };
-    // Require the REAL per-image provenance from the installed SoundPackEntry (never fabricate
-    // provenance from `pres.generated`, so unattributed images fail closed).
-    let provenance: Option<String> = runtime
-        .ctx
-        .sounds
-        .get_pack(&pres.pack_id)
-        .and_then(|pack| {
-            pack.images
-                .get(pres.image_index)
-                .or_else(|| pack.images.first())
-                .and_then(|img| img.provenance.clone())
-        });
+    // Use the exact per-image provenance snapshotted onto `ActiveSoundPresentation` at commit time
+    // alongside `pres.visual_path` (never look up provenance by index from a mutable catalog, and
+    // never fabricate provenance from `pres.generated`, so unattributed images fail closed).
+    let provenance: Option<String> = pres.image_provenance.clone();
     if !quack_agent::policy::is_non_personal_screen_frame_allowed(
         &active_app,
         packs_dir,

@@ -597,7 +597,9 @@ pub struct SoundsPipeline {
     pending_by_key: Arc<Mutex<HashMap<String, PendingCreate>>>,
     ready_tx: broadcast::Sender<PackReadyEvent>,
     pending_ready: Arc<Mutex<VecDeque<PackReadyEvent>>>,
-    remix_lock: tokio::sync::Mutex<()>,
+    /// Shared per-pipeline lock serializing ALL `pack.toml` mutations (`remix_pack_visual`,
+    /// `set_pinned`) so concurrent remixes and pin toggles can never clobber each other.
+    pack_manifest_lock: Arc<Mutex<()>>,
 }
 
 impl SoundsPipeline {
@@ -638,7 +640,7 @@ impl SoundsPipeline {
             pending_by_key: Arc::new(Mutex::new(HashMap::new())),
             ready_tx,
             pending_ready: Arc::new(Mutex::new(VecDeque::new())),
-            remix_lock: tokio::sync::Mutex::new(()),
+            pack_manifest_lock: Arc::new(Mutex::new(())),
         };
         // Crash recovery: discard any orphaned staging directories left from prior crashes.
         let _ = pipeline.recover_staging();
@@ -1204,6 +1206,7 @@ impl SoundsPipeline {
 #[derive(Debug, Clone)]
 pub struct RemixVisualResult {
     pub pack_dir: PathBuf,
+    pub image_id: String,
     pub path: PathBuf,
     pub relative_path: String,
     pub safe_variant_label: String,
@@ -1215,6 +1218,48 @@ pub struct RemixVisualResult {
     pub focal_x: f32,
     pub focal_y: f32,
     pub provenance: String,
+}
+
+static REMIX_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Losslessly update or insert the top-level `pinned = <bool>` key in raw `pack.toml` text
+/// without touching `[[photos]]`, `[[images]]`, `sha256`, attribution, or comments.
+fn update_toml_top_level_pinned(raw: &str, pinned: bool) -> Result<String, String> {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_top_level = true;
+    let mut replaced = false;
+    let pinned_line = format!("pinned = {}", if pinned { "true" } else { "false" });
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if in_top_level && trimmed.starts_with('[') {
+            if !replaced {
+                out_lines.push(pinned_line.clone());
+                replaced = true;
+            }
+            in_top_level = false;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_top_level
+            && let Some(rest) = trimmed.strip_prefix("pinned")
+            && rest.trim_start().starts_with('=')
+        {
+            if !replaced {
+                out_lines.push(pinned_line.clone());
+                replaced = true;
+            }
+            continue;
+        }
+        out_lines.push(line.to_string());
+    }
+    if !replaced {
+        out_lines.push(pinned_line);
+    }
+    let mut updated = out_lines.join("\n");
+    updated.push('\n');
+    let _: SoundPackTomlManifest = toml::from_str(&updated)
+        .map_err(|e| format!("validate updated pinned pack.toml: {e}"))?;
+    Ok(updated)
 }
 
 /// Re-encode a decoded reference image into clean metadata/EXIF/GPS-free RGB JPEG bytes
@@ -1237,15 +1282,19 @@ fn strip_metadata_reencode_jpeg(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 impl SoundsPipeline {
-    /// Remix an existing non-personal Sound Pack's visual via Gemini multimodal image editing.
+    /// Remix an existing non-personal Sound Pack's visual via Gemini multimodal image editing
+    /// and atomically commit BOTH the new JPEG under `<pack_dir>/photos/` AND the lossless
+    /// `pack.toml` append under `self.pack_manifest_lock`.
     ///
     /// Enforces all 5 privacy/safety layers:
-    /// 1. Single PII-scrubbed + family-safe instruction shared across generator, critic, and labels.
-    /// 2. Hard fail-closed provenance + single-descriptor `O_NOFOLLOW` read (`open_validated_non_personal_visual`)
-    ///    blocking missing/personal provenance, symlink swaps, camera frames, and Photo Frame paths.
+    /// 1. Single PII/URL/secret-scrubbed + family-safe instruction shared across generator, critic, and labels.
+    /// 2. Hard fail-closed provenance + descriptor-relative `openat(O_DIRECTORY|O_NOFOLLOW)` read
+    ///    (`open_validated_non_personal_visual`) blocking missing/personal provenance, ancestor/leaf symlink
+    ///    swaps, camera frames, and Photo Frame paths.
     /// 3. Clean EXIF/GPS-stripping RGB JPEG re-encode prior to cloud upload.
     /// 4. Pre-display fail-closed `GeminiVisualCritic` + Gemini `BLOCK_LOW_AND_ABOVE`.
-    /// 5. Symlink-safe, durable atomic write strictly inside `<pack_dir>/photos/` + lossless `pack.toml` append.
+    /// 5. Descriptor-relative `openat`/`renameat` atomic write strictly inside `<pack_dir>/photos/` +
+    ///    lossless `pack.toml` append under `self.pack_manifest_lock` with orphan rollback on failure.
     pub async fn remix_pack_visual(
         &self,
         pack: &SoundPackEntry,
@@ -1263,7 +1312,7 @@ impl SoundsPipeline {
         if clean_instruction.chars().count() > 240 {
             return Err("remix instruction exceeds 240 character limit".into());
         }
-        // Scrub household PII/URLs/emails + check family safety ONCE and reuse the safe form everywhere.
+        // Scrub household PII/URLs/emails/secret tokens + check family safety ONCE and reuse everywhere.
         let safe_instruction =
             crate::policy::sanitize_for_cloud_visual(&clean_instruction, blocked_pii_names)?;
         let safe_display = crate::policy::redact_live_context_text(&safe_instruction, 120);
@@ -1286,7 +1335,7 @@ impl SoundsPipeline {
         }
         let provenance = selected_img.and_then(|img| img.provenance.as_deref());
 
-        // Single-descriptor O_NOFOLLOW validation + read (zero TOCTOU) + EXIF/GPS-free JPEG re-encode.
+        // Descriptor-relative O_NOFOLLOW validation + read (zero TOCTOU) + EXIF/GPS-free JPEG re-encode.
         const MAX_REF_BYTES: u64 = 12 * 1024 * 1024;
         let root_for_read = self.root_dir.clone();
         let ref_path_owned = PathBuf::from(ref_path_str);
@@ -1330,6 +1379,7 @@ impl SoundsPipeline {
             .fetch_visual_planned(subject, Some(&safe_instruction), &hint, &|| false)
             .await?;
         let (width, height, compact_bytes, ext, _) = validate_and_compact_visual(&asset.bytes)?;
+        let bytes_len = compact_bytes.len();
         let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_bytes);
         let digest = sha256_hex(&compact_bytes);
 
@@ -1356,161 +1406,222 @@ impl SoundsPipeline {
             }
             dir
         };
-
-        let photos_dir = pack_dir.join("photos");
-        if let Ok(meta) = std::fs::symlink_metadata(&photos_dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err("remix photos directory must not be a symlink".into());
-        }
-        tokio::fs::create_dir_all(&photos_dir)
-            .await
-            .map_err(|e| format!("create remix photos dir: {e}"))?;
-        let canonical_photos = std::fs::canonicalize(&photos_dir)
-            .map_err(|e| format!("canonicalize remix photos dir: {e}"))?;
-        if !canonical_photos.starts_with(&pack_dir) {
-            return Err("remix photos directory escapes pack_dir".into());
+        let rel_pack_segs: Vec<String> = pack_dir
+            .strip_prefix(&canonical_root)
+            .map_err(|_| "remix pack directory escapes packs_dir".to_string())?
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(seg) => Some(seg.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        if rel_pack_segs.is_empty() {
+            return Err("remix pack relative directory is empty".into());
         }
 
-        let epoch_ms = Utc::now().timestamp_millis().max(0);
-        let file_name = format!("remix_{epoch_ms}.{ext}");
-        let final_path = canonical_photos.join(&file_name);
-        crate::backup::write_file_atomic_durable(&final_path, &compact_bytes, 0o644)
+        // Allocate unique filename + image ID AND commit JPEG + lossless `pack.toml` append
+        // atomically under `self.pack_manifest_lock` (serialized with `set_pinned` and other remixes).
+        let lock = Arc::clone(&self.pack_manifest_lock);
+        let root_dir = self.root_dir.clone();
+        let pack_id = pack.id.clone();
+        let ext_owned = ext.to_string();
+        let provenance_out = asset.provenance.clone();
+        let safe_variant_label_c = safe_variant_label.clone();
+        let safe_caption_c = safe_caption.clone();
+        let digest_c = digest.clone();
+        let pack_dir_c = pack_dir.clone();
+
+        let (image_id, final_path, relative_path) = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap();
+            let epoch_ms = Utc::now().timestamp_millis().max(0);
+            let seq = REMIX_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let file_name = format!("remix_{epoch_ms}_{seq}.{ext_owned}");
+            let image_id = format!("{pack_id}-remix-{epoch_ms}-{seq}");
+            let relative_path = format!("photos/{file_name}");
+
+            let mut photos_segs: Vec<&str> = rel_pack_segs.iter().map(String::as_str).collect();
+            photos_segs.push("photos");
+            let pack_segs: Vec<&str> = rel_pack_segs.iter().map(String::as_str).collect();
+
+            // 1. Descriptor-relative atomic JPEG write strictly inside `<root>/<pack>/photos/`.
+            let final_path = crate::policy::write_contained_file_atomic(
+                &root_dir,
+                &photos_segs,
+                &file_name,
+                &compact_bytes,
+                true,
+            )
             .map_err(|e| format!("commit remix visual atomically: {e}"))?;
+
+            // 2. Descriptor-relative lossless `pack.toml` read + TOML-parsed array detection +
+            //    validation + atomic commit. On ANY failure, unlink the newly written JPEG so
+            //    zero orphan file is left behind!
+            let manifest_res: Result<(), String> = (|| {
+                let toml_bytes = crate::policy::read_contained_file_nofollow(
+                    &root_dir,
+                    &pack_dir_c.join("pack.toml"),
+                    1024 * 1024,
+                )
+                .map_err(|e| format!("read pack.toml for remix append: {e}"))?;
+                let existing = String::from_utf8(toml_bytes)
+                    .map_err(|e| format!("pack.toml is not valid UTF-8: {e}"))?;
+                let parsed_val: toml::Value = toml::from_str(&existing)
+                    .map_err(|e| format!("parse existing pack.toml: {e}"))?;
+                let uses_photos_array = parsed_val
+                    .as_table()
+                    .is_some_and(|t| t.contains_key("photos") && !t.contains_key("images"));
+
+                let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+                let entry_block = if uses_photos_array {
+                    format!(
+                        "\n[[photos]]\n\
+                         id = {}\n\
+                         file = {}\n\
+                         width = {}\n\
+                         height = {}\n\
+                         bytes = {}\n\
+                         sha256 = {}\n\
+                         focal_x = {:.3}\n\
+                         focal_y = {:.3}\n\
+                         portrait_mode = \"cover\"\n\
+                         variant_label = {}\n\
+                         caption = {}\n\
+                         generated = true\n\
+                         source = {}\n",
+                        q(&image_id),
+                        q(&relative_path),
+                        width,
+                        height,
+                        compact_bytes.len(),
+                        q(&digest_c),
+                        focal_x,
+                        focal_y,
+                        q(&safe_variant_label_c),
+                        q(&safe_caption_c),
+                        q(&provenance_out),
+                    )
+                } else {
+                    format!(
+                        "\n[[images]]\n\
+                         id = {}\n\
+                         path = {}\n\
+                         focal_x = {:.3}\n\
+                         focal_y = {:.3}\n\
+                         portrait_mode = \"cover\"\n\
+                         variant_label = {}\n\
+                         caption = {}\n\
+                         generated = true\n\
+                         provenance = {}\n",
+                        q(&image_id),
+                        q(&relative_path),
+                        focal_x,
+                        focal_y,
+                        q(&safe_variant_label_c),
+                        q(&safe_caption_c),
+                        q(&provenance_out),
+                    )
+                };
+
+                let mut combined = existing;
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&entry_block);
+                let _: SoundPackTomlManifest = toml::from_str(&combined)
+                    .map_err(|e| format!("validate appended pack.toml: {e}"))?;
+                let _ = crate::policy::write_contained_file_atomic(
+                    &root_dir,
+                    &pack_segs,
+                    "pack.toml",
+                    combined.as_bytes(),
+                    false,
+                )
+                .map_err(|e| format!("persist pack.toml: {e}"))?;
+                Ok(())
+            })();
+
+            if let Err(err) = manifest_res {
+                let _ = crate::policy::unlink_contained_file_nofollow(
+                    &root_dir,
+                    &photos_segs,
+                    &file_name,
+                );
+                return Err(err);
+            }
+            Ok::<(String, PathBuf, String), String>((image_id, final_path, relative_path))
+        })
+        .await
+        .map_err(|e| format!("remix atomic commit task failed: {e}"))??;
 
         Ok(RemixVisualResult {
             pack_dir,
+            image_id,
             path: final_path,
-            relative_path: format!("photos/{file_name}"),
+            relative_path,
             safe_variant_label,
             safe_caption,
             width,
             height,
-            bytes_len: compact_bytes.len(),
+            bytes_len,
             sha256: digest,
             focal_x,
             focal_y,
             provenance: asset.provenance,
         })
     }
-
-    /// Losslessly append a newly committed remix photo onto `<pack_dir>/pack.toml` under
-    /// `self.remix_lock`, preserving all existing `[[photos]]` / `[[images]]`, `sha256`,
-    /// attribution, and catalog fields without lossy re-serialization.
-    pub async fn persist_remix_to_pack_toml(
-        &self,
-        remix: &RemixVisualResult,
-        image_id: &str,
-    ) -> Result<(), String> {
-        let _guard = self.remix_lock.lock().await;
-        let toml_path = remix.pack_dir.join("pack.toml");
-        if !toml_path.is_file() {
-            return Err(format!(
-                "pack manifest missing at {}",
-                toml_path.display()
-            ));
-        }
-        if std::fs::symlink_metadata(&toml_path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-        {
-            return Err("pack.toml must not be a symlink".into());
-        }
-        let existing = std::fs::read_to_string(&toml_path)
-            .map_err(|e| format!("read {}: {e}", toml_path.display()))?;
-        let uses_photos_array = existing.contains("[[photos]]") && !existing.contains("[[images]]");
-        let q = |s: &str| toml::Value::String(s.to_string()).to_string();
-        let entry_block = if uses_photos_array {
-            format!(
-                "\n[[photos]]\n\
-                 id = {}\n\
-                 file = {}\n\
-                 width = {}\n\
-                 height = {}\n\
-                 bytes = {}\n\
-                 sha256 = {}\n\
-                 focal_x = {:.3}\n\
-                 focal_y = {:.3}\n\
-                 portrait_mode = \"cover\"\n\
-                 variant_label = {}\n\
-                 caption = {}\n\
-                 generated = true\n\
-                 source = {}\n",
-                q(image_id),
-                q(&remix.relative_path),
-                remix.width,
-                remix.height,
-                remix.bytes_len,
-                q(&remix.sha256),
-                remix.focal_x,
-                remix.focal_y,
-                q(&remix.safe_variant_label),
-                q(&remix.safe_caption),
-                q(&remix.provenance),
-            )
-        } else {
-            format!(
-                "\n[[images]]\n\
-                 id = {}\n\
-                 path = {}\n\
-                 focal_x = {:.3}\n\
-                 focal_y = {:.3}\n\
-                 portrait_mode = \"cover\"\n\
-                 variant_label = {}\n\
-                 caption = {}\n\
-                 generated = true\n\
-                 provenance = {}\n",
-                q(image_id),
-                q(&remix.relative_path),
-                remix.focal_x,
-                remix.focal_y,
-                q(&remix.safe_variant_label),
-                q(&remix.safe_caption),
-                q(&remix.provenance),
-            )
-        };
-        let mut combined = existing;
-        if !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&entry_block);
-        // Validate updated TOML parses cleanly before atomic commit.
-        let _: SoundPackTomlManifest = toml::from_str(&combined)
-            .map_err(|e| format!("validate appended pack.toml: {e}"))?;
-        crate::backup::write_file_atomic_durable(&toml_path, combined.as_bytes(), 0o644)
-            .map_err(|e| format!("persist {}: {e}", toml_path.display()))?;
-        Ok(())
-    }
 }
 
 impl SoundsPipeline {
-    /// Toggle pin status on a Pack in SQLite FTS5, on-disk `pack.toml` (and legacy `manifest.json`
-    /// if present), and live SoundsCatalog so favorites are protected from 112 MiB LRU eviction.
+    /// Toggle pin status on a Pack in SQLite FTS5, on-disk `pack.toml` (losslessly under
+    /// `self.pack_manifest_lock`, preserving `[[photos]]`/hashes/attribution), legacy
+    /// `manifest.json` if present, and live SoundsCatalog so favorites are protected from LRU eviction.
     pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {
+        let _guard = self.pack_manifest_lock.lock().unwrap();
         let updated = self.pack_index.set_pinned(canonical_id, pinned)?;
-        let pack_dir = self.installed_dir().join(canonical_id);
-        let toml_path = pack_dir.join("pack.toml");
-        if toml_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&toml_path)
-            && let Ok(mut parsed) = toml::from_str::<SoundPackTomlManifest>(&raw)
-        {
-            parsed.pinned = pinned;
-            if let Ok(serialized) = toml::to_string_pretty(&parsed) {
-                let tmp = toml_path.with_extension("toml.tmp");
-                let _ = std::fs::write(&tmp, serialized.as_bytes());
-                let _ = std::fs::rename(&tmp, &toml_path);
+
+        // Support both `<root>/installed/<id>` and flat `<root>/<id>` pack directories.
+        let candidates: Vec<(Vec<&str>, PathBuf)> = vec![
+            (vec!["installed", canonical_id], self.installed_dir().join(canonical_id)),
+            (vec![canonical_id], self.root_dir.join(canonical_id)),
+        ];
+        for (dir_segs, pack_dir) in candidates {
+            let toml_path = pack_dir.join("pack.toml");
+            if toml_path.is_file()
+                && let Ok(bytes) = crate::policy::read_contained_file_nofollow(
+                    &self.root_dir,
+                    &toml_path,
+                    1024 * 1024,
+                )
+                && let Ok(raw) = String::from_utf8(bytes)
+                && let Ok(patched) = update_toml_top_level_pinned(&raw, pinned)
+            {
+                let _ = crate::policy::write_contained_file_atomic(
+                    &self.root_dir,
+                    &dir_segs,
+                    "pack.toml",
+                    patched.as_bytes(),
+                    false,
+                );
             }
-        }
-        let manifest_path = pack_dir.join("manifest.json");
-        if manifest_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&manifest_path)
-            && let Ok(mut manifest) = serde_json::from_str::<PackManifest>(&raw)
-        {
-            manifest.pinned = pinned;
-            if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
-                let tmp = manifest_path.with_extension("json.tmp");
-                let _ = std::fs::write(&tmp, bytes);
-                let _ = std::fs::rename(&tmp, &manifest_path);
+            let manifest_path = pack_dir.join("manifest.json");
+            if manifest_path.is_file()
+                && let Ok(bytes) = crate::policy::read_contained_file_nofollow(
+                    &self.root_dir,
+                    &manifest_path,
+                    1024 * 1024,
+                )
+                && let Ok(mut manifest) = serde_json::from_slice::<PackManifest>(&bytes)
+            {
+                manifest.pinned = pinned;
+                if let Ok(encoded) = serde_json::to_vec_pretty(&manifest) {
+                    let _ = crate::policy::write_contained_file_atomic(
+                        &self.root_dir,
+                        &dir_segs,
+                        "manifest.json",
+                        &encoded,
+                        false,
+                    );
+                }
             }
         }
         if let Some(mut entry) = self.catalog.get_pack(canonical_id) {

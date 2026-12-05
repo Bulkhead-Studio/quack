@@ -461,15 +461,21 @@ impl QuackUiDriver {
         let screensaver_active_now = screen.get_quack_screensaver_active();
         if screensaver_active_now != self.last_observed_screensaver_active {
             self.last_observed_screensaver_active = screensaver_active_now;
+            // Record both rising AND falling edges cleanly WITHOUT mutating `settings.active_app`,
+            // so ScreensaverUiState's app-switch guard never self-dismisses Photo Frame while Live
+            // voice still receives immediate updates when Photo Frame starts OR auto-dismisses.
             if screensaver_active_now {
-                // Record the overlay moment cleanly WITHOUT mutating `settings.active_app`,
-                // so ScreensaverUiState's app-switch guard does not self-dismiss Photo Frame
-                // when Photo Frame auto-started over Clock.
                 self.controller
                     .runtime
                     .ctx
                     .events
                     .record_screen_moment("photos", "Photo Frame active");
+            } else {
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment(&settings.active_app, "Photo Frame dismissed");
             }
         }
         if !app_open_changed {

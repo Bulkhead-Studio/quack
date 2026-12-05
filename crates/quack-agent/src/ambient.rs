@@ -186,6 +186,9 @@ pub trait AmbientPlaybackBackend: Send + Sync {
 #[derive(Default)]
 struct Inner {
     state: AmbientSessionState,
+    /// Optional Sound Pack presentation ID that owns this layered ambient bed (`sounds.play(ambient_bed=...)`).
+    /// `None` means the ambient stream was started independently by the user (`sounds.ambient`).
+    owner_presentation_id: Option<u64>,
     #[cfg_attr(not(test), allow(dead_code))]
     suppress_tts_on_stop: bool,
 }
@@ -229,6 +232,19 @@ impl AmbientController {
         night_mode: bool,
         now_ms: u64,
     ) -> Result<AmbientSessionState, String> {
+        self.start_owned(query, sleep_mins, night_mode, now_ms, None)
+    }
+
+    /// Start an ambient soundscape optionally owned by a specific Sound Pack `presentation_id`
+    /// so teardown (`stop_if_owner`) stops ONLY this bed and never clobbers a newer or user-owned stream.
+    pub fn start_owned(
+        &self,
+        query: &str,
+        sleep_mins: Option<u32>,
+        night_mode: bool,
+        now_ms: u64,
+        owner_presentation_id: Option<u64>,
+    ) -> Result<AmbientSessionState, String> {
         let preset = match match_ambient_preset(query) {
             Some(p) => p,
             None if night_mode => night_fallback_preset(),
@@ -269,6 +285,7 @@ impl AmbientController {
             sleep_end_ms,
             fade_started: false,
         };
+        guard.owner_presentation_id = owner_presentation_id;
         guard.suppress_tts_on_stop = sleep_end_ms.is_some();
         Ok(guard.state.clone())
     }
@@ -301,6 +318,31 @@ impl AmbientController {
             let was = guard.state.active || guard.state.sleep_end_ms.is_some();
             let src = guard.state.source_id;
             guard.state = AmbientSessionState::default();
+            guard.owner_presentation_id = None;
+            guard.suppress_tts_on_stop = false;
+            was.then_some(src)
+        };
+        let Some(src) = prev else {
+            return false;
+        };
+        if let Some(be) = self.backend.read().unwrap().as_ref() {
+            be.stop_ambient(src);
+        }
+        true
+    }
+
+    /// Stop active ambient playback ONLY if it is owned by `presentation_id`.
+    /// Prevents late/superseded Sound Pack presentations from killing a newer or user-owned stream.
+    pub fn stop_if_owner(&self, presentation_id: u64) -> bool {
+        let prev = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.owner_presentation_id != Some(presentation_id) {
+                return false;
+            }
+            let was = guard.state.active || guard.state.sleep_end_ms.is_some();
+            let src = guard.state.source_id;
+            guard.state = AmbientSessionState::default();
+            guard.owner_presentation_id = None;
             guard.suppress_tts_on_stop = false;
             was.then_some(src)
         };

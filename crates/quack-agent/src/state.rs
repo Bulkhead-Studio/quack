@@ -2737,6 +2737,10 @@ pub struct ActiveSoundPresentation {
     #[serde(default)]
     pub audio_path: String,
     pub visual_path: String,
+    /// Per-image provenance snapshotted from the exact `SoundImage` at presentation commit time
+    /// so Screen Eyes never pairs a presentation path with a stale catalog index lookup.
+    #[serde(default)]
+    pub image_provenance: Option<String>,
     #[serde(default = "default_focal_coord")]
     pub focal_x: f32,
     #[serde(default = "default_focal_coord")]
@@ -3276,6 +3280,31 @@ impl SoundsCatalog {
         strict_disk: bool,
         forced_image_index: Option<usize>,
     ) -> Result<ActiveSoundPresentation, String> {
+        self.play_pack_entry_with_image_if(
+            presentation_id,
+            pack,
+            lang,
+            parent_surface,
+            strict_disk,
+            forced_image_index,
+            || true,
+        )
+        .map(|opt| opt.expect("unconditional play_pack_entry_with_image always commits"))
+    }
+
+    /// Atomically commit a sound presentation ONLY if `allow_commit()` still returns `true`
+    /// while holding the presentation & RAM locks (zero TOCTOU between fence check and install).
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_pack_entry_with_image_if(
+        &self,
+        presentation_id: u64,
+        pack: SoundPackEntry,
+        lang: &str,
+        parent_surface: &str,
+        strict_disk: bool,
+        forced_image_index: Option<usize>,
+        allow_commit: impl FnOnce() -> bool,
+    ) -> Result<Option<ActiveSoundPresentation>, String> {
         let (default_image_idx, take_idx) = self.select_indices_for_play(&pack);
         let image_idx = forced_image_index
             .filter(|&i| i < pack.images.len())
@@ -3332,13 +3361,6 @@ impl SoundsCatalog {
             }
         };
 
-        let mut ram = self.decoded_ram.lock().unwrap();
-        let previous_dropped = ram.clear();
-        ram.pack_id = Some(pack.id.clone());
-        ram.visual_bytes = visual_bytes;
-        ram.audio_bytes = audio_bytes;
-        let active_decoded_bytes = ram.total_bytes();
-
         let take_id = pack
             .takes
             .get(take_idx)
@@ -3354,7 +3376,7 @@ impl SoundsCatalog {
             parent_surface.trim().to_string()
         };
 
-        let (focal_x, focal_y, portrait_mode, variant_label) = pack
+        let (focal_x, focal_y, portrait_mode, variant_label, image_provenance) = pack
             .images
             .get(image_idx)
             .map(|img| {
@@ -3367,9 +3389,25 @@ impl SoundsCatalog {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(String::from),
+                    img.provenance
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
                 )
             })
-            .unwrap_or_else(|| (0.5, 0.5, default_portrait_mode(), None));
+            .unwrap_or_else(|| (0.5, 0.5, default_portrait_mode(), None, None));
+
+        let mut ram = self.decoded_ram.lock().unwrap();
+        let mut active = self.active.lock().unwrap();
+        if !allow_commit() {
+            return Ok(None);
+        }
+        let previous_dropped = ram.clear();
+        ram.pack_id = Some(pack.id.clone());
+        ram.visual_bytes = visual_bytes;
+        ram.audio_bytes = audio_bytes;
+        let active_decoded_bytes = ram.total_bytes();
 
         let pres = ActiveSoundPresentation {
             presentation_id,
@@ -3386,6 +3424,7 @@ impl SoundsCatalog {
             take_count,
             audio_path,
             visual_path: visual_path_str,
+            image_provenance,
             focal_x,
             focal_y,
             portrait_mode,
@@ -3401,9 +3440,10 @@ impl SoundsCatalog {
             previous_dropped,
             preloaded_packs_count: 0,
         };
-        *self.active.lock().unwrap() = Some(pres.clone());
+        *active = Some(pres.clone());
+        drop(active);
         drop(ram);
-        Ok(pres)
+        Ok(Some(pres))
     }
 
     /// Play a specific local pack by canonical ID (backward-compatible helper for tests).
@@ -3493,6 +3533,12 @@ impl SoundsCatalog {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
+                pres.image_provenance = img
+                    .provenance
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
             }
             pres.title = pack.title_for_lang(lang);
             pres.titles = pack.titles.clone();
@@ -3513,6 +3559,12 @@ impl SoundsCatalog {
                 pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
                 pres.variant_label = img
                     .variant_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                pres.image_provenance = img
+                    .provenance
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())

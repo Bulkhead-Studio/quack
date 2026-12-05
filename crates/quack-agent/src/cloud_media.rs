@@ -2525,6 +2525,50 @@ pub fn normalize_audio_to_nest_pcm16_wav(
         .into_iter()
         .map(|s| (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
         .collect();
+
+    // 5. Final post-mastered PCM16 verification gate (exact parity with `audit_packs.py`).
+    let mastered_ms = ((pcm16.len() as f64) * 1000.0 / (sample_rate as f64)).round() as u64;
+    if !(650..=4550).contains(&mastered_ms) {
+        return Err(format!(
+            "mastered audio duration outside Nest-grade 650-4550ms bounds ({mastered_ms} ms)"
+        ));
+    }
+    let mastered_peak = pcm16.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    if mastered_peak < 1800 {
+        return Err(format!(
+            "mastered audio too quiet (peak={mastered_peak} < 1800)"
+        ));
+    }
+    if mastered_peak > 31_800 {
+        return Err(format!(
+            "mastered audio hard clipping (peak={mastered_peak} > 31800)"
+        ));
+    }
+    let mut mastered_total = 0usize;
+    let mut mastered_active = 0usize;
+    for chunk in pcm16.chunks(hop) {
+        if chunk.len() < hop / 2 {
+            continue;
+        }
+        mastered_total += 1;
+        let rms = (chunk.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+            / chunk.len() as f64)
+            .sqrt();
+        if rms >= 412.0 {
+            mastered_active += 1;
+        }
+    }
+    let mastered_active_ratio = if mastered_total > 0 {
+        mastered_active as f32 / mastered_total as f32
+    } else {
+        0.0
+    };
+    if mastered_active_ratio < 0.50 {
+        return Err(format!(
+            "mastered audio mostly silence (active_ratio={mastered_active_ratio:.2} < 0.50)"
+        ));
+    }
+
     Ok(encode_pcm16_wav(&pcm16, sample_rate, 1))
 }
 
@@ -3006,13 +3050,18 @@ impl VisualCritic for GeminiVisualCritic {
                 reason: format!("critic promptFeedback blockReason={block}"),
             });
         }
-        if let Some(finish) = v.pointer("/candidates/0/finishReason").and_then(Value::as_str) {
+        if let Some(finish) = v
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let up = finish.to_ascii_uppercase();
-            if up.contains("SAFETY") || up.contains("PROHIBITED") || up == "BLOCKLIST" {
+            if up != "STOP" {
                 return Ok(VisualCriticVerdict {
                     family_safe: false,
                     subject_match: false,
-                    reason: format!("critic finishReason={finish}"),
+                    reason: format!("critic non-STOP finishReason={finish}"),
                 });
             }
         }
@@ -3025,16 +3074,17 @@ impl VisualCritic for GeminiVisualCritic {
         let family_safe = parsed
             .get("family_safe")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .ok_or_else(|| "visual critic verdict missing boolean family_safe".to_string())?;
         let subject_match = parsed
             .get("subject_match")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .ok_or_else(|| "visual critic verdict missing boolean subject_match".to_string())?;
         let reason = parsed
             .get("reason")
             .and_then(Value::as_str)
-            .unwrap_or("unspecified")
-            .trim()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "visual critic verdict missing required non-empty reason".to_string())?
             .to_string();
         Ok(VisualCriticVerdict {
             family_safe,
