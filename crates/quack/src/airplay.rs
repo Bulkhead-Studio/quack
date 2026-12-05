@@ -420,8 +420,16 @@ struct State {
     session_gen: u64,
     /// Monotonic generation incremented exclusively on screen-mirror start (`Event::Mirror(true)`).
     mirror_gen: u64,
-    /// Monotonic connection epoch reported by UxPlay (`@hc session <key> <epoch>`).
-    uxplay_epoch: u64,
+    /// Latest authenticated connection epoch reported by UxPlay (`@hc session <key> <epoch>`).
+    latest_uxplay_epoch: u64,
+    /// Connection epoch bound to the active audio session (`session_gen`).
+    session_uxplay_epoch: u64,
+    /// Connection epoch bound to the active mirror session (`mirror_gen`).
+    mirror_uxplay_epoch: u64,
+    /// Blocks buffered PCM / trailing stdout updates after an explicit drop until a new session starts.
+    drop_fence_active: bool,
+    /// Latest UxPlay epoch seen when the drop fence was armed (0 when unversioned/headless).
+    drop_fence_epoch: u64,
     /// A sender is connected (from its first sign of life to the end of the session).
     session: bool,
     /// The sender mirrors its screen.
@@ -495,7 +503,11 @@ impl Music {
                 now: NowPlaying::default(),
                 session_gen: 0,
                 mirror_gen: 0,
-                uxplay_epoch: 0,
+                latest_uxplay_epoch: 0,
+                session_uxplay_epoch: 0,
+                mirror_uxplay_epoch: 0,
+                drop_fence_active: false,
+                drop_fence_epoch: 0,
                 session: false,
                 mirroring: false,
                 video_transport: None,
@@ -568,7 +580,11 @@ impl Music {
                 now: NowPlaying::default(),
                 session_gen: 0,
                 mirror_gen: 0,
-                uxplay_epoch: 0,
+                latest_uxplay_epoch: 0,
+                session_uxplay_epoch: 0,
+                mirror_uxplay_epoch: 0,
+                drop_fence_active: false,
+                drop_fence_epoch: 0,
                 session: false,
                 mirroring: false,
                 video_transport: None,
@@ -648,6 +664,7 @@ impl Music {
 
     fn advance_session_gen_locked(st: &mut State) -> u64 {
         st.session_gen = st.session_gen.wrapping_add(1).max(1);
+        st.session_uxplay_epoch = st.latest_uxplay_epoch;
         st.now.session_gen = st.session_gen;
         st.session_gen
     }
@@ -708,7 +725,33 @@ impl Music {
         active_remote: &str,
         addr: SocketAddr,
     ) -> u64 {
+        self.set_test_session_dacp_notifying(
+            source,
+            title,
+            playing,
+            dacp_id,
+            active_remote,
+            addr,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_session_dacp_notifying(
+        &self,
+        source: &str,
+        title: &str,
+        playing: bool,
+        dacp_id: &str,
+        active_remote: &str,
+        addr: SocketAddr,
+        before_lock_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> u64 {
+        if let Some(tx) = before_lock_tx {
+            let _ = tx.send(());
+        }
         let mut st = lock(&self.0.state);
+        st.drop_fence_active = false;
         st.session = true;
         let gen_id = Self::advance_session_gen_locked(&mut st);
         st.now.source = source.to_string();
@@ -900,7 +943,7 @@ impl Music {
     /// Write `drop <key> [<epoch>]\n` to the UxPlay child pipe while caller holds `self.0.state`
     /// (canonical order `state -> transport_key -> child`) so no replacement session can arrive
     /// between clearing Rust receiver state and writing the receiver drop command.
-    fn write_uxplay_drop_locked(&self, uxplay_epoch: u64) -> Option<u64> {
+    fn write_uxplay_drop_locked(&self, uxplay_epoch: u64, versioned: bool) -> Option<u64> {
         log::info!(event = "airplay_session", state = "dropped"; "AirPlay: session closed from the device");
         #[cfg(test)]
         {
@@ -909,41 +952,42 @@ impl Music {
                 cb();
             }
         }
+        if versioned && uxplay_epoch == 0 {
+            return None;
+        }
         let key = lock(&self.0.transport_key).clone();
         let sent = key.and_then(|key| {
             let ack_before = self.0.drop_ack.load(Ordering::Acquire);
             let mut child = lock(&self.0.child);
             let stdin = child.as_mut()?.stdin.as_mut()?;
-            let cmd = if uxplay_epoch != 0 {
+            let cmd = if versioned {
                 format!("drop {key} {uxplay_epoch}\n")
             } else {
                 format!("drop {key}\n")
             };
-            stdin.write_all(cmd.as_bytes()).ok()?;
+            if let Err(err) = stdin.write_all(cmd.as_bytes()) {
+                let msg = err.to_string();
+                log::warn!(event = "airplay_drop_pipe_failed", error = msg.as_str(); "AirPlay: drop pipe write failed: {msg}");
+                return None;
+            }
             Some(ack_before)
         });
-        if sent.is_none() {
+        if sent.is_none() && !versioned {
             self.0.quick.store(true, Ordering::Relaxed);
             self.kill_child();
         }
         sent
     }
 
-    fn spawn_uxplay_drop_watchdog(&self, sent: Option<u64>, fenced_gens: Option<(u64, u64, u64)>) {
+    fn spawn_uxplay_drop_watchdog(&self, sent: Option<u64>, versioned: bool) {
+        if versioned {
+            return;
+        }
         if let Some(ack_before) = sent {
             let m = self.clone();
             let _ = std::thread::Builder::new()
                 .name("airplay-drop-watchdog".into())
                 .spawn(move || {
-                    let superseded = |st: &State| {
-                        fenced_gens.is_some_and(|(expected_sgen, expected_mgen, expected_ep)| {
-                            st.session
-                                || st.mirroring
-                                || st.session_gen != expected_sgen
-                                || st.mirror_gen != expected_mgen
-                                || st.uxplay_epoch != expected_ep
-                        })
-                    };
                     let deadline = Instant::now() + Duration::from_millis(1500);
                     while Instant::now() < deadline {
                         if m.0.stop.load(Ordering::Relaxed)
@@ -951,16 +995,7 @@ impl Music {
                         {
                             return;
                         }
-                        if superseded(&lock(&m.0.state)) {
-                            return;
-                        }
                         std::thread::sleep(Duration::from_millis(25));
-                    }
-                    // Verify under `state` (`state -> child`) that no replacement session
-                    // superseded this drop before killing/restarting UxPlay.
-                    let st = lock(&m.0.state);
-                    if superseded(&st) {
-                        return;
                     }
                     log::warn!(event = "airplay_drop_timeout"; "AirPlay: clean drop timed out, restarting uxplay");
                     m.0.quick.store(true, Ordering::Relaxed);
@@ -972,6 +1007,10 @@ impl Music {
     fn clear_active_connection_locked(&self, st: &mut State) {
         st.session_gen = st.session_gen.wrapping_add(1).max(1);
         st.mirror_gen = st.mirror_gen.wrapping_add(1).max(1);
+        st.session_uxplay_epoch = 0;
+        st.mirror_uxplay_epoch = 0;
+        st.drop_fence_active = true;
+        st.drop_fence_epoch = st.latest_uxplay_epoch;
         if st.mirroring {
             st.mirroring = false;
             st.pending_video_seek = None;
@@ -995,58 +1034,53 @@ impl Music {
 
     /// Versioned `drop_session` fenced to `expected_gen` (`0` = unconditional).
     /// Returns `true` if the target session was dropped (or was already inactive), or `false` if a
-    /// newer audio session generation or an active mirror session owns the receiver.
+    /// newer audio session generation, a newer UxPlay epoch, or an active mirror session owns the receiver.
     pub fn drop_session_for_gen(&self, expected_gen: u64) -> bool {
-        let (sent, fenced_gens) = {
+        let versioned = expected_gen != 0;
+        let sent = {
             let mut st = lock(&self.0.state);
-            if expected_gen != 0 {
+            if versioned {
                 if st.mirroring {
-                    return false;
-                }
-                if st.session && st.session_gen != expected_gen {
                     return false;
                 }
                 if !st.session {
                     return true;
                 }
+                if st.session_gen != expected_gen || st.latest_uxplay_epoch > st.session_uxplay_epoch
+                {
+                    return false;
+                }
             }
-            let uxplay_epoch = if expected_gen != 0 { st.uxplay_epoch } else { 0 };
+            let target_epoch = if versioned { st.session_uxplay_epoch } else { 0 };
             self.clear_active_connection_locked(&mut st);
-            let sent = self.write_uxplay_drop_locked(uxplay_epoch);
-            let fenced =
-                (expected_gen != 0).then_some((st.session_gen, st.mirror_gen, st.uxplay_epoch));
-            (sent, fenced)
+            self.write_uxplay_drop_locked(target_epoch, versioned)
         };
-        self.spawn_uxplay_drop_watchdog(sent, fenced_gens);
+        self.spawn_uxplay_drop_watchdog(sent, versioned);
         true
     }
 
     /// Versioned mirror stop fenced to `expected_mirror_gen` (`0` = unconditional).
     /// Returns `true` if the matching mirror session was dropped (or no mirror is active), or
-    /// `false` if a newer `mirror_gen` is currently mirroring.
+    /// `false` if a newer `mirror_gen` or newer UxPlay epoch is currently active.
     pub fn drop_mirror_for_gen(&self, expected_mirror_gen: u64) -> bool {
-        let (sent, fenced_gens) = {
+        let versioned = expected_mirror_gen != 0;
+        let sent = {
             let mut st = lock(&self.0.state);
-            if expected_mirror_gen != 0 {
-                if st.mirroring && st.mirror_gen != expected_mirror_gen {
-                    return false;
-                }
+            if versioned {
                 if !st.mirroring {
                     return true;
                 }
+                if st.mirror_gen != expected_mirror_gen
+                    || st.latest_uxplay_epoch > st.mirror_uxplay_epoch
+                {
+                    return false;
+                }
             }
-            let uxplay_epoch = if expected_mirror_gen != 0 {
-                st.uxplay_epoch
-            } else {
-                0
-            };
+            let target_epoch = if versioned { st.mirror_uxplay_epoch } else { 0 };
             self.clear_active_connection_locked(&mut st);
-            let sent = self.write_uxplay_drop_locked(uxplay_epoch);
-            let fenced = (expected_mirror_gen != 0)
-                .then_some((st.session_gen, st.mirror_gen, st.uxplay_epoch));
-            (sent, fenced)
+            self.write_uxplay_drop_locked(target_epoch, versioned)
         };
-        self.spawn_uxplay_drop_watchdog(sent, fenced_gens);
+        self.spawn_uxplay_drop_watchdog(sent, versioned);
         true
     }
 
@@ -1239,7 +1273,14 @@ impl Music {
             self.close_stream();
             self.set_mirroring(false);
             self.end_session();
-            lock(&self.0.state).uxplay_epoch = 0;
+            {
+                let mut st = lock(&self.0.state);
+                st.latest_uxplay_epoch = 0;
+                st.session_uxplay_epoch = 0;
+                st.mirror_uxplay_epoch = 0;
+                st.drop_fence_active = false;
+                st.drop_fence_epoch = 0;
+            }
             if self.0.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -1347,6 +1388,9 @@ impl Music {
         }
         let now = Instant::now();
         let mut st = lock(&self.0.state);
+        if st.drop_fence_active {
+            return;
+        }
         let gap = st.last_data.map(|t| now.duration_since(t));
         st.last_data = Some(now);
         if st.muted {
@@ -1436,28 +1480,52 @@ impl Music {
 
     fn set_mirroring(&self, on: bool) {
         let mut st = lock(&self.0.state);
-        if st.mirroring == on {
-            return;
-        }
-        st.mirroring = on;
-        let mirror_gen = if on {
+        if on {
+            if st.drop_fence_active {
+                if st.drop_fence_epoch != 0 && st.latest_uxplay_epoch <= st.drop_fence_epoch {
+                    return;
+                }
+                st.drop_fence_active = false;
+            }
+            if st.mirroring {
+                if st.latest_uxplay_epoch == 0 || st.mirror_uxplay_epoch == st.latest_uxplay_epoch {
+                    return;
+                }
+            }
+            st.mirroring = true;
             st.mirror_gen = st.mirror_gen.wrapping_add(1).max(1);
-            st.mirror_gen
+            st.mirror_uxplay_epoch = st.latest_uxplay_epoch;
+            let mirror_gen = st.mirror_gen;
+            log::info!(event = "airplay_mirror", on = true; "AirPlay: screen mirroring on");
+            let ev = Some((st.now.source.clone(), video_socket(&self.0.dir)));
+            (self.0.events)(MusicEvent::Mirror(ev, mirror_gen));
         } else {
+            if !st.mirroring {
+                return;
+            }
+            let ended_mirror_epoch = st.mirror_uxplay_epoch;
+            st.mirroring = false;
+            st.mirror_uxplay_epoch = 0;
+            if st.session
+                && ended_mirror_epoch != 0
+                && ended_mirror_epoch == st.latest_uxplay_epoch
+                && st.session_uxplay_epoch < st.latest_uxplay_epoch
+            {
+                st.session_uxplay_epoch = st.latest_uxplay_epoch;
+            }
             st.pending_video_seek = None;
-            0
-        };
-        if !on && st.video_transport.take().is_some() {
-            (self.0.events)(MusicEvent::MirrorTransport(None));
+            if st.video_transport.take().is_some() {
+                (self.0.events)(MusicEvent::MirrorTransport(None));
+            }
+            log::info!(event = "airplay_mirror", on = false; "AirPlay: screen mirroring off");
+            (self.0.events)(MusicEvent::Mirror(None, 0));
         }
-        log::info!(event = "airplay_mirror", on = on; "AirPlay: screen mirroring {}", if on { "on" } else { "off" });
-        let ev = on.then(|| (st.now.source.clone(), video_socket(&self.0.dir)));
-        (self.0.events)(MusicEvent::Mirror(ev, mirror_gen));
     }
 
     fn end_session(&self) {
         let mut st = lock(&self.0.state);
         st.dacp = None;
+        st.session_uxplay_epoch = 0;
         if std::mem::take(&mut st.session) {
             st.session_gen = st.session_gen.wrapping_add(1).max(1);
             st.now = NowPlaying::default();
@@ -1520,7 +1588,12 @@ impl Music {
         if let Some(session) = line.strip_prefix("@hc session ") {
             if let Some(epoch) = parse_session_epoch(session, transport_key) {
                 let mut st = lock(&self.0.state);
-                st.uxplay_epoch = st.uxplay_epoch.max(epoch);
+                if epoch > st.latest_uxplay_epoch {
+                    st.latest_uxplay_epoch = epoch;
+                    if st.drop_fence_active && epoch > st.drop_fence_epoch {
+                        st.drop_fence_active = false;
+                    }
+                }
             }
             return;
         }
@@ -1547,6 +1620,9 @@ impl Music {
                 let resolve_id = id.clone();
                 let dacp_gen = {
                     let mut st = lock(&self.0.state);
+                    if st.drop_fence_active {
+                        return;
+                    }
                     let changed_sender = st
                         .dacp
                         .as_ref()
@@ -1604,6 +1680,18 @@ impl Music {
             Event::Flush | Event::Stop => self.flush_stream(),
             ev => {
                 let mut st = lock(&self.0.state);
+                if st.drop_fence_active {
+                    if matches!(ev, Event::Client(_)) {
+                        if st.drop_fence_epoch != 0
+                            && st.latest_uxplay_epoch <= st.drop_fence_epoch
+                        {
+                            return;
+                        }
+                        st.drop_fence_active = false;
+                    } else {
+                        return;
+                    }
+                }
                 let was_session = st.session;
                 let prev_source = st.now.source.clone();
                 st.session = true;
@@ -1614,7 +1702,13 @@ impl Music {
                         .map_or(0, |s| s.queued().as_millis() as u64);
                 }
                 let mut out = apply(&mut st.now, &ev);
-                if !was_session || (!prev_source.is_empty() && st.now.source != prev_source) {
+                let new_epoch = matches!(ev, Event::Client(_))
+                    && st.latest_uxplay_epoch != 0
+                    && st.session_uxplay_epoch != st.latest_uxplay_epoch;
+                if !was_session
+                    || (!prev_source.is_empty() && st.now.source != prev_source)
+                    || new_epoch
+                {
                     Self::advance_session_gen_locked(&mut st);
                     if let Some(MusicEvent::Now(ref mut n)) = out {
                         n.session_gen = st.session_gen;
@@ -2640,7 +2734,7 @@ mod tests {
 
     #[test]
     fn versioned_airplay_drop_fences_mirror_toctou_and_writes_epoch_scoped_pipe_under_state_lock() {
-        use std::io::Read;
+        use std::io::{BufRead, BufReader, Read};
         use std::process::{Command, Stdio};
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -2650,7 +2744,7 @@ mod tests {
         let (music, transport_key) = Music::new_headless_qa(
             "Quack",
             dir.path(),
-            player,
+            player.clone(),
             move |ev| events_c.lock().unwrap().push(ev),
         )
         .unwrap();
@@ -2666,11 +2760,11 @@ mod tests {
         music.attach_test_child(cat_child, transport_key.clone());
 
         // Start audio + mirror on authenticated UxPlay epoch 7 and verify forged/unkeyed
-        // `@hc session` lines cannot advance `uxplay_epoch`.
+        // `@hc session` lines cannot advance `latest_uxplay_epoch`.
         music.qa_push_line(&format!("@hc session {transport_key} 7"), &transport_key);
         music.qa_push_line("@hc session wrongkey 999", &transport_key);
         music.qa_push_line("@hc session 999", &transport_key);
-        assert_eq!(lock(&music.0.state).uxplay_epoch, 7);
+        assert_eq!(lock(&music.0.state).latest_uxplay_epoch, 7);
 
         music.qa_push_line("@hc client iPhone", &transport_key);
         music.qa_push_pcm(&[0u8; 64]);
@@ -2679,6 +2773,8 @@ mod tests {
         let mirror_gen = lock(&music.0.state).mirror_gen;
         assert!(audio_gen > 0 && mirror_gen > 0);
         assert!(music.session() && music.is_mirroring());
+        assert_eq!(lock(&music.0.state).session_uxplay_epoch, 7);
+        assert_eq!(lock(&music.0.state).mirror_uxplay_epoch, 7);
 
         // `drop_session_for_gen` MUST return false whenever `st.mirroring` is active
         // (preventing mirror TOCTOU teardown even if `st.session == true`).
@@ -2688,8 +2784,196 @@ mod tests {
         );
         assert!(music.is_mirroring() && music.session());
 
-        // Versioned mirror drop MUST hold `self.0.state` across pipe write (blocking a
-        // concurrent `@hc mirror start` until pipe write finishes) and include epoch 7.
+        // Finding #1 exact gap (strictly falsifiable):
+        // 1) Audio-only on epoch 7 (`!is_mirroring()`), then `@hc session <key> 8` arrives before
+        //    `@hc client` / `@hc mirror start`: `drop_session_for_gen` MUST return `false` solely
+        //    because `latest_uxplay_epoch (8) > session_uxplay_epoch (7)`.
+        // 2) `@hc mirror start` binds epoch 8, then `@hc session <key> 9` arrives before replacement
+        //    `@hc mirror start`: `drop_mirror_for_gen` MUST return `false`.
+        {
+            let gap_dir = tempfile::TempDir::new().unwrap();
+            let (music_gap, gap_key) =
+                Music::new_headless_qa("Quack", gap_dir.path(), player.clone(), |_| ()).unwrap();
+            let mut gap_child = Command::new("sh")
+                .arg("-c")
+                .arg("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn gap cat child");
+            let mut gap_stdout = gap_child.stdout.take().unwrap();
+            music_gap.attach_test_child(gap_child, gap_key.clone());
+            music_gap.qa_push_line(&format!("@hc session {gap_key} 7"), &gap_key);
+            music_gap.qa_push_line("@hc client iPhone", &gap_key);
+            music_gap.qa_push_pcm(&[0u8; 64]);
+            assert!(!music_gap.is_mirroring());
+            let gap_audio_gen = music_gap.session_gen();
+            assert_eq!(lock(&music_gap.0.state).session_uxplay_epoch, 7);
+
+            music_gap.qa_push_line(&format!("@hc session {gap_key} 8"), &gap_key);
+            {
+                let st = lock(&music_gap.0.state);
+                assert_eq!(st.latest_uxplay_epoch, 8);
+                assert_eq!(st.session_uxplay_epoch, 7);
+                assert!(!st.mirroring);
+            }
+            assert!(
+                !music_gap.drop_session_for_gen(gap_audio_gen),
+                "stale audio drop must fail once newer session epoch arrived before client"
+            );
+
+            music_gap.qa_push_line("@hc mirror start", &gap_key);
+            assert!(music_gap.is_mirroring());
+            let gap_mirror_gen = lock(&music_gap.0.state).mirror_gen;
+            assert_eq!(lock(&music_gap.0.state).mirror_uxplay_epoch, 8);
+
+            music_gap.qa_push_line(&format!("@hc session {gap_key} 9"), &gap_key);
+            {
+                let st = lock(&music_gap.0.state);
+                assert_eq!(st.latest_uxplay_epoch, 9);
+                assert_eq!(st.mirror_uxplay_epoch, 8);
+            }
+            assert!(
+                !music_gap.drop_mirror_for_gen(gap_mirror_gen),
+                "stale mirror drop must fail once newer session epoch arrived before mirror start"
+            );
+            assert!(music_gap.session() && music_gap.is_mirroring());
+            if let Some(mut c) = lock(&music_gap.0.child).take() {
+                drop(c.stdin.take());
+                let _ = c.wait();
+            }
+            let mut gap_written = String::new();
+            gap_stdout.read_to_string(&mut gap_written).unwrap();
+            assert!(
+                gap_written.is_empty(),
+                "rejected epoch-gap drops must write zero bytes: {gap_written:?}"
+            );
+        }
+
+        // Surviving audio after mirror stop must re-sync `session_uxplay_epoch` to the active
+        // UxPlay epoch, and an already-inactive versioned drop after `@hc end` must return true
+        // with zero additional bytes written even when `latest_uxplay_epoch > 0`.
+        {
+            let survive_dir = tempfile::TempDir::new().unwrap();
+            let (music_survive, survive_key) =
+                Music::new_headless_qa("Quack", survive_dir.path(), player.clone(), |_| ()).unwrap();
+            let mut survive_child = Command::new("sh")
+                .arg("-c")
+                .arg("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn survive cat child");
+            let mut survive_stdout = survive_child.stdout.take().unwrap();
+            music_survive.attach_test_child(survive_child, survive_key.clone());
+            music_survive.qa_push_line(&format!("@hc session {survive_key} 7"), &survive_key);
+            music_survive.qa_push_line("@hc client iPhone", &survive_key);
+            music_survive.qa_push_pcm(&[0u8; 64]);
+            let survive_audio_gen = music_survive.session_gen();
+            music_survive.qa_push_line(&format!("@hc session {survive_key} 8"), &survive_key);
+            music_survive.qa_push_line("@hc mirror start", &survive_key);
+            music_survive.qa_push_line("@hc mirror stop", &survive_key);
+            assert!(!music_survive.is_mirroring() && music_survive.session());
+            assert_eq!(lock(&music_survive.0.state).session_uxplay_epoch, 8);
+            assert!(music_survive.drop_session_for_gen(survive_audio_gen));
+            assert!(!music_survive.session());
+
+            // Already-inactive `@hc end` state on epoch 8 (`session_uxplay_epoch == 0`):
+            music_survive.qa_push_line("@hc end", &survive_key);
+            assert!(!music_survive.session());
+            assert_eq!(lock(&music_survive.0.state).latest_uxplay_epoch, 8);
+            assert_eq!(lock(&music_survive.0.state).session_uxplay_epoch, 0);
+            assert!(music_survive.drop_session_for_gen(survive_audio_gen));
+
+            if let Some(mut c) = lock(&music_survive.0.child).take() {
+                drop(c.stdin.take());
+                let _ = c.wait();
+            }
+            let mut survive_written = String::new();
+            survive_stdout.read_to_string(&mut survive_written).unwrap();
+            assert_eq!(survive_written, format!("drop {survive_key} 8\n"));
+        }
+
+        // Finding #2 parent guarantee 1: versioned stop with epoch 0 sends zero unversioned commands
+        // and does NOT kill the child process.
+        {
+            let zero_dir = tempfile::TempDir::new().unwrap();
+            let (music_zero, zero_key) =
+                Music::new_headless_qa("Quack", zero_dir.path(), player.clone(), |_| ()).unwrap();
+            let mut zero_child = Command::new("sh")
+                .arg("-c")
+                .arg("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn zero-epoch cat child");
+            let mut zero_stdout = zero_child.stdout.take().unwrap();
+            music_zero.attach_test_child(zero_child, zero_key.clone());
+            music_zero.qa_push_line("@hc client Phone", &zero_key);
+            music_zero.qa_push_pcm(&[0u8; 64]);
+            let zero_gen = music_zero.session_gen();
+            assert_eq!(lock(&music_zero.0.state).session_uxplay_epoch, 0);
+            assert!(music_zero.drop_session_for_gen(zero_gen));
+            assert!(!music_zero.session());
+            {
+                let mut child_guard = lock(&music_zero.0.child);
+                let child = child_guard.as_mut().expect("child must remain present");
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "versioned stop with epoch 0 must not kill live child"
+                );
+            }
+            if let Some(mut c) = lock(&music_zero.0.child).take() {
+                drop(c.stdin.take());
+                let _ = c.wait();
+            }
+            let mut zero_written = String::new();
+            zero_stdout.read_to_string(&mut zero_written).unwrap();
+            assert!(
+                zero_written.is_empty(),
+                "versioned stop with epoch 0 must never write unversioned drop: {zero_written:?}"
+            );
+        }
+
+        // Finding #2 parent guarantee 2: versioned stop encountering EPIPE on child stdin clears
+        // Rust state and leaves the live child process unkilled.
+        {
+            let epipe_dir = tempfile::TempDir::new().unwrap();
+            let (music_epipe, epipe_key) =
+                Music::new_headless_qa("Quack", epipe_dir.path(), player, |_| ()).unwrap();
+            let mut epipe_child = Command::new("sh")
+                .arg("-c")
+                .arg("exec 0<&-; echo READY; sleep 30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn epipe child");
+            let mut ready_reader = BufReader::new(epipe_child.stdout.take().unwrap());
+            let mut ready_line = String::new();
+            ready_reader.read_line(&mut ready_line).unwrap();
+            assert_eq!(ready_line.trim(), "READY");
+
+            music_epipe.attach_test_child(epipe_child, epipe_key.clone());
+            music_epipe.qa_push_line(&format!("@hc session {epipe_key} 5"), &epipe_key);
+            music_epipe.qa_push_line("@hc client Phone", &epipe_key);
+            music_epipe.qa_push_pcm(&[0u8; 64]);
+            let epipe_gen = music_epipe.session_gen();
+            assert_eq!(lock(&music_epipe.0.state).session_uxplay_epoch, 5);
+            assert!(music_epipe.drop_session_for_gen(epipe_gen));
+            assert!(!music_epipe.session());
+            if let Some(mut c) = lock(&music_epipe.0.child).take() {
+                assert!(
+                    c.try_wait().unwrap().is_none(),
+                    "versioned stop hitting pipe EPIPE must not kill live child"
+                );
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+
+        // Versioned mirror drop MUST hold `self.0.state` across pipe write (blocking concurrent
+        // real-order `@hc session <key> 8` + `@hc mirror start` until pipe write finishes) and
+        // include epoch 7.
         let lock_held = Arc::new(AtomicBool::new(false));
         let lock_held_c = Arc::clone(&lock_held);
         let music_c = music.clone();
@@ -2712,32 +2996,35 @@ mod tests {
 
         let music_concurrent = music.clone();
         let concurrent_key = transport_key.clone();
+        let (concurrent_started_tx, concurrent_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (concurrent_done_tx, concurrent_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let t_concurrent = std::thread::spawn(move || {
+            let _ = concurrent_started_tx.send(());
+            music_concurrent.qa_push_line(&format!("@hc session {concurrent_key} 8"), &concurrent_key);
             music_concurrent.qa_push_line("@hc mirror start", &concurrent_key);
             let _ = concurrent_done_tx.send(());
         });
+        concurrent_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent Mirror 2 thread must enter before block check");
         assert!(
             concurrent_done_rx
                 .recv_timeout(Duration::from_millis(60))
                 .is_err(),
-            "concurrent @hc mirror start must block on self.0.state until pipe write finishes"
+            "concurrent Mirror 2 arrival must block on self.0.state until pipe write finishes"
         );
         release_tx.send(()).unwrap();
         assert!(t_drop.join().unwrap());
         concurrent_done_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("concurrent @hc mirror start must complete once state lock releases");
+            .expect("concurrent Mirror 2 arrival must complete once state lock releases");
         t_concurrent.join().unwrap();
         music.qa_push_line(&format!("@hc dropped {transport_key}"), &transport_key);
         assert!(
             music.is_mirroring(),
             "replacement Mirror 2 admitted after drop pipe write must stay mirroring"
         );
-
-        // Replacement Mirror 2 arrives on epoch 8; stale `drop_mirror_for_gen(mirror_gen)` rejects.
-        music.qa_push_line(&format!("@hc session {transport_key} 8"), &transport_key);
-        assert_eq!(lock(&music.0.state).uxplay_epoch, 8);
+        assert_eq!(lock(&music.0.state).mirror_uxplay_epoch, 8);
         assert!(!music.drop_mirror_for_gen(mirror_gen));
         assert!(music.is_mirroring());
 

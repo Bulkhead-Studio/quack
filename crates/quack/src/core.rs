@@ -8084,18 +8084,23 @@ mod tests {
             "self.0.state must remain locked across final check and nonblocking write"
         );
         let music_t3 = music.clone();
+        let (p3_at_lock_tx, p3_at_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (p3_done_tx, p3_done_rx) = std::sync::mpsc::sync_channel::<u64>(1);
         let t3 = std::thread::spawn(move || {
-            let gen3 = music_t3.set_test_session_dacp(
+            let gen3 = music_t3.set_test_session_dacp_notifying(
                 "iPhone",
                 "Song 3",
                 true,
                 "3333",
                 "ar3",
                 p1_map_addr,
+                Some(p3_at_lock_tx),
             );
             let _ = p3_done_tx.send(gen3);
         });
+        p3_at_lock_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Phone 3 takeover thread must reach self.0.state lock attempt");
         assert!(
             p3_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
             "concurrent sender takeover must block on self.0.state until DACP write completes"
@@ -8113,6 +8118,10 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(
+            music.dacp_worker_done_count() > done_before_gen2,
+            "Phone 2 DACP worker must complete cleanly"
+        );
         assert_eq!(
             *phone2_reqs.lock().unwrap(),
             vec!["GET /ctrl-int/1/pause HTTP/1.1".to_string()],

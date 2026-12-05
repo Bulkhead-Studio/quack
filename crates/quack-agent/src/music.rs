@@ -2859,6 +2859,8 @@ pub struct MusicService {
     #[cfg(test)]
     commit_between_epochs_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    after_play_hook_error_check_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     control_before_apply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     control_before_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -2973,6 +2975,8 @@ impl MusicService {
             #[cfg(test)]
             commit_between_epochs_hook: Mutex::new(None),
             #[cfg(test)]
+            after_play_hook_error_check_hook: Mutex::new(None),
+            #[cfg(test)]
             control_before_apply: Mutex::new(None),
             #[cfg(test)]
             control_before_hook: Mutex::new(None),
@@ -3034,6 +3038,8 @@ impl MusicService {
             play_before_hook: Mutex::new(None),
             #[cfg(test)]
             commit_between_epochs_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_play_hook_error_check_hook: Mutex::new(None),
             #[cfg(test)]
             control_before_apply: Mutex::new(None),
             #[cfg(test)]
@@ -4385,6 +4391,14 @@ impl MusicService {
                                     my_local_epoch,
                                     false,
                                 );
+                            }
+                            #[cfg(test)]
+                            {
+                                let hook =
+                                    self.after_play_hook_error_check_hook.lock().unwrap().take();
+                                if let Some(cb) = hook {
+                                    cb();
+                                }
                             }
                             drop(hook_guard);
                             let mut state = self.now_playing.lock().unwrap();
@@ -9121,17 +9135,17 @@ mod tests {
             .unwrap();
 
         // While C sits between `local_playback_epoch` and `playback_session_epoch` (holding
-        // `now_playing`), release B to fail and wait until B exits `local_hook_mu` (`try_lock`
-        // succeeds) — do NOT await `b3_task` yet because B next blocks on `now_playing`!
+        // `now_playing`), release B to fail and wait deterministically via
+        // `after_play_hook_error_check_hook` until B has executed lines 4359-4388 BEFORE
+        // resuming C (do NOT await `b3_task` yet because B next blocks on `now_playing`).
+        let (b3_checked_tx, b3_checked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.after_play_hook_error_check_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = b3_checked_tx.send(());
+        }));
         b3_rel_tx.send(()).unwrap();
-        let hook_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while svc.local_hook_mu.try_lock().is_err() {
-            assert!(
-                std::time::Instant::now() < hook_deadline,
-                "timed out waiting for B to exit local_hook_mu"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        b3_checked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("B must complete error-path check while C is paused between epochs");
         let (active_mid, url_mid, _, _, _) = decoder.snapshot();
         assert!(
             active_mid && url_mid.as_deref() == Some("http://192.0.2.20/track-A.ogg"),

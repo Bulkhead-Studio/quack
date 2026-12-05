@@ -9573,10 +9573,14 @@ mod wave2_bridge_tests {
 
         // Case B: Stop reaches Core FIRST (clearing `airplay_dacp_gen` to 0) BEFORE a queued
         // same-gen `Now(playing=true)` and BEFORE `Gone`: `airplay_stopped_gen` must still
-        // block resurrection of `gen2` while allowing a brand-new `gen3` session afterward.
+        // block resurrection of `gen2` AND buffered PCM / trailing stdout updates after Stop must
+        // never reopen the stream or resurrect AirPlay under a fresh `session_gen`, while allowing a
+        // genuinely new `@hc session <key> 3` session `gen3` afterward.
+        music_rx.qa_push_line(&format!("@hc session {transport_key} 2"), &transport_key);
         music_rx.qa_push_line("@hc client iPhone Early 2", &transport_key);
         music_rx.qa_push_line("@hc meta minm Track 2", &transport_key);
         music_rx.qa_push_line("@hc meta-end", &transport_key);
+        music_rx.qa_push_pcm(&[1u8; 64]);
         let mut ap_gen2 = None;
         for ev in ev_rx.try_iter() {
             if let crate::airplay::MusicEvent::Now(ref np) = ev
@@ -9609,17 +9613,40 @@ mod wave2_bridge_tests {
         for ev in stop_events2 {
             core.handle(ev);
         }
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        let page_before_buffered = prepared.screen.get_page();
+        assert_eq!(page_before_buffered, "sounds-library");
         let seq_after_stop = core.airplay_session_seq;
         // Intentionally do NOT drain `Gone` from `ev_rx` yet: deliver stale queued resume first!
         core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(
             queued_resume,
         )));
+        // Now inject buffered PCM, trailing progress/meta-end, stale same-epoch `@hc client`,
+        // `@hc end`, and another buffered PCM chunk onto the live receiver: NONE may emit
+        // `MusicEvent::Now`, reopen `st.session`, or preempt Sound Pack / Ambient.
+        music_rx.qa_push_pcm(&[42u8; 64]);
+        music_rx.qa_push_line("@hc progress 0 44100 88200", &transport_key);
+        music_rx.qa_push_line("@hc meta-end", &transport_key);
+        music_rx.qa_push_line("@hc client iPhone Early 2", &transport_key);
+        music_rx.qa_push_line("@hc end", &transport_key);
+        music_rx.qa_push_pcm(&[99u8; 64]);
+        for ev in ev_rx.try_iter() {
+            assert!(
+                !matches!(ev, crate::airplay::MusicEvent::Now(_)),
+                "buffered PCM / trailing events from dropped AirPlay session must not emit MusicEvent::Now: {ev:?}"
+            );
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert!(!music_rx.session());
         assert!(
             core.now_playing.is_none(),
-            "queued same-gen resume after Stop before Gone must not resurrect AirPlay ({gen2})"
+            "queued same-gen resume and buffered PCM after Stop must not resurrect AirPlay ({gen2})"
         );
         assert!(controller.airplay_music.lock().unwrap().is_none());
         assert_eq!(core.airplay_session_seq, seq_after_stop);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(prepared.screen.get_page(), "sounds-library");
+        assert_eq!(prepared.screen.get_page(), page_before_buffered);
         assert!(
             controller
                 .runtime
@@ -9627,27 +9654,26 @@ mod wave2_bridge_tests {
                 .sounds
                 .active()
                 .is_some_and(|s| s.playing),
-            "queued same-gen resume after Stop must not close active Sound Pack"
+            "queued same-gen resume and buffered PCM after Stop must not close active Sound Pack"
         );
         assert!(
             controller.runtime.ctx.ambient.state().active,
-            "queued same-gen resume after Stop must not stop active ambient"
+            "queued same-gen resume and buffered PCM after Stop must not stop active ambient"
         );
 
-        // Drain `Gone`, then connect a genuinely new AirPlay sender `gen3 > gen2`: must succeed.
-        for ev in ev_rx.try_iter() {
-            core.handle(CoreEvent::Music(ev));
-        }
+        // Connect a genuinely new AirPlay sender `gen3 > gen2` on epoch 3: must succeed.
+        music_rx.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
         music_rx.qa_push_line("@hc client iPhone Fresh 3", &transport_key);
         music_rx.qa_push_line("@hc meta minm Track 3", &transport_key);
         music_rx.qa_push_line("@hc meta-end", &transport_key);
+        music_rx.qa_push_pcm(&[7u8; 64]);
         for ev in ev_rx.try_iter() {
             core.handle(CoreEvent::Music(ev));
         }
         assert!(
             core.now_playing
                 .as_ref()
-                .is_some_and(|n| n.title == "Track 3" && n.session_gen > gen2),
+                .is_some_and(|n| n.title == "Track 3" && n.playing && n.session_gen > gen2),
             "fresh AirPlay gen3 after stopped gen2 must connect cleanly"
         );
         assert!(core.airplay_session_seq > seq_after_stop);
