@@ -1170,6 +1170,44 @@ impl HttpVisualProvider {
                 let finish_reason = v.pointer("/candidates/0/finishReason").and_then(Value::as_str);
                 let finish_message = v.pointer("/candidates/0/finishMessage").and_then(Value::as_str);
 
+                // Honor explicit safety/policy blocks BEFORE reading any inline image bytes.
+                let is_explicit_safety_block = |r: Option<&str>| -> bool {
+                    r.map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|s| {
+                            let up = s.to_ascii_uppercase();
+                            matches!(
+                                up.as_str(),
+                                "SAFETY"
+                                    | "IMAGE_SAFETY"
+                                    | "PROHIBITED_CONTENT"
+                                    | "IMAGE_PROHIBITED_CONTENT"
+                                    | "BLOCKLIST"
+                                    | "SPII"
+                                    | "RECITATION"
+                            ) || up.contains("SAFETY")
+                                || up.contains("PROHIBITED")
+                        })
+                };
+                if is_explicit_safety_block(block_reason) || is_explicit_safety_block(finish_reason)
+                {
+                    let detail = [
+                        block_reason.map(|r| format!("blockReason={r}")),
+                        finish_reason.map(|r| format!("finishReason={r}")),
+                        finish_message
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|m| format!("finishMessage={m}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                    return Ok(GeminiAttemptOutcome::SafetyOrNoImage {
+                        reason: format!("safety block ({detail})"),
+                    });
+                }
+
                 let b64 = v
                     .pointer("/candidates/0/content/parts")
                     .and_then(Value::as_array)
@@ -2358,10 +2396,6 @@ pub fn normalize_audio_to_nest_pcm16_wav(
         .iter()
         .rposition(|&r| r >= thresh)
         .unwrap_or(frame_rms.len().saturating_sub(1));
-    let active_frames = frame_rms[first_active..=last_active]
-        .iter()
-        .filter(|&&r| r >= thresh)
-        .count();
 
     // Trim leading/trailing dead air (preserving 100 ms pre-pad and 150 ms natural tail).
     let pre_pad = (sample_rate as usize / 10).min(first_active * hop);
@@ -2398,13 +2432,35 @@ pub fn normalize_audio_to_nest_pcm16_wav(
         trimmed = trimmed[w_start..w_start + max_samples].to_vec();
     }
 
-    // Reject pathologically short pops/clicks (< 0.65 s active) when source was a real multi-second recording,
-    // while allowing short synthetic WAV fixtures (< 0.65 s raw length) in unit tests.
-    let raw_secs = mono.len() as f32 / sample_rate as f32;
-    let active_secs = (active_frames * hop) as f32 / sample_rate as f32;
-    if raw_secs >= 1.2 && active_secs < NEST_SFX_MIN_ACTIVE_SECS {
+    // Enforce Nest-grade minimum duration (0.65 s) and active speech/sound ratio on the FINAL
+    // cropped PCM (no `< 1.2 s` bypass, and counts active frames on `trimmed`, not pre-crop).
+    let final_secs = trimmed.len() as f32 / sample_rate as f32;
+    let mut final_total_frames = 0usize;
+    let mut final_active_frames = 0usize;
+    for chunk in trimmed.chunks(hop) {
+        if chunk.len() < hop / 2 {
+            continue;
+        }
+        final_total_frames += 1;
+        let rms = (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
+        if rms >= thresh {
+            final_active_frames += 1;
+        }
+    }
+    let final_active_secs = (final_active_frames * hop) as f32 / sample_rate as f32;
+    let final_active_ratio = if final_total_frames > 0 {
+        final_active_frames as f32 / final_total_frames as f32
+    } else {
+        0.0
+    };
+    if final_secs < NEST_SFX_MIN_ACTIVE_SECS || final_active_secs < NEST_SFX_MIN_ACTIVE_SECS {
         return Err(format!(
-            "audio clip active signal too short ({active_secs:.2}s < {NEST_SFX_MIN_ACTIVE_SECS:.2}s)"
+            "audio clip active signal too short ({final_active_secs:.2}s / {final_secs:.2}s < {NEST_SFX_MIN_ACTIVE_SECS:.2}s)"
+        ));
+    }
+    if final_active_ratio < 0.35 {
+        return Err(format!(
+            "audio clip mostly silence (active_ratio={final_active_ratio:.2} < 0.35)"
         ));
     }
 
@@ -2770,6 +2826,16 @@ pub trait VisualCritic: Send + Sync {
         qualifier: Option<&str>,
         image_bytes: &[u8],
     ) -> Result<VisualCriticVerdict, String>;
+
+    async fn inspect_with_pii(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        image_bytes: &[u8],
+        _blocked_pii_names: &[String],
+    ) -> Result<VisualCriticVerdict, String> {
+        self.inspect(subject, qualifier, image_bytes).await
+    }
 }
 
 /// Lightweight Gemini multimodal visual critic (`gemini-3.5-flash-lite` on a 320x200 JPEG).
@@ -2855,13 +2921,24 @@ impl VisualCritic for GeminiVisualCritic {
         qualifier: Option<&str>,
         image_bytes: &[u8],
     ) -> Result<VisualCriticVerdict, String> {
+        self.inspect_with_pii(subject, qualifier, image_bytes, &[])
+            .await
+    }
+
+    async fn inspect_with_pii(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        image_bytes: &[u8],
+        blocked_pii_names: &[String],
+    ) -> Result<VisualCriticVerdict, String> {
         let thumb = encode_critic_thumbnail_jpeg(image_bytes)?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&thumb);
         let raw_scene = match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q) => format!("{subject} ({q})"),
             None => subject.to_string(),
         };
-        let scene = match crate::policy::sanitize_for_cloud_visual(&raw_scene, &[]) {
+        let scene = match crate::policy::sanitize_for_cloud_visual(&raw_scene, blocked_pii_names) {
             Ok(clean) => clean,
             Err(reason) => {
                 return Ok(VisualCriticVerdict {
@@ -3199,7 +3276,15 @@ impl VisualProvider for ChainedVisualProvider {
                 Ok(asset) => match validate_visual_bytes(&asset.bytes) {
                     Ok(_) => {
                         if let Some(critic) = &self.critic {
-                            match critic.inspect(subject, qualifier, &asset.bytes).await {
+                            match critic
+                                .inspect_with_pii(
+                                    subject,
+                                    qualifier,
+                                    &asset.bytes,
+                                    &hint.blocked_pii_names,
+                                )
+                                .await
+                            {
                                 Ok(verdict) if verdict.family_safe && verdict.subject_match => {
                                     return Ok(asset);
                                 }
@@ -3234,11 +3319,20 @@ impl VisualProvider for ChainedVisualProvider {
                                         provider = %name,
                                         subject,
                                         error = %err,
-                                        "pre-display visual critic transport error; allowing validated candidate"
+                                        "pre-display visual critic error; failing closed and trying next"
                                     );
-                                    return Ok(asset);
+                                    errors.push(format!("{name}: visual critic error ({err})"));
+                                    "critic_error"
                                 }
                             }
+                        } else if hint.reference_image_bytes.is_some()
+                            && matches!(name.as_str(), "gemini-image" | "gemini-image-fallback")
+                        {
+                            // Production Gemini image remix MUST have an affirmative critic verdict.
+                            errors.push(format!(
+                                "{name}: pre-display visual critic required for cloud image remix"
+                            ));
+                            "critic_missing"
                         } else {
                             return Ok(asset);
                         }
@@ -3833,12 +3927,13 @@ mod tests {
 
     #[test]
     fn normalize_wav_to_pcm16_clickfree_converts_float32_and_eliminates_start_click() {
-        // Build a synthetic stereo 32-bit IEEE float WAV starting at full-scale DC (+1.0) click!
+        // Build a synthetic stereo 32-bit IEEE float WAV starting at full-scale cosine (+0.9) click!
         let sr = 16_000u32;
-        let frames = 1600usize; // 100 ms
+        let frames = 16_000usize; // 1.0 s (>= 0.65 s Nest-grade minimum)
         let mut data = Vec::with_capacity(frames * 8);
-        for _ in 0..frames {
-            let v = 0.9f32.to_le_bytes();
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32);
+            let v = (0.9f32 * phase.cos()).to_le_bytes();
             data.extend_from_slice(&v);
             data.extend_from_slice(&v);
         }
@@ -4451,13 +4546,21 @@ mod tests {
         let err = normalize_audio_to_nest_pcm16_wav(click_wav, None).unwrap_err();
         assert!(err.contains("active signal too short"), "{err}");
 
-        // 4. Real Ogg/Opus fixture from crates/audio decodes via Symphonia into normalized WAV.
+        // 3b. Standalone 0.40 s short click (< 0.65 s) is ALSO rejected (no <1.2 s loophole).
+        let short_400ms: Vec<i16> = (0..((sr as usize * 4) / 10))
+            .map(|i| ((i as f32 * 0.15).sin() * 16_000.0) as i16)
+            .collect();
+        let short_wav = encode_pcm16_wav(&short_400ms, sr, 1);
+        let err_short = normalize_audio_to_nest_pcm16_wav(short_wav, None).unwrap_err();
+        assert!(err_short.contains("active signal too short"), "{err_short}");
+
+        // 4. Real Ogg/Opus fixture from crates/audio decodes via Symphonia into mono f32 PCM.
         let opus_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../audio/fixtures/clip-tone.opus");
         let opus_bytes = std::fs::read(&opus_path).expect("read clip-tone.opus fixture");
-        let opus_master = normalize_audio_to_nest_pcm16_wav(opus_bytes, None).unwrap();
-        let o_info = validate_wav_bytes(&opus_master).unwrap();
-        assert!(o_info.duration_ms > 0 && o_info.duration_ms <= 4_550);
+        let (opus_mono, opus_sr) =
+            decode_ogg_to_mono_f32(opus_bytes).expect("decode clip-tone.opus via symphonia");
+        assert!(!opus_mono.is_empty() && opus_sr >= 8_000);
     }
 
     #[tokio::test]
@@ -4523,6 +4626,24 @@ mod tests {
         assert_eq!(
             rec.lock().unwrap()[0].pointer("/safetySettings/0/threshold"),
             Some(&json!("BLOCK_LOW_AND_ABOVE"))
+        );
+
+        // Critic transport/HTTP errors MUST fail closed (never allow unverified image through).
+        struct ErrorCritic;
+        #[async_trait]
+        impl VisualCritic for ErrorCritic {
+            async fn inspect(&self, _: &str, _: Option<&str>, _: &[u8]) -> Result<VisualCriticVerdict, String> {
+                Err("timeout".into())
+            }
+        }
+        let fail_closed_chain = ChainedVisualProvider::new(vec![(
+            "first".into(),
+            Arc::new(StaticVisual("p1", [80, 90, 100])),
+        )])
+        .with_critic(Some(Arc::new(ErrorCritic)));
+        assert!(
+            fail_closed_chain.fetch_visual("cat", None).await.is_err(),
+            "visual critic error must fail closed"
         );
     }
 

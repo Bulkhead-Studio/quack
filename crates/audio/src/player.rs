@@ -356,6 +356,14 @@ impl Player {
         self.0.rail_gain(rail)
     }
 
+    pub fn set_media_duck_gain(&self, gain: f32) {
+        self.0.set_media_duck_gain(gain);
+    }
+
+    pub fn media_duck_gain(&self) -> f32 {
+        self.0.media_duck_gain()
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.0.set_volume(v);
     }

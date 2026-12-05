@@ -148,6 +148,9 @@ impl LocaleConfig {
         let ui_language = if ui.is_empty() { "en".to_string() } else { ui };
         let mut spoken_languages = Vec::new();
         for raw in &self.spoken_languages {
+            if spoken_languages.len() >= MAX_SPOKEN_LANGUAGES {
+                break;
+            }
             let tag = normalize_lang_tag(raw);
             if !tag.is_empty() && !spoken_languages.contains(&tag) {
                 spoken_languages.push(tag);
@@ -2003,7 +2006,7 @@ pub struct SoundImage {
     pub variant_label: Option<String>,
     #[serde(default)]
     pub generated: bool,
-    #[serde(default)]
+    #[serde(default, alias = "source")]
     pub provenance: Option<String>,
     #[serde(default = "default_focal_coord")]
     pub focal_x: f32,
@@ -2053,7 +2056,7 @@ pub struct SoundTake {
     pub duration_ms: u64,
     #[serde(default)]
     pub generated: bool,
-    #[serde(default)]
+    #[serde(default, alias = "source")]
     pub provenance: Option<String>,
 }
 

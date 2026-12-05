@@ -342,12 +342,14 @@ def analyze_audio_dsp(path: Path) -> dict[str, Any]:
     issues: list[str] = []
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
-    if duration_ms < 650 or duration_ms > 4800:
-        issues.append(f"duration outside Nest-grade 0.65-4.8s range ({duration_ms} ms)")
+    if duration_ms < 650 or duration_ms > 4550:
+        issues.append(f"duration outside Nest-grade 0.65-4.5s range ({duration_ms} ms)")
     if active_ratio < 0.70:
         issues.append(f"too much silence (active_ratio={active_ratio:.2f} < 0.70)")
     if peak < 1800 or rms_dbfs < -42.0:
         issues.append(f"too quiet (peak={peak}, rms={rms_dbfs} dBFS)")
+    if peak > 31800:
+        issues.append(f"hard peak clipping (peak={peak} > 31800)")
     return {
         "duration_ms": duration_ms,
         "first_2ms_peak": first_2ms_peak,

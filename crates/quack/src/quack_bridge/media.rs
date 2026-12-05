@@ -2133,13 +2133,12 @@ impl QuackUiDriver {
         }
         self.play_sound_when_quiet(active);
         // Multi-layer MixBus Audio Director: duck continuous ambient bed on AudioRail::Media
-        // by -10 dB (0.3162) while foreground Sound Pack SFX plays on AudioRail::Earcon, and
-        // restore Media gain cleanly once foreground SFX finishes or stops.
+        // by -10 dB (0.3162) via the orthogonal `media_duck_gain` multiplier while foreground
+        // Sound Pack SFX plays on AudioRail::Earcon, preserving volume/sleep-fade rail gains.
         let should_duck_media = has_ambient_bed && self.sound.is_playing(&self.player);
         if should_duck_media && !self.sound_ducked_media_rail {
             const AMBIENT_BED_DUCK_GAIN: f32 = 0.316_227_76;
-            self.player
-                .set_rail_gain(audio::AudioRail::Media, AMBIENT_BED_DUCK_GAIN);
+            self.player.set_media_duck_gain(AMBIENT_BED_DUCK_GAIN);
             self.sound_ducked_media_rail = true;
         } else if !should_duck_media && self.sound_ducked_media_rail {
             self.restore_sound_media_ducking();
@@ -2148,7 +2147,7 @@ impl QuackUiDriver {
 
     fn restore_sound_media_ducking(&mut self) {
         if self.sound_ducked_media_rail {
-            self.player.set_rail_gain(audio::AudioRail::Media, 1.0);
+            self.player.set_media_duck_gain(1.0);
             self.sound_ducked_media_rail = false;
         }
     }

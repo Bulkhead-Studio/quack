@@ -103,7 +103,8 @@ pub fn measure_tool_definitions(defs: &[ToolDefinition]) -> VoiceToolMetrics {
 /// All parameter schemas strictly conform to Gemini Live's JSON Schema subset (no `oneOf`,
 /// `anyOf`, `allOf`, `additionalProperties`, `$schema`, or `default`; `enum` only on strings).
 pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
-    let spoken_langs = runtime.ctx.locale().normalized().spoken_languages;
+    let mut spoken_langs = runtime.ctx.locale().normalized().spoken_languages;
+    spoken_langs.truncate(crate::state::MAX_SPOKEN_LANGUAGES);
     let mut defs = Vec::with_capacity(21);
 
     defs.push(

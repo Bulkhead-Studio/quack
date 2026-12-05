@@ -283,15 +283,21 @@ impl CanvasUiState {
                 let fp = (snap.session_id, snap.html.len(), hash_str(&snap.html));
                 if self.last_html_fingerprint != Some(fp) {
                     self.last_html_fingerprint = Some(fp);
+                    // Sync target viewport dimensions BEFORE first open so portrait launches
+                    // immediately at 800x1280 instead of landscape 1280x800.
+                    let (vw, vh) = if portrait { (800, 1280) } else { (1280, 800) };
+                    if self.web.viewport() != CanvasViewport::new(vw, vh) {
+                        let _ = self.web.resize(vw, vh);
+                    }
                     if let Err(err) = self.web.open_html(&snap.html, None) {
                         log::warn!("canvas open_html failed: {err}");
                     }
                 }
             }
 
-            // Forward voice/touch `canvas.interact` commands to WPE WebKit in `< 50 ms`.
-            for (round_id, command, args) in canvas_svc.take_pending_bridge_commands() {
-                if self.web.is_open() {
+            // Forward voice/touch `canvas.interact` commands fenced to the active `session_id`.
+            for (cmd_session_id, round_id, command, args) in canvas_svc.take_pending_bridge_commands() {
+                if cmd_session_id == snap.session_id && self.web.is_open() {
                     let cmd = CanvasBridgeCommand {
                         command,
                         args,
@@ -304,13 +310,23 @@ impl CanvasUiState {
                 }
             }
 
-            // Forward Mode A touch coordinates into the live WPE WebKit helper.
+            // Map and clamp Mode A touch coordinates against the displayed WPE viewport.
             let queued_touches: Vec<(i32, f32, f32)> = {
                 let mut q = self.pending_wpe_touches.lock().unwrap();
                 q.drain(..).collect()
             };
-            for (kind_code, x, y) in queued_touches {
-                if self.web.is_open() {
+            let (stage_w, stage_h) = if portrait {
+                (800.0f32, 1280.0f32)
+            } else {
+                (1280.0f32, 800.0f32)
+            };
+            let vp = self.web.viewport();
+            for (kind_code, raw_x, raw_y) in queued_touches {
+                if self.web.is_open() && raw_x.is_finite() && raw_y.is_finite() {
+                    let max_x = (vp.width.saturating_sub(1)) as f32;
+                    let max_y = (vp.height.saturating_sub(1)) as f32;
+                    let x = (raw_x * (vp.width as f32 / stage_w)).clamp(0.0, max_x);
+                    let y = (raw_y * (vp.height as f32 / stage_h)).clamp(0.0, max_y);
                     let kind = match kind_code {
                         0 => proto::TouchKind::Down,
                         1 => proto::TouchKind::Motion,
@@ -367,6 +383,8 @@ impl CanvasUiState {
                 screen.set_canvas_stage(&view);
                 self.last_stage_fingerprint = Some(stage_fp);
             }
+            // Acknowledge installed frame & retire previous-swap GL textures/WPE buffers safely.
+            self.web.acknowledge_stage_rendered();
             self.last_active = true;
             self.last_session_id = snap.session_id;
         } else {
@@ -414,11 +432,12 @@ impl CanvasUiState {
     }
 
     fn clear_stage(&mut self, screen: &impl Screen) {
-        if self.last_active || self.web.is_open() || self.web.wpe_active() {
-            self.web.close();
-        }
+        // Clear Slint's borrowed texture reference BEFORE tearing down WPE GL textures!
         if self.last_active {
             screen.set_canvas_stage(&empty_canvas_stage());
+        }
+        if self.last_active || self.web.is_open() || self.web.wpe_active() {
+            self.web.close();
         }
         self.last_active = false;
         self.last_session_id = 0;

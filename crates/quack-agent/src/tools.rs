@@ -879,6 +879,12 @@ fn parse_fast_pack_json(raw: &str, expected_kind: &str) -> Result<FastPackPayloa
         trimmed
     };
     if let Ok(payload) = serde_json::from_str::<FastPackPayload>(cleaned) {
+        if payload.template_kind().as_str() != expected_kind {
+            return Err(format!(
+                "fast pack template_kind mismatch: got '{}', expected '{expected_kind}'",
+                payload.template_kind().as_str()
+            ));
+        }
         return Ok(payload);
     }
     let mut val: Value =
@@ -888,8 +894,15 @@ fn parse_fast_pack_json(raw: &str, expected_kind: &str) -> Result<FastPackPayloa
     {
         obj.insert("template_kind".into(), json!(expected_kind));
     }
-    serde_json::from_value::<FastPackPayload>(val)
-        .map_err(|e| format!("deserialize fast pack payload: {e}"))
+    let payload = serde_json::from_value::<FastPackPayload>(val)
+        .map_err(|e| format!("deserialize fast pack payload: {e}"))?;
+    if payload.template_kind().as_str() != expected_kind {
+        return Err(format!(
+            "fast pack template_kind mismatch: got '{}', expected '{expected_kind}'",
+            payload.template_kind().as_str()
+        ));
+    }
+    Ok(payload)
 }
 
 #[async_trait]
@@ -1733,17 +1746,25 @@ impl QuackRuntime {
         let settings = self.ctx.settings.get();
         let mut parts = vec![format!("active_app={}", settings.active_app)];
         if let Some(p) = self.ctx.sounds.active() {
+            let safe_title = crate::policy::redact_live_context_text(&p.title, 64);
             let mut s = format!(
-                "sound={} (id={}, cat={}, photo={}/{}, playing={})",
-                p.title,
+                "sound={safe_title} (id={}, cat={}, photo={}/{}, playing={})",
                 p.pack_id,
                 p.category.as_deref().unwrap_or("everyday"),
                 p.image_index + 1,
                 p.image_count.max(1),
                 p.playing
             );
-            if let Some(v) = p.variant_label.as_deref().filter(|v| !v.trim().is_empty()) {
+            if let Some(v) = p
+                .variant_label
+                .as_deref()
+                .map(|raw| crate::policy::redact_live_context_text(raw, 48))
+                .filter(|v| !v.is_empty())
+            {
                 s.push_str(&format!(", variant={v}"));
+            }
+            if let Some(bed) = p.ambient_bed.as_deref().filter(|b| !b.trim().is_empty()) {
+                s.push_str(&format!(", ambient_bed={bed}"));
             }
             parts.push(s);
         }
@@ -1765,7 +1786,9 @@ impl QuackRuntime {
         {
             parts.push(format!("youtube={title}"));
         }
-        if settings.active_app == "photos" {
+        if settings.active_app == "photos"
+            || self.ctx.screensaver.status_json(&settings)["active"] == true
+        {
             parts.push("photos=Photo Frame active (personal photos stay strictly on-device)".into());
         }
         parts.join(" | ")
@@ -1980,11 +2003,41 @@ impl QuackRuntime {
                     .latest_canvas_state()
                     .filter(|s| s.session_id == cs.session_id.to_string())
                     .map(|s| {
-                        let compact = s.payload.to_string();
-                        if compact.is_empty() || compact == "null" || compact == "{}" {
+                        // Allowlist safe scalar canvas fields and scrub URLs/emails before prompt injection.
+                        let mut safe_kv = Vec::new();
+                        if let Some(obj) = s.payload.as_object() {
+                            for key in [
+                                "action",
+                                "round_id",
+                                "score",
+                                "choice_id",
+                                "correct",
+                                "step_index",
+                                "last_command",
+                                "prompt",
+                            ] {
+                                if let Some(val) = obj.get(key) {
+                                    let rendered = match val {
+                                        Value::String(text) => {
+                                            crate::policy::redact_live_context_text(text, 64)
+                                        }
+                                        Value::Number(n) => n.to_string(),
+                                        Value::Bool(b) => b.to_string(),
+                                        _ => String::new(),
+                                    };
+                                    if !rendered.is_empty() {
+                                        safe_kv.push(format!("{key}={rendered}"));
+                                    }
+                                }
+                            }
+                        }
+                        if safe_kv.is_empty() {
                             String::new()
                         } else {
-                            format!(", live_ui={}", crate::policy::sanitize_text(&compact, 140))
+                            format!(
+                                ", live_ui={{{}}}",
+                                crate::policy::redact_live_context_text(&safe_kv.join(", "), 140)
+                            )
                         }
                     })
                     .unwrap_or_default();
@@ -3187,7 +3240,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         )));
                     }
                     let _ = c.canvas.close();
+                    let had_sound_ambient_bed = c
+                        .sounds
+                        .active()
+                        .is_some_and(|p| p.ambient_bed.is_some());
                     let _ = c.sounds.close();
+                    if had_sound_ambient_bed {
+                        let _ = c.ambient.stop();
+                    }
                     let mut screensaver_started = false;
                     if app == "cameras" {
                         c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
@@ -3636,11 +3696,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
                             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                             if let Ok(st) = c.ambient.start(bed_query, None, night_mode, now_ms) {
-                                c.sounds.set_active_ambient_bed(
+                                if c.sounds.set_active_ambient_bed(
                                     pres.presentation_id,
                                     st.preset_id.clone(),
-                                );
-                                pres.ambient_bed = st.preset_id;
+                                ) {
+                                    pres.ambient_bed = st.preset_id;
+                                } else {
+                                    // Presentation was superseded before bed attached; stop orphan bed.
+                                    let _ = c.ambient.stop();
+                                }
                             }
                         }
                     };
@@ -4886,6 +4950,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                     }
 
+                    // Fence presentation ownership BEFORE the async cloud edit call so a slow remix
+                    // can NEVER restart playback after Stop, barge-in, or navigation.
+                    let presentation_id = c.sessions.begin_presentation();
+                    let origin_turn_id = c.sessions.current_turn_id();
+
                     let remix = c
                         .sounds_pipeline
                         .remix_pack_visual(&pack, ref_image_idx, instruction, &blocked_pii)
@@ -4893,65 +4962,79 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map_err(tool_err)?;
 
                     let epoch_ms = Utc::now().timestamp_millis().max(0);
-                    let variant_label: String = instruction
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(48)
-                        .collect();
+                    let variant_label = remix.safe_variant_label.clone();
                     let new_image_id = format!("{}-remix-{epoch_ms}", pack.id);
                     let mut new_img = crate::state::SoundImage::new(
                         new_image_id.clone(),
                         remix.path.display().to_string(),
                     );
                     new_img.variant_label = Some(variant_label.clone());
-                    new_img.caption = Some(instruction.chars().take(120).collect());
+                    new_img.caption = Some(remix.safe_caption.clone());
                     new_img.generated = true;
                     new_img.provenance = Some(remix.provenance.clone());
                     new_img.focal_x = remix.focal_x;
                     new_img.focal_y = remix.focal_y;
                     new_img.portrait_mode = "cover".to_string();
 
-                    let mut updated_pack = pack.clone();
-                    updated_pack.images.push(new_img.clone());
+                    // Persist losslessly to `<pack_dir>/pack.toml` BEFORE publishing in memory
+                    // so a successful remix never disappears on restart or strips catalog hashes.
+                    c.sounds_pipeline
+                        .persist_remix_to_pack_toml(&remix, &new_image_id)
+                        .await
+                        .map_err(tool_err)?;
+
+                    let mut updated_pack = c
+                        .sounds
+                        .get_pack(&pack.id)
+                        .unwrap_or_else(|| pack.clone());
+                    updated_pack.images.push(new_img);
                     let new_img_idx = updated_pack.images.len().saturating_sub(1);
                     c.sounds.register_pack(updated_pack.clone());
 
-                    // Persist the remixed photo into `<pack_dir>/pack.toml` and SQLite FTS5 `variant_labels`.
-                    let pack_dir = c.sounds_pipeline.installed_dir().join(&pack.id);
-                    let toml_path = pack_dir.join("pack.toml");
-                    if toml_path.is_file()
-                        && let Ok(raw) = std::fs::read_to_string(&toml_path)
-                        && let Ok(mut parsed) =
-                            toml::from_str::<crate::state::SoundPackTomlManifest>(&raw)
-                    {
-                        let mut rel_img = new_img;
-                        rel_img.path = remix.relative_path.clone();
-                        parsed.images.push(rel_img);
-                        if let Ok(serialized) = toml::to_string_pretty(&parsed) {
-                            let tmp = toml_path.with_extension("toml.tmp");
-                            if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
-                                let _ = std::fs::rename(&tmp, &toml_path);
-                            }
-                        }
-                    }
+                    // Immediately project the new remix label into BOTH `variant_labels` AND `tags`
+                    // so SQLite FTS5 `sounds.search` discovers it right away without restart.
                     if let Ok(Some(mut rec)) = c.pack_index.get(&pack.id) {
-                        let already_present = rec
+                        let label_present = rec
                             .variant_labels
                             .split(',')
                             .map(str::trim)
                             .any(|v| v.eq_ignore_ascii_case(&variant_label));
-                        if !already_present {
+                        if !label_present {
                             if !rec.variant_labels.trim().is_empty() {
                                 rec.variant_labels.push_str(", ");
                             }
                             rec.variant_labels.push_str(&variant_label);
-                            let _ = c.pack_index.upsert(&rec);
                         }
+                        let tag_present = rec
+                            .tags
+                            .split(',')
+                            .map(str::trim)
+                            .any(|v| v.eq_ignore_ascii_case(&variant_label));
+                        if !tag_present {
+                            if !rec.tags.trim().is_empty() {
+                                rec.tags.push_str(", ");
+                            }
+                            rec.tags.push_str(&variant_label);
+                        }
+                        let _ = c.pack_index.upsert(&rec);
                     }
 
-                    let presentation_id = c.sessions.begin_presentation();
+                    // Re-verify presentation ownership right before live display commit.
+                    let still_owner = c.sessions.current_presentation_id() == presentation_id
+                        && c.sessions.current_turn_id() == origin_turn_id
+                        && !c.media_stop_requested.load(Ordering::Acquire);
+                    if !still_owner {
+                        return Ok(json!({
+                            "status": "remixed_superseded",
+                            "pack_id": pack.id,
+                            "image_id": new_image_id,
+                            "image_index": new_img_idx,
+                            "visual_path": remix.path.display().to_string(),
+                            "variant_label": variant_label,
+                            "reply_lang": lang,
+                        }));
+                    }
+
                     let strict_disk = c.strict_disk_packs();
                     let pres = c
                         .commit_sound_over_youtube(true, || {
@@ -14285,7 +14368,7 @@ duration_ms = 3200
         std::fs::write(
             cat_dir.join("pack.toml"),
             "schema_version = 2\nid = \"cat\"\nsubject = \"cat\"\ntitle = \"Cat\"\ncategory = \"animals\"\n\
-             [[images]]\nid = \"cat-img-1\"\npath = \"visual.jpg\"\nprovenance = \"gemini-image\"\n\
+             [[photos]]\nid = \"cat-img-1\"\nfile = \"visual.jpg\"\nsha256 = \"deadbeef\"\nauthor = \"Curated Artist\"\nsource = \"wikimedia\"\n\
              [[takes]]\nid = \"cat-take-1\"\npath = \"audio.wav\"\nduration_ms = 1000\n",
         )
         .unwrap();
@@ -14294,9 +14377,11 @@ duration_ms = 3200
         cfg.packs_dir = Some(packs_dir.clone());
         let rt = QuackRuntime::new(cfg).unwrap();
 
-        // Install & play cat pack first.
+        // Install & play cat pack first (sync into SQLite FTS5 too).
         let entry = SoundPackEntry::from_pack_dir(&cat_dir).unwrap();
+        assert_eq!(entry.images[0].provenance.as_deref(), Some("wikimedia"));
         rt.ctx.sounds.register_pack(entry);
+        let _ = rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds);
         let play_res = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
@@ -14306,7 +14391,7 @@ duration_ms = 3200
             .await;
         assert!(play_res.ok, "{:?}", play_res.output);
 
-        // Positive remix: appends remix JPEG strictly under <packs_dir>/cat/photos/, updates pack.toml & FTS5, and switches active photo.
+        // Positive remix: appends remix JPEG strictly under <packs_dir>/cat/photos/, preserves [[photos]] & sha256/author losslessly, and projects into FTS5 immediately.
         let remix_res = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
@@ -14329,9 +14414,18 @@ duration_ms = 3200
         );
         let updated_toml = std::fs::read_to_string(cat_dir.join("pack.toml")).unwrap();
         assert!(updated_toml.contains("photos/remix_"), "{updated_toml}");
+        assert!(updated_toml.contains("[[photos]]"), "must preserve [[photos]] layout: {updated_toml}");
+        assert!(updated_toml.contains("sha256 = \"deadbeef\""), "must preserve existing sha256: {updated_toml}");
+        assert!(updated_toml.contains("author = \"Curated Artist\""), "must preserve existing author: {updated_toml}");
         assert!(
             updated_toml.contains("put a birthday hat on the cat"),
             "{updated_toml}"
+        );
+        // Immediate FTS5 discovery of the new remix label without restart.
+        let search_hits = rt.ctx.pack_index.search("birthday hat", 5).unwrap().matches;
+        assert!(
+            search_hits.iter().any(|h| h.canonical_id == "cat"),
+            "FTS5 search must find new remix label immediately: {search_hits:?}"
         );
         let active = rt.ctx.sounds.active().unwrap();
         assert_eq!(active.image_index, 1);
@@ -14349,6 +14443,39 @@ duration_ms = 3200
             )
             .await;
         assert!(!unsafe_res.ok, "unsafe remix instruction must be blocked");
+
+        // Negative control 2: unattributed photo inside packs_dir (`provenance: None`) fails closed!
+        let unattr_dir = packs_dir.join("unattributed-drop");
+        std::fs::create_dir_all(&unattr_dir).unwrap();
+        let unattr_img = unattr_dir.join("dropped.jpg");
+        std::fs::write(&unattr_img, &base_jpg).unwrap();
+        let unattr_pack = SoundPackEntry {
+            id: "unattributed-drop".into(),
+            subject: "unattributed-drop".into(),
+            title: "Dropped".into(),
+            visual_path: unattr_img.display().to_string(),
+            images: vec![crate::state::SoundImage::new(
+                "u-1",
+                unattr_img.display().to_string(),
+            )],
+            takes: vec![crate::state::SoundTake::new(
+                "u-t1",
+                audio_path.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(unattr_pack);
+        let unattr_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "unattributed-drop", "instruction": "add stars" }),
+            )
+            .await;
+        assert!(
+            !unattr_res.ok,
+            "missing provenance inside packs_dir must fail closed"
+        );
 
         // Negative control 2: personal photo outside packs_dir is strictly rejected by privacy provenance lock.
         let personal_dir = dir.path().join("photos-cache");
@@ -14431,8 +14558,11 @@ duration_ms = 3200
         assert!(validate_fast_pack(&parsed_untagged).is_ok());
 
         assert!(parse_fast_pack_json("not json at all", "choice_quiz").is_err());
+        // Negative control: tagged spotlight_story MUST NOT satisfy a choice_quiz request.
+        let wrong_kind = r#"{"template_kind":"spotlight_story","title":"Duck","subtitle":"Story","lang":"en","age_band":"early","scenes":[{"id":"s1","heading":"Pond","body":"Hello"}]}"#;
+        assert!(parse_fast_pack_json(wrong_kind, "choice_quiz").is_err());
 
-        // 2. canvas.interact queues (round_id, cmd, args) for WPE bridge dispatch and drains once.
+        // 2. canvas.interact queues (session_id, round_id, cmd, args) for WPE bridge dispatch and drains once.
         let dir = tempdir().unwrap();
         let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
         let show = rt
@@ -14455,7 +14585,8 @@ duration_ms = 3200
         assert!(interact.ok, "{:?}", interact.output);
         let queued = rt.ctx.canvas.take_pending_bridge_commands();
         assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].1, "show_hint");
+        assert_eq!(queued[0].0, rt.ctx.canvas.snapshot().session_id);
+        assert_eq!(queued[0].2, "show_hint");
         assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
     }
 }

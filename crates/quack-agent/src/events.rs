@@ -244,7 +244,7 @@ impl QuackEventBus {
         now_ms: u64,
     ) -> Option<ScreenMoment> {
         let surface = crate::policy::sanitize_text(surface.into().trim(), 48);
-        let summary = crate::policy::sanitize_text(summary.into().trim(), 160);
+        let summary = crate::policy::redact_live_context_text(summary.into().trim(), 160);
         if surface.is_empty() || summary.is_empty() {
             return None;
         }

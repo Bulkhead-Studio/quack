@@ -998,37 +998,96 @@ pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result
     Ok(final_out)
 }
 
-/// Hard structural provenance lock for live image remixing (`sounds.remix`):
-/// guarantees only non-personal Sound Pack artwork inside canonical `packs_dir` may ever be
-/// passed as a reference image to cloud image-editing endpoints (zero camera/family photos).
+/// Redact URLs, emails, query secrets, and control characters from text injected into
+/// `# Recent Activity`, `# Live Device State`, or mid-session silent voice updates.
+pub fn redact_live_context_text(raw: &str, max_chars: usize) -> String {
+    let mut tokens = Vec::new();
+    for tok in raw.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        let is_url = low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with("rtsp://")
+            || low.starts_with("rtmp://")
+            || low.starts_with("ws://")
+            || low.starts_with("wss://")
+            || low.starts_with("file://")
+            || low.contains("://");
+        let is_email = tok.contains('@') && tok.split('@').nth(1).is_some_and(|d| d.contains('.'));
+        let is_secret_kv = low.contains("token=")
+            || low.contains("api_key=")
+            || low.contains("apikey=")
+            || low.contains("password=")
+            || low.contains("secret=");
+        if is_url || is_email || is_secret_kv {
+            continue;
+        }
+        tokens.push(tok);
+    }
+    sanitize_text(&tokens.join(" "), max_chars)
+}
+
+/// Fail-closed check for trusted non-personal Sound Pack image provenance.
+///
+/// Missing/empty provenance, personal/camera/upload/iCloud provenance, or unknown labels are
+/// rejected so an unattributed personal image dropped into `packs_dir` can NEVER be uploaded.
+pub fn is_trusted_non_personal_visual_provenance(provenance: Option<&str>) -> bool {
+    let Some(prov) = provenance.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let low = prov.to_ascii_lowercase();
+    for forbidden in [
+        "camera",
+        "user-photo",
+        "user_photo",
+        "userphoto",
+        "personal",
+        "family-photo",
+        "family_photo",
+        "photo-frame",
+        "photo_frame",
+        "screensaver",
+        "icloud",
+        "photos-cache",
+        "upload",
+    ] {
+        if low.contains(forbidden) {
+            return false;
+        }
+    }
+    [
+        "gemini",
+        "fixture",
+        "wikimedia",
+        "inaturalist",
+        "pexels",
+        "unsplash",
+        "pixabay",
+        "openai",
+        "curated",
+        "stock",
+        "builtin",
+        "quack-pack",
+        "pack-builder",
+        "sound-pack",
+        "direct-url",
+    ]
+    .iter()
+    .any(|prefix| low == *prefix || low.starts_with(&format!("{prefix}:")) || low.starts_with(&format!("{prefix}-")) || low.starts_with(&format!("{prefix}_")))
+}
+
+/// Hard structural provenance lock for live image remixing (`sounds.remix`) and Screen Eyes:
+/// guarantees ONLY explicitly trusted non-personal Sound Pack artwork inside canonical `packs_dir`
+/// (with zero symlink components along the relative path) may ever be read for cloud egress.
 pub fn validate_remix_reference_path(
     packs_dir: &std::path::Path,
     visual_path: &std::path::Path,
     provenance: Option<&str>,
 ) -> Result<std::path::PathBuf, String> {
-    if let Some(prov) = provenance {
-        let low = prov.trim().to_ascii_lowercase();
-        for forbidden in [
-            "camera",
-            "user-photo",
-            "user_photo",
-            "userphoto",
-            "personal",
-            "family-photo",
-            "family_photo",
-            "photo-frame",
-            "photo_frame",
-            "screensaver",
-            "icloud",
-            "photos-cache",
-            "upload",
-        ] {
-            if low.contains(forbidden) {
-                return Err(format!(
-                    "remix reference blocked by privacy provenance lock ({forbidden})"
-                ));
-            }
-        }
+    if !is_trusted_non_personal_visual_provenance(provenance) {
+        return Err(format!(
+            "remix reference blocked by fail-closed privacy provenance lock ({})",
+            provenance.unwrap_or("missing")
+        ));
     }
     let canonical_root = std::fs::canonicalize(packs_dir)
         .map_err(|e| format!("remix reference root invalid: {e}"))?;
@@ -1040,7 +1099,105 @@ pub fn validate_remix_reference_path(
     if !canonical_target.is_file() {
         return Err("remix reference must be a regular image file".into());
     }
+    // Reject symlinks anywhere along the target path under packs_dir to prevent symlink swaps.
+    if let Ok(rel) = visual_path.strip_prefix(packs_dir) {
+        let mut cursor = canonical_root.clone();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cursor.push(seg);
+                    let meta = std::fs::symlink_metadata(&cursor)
+                        .map_err(|e| format!("stat remix path component: {e}"))?;
+                    if meta.file_type().is_symlink() {
+                        return Err("remix reference path contains symlink (blocked)".into());
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err("remix reference path contains disallowed traversal component".into());
+                }
+            }
+        }
+    } else if std::fs::symlink_metadata(visual_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return Err("remix reference must not be a symlink".into());
+    }
     Ok(canonical_target)
+}
+
+/// Validate provenance + canonical containment and read the reference image bytes through a
+/// single `O_NOFOLLOW` file descriptor so validation and uploaded bytes are atomically bound
+/// (eliminating TOCTOU filename-swap races).
+pub fn open_validated_non_personal_visual(
+    packs_dir: &std::path::Path,
+    visual_path: &std::path::Path,
+    provenance: Option<&str>,
+    max_bytes: u64,
+) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+    use std::io::Read;
+
+    let canonical_target = validate_remix_reference_path(packs_dir, visual_path, provenance)?;
+    let lstat = std::fs::symlink_metadata(&canonical_target)
+        .map_err(|e| format!("lstat validated non-personal visual: {e}"))?;
+    if !lstat.is_file() || lstat.file_type().is_symlink() {
+        return Err("validated visual is not a regular non-symlink file".into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o100000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&canonical_target)
+        .map_err(|e| format!("open validated non-personal visual: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat validated visual descriptor: {e}"))?;
+    if !meta.is_file() {
+        return Err("validated visual descriptor is not a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != lstat.dev() || meta.ino() != lstat.ino() {
+            return Err("validated visual changed during open (TOCTOU blocked)".into());
+        }
+    }
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(format!(
+            "validated visual size out of bounds ({} bytes)",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read validated visual descriptor: {e}"))?;
+    if buf.is_empty() || (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "validated visual byte length out of bounds ({} bytes)",
+            buf.len()
+        ));
+    }
+    Ok((canonical_target, buf))
 }
 
 /// Hard structural privacy guard for mid-session non-personal Screen Eyes.
@@ -1573,7 +1730,13 @@ mod tests {
 
         // Legitimate stock/generated sound pack passes.
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("gemini-image:v2")).is_ok());
-        assert!(validate_remix_reference_path(&packs, &ok_img, None).is_ok());
+        assert!(validate_remix_reference_path(&packs, &ok_img, Some("wikimedia")).is_ok());
+        // Fail closed on missing or untrusted provenance even inside packs_dir!
+        assert!(validate_remix_reference_path(&packs, &ok_img, None).is_err());
+        assert!(validate_remix_reference_path(&packs, &ok_img, Some("unknown-source")).is_err());
+        assert!(open_validated_non_personal_visual(&packs, &ok_img, Some("gemini-image:v2"), 1024).is_ok());
+        assert!(open_validated_non_personal_visual(&packs, &ok_img, None, 1024).is_err());
+        assert!(redact_live_context_text("Opened https://secret.example/cam?token=abc alice@ha.example Living Room", 120) == "Opened Living Room");
 
         // Negative control 1: personal Photo Frame / outside packs_dir rejected.
         assert!(validate_remix_reference_path(&packs, &personal_img, Some("gemini-image:v2")).is_err());

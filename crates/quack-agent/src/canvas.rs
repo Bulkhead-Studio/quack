@@ -966,8 +966,8 @@ struct CanvasSessionInner {
     story_scene_id: String,
     last_brief: String,
     narration_summary: String,
-    /// Queued `(round_id, command, args)` bridge commands to dispatch to WPE WebKit.
-    pending_bridge_commands: VecDeque<(u64, String, Value)>,
+    /// Queued `(session_id, round_id, command, args)` bridge commands to dispatch to WPE WebKit.
+    pending_bridge_commands: VecDeque<(u64, u64, String, Value)>,
 }
 
 /// Request options for `CanvasService::show` / `canvas.show`.
@@ -1108,9 +1108,9 @@ impl CanvasService {
         std::mem::take(&mut inner.snapshot.pending_sfx)
     }
 
-    /// Drain queued `(round_id, command, args)` bridge commands so the UI/WPE controller
-    /// forwards every `canvas.interact` call over `Message::CanvasCommand` in `< 50 ms`.
-    pub fn take_pending_bridge_commands(&self) -> Vec<(u64, String, Value)> {
+    /// Drain queued `(session_id, round_id, command, args)` bridge commands so the UI/WPE controller
+    /// forwards every `canvas.interact` call over `Message::CanvasCommand` fenced to the active session.
+    pub fn take_pending_bridge_commands(&self) -> Vec<(u64, u64, String, Value)> {
         let mut inner = self.inner.lock().unwrap();
         inner.pending_bridge_commands.drain(..).collect()
     }
@@ -2096,10 +2096,11 @@ impl CanvasService {
             if inner.pending_bridge_commands.len() >= 32 {
                 inner.pending_bridge_commands.pop_front();
             }
+            let sid = inner.snapshot.session_id;
             let rid = inner.snapshot.round_id;
             inner
                 .pending_bridge_commands
-                .push_back((rid, cmd.clone(), args.clone()));
+                .push_back((sid, rid, cmd.clone(), args.clone()));
             out
         };
 

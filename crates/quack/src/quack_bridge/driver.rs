@@ -80,6 +80,7 @@ pub struct QuackUiDriver {
     pub(super) last_volume: Option<u8>,
     pub(super) last_brightness: Option<u8>,
     pub(super) last_active_app: String,
+    pub(super) last_observed_screensaver_active: bool,
     pub(super) last_app_open_seq: u64,
     pub(super) last_phase: crate::core::Phase,
     pub(super) last_portrait: bool,
@@ -212,6 +213,7 @@ impl QuackUiDriver {
             last_volume: None,
             last_brightness: None,
             last_active_app: initial_app,
+            last_observed_screensaver_active: false,
             last_app_open_seq: initial_app_open_seq,
             last_phase: crate::core::Phase::Home,
             last_portrait: false,
@@ -456,12 +458,25 @@ impl QuackUiDriver {
         let app_open_changed =
             self.controller.runtime.ctx.settings.app_open_seq() != self.last_app_open_seq
                 || settings.active_app != self.last_active_app;
+        let screensaver_active_now = screen.get_quack_screensaver_active();
+        if screensaver_active_now != self.last_observed_screensaver_active {
+            self.last_observed_screensaver_active = screensaver_active_now;
+            if screensaver_active_now {
+                // Record the overlay moment cleanly WITHOUT mutating `settings.active_app`,
+                // so ScreensaverUiState's app-switch guard does not self-dismiss Photo Frame
+                // when Photo Frame auto-started over Clock.
+                self.controller
+                    .runtime
+                    .ctx
+                    .events
+                    .record_screen_moment("photos", "Photo Frame active");
+            }
+        }
         if !app_open_changed {
-            let observed_app = if screen.get_quack_screensaver_active() {
-                Some("photos")
-            } else if page_changed && page != "home" {
+            let observed_app = if page_changed && page != "home" {
                 Some(slint_page_to_quack_app(&page))
             } else if page == "home"
+                && !screensaver_active_now
                 && quack_app_to_slint_page(&self.last_active_app)
                     .is_some_and(|route| route != "home")
             {

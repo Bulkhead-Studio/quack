@@ -1800,7 +1800,7 @@ async fn cloud_media_http_providers_end_to_end_sounds_create_pipeline() {
     use quack_agent::sounds_pipeline::{encode_pcm16_wav, encode_solid_jpeg};
 
     let jpeg_bytes = encode_solid_jpeg(1280, 800, [18, 42, 64], 82).unwrap();
-    let pcm = vec![1200i16; 8_000]; // 500 ms @ 16 kHz
+    let pcm = vec![1200i16; 16_000]; // 1000 ms @ 16 kHz (Nest-grade >= 0.65 s)
     let wav_bytes = encode_pcm16_wav(&pcm, 16_000, 1);
 
     let j_clone = jpeg_bytes.clone();
