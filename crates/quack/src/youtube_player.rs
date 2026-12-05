@@ -34,7 +34,7 @@ const YOUTUBE_PCM: StreamFormat = StreamFormat {
     channels: 2,
 };
 const SEEK_HOLD: Duration = Duration::from_secs(3);
-const PCM_SEEK_FENCE: Duration = Duration::from_millis(100);
+const PCM_SEEK_FENCE: Duration = Duration::from_millis(800);
 const MAX_AUDIO_QUEUE: Duration = Duration::from_millis(800);
 const STALL_DISCONNECT_AFTER: Duration = Duration::from_secs(6);
 
@@ -444,6 +444,7 @@ impl YouTubePlayer {
                 let mut st = lock(&inner.state);
                 if st.seek_hold == Some((position_secs, armed_at)) {
                     st.seek_hold = None;
+                    st.audio_seek_fence_until = None;
                 }
             }
         });
@@ -705,6 +706,7 @@ impl YouTubePlayer {
                         Some((target, armed_at)) => {
                             if position_secs.abs_diff(target) <= 2 || armed_at.elapsed() >= SEEK_HOLD {
                                 st.seek_hold = None;
+                                st.audio_seek_fence_until = None;
                                 Some(position_secs)
                             } else {
                                 None
@@ -923,10 +925,14 @@ impl YouTubePlayer {
             return;
         }
         let mut st = lock(&self.0.state);
-        if st.paused || st.active_video_id.is_none()
-            || st.audio_seek_fence_until.is_some_and(|until| Instant::now() < until)
-        {
+        if st.paused || st.active_video_id.is_none() {
             return;
+        }
+        if let Some(until) = st.audio_seek_fence_until {
+            if Instant::now() < until {
+                return;
+            }
+            st.audio_seek_fence_until = None;
         }
         if st.audio_stream.is_none() {
             let player = lock(&self.0.audio).clone();
@@ -1575,7 +1581,8 @@ mod tests {
             st.audio_stream = Some(stream);
         }
 
-        // Seeking to 75s must abort the queued PCM audio stream immediately and arm seek_hold.
+        // Seeking to 75s must abort the queued PCM audio stream immediately and arm seek_hold
+        // plus the 800ms PCM seek fence.
         let _ = yt.control("seek", Some(75)).unwrap();
         player.seek(75);
         {
@@ -1588,19 +1595,14 @@ mod tests {
                 st.seek_hold.is_some_and(|(target, _)| target == 75),
                 "seek must hold target position against stale pre-seek mpv time-pos"
             );
+            assert!(st.audio_seek_fence_until.is_some(), "seek must arm PCM seek fence");
         }
 
-        player.on_pcm(&[0; 1024]);
+        player.on_pcm(&[1; 1024]);
         assert!(lock(&player.0.state).audio_stream.is_none());
-        {
-            let mut st = lock(&player.0.state);
-            st.audio_seek_fence_until = Some(Instant::now());
-            st.seek_hold = Some((75, Instant::now() - Duration::from_secs(2)));
-        }
-        player.on_pcm(&[0; 1024]);
-        assert!(lock(&player.0.state).audio_stream.is_some());
 
-        // A stale pre-seek mpv report (`position_secs=20`) must NOT snap playback back to 20s!
+        // A stale pre-seek mpv report (`position_secs=20`) must NOT snap playback back to 20s
+        // and must NOT lift the PCM seek fence early!
         player.on_event(
             YouTubePlayerEvent::Position {
                 position_secs: 20,
@@ -1613,10 +1615,12 @@ mod tests {
             75,
             "stale pre-seek position report (20s) must be ignored while seeking to 75s"
         );
-
+        player.on_pcm(&[1; 1024]);
+        assert!(lock(&player.0.state).audio_stream.is_none(), "stale pre-seek report must keep PCM fenced");
         assert!(lock(&player.0.state).seek_hold.is_some());
 
-        // Once mpv reaches within 2s of target (`position_secs=76`), seek_hold releases cleanly.
+        // Once mpv reaches within 2s of target (`position_secs=76`), both seek_hold and
+        // audio_seek_fence_until release immediately so post-seek PCM opens without delay.
         player.on_event(
             YouTubePlayerEvent::Position {
                 position_secs: 76,
@@ -1625,7 +1629,13 @@ mod tests {
             gen1,
         );
         assert!(lock(&player.0.state).seek_hold.is_none());
+        assert!(lock(&player.0.state).audio_seek_fence_until.is_none());
         assert_eq!(yt.playback_state().position_secs, 76);
+        player.on_pcm(&[1; 1024]);
+        assert!(
+            lock(&player.0.state).audio_stream.is_some(),
+            "reaching seek target must un-fence PCM stream immediately"
+        );
 
         player.seek(81);
         player.pause();

@@ -3634,6 +3634,100 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
 }
 
 #[test]
+fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(1280, 800));
+    }
+    let w = &prepared.screen;
+    w.set_still(false);
+    w.clear_sounds_fullbleed();
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_youtube_playback(w, false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "home");
+    w.set_clock("88:88".into());
+    w.set_clock_hours("88".into());
+    w.set_clock_minutes("88".into());
+    w.set_clock_face("minimal".into());
+    w.set_cards(slint::ModelRc::default());
+    w.invoke_hide_clock_controls();
+    Screen::set_screensaver_settings(
+        w, true, "Enabled", true, true, "memories", 18, 60, "shuffle", false, 18_000,
+    );
+
+    let mut dark_slide = SharedPixelBuffer::<Rgba8Pixel>::new(64, 36);
+    for px in dark_slide.make_mut_slice().iter_mut() {
+        *px = Rgba8Pixel { r: 8, g: 10, b: 14, a: 255 };
+    }
+    let slot = quack::ui::ScreensaverSlideSlotView {
+        image: Image::from_rgba8(dark_slide),
+        image_secondary: Image::default(),
+        diptych: false,
+        caption: String::new(),
+        album_label: String::new(),
+        memory_badge: String::new(),
+        start_scale: 1.0,
+        end_scale: 1.0,
+        start_x: 0.0,
+        end_x: 0.0,
+        start_y: 0.0,
+        end_y: 0.0,
+    };
+    Screen::set_screensaver_slot(w, 0, &slot);
+    Screen::set_screensaver_slot(w, 1, &slot);
+    Screen::set_screensaver_transition_ms(w, 240);
+    Screen::set_screensaver_active_slot(w, 0);
+    Screen::set_screensaver_active(w, false);
+    slint::platform::update_timers_and_animations();
+
+    let clock_pixels = |img: &SharedPixelBuffer<Rgba8Pixel>| {
+        (
+            count_bright_pixels(img, 360, 260, 920, 520, 32),
+            count_bright_pixels(img, 36, 660, 400, 790, 32),
+        )
+    };
+    let (init_home, init_ss) = clock_pixels(&w.window().take_snapshot().expect("initial home"));
+    assert!(init_home > 1_000 && init_ss == 0, "home={init_home}, ss={init_ss}");
+
+    Screen::set_screensaver_active(w, true);
+    for step in 0..16 {
+        std::thread::sleep(Duration::from_millis(20));
+        slint::platform::update_timers_and_animations();
+        let img = w.window().take_snapshot().expect("fade-in screensaver frame");
+        let (home_px, ss_px) = clock_pixels(&img);
+        assert!(
+            !(home_px > 0 && ss_px > 0),
+            "double clock during fade-in step {step}: home={home_px}, ss={ss_px}"
+        );
+    }
+    let (active_home, active_ss) = clock_pixels(&w.window().take_snapshot().expect("settled screensaver"));
+    assert!(
+        active_home == 0 && active_ss > 200,
+        "settled screensaver must show only bottom-left clock (home={active_home}, ss={active_ss})"
+    );
+
+    Screen::set_screensaver_active(w, false);
+    for step in 0..15 {
+        std::thread::sleep(Duration::from_millis(20));
+        slint::platform::update_timers_and_animations();
+        let img = w.window().take_snapshot().expect("fade-out screensaver frame");
+        let (home_px, ss_px) = clock_pixels(&img);
+        assert!(
+            !(home_px > 0 && ss_px > 0),
+            "double clock during fade-out step {step}: home={home_px}, ss={ss_px}"
+        );
+    }
+    let (closed_home, closed_ss) = clock_pixels(&w.window().take_snapshot().expect("settled closed home"));
+    assert!(
+        closed_home > 1_000 && closed_ss == 0,
+        "settled closed home must restore Home Clock only (home={closed_home}, ss={closed_ss})"
+    );
+    w.set_still(true);
+}
+
+#[test]
 fn render_centered_weather_fallback_ha_and_dialogs() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/ui-qa");
     std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");

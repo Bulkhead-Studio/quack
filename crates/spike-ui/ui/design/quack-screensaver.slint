@@ -189,7 +189,11 @@ export component QuackScreensaverOverlay inherits Rectangle {
     }
 
     property <float> backdrop-opacity: clamp(root.open-progress * 1.8, 0.0, 1.0);
-    property <float> whisper-opacity: max(0.0, (root.open-progress - 0.15) / 0.85);
+    // Keep screensaver clock/captions hidden whenever the backdrop is translucent so Home Clock
+    // and Screensaver Clock never appear simultaneously during enter or exit fades.
+    property <float> whisper-opacity: root.backdrop-opacity >= 1.0
+        ? clamp((root.open-progress - 0.56) / 0.44, 0.0, 1.0)
+        : 0.0;
     property <string> cur-caption: root.active-slot == 0 ? root.slot-a.caption : root.slot-b.caption;
     property <string> cur-album: root.active-slot == 0 ? root.slot-a.album-label : root.slot-b.album-label;
     property <string> active-memory-badge: root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge;
