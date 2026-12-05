@@ -1633,19 +1633,27 @@ impl QuackApplianceController {
         let music = &self.runtime.ctx.music;
         let sounds = &self.runtime.ctx.sounds;
         let ambient = &self.runtime.ctx.ambient;
-        self.stop_youtube_receiver_if(
-            || {
-                music.stop_fence_epoch() == expected_stop_fence
-                    && music.playback_session_epoch() == expected_music_epoch
-            },
-            || {
-                let (closed_sound, _) = sounds.close();
-                if ambient.state().active {
-                    ambient.stop();
-                }
-                closed_sound
-            },
-        )
+        let from_touch_fifo = music.is_touch_fifo_session_epoch(expected_music_epoch);
+        let run_stop = || {
+            self.stop_youtube_receiver_if(
+                || {
+                    music.stop_fence_epoch() == expected_stop_fence
+                        && music.playback_session_epoch() == expected_music_epoch
+                },
+                || {
+                    let (closed_sound, _) = sounds.close();
+                    if ambient.state().active {
+                        ambient.stop();
+                    }
+                    closed_sound
+                },
+            )
+        };
+        if from_touch_fifo {
+            quack_agent::youtube::with_sync_touch_fifo_stop(run_stop)
+        } else {
+            run_stop()
+        }
     }
 
     pub(crate) fn close_sounds_and_ambient_if_music_current(

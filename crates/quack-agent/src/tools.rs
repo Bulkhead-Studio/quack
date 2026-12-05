@@ -4847,9 +4847,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         Some(&track.track_id),
                                         None,
                                         yt_stop_rev,
-                                        || {
-                                            c.music.stop_fence_epoch() == stop_epoch
-                                                && c.music.playback_session_epoch() == music_epoch
+                                        |commit| {
+                                            c.music.with_session_locked_if_current(
+                                                music_epoch,
+                                                stop_epoch,
+                                                || commit(),
+                                            )
                                         },
                                         || {
                                             let _ = c.sounds.stop();
@@ -11562,7 +11565,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn music_play_superseded_never_borrows_epoch_and_youtube_wpe_is_fenced() {
         use crate::music::{
             AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
@@ -11926,7 +11929,7 @@ mod tests {
         assert_eq!(rt_1c.ctx.youtube.stop_revision(), rev_before_ns);
         assert_eq!(rt_1c.ctx.settings.get().active_app, "youtube");
 
-        // Part 2: `youtube_wpe` branch checks music fence before YouTube lookup; intervening
+        // Part 2A: `youtube_wpe` branch checks music fence before YouTube lookup; intervening
         // `media.stop` must prevent committing video or clobbering `active_app`.
         struct GatedWpeCatalog {
             started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -12016,6 +12019,102 @@ mod tests {
         assert_eq!(wpe_res.output["superseded"], true);
         assert_eq!(rt_2.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
         assert_eq!(rt_2.ctx.settings.get().active_app, "clock");
+
+        // Part 2B (Delegate 24 Finding #2): Receiver-only takeover (`ingest_receiver_state`,
+        // holding `youtube.stop_revision()` strictly constant) while `youtube_wpe` waits at
+        // `before_commit_lock_hook` must still reject the stale WPE commit under `now_playing`.
+        let dir2b = tempdir().unwrap();
+        let (yt_started_tx_2b, yt_started_rx_2b) = tokio::sync::oneshot::channel();
+        let yt_release_2b = Arc::new(tokio::sync::Semaphore::new(0));
+        let yt_2b = Arc::new(
+            YouTubeService::new(
+                Arc::new(GatedWpeCatalog {
+                    started: std::sync::Mutex::new(Some(yt_started_tx_2b)),
+                    release: Arc::clone(&yt_release_2b),
+                }),
+                None,
+            )
+            .unwrap(),
+        );
+        yt_2b.set_viewer_ready(true);
+        let provider_wpe_2b = Arc::new(GatedMusicProvider {
+            id: "youtube_music",
+            kind: MusicProviderKind::YouTube,
+            mode: "youtube_wpe",
+            started_override: AtomicBool::new(true),
+            play_calls: AtomicUsize::new(1),
+            first_started: std::sync::Mutex::new(None),
+            first_release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let accounts_2b = Arc::new(MusicAccountStore::open(dir2b.path()).unwrap());
+        let music_2b = Arc::new(MusicService::with_providers(
+            vec![provider_wpe_2b],
+            accounts_2b,
+            Some("youtube_music".into()),
+            None,
+        ));
+        let mut rt_cfg_2b = QuackRuntimeConfig::new(dir2b.path());
+        rt_cfg_2b.allow_media_fixtures = true;
+        rt_cfg_2b.music_service = Some(music_2b);
+        rt_cfg_2b.youtube_service = Some(yt_2b);
+        let rt_2b = Arc::new(QuackRuntime::new(rt_cfg_2b).unwrap());
+
+        let _ = rt_2b.ctx.settings.set_active_app("airplay");
+        let yt_rev_before_2b = rt_2b.ctx.youtube.stop_revision();
+        let (wpe_boundary_tx, wpe_boundary_rx) = tokio::sync::oneshot::channel();
+        let (wpe_release_tx, wpe_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        rt_2b.ctx.youtube.set_before_commit_lock_hook(move || {
+            let _ = wpe_boundary_tx.send(());
+            wpe_release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("wpe boundary release timed out");
+        });
+
+        let wpe_task_2b = tokio::spawn({
+            let rt = Arc::clone(&rt_2b);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "duck video" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), yt_started_rx_2b)
+            .await
+            .expect("part 2b youtube_wpe lookup started")
+            .unwrap();
+        yt_release_2b.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), wpe_boundary_rx)
+            .await
+            .expect("part 2b youtube_wpe reached playback commit boundary")
+            .unwrap();
+
+        rt_2b.ctx.music.ingest_receiver_state(
+            "spotify_connect",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Receiver Takeover",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        assert_eq!(rt_2b.ctx.youtube.stop_revision(), yt_rev_before_2b);
+        wpe_release_tx.send(()).unwrap();
+
+        let wpe_res_2b = wpe_task_2b.await.unwrap();
+        assert!(wpe_res_2b.ok, "{:?}", wpe_res_2b.output);
+        assert_eq!(wpe_res_2b.output["superseded"], true);
+        assert_eq!(rt_2b.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(rt_2b.ctx.youtube.stop_revision(), yt_rev_before_2b);
+        assert_eq!(rt_2b.ctx.settings.get().active_app, "airplay");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

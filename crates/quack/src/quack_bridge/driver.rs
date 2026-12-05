@@ -114,6 +114,8 @@ pub struct QuackUiDriver {
     pub(super) voice_configured_projected: Option<bool>,
     #[cfg(test)]
     pub(super) before_music_reconcile_stop_hook: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    pub(super) before_youtube_launch_teardown_hook: Option<Box<dyn FnOnce()>>,
     #[cfg(feature = "qa")]
     pub(super) qa: QaDriverState,
 }
@@ -242,6 +244,8 @@ impl QuackUiDriver {
             voice_configured_projected: None,
             #[cfg(test)]
             before_music_reconcile_stop_hook: None,
+            #[cfg(test)]
+            before_youtube_launch_teardown_hook: None,
             #[cfg(feature = "qa")]
             qa: QaDriverState::default(),
         }
@@ -261,6 +265,14 @@ impl QuackUiDriver {
         hook: impl FnOnce() + 'static,
     ) {
         self.before_music_reconcile_stop_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_youtube_launch_teardown_hook_for_test(
+        &mut self,
+        hook: impl FnOnce() + 'static,
+    ) {
+        self.before_youtube_launch_teardown_hook = Some(Box::new(hook));
     }
 
     /// Attach or replace live VCNL4200 Active Force and 48 kHz ultrasonic sonar hardware handles.

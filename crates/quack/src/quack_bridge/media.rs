@@ -1512,61 +1512,82 @@ impl QuackUiDriver {
         if just_launched {
             self.last_youtube_launch_revision = launch_rev;
             if state.status != YouTubeStatus::Idle {
-                if self.sound.clear(&self.player) {
-                    trim_allocator_heap();
+                #[cfg(test)]
+                if let Some(hook) = self.before_youtube_launch_teardown_hook.take() {
+                    hook();
                 }
-                self.controller.runtime.ctx.sounds.close();
-                self.controller.runtime.ctx.ambient.stop();
-                self.controller.stop_local_music();
-                self.last_local_music_active = false;
-                self.last_local_music_playing = false;
-                if self
-                    .controller
-                    .airplay_music
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|s| s.is_audio_session())
-                {
-                    let _ = self.core_tx.send(CoreEvent::Ui(
-                        crate::core::UiEvent::MusicTransport {
-                            target: "airplay".into(),
-                            action: quack_agent::music::MusicTransportAction::Stop,
-                        },
-                    ));
-                    self.controller.runtime.ctx.music.set_external_session(None);
-                    *self.controller.airplay_music.lock().unwrap() = None;
-                    self.last_airplay_audio_active = false;
-                }
-                if screen.get_mirror_active() {
-                    let _ = self
-                        .core_tx
-                        .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
-                }
-                #[cfg(feature = "qa")]
-                let skip_native_launch = self.qa.youtube_frame.is_some();
-                #[cfg(not(feature = "qa"))]
-                let skip_native_launch = false;
-                if !skip_native_launch
-                    && state.viewer_backend == YouTubeViewerBackend::NativeGStreamer
-                    && matches!(state.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
-                    && let Some(ref vid) = state.video_id
-                {
-                    let yt_player = self
-                        .controller
-                        .ensure_youtube_player(Some(self.player.clone()));
-                    let _ = yt_player.play_for_revisions_with_on_commit(
-                        vid.clone(),
-                        state.position_secs,
-                        false,
-                        launch_rev,
-                        stop_rev,
-                        || {
-                            if let Some(ref srv) = *self.controller.dial.lock().unwrap() {
-                                srv.mark_youtube_running_for_revisions(vid, launch_rev, stop_rev);
+                let mut teardown_applied = false;
+                let mut closed_sound = false;
+                let mut had_airplay_audio = false;
+                youtube.with_playback_locked(|pb, cur_l, cur_s| {
+                    if cur_l == launch_rev && cur_s == stop_rev && pb.status != YouTubeStatus::Idle {
+                        teardown_applied = true;
+                        closed_sound = self.controller.runtime.ctx.sounds.close().0;
+                        if self.controller.runtime.ctx.ambient.state().active {
+                            self.controller.runtime.ctx.ambient.stop();
+                        }
+                        self.controller.runtime.ctx.music.stop_local();
+                        {
+                            let mut ap = self.controller.airplay_music.lock().unwrap();
+                            if ap.as_ref().is_some_and(|s| s.is_audio_session()) {
+                                *ap = None;
+                                had_airplay_audio = true;
                             }
-                        },
-                    );
+                        }
+                        if had_airplay_audio {
+                            self.controller.runtime.ctx.music.set_external_session(None);
+                        }
+                    }
+                });
+                if teardown_applied {
+                    *self.controller.active_lyrics.lock().unwrap() = None;
+                    self.controller.mark_ui_dirty();
+                    if closed_sound || self.controller.runtime.ctx.sounds.active().is_none() {
+                        if self.sound.clear(&self.player) {
+                            trim_allocator_heap();
+                        }
+                    }
+                    self.last_local_music_active = false;
+                    self.last_local_music_playing = false;
+                    if had_airplay_audio {
+                        let _ = self.core_tx.send(CoreEvent::Ui(
+                            crate::core::UiEvent::MusicTransport {
+                                target: "airplay".into(),
+                                action: quack_agent::music::MusicTransportAction::Stop,
+                            },
+                        ));
+                        self.last_airplay_audio_active = false;
+                    }
+                    if screen.get_mirror_active() {
+                        let _ = self
+                            .core_tx
+                            .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
+                    }
+                    #[cfg(feature = "qa")]
+                    let skip_native_launch = self.qa.youtube_frame.is_some();
+                    #[cfg(not(feature = "qa"))]
+                    let skip_native_launch = false;
+                    if !skip_native_launch
+                        && state.viewer_backend == YouTubeViewerBackend::NativeGStreamer
+                        && matches!(state.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+                        && let Some(ref vid) = state.video_id
+                    {
+                        let yt_player = self
+                            .controller
+                            .ensure_youtube_player(Some(self.player.clone()));
+                        let _ = yt_player.play_for_revisions_with_on_commit(
+                            vid.clone(),
+                            state.position_secs,
+                            false,
+                            launch_rev,
+                            stop_rev,
+                            || {
+                                if let Some(ref srv) = *self.controller.dial.lock().unwrap() {
+                                    srv.mark_youtube_running_for_revisions(vid, launch_rev, stop_rev);
+                                }
+                            },
+                        );
+                    }
                 }
             }
         }

@@ -49,12 +49,33 @@ pub fn current_expected_play_stop_rev() -> Option<u64> {
     EXPECTED_PLAY_STOP_REV.try_with(|r| *r).ok()
 }
 
+std::thread_local! {
+    static SYNC_TOUCH_FIFO_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub async fn scope_touch_fifo_stop<F: std::future::Future>(fut: F) -> F::Output {
     IN_TOUCH_FIFO_STOP.scope(true, fut).await
 }
 
-fn is_in_touch_fifo_stop() -> bool {
+pub fn with_sync_touch_fifo_stop<R>(f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            SYNC_TOUCH_FIFO_STOP.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SYNC_TOUCH_FIFO_STOP.with(|c| {
+        let prev = c.get();
+        c.set(true);
+        prev
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+pub fn is_in_touch_fifo_stop() -> bool {
     IN_TOUCH_FIFO_STOP.try_with(|v| *v).unwrap_or(false)
+        || SYNC_TOUCH_FIFO_STOP.with(|c| c.get())
 }
 pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
@@ -2017,18 +2038,26 @@ impl YouTubeService {
         expected_stop_rev: u64,
         on_commit: impl FnOnce() -> R,
     ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
-        self.play_if_current_and_run(video_id, query, expected_stop_rev, || true, on_commit)
-            .await
+        self.play_if_current_and_run(
+            video_id,
+            query,
+            expected_stop_rev,
+            |commit| Some(commit()),
+            on_commit,
+        )
+        .await
     }
 
     /// Resolve a video and commit playback plus `on_commit` atomically under `self.playback` ONLY if
-    /// `stop_revision` remains `expected_stop_rev` and `allow_commit()` returns `true`.
+    /// `stop_revision` remains `expected_stop_rev` and `with_guard` invokes its commit closure.
     pub async fn play_if_current_and_run<R>(
         &self,
         video_id: Option<&str>,
         query: Option<&str>,
         expected_stop_rev: u64,
-        allow_commit: impl FnOnce() -> bool,
+        with_guard: impl FnOnce(
+            &mut dyn FnMut() -> (YouTubePlaybackState, R),
+        ) -> Option<(YouTubePlaybackState, R)>,
         on_commit: impl FnOnce() -> R,
     ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
@@ -2040,15 +2069,22 @@ impl YouTubeService {
             hook();
         }
         let mut pb = self.playback.lock().unwrap();
-        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev || !allow_commit() {
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
-        if let Some(results) = search_results {
-            *self.last_results.lock().unwrap() = results;
-        }
-        let state = self.commit_video_playback_locked(&mut pb, video, 0, true);
-        let side = on_commit();
-        Ok(Some((state, side)))
+        let mut commit_slot = Some((video, search_results, on_commit));
+        let mut commit_now = || -> (YouTubePlaybackState, R) {
+            let (video, search_results, on_commit) = commit_slot
+                .take()
+                .expect("play_if_current_and_run commit closure invoked once");
+            if let Some(results) = search_results {
+                *self.last_results.lock().unwrap() = results;
+            }
+            let state = self.commit_video_playback_locked(&mut pb, video, 0, true);
+            let side = on_commit();
+            (state, side)
+        };
+        Ok(with_guard(&mut commit_now))
     }
 
     /// Start playback immediately from a direct mobile Cast (`DIAL` / `Lounge`) `video_id`
