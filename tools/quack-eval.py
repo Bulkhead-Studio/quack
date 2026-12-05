@@ -1537,15 +1537,20 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             )
         )
         c1_scorecard = json.loads(c1_payload)
-        c1_subchecks = c1_scorecard.get("gates", [])
+        if not isinstance(c1_scorecard, dict):
+            raise ValueError("expected JSON object scorecard")
+        raw_gates = c1_scorecard.get("gates", [])
+        if not isinstance(raw_gates, list):
+            raise ValueError("expected 'gates' list in scorecard")
+        c1_subchecks = [sc for sc in raw_gates if isinstance(sc, dict)]
         c1_subcheck_passed = sum(
-            1 for sc in c1_subchecks if isinstance(sc, dict) and sc.get("status") == "pass"
+            1 for sc in c1_subchecks if sc.get("status") == "pass"
         )
         c1_subcheck_skipped = sum(
-            1 for sc in c1_subchecks if isinstance(sc, dict) and sc.get("status") == "skip"
+            1 for sc in c1_subchecks if sc.get("status") == "skip"
         )
         c1_subcheck_failed = sum(
-            1 for sc in c1_subchecks if isinstance(sc, dict) and sc.get("status") == "fail"
+            1 for sc in c1_subchecks if sc.get("status") == "fail"
         )
         c1_passed = int(c1_scorecard["passed"]) if "passed" in c1_scorecard else c1_subcheck_passed
         c1_skipped = int(c1_scorecard["skipped"]) if "skipped" in c1_scorecard else c1_subcheck_skipped
@@ -1568,7 +1573,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             artifacts=c1_artifacts,
             subchecks=c1_subchecks,
         )
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
         err_detail = _redact_secret(_tail_line(c1_res.stderr or c1_res.stdout, str(exc)), api_key)
         c1_gate = GateResult(
             id="voice-live-c1-score",

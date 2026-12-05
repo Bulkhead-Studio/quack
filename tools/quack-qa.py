@@ -46,6 +46,7 @@ import shlex
 import shutil
 import socket
 import ssl
+import stat
 import statistics
 import struct
 import subprocess
@@ -268,6 +269,11 @@ def read_wav_pcm16(path: Path) -> tuple[int, int, array]:
         raw = wf.readframes(nframes)
     if sampwidth != 2:
         raise ValueError(f"Expected 16-bit PCM WAV ({path}), got sampwidth={sampwidth}")
+    expected_bytes = nframes * channels * sampwidth
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"Truncated WAV ({path}): expected {expected_bytes} PCM bytes for {nframes} frames, got {len(raw)}"
+        )
     samples = array("h")
     samples.frombytes(raw)
     if sys.byteorder != "little":
@@ -542,9 +548,16 @@ def _mel_to_hz(mel: float) -> float:
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
 
-def _extract_spectral_mfcc_embedding(wav_path: Path) -> list[float] | None:
+def _extract_spectral_mfcc_embedding(
+    wav_path: Path,
+    *,
+    pcm: tuple[int, array] | None = None,
+) -> list[float] | None:
     """Pure-Python deterministic log-mel cepstral (MFCC-like) speaker descriptor fallback."""
-    sr, _, mono = read_wav_pcm16(wav_path)
+    if pcm is not None:
+        sr, mono = pcm
+    else:
+        sr, _, mono = read_wav_pcm16(wav_path)
     if len(mono) < 160:
         return None
     if sr != SAMPLE_RATE_16K:
@@ -648,7 +661,12 @@ def compute_voice_consistency(
     failed_extractions: list[str] = []
     for p in turn_wavs:
         key = f"{p.parent.parent.name}/{p.name}"
-        if not p.is_file() or p.stat().st_size <= 44:
+        try:
+            st = p.stat()
+        except OSError:
+            failed_extractions.append(key)
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 44:
             failed_extractions.append(key)
             continue
         try:
@@ -687,7 +705,10 @@ def compute_voice_consistency(
                 continue
             eligible_count += 1
             key = f"{p.parent.parent.name}/{p.name}"
-            emb = _extract_campplus_embedding(speaker_bin, p, allow_container)
+            try:
+                emb = _extract_campplus_embedding(speaker_bin, p, allow_container)
+            except Exception:
+                emb = None
             if emb is not None:
                 embeddings.append((key, emb))
             else:
@@ -698,10 +719,16 @@ def compute_voice_consistency(
             embeddings = []
 
     if tier == "spectral_fallback":
-        for p, _, _ in existing:
-            emb = _extract_spectral_mfcc_embedding(p)
+        for p, sr_p, mono_p in existing:
+            key = f"{p.parent.parent.name}/{p.name}"
+            try:
+                emb = _extract_spectral_mfcc_embedding(p, pcm=(sr_p, mono_p))
+            except Exception:
+                emb = None
             if emb is not None:
-                embeddings.append((f"{p.parent.parent.name}/{p.name}", emb))
+                embeddings.append((key, emb))
+            else:
+                failed_extractions.append(key)
 
     total_eligible = eligible_count if tier == "campplus_192d" else len(existing) + len(failed_extractions)
 
@@ -3769,6 +3796,14 @@ def run_self_test() -> dict[str, Any]:
             + b"data" + struct.pack("<I", 0)
         )
         zero_meta_wav.write_bytes(b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body)
+        trunc_wav = tmp / "truncated.wav"
+        trunc_pcm = b"\x01\x00" * 8000  # 16000 bytes instead of declared 32000 bytes (16000 frames)
+        trunc_body = (
+            b"WAVE"
+            + b"fmt " + struct.pack("<I", len(fmt_payload)) + fmt_payload
+            + b"data" + struct.pack("<I", 32000) + trunc_pcm
+        )
+        trunc_wav.write_bytes(b"RIFF" + struct.pack("<I", len(trunc_body)) + trunc_body)
         from unittest.mock import patch
         vec_match = [1.0, 0.0, 0.0]
         called_paths: list[Path] = []
@@ -3782,9 +3817,11 @@ def run_self_test() -> dict[str, Any]:
             cons_partial_fail = compute_voice_consistency([same_a, same_b, diff_voice])
             cons_missing_fail = compute_voice_consistency([same_a, same_b, tmp / "missing.wav"])
             cons_zero_meta_fail = compute_voice_consistency([same_a, same_b, zero_meta_wav])
+            cons_trunc_fail = compute_voice_consistency([same_a, same_b, trunc_wav])
             cons_quiet_ok = compute_voice_consistency([same_a, same_b, quiet_voice])
         with patch.dict(globals(), {"locate_quack_speaker_binary": lambda: None}):
             cons_spec_missing = compute_voice_consistency([same_a, same_b, tmp / "missing.wav"])
+            cons_spec_trunc = compute_voice_consistency([same_a, same_b, trunc_wav])
         cons_ok = (
             cons_same["passed"] is True
             and cons_diff["passed"] is False
@@ -3800,10 +3837,17 @@ def run_self_test() -> dict[str, Any]:
             and cons_zero_meta_fail["passed"] is False
             and len(cons_zero_meta_fail.get("failed_extractions") or []) == 1
             and cons_zero_meta_fail["eligible_turn_count"] == 3
+            and cons_trunc_fail["passed"] is False
+            and len(cons_trunc_fail.get("failed_extractions") or []) == 1
+            and cons_trunc_fail["eligible_turn_count"] == 3
             and cons_spec_missing["tier"] == "spectral_fallback"
             and cons_spec_missing["passed"] is False
             and len(cons_spec_missing.get("failed_extractions") or []) == 1
             and cons_spec_missing["eligible_turn_count"] == 3
+            and cons_spec_trunc["tier"] == "spectral_fallback"
+            and cons_spec_trunc["passed"] is False
+            and len(cons_spec_trunc.get("failed_extractions") or []) == 1
+            and cons_spec_trunc["eligible_turn_count"] == 3
             and cons_quiet_ok["passed"] is True
             and quiet_voice in called_paths
         )
