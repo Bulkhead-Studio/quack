@@ -2,18 +2,18 @@
 <!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
 ---
 id: 04-multilingual-kitchen-resumption
-title: Multilingual EN/HE/RU Household Voice & Session Continuity
+title: Docked Voice Bar Layout in English, Hebrew and Russian
 version: 1
 orientations: [landscape]
 locales: [en, he, ru]
-modalities: [voice, audio, layout, locale]
-tags: [multilingual, hebrew, russian, rtl, resumption]
+modalities: [layout, locale]
+tags: [multilingual, hebrew, russian, rtl, scripted]
 requires_live_voice: false
 ---
 
-# Multilingual Household Switching & Resumption
+# Scripted multilingual Voice bar
 
-Exercises rapid `en -> he -> ru -> en` locale/voice turns across kitchen conditions, verifying RTL Hebrew glyph parity, Cyrillic Russian rendering, and zero layout collisions across the docked Voice bar.
+The offline script supplies both sides of each conversation through `qa.voice_turn`. Inspect the docked Voice bar at each locale change and compare the captured Hebrew and Russian captions.
 
 ## Steps
 
@@ -44,5 +44,5 @@ Exercises rapid `en -> he -> ru -> en` locale/voice turns across kitchen conditi
 ## Pedantic Critic Rubric
 
 - Hebrew RTL labels and Russian Cyrillic glyphs render crisply with Noto Sans / Noto Sans Hebrew / Noto Sans Cyrillic with zero tofu boxes, zero clipping, and proper RTL alignment.
-- Spoken/scripted turns answer in the user's matching household language (`en`, `he`, or `ru`) with zero out-of-household language drift, zero `<speech>`/control-token leaks, and concise calm phrasing.
+- The supplied Hebrew and Russian replies remain legible inside the docked Voice bar.
 - Top-bar Voice status never obscures Clock typography or leaks ambient character chrome onto the Clock.

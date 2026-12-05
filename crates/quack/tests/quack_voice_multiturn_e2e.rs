@@ -31,6 +31,7 @@ fn model_tool_arguments_cannot_confirm_cover_movement() {
     let home = std::sync::Arc::new(MockHomeAdapter::sample_household());
     let initial = home.get_entity(entity).unwrap();
     let mut app = Appliance::new_with_home(Some(home.clone()), "");
+    app.player.set_silent_tap(true, 48_000 * 8);
     app.controller
         .runtime()
         .ctx
@@ -57,6 +58,7 @@ fn model_tool_arguments_cannot_confirm_cover_movement() {
 #[test]
 fn test_voice_no_text_delta_leak_and_no_stop_error_flash() {
     let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
     let voice = app.start_voice();
     assert!(app.wait(WAIT, |h| h.snap()["state"] == "listening"));
     voice.push(VoiceEvent::InputTranscriptComplete(Some(
@@ -111,11 +113,12 @@ fn test_voice_no_text_delta_leak_and_no_stop_error_flash() {
 #[test]
 fn test_voice_multiturn_stays_open_across_sound_until_end_tool() {
     let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
     app.sound_fixture("duck");
     let voice = app.start_voice();
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
     app.settle(Duration::from_millis(400)); // Drain the wake cue before capturing the lead-in.
-    let lead_start = app.pcm.len();
+    app.player.clear_tap();
     voice.push(VoiceEvent::InputTranscriptComplete(Some(
         "Play a duck".into(),
     )));
@@ -132,7 +135,7 @@ fn test_voice_multiturn_stays_open_across_sound_until_end_tool() {
         app.wait(WAIT, |a| {
             a.snap()["state"] == "speaking"
                 && !voice.responses().is_empty()
-                && a.pcm[lead_start..]
+                && a.player.tap_samples(48_000 * 8)
                     .iter()
                     .any(|sample| sample.unsigned_abs() > 4000)
         }),
@@ -147,9 +150,10 @@ fn test_voice_multiturn_stays_open_across_sound_until_end_tool() {
     let played = app.wait(WAIT, |a| {
         a.snap()["sounds_image_ready"] == true && a.snap()["sound_playing"] == true
     });
-    let before_pcm = app.pcm.len();
+    app.player.clear_tap();
     app.settle(Duration::from_millis(650));
-    let pcm_present = app.pcm[before_pcm..].iter().any(|sample| *sample != 0);
+    assert!(app.pcm.iter().all(|s| *s == 0));
+    let pcm_present = app.player.tap_samples(48_000 * 8).iter().any(|sample| *sample != 0);
     let resumed = app.wait(WAIT, |a| a.snap()["state"] == "listening" || voice.closed())
         && app.snap()["state"] == "listening";
     let stayed_open = !voice.closed();
@@ -180,6 +184,7 @@ fn test_voice_multiturn_stays_open_across_sound_until_end_tool() {
 #[test]
 fn test_unarchived_cat_never_substitutes_lion() {
     let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
     app.sound_fixture("lion");
     let lion = app.controller.packs_dir().join("lion");
     app.controller
@@ -253,15 +258,16 @@ fn test_unarchived_cat_never_substitutes_lion() {
 #[test]
 fn test_sounds_different_plays_distinct_take() {
     let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
     app.sound_fixture("duck");
     app.app("sounds");
     let first = app.call("sounds.play", json!({"subject":"duck"}));
     assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
-    let first_pcm = app.pcm[app.pcm.len() - 480..].to_vec();
+    let first_pcm = app.player.tap_samples(480);
     let next = app.call("sounds.different", json!({}));
     app.tick();
     assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
-    let second_pcm = &app.pcm[app.pcm.len() - 480..];
+    let second_pcm = app.player.tap_samples(480);
     assert_ne!(
         first["presentation"]["take_id"], next["presentation"]["take_id"],
         "take ID did not change"
@@ -762,6 +768,7 @@ fn active_sound_blocks_mic_pcm_uplink_despite_speaking_and_resume_events() {
     // QuackVoiceSpeaking / QuackVoiceResumeListening events + incoming MicFrames must NEVER
     // forward a single PCM byte to Gemini Live until AudioEvent::Finished retires the sound.
     let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
     let voice = std::sync::Arc::new(RecordingVoice::new());
     app.controller.inject_qa_voice(voice.clone());
     app.core_tx
@@ -999,4 +1006,25 @@ fn rapid_double_interruption_clears_stale_audio_and_executes_followup() {
     );
     assert!(app.pcm.iter().all(|sample| *sample == 0));
     assert!(!voice.closed());
+}
+
+#[test]
+fn delayed_speech_after_terminal_silent_ack_never_reaches_the_mix() {
+    let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.controller.set_qa_close_on_terminal_turn(true);
+    let voice = app.start_voice();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(900));
+    voice.push(tool("stop", "media_stop", json!({})));
+    assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
+    app.player.clear_tap();
+    voice.push(VoiceEvent::OutputTranscript("Stale reply.".into()));
+    voice.push(tone(40.0, 240));
+    voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| voice.closed() && a.snap()["state"] == "home"));
+    app.settle(Duration::from_millis(250));
+    assert!(active_ranges(&app.player.tap_samples(48_000 * 8), 80.0, 2200.0).is_empty());
+    assert!(!app.ui.screen.get_answer().contains("Stale reply"));
+    assert!(app.pcm.iter().all(|s| *s == 0));
 }

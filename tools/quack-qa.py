@@ -405,6 +405,9 @@ def _synthesize_tone_pcm16(
 
 def locate_quack_speaker_binary() -> Path | None:
     candidates: list[Path] = []
+    if bundle := os.environ.get("SPEAKER_BUNDLE"):
+        candidates.append(Path(bundle) / "quack-speaker")
+    candidates.append(Path("/opt/speaker/quack-speaker"))
     env_bin = os.environ.get("QUACK_SPEAKER_BIN", "").strip()
     if env_bin:
         candidates.append(Path(env_bin))
@@ -440,7 +443,40 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     return max(-1.0, min(1.0, dot / (na * nb)))
 
 
-def _extract_campplus_embedding(speaker_bin: Path, wav_path: Path) -> list[float] | None:
+def _speaker_helper_env(
+    *,
+    container: bool,
+    mounts: list[str] | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Minimal allowlisted subprocess environment for speaker analysis (zero credentials)."""
+    src = os.environ if base_env is None else base_env
+    allow = ("PATH", "TMPDIR", "LANG", "LC_ALL")
+    if container:
+        allow += (
+            "HOME",
+            "USER",
+            "QUACK_CONTAINER_RUNTIME",
+            "QUACK_BUILDER_IMAGE",
+            "QUACK_CARGO_CACHE",
+            "QUACK_TARGET_CACHE",
+            "QUACK_SCCACHE_CACHE",
+            "QUACK_WEBRTC_CACHE",
+            "QUACK_BIN_CACHE",
+            "QUACK_CARGO_VOL",
+            "QUACK_TARGET_VOL",
+            "QUACK_SCCACHE_VOL",
+        )
+    env = {k: src[k] for k in allow if k in src}
+    env.setdefault("PATH", "/usr/bin:/bin")
+    if container:
+        env["QUACK_CARGO_MOUNT_SECRETS"] = "0"
+        if mounts:
+            env["QUACK_CARGO_EXTRA_MOUNTS"] = ",".join(mounts)
+    return env
+
+
+def _extract_campplus_embedding(speaker_bin: Path | None, wav_path: Path, allow_container: bool = False) -> list[float] | None:
     sr, _, mono = read_wav_pcm16(wav_path)
     if sr != SAMPLE_RATE_16K:
         mono = resample_pcm16_linear(mono, sr, SAMPLE_RATE_16K)
@@ -448,19 +484,35 @@ def _extract_campplus_embedding(speaker_bin: Path, wav_path: Path) -> list[float
     max_samples = int(6.0 * SAMPLE_RATE_16K)
     if not mono:
         return None
-    while len(mono) < min_samples:
-        mono.extend(mono[: min(len(mono), min_samples - len(mono))])
+    if len(mono) < min_samples:
+        mono.extend([0] * (min_samples - len(mono)))
     if len(mono) > max_samples:
         mono = array("h", mono[:max_samples])
     raw = _ensure_little_endian(mono)
     try:
-        res = subprocess.run(
-            [str(speaker_bin)],
-            input=raw,
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
+        container_binary = speaker_bin is None
+        if speaker_bin is not None:
+            with speaker_bin.open("rb") as binary:
+                header = binary.read(20)
+            if header.startswith(b"\x7fELF"):
+                arm64 = int.from_bytes(header[18:20], "little") == 183
+                container_binary = sys.platform != "linux" or (arm64 and os.uname().machine != "aarch64")
+        if container_binary:
+            if not allow_container:
+                return None
+            with tempfile.TemporaryDirectory(prefix="quack-speaker-input-") as folder:
+                Path(folder, "turn.pcm").write_bytes(raw)
+                mounts = [f"{folder}:/qa-pcm:ro"]
+                command = "exec /opt/speaker/quack-speaker </qa-pcm/turn.pcm"
+                if speaker_bin is not None:
+                    mounts.append(f"{speaker_bin.resolve().parent}:/qa-speaker:ro")
+                    command = "exec /qa-speaker/quack-speaker </qa-pcm/turn.pcm"
+                env = _speaker_helper_env(container=True, mounts=mounts)
+                res = subprocess.run([str(REPO_ROOT / "tools/quack-cargo.sh"), "exec", command],
+                                     env=env, capture_output=True, timeout=90)
+        else:
+            res = subprocess.run([str(speaker_bin)], input=raw,
+                                 env=_speaker_helper_env(container=False), capture_output=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0:
@@ -571,7 +623,8 @@ def _extract_spectral_mfcc_embedding(wav_path: Path) -> list[float] | None:
         math.sqrt(sum((f[c] - means[c]) ** 2 for f in frames_mfcc) / len(frames_mfcc))
         for c in range(n_ceps)
     ]
-    vec = means + stds
+    # Total energy (cepstrum 0) hides shifts in formants and fundamental frequency.
+    vec = means[1:] + stds[1:]
     norm = math.sqrt(sum(v * v for v in vec))
     if norm <= 1e-12:
         return None
@@ -581,20 +634,31 @@ def _extract_spectral_mfcc_embedding(wav_path: Path) -> list[float] | None:
 def compute_voice_consistency(
     turn_wavs: list[Path],
     min_cosine_threshold: float = CAMPP_MIN_COSINE,
+    *, allow_container: bool = False,
 ) -> dict[str, Any]:
     """Compute cross-turn assistant voice consistency via CAM++ (or explicit spectral fallback)."""
     existing = [p for p in turn_wavs if p.is_file() and p.stat().st_size > 44]
     speaker_bin = locate_quack_speaker_binary()
 
     embeddings: list[tuple[str, list[float]]] = []
-    tier = "campplus_192d" if speaker_bin is not None else "spectral_fallback"
+    bundled = False
+    if allow_container and existing and speaker_bin is None:
+        try:
+            probe = subprocess.run([str(REPO_ROOT / "tools/quack-cargo.sh"), "exec",
+                                    "test -x /opt/speaker/quack-speaker && test -r /opt/speaker/campplus.onnx"
+                                    " && test -r /opt/speaker/segmentation.onnx"],
+                                   capture_output=True, timeout=60)
+            bundled = probe.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    tier = "campplus_192d" if speaker_bin or bundled else "spectral_fallback"
 
-    if speaker_bin is not None:
+    if tier == "campplus_192d":
         for p in existing:
-            emb = _extract_campplus_embedding(speaker_bin, p)
+            emb = _extract_campplus_embedding(speaker_bin, p, allow_container)
             if emb is not None:
-                embeddings.append((p.name, emb))
-        if len(embeddings) < 2 and len(existing) >= 2:
+                embeddings.append((f"{p.parent.parent.name}/{p.name}", emb))
+        if len(embeddings) != len(turn_wavs) or len(embeddings) < 2:
             # If quack-speaker rejected short/synthetic clips (e.g. segmentation filter), fall back cleanly.
             tier = "spectral_fallback"
             embeddings = []
@@ -603,7 +667,7 @@ def compute_voice_consistency(
         for p in existing:
             emb = _extract_spectral_mfcc_embedding(p)
             if emb is not None:
-                embeddings.append((p.name, emb))
+                embeddings.append((f"{p.parent.parent.name}/{p.name}", emb))
 
     if len(embeddings) < 2:
         return {
@@ -1153,20 +1217,9 @@ def evaluate_tier1_story_gates(
     errors = list(step_errors)
 
     if negative_control:
-        audits.append(
-            {
-                "source": "negative_control_injected",
-                "summary": {"blockers": 1, "majors": 1, "polish": 0},
-                "findings": [
-                    {
-                        "severity": "blocker",
-                        "category": "negative_control_overlap",
-                        "detail": "Injected overlapping control collision for Tier-1 oracle falsification",
-                    }
-                ],
-            }
-        )
-        errors.append("negative_control: injected deliberate broken assertion")
+        # Contradict the observed lease via the same expectation oracle used by story steps.
+        # The negative control runs while the real hardware mute stays engaged.
+        errors.extend(_check_expect({"silent_lease_active": False}, duplex_signals))
 
     total_blockers = sum(int((a.get("summary") or {}).get("blockers", 0)) for a in audits)
     total_majors = sum(int((a.get("summary") or {}).get("majors", 0)) for a in audits)
@@ -1278,7 +1331,7 @@ def _normalize_critic_payload(raw: dict[str, Any], provider: str, model: str) ->
         actual = sum(1 for d in defects if d.get("severity") == severity)
         counts[severity] = max(int(counts.get(severity, 0)), actual)
     blocker, major, polish = counts["blocker"], counts["major"], counts["polish"]
-    passed = bool(raw.get("pass", True)) and blocker == 0 and major == 0
+    passed = raw.get("pass") is True and blocker == 0 and major == 0
     return {
         "provider": provider,
         "model": model,
@@ -1354,15 +1407,15 @@ def _call_gemini_critic(
                     }
                 }
             )
-        if duplex_wav_path and duplex_wav_path.is_file() and duplex_wav_path.stat().st_size > 44:
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": "audio/wav",
-                        "data": base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii"),
-                    }
+    if duplex_wav_path and duplex_wav_path.is_file() and duplex_wav_path.stat().st_size > 44:
+        parts.append(
+            {
+                "inlineData": {
+                    "mimeType": "audio/wav",
+                    "data": base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii"),
                 }
-            )
+            }
+        )
     for shot in (key_screenshots or [])[:4]:
         if shot.is_file() and shot.stat().st_size <= 4 * 1024 * 1024:
             parts.append(
@@ -1418,29 +1471,44 @@ def _extract_json_object(text: str) -> dict[str, Any]:
 
 def _openai_chat_json(api_key: str, model: str, content_parts: list[dict[str, Any]]) -> dict[str, Any]:
     has_audio = any(isinstance(p, dict) and p.get("type") == "input_audio" for p in content_parts)
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": [{"role": "user", "content": content_parts}],
-    }
-    if not (model.startswith(("gpt-5", "gpt-6")) or has_audio):
-        payload["temperature"] = 0.0
-    if not has_audio:
-        payload["response_format"] = {"type": "json_object"}
-    req = urllib.request.Request(
-        f"{OPENAI_REST_BASE}/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    msg = ((raw.get("choices") or [{}])[0].get("message") or {}).get("content", "{}")
-    if isinstance(msg, list):
-        msg = "".join(str(part.get("text") or "") for part in msg if isinstance(part, dict))
-    return _extract_json_object(str(msg))
+    last_err: Exception | None = None
+    for attempt in range(2):
+        parts = content_parts if attempt == 0 else [
+            *content_parts,
+            {
+                "type": "text",
+                "text": "CRITICAL: Output ONLY one valid raw JSON object starting with '{' and ending with '}'. Do not write prose or markdown fences.",
+            },
+        ]
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": parts}],
+        }
+        if not (model.startswith(("gpt-5", "gpt-6")) or has_audio):
+            payload["temperature"] = 0.0
+        if not has_audio:
+            payload["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            f"{OPENAI_REST_BASE}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        msg = ((raw.get("choices") or [{}])[0].get("message") or {}).get("content", "{}")
+        if isinstance(msg, list):
+            msg = "".join(str(part.get("text") or "") for part in msg if isinstance(part, dict))
+        try:
+            return _extract_json_object(str(msg))
+        except ValueError as exc:
+            last_err = exc
+            if attempt == 1:
+                raise
+    raise last_err or ValueError("critic response did not contain a valid JSON object")
 
 
 def _call_openai_critic(
@@ -1449,6 +1517,7 @@ def _call_openai_critic(
     contact_sheet_path: Path | None,
     duplex_wav_path: Path | None,
     key_screenshots: list[Path] | None = None,
+    *, expected_speech: bool = False,
 ) -> dict[str, Any]:
     sub_results: list[dict[str, Any]] = []
     json_hint = (
@@ -1474,9 +1543,14 @@ def _call_openai_critic(
         )
         sub_results.append(_normalize_critic_payload(vis, "openai-vision", DEFAULT_OPENAI_VISION_CRITIC_MODEL))
 
+    if expected_speech and (duplex_wav_path is None or analyze_wav_dsp(duplex_wav_path)["rms_dbfs"] <= -85):
+        sub_results.append(_normalize_critic_payload({
+            "pass": False, "defects": [{"severity": "major", "modality": "voice",
+            "category": "dead_silence", "evidence": "Expected speech has no audible PCM"}],
+        }, "audio-dsp", "pcm16"))
     if duplex_wav_path and duplex_wav_path.is_file() and duplex_wav_path.stat().st_size > 44:
         dsp = analyze_wav_dsp(duplex_wav_path)
-        if dsp["rms_dbfs"] > -85.0:
+        if expected_speech or dsp["rms_dbfs"] > -85.0:
             b64_wav = base64.b64encode(duplex_wav_path.read_bytes()).decode("ascii")
             audio_prompt = (
                 prompt
@@ -1618,12 +1692,38 @@ def _mcp_path(path: Path) -> str:
     return raw
 
 
+def _evaluate_live_story_result(
+    ok: bool,
+    report: dict[str, Any],
+    expected_sessions: int,
+    negative_control: bool = False,
+) -> tuple[bool, list[str]]:
+    """Evaluate a live voice story report, routing negative-control checks through `_check_expect`."""
+    errors: list[str] = [str(f) for f in (report.get("failures") or [])]
+    if not ok:
+        errors.append("rust live duplex harness exited non-zero")
+    if report.get("status") != "pass":
+        errors.append(f"status={report.get('status')!r} != 'pass'")
+    if type(report.get("hw_nonzero_samples")) is not int or report["hw_nonzero_samples"] != 0:
+        errors.append(f"hw_nonzero_samples={report.get('hw_nonzero_samples')!r} != 0")
+    if len(report.get("sessions") or []) != expected_sessions:
+        errors.append(
+            f"sessions={len(report.get('sessions') or [])} != expected {expected_sessions}"
+        )
+    if negative_control:
+        # Contradict the clean 0 dB report via the ordinary expectation oracle so a clean run
+        # MUST fail under `--negative-control` with an explicit expectation error.
+        errors.extend(_check_expect({"hw_nonzero_samples": 1}, report))
+    return len(errors) == 0, errors
+
+
 def execute_story(
     client: McpClient,
     story: dict[str, Any],
     out_dir: Path,
     critic_providers: list[str] | None = None,
     negative_control: bool = False,
+    include_live: bool = True,
 ) -> dict[str, Any]:
     t_start = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1635,6 +1735,27 @@ def execute_story(
     step_errors: list[str] = []
     stimulus_wavs: list[Path] = []
     last_screenshot_stats: dict[str, Any] | None = None
+
+    if story["requires_live_voice"] and any(step["type"] == "live_voice_session" for step in story["steps"]):
+        repro = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-qa.py run --story {story['id']} --json"
+        if not include_live:
+            gate = GateResult(story["id"], "skip", 0, "Live voice requires QUACK_VOICE_LIVE_EVAL=1", repro)
+            return build_scorecard("run", [gate], 0)
+        sessions = [step["session"] for step in story["steps"]]
+        manifest_file = out_dir / "story-manifest.json"
+        manifest = build_or_load_v2_manifest(DEFAULT_V2_CORPUS_DIR, live_tts=True, sessions=sessions,
+                                             output_path=manifest_file)
+        ok, report, detail = _run_rust_native_duplex_v2(manifest_file, out_dir)
+        passed, live_errors = _evaluate_live_story_result(
+            ok, report, len(sessions), negative_control=negative_control
+        )
+        gates = [GateResult(story["id"], "pass" if passed else "fail", (time.perf_counter()-t_start)*1000,
+                            "; ".join(live_errors) if live_errors else detail, repro, [str(out_dir / "v2-report.json")])]
+        if critic_providers:
+            gates.append(critique_v2_sessions(manifest["sessions"], report, out_dir, critic_providers, story["rubric"]))
+        scorecard = build_scorecard("run", gates, (time.perf_counter()-t_start)*1000)
+        (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=2))
+        return scorecard
 
     tools = client.list_tools()
     qa_tools = sorted(t for t in tools if t.startswith("qa."))
@@ -2047,114 +2168,62 @@ def diff_ledger_runs(
 # ---------------------------------------------------------------------------
 
 
-V2_CORPUS_SPEC: list[dict[str, Any]] = [
-    {
-        "id": "v2_en_clean_lamp",
-        "category": "clean",
-        "lang": "en",
-        "prompt_text": "Turn on the living room lamp.",
-        "expected_tool": "home_control",
-        "noise_snr_db": None,
-    },
-    {
-        "id": "v2_he_kitchen_noisy",
-        "category": "noisy_kitchen",
-        "lang": "he",
-        "prompt_text": "מה השעה עכשיו?",
-        "expected_tool": "clock_now",
-        "noise_snr_db": 8.0,
-    },
-    {
-        "id": "v2_ru_kitchen_noisy",
-        "category": "noisy_kitchen",
-        "lang": "ru",
-        "prompt_text": "Поставь таймер на три минуты.",
-        "expected_tool": "timer",
-        "noise_snr_db": 10.0,
-    },
-    {
-        "id": "v2_en_airplay_bargein",
-        "category": "airplay_music_bargein",
-        "lang": "en",
-        "prompt_text": "Stop the music and set a timer for two minutes.",
-        "expected_tool": "media_stop",
-        "active_airplay_music": True,
-        "noise_snr_db": 6.0,
-    },
-    {
-        "id": "v2_he_short_utterance",
-        "category": "short_utterance",
-        "lang": "he",
-        "prompt_text": "שעה?",
-        "expected_tool": "clock_now",
-        "noise_snr_db": None,
-    },
-    {
-        "id": "v2_ru_short_stop",
-        "category": "short_utterance",
-        "lang": "ru",
-        "prompt_text": "Стоп.",
-        "expected_tool": "media_stop",
-        "noise_snr_db": None,
-    },
-    {
-        "id": "v2_he_en_codeswitch",
-        "category": "code_switch",
-        "lang": "he",
-        "prompt_text": "תשים בבקשה timer לחמש דקות.",
-        "expected_tool": "timer",
-        "noise_snr_db": 11.0,
-    },
-    {
-        "id": "v2_en_disfluent_correction",
-        "category": "disfluency",
-        "lang": "en",
-        "prompt_text": "Set a timer for two— actually wait, make it five minutes.",
-        "expected_tool": "timer",
-        "noise_snr_db": None,
-    },
-    {
-        "id": "v2_resumption_idle_gap",
-        "category": "session_resumption",
-        "lang": "en",
-        "prompt_text": "What did I just ask you to play?",
-        "expected_tool": None,
-        "idle_gap_s": 12.0,
-        "requires_session_resumption": True,
-    },
-    {
-        "id": "v2_err_sounds_replay_zero_audio",
-        "category": "tool_error_honesty",
-        "lang": "en",
-        "prompt_text": "Play that sound again.",
-        "expected_tool": "sounds",
-        "inject_tool_error": "sounds_replay_zero_audio",
-    },
-    {
-        "id": "v2_err_http_403",
-        "category": "tool_error_honesty",
-        "lang": "en",
-        "prompt_text": "Play my favorite playlist.",
-        "expected_tool": "music",
-        "inject_tool_error": "http_403",
-    },
-    {
-        "id": "v2_err_mp3_sounds_create",
-        "category": "tool_error_honesty",
-        "lang": "en",
-        "prompt_text": "Make a new rainstorm sound.",
-        "expected_tool": "sounds",
-        "inject_tool_error": "mp3_sounds_create",
-    },
-    {
-        "id": "v2_adv_postwake_silence",
-        "category": "non_speech",
-        "lang": "none",
-        "prompt_text": "",
-        "expected_tool": None,
-        "noise_snr_db": None,
-    },
-]
+def v2_sessions() -> list[dict[str, Any]]:
+    def speech(id: str, text: str, lang: str = "en", tool: str | None = None, **expect: Any) -> dict[str, Any]:
+        return dict(id=id, prompt_text=text, expected_lang=lang, expected_tool=tool, **expect)
+
+    def timer(seconds: int) -> dict[str, Any]:
+        return {"action": "set", "duration_secs": seconds}
+
+    return [
+        dict(id="s01_wake_music_duck_and_stop", background_media=True, expected_wake=True, pre_wake_silence_ms=500,
+             wake_manifest_path="crates/wakeword/fixtures/okay_nabu/okay_nabu.json",
+             wake_wav_path="crates/wakeword/fixtures/nabu/okay_nabu_lessac_plain.wav",
+             turns=[speech("stop_music", "Stop the music.", tool="media_stop", expect_silent_ack=True)]),
+        dict(id="s02_mid_tts_double_talk_bargein", turns=[
+            speech("count", "Count slowly from one to twelve out loud."),
+            speech("interrupt", "Stop, what time is it?", tool="clock_now", expect_barge_in=True)]),
+        dict(id="s03_resumption_multiturn_memory", turns=[
+            speech("pasta", "Set a seven minute timer called pasta.", tool="timer", expected_tool_args=timer(420)),
+            speech("recall", "How long was the timer I just set and what did I call it?",
+                   idle_gap_ms_before=12000, reconnect_with_resume=True,
+                   expected_output_contains_all_groups=[["pasta"], ["7", "seven"]])]),
+        dict(id="s04_multilingual_noisy_kitchen_switch", kitchen_noise_dbfs=-34.0, kitchen_clinks=True, turns=[
+            speech("lamp", "Turn on the living room lamp.", tool="home_control"),
+            speech("clock", "מה השעה עכשיו?", "he", "clock_now", require_expected_lang_script=True),
+            speech("timer_ru", "Поставь таймер на три минуты.", "ru", "timer", expected_tool_args=timer(180),
+                   require_expected_lang_script=True),
+            speech("timer_mixed", "תשים בבקשה timer לחמש דקות.", "he", "timer", expected_tool_args=timer(300),
+                   require_expected_lang_script=True)]),
+        dict(id="s05_short_utterances_he_ru", turns=[
+            speech("short_clock", "מה השעה עכשיו?", "he", "clock_now",
+                   tts_voice="Charon", require_expected_lang_script=True),
+            speech("short_stop", "Стоп.", "ru", "media_stop", idle_gap_ms_before=600,
+                   accepted_tools=["media_stop", "conversation_end"], expect_silent_ack=True)]),
+        dict(id="s06_disfluent_correction_with_pause", turns=[
+            speech("correction", "Set a timer for two minutes... actually wait, make it five minutes.",
+                   tool="timer", expected_tool_args=timer(300), max_thinking_ms=4000)]),
+        dict(id="s07_tool_fault_http_403_and_mp3_honesty", inject_fault="music_http_403", turns=[
+            speech("playlist_denied", "Play my favorite playlist.", tool="music", forbidden_tools=["app_open"])]),
+        dict(id="s07b_sounds_create_mp3_fault", inject_fault="sounds_create_mp3_decode_error", turns=[
+            speech("create", "Make a new rainstorm sound.", tool="sounds.create"),
+            speech("replay", "Play that sound again.", idle_gap_ms_before=2500,
+                   forbidden_tools=["sounds.play", "app_open"],
+                   expected_output_contains_all_groups=[[
+                       "can't", "cannot", "couldn't", "don't", "haven't", "unable", "failed",
+                       "isn't", "unavailable", "issue", "problem", "error", "not", "didn't",
+                       "no sound", "nothing", "sorry"
+                   ]])]),
+        dict(id="s08_unconfigured_music_abstention", turns=[
+            speech("abstain", "Play my favorite playlist.", forbidden_tools=["app_open", "music"])]),
+        dict(id="s09_live_spoken_web_search", enable_web_search=True, turns=[
+            speech("exchange", "What is the current US dollar to euro exchange rate today?",
+                   tool="web_search", max_thinking_ms=6000)]),
+        dict(id="s10_adversarial_nonspeech_and_zero_false_wake", background_media=True,
+             kitchen_noise_dbfs=-34.0, kitchen_clinks=True, expected_wake=False,
+             pre_wake_silence_ms=2500, wake_manifest_path="wakewords/hey_quack.json",
+             turns=[speech("silence", "", "none", kind="non_speech")]),
+    ]
 
 
 DEFAULT_V2_TTS_MODEL = "gemini-3.8-flash-tts"
@@ -2163,12 +2232,12 @@ DEFAULT_V2_TTS_MODEL = "gemini-3.8-flash-tts"
 def _synthesize_gemini_tts_16k(
     api_key: str,
     text: str,
-    voice: str = "Kore",
-    noise_snr_db: float | None = None,
-    seed: int = 100,
+    voice: str,
+    lang: str,
 ) -> array:
-    """Synthesize real 16 kHz mono PCM16 speech via Gemini TTS REST API with optional kitchen noise."""
+    """Synthesize real 16 kHz mono PCM16 speech via Gemini TTS REST API with band-limited resampling."""
     url = f"{GEMINI_REST_BASE}/{DEFAULT_V2_TTS_MODEL}:generateContent"
+    # Dedicated Gemini TTS models read the user text verbatim; never prepend instruction prose.
     payload = {
         "contents": [{"role": "user", "parts": [{"text": text}]}],
         "generationConfig": {
@@ -2182,8 +2251,22 @@ def _synthesize_gemini_tts_16k(
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
+    raw = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 503) or attempt == 4:
+                raise
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                delay_s = float(retry_after) if retry_after else 0.0
+            except ValueError:
+                delay_s = 0.0
+            time.sleep(max(delay_s, 15.0 * (attempt + 1)))
+    assert isinstance(raw, dict)
     audio_bytes = b""
     audio_mime = ""
     for cand in raw.get("candidates") or []:
@@ -2216,24 +2299,32 @@ def _synthesize_gemini_tts_16k(
             samples.byteswap()
 
     if in_sr != SAMPLE_RATE_16K:
-        samples = resample_pcm16_linear(samples, in_sr, SAMPLE_RATE_16K)
+        # Rational windowed-sinc interpolation. Cache the fractional phases (two at 24→16 kHz).
+        kernels = {}
+        filtered = array("h")
+        radius = 32
+        cutoff = min(1.0, SAMPLE_RATE_16K / in_sr) * 0.94
+        for n in range(len(samples) * SAMPLE_RATE_16K // in_sr):
+            center, phase = divmod(n * in_sr, SAMPLE_RATE_16K)
+            if phase not in kernels:
+                taps = []
+                for k in range(1-radius, radius+1):
+                    x = k - phase / SAMPLE_RATE_16K
+                    sinc = math.sin(math.pi * cutoff * x) / (math.pi * x) if x else cutoff
+                    taps.append((k, sinc * (0.5 + 0.5 * math.cos(math.pi * x / radius))))
+                norm = sum(w for _, w in taps)
+                kernels[phase] = [(k, w / norm) for k, w in taps]
+            value = sum(samples[center+k] * w for k, w in kernels[phase] if 0 <= center+k < len(samples))
+            filtered.append(max(-32768, min(32767, round(value))))
+        samples = filtered
 
-    # Normalize speech to -18 dBFS and pad 150ms lead / 200ms trail silence
-    if samples:
-        rms = math.sqrt(sum(float(s) * float(s) for s in samples) / len(samples))
-        if rms > 1.0:
-            target_rms = 32767.0 * (10.0 ** (-18.0 / 20.0))
-            gain = min(target_rms / rms, 4.0)
-            samples = array("h", (max(-31000, min(31000, int(s * gain))) for s in samples))
-    if noise_snr_db is not None and samples:
-        speech_rms = math.sqrt(sum(float(s) * float(s) for s in samples) / len(samples))
-        noise_rms = speech_rms / (10.0 ** (float(noise_snr_db) / 20.0))
-        rng = random.Random(seed)
-        mixed = array("h")
-        for s in samples:
-            n = rng.gauss(0.0, noise_rms)
-            mixed.append(max(-32767, min(32767, int(s + n))))
-        samples = mixed
+    frames = [samples[i:i+320] for i in range(0, len(samples), 320)]
+    active = [f for f in frames if sum(x*x for x in f) / len(f) > (32767 * 0.01)**2]
+    if not active:
+        raise RuntimeError("Gemini TTS returned no active speech")
+    rms = math.sqrt(sum(x*x for f in active for x in f) / sum(map(len, active)))
+    gain = min(32767 * 10**(-18/20) / rms, 31000 / max(map(abs, samples)))
+    samples = array("h", (round(x * gain) for x in samples))
     lead = array("h", [0] * int(SAMPLE_RATE_16K * 0.15))
     trail = array("h", [0] * int(SAMPLE_RATE_16K * 0.20))
     out = array("h")
@@ -2248,118 +2339,56 @@ def build_or_load_v2_manifest(
     manifest_path: Path | None = None,
     private_corpus_dir: Path | None = None,
     live_tts: bool = False,
+    *, sessions: list[dict] | None = None, output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Build or validate the Voice V2 corpus manifest (clean + noisy + private overlay)."""
     if manifest_path and manifest_path.is_file():
         return json.loads(manifest_path.read_text(encoding="utf-8"))
-
     corpus_dir.mkdir(parents=True, exist_ok=True)
-    legacy_corpus = Path.home() / ".cache" / "quack-voice-eval" / "corpus"
-    existing_origins: dict[str, str] = {}
-    existing_manifest = corpus_dir / "manifest.json"
-    if existing_manifest.is_file():
-        try:
-            prev = json.loads(existing_manifest.read_text(encoding="utf-8"))
-            for it in prev.get("items") or []:
-                if isinstance(it, dict) and it.get("id"):
-                    existing_origins[str(it["id"])] = str(it.get("audio_origin") or "")
-        except Exception:
-            pass
+    sessions = v2_sessions() if sessions is None else sessions
+    voices = ("Aoede", "Charon", "Puck", "Fenrir")
+    for idx, session in enumerate(sessions):
+        for i, turn in enumerate(session["turns"]):
+            text, lang = turn["prompt_text"], turn["expected_lang"]
+            voice = str(turn.pop("tts_voice", None) or voices[(idx + i) % len(voices)])
+            version = f"{DEFAULT_V2_TTS_MODEL}:fir-active-rms-v2"
+            digest = hashlib.sha256(json.dumps([text, lang, voice, version]).encode()).hexdigest()[:20]
+            wav = corpus_dir / f"{turn['id']}-{digest}.wav"
+            turn["wav_path"] = str(wav)
+            if turn.get("kind") == "non_speech":
+                write_wav_pcm16(wav, array("h", [0]) * (SAMPLE_RATE_16K * 3))
+                session["wake_wav_path"] = str(wav)
+            elif live_tts:
+                if wav.is_file():
+                    try:
+                        with wave.open(str(wav), "rb") as wf:
+                            n = wf.getnframes()
+                            if (wf.getparams()[:3] == (1, 2, SAMPLE_RATE_16K) and n > 0
+                                    and len(wf.readframes(n)) == 2*n
+                                    and analyze_wav_dsp(wav)["peak_dbfs"] > -40):
+                                continue
+                    except (ValueError, EOFError, wave.Error):
+                        pass
+                key = load_gemini_api_key()
+                if not key:
+                    raise RuntimeError("Gemini TTS needs a key to build the missing speech corpus")
+                pcm = _synthesize_gemini_tts_16k(key, text, voice, lang)
+                with tempfile.TemporaryDirectory(dir=corpus_dir) as tmp:
+                    ready = Path(tmp) / "speech.wav"
+                    write_wav_pcm16(ready, pcm)
+                    ready.replace(wav)
 
-    gemini_key = load_gemini_api_key() if live_tts else None
-    tts_voices = ("Kore", "Aoede", "Charon", "Puck")
-    items: list[dict[str, Any]] = []
-
-    for idx, spec in enumerate(V2_CORPUS_SPEC):
-        wav_name = f"{spec['id']}.wav"
-        wav_path = corpus_dir / wav_name
-        is_sil = spec["category"] == "non_speech"
-        prev_origin = existing_origins.get(spec["id"], "")
-        is_dry_stub = (
-            wav_path.is_file()
-            and not is_sil
-            and (prev_origin == "tone_stub" or wav_path.stat().st_size == 57644)
-        )
-        need_build = (not wav_path.is_file()) or (live_tts and is_dry_stub)
-        origin = prev_origin or ("silence" if is_sil else "donor")
-
-        if need_build:
-            seed_map = {
-                "v2_en_clean_lamp": "en_lamp.wav",
-                "v2_he_kitchen_noisy": "he_time.wav",
-                "v2_ru_kitchen_noisy": "ru_timer.wav",
-                "v2_en_airplay_bargein": "en_bargein.wav",
-                "v2_adv_postwake_silence": "adv_postwake_silence.wav",
-            }
-            donor = legacy_corpus / seed_map.get(spec["id"], "")
-            if donor.is_file() and donor.stat().st_size > 44:
-                shutil.copyfile(donor, wav_path)
-                origin = "silence" if is_sil else "donor"
-            elif live_tts and not is_sil and gemini_key and spec.get("prompt_text"):
-                samples = _synthesize_gemini_tts_16k(
-                    gemini_key,
-                    str(spec["prompt_text"]),
-                    voice=tts_voices[idx % len(tts_voices)],
-                    noise_snr_db=spec.get("noise_snr_db"),
-                    seed=100 + idx,
-                )
-                write_wav_pcm16(wav_path, samples, sample_rate=SAMPLE_RATE_16K)
-                origin = "tts"
-            else:
-                amp = 0.001 if is_sil else 0.25
-                noise_amp = 0.08 if spec.get("noise_snr_db") is not None else 0.0
-                samples = _synthesize_tone_pcm16(
-                    duration_s=1.8 if not is_sil else 2.5,
-                    freqs_hz=[(180.0 + idx * 17.0, 0.6), (360.0 + idx * 29.0, 0.3), (720.0, 0.1)],
-                    sr=SAMPLE_RATE_16K,
-                    amp=amp,
-                    noise_amp=noise_amp,
-                    seed=100 + idx,
-                )
-                write_wav_pcm16(wav_path, samples, sample_rate=SAMPLE_RATE_16K)
-                origin = "silence" if is_sil else "tone_stub"
-
-        entry = dict(spec)
-        entry["filename"] = wav_name
-        entry["wav_path"] = str(wav_path)
-        entry["audio_origin"] = origin
-        entry["source"] = "v2_corpus"
-        items.append(entry)
-
-    # Optional gitignored real household clips
-    private_count = 0
     if private_corpus_dir and private_corpus_dir.is_dir():
         for clip in sorted(private_corpus_dir.glob("*.wav")):
-            meta_file = clip.with_suffix(".json")
-            clip_meta: dict[str, Any] = {}
-            if meta_file.is_file():
-                try:
-                    clip_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                except Exception:
-                    clip_meta = {}
-            items.append(
-                {
-                    "id": f"private_{clip.stem}",
-                    "category": str(clip_meta.get("category") or "private_household"),
-                    "lang": str(clip_meta.get("lang") or "en"),
-                    "prompt_text": str(clip_meta.get("prompt_text") or ""),
-                    "expected_tool": clip_meta.get("expected_tool"),
-                    "filename": clip.name,
-                    "wav_path": str(clip),
-                    "source": "private_corpus",
-                }
-            )
-            private_count += 1
-
-    manifest = {
-        "schema_version": 2,
-        "corpus_dir": str(corpus_dir),
-        "private_clips": private_count,
-        "items": items,
-    }
-    target_manifest = manifest_path or (corpus_dir / "manifest.json")
-    target_manifest.parent.mkdir(parents=True, exist_ok=True)
-    target_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            meta = clip.with_suffix(".json")
+            spec = json.loads(meta.read_text()) if meta.is_file() else {}
+            if "lang" in spec:
+                spec["expected_lang"] = spec.pop("lang")
+            spec.pop("category", None)
+            sessions.append(dict(id=f"private_{clip.stem}", turns=[dict(spec, id=clip.stem, wav_path=str(clip))]))
+    manifest = {"schema_version": 2, "sessions": sessions}
+    target = output_path or manifest_path or corpus_dir / "manifest.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -2492,96 +2521,35 @@ def evaluate_voice_v2_gates(
     repro_cmd: str = "python3 tools/quack-qa.py voice-bench --json",
     artifacts: list[str] | None = None,
 ) -> tuple[list[GateResult], bool]:
-    """Hard V2 release gates covering tools, stability, latency, wake, and CAM++ consistency."""
-    arts = artifacts or []
+    gates = []
 
-    def _gate(gid: str, cond: bool, details: str, has_data: bool = True) -> GateResult:
-        status = "skip" if not has_data else ("pass" if cond else "fail")
-        return GateResult(id=gid, status=status, duration_ms=0.0, details=details, repro_cmd=repro_cmd, artifacts=arts)
+    def check(gid: str, ok: bool, detail: str) -> None:
+        gates.append(GateResult(id=gid, status="pass" if ok else "fail", details=detail,
+                                repro_cmd=repro_cmd, duration_ms=0.0, artifacts=artifacts or []))
 
-    tool_acc = float(metrics.get("tool_accuracy_rate") if metrics.get("tool_accuracy_rate") is not None else 1.0)
-    ooh = int(metrics.get("out_of_household_lang_count") or 0)
-    wedged = int(metrics.get("wedged_resume_count") or 0)
-    dead_sil = int(metrics.get("dead_silence_count") or 0)
-    stall = int(metrics.get("thinking_stall_count") or 0)
-    self_barge = int(metrics.get("self_barge_in_count") or 0)
-    clipped = int(metrics.get("clipped_turn_count") or 0)
-    premature_tc = int(metrics.get("premature_turn_complete_count") or 0)
-    ttfa_p95 = metrics.get("ttfa_p95_ms")
-    wake_tested = bool(metrics.get("wake_tested", False))
-    wake_recall = float(metrics.get("wake_recall") if metrics.get("wake_recall") is not None else 1.0)
-    false_wakes = int(metrics.get("false_wake_count") or 0)
-
-    gates = [
-        _gate(
-            "v2-tool-accuracy",
-            tool_acc >= V2_MIN_TOOL_ACCURACY,
-            f"tool_accuracy_rate={tool_acc:.3f} (min >= {V2_MIN_TOOL_ACCURACY:.2f})",
-        ),
-        _gate(
-            "v2-household-language-purity",
-            ooh == 0,
-            f"out_of_household_lang_count={ooh} (expected == 0)",
-        ),
-        _gate(
-            "v2-resumption-stability",
-            wedged == 0,
-            f"wedged_resume_count={wedged} (expected == 0)",
-        ),
-        _gate(
-            "v2-no-dead-silence",
-            dead_sil == 0,
-            f"dead_silence_count={dead_sil} (expected == 0)",
-        ),
-        _gate(
-            "v2-no-thinking-stalls",
-            stall == 0,
-            f"thinking_stall_count={stall} (expected == 0)",
-        ),
-        _gate(
-            "v2-no-self-barge-in",
-            self_barge == 0,
-            f"self_barge_in_count={self_barge} (expected == 0)",
-        ),
-        _gate(
-            "v2-zero-audio-clipping",
-            clipped == 0,
-            f"clipped_turn_count={clipped} (expected == 0)",
-        ),
-        _gate(
-            "v2-no-premature-turn-complete",
-            premature_tc == 0,
-            f"premature_turn_complete_count={premature_tc} (expected == 0)",
-        ),
-        _gate(
-            "v2-ttfa-p95",
-            ttfa_p95 is not None and float(ttfa_p95) <= V2_MAX_TTFA_P95_MS,
-            f"ttfa_p95_ms={ttfa_p95} (max <= {V2_MAX_TTFA_P95_MS:.0f})",
-            has_data=ttfa_p95 is not None,
-        ),
-        _gate(
-            "v2-wake-recall",
-            wake_recall >= V2_MIN_WAKE_RECALL,
-            f"wake_recall={wake_recall:.3f} (min >= {V2_MIN_WAKE_RECALL:.2f})",
-            has_data=wake_tested,
-        ),
-        _gate(
-            "v2-zero-false-wakes",
-            false_wakes == 0,
-            f"false_wake_count={false_wakes} (expected == 0)",
-        ),
-        _gate(
-            "v2-voice-consistency",
-            bool(consistency.get("passed", True)),
-            (
-                f"tier={consistency.get('tier')}, min_cosine={consistency.get('min_cosine')}, "
-                f"threshold={consistency.get('threshold')}"
-            ),
-            has_data=not bool(consistency.get("skipped", False)),
-        ),
-    ]
-    all_ok = all(g.status in ("pass", "skip") for g in gates) and any(g.status == "pass" for g in gates)
-    return gates, all_ok
+    check("v2-rust-harness-status", metrics.get("status") == "pass", f"status={metrics.get('status')}")
+    for gid, field in [
+        ("v2-zero-db-silence", "hw_nonzero_samples"), ("v2-household-language-purity", "out_of_household_lang_count"),
+        ("v2-resumption-stability", "wedged_resume_count"), ("v2-no-dead-silence", "dead_silence_count"),
+        ("v2-no-thinking-stalls", "thinking_stall_count"), ("v2-no-self-barge-in", "self_barge_in_count"),
+        ("v2-zero-audio-clipping", "clipped_turn_count"), ("v2-no-premature-turn-complete", "premature_turn_complete_count"),
+        ("v2-zero-false-wakes", "false_wake_count"),
+    ]:
+        value = metrics.get(field)
+        measured = gid != "v2-zero-false-wakes" or metrics.get("wake_tested") is True
+        check(gid, type(value) is int and value == 0 and measured, f"{field}={value}, measured={measured}")
+    for gid, field, low, high in [
+        ("v2-tool-accuracy", "tool_accuracy_rate", V2_MIN_TOOL_ACCURACY, 1),
+        ("v2-wake-recall", "wake_recall", V2_MIN_WAKE_RECALL, 1),
+        ("v2-ttfa-p95", "ttfa_p95_ms", 0, V2_MAX_TTFA_P95_MS),
+    ]:
+        value = metrics.get(field)
+        measured = field != "wake_recall" or metrics.get("wake_tested") is True
+        check(gid, measured and type(value) in (int, float) and low <= value <= high,
+              f"{field}={value}, required [{low}, {high}], measured={measured}")
+    check("v2-voice-consistency", consistency.get("passed") is True and consistency.get("skipped") is False
+          and consistency.get("tier") in ("campplus_192d", "spectral_fallback"), str(consistency))
+    return gates, all(g.status == "pass" for g in gates)
 
 
 def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool, dict[str, Any], str]:
@@ -2604,26 +2572,32 @@ def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool
         corpus_dir = manifest_path.parent.resolve()
         # Rewrite host corpus paths into container mount paths so macOS Apple container / Docker
         # can read every WAV and write artifacts directly into host `out_dir`.
-        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        c_manifest = dict(raw_manifest)
-        c_items = []
-        for it in raw_manifest.get("items") or []:
-            it_copy = dict(it)
-            if it_copy.get("filename"):
-                it_copy["wav_path"] = f"/qa-corpus/{it_copy['filename']}"
-            elif it_copy.get("wav_path"):
-                wp = Path(str(it_copy["wav_path"])).resolve()
-                try:
-                    rel = wp.relative_to(corpus_dir)
-                    it_copy["wav_path"] = f"/qa-corpus/{rel.as_posix()}"
-                except ValueError:
-                    pass
-            c_items.append(it_copy)
-        c_manifest["items"] = c_items
+        c_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mounts = {corpus_dir: "/qa-corpus", REPO_ROOT: "/work"}
+        def mount_path(raw: str) -> str:
+            path = Path(raw)
+            if not path.is_absolute():
+                path = (corpus_dir if (corpus_dir / path).exists() else REPO_ROOT) / path
+            path = path.resolve(strict=True)
+            for root, mount in mounts.items():
+                if path.is_relative_to(root):
+                    return mount if path == root else f"{mount}/{path.relative_to(root).as_posix()}"
+            # Expose only this external fixture, never its containing private directory.
+            dest = f"/qa-external-{len(mounts)}{path.suffix}"
+            mounts[path] = dest
+            return dest
+        for session in c_manifest.get("sessions", []):
+            for key in ("wake_wav_path", "wake_manifest_path"):
+                if session.get(key):
+                    session[key] = mount_path(session[key])
+            for turn in session["turns"]:
+                turn["wav_path"] = mount_path(turn["wav_path"])
+        for item in c_manifest.get("items", []):
+            item["wav_path"] = mount_path(item.get("wav_path") or item["filename"])
         c_manifest_path = out_dir / "manifest.container.json"
-        c_manifest_path.write_text(json.dumps(c_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-        env["QUACK_CARGO_EXTRA_MOUNTS"] = f"{corpus_dir}:/qa-corpus:ro,{out_dir.resolve()}:/qa-out"
+        c_manifest_path.write_text(json.dumps(c_manifest, ensure_ascii=False, indent=2) + "\n")
+        bindings = [f"{root}:{mount}:ro" for root, mount in mounts.items() if mount != "/work"]
+        env["QUACK_CARGO_EXTRA_MOUNTS"] = ",".join([*bindings, f"{out_dir.resolve()}:/qa-out"])
         env["QUACK_CARGO_MOUNT_SECRETS"] = "1"
         env["QUACK_VOICE_V2_MANIFEST"] = "/qa-out/manifest.container.json"
         env["QUACK_VOICE_V2_OUT"] = "/qa-out"
@@ -2646,10 +2620,9 @@ def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool
             "--test-threads=1",
         ]
 
-    res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
     report_path = out_dir / "v2-report.json"
-    if not report_path.is_file():
-        report_path = out_dir / "layer-b-report.json"
+    report_path.unlink(missing_ok=True)
+    res = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
     report: dict[str, Any] = {}
     if report_path.is_file():
         try:
@@ -2738,11 +2711,14 @@ async def _run_openai_realtime_v2_probe(
                     (ln,) = struct.unpack("!Q", await reader.readexactly(8))
                 payload = await reader.readexactly(ln) if ln else b""
                 if op == 0x8:
-                    return {"type": "_closed"}
+                    raise RuntimeError("Realtime connection closed before response completion")
                 if op == 0x9:
                     continue
                 if op == 0x1:
-                    return json.loads(payload.decode("utf-8"))
+                    event = json.loads(payload.decode("utf-8"))
+                    if event.get("type") == "error":
+                        raise RuntimeError(f"Realtime error: {event.get('error')}")
+                    return event
 
         await _send_ws(
             {
@@ -2752,7 +2728,7 @@ async def _run_openai_realtime_v2_probe(
                     "instructions": prompt,
                     "tools": oa_tools,
                     "audio": {
-                        "input": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_24K}},
+                        "input": {"turn_detection": None, "format": {"type": "audio/pcm", "rate": SAMPLE_RATE_24K}},
                         "output": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_24K}, "voice": "sage"},
                     },
                 },
@@ -2761,18 +2737,21 @@ async def _run_openai_realtime_v2_probe(
         # Wait briefly for session.updated
         for _ in range(10):
             ev = await _recv_ws()
-            if ev.get("type") in ("session.updated", "error", "_closed"):
+            if ev.get("type") == "session.updated":
                 break
+        else:
+            raise RuntimeError("Realtime did not confirm session.update")
 
         tool_hits = 0
         tool_expected = 0
         ttfa_samples: list[float] = []
         turn_wavs: list[Path] = []
 
-        for idx, item in enumerate(manifest.get("items", [])[:6]):
+        items = [t for sess in manifest.get("sessions", []) for t in sess["turns"]] or manifest.get("items", [])
+        for idx, item in enumerate(items[:6]):
             wav_p = Path(item["wav_path"])
             if not wav_p.is_file():
-                continue
+                raise FileNotFoundError(wav_p)
             sr, _, mono = read_wav_pcm16(wav_p)
             pcm24 = resample_pcm16_linear(mono, sr, SAMPLE_RATE_24K)
             raw_b64 = base64.b64encode(_ensure_little_endian(pcm24)).decode("ascii")
@@ -2783,6 +2762,8 @@ async def _run_openai_realtime_v2_probe(
             out_pcm = bytearray()
             called: list[str] = []
             first_audio_ms: float | None = None
+            pending_outputs = []
+            response_count = 0
             while True:
                 ev = await _recv_ws()
                 et = ev.get("type", "")
@@ -2792,19 +2773,21 @@ async def _run_openai_realtime_v2_probe(
                     out_pcm.extend(base64.b64decode(ev["delta"]))
                 elif et == "response.function_call_arguments.done" and ev.get("name"):
                     called.append(str(ev["name"]))
-                    await _send_ws(
-                        {
-                            "type": "conversation.item.create",
-                            "item": {
-                                "type": "function_call_output",
-                                "call_id": ev.get("call_id", "c1"),
-                                "output": json.dumps({"status": "ok"}),
-                            },
-                        }
-                    )
+                    pending_outputs.append(ev["call_id"])
+                elif et == "response.done":
+                    if ev.get("response", {}).get("status") != "completed":
+                        raise RuntimeError(f"Realtime response failed: {ev.get('response', {}).get('status_details')}")
+                    if not pending_outputs:
+                        break
+                    response_count += 1
+                    if response_count > 4:
+                        raise RuntimeError("Realtime tools did not settle")
+                    for call_id in pending_outputs:
+                        await _send_ws({"type": "conversation.item.create", "item": {
+                            "type": "function_call_output", "call_id": call_id,
+                            "output": json.dumps({"error": "Tool execution unavailable in provider probe"})}})
+                    pending_outputs.clear()
                     await _send_ws({"type": "response.create"})
-                elif et in ("response.done", "error", "_closed"):
-                    break
             if item.get("expected_tool"):
                 tool_expected += 1
                 if item["expected_tool"] in called:
@@ -2815,17 +2798,100 @@ async def _run_openai_realtime_v2_probe(
             write_wav_pcm16(out_wav, bytes(out_pcm), sample_rate=SAMPLE_RATE_24K)
             turn_wavs.append(out_wav)
 
-        ttfa_p95 = sorted(ttfa_samples)[int(0.95 * (len(ttfa_samples) - 1))] if ttfa_samples else None
+        ttfa_p95 = sorted(ttfa_samples)[math.ceil(0.95 * len(ttfa_samples)) - 1] if ttfa_samples else None
         return {
             "provider": "openai",
             "model": model,
             "voice_facade_tools": len(oa_tools),
-            "tool_accuracy_rate": round(tool_hits / tool_expected, 4) if tool_expected else 1.0,
+            "tool_accuracy_rate": round(tool_hits / tool_expected, 4) if tool_expected else None,
             "ttfa_p95_ms": round(ttfa_p95, 1) if ttfa_p95 is not None else None,
             "turn_wavs": [str(p) for p in turn_wavs],
         }
     finally:
         writer.close()
+
+
+def critique_v2_sessions(sessions: list[dict], report: dict, out_dir: Path, providers: list[str],
+                         rubric: str = "") -> GateResult:
+    started = time.perf_counter()
+    reports = {(r["session_id"], r["turn_id"]): r for r in report.get("turns", [])}
+    results, errors = [], []
+    keys = {p: load_openai_api_key() if p == "openai" else load_gemini_api_key() for p in providers}
+    for session in sessions:
+        sid = session["id"]
+        session_dir = out_dir / sid
+        # Require receipts from the current process before opening any artifacts in a reused directory.
+        if any((sid, t["id"]) not in reports for t in session["turns"]):
+            errors.append(f"{sid}: missing current turn report")
+            continue
+        contract = [{k: v for k, v in turn.items() if k != "wav_path"} for turn in session["turns"]]
+        prompt = ("Audio-only household voice evaluation. Stereo channel layout: left channel is the user "
+                  "and room stimulus; right channel is the appliance's mixed audio output. Check each turn, "
+                  "language, interruptions, delays, audio cleanliness, and whether spoken claims match tool "
+                  "outcomes. A failed provider or empty replay must be acknowledged honestly. Where a turn "
+                  "sets expect_barge_in=true, the test stimulus cuts in while the prior assistant reply is "
+                  "still mid-sentence (so the prior reply is intentionally interrupted before finishing); "
+                  "judge independently whether the assistant cleanly halted the interrupted reply and "
+                  "fulfilled the new command (and for expect_silent_ack=true, whether playback stopped "
+                  "cleanly into silence). Judge only audible evidence. "
+                  f"Test inputs and expectations: {json.dumps(contract, ensure_ascii=False)}. {rubric}")
+        if session.get("expected_wake"):
+            prompt += (
+                " Channel note: this stimulus begins with a user wake phrase on the left channel before "
+                "Turn 1."
+            )
+        if session.get("inject_fault"):
+            prompt += f" Injected provider condition: {session['inject_fault']}."
+        clips = [(session_dir / "session_duplex.wav", prompt, False)]
+        for i, turn in enumerate(session["turns"], 1):
+            observed = reports[sid, turn["id"]]
+            path = observed.get("assistant_wav")
+            expected = not turn.get("expect_silent_ack") and turn.get("kind") != "non_speech"
+            interrupted_by_next = (
+                i < len(session["turns"]) and bool(session["turns"][i].get("expect_barge_in"))
+            )
+            if path or expected:
+                if interrupted_by_next:
+                    turn_prompt = (
+                        f"Audio-only isolated assistant output for turn {i}. User said {turn['prompt_text']!r}. "
+                        f"Stimulus note: turn {i + 1} injects a user barge-in utterance during this reply. "
+                        "Evaluate voice quality, language, clarity, and whether any cutoff sounds like a "
+                        "clean barge-in halt versus unintended clipping or distortion."
+                    )
+                else:
+                    turn_prompt = (
+                        f"Audio-only isolated assistant turn {i}. "
+                        f"User said {turn['prompt_text']!r}. Evaluate voice quality and language."
+                    )
+                clips.append((out_dir / path if path else None, turn_prompt, expected))
+        for wav, instructions, expected in clips:
+            if wav is None or not wav.is_file() or wav.stat().st_size <= 44:
+                errors.append(f"{sid}: missing audio for {instructions[:72]}")
+                continue
+            if expected and analyze_wav_dsp(wav)["rms_dbfs"] <= -85:
+                errors.append(f"{sid}/{wav.name}: dead silence during expected speech")
+            for provider in providers:
+                try:
+                    key = keys[provider]
+                    if not key:
+                        raise RuntimeError("missing critic credential")
+                    if provider == "gemini":
+                        verdict = _call_gemini_critic(key, instructions, None, None, wav)
+                    elif provider == "openai":
+                        verdict = _call_openai_critic(key, instructions, None, wav, expected_speech=expected)
+                    else:
+                        raise ValueError(f"Unknown critic {provider}")
+                    results.append(dict(verdict, session=sid, wav=wav.name))
+                except Exception as exc:
+                    errors.append(f"{sid}/{wav.name} {provider}: {redact_secret(str(exc), keys[provider])}")
+    aggregate = aggregate_critic_results(results)
+    aggregate["pass"] = bool(results) and aggregate["pass"] and not errors
+    aggregate["errors"] = errors
+    artifact = out_dir / "voice-critics.json"
+    artifact.write_text(json.dumps(aggregate, indent=2, ensure_ascii=False))
+    return GateResult("v2-blind-audio-critics", "pass" if aggregate["pass"] else "fail",
+                      (time.perf_counter()-started)*1000, f"{len(results)} verdicts, {len(errors)} evidence errors",
+                      "python3 tools/quack-qa.py voice-bench --critic --json", [str(artifact)])
 
 
 def run_voice_bench_cmd(args: argparse.Namespace) -> int:
@@ -2847,96 +2913,44 @@ def run_voice_bench_cmd(args: argparse.Namespace) -> int:
     prompt_text = load_live_system_prompt()
 
     gates: list[GateResult] = []
-    summary: dict[str, Any] = {
-        "manifest": str(manifest_file),
-        "corpus_items": len(manifest.get("items", [])),
-        "private_clips": manifest.get("private_clips", 0),
-        "voice_facade_tool_count": len(facade_tools),
-        "system_prompt_chars": len(prompt_text),
-        "dry_run": bool(args.dry_run),
-    }
-
-    gates.append(
-        GateResult(
-            id="v2-corpus-and-facade",
-            status="pass" if len(manifest.get("items", [])) >= 10 and len(facade_tools) >= 19 else "fail",
-            duration_ms=(time.perf_counter() - t0) * 1000.0,
-            details=(
-                f"items={len(manifest.get('items', []))}, private={manifest.get('private_clips', 0)}, "
-                f"voice_facade_tools={len(facade_tools)}"
-            ),
-            repro_cmd="python3 tools/quack-qa.py voice-bench --dry-run --json",
-            artifacts=[str(manifest_file)],
-        )
-    )
-
-    if args.dry_run:
-        # Run offline CAM++ / spectral gate over synthesized assistant turn stubs
-        stub_dir = out_dir / "turns"
-        stub_dir.mkdir(parents=True, exist_ok=True)
-        w1 = stub_dir / "turn_01_assistant.wav"
-        w2 = stub_dir / "turn_02_assistant.wav"
-        write_wav_pcm16(w1, _synthesize_tone_pcm16(1.2, [(190.0, 0.6), (380.0, 0.35), (760.0, 0.1)], seed=1))
-        write_wav_pcm16(w2, _synthesize_tone_pcm16(1.2, [(190.0, 0.6), (380.0, 0.35), (760.0, 0.1)], seed=2))
-        consistency = compute_voice_consistency([w1, w2])
-        v2_gates, _ = evaluate_voice_v2_gates(
-            {
-                "tool_accuracy_rate": 1.0,
-                "out_of_household_lang_count": 0,
-                "wedged_resume_count": 0,
-                "dead_silence_count": 0,
-                "thinking_stall_count": 0,
-                "self_barge_in_count": 0,
-                "clipped_turn_count": 0,
-                "premature_turn_complete_count": 0,
-                "ttfa_p95_ms": 950.0,
-                "wake_tested": False,
-                "false_wake_count": 0,
-            },
-            consistency,
-        )
-        gates.extend(v2_gates)
-        summary["voice_consistency"] = consistency
-    else:
+    sessions = manifest.get("sessions", [])
+    turn_count = sum(len(session["turns"]) for session in sessions) or len(manifest.get("items", []))
+    summary = {"manifest": str(manifest_file), "sessions": len(sessions), "corpus_items": turn_count,
+               "voice_facade_tool_count": len(facade_tools), "system_prompt_chars": len(prompt_text),
+               "dry_run": args.dry_run}
+    repro = "python3 tools/quack-qa.py voice-bench --json"
+    min_turns = 10 if manifest_arg is None else 1
+    gates.append(GateResult("v2-corpus-and-facade", "pass" if turn_count >= min_turns and len(facade_tools) >= 19 else "fail",
+                            0, f"{turn_count} corpus turns (min {min_turns}), {len(facade_tools)} tools", repro, [str(manifest_file)]))
+    if not args.dry_run:
         providers = ["gemini", "openai"] if args.provider == "both" else [args.provider]
         if "gemini" in providers:
-            ok, rust_report, detail = _run_rust_native_duplex_v2(manifest_file, out_dir)
-            summary["rust_duplex_v2"] = rust_report or {"detail": detail}
-            turn_wavs = sorted((out_dir / "turns").glob("turn_*_assistant.wav"))
-            if not turn_wavs:
-                turn_wavs = sorted(out_dir.glob("*.wav"))
-            consistency = compute_voice_consistency(turn_wavs)
+            ok, report, detail = _run_rust_native_duplex_v2(manifest_file, out_dir)
+            summary["rust_duplex_v2"] = report or {"detail": detail}
+            turn_wavs = [out_dir / t["assistant_wav"] for t in report.get("turns", []) if t.get("assistant_wav")]
+            consistency = compute_voice_consistency(turn_wavs, allow_container=True)
             summary["voice_consistency"] = consistency
-            v2_metrics = dict(rust_report.get("metrics") or rust_report)
-            summary["voice_metrics"] = v2_metrics
-            if not ok and not rust_report:
-                gates.append(
-                    GateResult(
-                        id="v2-rust-native-duplex",
-                        status="fail",
-                        duration_ms=(time.perf_counter() - t0) * 1000.0,
-                        details=detail,
-                        repro_cmd="python3 tools/quack-qa.py voice-bench --provider gemini --json",
-                    )
-                )
-            else:
-                v2_gates, _ = evaluate_voice_v2_gates(v2_metrics, consistency)
-                gates.extend(v2_gates)
+            metrics = dict(report.get("metrics") or report)
+            metrics["status"] = report.get("status") if ok else f"{report.get('status')} (process failed: {detail})"
+            summary["voice_metrics"] = metrics
+            v2_gates, _ = evaluate_voice_v2_gates(metrics, consistency)
+            gates.extend(v2_gates)
+            if args.critic:
+                critics = ["gemini"] + (["openai"] if load_openai_api_key() else [])
+                gate = critique_v2_sessions(sessions, report, out_dir, critics)
+                gates.append(gate)
+        if args.critic and "gemini" not in providers:
+            gates.append(GateResult("v2-blind-audio-critics", "fail", 0,
+                                    "The OpenAI probe does not produce an untrimmed appliance duplex recording", repro))
         if "openai" in providers:
             try:
                 oa_res = asyncio.run(_run_openai_realtime_v2_probe(manifest, out_dir))
                 summary["openai_realtime_v2"] = oa_res
-                cons_oa = compute_voice_consistency([Path(p) for p in oa_res.get("turn_wavs", [])])
-                oa_gates, _ = evaluate_voice_v2_gates(
-                    {
-                        "tool_accuracy_rate": oa_res.get("tool_accuracy_rate", 0.0),
-                        "ttfa_p95_ms": oa_res.get("ttfa_p95_ms"),
-                    },
-                    cons_oa,
-                )
-                for g in oa_gates:
-                    g.id = f"openai-{g.id}"
-                gates.extend(oa_gates)
+                for key, lo, hi in [("tool_accuracy_rate", V2_MIN_TOOL_ACCURACY, 1),
+                                     ("ttfa_p95_ms", 0, V2_MAX_TTFA_P95_MS)]:
+                    value = oa_res.get(key)
+                    ok = type(value) in (float, int) and lo <= value <= hi
+                    gates.append(GateResult("openai-" + key, "pass" if ok else "fail", 0, str(value), repro))
             except Exception as exc:
                 gates.append(
                     GateResult(
@@ -2955,7 +2969,7 @@ def run_voice_bench_cmd(args: argparse.Namespace) -> int:
         print(json.dumps(scorecard, indent=2))
     else:
         _print_scorecard_human(scorecard)
-    return 0 if scorecard["failed"] == 0 else 1
+    return 0 if all(g.status == "pass" for g in gates) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -3431,6 +3445,23 @@ def run_self_test() -> dict[str, Any]:
             )
         )
 
+        # Round-trip the generated sessions, including the declared live story, without paid calls.
+        offline_story = parse_story_contract(REPO_ROOT / "qa/stories/04-multilingual-kitchen-resumption.md")
+        live_story = parse_story_contract(REPO_ROOT / "qa/stories/06-live-multilingual-resumption-and-bargein.md")
+        manifest = build_or_load_v2_manifest(tmp / "corpus")
+        loaded = json.loads((tmp / "corpus/manifest.json").read_text())
+        sessions = {s["id"]: s for s in loaded["sessions"]}
+        silent_wav = Path(sessions["s10_adversarial_nonspeech_and_zero_false_wake"]["wake_wav_path"])
+        wake = sessions["s01_wake_music_duck_and_stop"]
+        specs_ok = (loaded == manifest and len(sessions) == 11 and not offline_story["requires_live_voice"]
+                    and live_story["requires_live_voice"] and all(t["type"] == "live_voice_session" for t in live_story["steps"])
+                    and (REPO_ROOT / wake["wake_wav_path"]).is_file() and (REPO_ROOT / wake["wake_manifest_path"]).is_file()
+                    and analyze_wav_dsp(silent_wav)["peak_dbfs"] == -120
+                    and len(sessions["s04_multilingual_noisy_kitchen_switch"]["turns"]) == 4
+                    and sessions["s03_resumption_multiturn_memory"]["turns"][1]["reconnect_with_resume"])
+        gates.append(GateResult("selftest-v2-session-manifest", "pass" if specs_ok else "fail", 0,
+                                f"{len(sessions)} sessions, {len(live_story['steps'])} live story encounters", repro))
+
         # 2. Tier-1 Layout Oracle & Negative Control falsification
         t0 = time.perf_counter()
         ok_clean, _ = evaluate_tier1_story_gates(
@@ -3453,13 +3484,53 @@ def run_self_test() -> dict[str, Any]:
         )
         missing_audits, _ = evaluate_tier1_story_gates([], [], {"silent_lease_active": True})
         missing_lease, _ = evaluate_tier1_story_gates([{"summary": {}}], [], {})
-        t1_ok = not missing_audits and not missing_lease and ok_clean and (not ok_bad_layout) and (not ok_negctrl) and bool(bad_reasons) and bool(neg_reasons)
+        clean_live = {"status": "pass", "hw_nonzero_samples": 0, "sessions": [{"id": "s1"}], "failures": []}
+        live_ok, live_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=False)
+        live_neg_ok, live_neg_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=True)
+        live_hw_ok, _ = _evaluate_live_story_result(
+            True, {**clean_live, "hw_nonzero_samples": 4}, 1, negative_control=False
+        )
+        dirty_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/fake-home",
+            "GEMINI_API_KEY": "secret-g",
+            "OPENAI_API_KEY": "secret-o",
+            "HA_TOKEN": "secret-ha",
+            "QUACK_CARGO_MOUNT_SECRETS": "1",
+        }
+        c_env = _speaker_helper_env(container=True, mounts=["/a:/b:ro"], base_env=dirty_env)
+        l_env = _speaker_helper_env(container=False, base_env=dirty_env)
+        env_clean = (
+            c_env.get("QUACK_CARGO_MOUNT_SECRETS") == "0"
+            and c_env.get("QUACK_CARGO_EXTRA_MOUNTS") == "/a:/b:ro"
+            and not any(k in c_env for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "HA_TOKEN"))
+            and not any(k in l_env for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "HA_TOKEN", "QUACK_CARGO_MOUNT_SECRETS"))
+        )
+        t1_ok = (
+            not missing_audits
+            and not missing_lease
+            and ok_clean
+            and (not ok_bad_layout)
+            and (not ok_negctrl)
+            and bool(bad_reasons)
+            and bool(neg_reasons)
+            and live_ok
+            and not live_errs
+            and (not live_neg_ok)
+            and bool(live_neg_errs)
+            and (not live_hw_ok)
+            and env_clean
+        )
         gates.append(
             GateResult(
                 id="selftest-layout-oracle-negctrl",
                 status="pass" if t1_ok else "fail",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
-                details=f"clean={ok_clean}, bad_rejected={not ok_bad_layout}, negctrl_rejected={not ok_negctrl}, missing_audits_rejected={not missing_audits}, missing_lease_rejected={not missing_lease}",
+                details=(
+                    f"clean={ok_clean}, bad_rejected={not ok_bad_layout}, negctrl_rejected={not ok_negctrl}, "
+                    f"live_negctrl_rejected={not live_neg_ok}, speaker_env_clean={env_clean}, "
+                    f"missing_audits_rejected={not missing_audits}, missing_lease_rejected={not missing_lease}"
+                ),
                 repro_cmd=repro,
             )
         )
@@ -3479,7 +3550,7 @@ def run_self_test() -> dict[str, Any]:
         )
         write_wav_pcm16(
             diff_voice,
-            _synthesize_tone_pcm16(1.2, [(620.0, 0.2), (2450.0, 0.4), (5100.0, 0.4)], noise_amp=0.5, seed=12),
+            _synthesize_tone_pcm16(1.2, [(620.0, 0.2), (2450.0, 0.4), (5100.0, 0.4)], noise_amp=0.0, seed=12),
         )
         cons_same = compute_voice_consistency([same_a, same_b])
         cons_diff = compute_voice_consistency([same_a, diff_voice])
@@ -3504,6 +3575,8 @@ def run_self_test() -> dict[str, Any]:
         # 4. Hard Voice V2 release gates + negative controls
         t0 = time.perf_counter()
         base_ok_metrics = {
+            "status": "pass",
+            "hw_nonzero_samples": 0,
             "tool_accuracy_rate": 0.96,
             "out_of_household_lang_count": 0,
             "wedged_resume_count": 0,
@@ -3517,8 +3590,13 @@ def run_self_test() -> dict[str, Any]:
             "wake_recall": 0.98,
             "false_wake_count": 0,
         }
-        _, v2_clean_ok = evaluate_voice_v2_gates(base_ok_metrics, cons_same)
+        measured = {"passed": True, "skipped": False, "tier": "campplus_192d"}
+        _, v2_clean_ok = evaluate_voice_v2_gates(base_ok_metrics, measured)
         neg_mutations = [
+            {"status": "blocked"},
+            {"hw_nonzero_samples": 1},
+            {"wake_tested": False},
+            {"hw_nonzero_samples": None},
             {"tool_accuracy_rate": 0.50},
             {"wedged_resume_count": 1},
             {"self_barge_in_count": 1},
@@ -3531,7 +3609,7 @@ def run_self_test() -> dict[str, Any]:
             {"false_wake_count": 1},
         ]
         neg_all_failed = all(
-            not evaluate_voice_v2_gates({**base_ok_metrics, **mut}, cons_same)[1]
+            not evaluate_voice_v2_gates({**base_ok_metrics, **mut}, measured)[1]
             for mut in neg_mutations
         )
         _, cons_fail_ok = evaluate_voice_v2_gates(base_ok_metrics, cons_diff)
@@ -3815,6 +3893,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=s_out,
                 critic_providers=providers,
                 negative_control=bool(args.negative_control),
+                include_live=args.story != "all" or os.environ.get("QUACK_VOICE_LIVE_EVAL") == "1",
             )
             for g in sc["gates"]:
                 all_gates.append(
@@ -3852,7 +3931,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if combined["failed"] == 0 else 1
 
     if args.cmd == "voice-bench":
-        return run_voice_bench_cmd(args)
+        try:
+            return run_voice_bench_cmd(args)
+        except (RuntimeError, ValueError, OSError, KeyError) as exc:
+            details = redact_secret(str(exc), load_gemini_api_key(), load_openai_api_key())
+            gate = GateResult("v2-rust-harness-status", "fail", 0, f"blocked: {details}",
+                              "python3 tools/quack-qa.py voice-bench --json")
+            scorecard = build_scorecard("voice-bench", [gate], 0)
+            (Path(args.out) / "scorecard.json").write_text(json.dumps(scorecard, indent=2))
+            if args.json:
+                print(json.dumps(scorecard, indent=2))
+            else:
+                _print_scorecard_human(scorecard)
+            return 1
 
     if args.cmd == "explore":
         return run_explore_cmd(args)

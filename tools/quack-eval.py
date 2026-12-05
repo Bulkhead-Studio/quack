@@ -33,8 +33,8 @@ MEDIA_E2E_REPRO = (
 )
 DUPLEX_SCORECARD_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
-    "closed_loop_offline_duplex_scorecard_export --no-default-features "
-    "--features fbdev,gpu,qa,webrtc-system -- --exact --nocapture"
+    "--test quack_voice_multiturn_e2e --no-default-features "
+    "--features fbdev,gpu,qa,webrtc-system -- --test-threads=1 --nocapture"
 )
 DOCKER_VOICE_REPRO = (
     'CONTAINER_RT=$(command -v container || command -v docker); '
@@ -1064,7 +1064,7 @@ def _parse_duplex_scorecard_gate(
             subchecks.append(
                 {
                     "id": f"metric:{field_name}",
-                    "status": "pass",
+                    "status": "pass" if val.get("count", 0) > 0 else "skip",
                     "details": _fmt_percentile_summary(val),
                     "p50_ms": val.get("p50_ms"),
                     "p95_ms": val.get("p95_ms"),
@@ -1073,6 +1073,23 @@ def _parse_duplex_scorecard_gate(
                 }
             )
 
+    audio_p50 = (sc.get("eos_to_first_audio_ms") or {}).get("p50_ms")
+    audio_p95 = (sc.get("eos_to_first_audio_ms") or {}).get("p95_ms")
+    if mode == "live":
+        # Live suite includes a live grounded `web_search` HTTPS round-trip (~3-4.3 s) in n~17
+        # turns (so p95 lands on that outlier); enforce <= 2200 ms median AND <= 4500 ms p95.
+        audio_ok = (
+            type(audio_p50) in (int, float)
+            and 0 <= audio_p50 <= 2200
+            and type(audio_p95) in (int, float)
+            and 0 <= audio_p95 <= 4500
+        )
+        audio_details = f"p50={audio_p50} ms (<=2200 ms), p95={audio_p95} ms (<=4500 ms)"
+    else:
+        audio_ok = type(audio_p95) in (int, float) and 0 <= audio_p95 <= 2200
+        audio_details = f"p95={audio_p95} ms, ceiling=2200 ms"
+    subchecks.append({"id": "invariant:eos-to-first-audio-p95", "status": "pass" if audio_ok else "fail",
+                      "details": audio_details})
     cutoff = sc.get("barge_in_cutoff_ms") or {}
     local_flush = sc.get("barge_in_local_flush_ms") or {}
     retract = sc.get("false_interrupt_retract_ms") or {}
@@ -1129,6 +1146,7 @@ def _parse_duplex_scorecard_gate(
     passed = (
         run_rc == 0
         and gates_passed
+        and audio_ok
         and not failed_gates
         and hw_nonzero == 0
         and self_barge == 0
@@ -1184,12 +1202,13 @@ def run_voice_duplex_scorecard_gate(require_runnable: bool = False) -> GateResul
         "quack",
         "--test",
         "quack_voice_closed_loop_eval",
-        "closed_loop_offline_duplex_scorecard_export",
+        "--test",
+        "quack_voice_multiturn_e2e",
         "--no-default-features",
         "--features",
         "fbdev,gpu,qa,webrtc-system",
         "--",
-        "--exact",
+        "--test-threads=1",
         "--nocapture",
     ]
     container_out = f"/duplex-out/{scorecard_path.name}"
@@ -1320,6 +1339,8 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         or DEFAULT_VOICE_LIVE_OUT
     ).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("layer-b-report.json", "turns.json", "noisy-kitchen-eos.json", "duplex-scorecard.json"):
+        (out_dir / name).unlink(missing_ok=True)
     corpus_dir = Path(
         os.environ.get("QUACK_VOICE_CORPUS_DIR") or DEFAULT_VOICE_CORPUS_DIR
     ).resolve()
@@ -1576,7 +1597,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scope",
-        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "media", "ui", "qa-v2", "all"],
+        choices=["hygiene", "docs", "os", "gpu", "voice", "voice-live", "voice-v2", "media", "ui", "qa-v2", "all"],
         default="os",
         help="Evaluation scope to execute (default: os; qa-v2 runs unified QA v2 self-tests)",
     )
@@ -1628,6 +1649,12 @@ def main() -> int:
 
     if args.scope in ("media", "all"):
         gates.append(run_media_gate(require_runnable=args.scope == "media"))
+
+    if args.scope == "voice-v2":
+        cmd = [sys.executable, "tools/quack-qa.py", "voice-bench", "--provider", "gemini", "--json"]
+        if args.out:
+            cmd.extend(["--out", args.out])
+        gates.append(run_simple_gate("voice-v2", cmd, shlex.join(cmd)))
 
     if args.scope == "voice-live":
         gates.extend(run_voice_live_gates(args.out))
