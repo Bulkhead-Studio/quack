@@ -4,10 +4,11 @@
 //! UI-thread projection for Play Library (`QuackPlayLibrary`), Interactive Canvas Stage
 //! (`QuackCanvasStage`), on-demand WPE WebKit Canvas lifecycle, and non-blocking `MixBus` SFX.
 
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio::{Clip, Player, SourceId};
@@ -16,11 +17,12 @@ use quack_agent::canvas_templates::{FastPackPayload, TemplateKind};
 use quack_agent::policy::CallerPrincipal;
 use serde_json::{Value, json};
 use slint::Image;
+use webview_proto as proto;
 
 use crate::quack_bridge::QuackApplianceController;
 use crate::ui::webview::canvas::{
-    CanvasAssetRoots, CanvasBackendMode, CanvasBridgeEvent, CanvasViewport, CanvasWebConfig,
-    CanvasWebController, DEFAULT_IDLE_TEARDOWN, resolve_quack_asset,
+    CanvasAssetRoots, CanvasBackendMode, CanvasBridgeCommand, CanvasBridgeEvent, CanvasViewport,
+    CanvasWebConfig, CanvasWebController, DEFAULT_IDLE_TEARDOWN, resolve_quack_asset,
 };
 use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Screen};
@@ -44,6 +46,7 @@ pub struct CanvasUiState {
     story_illustration_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     story_illustration: Image,
     active_sfx: Option<SourceId>,
+    pending_wpe_touches: Arc<Mutex<VecDeque<(i32, f32, f32)>>>,
 }
 
 #[derive(PartialEq)]
@@ -61,6 +64,7 @@ struct StageFingerprint {
     latest_ui_state: String,
     memory_revealed: Vec<usize>,
     memory_matched: Vec<usize>,
+    wpe_frame_seq: Option<u64>,
 }
 
 impl CanvasUiState {
@@ -81,6 +85,7 @@ impl CanvasUiState {
             story_illustration_rx: None,
             story_illustration: Image::default(),
             active_sfx: None,
+            pending_wpe_touches: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -88,7 +93,7 @@ impl CanvasUiState {
         self.web.wpe_active()
     }
 
-    pub fn wire_callbacks(screen: &impl Screen, controller: Arc<QuackApplianceController>) {
+    pub fn wire_callbacks(&self, screen: &impl Screen, controller: Arc<QuackApplianceController>) {
         {
             let c = Arc::clone(&controller);
             screen.on_quack_play_open_pack(move |id| {
@@ -155,6 +160,16 @@ impl CanvasUiState {
                 );
             });
         }
+        {
+            let touches = Arc::clone(&self.pending_wpe_touches);
+            screen.on_quack_canvas_wpe_touch(move |kind, x, y| {
+                let mut q = touches.lock().unwrap();
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back((kind, x, y));
+            });
+        }
     }
 
     pub fn poll(
@@ -173,6 +188,8 @@ impl CanvasUiState {
         if focus_mode.is_sleep() {
             canvas_svc.suppress_for_sleep();
             let _ = canvas_svc.take_pending_sfx();
+            let _ = canvas_svc.take_pending_bridge_commands();
+            self.pending_wpe_touches.lock().unwrap().clear();
             self.clear_stage(screen);
             self.last_portrait = Some(portrait);
             self.last_page_was_play = screen.get_page() == "play";
@@ -272,8 +289,51 @@ impl CanvasUiState {
                 }
             }
 
-            let stage_fp = StageFingerprint::from_snapshot(&snap);
-            // Session and round IDs are part of the fingerprint, along with in-round interactions.
+            // Forward voice/touch `canvas.interact` commands to WPE WebKit in `< 50 ms`.
+            for (round_id, command, args) in canvas_svc.take_pending_bridge_commands() {
+                if self.web.is_open() {
+                    let cmd = CanvasBridgeCommand {
+                        command,
+                        args,
+                        round_id,
+                        viewport: self.web.viewport(),
+                    };
+                    if let Err(err) = self.web.send_command(cmd) {
+                        log::debug!("canvas send_command failed: {err}");
+                    }
+                }
+            }
+
+            // Forward Mode A touch coordinates into the live WPE WebKit helper.
+            let queued_touches: Vec<(i32, f32, f32)> = {
+                let mut q = self.pending_wpe_touches.lock().unwrap();
+                q.drain(..).collect()
+            };
+            for (kind_code, x, y) in queued_touches {
+                if self.web.is_open() {
+                    let kind = match kind_code {
+                        0 => proto::TouchKind::Down,
+                        1 => proto::TouchKind::Motion,
+                        2 => proto::TouchKind::Up,
+                        _ => proto::TouchKind::Cancel,
+                    };
+                    let touch = proto::Touch {
+                        kind,
+                        id: 0,
+                        x,
+                        y,
+                        time_ns: proto::monotonic_ns(),
+                    };
+                    if let Err(err) = self.web.send_touch(touch) {
+                        log::debug!("canvas send_touch failed: {err}");
+                    }
+                }
+            }
+
+            let wpe_frame = self.web.latest_frame();
+            let wpe_frame_seq = wpe_frame.as_ref().map(|(seq, _)| *seq);
+            let stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
+            // Session and round IDs are part of the fingerprint, along with live WPE frame sequence.
             let changed = self.last_stage_fingerprint.as_ref() != Some(&stage_fp);
             let busy = changed
                 || self.story_illustration_rx.is_some()
@@ -298,13 +358,20 @@ impl CanvasUiState {
                 } else {
                     Vec::new()
                 };
-                let view = build_stage_view(&snap, &deck_cards, &self.story_illustration);
+                let view = build_stage_view(
+                    &snap,
+                    &deck_cards,
+                    &self.story_illustration,
+                    wpe_frame.as_ref().map(|(_, img)| img),
+                );
                 screen.set_canvas_stage(&view);
                 self.last_stage_fingerprint = Some(stage_fp);
             }
             self.last_active = true;
             self.last_session_id = snap.session_id;
         } else {
+            let _ = canvas_svc.take_pending_bridge_commands();
+            self.pending_wpe_touches.lock().unwrap().clear();
             self.clear_stage(screen);
         }
 
@@ -364,7 +431,7 @@ impl CanvasUiState {
 }
 
 impl StageFingerprint {
-    fn from_snapshot(snap: &CanvasSessionSnapshot) -> Self {
+    fn from_snapshot(snap: &CanvasSessionSnapshot, wpe_frame_seq: Option<u64>) -> Self {
         Self {
             active: snap.active,
             session_id: snap.session_id,
@@ -379,6 +446,7 @@ impl StageFingerprint {
             latest_ui_state: snap.latest_ui_state.to_string(),
             memory_revealed: snap.memory_revealed.clone(),
             memory_matched: snap.memory_matched.clone(),
+            wpe_frame_seq,
         }
     }
 }
@@ -485,6 +553,7 @@ fn build_stage_view(
     snap: &CanvasSessionSnapshot,
     memory_deck: &[(usize, String, String)],
     cameo_illustration: &Image,
+    wpe_frame: Option<&Image>,
 ) -> CanvasStageView {
     let template_kind = match snap.template_kind {
         Some(TemplateKind::ChoiceQuiz) => "choice_quiz".to_string(),
@@ -666,8 +735,8 @@ fn build_stage_view(
         completed: snap.completed,
         pinned: snap.pinned,
         rtl: snap.rtl,
-        has_wpe_frame: false,
-        wpe_frame: Image::default(),
+        has_wpe_frame: wpe_frame.is_some(),
+        wpe_frame: wpe_frame.cloned().unwrap_or_default(),
         story_illustration,
         options,
     }
@@ -702,4 +771,40 @@ fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::{Rgba8Pixel, SharedPixelBuffer};
+
+    #[test]
+    fn stage_view_and_fingerprint_project_live_wpe_frames() {
+        let snap = CanvasSessionSnapshot {
+            active: true,
+            session_id: 1,
+            round_id: 2,
+            tier: "creative_html".into(),
+            title: "Solar System".into(),
+            ..Default::default()
+        };
+
+        let no_frame = build_stage_view(&snap, &[], &Image::default(), None);
+        assert!(!no_frame.has_wpe_frame);
+
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(8, 8);
+        buf.make_mut_bytes().fill(200);
+        let img = Image::from_rgba8(buf);
+
+        let with_frame = build_stage_view(&snap, &[], &Image::default(), Some(&img));
+        assert!(with_frame.has_wpe_frame);
+        assert_eq!(with_frame.wpe_frame.size().width, 8);
+        assert_eq!(with_frame.wpe_frame.size().height, 8);
+
+        let fp_none = StageFingerprint::from_snapshot(&snap, None);
+        let fp_seq1 = StageFingerprint::from_snapshot(&snap, Some(1));
+        let fp_seq2 = StageFingerprint::from_snapshot(&snap, Some(2));
+        assert!(fp_none != fp_seq1);
+        assert!(fp_seq1 != fp_seq2);
+    }
 }

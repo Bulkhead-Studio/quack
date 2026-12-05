@@ -867,6 +867,31 @@ struct System2CanvasGenerator {
     fallback: FixtureCanvasGenerator,
 }
 
+fn parse_fast_pack_json(raw: &str, expected_kind: &str) -> Result<FastPackPayload, String> {
+    let trimmed = raw.trim();
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    if let Ok(payload) = serde_json::from_str::<FastPackPayload>(cleaned) {
+        return Ok(payload);
+    }
+    let mut val: Value =
+        serde_json::from_str(cleaned).map_err(|e| format!("parse fast pack json: {e}"))?;
+    if let Some(obj) = val.as_object_mut()
+        && !obj.contains_key("template_kind")
+    {
+        obj.insert("template_kind".into(), json!(expected_kind));
+    }
+    serde_json::from_value::<FastPackPayload>(val)
+        .map_err(|e| format!("deserialize fast pack payload: {e}"))
+}
+
 #[async_trait]
 impl CanvasGenerator for System2CanvasGenerator {
     async fn generate_fast_pack(&self, req: FastPackGenerationRequest) -> Result<FastPackPayload, String> {
@@ -874,18 +899,25 @@ impl CanvasGenerator for System2CanvasGenerator {
             .template_kind
             .map(TemplateKind::as_str)
             .unwrap_or("choice_quiz");
+        let schema_hint = match kind_label {
+            "choice_quiz" => r#"{"template_kind":"choice_quiz","title":"...","subtitle":"...","lang":"en","age_band":"early","rounds":[{"id":"r1","prompt":"...","hint":"...","correct_choice_id":"a","choices":[{"id":"a","label":"..."},{"id":"b","label":"..."}]}]}"#,
+            "memory_grid" => r#"{"template_kind":"memory_grid","title":"...","subtitle":"...","lang":"en","age_band":"early","pairs":[{"id":"p1","label":"..."},{"id":"p2","label":"..."}]}"#,
+            "spotlight_story" => r#"{"template_kind":"spotlight_story","title":"...","subtitle":"...","lang":"en","age_band":"early","scenes":[{"id":"s1","heading":"...","body":"...","choices":[{"id":"c1","label":"...","next_scene_id":"s2"}]}]}"#,
+            "cooking_guide" => r#"{"template_kind":"cooking_guide","title":"...","subtitle":"...","lang":"en","age_band":"older","ingredients":["..."],"steps":[{"id":"st1","heading":"...","body":"..."}]}"#,
+            _ => r#"{"template_kind":"choice_quiz","title":"...","rounds":[]}"#,
+        };
         let s2 = System2Request::new(
             System2Role::FastTemplate,
             format!(
-                "Generate a family-safe {} JSON pack for brief: {} (lang={}, age_band={})",
-                kind_label, req.brief, req.lang, req.age_band
+                "Generate strictly valid family-safe JSON with top-level \"template_kind\": \"{kind_label}\" for brief: {} (lang={}, age_band={}). Schema shape: {schema_hint}",
+                req.brief, req.lang, req.age_band
             ),
         )
         .with_lang(req.lang.clone());
         match self.router.generate(&s2).await {
             Ok(resp) => {
                 let raw = resp.json.as_ref().map(|v| v.to_string()).unwrap_or(resp.text);
-                if let Ok(payload) = serde_json::from_str::<FastPackPayload>(&raw)
+                if let Ok(payload) = parse_fast_pack_json(&raw, kind_label)
                     && validate_fast_pack(&payload).is_ok()
                 {
                     return Ok(payload);
@@ -3593,6 +3625,25 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("sounds.play requires subject"))?;
                     let qualifier = args.get("qualifier").and_then(Value::as_str);
+                    let ambient_bed = args
+                        .get("ambient_bed")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let attach_ambient_bed = |c: &RuntimeContext,
+                                              pres: &mut crate::state::ActiveSoundPresentation| {
+                        if let Some(bed_query) = ambient_bed {
+                            let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
+                            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                            if let Ok(st) = c.ambient.start(bed_query, None, night_mode, now_ms) {
+                                c.sounds.set_active_ambient_bed(
+                                    pres.presentation_id,
+                                    st.preset_id.clone(),
+                                );
+                                pres.ambient_bed = st.preset_id;
+                            }
+                        }
+                    };
                     let lang = args
                         .get("lang")
                         .and_then(Value::as_str)
@@ -3683,7 +3734,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         strict_disk,
                                     )
                                 }) {
-                                    Ok(pres) => {
+                                    Ok(mut pres) => {
+                                        attach_ambient_bed(&c, &mut pres);
                                         let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
                                         return Ok(json!({
                                             "status": "playing",
@@ -3691,6 +3743,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             "rehydrated": false,
                                             "regenerated": false,
                                             "reply_lang": lang,
+                                            "ambient_bed": pres.ambient_bed,
                                             "presentation": pres,
                                         }));
                                     }
@@ -3718,7 +3771,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         .get_pack(&manifest.id)
                                         .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
                                     if let Some(entry) = entry
-                                        && let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                                        && let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
                                             c.sounds.play_pack_entry_with_options(
                                                 presentation_id,
                                                 entry,
@@ -3728,12 +3781,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             )
                                         })
                                     {
+                                        attach_ambient_bed(&c, &mut pres);
                                         return Ok(json!({
                                             "status": "playing",
                                             "cache_hit": false,
                                             "rehydrated": true,
                                             "regenerated": false,
                                             "reply_lang": lang,
+                                            "ambient_bed": pres.ambient_bed,
                                             "presentation": pres,
                                         }));
                                     }
@@ -3791,7 +3846,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         && let Some((entry, img_idx)) = c.sounds.find_pack_by_variant_label(subject)
                     {
                         let pack_id = entry.id.clone();
-                        if let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                        if let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
                             c.sounds.play_pack_entry_with_image(
                                 presentation_id,
                                 entry,
@@ -3801,6 +3856,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 Some(img_idx),
                             )
                         }) {
+                            attach_ambient_bed(&c, &mut pres);
                             let _ = c.pack_index.mark_played(&pack_id, now_ts);
                             return Ok(json!({
                                 "status": "playing",
@@ -3809,6 +3865,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 "rehydrated": false,
                                 "regenerated": false,
                                 "reply_lang": lang,
+                                "ambient_bed": pres.ambient_bed,
                                 "presentation": pres,
                             }));
                         }
@@ -3817,7 +3874,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     // 2. Fallback to direct in-memory catalog exact lookup (strict disk check enforced when active).
                     if let Some(pack) = c.sounds.find_pack(subject, qualifier) {
                         let pack_id = pack.id.clone();
-                        if let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                        if let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
                             c.sounds.play_pack_entry_with_options(
                                 presentation_id,
                                 pack.clone(),
@@ -3826,6 +3883,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 strict_disk,
                             )
                         }) {
+                            attach_ambient_bed(&c, &mut pres);
                             let _ = c.pack_index.mark_played(&pack_id, now_ts);
                             return Ok(json!({
                                 "status": "playing",
@@ -3833,6 +3891,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 "rehydrated": false,
                                 "regenerated": false,
                                 "reply_lang": lang,
+                                "ambient_bed": pres.ambient_bed,
                                 "presentation": pres,
                             }));
                         } else {
@@ -3957,6 +4016,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "subject": { "type": "string", "description": "Animal, vehicle, or object (e.g. duck, cat, dump truck)." },
                 "qualifier": { "type": "string", "description": "Optional variation (e.g. in a cave, underwater)." },
                 "lang": { "type": "string", "description": "Optional language tag for localized display title (e.g. en, he, ru)." },
+                "ambient_bed": { "type": "string", "description": "Optional continuous ambient soundscape layered under the sound at -10 dB (e.g. rain, ocean, fireplace, brown_noise)." },
                 "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." },
                 "auto_create": { "type": "boolean", "description": "Auto-enqueue background sounds.create on cache miss (default true)." }
             },
@@ -4735,6 +4795,200 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 }
             },
             "required": ["subject"]
+        })));
+    }
+
+    // 19b. sounds.remix (live conversational image remixing on non-personal Sound Pack artwork)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "sounds.remix",
+            "Remix the active (or named) Sound Pack photograph with a playful family-safe edit instruction, saving the new photo into the Pack and crossfading live on screen. Strictly blocks personal photos and camera frames.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let instruction = args
+                        .get("instruction")
+                        .or_else(|| args.get("qualifier"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("sounds.remix requires instruction"))?;
+                    let lang = args
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .map(normalize_lang_tag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| c.locale().ui_language);
+                    let subject_arg = args
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let (pack, ref_image_idx, parent_surface) = if let Some(subj) = subject_arg {
+                        let resolved = if let Ok(Some(hit)) = c
+                            .pack_index
+                            .resolve_for_play_for_lang(subj, None, Some(&lang))
+                        {
+                            c.sounds.get_pack(&hit.canonical_id).or_else(|| {
+                                hit.local_path
+                                    .as_deref()
+                                    .and_then(|p| SoundPackEntry::from_pack_dir(Path::new(p)).ok())
+                            })
+                        } else {
+                            None
+                        }
+                        .or_else(|| c.sounds.find_pack(subj, None));
+                        let pack = resolved.ok_or_else(|| {
+                            tool_err(format!("no installed sound pack matching '{subj}' to remix"))
+                        })?;
+                        let active_parent = c
+                            .sounds
+                            .active()
+                            .map(|p| p.parent_surface)
+                            .unwrap_or_else(|| "clock".to_string());
+                        (pack, 0usize, active_parent)
+                    } else if let Some(active) = c.sounds.active() {
+                        let pack = c.sounds.get_pack(&active.pack_id).or_else(|| {
+                            SoundPackEntry::from_pack_dir(
+                                &c.sounds_pipeline.installed_dir().join(&active.pack_id),
+                            )
+                            .ok()
+                        })
+                        .ok_or_else(|| {
+                            tool_err(format!(
+                                "active sound pack '{}' is not installed on disk",
+                                active.pack_id
+                            ))
+                        })?;
+                        (pack, active.image_index, active.parent_surface)
+                    } else {
+                        return Err(tool_err(
+                            "no active sound pack to remix; play a sound or specify subject",
+                        ));
+                    };
+
+                    // Strip household room / unit / peer identifiers before cloud prompt egress.
+                    let mut blocked_pii: Vec<String> = Vec::new();
+                    if let Some(ref room) = c.room
+                        && !room.trim().is_empty()
+                    {
+                        blocked_pii.push(room.trim().to_string());
+                    }
+                    let unit_name = c.family_link.unit_name();
+                    if !unit_name.trim().is_empty() {
+                        blocked_pii.push(unit_name.trim().to_string());
+                    }
+                    for peer in c.family_link.list_peers_redacted() {
+                        if !peer.name.trim().is_empty() {
+                            blocked_pii.push(peer.name.trim().to_string());
+                        }
+                    }
+
+                    let remix = c
+                        .sounds_pipeline
+                        .remix_pack_visual(&pack, ref_image_idx, instruction, &blocked_pii)
+                        .await
+                        .map_err(tool_err)?;
+
+                    let epoch_ms = Utc::now().timestamp_millis().max(0);
+                    let variant_label: String = instruction
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(48)
+                        .collect();
+                    let new_image_id = format!("{}-remix-{epoch_ms}", pack.id);
+                    let mut new_img = crate::state::SoundImage::new(
+                        new_image_id.clone(),
+                        remix.path.display().to_string(),
+                    );
+                    new_img.variant_label = Some(variant_label.clone());
+                    new_img.caption = Some(instruction.chars().take(120).collect());
+                    new_img.generated = true;
+                    new_img.provenance = Some(remix.provenance.clone());
+                    new_img.focal_x = remix.focal_x;
+                    new_img.focal_y = remix.focal_y;
+                    new_img.portrait_mode = "cover".to_string();
+
+                    let mut updated_pack = pack.clone();
+                    updated_pack.images.push(new_img.clone());
+                    let new_img_idx = updated_pack.images.len().saturating_sub(1);
+                    c.sounds.register_pack(updated_pack.clone());
+
+                    // Persist the remixed photo into `<pack_dir>/pack.toml` and SQLite FTS5 `variant_labels`.
+                    let pack_dir = c.sounds_pipeline.installed_dir().join(&pack.id);
+                    let toml_path = pack_dir.join("pack.toml");
+                    if toml_path.is_file()
+                        && let Ok(raw) = std::fs::read_to_string(&toml_path)
+                        && let Ok(mut parsed) =
+                            toml::from_str::<crate::state::SoundPackTomlManifest>(&raw)
+                    {
+                        let mut rel_img = new_img;
+                        rel_img.path = remix.relative_path.clone();
+                        parsed.images.push(rel_img);
+                        if let Ok(serialized) = toml::to_string_pretty(&parsed) {
+                            let tmp = toml_path.with_extension("toml.tmp");
+                            if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
+                                let _ = std::fs::rename(&tmp, &toml_path);
+                            }
+                        }
+                    }
+                    if let Ok(Some(mut rec)) = c.pack_index.get(&pack.id) {
+                        let already_present = rec
+                            .variant_labels
+                            .split(',')
+                            .map(str::trim)
+                            .any(|v| v.eq_ignore_ascii_case(&variant_label));
+                        if !already_present {
+                            if !rec.variant_labels.trim().is_empty() {
+                                rec.variant_labels.push_str(", ");
+                            }
+                            rec.variant_labels.push_str(&variant_label);
+                            let _ = c.pack_index.upsert(&rec);
+                        }
+                    }
+
+                    let presentation_id = c.sessions.begin_presentation();
+                    let strict_disk = c.strict_disk_packs();
+                    let pres = c
+                        .commit_sound_over_youtube(true, || {
+                            c.sounds.play_pack_entry_with_image(
+                                presentation_id,
+                                updated_pack,
+                                &lang,
+                                &parent_surface,
+                                strict_disk,
+                                Some(new_img_idx),
+                            )
+                        })
+                        .map_err(tool_err)?;
+                    let now_ts = Utc::now().timestamp().max(0) as u64;
+                    let _ = c.pack_index.mark_played(&pack.id, now_ts);
+
+                    Ok(json!({
+                        "status": "remixed",
+                        "pack_id": pack.id,
+                        "image_id": new_image_id,
+                        "image_index": new_img_idx,
+                        "visual_path": remix.path.display().to_string(),
+                        "variant_label": variant_label,
+                        "reply_lang": lang,
+                        "presentation": pres,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "instruction": { "type": "string", "description": "Playful family-safe edit instruction (e.g. 'put a birthday hat on it')." },
+                "subject": { "type": "string", "description": "Optional Sound Pack subject to remix (defaults to the currently active Sound Pack)." },
+                "lang": { "type": "string", "description": "Optional language tag for display title (e.g. en, he, ru)." }
+            },
+            "required": ["instruction"]
         })));
     }
 
@@ -14014,5 +14268,194 @@ duration_ms = 3200
 
         let delta = rt.live_screen_context_delta();
         assert!(delta.contains("active_app=sounds") && delta.contains("variant=Red Farm Tractor"), "{delta}");
+    }
+
+    #[tokio::test]
+    async fn phase4_sounds_remix_roundtrip_and_privacy_negative_controls() {
+        let dir = tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        let cat_dir = packs_dir.join("cat");
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        let base_jpg = crate::sounds_pipeline::encode_solid_jpeg(1280, 800, [180, 140, 100], 82).unwrap();
+        let base_wav = crate::sounds_pipeline::encode_pcm16_wav(&[400i16; 16_000], 16_000, 1);
+        let visual_path = cat_dir.join("visual.jpg");
+        let audio_path = cat_dir.join("audio.wav");
+        std::fs::write(&visual_path, &base_jpg).unwrap();
+        std::fs::write(&audio_path, &base_wav).unwrap();
+        std::fs::write(
+            cat_dir.join("pack.toml"),
+            "schema_version = 2\nid = \"cat\"\nsubject = \"cat\"\ntitle = \"Cat\"\ncategory = \"animals\"\n\
+             [[images]]\nid = \"cat-img-1\"\npath = \"visual.jpg\"\nprovenance = \"gemini-image\"\n\
+             [[takes]]\nid = \"cat-take-1\"\npath = \"audio.wav\"\nduration_ms = 1000\n",
+        )
+        .unwrap();
+
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.packs_dir = Some(packs_dir.clone());
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // Install & play cat pack first.
+        let entry = SoundPackEntry::from_pack_dir(&cat_dir).unwrap();
+        rt.ctx.sounds.register_pack(entry);
+        let play_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "cat" }),
+            )
+            .await;
+        assert!(play_res.ok, "{:?}", play_res.output);
+
+        // Positive remix: appends remix JPEG strictly under <packs_dir>/cat/photos/, updates pack.toml & FTS5, and switches active photo.
+        let remix_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "instruction": "put a birthday hat on the cat" }),
+            )
+            .await;
+        assert!(remix_res.ok, "{:?}", remix_res.output);
+        assert_eq!(remix_res.output["status"], "remixed");
+        assert_eq!(remix_res.output["pack_id"], "cat");
+        assert_eq!(remix_res.output["image_index"], 1);
+        let remixed_path = PathBuf::from(remix_res.output["visual_path"].as_str().unwrap());
+        assert!(remixed_path.is_file(), "remixed JPEG must exist on disk");
+        assert!(
+            remixed_path
+                .canonicalize()
+                .unwrap()
+                .starts_with(cat_dir.canonicalize().unwrap().join("photos")),
+            "remixed visual must live inside <packs_dir>/cat/photos/"
+        );
+        let updated_toml = std::fs::read_to_string(cat_dir.join("pack.toml")).unwrap();
+        assert!(updated_toml.contains("photos/remix_"), "{updated_toml}");
+        assert!(
+            updated_toml.contains("put a birthday hat on the cat"),
+            "{updated_toml}"
+        );
+        let active = rt.ctx.sounds.active().unwrap();
+        assert_eq!(active.image_index, 1);
+        assert_eq!(
+            active.variant_label.as_deref(),
+            Some("put a birthday hat on the cat")
+        );
+
+        // Negative control 1: family-unsafe remix instruction is rejected by QuackPolicyPlugin.
+        let unsafe_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "instruction": "make it bloody horror gore" }),
+            )
+            .await;
+        assert!(!unsafe_res.ok, "unsafe remix instruction must be blocked");
+
+        // Negative control 2: personal photo outside packs_dir is strictly rejected by privacy provenance lock.
+        let personal_dir = dir.path().join("photos-cache");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        let personal_photo = personal_dir.join("family-beach.jpg");
+        std::fs::write(&personal_photo, &base_jpg).unwrap();
+        let mut bad_img = crate::state::SoundImage::new(
+            "leak-img-1",
+            personal_photo.display().to_string(),
+        );
+        bad_img.provenance = Some("photo-frame-icloud".into());
+        let bad_pack = SoundPackEntry {
+            id: "leak-test".into(),
+            subject: "leak-test".into(),
+            title: "Leak Test".into(),
+            visual_path: personal_photo.display().to_string(),
+            images: vec![bad_img],
+            takes: vec![crate::state::SoundTake::new(
+                "leak-take-1",
+                audio_path.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        rt.ctx.sounds.register_pack(bad_pack);
+        let leak_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "leak-test", "instruction": "add a rainbow" }),
+            )
+            .await;
+        assert!(
+            !leak_res.ok,
+            "personal Photo Frame path must be blocked from cloud remix egress"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase4_sounds_play_ambient_bed_and_close_work_cleanly() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "duck", "ambient_bed": "thunder" }),
+            )
+            .await;
+        assert!(res.ok, "{:?}", res.output);
+        assert_eq!(res.output["status"], "playing");
+        assert_eq!(res.output["ambient_bed"], "rain");
+        assert!(rt.ctx.ambient.state().active);
+        assert_eq!(rt.ctx.ambient.state().preset_id.as_deref(), Some("rain"));
+        assert_eq!(
+            rt.ctx.sounds.active().unwrap().ambient_bed.as_deref(),
+            Some("rain")
+        );
+
+        let close_res = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.close", json!({}))
+            .await;
+        assert!(close_res.ok, "{:?}", close_res.output);
+        assert_eq!(close_res.output["stopped_sound"], true);
+        assert_eq!(close_res.output["stopped_ambient"], true);
+        assert!(!rt.ctx.ambient.state().active);
+    }
+
+    #[tokio::test]
+    async fn phase4_canvas_bridge_commands_and_system2_fast_pack_parser() {
+        // 1. parse_fast_pack_json handles tagged JSON, untagged fenced JSON, and rejects garbage.
+        let tagged = r#"{"template_kind":"choice_quiz","title":"Animals","subtitle":"Pick one","lang":"en","age_band":"early","rounds":[{"id":"r1","prompt":"Who says quack?","hint":"Pond bird","correct_choice_id":"duck","choices":[{"id":"duck","label":"Duck"},{"id":"cat","label":"Cat"}]}]}"#;
+        let parsed_tagged = parse_fast_pack_json(tagged, "choice_quiz").unwrap();
+        assert_eq!(parsed_tagged.template_kind(), TemplateKind::ChoiceQuiz);
+        assert!(validate_fast_pack(&parsed_tagged).is_ok());
+
+        let untagged_fenced = "```json\n{\"title\":\"Farm Pairs\",\"subtitle\":\"Match two\",\"lang\":\"en\",\"age_band\":\"early\",\"pairs\":[{\"id\":\"p1\",\"label\":\"Duck\"},{\"id\":\"p2\",\"label\":\"Cow\"}]}\n```";
+        let parsed_untagged = parse_fast_pack_json(untagged_fenced, "memory_grid").unwrap();
+        assert_eq!(parsed_untagged.template_kind(), TemplateKind::MemoryGrid);
+        assert!(validate_fast_pack(&parsed_untagged).is_ok());
+
+        assert!(parse_fast_pack_json("not json at all", "choice_quiz").is_err());
+
+        // 2. canvas.interact queues (round_id, cmd, args) for WPE bridge dispatch and drains once.
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let show = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "pack_id": crate::canvas::BUILTIN_GUESS_SOUND_ID }),
+            )
+            .await;
+        assert!(show.ok, "{:?}", show.output);
+        assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
+
+        let interact = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.interact",
+                json!({ "command": "show_hint", "args": {} }),
+            )
+            .await;
+        assert!(interact.ok, "{:?}", interact.output);
+        let queued = rt.ctx.canvas.take_pending_bridge_commands();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, "show_hint");
+        assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
     }
 }

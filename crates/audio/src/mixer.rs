@@ -1538,4 +1538,83 @@ mod tests {
             m.non_media_output_rms_dbfs()
         );
     }
+
+    #[test]
+    fn layered_ambient_bed_and_foreground_sfx_preserves_minus_10db_ducking_and_zero_hw_audio() {
+        let m = MixBus::new(48_000, 1.0);
+        m.set_silent_tap(true, 48_000);
+
+        // 1. Measure baseline Media rail (ambient bed) RMS at 0 dB (gain = 1.0).
+        let bed = Arc::new(Clip {
+            samples: (0..960)
+                .map(|i| ((i as f32 * 0.08).sin() * 6000.0) as i16)
+                .collect(),
+        });
+        m.add_clip_on_rail(
+            SourceId(1),
+            Arc::clone(&bed),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        let mut hw = vec![0i16; 960];
+        m.render(&mut hw, 1);
+        assert!(hw.iter().all(|&s| s == 0), "silent AudioTap must zero hardware PCM");
+        let base_media_dbfs = m.output_level().rms_dbfs;
+
+        // 2. Duck AudioRail::Media by -10 dB (0.31622776) and measure Media-only delta.
+        const MINUS_10_DB: f32 = 0.316_227_76;
+        m.set_rail_gain(AudioRail::Media, MINUS_10_DB);
+        m.add_clip_on_rail(
+            SourceId(2),
+            Arc::clone(&bed),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        m.render(&mut hw, 1);
+        assert!(hw.iter().all(|&s| s == 0));
+        let ducked_media_dbfs = m.output_level().rms_dbfs;
+        let duck_delta = base_media_dbfs - ducked_media_dbfs;
+        assert!(
+            (duck_delta - 10.0).abs() < 0.35,
+            "expected ~10 dB Media ducking, got {duck_delta:.2} dB (base={base_media_dbfs:.2}, ducked={ducked_media_dbfs:.2})"
+        );
+
+        // 3. Mix ducked ambient bed (Media @ -10 dB) + foreground Sound Pack SFX (Earcon @ 0 dB).
+        let sfx = Arc::new(Clip {
+            samples: (0..960)
+                .map(|i| ((i as f32 * 0.21).sin() * 14000.0) as i16)
+                .collect(),
+        });
+        m.clear_tap();
+        m.add_clip_on_rail(
+            SourceId(3),
+            bed,
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Media,
+        );
+        m.add_clip_on_rail(
+            SourceId(4),
+            sfx,
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Earcon,
+        );
+        m.render(&mut hw, 1);
+        assert!(hw.iter().all(|&s| s == 0), "0 dB silent QA invariant violated");
+        let snap = m.tap_snapshot();
+        assert!(snap.nonzero_frames > 0, "mixed rails must reach AudioTap");
+        assert!(snap.peak < 0.99, "layered mix must not hard-clip (peak={})", snap.peak);
+        assert!(
+            m.non_media_output_rms_dbfs() > ducked_media_dbfs + 6.0,
+            "foreground Earcon SFX must stand clearly above ducked -10 dB ambient bed"
+        );
+        m.set_silent_tap(false, 0);
+    }
 }

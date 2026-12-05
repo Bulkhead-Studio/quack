@@ -689,6 +689,7 @@ export component CompanionWindow inherits Window {
     callback quack-canvas-close();
     callback quack-canvas-save-pack();
     callback quack-canvas-interact(string, string);
+    callback quack-canvas-wpe-touch(int, float, float);
     // Native Weather App & Morning Ambient Moment (QuackWeatherApp).
     in property <bool> quack-weather-ready: false;
     in property <bool> quack-weather-ambient-moment: false;
@@ -2853,6 +2854,7 @@ export component CompanionWindow inherits Window {
         close => { root.quack-canvas-close(); }
         save-pack => { root.quack-canvas-save-pack(); }
         interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
+        wpe-touch(kind, tx, ty) => { root.quack-canvas-wpe-touch(kind, tx, ty); }
     }
 
     // ---- A timer has finished: it takes over everything (the Home Assistant view included).

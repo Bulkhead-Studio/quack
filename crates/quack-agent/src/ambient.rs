@@ -79,9 +79,12 @@ pub fn match_ambient_preset(query: &str) -> Option<AmbientPreset> {
     } else if lower.contains("white") || lower.contains("לבן") || lower.contains("бел") {
         "white_noise"
     } else if lower.contains("rain")
-        || lower.contains("thunderstorm")
+        || lower.contains("thunder")
+        || lower.contains("storm")
         || lower.contains("גשם")
+        || lower.contains("רעם")
         || lower.contains("дожд")
+        || lower.contains("гром")
         || lower.contains("ливень")
     {
         "rain"

@@ -2093,14 +2093,17 @@ impl QuackUiDriver {
         now: Instant,
     ) {
         // A newer Stop or presentation can arrive between projected frames.
-        let active = self
+        let active_pres = self
             .controller
             .runtime()
             .ctx
             .sounds
             .active()
-            .filter(|sound| sound.playing)
-            .map(|sound| sound.presentation_id);
+            .filter(|sound| sound.playing);
+        let active = active_pres.as_ref().map(|sound| sound.presentation_id);
+        let has_ambient_bed = active_pres
+            .as_ref()
+            .is_some_and(|sound| sound.ambient_bed.is_some());
         if active.is_none() {
             self.sound.idle_since = None;
         } else {
@@ -2116,6 +2119,10 @@ impl QuackUiDriver {
                 *since = now;
             } else if now.duration_since(*since) >= super::driver::SOUND_OVERLAY_IDLE_RETURN {
                 self.controller.runtime.ctx.sounds.close();
+                if has_ambient_bed {
+                    let _ = self.controller.runtime.ctx.ambient.stop();
+                }
+                self.restore_sound_media_ducking();
                 self.sync_clock_app();
                 screen.clear_sounds_fullbleed();
                 screen.set_page("home");
@@ -2125,6 +2132,25 @@ impl QuackUiDriver {
             }
         }
         self.play_sound_when_quiet(active);
+        // Multi-layer MixBus Audio Director: duck continuous ambient bed on AudioRail::Media
+        // by -10 dB (0.3162) while foreground Sound Pack SFX plays on AudioRail::Earcon, and
+        // restore Media gain cleanly once foreground SFX finishes or stops.
+        let should_duck_media = has_ambient_bed && self.sound.is_playing(&self.player);
+        if should_duck_media && !self.sound_ducked_media_rail {
+            const AMBIENT_BED_DUCK_GAIN: f32 = 0.316_227_76;
+            self.player
+                .set_rail_gain(audio::AudioRail::Media, AMBIENT_BED_DUCK_GAIN);
+            self.sound_ducked_media_rail = true;
+        } else if !should_duck_media && self.sound_ducked_media_rail {
+            self.restore_sound_media_ducking();
+        }
+    }
+
+    fn restore_sound_media_ducking(&mut self) {
+        if self.sound_ducked_media_rail {
+            self.player.set_rail_gain(audio::AudioRail::Media, 1.0);
+            self.sound_ducked_media_rail = false;
+        }
     }
 
     fn play_sound_when_quiet(&mut self, active: Option<u64>) {

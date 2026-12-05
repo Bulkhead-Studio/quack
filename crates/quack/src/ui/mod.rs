@@ -972,6 +972,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_canvas_close(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static);
     fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static);
+    fn on_quack_canvas_wpe_touch(&self, f: impl Fn(i32, f32, f32) + 'static);
 
     // ---- Auto Presence Sensing ----
     fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView);
@@ -3446,6 +3447,9 @@ macro_rules! impl_screen {
             }
             fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static) {
                 $m::CompanionWindow::on_quack_canvas_interact(self, move |cmd, arg| f(cmd.into(), arg.into()))
+            }
+            fn on_quack_canvas_wpe_touch(&self, f: impl Fn(i32, f32, f32) + 'static) {
+                $m::CompanionWindow::on_quack_canvas_wpe_touch(self, f)
             }
             fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView) {
                 $m::CompanionWindow::set_quack_presence_near(self, v.near);

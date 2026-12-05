@@ -700,7 +700,8 @@ impl QuackUiDriver {
             self.screensaver.undo_toast_flag(),
         );
         crate::companion_ui::CompanionUiState::wire_callbacks(&self.companion, screen);
-        canvas_ui::CanvasUiState::wire_callbacks(screen, Arc::clone(&self.controller));
+        self.canvas
+            .wire_callbacks(screen, Arc::clone(&self.controller));
         {
             let dismissed = Arc::clone(&self.startup_dismissed);
             screen.on_startup_dismissed(move || {

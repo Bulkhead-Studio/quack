@@ -2724,6 +2724,9 @@ pub struct ActiveSoundPresentation {
     /// Optional specific breed/species/subtype for the active photo (e.g. `"Labrador"`, `"Barn Owl"`).
     #[serde(default)]
     pub variant_label: Option<String>,
+    /// Optional layered continuous ambient soundscape running beneath foreground SFX at `-10 dB`.
+    #[serde(default)]
+    pub ambient_bed: Option<String>,
     pub take_id: String,
     pub take_index: usize,
     #[serde(default)]
@@ -3374,6 +3377,7 @@ impl SoundsCatalog {
             subtitle,
             category: pack.category,
             variant_label,
+            ambient_bed: None,
             take_id,
             take_index: take_idx,
             take_count,
@@ -3527,6 +3531,21 @@ impl SoundsCatalog {
         presentation_id: u64,
     ) -> Result<(ActiveSoundPresentation, bool), String> {
         self.different_with_options(presentation_id, false, "en")
+    }
+
+    /// Attach or clear an optional layered ambient soundscape bed (`-10 dB` on `AudioRail::Media`)
+    /// for the currently active Sound Pack presentation.
+    pub fn set_active_ambient_bed(&self, presentation_id: u64, bed: Option<String>) -> bool {
+        let mut active = self.active.lock().unwrap();
+        if let Some(pres) = active.as_mut()
+            && pres.presentation_id == presentation_id
+        {
+            pres.ambient_bed = bed
+                .map(|b| b.trim().to_string())
+                .filter(|b| !b.is_empty());
+            return true;
+        }
+        false
     }
 
     /// Stop active Sound Pack audio (e.g., on voice barge-in) while keeping the full-bleed

@@ -1196,7 +1196,162 @@ impl SoundsPipeline {
 
         Ok(manifest)
     }
+}
 
+/// Output of a live conversational Sound Pack visual remix (`sounds.remix`).
+#[derive(Debug, Clone)]
+pub struct RemixVisualResult {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub provenance: String,
+}
+
+impl SoundsPipeline {
+    /// Remix an existing non-personal Sound Pack's visual via Gemini multimodal image editing.
+    ///
+    /// Enforces all 5 privacy/safety layers:
+    /// 1. Family-safe prompt check on the user's edit instruction.
+    /// 2. Hard structural provenance + canonical path lock (`policy::validate_remix_reference_path`)
+    ///    blocking any camera, iCloud, Photo Frame, or out-of-`packs_dir` path.
+    /// 3. Prompt PII scrubbing (`policy::sanitize_for_cloud_visual`).
+    /// 4. Pre-display visual critic + Gemini `BLOCK_LOW_AND_ABOVE` (inside `ChainedVisualProvider`).
+    /// 5. Validated, compacted JPEG/WebP atomic write strictly inside `<packs_dir>/<pack_id>/photos/`.
+    pub async fn remix_pack_visual(
+        &self,
+        pack: &SoundPackEntry,
+        current_image_index: usize,
+        instruction: &str,
+        blocked_pii_names: &[String],
+    ) -> Result<RemixVisualResult, String> {
+        let clean_instruction: String = instruction
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean_instruction.is_empty() {
+            return Err("remix instruction must not be empty".into());
+        }
+        if clean_instruction.chars().count() > 240 {
+            return Err("remix instruction exceeds 240 character limit".into());
+        }
+        if let Err(cat) = crate::policy::check_family_safe(&clean_instruction) {
+            return Err(format!("remix instruction rejected by family safety ({cat})"));
+        }
+
+        let selected_img = pack
+            .images
+            .get(current_image_index)
+            .or_else(|| pack.images.first());
+        let ref_path_str = selected_img
+            .map(|img| img.path.as_str())
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(pack.visual_path.as_str());
+        if ref_path_str.trim().is_empty() {
+            return Err(format!("pack '{}' has no reference visual to remix", pack.id));
+        }
+        let provenance = selected_img.and_then(|img| img.provenance.as_deref());
+
+        let canonical_ref = crate::policy::validate_remix_reference_path(
+            &self.root_dir,
+            Path::new(ref_path_str),
+            provenance,
+        )?;
+        const MAX_REF_BYTES: u64 = 12 * 1024 * 1024;
+        let meta = tokio::fs::metadata(&canonical_ref)
+            .await
+            .map_err(|e| format!("stat remix reference image: {e}"))?;
+        if meta.len() == 0 || meta.len() > MAX_REF_BYTES {
+            return Err(format!(
+                "remix reference image size out of bounds ({} bytes)",
+                meta.len()
+            ));
+        }
+        let ref_bytes = tokio::fs::read(&canonical_ref)
+            .await
+            .map_err(|e| format!("read remix reference image: {e}"))?;
+
+        let subject = if pack.subject.trim().is_empty() {
+            pack.id.as_str()
+        } else {
+            pack.subject.trim()
+        };
+        let raw_prompt = format!(
+            "Edit the provided {subject} photograph: {clean_instruction}. \
+             Keep the same {subject} clearly recognizable and centered in a single unbroken \
+             edge-to-edge full-bleed widescreen 16:10 frame with warm natural lighting, \
+             gentle family-friendly tone, and no text, watermarks, borders, or split panels."
+        );
+        let safe_prompt = crate::policy::sanitize_for_cloud_visual(&raw_prompt, blocked_pii_names)?;
+
+        let hint = MediaFetchHint {
+            search_query: None,
+            generation_prompt: Some(safe_prompt),
+            prefer_generated: true,
+            reference_image_bytes: Some(ref_bytes),
+            target_duration_secs: None,
+            blocked_pii_names: blocked_pii_names.to_vec(),
+        };
+        let asset = self
+            .visual_provider
+            .fetch_visual_planned(subject, Some(&clean_instruction), &hint, &|| false)
+            .await?;
+        let (_, _, compact_bytes, ext, _) = validate_and_compact_visual(&asset.bytes)?;
+        let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_bytes);
+
+        let canonical_root = std::fs::canonicalize(&self.root_dir)
+            .map_err(|e| format!("canonicalize packs root: {e}"))?;
+        let candidate_pack_dir = canonical_root.join(&pack.id);
+        let pack_dir = if candidate_pack_dir.is_dir() && candidate_pack_dir.starts_with(&canonical_root) {
+            candidate_pack_dir
+        } else {
+            // Walk up from canonical_ref (staying strictly inside canonical_root) to pack dir.
+            let mut dir = canonical_ref
+                .parent()
+                .ok_or_else(|| "remix reference has no parent directory".to_string())?
+                .to_path_buf();
+            if dir.file_name().and_then(|n| n.to_str()) == Some("photos")
+                && let Some(parent) = dir.parent()
+                && parent.starts_with(&canonical_root)
+                && parent != canonical_root
+            {
+                dir = parent.to_path_buf();
+            }
+            if !dir.starts_with(&canonical_root) || dir == canonical_root {
+                return Err("remix output directory escapes packs_dir".into());
+            }
+            dir
+        };
+
+        let photos_dir = pack_dir.join("photos");
+        tokio::fs::create_dir_all(&photos_dir)
+            .await
+            .map_err(|e| format!("create remix photos dir: {e}"))?;
+        let epoch_ms = Utc::now().timestamp_millis().max(0);
+        let file_name = format!("remix_{epoch_ms}.{ext}");
+        let final_path = photos_dir.join(&file_name);
+        let tmp_path = photos_dir.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_path, &compact_bytes)
+            .await
+            .map_err(|e| format!("write remix visual temp file: {e}"))?;
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("commit remix visual atomically: {e}")
+            })?;
+
+        Ok(RemixVisualResult {
+            path: final_path,
+            relative_path: format!("photos/{file_name}"),
+            focal_x,
+            focal_y,
+            provenance: asset.provenance,
+        })
+    }
+}
+
+impl SoundsPipeline {
     /// Toggle pin status on a Pack in SQLite FTS5, on-disk `pack.toml` (and legacy `manifest.json`
     /// if present), and live SoundsCatalog so favorites are protected from 112 MiB LRU eviction.
     pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {

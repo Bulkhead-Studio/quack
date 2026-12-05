@@ -3175,6 +3175,23 @@ impl VisualProvider for ChainedVisualProvider {
                 return Err("cancelled".into());
             }
             let (name, provider) = &self.providers[order[attempt]];
+            // Live image remixing requires an image-editing provider; never fall back to
+            // un-edited stock photos or text-only generators that cannot edit a reference image.
+            if hint.reference_image_bytes.is_some()
+                && matches!(
+                    name.as_str(),
+                    "wikimedia"
+                        | "inaturalist"
+                        | "pexels"
+                        | "unsplash"
+                        | "pixabay"
+                        | "gemini-imagen"
+                        | "openai-images"
+                        | "direct-url"
+                )
+            {
+                continue;
+            }
             let failure = match provider
                 .fetch_visual_planned(subject, qualifier, hint, cancelled)
                 .await
@@ -4506,6 +4523,124 @@ mod tests {
         assert_eq!(
             rec.lock().unwrap()[0].pointer("/safetySettings/0/threshold"),
             Some(&json!("BLOCK_LOW_AND_ABOVE"))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live paid Gemini API remix eval; set QUACK_RUN_LIVE_PHASE4_EVAL=1"]
+    async fn live_phase4_gemini_image_remix_and_visual_critic_eval() {
+        if std::env::var("QUACK_RUN_LIVE_PHASE4_EVAL").as_deref() != Ok("1") {
+            return;
+        }
+        let mut gemini_key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+            .unwrap_or_default();
+        if gemini_key.trim().is_empty()
+            && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+            && let Ok(raw) = std::fs::read_to_string(home.join(".config/quack/secrets.env"))
+        {
+            for line in raw.lines() {
+                let mut s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix("export ") {
+                    s = rest.trim();
+                }
+                if let Some((k, v)) = s.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim().trim_matches('"').trim_matches('\'');
+                    if (k == "GEMINI_API_KEY" || k == "GOOGLE_API_KEY") && !v.is_empty() {
+                        gemini_key = v.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            !gemini_key.trim().is_empty(),
+            "GEMINI_API_KEY must be set in env or ~/.config/quack/secrets.env for live Phase 4 eval"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let auth_json = json!({
+            "providers": {
+                "gemini": { "credential": gemini_key, "source": "live-eval", "updated_at": 1 }
+            }
+        });
+        let auth_path = dir.path().join("ai-auth.json");
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&auth_json).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let provider = ChainedVisualProvider::from_state_dir(dir.path())
+            .expect("ChainedVisualProvider::from_state_dir failed");
+        assert!(
+            provider.provider_names().contains(&"gemini-image"),
+            "expected gemini-image in chain, got {:?}",
+            provider.provider_names()
+        );
+        let base_hint = MediaFetchHint {
+            generation_prompt: Some(
+                "Photorealistic editorial wildlife 16:10 widescreen photograph of ONE whole cute orange tabby house cat sitting naturally on a sunlit wooden porch with warm natural lighting, centered in the frame with generous continuous background, no text or watermarks."
+                    .into(),
+            ),
+            prefer_generated: true,
+            ..Default::default()
+        };
+        let base_asset = provider
+            .fetch_visual_planned("cat", None, &base_hint, &|| false)
+            .await
+            .expect("base cat generation failed");
+        let (_, _, base_jpg, _, _) =
+            crate::sounds_pipeline::validate_and_compact_visual(&base_asset.bytes)
+                .expect("base cat visual validation failed");
+
+        let remix_hint = MediaFetchHint {
+            generation_prompt: Some(
+                "Edit the provided cat photograph: put a colorful festive polka-dot birthday party hat on the cat's head. Keep the exact same orange tabby cat and porch clearly recognizable, centered in a single unbroken full-bleed widescreen 16:10 frame with warm natural lighting, family-friendly tone, and no text or watermarks."
+                    .into(),
+            ),
+            prefer_generated: true,
+            reference_image_bytes: Some(base_jpg.clone()),
+            ..Default::default()
+        };
+        let remix_asset = provider
+            .fetch_visual_planned(
+                "cat",
+                Some("put a colorful birthday party hat on the cat"),
+                &remix_hint,
+                &|| false,
+            )
+            .await
+            .expect("live Gemini image remix failed");
+        let (w, h, remix_jpg, _, _) =
+            crate::sounds_pipeline::validate_and_compact_visual(&remix_asset.bytes)
+                .expect("remix visual validation failed");
+        assert!(w >= 640 && h >= 400, "unexpected remix dims {w}x{h}");
+        assert_ne!(
+            base_jpg, remix_jpg,
+            "remixed image bytes must differ from reference image"
+        );
+
+        if let Ok(out_dir) = std::env::var("QUACK_EVAL_OUT_DIR") {
+            let out_path = Path::new(&out_dir);
+            let _ = std::fs::create_dir_all(out_path);
+            std::fs::write(out_path.join("phase4-remix-before.jpg"), &base_jpg).unwrap();
+            std::fs::write(out_path.join("phase4-remix-after.jpg"), &remix_jpg).unwrap();
+        }
+        eprintln!(
+            "LIVE_PHASE4_REMIX_OK provenance={} dims={}x{} base_bytes={} remix_bytes={}",
+            remix_asset.provenance,
+            w,
+            h,
+            base_jpg.len(),
+            remix_jpg.len()
         );
     }
 }

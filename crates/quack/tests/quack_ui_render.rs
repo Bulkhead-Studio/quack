@@ -769,6 +769,108 @@ fn render_sounds_library_portrait<S: Screen>(w: &S, root: &Path, out_dir: &Path)
     );
 }
 
+#[test]
+fn render_canvas_wpe_mode_a_landscape_and_portrait() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    // Reuse one headless fb window across Landscape (1280x800) and Portrait (800x1280).
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(1280, 800));
+    }
+    render_canvas_wpe_mode_a(
+        &prepared.screen,
+        &out_dir,
+        "16a-canvas-wpe-mode-a-landscape.png",
+        (1280, 800),
+    );
+
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    render_canvas_wpe_mode_a(
+        &prepared.screen,
+        &out_dir,
+        "16b-canvas-wpe-mode-a-portrait.png",
+        (800, 1280),
+    );
+}
+
+fn render_canvas_wpe_mode_a<S: Screen>(w: &S, out_dir: &Path, filename: &str, size: (u32, u32)) {
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(size.0, size.1);
+    let bytes = buf.make_mut_bytes();
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let idx = (y * size.0 as usize + x) * 4;
+            // Rich deep teal-to-indigo interactive stage backdrop with central gold accent disc.
+            let dx = x as f32 - size.0 as f32 * 0.5;
+            let dy = y as f32 - size.1 as f32 * 0.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r < 140.0 {
+                bytes[idx] = 245;
+                bytes[idx + 1] = 196;
+                bytes[idx + 2] = 66;
+                bytes[idx + 3] = 255;
+            } else {
+                bytes[idx] = 16;
+                bytes[idx + 1] = (40 + (y * 60) / size.1 as usize).min(255) as u8;
+                bytes[idx + 2] = (72 + (x * 80) / size.0 as usize).min(255) as u8;
+                bytes[idx + 3] = 255;
+            }
+        }
+    }
+    let stage = quack::ui::CanvasStageView {
+        active: true,
+        title: "Solar System Explorer".into(),
+        subtitle: "Tap a planet".into(),
+        tier: "creative_html".into(),
+        template_kind: String::new(),
+        prompt: String::new(),
+        story_body: String::new(),
+        feedback: String::new(),
+        hint_text: String::new(),
+        hint_shown: false,
+        has_audio: false,
+        score: 0,
+        round_index: 0,
+        total_rounds: 0,
+        completed: false,
+        pinned: true,
+        rtl: false,
+        has_wpe_frame: true,
+        wpe_frame: slint::Image::from_rgba8(buf),
+        story_illustration: slint::Image::default(),
+        options: Vec::new(),
+    };
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_character_visible(false);
+    w.set_state("home");
+    w.set_page("home");
+    w.set_canvas_stage(&stage);
+
+    let img = render_and_save_at_size(w, out_dir, filename, size);
+    let center = pixel_at(&img, (size.0 / 2) as usize, (size.1 / 2) as usize);
+    assert!(
+        center.r > 200 && center.g > 150,
+        "Mode A WPE canvas frame must render full-bleed center artwork in {filename}, got ({},{},{})",
+        center.r,
+        center.g,
+        center.b
+    );
+    assert!(
+        count_bright_pixels(&img, 18, 18, 86, 86, 150) > 20,
+        "Mode A WPE glass Back corner button arrow icon must remain legible in {filename}"
+    );
+    assert!(
+        count_bright_pixels(&img, (size.0 - 86) as usize, 18, (size.0 - 18) as usize, 86, 150) > 200,
+        "Mode A WPE active Pin corner button must remain legible in {filename}"
+    );
+}
+
 fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
     let root = repo_root();
     let out_dir = qa_output_dir(&root);
