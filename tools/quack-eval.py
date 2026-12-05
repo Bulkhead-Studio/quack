@@ -1385,10 +1385,27 @@ def _validate_c1_gates(
     return raw_gates, t_pass, t_skip, t_fail, all_skip, all_fail
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
 def _extract_validated_c1_scorecard(
     payload_text: str,
 ) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
-    scorecard = json.loads(payload_text)
+    scorecard = json.loads(
+        payload_text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+    )
     if not isinstance(scorecard, dict):
         raise ValueError("expected JSON object scorecard")
     if "gates" not in scorecard:
