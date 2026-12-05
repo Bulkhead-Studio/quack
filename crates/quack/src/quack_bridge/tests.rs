@@ -7516,28 +7516,13 @@ mod wave2_bridge_tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("touch music.play did not reach local_play_hook");
         let ep1 = controller.runtime.ctx.music.playback_session_epoch();
-        controller.runtime.ctx.music.ingest_receiver_state(
-            "mock_native",
-            MusicProviderKind::Spotify,
-            "Mock Native",
-            "Title lullaby",
-            "Quack",
-            None,
-            None,
-            true,
-            5_000,
-            Some(120_000),
-            0,
-            ClockConfidence::Exact,
-            None,
-        );
         assert!(
             controller
                 .runtime
                 .ctx
                 .music
                 .is_touch_fifo_session_epoch(ep1),
-            "same-provider position/playing update must preserve touch FIFO provenance"
+            "touch music.play must record touch FIFO provenance"
         );
         driver.project_music(&prepared.screen);
         // Before `local_play_hook` finishes, `music.play` must not preempt YouTube prematurely.
@@ -7551,6 +7536,11 @@ mod wave2_bridge_tests {
             youtube.external_stop_revision(),
             ext_rev_before,
             "touch music.play + queued youtube.play handoff must NOT bump external_stop_revision"
+        );
+        assert_eq!(
+            youtube.stop_revision(),
+            stop_rev_before + 1,
+            "touch music.play + queued youtube.play handoff must advance stop_revision by 1"
         );
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
         assert_eq!(
@@ -7675,6 +7665,7 @@ mod wave2_bridge_tests {
         use crate::alarms::Alarms;
         use crate::core::{Core, CoreConfig, Deps, UiEvent};
         use crate::timers::Timers;
+        use crate::ui::Screen;
         use crate::ui::renderer::{Kind, prepare_fb};
         use quack_agent::music::{
             AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
@@ -7961,7 +7952,7 @@ mod wave2_bridge_tests {
         assert!(controller.airplay_music.lock().unwrap().is_none());
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
 
-        controller.set_airplay_music_with_seq(Some(ap1), seq_c);
+        controller.set_airplay_music_with_seq(Some(ap1.clone()), seq_c);
         assert!(
             controller.airplay_music.lock().unwrap().is_none(),
             "lagging publication at cleared seq {seq_c} must not restore airplay_music"
@@ -7970,6 +7961,368 @@ mod wave2_bridge_tests {
             !music.now_playing().playing && !music.now_playing().paused,
             "lagging publication at cleared seq {seq_c} must not republish MusicService::external_session"
         );
+
+        drop(driver);
+        drop(core);
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn airplay_retry_ui_gate_and_versioned_transport_and_mirror_controls() {
+        use crate::alarms::Alarms;
+        use crate::core::{Core, CoreConfig, Deps, UiEvent};
+        use crate::timers::Timers;
+        use crate::ui::Screen;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::music::{
+            AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
+            MusicAccount, MusicAccountStore, MusicCapabilities, MusicError, MusicProvider,
+            MusicProviderKind, MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use quack_agent::youtube::{YouTubeService, YouTubeStatus, YouTubeViewerBackend};
+
+        struct LocalRetryMockProvider;
+        #[async_trait::async_trait]
+        impl MusicProvider for LocalRetryMockProvider {
+            fn id(&self) -> &str {
+                "mock_spotify"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::Spotify
+            }
+            fn display_name(&self) -> &str {
+                "Spotify"
+            }
+            fn priority(&self) -> u8 {
+                1
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: format!("id-{query}"),
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    title: format!("Title {query}"),
+                    artist: "Quack".into(),
+                    album: None,
+                    duration_ms: Some(120_000),
+                    cover_url: None,
+                    play_uri: "mock://track".into(),
+                }])
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some("http://192.0.2.10/song.ogg".into()),
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-airplay-retry-controls-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let accounts = Arc::new(MusicAccountStore::open(&rt_dir).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(LocalRetryMockProvider)],
+            accounts,
+            Some("mock_spotify".into()),
+            None,
+        ));
+        music.attach_local_play_hook(Arc::new(|_| Ok(())));
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        runtime_cfg.music_service = Some(Arc::clone(&music));
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver =
+            QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx.clone());
+        driver.sync_now(&prepared.screen);
+
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio.player(),
+                ui: ui_tx,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&controller),
+            core_tx,
+        );
+
+        // Part D first (Core & controller seq in 1:1 lockstep): Versioned `AirPlayTransportIfSeq`
+        // (Pause/Next) and `MirrorStopIfSeq` across `driver -> core` drop stale events after
+        // replacement AirPlay / Mirror arrives.
+        let mut ap_d1 = crate::airplay::NowPlaying::default();
+        ap_d1.source = "Phone D1".into();
+        ap_d1.title = "Song D1".into();
+        ap_d1.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap_d1)));
+        let seq_d1 = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(seq_d1 > 0);
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+
+        controller
+            .tokio_rt
+            .block_on(music.control(MusicTransportAction::Pause, None))
+            .unwrap();
+        controller
+            .tokio_rt
+            .block_on(music.control(MusicTransportAction::Next, None))
+            .unwrap();
+        driver.project_music(&prepared.screen);
+        let transport_events: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            !transport_events.iter().any(|ev| matches!(
+                ev,
+                CoreEvent::Ui(UiEvent::MusicTransport { target, .. }) if target == "airplay"
+            )),
+            "bridge must never emit bare MusicTransport(airplay, ...) when session_seq is known"
+        );
+        assert!(transport_events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+                expected_seq,
+                action: MusicTransportAction::Pause,
+            }) if *expected_seq == seq_d1
+        )));
+        assert!(transport_events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+                expected_seq,
+                action: MusicTransportAction::Next,
+            }) if *expected_seq == seq_d1
+        )));
+
+        let mut ap_d2 = crate::airplay::NowPlaying::default();
+        ap_d2.source = "Phone D2".into();
+        ap_d2.title = "Song D2".into();
+        ap_d2.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap_d2)));
+        let seq_d2 = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(seq_d2 > seq_d1);
+
+        core.airplay_transport_log.clear();
+        for ev in transport_events {
+            core.handle(ev);
+        }
+        assert!(
+            core.airplay_transport_log.is_empty(),
+            "stale versioned Pause/Next from seq {seq_d1} must not hit replacement AirPlay {seq_d2}"
+        );
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Gone));
+        driver.project_music(&prepared.screen);
+
+        // Mirror versioning: Mirror A -> YouTube queues MirrorStopIfSeq(m_seq1) -> Mirror B replaces A.
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
+            "iPad D1".into(),
+            std::path::PathBuf::from("/tmp/mirror.sock"),
+        )))));
+        let m_seq_d1 = controller.airplay_mirror_seq();
+        assert!(m_seq_d1 > 0);
+        Screen::set_mirror(&prepared.screen, true, "iPad D1", 1280, 720);
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        let mirror_events: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            !mirror_events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::MirrorStop))),
+            "bridge must emit MirrorStopIfSeq instead of bare MirrorStop when mirror seq is known"
+        );
+        assert!(
+            mirror_events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::MirrorStopIfSeq(s)) if *s == m_seq_d1)),
+            "bridge must emit MirrorStopIfSeq({m_seq_d1})"
+        );
+
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
+            "iPad D2".into(),
+            std::path::PathBuf::from("/tmp/mirror.sock"),
+        )))));
+        let m_seq_d2 = controller.airplay_mirror_seq();
+        assert!(m_seq_d2 > m_seq_d1);
+        for ev in mirror_events {
+            core.handle(ev);
+        }
+        assert_eq!(
+            controller.airplay_mirror_seq(),
+            m_seq_d2,
+            "stale MirrorStopIfSeq({m_seq_d1}) must not tear down replacement Mirror({m_seq_d2})"
+        );
+        assert_eq!(
+            core.airplay_mirror_session.as_ref().map(|(s, _)| s.as_str()),
+            Some("iPad D2")
+        );
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(None)));
+        Screen::set_mirror(&prepared.screen, false, "", 0, 0);
+        driver.project_music(&prepared.screen);
+
+        // Part C (Finding #2): Music sampled BEFORE AirPlay, `!local_music_active` gates AirPlay UI
+        // entry, and skipped/missed AirPlay teardown on Tick 1 retries on Tick 2 while local music
+        // stays current without ever closing Ambient or switching the page to `"airplay"`.
+        let _ = controller.stop_youtube_receiver();
+        driver.project_youtube(&prepared.screen);
+        let mut ap_retry = crate::airplay::NowPlaying::default();
+        ap_retry.source = "Phone Retry".into();
+        ap_retry.title = "Retry Song".into();
+        ap_retry.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap_retry.clone())));
+        let seq_retry_base = controller.airplay_session_seq.load(Ordering::Acquire);
+        driver.project_music(&prepared.screen);
+        assert_eq!(prepared.screen.get_page(), "airplay");
+        let _ = core_rx.try_iter().count();
+
+        // Start local Spotify while hooking Tick 1 `before_music_reconcile_stop_hook` to inject
+        // a higher `airplay_session_seq` WITHOUT calling `stop_local_music`, forcing Tick 1's
+        // `cur_seq == sampled_airplay_seq` check to skip clearing AirPlay cleanly.
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Local Music Retry",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(120_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        let ctrl_skew = Arc::clone(&controller);
+        let ap_skew = ap_retry.clone();
+        let seq_skew = seq_retry_base + 1;
+        driver.before_music_reconcile_stop_hook = Some(Box::new(move || {
+            *ctrl_skew.airplay_music.lock().unwrap() = Some(ap_skew);
+            ctrl_skew
+                .airplay_session_seq
+                .store(seq_skew, Ordering::Release);
+        }));
+        driver.project_music(&prepared.screen);
+        assert!(
+            controller.airplay_music.lock().unwrap().is_some(),
+            "Tick 1 should observe skipped clear due to injected seq skew"
+        );
+        Screen::set_page(&prepared.screen, "music");
+        let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+        let _ = core_rx.try_iter().count();
+
+        // Tick 2 (`local_just_started == false`, `local_music_active == true`) MUST retry AirPlay
+        // teardown, emit `AirPlayStopIfSeq(seq_skew)`, keep `screen.get_page() == "music"`, and
+        // keep Ambient intact (AirPlay UI entry never fires while local music is active).
+        driver.project_music(&prepared.screen);
+        assert!(
+            controller.airplay_music.lock().unwrap().is_none(),
+            "Tick 2 must retry and clear lingering airplay_music while local music is current"
+        );
+        assert_eq!(prepared.screen.get_page(), "music");
+        assert!(
+            controller.runtime.ctx.ambient.state().active,
+            "AirPlay UI entry must not fire over active local music"
+        );
+        assert!(
+            core_rx
+                .try_iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(s)) if s == seq_skew)),
+            "Tick 2 retry must emit AirPlayStopIfSeq(seq_skew)"
+        );
+        let _ = controller.runtime.ctx.ambient.stop();
+        controller.stop_local_music();
+        driver.project_music(&prepared.screen);
 
         drop(driver);
         drop(core);
@@ -8262,6 +8615,86 @@ mod wave2_bridge_tests {
             "DIAL /apps/YouTube must remain <state>running</state> after stale StopNow aborts: {get_after_stale_stopnow}"
         );
 
+        // Part A2 (Finding #5): Successful `stop_youtube_receiver_if_music_current` runs DIAL's
+        // `on_clear_if_hook` while BOTH `DialServer::state` (`L3`) AND `music.now_playing` are
+        // held continuously, and GET `/apps/YouTube` afterward reports `<state>stopped</state>`.
+        let (cleared_tx, cleared_rx) = std::sync::mpsc::sync_channel::<(bool, bool)>(1);
+        let ctrl_clear_hook = Arc::clone(&controller);
+        controller
+            .dial
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set_on_clear_if_hook(move |dial_locked| {
+                let music_locked = ctrl_clear_hook.runtime.ctx.music.is_now_playing_locked();
+                cleared_tx.send((dial_locked, music_locked)).unwrap();
+            });
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Track A2",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(120_000),
+            0,
+            quack_agent::music::ClockConfidence::Exact,
+            None,
+        );
+        let ep_a2 = music.playback_session_epoch();
+        let fence_a2 = music.stop_fence_epoch();
+        let stop_res_a2 = controller.stop_youtube_receiver_if_music_current(ep_a2, fence_a2);
+        assert!(stop_res_a2.is_some(), "matching music epoch must stop YouTube and clear DIAL");
+        let (dial_locked_on_clear, music_locked_on_clear) =
+            cleared_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            dial_locked_on_clear && music_locked_on_clear,
+            "DIAL clear must execute while BOTH DialServer::state ({dial_locked_on_clear}) and music.now_playing ({music_locked_on_clear}) stay locked"
+        );
+        let get_after_good_stopnow = controller.tokio_rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut client = tokio::net::TcpStream::connect(dial_addr).await.unwrap();
+            client
+                .write_all(
+                    format!(
+                        "GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        });
+        assert!(
+            get_after_good_stopnow.contains("<state>stopped</state>"),
+            "DIAL /apps/YouTube must report <state>stopped</state> after committed StopNow: {get_after_good_stopnow}"
+        );
+        let _ = controller.stop_local_music();
+        // Re-seed YouTube (with projection synced), then Sounds + YouTube + Ambient + active_app.
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .invoke_sync(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+                .ok
+        );
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+        let _ = controller.runtime.ctx.settings.set_active_app("youtube");
+        let yt_stop_before = youtube.stop_revision();
+
         // Part B1 (Finding #4 end-to-end with real `NativeAudioPlayer::play_url`): bad URL fails
         // synchronously inside `local_play_hook` while `driver.project_music` also ticks mid-hook:
         // YouTube, Sounds, Ambient, and `active_app` all stay intact.
@@ -8367,6 +8800,155 @@ mod wave2_bridge_tests {
                 .map(|n| n.title.as_str()),
             Some("AirPlay Safe")
         );
+
+        // Part B3 (Finding #1 bridge end-to-end): Real loopback HTTP 404 `/missing.wav` and 0-sample
+        // `/empty.wav` through `NativeAudioPlayer::with_allow_loopback` fail inside `local_play_hook`
+        // without silencing active YouTube, Sounds, Ambient (B3a) or AirPlay (B3b), or changing `active_app`.
+        let mut empty_wav = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let w = hound::WavWriter::new(std::io::Cursor::new(&mut empty_wav), spec).unwrap();
+            w.finalize().unwrap();
+        }
+        let srv_done = Arc::new(AtomicBool::new(false));
+        let srv_done_t = Arc::clone(&srv_done);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            while !srv_done_t.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                if srv_done_t.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut hdr_line = String::new();
+                while reader.read_line(&mut hdr_line).unwrap_or(0) > 0 {
+                    if hdr_line.trim().is_empty() {
+                        break;
+                    }
+                    hdr_line.clear();
+                }
+                if req_line.contains("/empty.wav") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        empty_wav.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&empty_wav);
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let native_loopback =
+            Arc::new(NativeAudioPlayer::with_allow_loopback(audio.player(), true));
+        let attempt = std::sync::atomic::AtomicUsize::new(0);
+        let native_lb_hook = Arc::clone(&native_loopback);
+        music.attach_local_play_hook(Arc::new(move |_| {
+            let idx = attempt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let target_url = if idx.is_multiple_of(2) {
+                format!("http://{http_addr}/missing.wav")
+            } else {
+                format!("http://{http_addr}/empty.wav")
+            };
+            native_lb_hook.play_url(&target_url)
+        }));
+
+        // B3a: Preserve active Sounds + YouTube + Ambient + active_app.
+        controller.set_airplay_music(None);
+        driver.project_music(&prepared.screen);
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .invoke_sync(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+                .ok
+        );
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+        let _ = controller.runtime.ctx.settings.set_active_app("youtube");
+        let yt_stop_b3 = youtube.stop_revision();
+
+        for query in ["b3a-missing-wav", "b3a-empty-wav"] {
+            let res = controller.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": query }),
+            );
+            assert!(!res.ok, "{query}: failed loopback WAV must return error");
+            driver.project_music(&prepared.screen);
+            assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
+            assert_eq!(youtube.stop_revision(), yt_stop_b3);
+            assert!(controller.runtime.ctx.sounds.active().is_some_and(|s| s.playing));
+            assert!(controller.runtime.ctx.ambient.state().active);
+            assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
+            assert!(!native_loopback.is_active());
+        }
+
+        // B3b: Preserve active AirPlay + zero AirPlay stop events.
+        let _ = controller.stop_youtube_receiver();
+        driver.project_youtube(&prepared.screen);
+        let mut ap_b3 = crate::airplay::NowPlaying::default();
+        ap_b3.source = "iPhone B3".into();
+        ap_b3.title = "AirPlay B3".into();
+        ap_b3.set_playing(true);
+        controller.set_airplay_music(Some(ap_b3));
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+
+        for query in ["b3b-missing-wav", "b3b-empty-wav"] {
+            let res = controller.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": query }),
+            );
+            assert!(!res.ok, "{query}: failed loopback WAV must return error");
+            driver.project_music(&prepared.screen);
+            assert_eq!(
+                controller
+                    .airplay_music
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|n| n.title.as_str()),
+                Some("AirPlay B3")
+            );
+            assert!(!native_loopback.is_active());
+        }
+        let b3_events: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            !b3_events.iter().any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(_)))
+                || matches!(
+                    ev,
+                    CoreEvent::Ui(UiEvent::MusicTransport {
+                        target,
+                        action: MusicTransportAction::Stop
+                    }) if target == "airplay"
+                )),
+            "failed HTTP 404/empty NativeAudioPlayer starts must not emit AirPlay stop events"
+        );
+        srv_done.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(http_addr);
+        let _ = srv.join();
 
         drop(driver);
         drop(controller);

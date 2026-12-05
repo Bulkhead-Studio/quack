@@ -620,19 +620,18 @@ impl Drop for NativePlaybackSlot {
 /// Supports pure-Rust WAV/Ogg-Opus/Ogg-Vorbis direct decode with 250 ms startup prebuffer plus
 /// isolated (`env_clear()`) `gst-launch-1.0` / `ffmpeg` PCM fallback for MP4/AAC/WebM streams,
 /// and instantaneous `< 1 ms` `pause()` / `stop()` on the local `Stream`.
+const DEFAULT_NATIVE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct NativeAudioPlayer {
     player: Player,
     allow_loopback: bool,
+    startup_timeout: Duration,
     active: Mutex<Option<NativePlaybackSlot>>,
 }
 
 impl NativeAudioPlayer {
     pub fn new(player: Player) -> Self {
-        Self {
-            player,
-            allow_loopback: false,
-            active: Mutex::new(None),
-        }
+        Self::with_allow_loopback(player, false)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -640,7 +639,30 @@ impl NativeAudioPlayer {
         Self {
             player,
             allow_loopback,
+            startup_timeout: DEFAULT_NATIVE_STARTUP_TIMEOUT,
             active: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_startup_timeout(
+        player: Player,
+        allow_loopback: bool,
+        startup_timeout: Duration,
+    ) -> Self {
+        Self {
+            player,
+            allow_loopback,
+            startup_timeout,
+            active: Mutex::new(None),
+        }
+    }
+
+    fn kill_child_pid(child_pid: &Mutex<Option<u32>>) {
+        if let Some(pid) = child_pid.lock().unwrap().take() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
         }
     }
 
@@ -689,12 +711,12 @@ impl NativeAudioPlayer {
 
     pub fn play_url(&self, url: &str) -> Result<(), String> {
         let _ = validate_audio_stream_url(url, self.allow_loopback)?;
-        self.stop();
 
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let stream_holder: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
         let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let url_owned = url.to_string();
         let allow_loopback = self.allow_loopback;
@@ -715,20 +737,48 @@ impl NativeAudioPlayer {
                     &paused_t,
                     &stream_t,
                     &pid_t,
+                    startup_tx,
                 );
             })
             .map_err(|e| format!("spawn native audio thread: {e}"))?;
 
-        *self.active.lock().unwrap() = Some(NativePlaybackSlot {
-            stop,
-            paused,
-            stream: stream_holder,
-            child_pid,
-            thread: Some(thread),
-        });
-        Ok(())
+        match startup_rx.recv_timeout(self.startup_timeout) {
+            Ok(Ok(())) => {
+                // Only replace active playback once the new worker has decoded and pushed initial
+                // PCM so failed/404/empty starts never silence working playback.
+                let prev = self.active.lock().unwrap().replace(NativePlaybackSlot {
+                    stop,
+                    paused,
+                    stream: stream_holder,
+                    child_pid,
+                    thread: Some(thread),
+                });
+                drop(prev);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::Release);
+                Self::kill_child_pid(&child_pid);
+                let _ = stream_holder.lock().unwrap().take();
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                Self::kill_child_pid(&child_pid);
+                let _ = stream_holder.lock().unwrap().take();
+                // Do not join on startup timeout: HTTP fetch on a stalled socket can block past
+                // `startup_timeout`; `stop` ensures the worker discards any stream without playing.
+                drop(thread);
+                Err(format!(
+                    "native audio stream startup timed out after {} ms",
+                    self.startup_timeout.as_millis()
+                ))
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn worker(
         url: &str,
         allow_loopback: bool,
@@ -737,90 +787,178 @@ impl NativeAudioPlayer {
         paused: &AtomicBool,
         stream_holder: &Mutex<Option<Stream>>,
         child_pid: &Mutex<Option<u32>>,
+        startup_tx: mpsc::SyncSender<Result<(), String>>,
     ) {
         // Prefer zero-subprocess pure-Rust decode when URL points to WAV/Ogg or downloads as one.
         let lower = url.to_ascii_lowercase();
-        let maybe_native_bytes = if lower.contains(".wav") || lower.contains(".ogg") || lower.contains(".opus") {
-            fetch_bounded_audio_bytes(url, allow_loopback).ok()
-        } else {
-            None
-        };
-
-        if let Some(bytes) = maybe_native_bytes {
+        if lower.contains(".wav") || lower.contains(".ogg") || lower.contains(".opus") {
+            let bytes = match fetch_bounded_audio_bytes(url, allow_loopback) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = startup_tx.send(Err(format!("native audio fetch failed: {e}")));
+                    stop.store(true, Ordering::Release);
+                    return;
+                }
+            };
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             let clip_res = if bytes.starts_with(b"RIFF") {
                 Clip::from_wav_bytes(&bytes)
             } else {
                 Clip::from_opus_or_ogg(&bytes)
             };
-            if let Ok(clip) = clip_res {
-                let s = player.open_stream_on_rail(NATIVE_AUDIO_MONO_48K, AudioRail::Media, None);
-                s.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
-                let mut idx = 0;
-                // Push 250 ms startup prebuffer burst immediately, then stream in 40 ms chunks.
-                let first_chunk = NATIVE_AUDIO_PREBUFFER_FRAMES.min(clip.samples.len());
-                if first_chunk > 0 {
-                    let bytes: Vec<u8> = clip.samples[..first_chunk]
+            match clip_res {
+                Ok(clip) => {
+                    if clip.samples.is_empty() {
+                        let _ = startup_tx.send(Err("native audio clip is empty".into()));
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                    let first_chunk = NATIVE_AUDIO_PREBUFFER_FRAMES.min(clip.samples.len());
+                    let s =
+                        player.open_stream_on_rail(NATIVE_AUDIO_MONO_48K, AudioRail::Media, None);
+                    s.set_gain(if paused.load(Ordering::Acquire) {
+                        0.0
+                    } else {
+                        1.0
+                    });
+                    let first_bytes: Vec<u8> = clip.samples[..first_chunk]
                         .iter()
                         .flat_map(|v| v.to_le_bytes())
                         .collect();
-                    let _ = s.push(&bytes);
-                    idx = first_chunk;
-                }
-                *stream_holder.lock().unwrap() = Some(s);
-                while idx < clip.samples.len() && !stop.load(Ordering::Acquire) {
-                    if let Some(ref stream) = *stream_holder.lock().unwrap() {
-                        stream.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
-                        if paused.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(20));
-                            continue;
+                    if s.push(&first_bytes).is_err() {
+                        drop(s);
+                        let _ =
+                            startup_tx.send(Err("native audio startup stream push failed".into()));
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                    {
+                        let mut guard = stream_holder.lock().unwrap();
+                        if stop.load(Ordering::Acquire) {
+                            drop(guard);
+                            drop(s);
+                            return;
                         }
-                        let end = (idx + 1_920).min(clip.samples.len());
-                        let pcm: Vec<u8> = clip.samples[idx..end]
-                            .iter()
-                            .flat_map(|v| v.to_le_bytes())
-                            .collect();
-                        if stream.push(&pcm).is_err() {
+                        *guard = Some(s);
+                    }
+                    let _ = startup_tx.send(Ok(()));
+                    let mut idx = first_chunk;
+                    while idx < clip.samples.len() && !stop.load(Ordering::Acquire) {
+                        if let Some(ref stream) = *stream_holder.lock().unwrap() {
+                            stream.set_gain(if paused.load(Ordering::Acquire) {
+                                0.0
+                            } else {
+                                1.0
+                            });
+                            if paused.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                                continue;
+                            }
+                            let end = (idx + 1_920).min(clip.samples.len());
+                            let pcm: Vec<u8> = clip.samples[idx..end]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect();
+                            if stream.push(&pcm).is_err() {
+                                break;
+                            }
+                            idx = end;
+                        } else {
                             break;
                         }
-                        idx = end;
-                    } else {
-                        break;
+                        thread::sleep(Duration::from_millis(25));
                     }
-                    thread::sleep(Duration::from_millis(25));
+                    if !stop.load(Ordering::Acquire)
+                        && let Some(stream) = stream_holder.lock().unwrap().take()
+                    {
+                        stream.finish();
+                    } else {
+                        let _ = stream_holder.lock().unwrap().take();
+                    }
+                    stop.store(true, Ordering::Release);
+                    return;
                 }
-                if !stop.load(Ordering::Acquire)
-                    && let Some(stream) = stream_holder.lock().unwrap().take()
-                {
-                    stream.finish();
+                Err(e) => {
+                    let _ = startup_tx.send(Err(format!("native audio decode failed: {e}")));
+                    stop.store(true, Ordering::Release);
+                    return;
                 }
-                stop.store(true, Ordering::Release);
-                return;
             }
         }
 
         // Subprocess pipe fallback for AAC/WebM/MP4 streams with sanitized env_clear().
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let mut child = Self::spawn_decoder_child(url);
         let Some(ref mut proc_child) = child else {
             log::warn!("native audio: no pure-Rust codec match or GStreamer/ffmpeg decoder for URL");
+            let _ = startup_tx.send(Err("native audio decoder unavailable for stream".into()));
             stop.store(true, Ordering::Release);
             return;
         };
-        *child_pid.lock().unwrap() = Some(proc_child.id());
+        {
+            let mut pid_guard = child_pid.lock().unwrap();
+            if stop.load(Ordering::Acquire) {
+                drop(pid_guard);
+                let _ = proc_child.kill();
+                let _ = proc_child.wait();
+                return;
+            }
+            *pid_guard = Some(proc_child.id());
+        }
         let Some(mut stdout) = proc_child.stdout.take() else {
+            *child_pid.lock().unwrap() = None;
+            let _ = proc_child.kill();
+            let _ = proc_child.wait();
+            let _ = startup_tx.send(Err("native audio decoder stdout unavailable".into()));
             stop.store(true, Ordering::Release);
             return;
         };
 
-        let s = player.open_stream_on_rail(NATIVE_AUDIO_STEREO_48K, AudioRail::Media, None);
-        s.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
-        *stream_holder.lock().unwrap() = Some(s);
+        let mut started = false;
         let mut buf = [0u8; 4096];
         while !stop.load(Ordering::Acquire) {
             match stdout.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if let Some(ref stream) = *stream_holder.lock().unwrap() {
-                        stream.set_gain(if paused.load(Ordering::Acquire) { 0.0 } else { 1.0 });
+                    if !started {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let s = player.open_stream_on_rail(
+                            NATIVE_AUDIO_STEREO_48K,
+                            AudioRail::Media,
+                            None,
+                        );
+                        s.set_gain(if paused.load(Ordering::Acquire) {
+                            0.0
+                        } else {
+                            1.0
+                        });
+                        if s.push(&buf[..n]).is_err() {
+                            drop(s);
+                            break;
+                        }
+                        {
+                            let mut guard = stream_holder.lock().unwrap();
+                            if stop.load(Ordering::Acquire) {
+                                drop(guard);
+                                drop(s);
+                                break;
+                            }
+                            *guard = Some(s);
+                        }
+                        started = true;
+                        let _ = startup_tx.send(Ok(()));
+                    } else if let Some(ref stream) = *stream_holder.lock().unwrap() {
+                        stream.set_gain(if paused.load(Ordering::Acquire) {
+                            0.0
+                        } else {
+                            1.0
+                        });
                         if stream.push(&buf[..n]).is_err() {
                             break;
                         }
@@ -831,6 +969,9 @@ impl NativeAudioPlayer {
                 Err(_) => break,
             }
         }
+        if !started {
+            let _ = startup_tx.send(Err("native audio decoder exited without producing audio".into()));
+        }
         *child_pid.lock().unwrap() = None;
         let _ = proc_child.kill();
         let _ = proc_child.wait();
@@ -838,6 +979,8 @@ impl NativeAudioPlayer {
             && let Some(stream) = stream_holder.lock().unwrap().take()
         {
             stream.finish();
+        } else {
+            let _ = stream_holder.lock().unwrap().take();
         }
         stop.store(true, Ordering::Release);
     }
@@ -1265,6 +1408,158 @@ mod tests {
         assert_eq!(player.tap_snapshot().nonzero_frames, 0, "pause must mute stream synchronously");
 
         hook(MusicTransportAction::Stop);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn native_audio_player_fails_on_http_404_and_empty_stream_without_dropping_prior_playback() {
+        use std::io::BufRead;
+
+        let mut wav_tone = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_tone), spec).unwrap();
+            for i in 0..144_000 {
+                let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 8_000.0)
+                    as i16;
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let mut wav_empty = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_empty), spec).unwrap();
+            w.finalize().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_done = Arc::new(AtomicBool::new(false));
+        let srv_done_t = Arc::clone(&srv_done);
+        let (hung_release_tx, hung_release_rx) = mpsc::sync_channel::<()>(1);
+        let srv = thread::spawn(move || {
+            while !srv_done_t.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                if srv_done_t.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut reader = io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                if req_line.contains("/track1.wav") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_tone.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&wav_tone);
+                } else if req_line.contains("/empty.wav") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_empty.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&wav_empty);
+                } else if req_line.contains("/hung.wav") {
+                    let _ = hung_release_rx.recv_timeout(Duration::from_secs(2));
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+        let native = Arc::new(NativeAudioPlayer::with_startup_timeout(
+            player.clone(),
+            true,
+            Duration::from_millis(120),
+        ));
+
+        native
+            .play_url(&format!("http://{addr}/track1.wav"))
+            .expect("valid track1.wav must start");
+        assert!(native.is_active());
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "initial native track must have pushed PCM before play_url returned Ok"
+        );
+
+        let err_404 = native
+            .play_url(&format!("http://{addr}/missing.wav"))
+            .expect_err("HTTP 404 wav must fail play_url");
+        assert!(!err_404.is_empty());
+        assert!(native.is_active(), "404 wav must preserve prior active track");
+
+        let err_empty = native
+            .play_url(&format!("http://{addr}/empty.wav"))
+            .expect_err("zero-sample wav must fail play_url");
+        assert!(!err_empty.is_empty());
+        assert!(native.is_active(), "0-sample wav must preserve prior active track");
+
+        let err_non_wav = native
+            .play_url(&format!("http://{addr}/missing_stream"))
+            .expect_err("non-wav HTTP 404 / missing decoder must fail play_url");
+        assert!(!err_non_wav.is_empty());
+        assert!(
+            native.is_active(),
+            "failed subprocess/non-wav start must preserve prior active track"
+        );
+
+        let started_wait = std::time::Instant::now();
+        let err_timeout = native
+            .play_url(&format!("http://{addr}/hung.wav"))
+            .expect_err("stalled HTTP stream must time out startup");
+        assert!(!err_timeout.is_empty());
+        assert!(
+            started_wait.elapsed() < Duration::from_millis(500),
+            "startup timeout should return promptly without waiting for stalled socket: {:?}",
+            started_wait.elapsed()
+        );
+        assert!(
+            native.is_active(),
+            "timed-out play_url must preserve prior active track"
+        );
+        let _ = hung_release_tx.send(());
+
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "prior native track must continue outputting audio after failed starts"
+        );
+
+        native.stop();
+        assert!(!native.is_active());
+        srv_done.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
         let _ = srv.join();
     }
 }

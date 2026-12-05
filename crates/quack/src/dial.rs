@@ -144,6 +144,8 @@ pub struct DialServer {
     state: Arc<Mutex<AppState>>,
     #[cfg(test)]
     before_commit_if_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_clear_if_hook: Mutex<Option<Box<dyn FnOnce(bool) + Send>>>,
 }
 
 #[derive(Default)]
@@ -245,6 +247,8 @@ impl DialServer {
                 state,
                 #[cfg(test)]
                 before_commit_if_hook: Mutex::new(None),
+                #[cfg(test)]
+                on_clear_if_hook: Mutex::new(None),
             },
             rx,
         ))
@@ -495,23 +499,41 @@ impl DialServer {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_on_clear_if_hook(&self, hook: impl FnOnce(bool) + Send + 'static) {
+        *self.on_clear_if_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_state_locked(&self) -> bool {
         self.state.try_lock().is_err()
     }
 
     /// Execute `commit()` while holding `self.state` continuously across an optional stop
-    /// commit (`Some((new_stop_rev, extra))`) and clearing DIAL state for `new_stop_rev`.
+    /// commit (`Some((new_stop_rev, extra))`) and clearing DIAL state for `new_stop_rev`
+    /// (invoked inside `commit` via `&mut dyn FnMut(u64)` so outer caller locks stay held
+    /// continuously through DIAL state clearing).
     pub fn commit_stop_and_clear_if<R>(
         &self,
-        commit: impl FnOnce() -> Option<(u64, R)>,
+        commit: impl FnOnce(&mut dyn FnMut(u64)) -> Option<(u64, R)>,
     ) -> Option<(u64, R)> {
         #[cfg(test)]
         if let Some(hook) = self.before_commit_if_hook.lock().unwrap().take() {
             hook();
         }
         let mut state = self.state.lock().unwrap();
-        let (new_stop_rev, extra) = commit()?;
-        Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, new_stop_rev);
+        let cleared = std::cell::Cell::new(false);
+        let mut clear_for_rev = |new_stop_rev: u64| {
+            cleared.set(true);
+            Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, new_stop_rev);
+            #[cfg(test)]
+            if let Some(hook) = self.on_clear_if_hook.lock().unwrap().take() {
+                hook(self.is_state_locked());
+            }
+        };
+        let (new_stop_rev, extra) = commit(&mut clear_for_rev)?;
+        if !cleared.get() {
+            clear_for_rev(new_stop_rev);
+        }
         Some((new_stop_rev, extra))
     }
 

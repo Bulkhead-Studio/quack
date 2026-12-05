@@ -83,8 +83,15 @@ pub enum UiEvent {
     },
     /// Stop active AirPlay audio only if its session sequence still matches `expected_seq`.
     AirPlayStopIfSeq(u64),
+    /// Transport for AirPlay audio only if its session sequence still matches `expected_seq`.
+    AirPlayTransportIfSeq {
+        expected_seq: u64,
+        action: quack_agent::music::MusicTransportAction,
+    },
     /// "Interrompi" on the mirroring page.
     MirrorStop,
+    /// Stop active AirPlay mirroring only if its session sequence still matches `expected_seq`.
+    MirrorStopIfSeq(u64),
     MirrorAction(u64, crate::airplay::VideoAction),
     /// The control center's do-not-disturb expiration, or None to clear it.
     DoNotDisturb(Option<u64>),
@@ -867,6 +874,10 @@ pub struct Core {
     airplay_on: bool,
     now_playing: Option<crate::airplay::NowPlaying>,
     airplay_session_seq: u64,
+    pub(crate) airplay_mirror_session: Option<(String, std::path::PathBuf)>,
+    airplay_mirror_seq: u64,
+    #[cfg(test)]
+    pub(crate) airplay_transport_log: Vec<(u64, quack_agent::music::MusicTransportAction)>,
     external_media_playing: bool,
     /// When AirPlay / Music / YouTube playback began, used to hold local `"Stop"` off while AEC3 converges.
     external_media_started_at: Option<Instant>,
@@ -1131,6 +1142,10 @@ impl Core {
             airplay_on: true,
             now_playing: None,
             airplay_session_seq: 0,
+            airplay_mirror_session: None,
+            airplay_mirror_seq: 0,
+            #[cfg(test)]
+            airplay_transport_log: Vec::new(),
             external_media_playing: false,
             external_media_started_at: None,
             dnd_until: None,
@@ -1378,6 +1393,7 @@ impl Core {
             #[cfg(feature = "qa")]
             CoreEvent::QaMirror(m) => match m {
                 Some((source, path)) => {
+                    self.set_airplay_mirror_session(Some((source.clone(), path.clone())));
                     self.ui(UiCommand::MirrorVideo(Some((source.clone(), path))));
                     self.ui(UiCommand::Mirror(Some(MirrorInfo {
                         source,
@@ -1386,6 +1402,7 @@ impl Core {
                     })));
                 }
                 None => {
+                    self.set_airplay_mirror_session(None);
                     self.ui(UiCommand::MirrorVideo(None));
                     self.ui(UiCommand::Mirror(None));
                 }
@@ -2627,11 +2644,21 @@ impl Core {
             UiEvent::ControlTile(k) => self.on_control_tile(&k),
             UiEvent::MusicTransport { target, action } => self.on_music_action(target, action),
             UiEvent::AirPlayStopIfSeq(expected_seq) => {
-                if self.airplay_session_seq == expected_seq {
+                if expected_seq != 0 && self.airplay_session_seq == expected_seq {
                     self.on_music_action(
                         "airplay".into(),
                         quack_agent::music::MusicTransportAction::Stop,
                     );
+                }
+            }
+            UiEvent::AirPlayTransportIfSeq {
+                expected_seq,
+                action,
+            } => {
+                if expected_seq != 0 && self.airplay_session_seq == expected_seq {
+                    #[cfg(test)]
+                    self.airplay_transport_log.push((expected_seq, action));
+                    self.on_music_action("airplay".into(), action);
                 }
             }
             UiEvent::MirrorAction(session, action) => {
@@ -2640,11 +2667,14 @@ impl Core {
                 }
             }
             UiEvent::MirrorStop => {
-                if let Some(m) = &self.d.music {
-                    m.drop_session();
-                } else {
-                    self.ui(UiCommand::MirrorVideo(None));
-                    self.ui(UiCommand::Mirror(None));
+                self.stop_mirror_session();
+            }
+            UiEvent::MirrorStopIfSeq(expected_seq) => {
+                if expected_seq != 0
+                    && self.airplay_mirror_session.is_some()
+                    && self.airplay_mirror_seq == expected_seq
+                {
+                    self.stop_mirror_session();
                 }
             }
             UiEvent::DoNotDisturb(until) => {
@@ -2972,6 +3002,16 @@ impl Core {
             if let Some(airplay) = airplay {
                 match action {
                     MusicTransportAction::Toggle => self.on_music_toggle(),
+                    MusicTransportAction::Pause => {
+                        if self.now_playing.as_ref().is_some_and(|n| n.playing) {
+                            self.on_music_toggle();
+                        }
+                    }
+                    MusicTransportAction::Play => {
+                        if self.now_playing.as_ref().is_some_and(|n| !n.playing) {
+                            self.on_music_toggle();
+                        }
+                    }
                     MusicTransportAction::Next => airplay.remote(Remote::Next),
                     MusicTransportAction::Previous => airplay.remote(Remote::Previous),
                     MusicTransportAction::Stop => {
@@ -3022,6 +3062,30 @@ impl Core {
             .set_airplay_music_with_seq(now_playing.clone(), self.airplay_session_seq);
         self.ui(UiCommand::Music(now_playing));
         self.sync_mic_guards();
+    }
+
+    fn set_airplay_mirror_session(&mut self, session: Option<(String, std::path::PathBuf)>) {
+        if session.is_none() && self.airplay_mirror_session.is_none() {
+            return;
+        }
+        self.airplay_mirror_session = session;
+        self.airplay_mirror_seq = self.airplay_mirror_seq.wrapping_add(1).max(1);
+        let published_seq = if self.airplay_mirror_session.is_some() {
+            self.airplay_mirror_seq
+        } else {
+            0
+        };
+        self.quack.set_airplay_mirror_seq(published_seq);
+    }
+
+    fn stop_mirror_session(&mut self) {
+        self.set_airplay_mirror_session(None);
+        if let Some(m) = &self.d.music {
+            m.drop_session();
+        } else {
+            self.ui(UiCommand::MirrorVideo(None));
+            self.ui(UiCommand::Mirror(None));
+        }
     }
 
     /// Pause/play: the sender's own (the track stops there too, the screen follows its
@@ -3093,6 +3157,7 @@ impl Core {
             }
             crate::airplay::MusicEvent::Mirror(m) => {
                 // The mirroring page is wired with the screen (ui/mirror.rs).
+                self.set_airplay_mirror_session(m.clone());
                 self.ui(UiCommand::MirrorVideo(m));
                 return;
             }
@@ -7074,6 +7139,89 @@ mod tests {
         );
         core.handle(CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(seq2)));
         assert!(core.now_playing.is_none());
+
+        // 8. Versioned AirPlayTransportIfSeq drops stale Pause/Next after replacement AirPlay arrives.
+        let mut t_ap1 = crate::airplay::NowPlaying::default();
+        t_ap1.source = "Phone T1".into();
+        t_ap1.title = "Song T1".into();
+        t_ap1.set_playing(true);
+        core.set_airplay_now_playing(Some(t_ap1));
+        let t_seq1 = core.airplay_session_seq;
+
+        let mut t_ap2 = crate::airplay::NowPlaying::default();
+        t_ap2.source = "Phone T2".into();
+        t_ap2.title = "Song T2".into();
+        t_ap2.set_playing(true);
+        core.set_airplay_now_playing(Some(t_ap2));
+        let t_seq2 = core.airplay_session_seq;
+        assert!(t_seq2 > t_seq1);
+
+        core.airplay_transport_log.clear();
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+            expected_seq: t_seq1,
+            action: quack_agent::music::MusicTransportAction::Pause,
+        }));
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+            expected_seq: t_seq1,
+            action: quack_agent::music::MusicTransportAction::Next,
+        }));
+        assert!(
+            core.airplay_transport_log.is_empty(),
+            "stale AirPlayTransportIfSeq must not dispatch to replacement session"
+        );
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+            expected_seq: t_seq2,
+            action: quack_agent::music::MusicTransportAction::Pause,
+        }));
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+            expected_seq: t_seq2,
+            action: quack_agent::music::MusicTransportAction::Next,
+        }));
+        assert_eq!(
+            core.airplay_transport_log,
+            vec![
+                (t_seq2, quack_agent::music::MusicTransportAction::Pause),
+                (t_seq2, quack_agent::music::MusicTransportAction::Next),
+            ]
+        );
+        core.set_airplay_now_playing(None);
+
+        // 9. Versioned MirrorStopIfSeq drops stale MirrorStop after replacement Mirror session arrives.
+        let _ = ui_rx.try_iter().count();
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
+            "iPad A".into(),
+            std::path::PathBuf::from("/tmp/mirror.sock"),
+        )))));
+        let m_seq1 = core.airplay_mirror_seq;
+        assert!(m_seq1 > 0);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
+            "iPad B".into(),
+            std::path::PathBuf::from("/tmp/mirror.sock"),
+        )))));
+        let m_seq2 = core.airplay_mirror_seq;
+        assert!(m_seq2 > m_seq1);
+        let _ = ui_rx.try_iter().count();
+
+        core.handle(CoreEvent::Ui(UiEvent::MirrorStopIfSeq(m_seq1)));
+        assert_eq!(
+            core.airplay_mirror_session.as_ref().map(|(s, _)| s.as_str()),
+            Some("iPad B"),
+            "stale MirrorStopIfSeq must not clear replacement mirror session"
+        );
+        assert_eq!(core.quack.airplay_mirror_seq(), m_seq2);
+        assert!(
+            !ui_rx
+                .try_iter()
+                .any(|c| matches!(c, UiCommand::MirrorVideo(None) | UiCommand::Mirror(None))),
+            "stale MirrorStopIfSeq must not emit mirror teardown UiCommands"
+        );
+
+        core.handle(CoreEvent::Ui(UiEvent::MirrorStopIfSeq(m_seq2)));
+        assert!(core.airplay_mirror_session.is_none());
+        assert_eq!(core.quack.airplay_mirror_seq(), 0);
+        let mirror_cmds: Vec<_> = ui_rx.try_iter().collect();
+        assert!(mirror_cmds.iter().any(|c| matches!(c, UiCommand::MirrorVideo(None))));
+        assert!(mirror_cmds.iter().any(|c| matches!(c, UiCommand::Mirror(None))));
     }
 
     #[cfg(feature = "qa")]

@@ -242,6 +242,7 @@ pub struct QuackApplianceController {
     airplay_music: Arc<Mutex<Option<crate::airplay::NowPlaying>>>,
     airplay_session_seq: Arc<AtomicU64>,
     airplay_cleared_seq: Arc<AtomicU64>,
+    airplay_mirror_seq: Arc<AtomicU64>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
     voice_in_conversation: AtomicBool,
@@ -672,6 +673,7 @@ impl QuackApplianceController {
             airplay_music: Arc::new(Mutex::new(None)),
             airplay_session_seq: Arc::new(AtomicU64::new(0)),
             airplay_cleared_seq: Arc::new(AtomicU64::new(0)),
+            airplay_mirror_seq: Arc::new(AtomicU64::new(0)),
             music_native_player: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
@@ -1623,6 +1625,27 @@ impl QuackApplianceController {
         }
     }
 
+    pub(crate) fn airplay_mirror_seq(&self) -> u64 {
+        self.airplay_mirror_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_airplay_mirror_seq(&self, seq: u64) {
+        if seq == 0 {
+            self.airplay_mirror_seq.store(0, Ordering::Release);
+            self.mark_ui_dirty();
+            return;
+        }
+        if seq > self.airplay_mirror_seq.load(Ordering::Acquire) {
+            self.stop_local_music();
+            self.runtime.ctx.sounds.close();
+            self.runtime.ctx.ambient.stop();
+            self.runtime.ctx.screensaver.stop();
+            let _ = self.stop_youtube_receiver();
+            self.airplay_mirror_seq.store(seq, Ordering::Release);
+        }
+        self.mark_ui_dirty();
+    }
+
     pub(crate) fn stop_youtube_receiver(&self) -> u64 {
         self.stop_youtube_receiver_with_guard(|commit_stop| Some((commit_stop(), ())))
             .map(|(rev, ())| rev)
@@ -1690,20 +1713,25 @@ impl QuackApplianceController {
         let finish_commit = |commit_stop: &mut dyn FnMut(),
                              guard: &mut dyn FnMut(&mut dyn FnMut() -> u64) -> Option<(u64, R)>|
          -> Option<(u64, R)> {
-            let mut apply_commit = || -> u64 {
-                commit_stop();
-                let new_stop_rev = youtube.stop_revision();
-                #[cfg(feature = "qa")]
-                crate::ui::webview::qa_set_youtube_active(false);
-                self.handled_youtube_stop_revision
-                    .fetch_max(new_stop_rev, Ordering::AcqRel);
-                new_stop_rev
+            let mut run_with_clear = |clear_dial: &mut dyn FnMut(u64)| -> Option<(u64, R)> {
+                let mut apply_commit = || -> u64 {
+                    commit_stop();
+                    let new_stop_rev = youtube.stop_revision();
+                    #[cfg(feature = "qa")]
+                    crate::ui::webview::qa_set_youtube_active(false);
+                    self.handled_youtube_stop_revision
+                        .fetch_max(new_stop_rev, Ordering::AcqRel);
+                    clear_dial(new_stop_rev);
+                    new_stop_rev
+                };
+                guard(&mut apply_commit)
             };
             let dial = self.dial.lock().unwrap();
             if let Some(server) = dial.as_ref() {
-                server.commit_stop_and_clear_if(|| guard(&mut apply_commit))
+                server.commit_stop_and_clear_if(run_with_clear)
             } else {
-                guard(&mut apply_commit)
+                let mut noop_clear = |_rev: u64| {};
+                run_with_clear(&mut noop_clear)
             }
         };
         let mut guard_slot = Some(commit_guarded);

@@ -3859,8 +3859,44 @@ impl MusicService {
         self.clear_pending_handoff_if_epoch_locked(expected_epoch);
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_now_playing_locked(&self) -> bool {
+    /// Roll back provisional `now_playing` playback state staged for an uncommitted `music.play`
+    /// handoff (such as a failing, cancelled, or superseded `youtube_wpe` launch) ONLY when
+    /// `pending_handoff_session_epoch` still equals `expected_epoch`. Returns `true` when
+    /// provisional `state.playing` was rolled back to stopped.
+    pub fn rollback_pending_handoff_if_epoch(&self, expected_epoch: u64) -> bool {
+        if expected_epoch == 0 {
+            return false;
+        }
+        let mut state = self.now_playing.lock().unwrap();
+        if self
+            .pending_handoff_session_epoch
+            .compare_exchange(expected_epoch, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let rolled_back = self.playback_session_epoch.load(Ordering::Acquire) == expected_epoch;
+        if rolled_back {
+            if self.native_session_epoch.load(Ordering::Acquire) == expected_epoch {
+                self.native_session_epoch.store(0, Ordering::Release);
+            }
+            if self.touch_fifo_session_epoch.load(Ordering::Acquire) == expected_epoch {
+                self.touch_fifo_session_epoch.store(0, Ordering::Release);
+            }
+            self.local_desired_state
+                .store(LOCAL_DESIRED_STOPPED, Ordering::Release);
+            self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
+            state.playing = false;
+            state.paused = false;
+            state.position_ms = 0;
+            *self.clock.lock().unwrap() = PlaybackClock::default();
+        }
+        self.state_revision.fetch_add(1, Ordering::AcqRel);
+        rolled_back
+    }
+
+    #[doc(hidden)]
+    pub fn is_now_playing_locked(&self) -> bool {
         self.now_playing.try_lock().is_err()
     }
 
@@ -4223,11 +4259,11 @@ impl MusicService {
                 }
             }
             if !dispatch.started {
-                self.clear_pending_handoff_if_epoch(my_epoch);
+                let _ = self.rollback_pending_handoff_if_epoch(my_epoch);
             } else if defer_handoff {
                 let still_owned = after_install(my_epoch, start_stop_epoch, &track, &dispatch);
                 if !still_owned {
-                    self.clear_pending_handoff_if_epoch(my_epoch);
+                    let _ = self.rollback_pending_handoff_if_epoch(my_epoch);
                     if dispatch.mode == "native_audio" {
                         let hook_guard = self.local_hook_mu.lock().unwrap();
                         if self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch {
@@ -4877,10 +4913,10 @@ impl MusicService {
             (now_active && (!was_active || owner_changed)) || (playing && !was_playing);
         if epoch_advanced {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
-            self.pending_handoff_session_epoch.store(0, Ordering::Release);
             #[cfg(test)]
             self.notify_epoch_mutation();
         }
+        self.pending_handoff_session_epoch.store(0, Ordering::Release);
         self.native_session_epoch.store(0, Ordering::Release);
         if epoch_advanced || !now_active {
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
@@ -8374,6 +8410,149 @@ mod tests {
                 .is_none(),
                 "case {case}: with_session_locked_if_current must reject stale tuple"
             );
+            if case == 2 {
+                svc.set_external_session(None);
+            }
+            svc.stop_local();
+
+            // Part 2 (Finding #5 reverse/overlap direction): Writer acquires `now_playing` first
+            // and pauses inside `on_epoch_mutation_hook` while holding `now_playing`; an
+            // overlapping `with_session_locked_if_current` caller must block until the writer
+            // releases `now_playing`, then observe `None` without ever entering its closure.
+            let (_track2, disp2, np2, ownership2) = rt
+                .block_on(svc.play_with_history_for_speaker_with_ownership(
+                    &format!("serialize overlap {case}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .unwrap();
+            assert!(disp2.started && np2.playing);
+            let (ep2, fence2) = match ownership2 {
+                MusicPlayOwnership::Owned {
+                    session_epoch,
+                    stop_fence_epoch,
+                } => (session_epoch, stop_fence_epoch),
+                other => panic!("expected Owned, got {other:?}"),
+            };
+
+            let (w_entered_tx, w_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (w_release_tx, w_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let w_entered_slot = Mutex::new(Some(w_entered_tx));
+            let w_release_slot = Mutex::new(Some(w_release_rx));
+            let w_released = Arc::new(AtomicBool::new(false));
+            {
+                let svc_hook = Arc::clone(&svc);
+                *svc.on_epoch_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                    assert!(
+                        svc_hook.is_now_playing_locked(),
+                        "overlap case {case}: writer must hold now_playing in mutation hook"
+                    );
+                    if let Some(tx) = w_entered_slot.lock().unwrap().take() {
+                        tx.send(()).unwrap();
+                    }
+                    if let Some(rx) = w_release_slot.lock().unwrap().take() {
+                        rx.recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("overlap writer release timed out");
+                    }
+                }));
+            }
+            let svc_writer2 = Arc::clone(&svc);
+            let writer_thread2 = std::thread::spawn(move || match case {
+                0 => svc_writer2.ingest_receiver_state(
+                    "spotify_connect",
+                    MusicProviderKind::Spotify,
+                    "Spotify",
+                    "Receiver Overlap",
+                    "Artist",
+                    None,
+                    None,
+                    true,
+                    0,
+                    Some(180_000),
+                    0,
+                    ClockConfidence::Exact,
+                    None,
+                ),
+                1 => {
+                    svc_writer2.stop_local();
+                }
+                2 => {
+                    svc_writer2.set_external_session(Some(ExternalPlaybackSummary {
+                        provider_id: "apple_music".into(),
+                        provider_kind: MusicProviderKind::AppleMusic,
+                        source_label: "AirPlay · Phone".into(),
+                        title: "External Overlap".into(),
+                        artist: "Artist".into(),
+                        album: None,
+                        playing: true,
+                        paused: false,
+                        position_ms: 0,
+                        duration_ms: Some(180_000),
+                    }));
+                }
+                3 => {
+                    assert!(svc_writer2.stop_local_if_epoch(ep2));
+                }
+                _ => {
+                    let case_rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let _ = case_rt
+                        .block_on(svc_writer2.control(MusicTransportAction::Stop, None))
+                        .unwrap();
+                }
+            });
+
+            w_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(
+                svc.is_now_playing_locked(),
+                "overlap case {case}: writer must hold now_playing while paused in mutation hook"
+            );
+
+            let (c_entered_tx, c_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let check_finished = Arc::new(AtomicBool::new(false));
+            let svc_check = Arc::clone(&svc);
+            let w_released_check = Arc::clone(&w_released);
+            let check_finished_t = Arc::clone(&check_finished);
+            let check_thread = std::thread::spawn(move || {
+                c_entered_tx.send(()).unwrap();
+                let res = svc_check.with_session_locked_if_current(ep2, fence2, || 99usize);
+                let after_release = w_released_check.load(Ordering::Acquire);
+                check_finished_t.store(true, Ordering::Release);
+                (res, after_release)
+            });
+
+            c_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert!(
+                svc.is_now_playing_locked(),
+                "overlap case {case}: now_playing must remain locked until writer releases"
+            );
+            assert!(
+                !check_finished.load(Ordering::Acquire),
+                "overlap case {case}: with_session_locked_if_current cannot finish while writer holds lock"
+            );
+
+            w_released.store(true, Ordering::Release);
+            w_release_tx.send(()).unwrap();
+            writer_thread2.join().unwrap();
+            let (check_res, observed_after_release) = check_thread.join().unwrap();
+            *svc.on_epoch_mutation_hook.lock().unwrap() = None;
+            assert!(
+                observed_after_release,
+                "overlap case {case}: check_thread must unblock strictly after writer releases"
+            );
+            assert_eq!(
+                check_res, None,
+                "overlap case {case}: with_session_locked_if_current must reject superseded tuple"
+            );
+            assert!(!svc.is_now_playing_locked());
             if case == 2 {
                 svc.set_external_session(None);
             }

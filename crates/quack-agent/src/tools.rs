@@ -671,7 +671,7 @@ struct ClearPendingHandoffGuard {
 
 impl Drop for ClearPendingHandoffGuard {
     fn drop(&mut self) {
-        self.music.clear_pending_handoff_if_epoch(self.epoch);
+        let _ = self.music.rollback_pending_handoff_if_epoch(self.epoch);
     }
 }
 
@@ -12922,5 +12922,337 @@ mod tests {
             }
             let _ = rt.ctx.music.stop_local();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn wpe_music_play_failure_cancellation_and_supersede_roll_back_provisional_music_state() {
+        use crate::music::{
+            AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
+            ExternalPlaybackSummary, MusicAccount, MusicAccountStore, MusicCapabilities,
+            MusicError, MusicProvider, MusicProviderKind, MusicService, MusicTrack,
+            MusicTransportAction, PlaybackDispatch,
+        };
+        use crate::youtube::{YouTubeCatalogProvider, YouTubeService, YouTubeStatus, YouTubeVideo};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // mode: 0 = lookup Err, 1 = gated Wait (cancel/abort), 2 = gated Wait (dial stop / supersede)
+        struct WpeModeCatalog {
+            mode: AtomicU8,
+            started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<tokio::sync::Semaphore>,
+        }
+        #[async_trait::async_trait]
+        impl YouTubeCatalogProvider for WpeModeCatalog {
+            async fn search(&self, _: &str, _: usize) -> Result<Vec<YouTubeVideo>, String> {
+                Ok(Vec::new())
+            }
+            async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+                if video_id == "qkSeedVid01" {
+                    return Ok(Some(YouTubeVideo {
+                        video_id: video_id.to_string(),
+                        title: "Existing Video".into(),
+                        channel: "Quack".into(),
+                        duration_secs: 60,
+                        thumb_url: "https://i.ytimg.com/vi/qkSeedVid01/hqdefault.jpg".into(),
+                    }));
+                }
+                match self.mode.load(Ordering::Acquire) {
+                    0 => Err("simulated WPE YouTube lookup failure".into()),
+                    _ => {
+                        if let Some(tx) = self.started.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let permit = self.release.acquire().await.unwrap();
+                        permit.forget();
+                        Ok(Some(YouTubeVideo {
+                            video_id: video_id.to_string(),
+                            title: "WPE Song Video".into(),
+                            channel: "YouTube Music".into(),
+                            duration_secs: 90,
+                            thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                        }))
+                    }
+                }
+            }
+        }
+
+        struct WpeMusicProvider;
+        #[async_trait::async_trait]
+        impl MusicProvider for WpeMusicProvider {
+            fn id(&self) -> &'static str {
+                "youtube_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTube
+            }
+            fn display_name(&self) -> &'static str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                1
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                q: &str,
+                _: usize,
+                _: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    track_id: "qkWpeSong01".into(),
+                    title: format!("WPE Track {q}"),
+                    artist: "Quack".into(),
+                    album: None,
+                    cover_url: None,
+                    duration_ms: Some(90_000),
+                    play_uri: "https://www.youtube.com/watch?v=qkWpeSong01".into(),
+                }])
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "youtube_wpe".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some(format!(
+                        "https://www.youtube.com/watch?v={}",
+                        track.track_id
+                    )),
+                })
+            }
+            async fn control(
+                &self,
+                _: MusicTransportAction,
+                _: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+            async fn poll_account_link(&self, _: &str) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let catalog = Arc::new(WpeModeCatalog {
+            mode: AtomicU8::new(0),
+            started: std::sync::Mutex::new(None),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let yt = Arc::new(YouTubeService::new(Arc::clone(&catalog) as Arc<dyn YouTubeCatalogProvider>, None).unwrap());
+        yt.set_viewer_ready(true);
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(WpeMusicProvider)],
+            Arc::clone(&accounts),
+            Some("youtube_music".into()),
+            None,
+        ));
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.allow_media_fixtures = true;
+        cfg.youtube_service = Some(yt);
+        cfg.music_service = Some(Arc::clone(&music));
+        let rt = Arc::new(QuackRuntime::new(cfg).unwrap());
+        rt.ctx.sounds.register_pack(crate::state::SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: std::collections::BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![crate::state::SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: std::collections::BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        let seed_active = || async {
+            assert!(
+                rt.invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "sounds.play",
+                    json!({ "subject": "bell" }),
+                )
+                .await
+                .ok
+            );
+            rt.ctx.youtube.play(Some("qkSeedVid01"), None).await.unwrap();
+            let _ = rt.ctx.ambient.start("rain", None, false, 0);
+            let _ = rt.ctx.settings.set_active_app("youtube");
+        };
+
+        // 1. Failed WPE lookup rolls back provisional `state.playing = false` and clears
+        // `pending_handoff_session_epoch`, restoring external AirPlay visibility & active media.
+        seed_active().await;
+        rt.ctx.music.set_external_session(Some(ExternalPlaybackSummary {
+            provider_id: "apple_music".into(),
+            provider_kind: MusicProviderKind::AppleMusic,
+            source_label: "AirPlay · Phone".into(),
+            title: "AirPlay Safe".into(),
+            artist: "Artist".into(),
+            album: None,
+            playing: true,
+            paused: false,
+            position_ms: 0,
+            duration_ms: Some(180_000),
+        }));
+        let fail_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "fail" }),
+            )
+            .await;
+        assert!(!fail_res.ok, "WPE lookup error must fail music.play");
+        assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+        let np_after_fail = rt.ctx.music.now_playing();
+        assert_eq!(np_after_fail.title, "AirPlay Safe");
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Playing);
+        assert!(rt.ctx.sounds.active().is_some_and(|s| s.playing));
+        assert!(rt.ctx.ambient.state().active);
+        assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+        rt.ctx.music.set_external_session(None);
+
+        // 2. Cancelled/dropped WPE future mid-lookup rolls back provisional `state.playing = false`
+        // (verified with idle background, so `now_playing().playing == false`).
+        catalog.mode.store(1, Ordering::Release);
+        let (tx_cancel, rx_cancel) = tokio::sync::oneshot::channel();
+        *catalog.started.lock().unwrap() = Some(tx_cancel);
+        let rt_cancel = Arc::clone(&rt);
+        let cancel_task = tokio::spawn(async move {
+            rt_cancel
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "cancel" }),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx_cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.ctx.music.ready_playback_session_epoch().is_none());
+        cancel_task.abort();
+        let _ = cancel_task.await;
+        assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+        let np_after_cancel = rt.ctx.music.now_playing();
+        assert!(!np_after_cancel.playing && !np_after_cancel.paused);
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Playing);
+        assert!(rt.ctx.sounds.active().is_some_and(|s| s.playing));
+        assert!(rt.ctx.ambient.state().active);
+        assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+
+        // 3. Superseded mid-WPE-lookup via external `youtube.stop()` (advancing YouTube stop_rev
+        // without touching MusicService) returns superseded and rolls back `state.playing = false`.
+        let (tx_sup, rx_sup) = tokio::sync::oneshot::channel();
+        *catalog.started.lock().unwrap() = Some(tx_sup);
+        let rt_sup = Arc::clone(&rt);
+        let sup_task = tokio::spawn(async move {
+            rt_sup
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "sup_yt_stop" }),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx_sup)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = rt.ctx.youtube.stop();
+        catalog.release.add_permits(1);
+        let sup_res = sup_task.await.unwrap();
+        assert!(sup_res.ok, "{:?}", sup_res.output);
+        assert_eq!(sup_res.output["superseded"], true);
+        assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+        let np_after_sup = rt.ctx.music.now_playing();
+        assert!(
+            !np_after_sup.playing && !np_after_sup.paused,
+            "superseded WPE lookup must roll back provisional state.playing"
+        );
+
+        // 4. Receiver takeover mid-WPE-lookup supersedes WPE and `ClearPendingHandoffGuard`
+        // rollback must NOT clobber the replacement receiver track.
+        let (tx_rx, rx_rx) = tokio::sync::oneshot::channel();
+        *catalog.started.lock().unwrap() = Some(tx_rx);
+        let rt_rx = Arc::clone(&rt);
+        let rx_task = tokio::spawn(async move {
+            rt_rx
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "sup_receiver" }),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        rt.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Receiver Takeover",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        catalog.release.add_permits(1);
+        let rx_res = rx_task.await.unwrap();
+        assert!(rx_res.ok, "{:?}", rx_res.output);
+        assert_eq!(rx_res.output["superseded"], true);
+        let np_after_rx = rt.ctx.music.now_playing();
+        assert!(np_after_rx.playing);
+        assert_eq!(np_after_rx.title, "Receiver Takeover");
     }
 }
