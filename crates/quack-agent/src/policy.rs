@@ -916,6 +916,131 @@ pub fn check_family_safe(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Strip personal/household identifiers (emails, phone numbers, URLs, IPs, household names)
+/// and enforce deterministic family-safety before sending any visual prompt to a cloud provider.
+pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result<String, String> {
+    let cleaned = sanitize_text(text, 1_500);
+    if cleaned.is_empty() {
+        return Err("visual prompt must not be empty".into());
+    }
+    if let Err(cat) = check_family_safe(&cleaned) {
+        return Err(format!("visual prompt rejected by family safety ({cat})"));
+    }
+
+    // Token-level PII scrubber: strip emails, URLs, IPs, and >=7-digit phone numbers.
+    let mut kept_tokens: Vec<String> = Vec::new();
+    for raw_tok in cleaned.split_whitespace() {
+        let lower = raw_tok.to_ascii_lowercase();
+        let trimmed = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != ':' && c != '/');
+        let is_email = trimmed.contains('@')
+            && trimmed
+                .split_once('@')
+                .is_some_and(|(l, r)| !l.is_empty() && r.contains('.'));
+        let is_url = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://")
+            || lower.starts_with("rtsp://")
+            || lower.starts_with("www.");
+        let digit_count = raw_tok.chars().filter(|c| c.is_ascii_digit()).count();
+        let is_phone = digit_count >= 7 && raw_tok.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';'));
+        let is_ip = trimmed.parse::<std::net::IpAddr>().is_ok();
+        if is_email || is_url || is_phone || is_ip {
+            continue;
+        }
+        kept_tokens.push(raw_tok.to_string());
+    }
+
+    let mut out = kept_tokens.join(" ");
+
+    // Strip known household member / room names on word boundaries (case-insensitive).
+    for raw_name in blocked_names {
+        let needle = sanitize_text(raw_name, 64);
+        let needle_tokens: Vec<String> = needle
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| t.chars().count() >= 2)
+            .collect();
+        if needle_tokens.is_empty() {
+            continue;
+        }
+        let words: Vec<&str> = out.split_whitespace().collect();
+        let norm_words: Vec<String> = words
+            .iter()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .collect();
+        let mut filtered: Vec<&str> = Vec::with_capacity(words.len());
+        let mut i = 0;
+        while i < words.len() {
+            if i + needle_tokens.len() <= norm_words.len()
+                && norm_words[i..i + needle_tokens.len()] == needle_tokens[..]
+            {
+                i += needle_tokens.len();
+            } else {
+                filtered.push(words[i]);
+                i += 1;
+            }
+        }
+        out = filtered.join(" ");
+    }
+
+    let final_out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if final_out.is_empty() {
+        return Err("visual prompt empty after privacy scrub".into());
+    }
+    if let Err(cat) = check_family_safe(&final_out) {
+        return Err(format!("visual prompt rejected by family safety ({cat})"));
+    }
+    Ok(final_out)
+}
+
+/// Hard structural provenance lock for live image remixing (`sounds.remix`):
+/// guarantees only non-personal Sound Pack artwork inside canonical `packs_dir` may ever be
+/// passed as a reference image to cloud image-editing endpoints (zero camera/family photos).
+pub fn validate_remix_reference_path(
+    packs_dir: &std::path::Path,
+    visual_path: &std::path::Path,
+    provenance: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(prov) = provenance {
+        let low = prov.trim().to_ascii_lowercase();
+        for forbidden in [
+            "camera",
+            "user-photo",
+            "user_photo",
+            "userphoto",
+            "personal",
+            "family-photo",
+            "family_photo",
+            "photo-frame",
+            "photo_frame",
+            "screensaver",
+            "icloud",
+            "photos-cache",
+            "upload",
+        ] {
+            if low.contains(forbidden) {
+                return Err(format!(
+                    "remix reference blocked by privacy provenance lock ({forbidden})"
+                ));
+            }
+        }
+    }
+    let canonical_root = std::fs::canonicalize(packs_dir)
+        .map_err(|e| format!("remix reference root invalid: {e}"))?;
+    let canonical_target = std::fs::canonicalize(visual_path)
+        .map_err(|e| format!("remix reference file missing: {e}"))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err("remix reference escapes packs directory (personal photo/camera blocked)".into());
+    }
+    if !canonical_target.is_file() {
+        return Err("remix reference must be a regular image file".into());
+    }
+    Ok(canonical_target)
+}
+
 fn check_family_safe_value(v: &Value) -> Result<(), &'static str> {
     match v {
         Value::String(s) => check_family_safe(s),
@@ -1390,5 +1515,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(unsafe_err.category, ErrorCategory::Forbidden);
         assert_eq!(unsafe_err.code, "quack.policy.family_safe_blocked");
+    }
+
+    #[test]
+    fn sanitize_for_cloud_visual_strips_pii_bidi_and_blocks_nsfw() {
+        let cleaned = sanitize_for_cloud_visual(
+            "Red tractor for Noa at alice@ha.example https://ha.example/photo +1-555-234-5678 192.0.2.42",
+            &["Noa".into()],
+        )
+        .unwrap();
+        assert!(!cleaned.contains("Noa"), "{cleaned}");
+        assert!(!cleaned.contains("alice@ha.example"), "{cleaned}");
+        assert!(!cleaned.contains("https://ha.example"), "{cleaned}");
+        assert!(!cleaned.contains("555-234-5678"), "{cleaned}");
+        assert!(!cleaned.contains("192.0.2.42"), "{cleaned}");
+        assert!(cleaned.contains("Red tractor"), "{cleaned}");
+
+        // BiDi-smuggled NSFW must still be blocked.
+        let smuggled = "po\u{200B}rn \u{202E}scene";
+        assert!(sanitize_for_cloud_visual(smuggled, &[]).is_err());
+    }
+
+    #[test]
+    fn validate_remix_reference_path_enforces_pack_dir_and_non_personal_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("sounds");
+        let personal = dir.path().join("photos");
+        std::fs::create_dir_all(packs.join("cat")).unwrap();
+        std::fs::create_dir_all(&personal).unwrap();
+        let ok_img = packs.join("cat/img_01.jpg");
+        let personal_img = personal.join("family.jpg");
+        std::fs::write(&ok_img, b"fakejpg").unwrap();
+        std::fs::write(&personal_img, b"personaljpg").unwrap();
+
+        // Legitimate stock/generated sound pack passes.
+        assert!(validate_remix_reference_path(&packs, &ok_img, Some("gemini-image:v2")).is_ok());
+        assert!(validate_remix_reference_path(&packs, &ok_img, None).is_ok());
+
+        // Negative control 1: personal Photo Frame / outside packs_dir rejected.
+        assert!(validate_remix_reference_path(&packs, &personal_img, Some("gemini-image:v2")).is_err());
+        // Negative control 2: path traversal escaping packs_dir rejected.
+        let escape = packs.join("cat/../../photos/family.jpg");
+        assert!(validate_remix_reference_path(&packs, &escape, Some("gemini-image:v2")).is_err());
+        // Negative control 3: camera / personal provenance rejected even inside packs_dir!
+        for bad_prov in ["camera:front", "user-photo:album", "screensaver:icloud", "personal:home", "upload:web"] {
+            assert!(
+                validate_remix_reference_path(&packs, &ok_img, Some(bad_prov)).is_err(),
+                "expected rejection for provenance {bad_prov}"
+            );
+        }
     }
 }

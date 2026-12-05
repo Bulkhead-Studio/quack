@@ -54,6 +54,37 @@ pub const MIN_ASPECT_RATIO: f64 = 1.45;
 pub const MAX_ASPECT_RATIO: f64 = 1.85;
 pub const THUMB_WIDTH: u32 = 320;
 pub const THUMB_HEIGHT: u32 = 200;
+/// Hard Nest-Hub-grade SFX ceiling (4.8 s tolerance for 4.5 s mastered target + framing).
+pub const MAX_SFX_DURATION_MS: u64 = 4_800;
+/// Valid top-level UI/browse categories (7 clean buckets; kept intentionally small).
+pub const VALID_PACK_CATEGORIES: &[&str] = &[
+    "animals",
+    "vehicles",
+    "instruments",
+    "nature",
+    "everyday",
+    "fantasy",
+    "scenes",
+];
+
+/// Normalize any legacy/freeform category string into one of the 7 clean UI categories.
+pub fn normalize_pack_category(raw: &str) -> Option<&'static str> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "animals" | "animal" | "pets" | "pet" | "farm" | "safari" | "birds" | "bird"
+        | "ocean" | "forest" | "reptiles_insects" | "dinosaurs" | "dinosaur" | "wildlife" => {
+            Some("animals")
+        }
+        "vehicles" | "vehicle" | "transport" | "transportation" | "emergency" => Some("vehicles"),
+        "instruments" | "instrument" | "music" | "musical" => Some("instruments"),
+        "nature" | "weather" | "ambient" | "environment" => Some("nature"),
+        "everyday" | "household" | "home" | "tools" | "kitchen" | "people" | "fun"
+        | "people_fun" => Some("everyday"),
+        "fantasy" | "mythical" | "scifi" | "sci-fi" | "magic" | "creatures" => Some("fantasy"),
+        "scenes" | "scene" | "world_scenes" | "soundscapes" | "story" => Some("scenes"),
+        _ => None,
+    }
+}
 
 /// Configurable storage budget (defaults to 128 MiB = 16 MiB staging + 112 MiB installed).
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +129,12 @@ pub struct SoundAuthorPlan {
     #[serde(default)]
     pub is_fictional: bool,
     #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub duration_secs: Option<f32>,
+    #[serde(default)]
     pub visual_query: String,
     #[serde(default)]
     pub visual_prompt: String,
@@ -121,6 +158,12 @@ pub struct MediaFetchHint {
     pub search_query: Option<String>,
     pub generation_prompt: Option<String>,
     pub prefer_generated: bool,
+    /// Optional non-personal reference image bytes for live conversational image remixing.
+    pub reference_image_bytes: Option<Vec<u8>>,
+    /// Target Nest-grade SFX duration in seconds (`1.5..=4.5`).
+    pub target_duration_secs: Option<f32>,
+    /// Household names / room labels stripped before cloud prompt egress.
+    pub blocked_pii_names: Vec<String>,
 }
 
 /// Pluggable async visual provider (licensed photos or cloud image generation).
@@ -670,12 +713,15 @@ impl SoundsPipeline {
              Return strictly valid JSON with:\n\
              - canonical_id: concise lowercase English ASCII snake_case id (e.g. 'tuba', 'capybara', 'dragon')\n\
              - is_fictional: true if mythical/sci-fi/fictional/impossible scene, false if real-world animal/instrument/vehicle/nature\n\
+             - category: one of ['animals', 'vehicles', 'instruments', 'nature', 'everyday', 'fantasy', 'scenes']\n\
+             - tags: 2-5 concise lowercase English semantic search tags (include broad parent noun like 'truck', 'cat', 'dog', 'guitar', 'farm', 'emergency' when applicable so the voice model can discover siblings via FTS5)\n\
+             - duration_secs: ideal Google-Nest-style sound bite length in seconds between 1.8 and 4.2 (e.g. 2.2 for bark/meow/hammer, 3.5 for tractor/truck/train, 4.0 for guitar/piano riff)\n\
              - visual_query: ALWAYS IN ENGLISH, clean 3-5 word Wikimedia/photo search query of ONE whole intact standalone subject (NO people/players/disassembled parts/diagrams/engravings/logos/drawings/white background)\n\
-             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (even for mythical subjects, realistic cinematic wildlife photography — NEVER cartoon, illustration, sketch, black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
+             - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (for clearly mythical/fantasy subjects like dragons, unicorns, aliens, or whimsical scenes, use rich cinematic fantasy illustration — NEVER black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
              - audio_query: ALWAYS IN ENGLISH, clean 2-4 word authentic field-recording search query (no speech, no human voice imitation, no music unless musical instrument)\n\
              - audio_prompt: ALWAYS IN ENGLISH, concise realistic close-up foreground sound-effect generation prompt describing the concrete unmistakable physical acoustic sound (for subtle animals, specify exact non-human chirps, clicks, whistles, purrs, or calls — never human speech, human voice, or throat imitation) with minimal background noise\n\
              - portrait_mode: 'cover' when the subject fits cleanly in the center of the frame for both landscape and portrait (default for generated centered shots and animals/upright instruments), or 'matte' only for ultra-wide side-profile scenes (full side-view airplane, train, grand piano, whale)\n\
-             - variant_label: short 1-3 word English breed, species, or specific subtype ONLY when more specific than the general subject (e.g. 'Golden Retriever', 'Barn Owl', 'Grand Piano', 'Highland Bagpipes'), or empty string '' if generic\n\
+             - variant_label: short 1-3 word English breed, species, or specific subtype ONLY when more specific than the general subject (e.g. 'Golden Retriever', 'Bengal Cat', 'Barn Owl', 'Grand Piano', 'Electric Guitar'), or empty string '' if generic\n\
              - titles: localized display titles for {langs_csv}\n\
              - aliases: exact-subject spoken aliases for {langs_csv} (never generic cross-species terms)"
         );
@@ -693,6 +739,12 @@ impl SoundsPipeline {
             "properties": {
                 "canonical_id": { "type": "STRING" },
                 "is_fictional": { "type": "BOOLEAN" },
+                "category": {
+                    "type": "STRING",
+                    "enum": ["animals", "vehicles", "instruments", "nature", "everyday", "fantasy", "scenes"]
+                },
+                "tags": { "type": "ARRAY", "items": { "type": "STRING" } },
+                "duration_secs": { "type": "NUMBER" },
                 "visual_query": { "type": "STRING" },
                 "visual_prompt": { "type": "STRING" },
                 "audio_query": { "type": "STRING" },
@@ -711,6 +763,8 @@ impl SoundsPipeline {
             "required": [
                 "canonical_id",
                 "is_fictional",
+                "category",
+                "tags",
                 "visual_query",
                 "visual_prompt",
                 "audio_query",
@@ -1391,30 +1445,49 @@ impl SoundsPipeline {
             return Err("cancelled".into());
         }
 
-        // For live on-demand System 2 creation, prefer photorealistic dual-orientation generated
-        // visuals (gemini-image) and click-free 4s generated SFX (fal-ai-sfx / elevenlabs) when
-        // credentials are configured, avoiding unverified stock mismatches (wrong places, diagrams,
-        // or clicking/overlong clips) while keeping Wikimedia/iNaturalist/Openverse as keyless fallback.
+        // For live on-demand creation, ALWAYS prefer photorealistic dual-orientation generated
+        // visuals (gemini-image) and click-free Nest-grade generated SFX (fal-ai-sfx / elevenlabs)
+        // when credentials are configured — even if System 2 planning timed out or was skipped!
+        let target_duration_secs = plan
+            .as_ref()
+            .and_then(|p| p.duration_secs)
+            .map(|d| d.clamp(1.5, 4.5));
         let visual_hint = plan
             .as_ref()
             .map(|p| MediaFetchHint {
-                search_query: (!p.visual_query.trim().is_empty()).then(|| p.visual_query.trim().to_string()),
+                search_query: (!p.visual_query.trim().is_empty())
+                    .then(|| p.visual_query.trim().to_string()),
                 generation_prompt: (!p.visual_prompt.trim().is_empty())
                     .then(|| p.visual_prompt.trim().to_string()),
                 prefer_generated: true,
+                reference_image_bytes: None,
+                target_duration_secs: None,
+                blocked_pii_names: Vec::new(),
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| MediaFetchHint {
+                prefer_generated: true,
+                ..Default::default()
+            });
         let audio_hint = plan
             .as_ref()
             .map(|p| MediaFetchHint {
-                search_query: (!p.audio_query.trim().is_empty()).then(|| p.audio_query.trim().to_string()),
+                search_query: (!p.audio_query.trim().is_empty())
+                    .then(|| p.audio_query.trim().to_string()),
                 generation_prompt: (!p.audio_prompt.trim().is_empty())
                     .then(|| p.audio_prompt.trim().to_string()),
                 prefer_generated: true,
+                reference_image_bytes: None,
+                target_duration_secs,
+                blocked_pii_names: Vec::new(),
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| MediaFetchHint {
+                prefer_generated: true,
+                target_duration_secs: Some(3.2),
+                ..Default::default()
+            });
 
-        // 1. Fetch/generate visual + audio in parallel.
+        // 1. Fetch/generate visual + audio independently in parallel so both errors are surfaced
+        //    clearly and neither cancels the other prematurely on recoverable failures.
         self.job_registry.update_stage(
             job_id,
             JobStatus::Running,
@@ -1422,12 +1495,20 @@ impl SoundsPipeline {
             0.35,
         );
         let cancelled = || self.is_cancelled(job_id);
-        let (visual, audio) = tokio::try_join!(
+        let (visual_res, audio_res) = tokio::join!(
             self.visual_provider
                 .fetch_visual_planned(subject, qualifier, &visual_hint, &cancelled),
             self.audio_provider
                 .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled),
-        )?;
+        );
+        let (visual, audio) = match (visual_res, audio_res) {
+            (Ok(v), Ok(a)) => (v, a),
+            (Err(ve), Err(ae)) => {
+                return Err(format!("visual failed ({ve}); audio failed ({ae})"));
+            }
+            (Err(ve), Ok(_)) => return Err(ve),
+            (Ok(_), Err(ae)) => return Err(ae),
+        };
 
         if self.is_cancelled(job_id) {
             return Err("cancelled".into());
@@ -1674,6 +1755,49 @@ impl SoundsPipeline {
             provenance: Some(audio.provenance.clone()),
         });
 
+        let resolved_category = plan
+            .as_ref()
+            .and_then(|p| normalize_pack_category(&p.category))
+            .map(String::from)
+            .or_else(|| {
+                plan.as_ref()
+                    .and_then(|p| p.is_fictional.then(|| "fantasy".to_string()))
+            })
+            .or_else(|| {
+                if metadata.add_take && existing_dest.is_dir() {
+                    std::fs::read_to_string(existing_dest.join("pack.toml"))
+                        .ok()
+                        .and_then(|raw| toml::from_str::<SoundPackTomlManifest>(&raw).ok())
+                        .and_then(|prev| prev.category)
+                        .and_then(|c| normalize_pack_category(&c).map(String::from))
+                } else {
+                    None
+                }
+            });
+        let mut pack_tags: Vec<String> = Vec::new();
+        if let Some(ref p) = plan {
+            for t in &p.tags {
+                let clean = t.trim().to_ascii_lowercase();
+                if !clean.is_empty() && !pack_tags.contains(&clean) {
+                    pack_tags.push(clean);
+                }
+            }
+        }
+        if let Some(q) = qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+            let ql = q.to_ascii_lowercase();
+            if !pack_tags.contains(&ql) {
+                pack_tags.push(ql);
+            }
+        }
+        let origin_tag = if visual.generated || audio.generated {
+            "generated"
+        } else {
+            "curated"
+        };
+        if !pack_tags.iter().any(|t| t == origin_tag) {
+            pack_tags.push(origin_tag.to_string());
+        }
+
         let toml_manifest = SoundPackTomlManifest {
             schema_version: 2,
             id: pack_id.clone(),
@@ -1685,23 +1809,9 @@ impl SoundsPipeline {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
-            category: None,
-            thumb: None,
-            tags: match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(q) => vec![
-                    q.to_string(),
-                    if visual.generated || audio.generated {
-                        "generated".into()
-                    } else {
-                        "curated".into()
-                    },
-                ],
-                None => vec![if visual.generated || audio.generated {
-                    "generated".into()
-                } else {
-                    "curated".into()
-                }],
-            },
+            category: resolved_category.clone(),
+            thumb: Some(thumb_file.clone()),
+            tags: pack_tags.clone(),
             generated: visual.generated || audio.generated,
             pinned,
             images: toml_images,
@@ -1827,10 +1937,13 @@ impl SoundsPipeline {
             .map(|v| v.join(", "))
             .filter(|s| !s.is_empty())
             .unwrap_or(default_ru);
-        let tags = match &manifest.qualifier {
-            Some(q) => format!("{q} {}", if manifest.generated { "generated" } else { "curated" }),
-            None => if manifest.generated { "generated" } else { "curated" }.to_string(),
-        };
+        let mut tag_parts = pack_tags.clone();
+        if let Some(ref cat) = resolved_category
+            && !tag_parts.iter().any(|t| t == cat)
+        {
+            tag_parts.push(cat.clone());
+        }
+        let tags = tag_parts.join(", ");
         self.pack_index.upsert(&PackRecord {
             canonical_id: manifest.id.clone(),
             subject: manifest.subject.clone(),
@@ -1988,6 +2101,65 @@ impl SoundsPipeline {
                 && let Ok(m) = serde_json::from_str::<PackManifest>(&raw)
             {
                 out.push((m, p));
+                continue;
+            }
+            // Account for generated packs written with `pack.toml` only (stock packs with
+            // `generated = false` are synced separately and excluded from the 112 MiB cache cap).
+            let toml_path = p.join("pack.toml");
+            if let Ok(raw) = std::fs::read_to_string(&toml_path)
+                && let Ok(tm) = toml::from_str::<SoundPackTomlManifest>(&raw)
+                && tm.generated
+            {
+                let total_bytes = dir_size_bytes(&p);
+                let first_img = tm.images.first();
+                let first_take = tm.takes.first();
+                let last_used_unix = std::fs::metadata(&toml_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                out.push((
+                    PackManifest {
+                        schema_version: 2,
+                        id: if tm.id.trim().is_empty() {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string()
+                        } else {
+                            tm.id
+                        },
+                        subject: tm.subject,
+                        title: tm.title,
+                        qualifier: tm.qualifier,
+                        generated: true,
+                        pinned: tm.pinned,
+                        visual_file: first_img.map(|i| i.path.clone()).unwrap_or_default(),
+                        thumb_file: tm.thumb,
+                        audio_file: first_take.map(|t| t.path.clone()).unwrap_or_default(),
+                        visual_format: "jpg".into(),
+                        audio_format: "wav".into(),
+                        visual_sha256: String::new(),
+                        thumb_sha256: None,
+                        thumb_bytes: 0,
+                        audio_sha256: String::new(),
+                        width: MIN_VISUAL_WIDTH,
+                        height: MIN_VISUAL_HEIGHT,
+                        sample_rate: 24_000,
+                        channels: 1,
+                        duration_ms: first_take.map(|t| t.duration_ms).unwrap_or(0),
+                        provenance_visual: first_img
+                            .and_then(|i| i.provenance.clone())
+                            .unwrap_or_default(),
+                        provenance_audio: first_take
+                            .and_then(|t| t.provenance.clone())
+                            .unwrap_or_default(),
+                        total_bytes,
+                        last_used_unix,
+                    },
+                    p,
+                ));
             }
         }
         out
@@ -2214,12 +2386,33 @@ pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<AudioInfo, String> {
         return Err("truncated Ogg page segment table".into());
     }
     let payload = &bytes[payload_start..];
+    // Scan the last valid OggS page granule position for accurate duration when multi-page.
+    let last_granule = bytes
+        .windows(4)
+        .enumerate()
+        .rev()
+        .find_map(|(pos, w)| {
+            if w == b"OggS" && pos + 14 <= bytes.len() && bytes[pos + 4] == 0 {
+                let g = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+                (g > 0).then_some(g as u64)
+            } else {
+                None
+            }
+        });
     if payload.len() >= 19 && &payload[0..8] == b"OpusHead" {
         let channels = payload[9].max(1) as u16;
+        let pre_skip = u16::from_le_bytes(payload[10..12].try_into().unwrap()) as u64;
         let sample_rate = u32::from_le_bytes(payload[12..16].try_into().unwrap());
         let rate = if sample_rate >= 8000 { sample_rate } else { 48_000 };
-        // Conservative duration estimate from compressed byte size when granule isn't decoded.
-        let est_ms = ((bytes.len() as u64 * 8) / 24).max(100);
+        let est_ms = last_granule
+            .map(|g| (g.saturating_sub(pre_skip) * 1000) / 48_000)
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| ((bytes.len() as u64 * 8) / 24).max(100));
+        if est_ms > MAX_SFX_DURATION_MS {
+            return Err(format!(
+                "Ogg/Opus duration {est_ms} ms exceeds Nest-grade SFX ceiling ({MAX_SFX_DURATION_MS} ms)"
+            ));
+        }
         return Ok(AudioInfo {
             format: "opus".into(),
             extension: "ogg".into(),
@@ -2228,12 +2421,21 @@ pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<AudioInfo, String> {
             duration_ms: est_ms,
         });
     }
+    let est_ms = last_granule
+        .map(|g| (g * 1000) / 48_000)
+        .filter(|&ms| ms > 0)
+        .unwrap_or_else(|| ((bytes.len() as u64 * 8) / 24).max(100));
+    if est_ms > MAX_SFX_DURATION_MS {
+        return Err(format!(
+            "Ogg duration {est_ms} ms exceeds Nest-grade SFX ceiling ({MAX_SFX_DURATION_MS} ms)"
+        ));
+    }
     Ok(AudioInfo {
         format: "ogg".into(),
         extension: "ogg".into(),
         sample_rate: 48_000,
         channels: 1,
-        duration_ms: ((bytes.len() as u64 * 8) / 24).max(100),
+        duration_ms: est_ms,
     })
 }
 
@@ -2299,6 +2501,11 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
     let duration_ms = (data_bytes as u64 * 1000) / bytes_per_sec.max(1);
     if duration_ms == 0 {
         return Err("WAV duration must be > 0 ms".into());
+    }
+    if duration_ms > MAX_SFX_DURATION_MS {
+        return Err(format!(
+            "WAV duration {duration_ms} ms exceeds Nest-grade SFX ceiling ({MAX_SFX_DURATION_MS} ms)"
+        ));
     }
     Ok(WavInfo {
         sample_rate,
@@ -3042,12 +3249,84 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "hits live Gemini + Wikimedia/Openverse/Fal cloud APIs when GEMINI_API_KEY is set"]
+    #[ignore = "hits live Gemini + Wikimedia/Openverse/Fal cloud APIs when credentials are configured"]
     async fn live_system2_sound_author_creates_real_packs_when_env_configured() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let gemini_key = std::env::var("GEMINI_API_KEY")
-            .expect("GEMINI_API_KEY must be set for live System 2 eval");
-        assert!(!gemini_key.trim().is_empty());
+        let mut secrets: BTreeMap<String, String> = BTreeMap::new();
+        for env_key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "FAL_KEY",
+            "ELEVENLABS_API_KEY",
+            "FREESOUND_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            if let Ok(v) = std::env::var(env_key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    secrets.insert(env_key.into(), t.into());
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && let Ok(raw) = std::fs::read_to_string(PathBuf::from(home).join(".config/quack/secrets.env"))
+        {
+            for line in raw.lines() {
+                let mut s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix("export ") {
+                    s = rest.trim();
+                }
+                if let Some((k, v)) = s.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !val.is_empty() && !secrets.contains_key(key) {
+                        secrets.insert(key.into(), val.into());
+                    }
+                }
+            }
+        }
+        let gemini_key = secrets
+            .get("GEMINI_API_KEY")
+            .or_else(|| secrets.get("GOOGLE_API_KEY"))
+            .cloned()
+            .expect("GEMINI_API_KEY must be set in env or ~/.config/quack/secrets.env for live eval");
+
+        let auth_dir = tempdir().unwrap();
+        let mut providers_map = serde_json::Map::new();
+        let mut add_cred = |provider: &str, key: &str| {
+            providers_map.insert(
+                provider.into(),
+                serde_json::json!({ "credential": key, "source": "live-eval", "updated_at": 1 }),
+            );
+        };
+        add_cred("gemini", &gemini_key);
+        if let Some(k) = secrets.get("FAL_KEY") {
+            add_cred("fal", k);
+        }
+        if let Some(k) = secrets.get("ELEVENLABS_API_KEY") {
+            add_cred("elevenlabs", k);
+        }
+        if let Some(k) = secrets.get("FREESOUND_API_KEY") {
+            add_cred("freesound", k);
+        }
+        if let Some(k) = secrets.get("OPENAI_API_KEY") {
+            add_cred("openai", k);
+        }
+        let auth_path = auth_dir.path().join("ai-auth.json");
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&serde_json::json!({ "providers": providers_map })).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
         let model = std::env::var("QUACK_SYSTEM2_GEMINI_MODEL")
             .unwrap_or_else(|_| "gemini-3.5-flash-lite".into());
         let out_dir = PathBuf::from(
@@ -3055,7 +3334,7 @@ mod tests {
                 .unwrap_or_else(|_| "/tmp/quack-sounds-audit/live-s2-packs".into()),
         );
         if out_dir.exists() {
-            std::fs::remove_dir_all(&out_dir).unwrap();
+            let _ = std::fs::remove_dir_all(&out_dir);
         }
         std::fs::create_dir_all(&out_dir).unwrap();
 
@@ -3076,9 +3355,13 @@ mod tests {
                 allow_loopback: false,
             }],
         };
-        let system2 = Arc::new(System2Router::from_config(&cfg).unwrap());
-        let visual = Arc::new(crate::cloud_media::ChainedVisualProvider::from_env().unwrap());
-        let audio = Arc::new(crate::cloud_media::ChainedAudioProvider::from_env().unwrap());
+        let system2 = Arc::new(
+            System2Router::from_config_with_state_dir(&cfg, Some(auth_dir.path())).unwrap(),
+        );
+        let visual =
+            Arc::new(crate::cloud_media::ChainedVisualProvider::from_state_dir(auth_dir.path()).unwrap());
+        let audio =
+            Arc::new(crate::cloud_media::ChainedAudioProvider::from_state_dir(auth_dir.path()).unwrap());
         let catalog = Arc::new(SoundsCatalog::empty());
         let index = Arc::new(PackIndex::open_in_memory().unwrap());
         let sessions = Arc::new(SessionManager::default());
@@ -3130,12 +3413,52 @@ mod tests {
             let entry = catalog.get_pack(&pack_id).unwrap();
             let exact_hit = index.resolve_for_play(subj, None).unwrap().is_some();
             assert!(exact_hit, "exact lookup missed for newly created '{subj}' ({pack_id})");
+            // Hard DSP & visual invariants on real generated files.
+            let audio_bytes = std::fs::read(&entry.takes[0].path).expect("read audio take");
+            let audio_info = validate_audio_bytes(&audio_bytes).expect("valid audio bytes");
+            assert!(
+                audio_info.duration_ms <= MAX_SFX_DURATION_MS,
+                "live pack '{pack_id}' exceeded Nest 4.8s cap: {} ms",
+                audio_info.duration_ms
+            );
+            let first_2ms_peak = if audio_bytes.len() >= 44 && &audio_bytes[0..4] == b"RIFF" {
+                let first_2ms_frames = (audio_info.sample_rate as usize * 2) / 1000;
+                audio_bytes[44..]
+                    .chunks_exact(2)
+                    .take(first_2ms_frames)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            assert!(
+                first_2ms_peak < 300,
+                "live pack '{pack_id}' start click >= 300: {first_2ms_peak}"
+            );
+            let vis_bytes = std::fs::read(&entry.images[0].path).expect("read visual");
+            let (vis_w, vis_h) = validate_visual_bytes(&vis_bytes).expect("valid visual bytes");
+            assert_eq!((vis_w, vis_h), (MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT));
+            let toml_raw = std::fs::read_to_string(
+                Path::new(&entry.images[0].path).parent().unwrap().join("pack.toml"),
+            )
+            .expect("read pack.toml");
+            let toml_parsed: crate::state::SoundPackTomlManifest =
+                toml::from_str(&toml_raw).expect("parse pack.toml");
+            let pack_cat = toml_parsed.category.clone().unwrap_or_default();
+            assert!(
+                VALID_PACK_CATEGORIES.contains(&pack_cat.as_str()),
+                "invalid category '{pack_cat}' for '{pack_id}'"
+            );
             let summary = serde_json::json!({
                 "request_subject": subj,
                 "lang": lang,
                 "pack_id": pack_id,
+                "category": pack_cat,
+                "tags": toml_parsed.tags,
                 "elapsed_ms": elapsed_ms,
                 "titles": entry.titles,
+                "visual_dims": [vis_w, vis_h],
                 "portrait_mode": entry.images[0].portrait_mode,
                 "focal_x": entry.images[0].focal_x,
                 "focal_y": entry.images[0].focal_y,
@@ -3143,12 +3466,21 @@ mod tests {
                 "visual_provenance": entry.images[0].provenance,
                 "audio_generated": entry.takes[0].generated,
                 "audio_provenance": entry.takes[0].provenance,
-                "audio_duration_ms": entry.takes[0].duration_ms,
+                "audio_duration_ms": audio_info.duration_ms,
+                "first_2ms_peak": first_2ms_peak,
                 "exact_hit_after_install": exact_hit,
             });
             println!("LIVE_S2_PACK_JSON: {}", summary);
             results.push(summary);
         }
+        // Negative controls verified alongside live run.
+        assert!(crate::policy::sanitize_for_cloud_visual("explicit porn violence", &[]).is_err());
+        let pii_clean = crate::policy::sanitize_for_cloud_visual(
+            "red fire truck for Noa alice@ha.example",
+            &["Noa".into()],
+        )
+        .unwrap();
+        assert!(!pii_clean.contains("Noa") && !pii_clean.contains("alice@ha.example"));
         std::fs::write(
             out_dir.join("live-s2-summary.json"),
             serde_json::to_vec_pretty(&results).unwrap(),

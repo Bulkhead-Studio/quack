@@ -127,6 +127,25 @@ impl Clip {
     pub fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.samples.len() as f64 / OUTPUT_RATE as f64)
     }
+
+    /// Cap a clip cleanly to at most `max_duration`, applying a smooth 80 ms half-Hann
+    /// fade-out at the boundary so truncated SFX clips never click or overrun Nest-grade limits.
+    pub fn with_max_duration(self: &Arc<Clip>, max_duration: Duration) -> Arc<Clip> {
+        let max_samples =
+            ((OUTPUT_RATE as f64) * max_duration.as_secs_f64()).round().max(1.0) as usize;
+        if self.samples.len() <= max_samples {
+            return Arc::clone(self);
+        }
+        let mut samples = self.samples[..max_samples].to_vec();
+        let fade_out = ((OUTPUT_RATE as usize * 80) / 1000).min(samples.len());
+        for (i, sample) in samples.iter_mut().rev().take(fade_out).enumerate() {
+            *sample = (*sample as f32 * half_hann(i, fade_out)).round() as i16;
+        }
+        if let Some(last) = samples.last_mut() {
+            *last = 0;
+        }
+        Arc::new(Clip { samples })
+    }
 }
 
 fn half_hann(frame: usize, fade_frames: usize) -> f32 {
@@ -863,5 +882,24 @@ mod tests {
         assert_eq!(b.data.len(), 100);
         assert_eq!(b.data[7], 71.0);
         assert!(b.finished);
+    }
+
+    #[test]
+    fn clip_with_max_duration_clamps_and_fades_out_smoothly() {
+        let clip = Clip::from_pcm(&vec![20_000i16; 48_000 * 10], 48_000).unwrap();
+        assert_eq!(clip.duration(), Duration::from_secs(10));
+
+        // Short cap clamps to 4.8 s and smoothly fades tail to zero.
+        let capped = clip.with_max_duration(Duration::from_millis(4_800));
+        assert_eq!(capped.samples.len(), 48_000 * 48 / 10);
+        assert_eq!(*capped.samples.last().unwrap(), 0);
+        // Mid-clip stays full amplitude; last 80 ms monotonically tapers.
+        assert!(capped.samples[48_000 * 2].abs() >= 19_000);
+        assert!(capped.samples[capped.samples.len() - 10].abs() < 500);
+
+        // Clip already shorter than cap returns same Arc without reallocating.
+        let short = Clip::from_pcm(&vec![12_000i16; 48_000 * 2], 48_000).unwrap();
+        let same = short.with_max_duration(Duration::from_millis(4_800));
+        assert!(Arc::ptr_eq(&short, &same));
     }
 }

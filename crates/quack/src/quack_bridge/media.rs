@@ -1975,7 +1975,11 @@ impl QuackUiDriver {
                 image_loading,
             };
             self.controller.tokio_handle().spawn_blocking(move || {
+                // Hard Nest-grade runtime SFX safety cap (4.8 s smooth fade-out) so even
+                // legacy/unmastered files on disk can never overrun the speaker for 20-30 s.
+                const SOUND_PACK_HARD_MAX_DURATION: Duration = Duration::from_millis(4_800);
                 let clip = Clip::from_file(Path::new(&active.audio_path))
+                    .map(|c| c.with_max_duration(SOUND_PACK_HARD_MAX_DURATION))
                     .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
                     .ok();
                 let _ = clip_tx.send(clip);

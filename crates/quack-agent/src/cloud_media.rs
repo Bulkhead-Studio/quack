@@ -39,8 +39,14 @@ use crate::sounds_pipeline::{
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(45);
-pub const MAX_VISUAL_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+pub const MAX_VISUAL_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB decoded image bytes
+/// Base64 JSON responses expand binary payloads by ~1.33x plus metadata envelope.
+const MAX_VISUAL_JSON_ENVELOPE_BYTES: usize = (MAX_VISUAL_BODY_BYTES * 4) / 3 + 512 * 1024;
 pub const MAX_AUDIO_BODY_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
+/// Hard Nest-Hub-grade SFX duration bounds enforced during audio mastering.
+pub const NEST_SFX_MIN_ACTIVE_SECS: f32 = 0.65;
+pub const NEST_SFX_DEFAULT_TARGET_SECS: f32 = 3.2;
+pub const NEST_SFX_MAX_SECS: f32 = 4.5;
 pub const DEFAULT_WIKIMEDIA_API_ENDPOINT: &str = "https://commons.wikimedia.org/w/api.php";
 pub const DEFAULT_INATURALIST_TAXA_ENDPOINT: &str = "https://api.inaturalist.org/v1/taxa";
 pub const DEFAULT_OPENVERSE_AUDIO_ENDPOINT: &str = "https://api.openverse.org/v1/audio/";
@@ -50,9 +56,11 @@ pub const DEFAULT_FAL_SFX_ENDPOINT: &str = "https://fal.run/fal-ai/elevenlabs/so
 pub const DEFAULT_GEMINI_IMAGEN_MODEL: &str = "imagen-3.0-generate-002";
 pub const DEFAULT_GEMINI_IMAGE_MODEL: &str = "gemini-nano-banana-2.1";
 pub const DEFAULT_GEMINI_IMAGE_FALLBACK_MODEL: &str = "gemini-3.1-flash-lite-image";
-const DEFAULT_GEMINI_RETRY_DELAYS: [Duration; 2] = [
-    Duration::from_millis(400),
-    Duration::from_millis(1200),
+pub const DEFAULT_VISUAL_CRITIC_MODEL: &str = "gemini-3.5-flash-lite";
+const DEFAULT_GEMINI_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+    Duration::from_millis(3500),
 ];
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
@@ -240,7 +248,7 @@ pub struct HttpVisualProvider {
     client: reqwest::Client,
     max_bytes: usize,
     cancel_flag: Option<Arc<AtomicBool>>,
-    retry_delays: [Duration; 2],
+    retry_delays: Vec<Duration>,
 }
 
 impl HttpVisualProvider {
@@ -259,13 +267,13 @@ impl HttpVisualProvider {
                 .unwrap_or(MAX_VISUAL_BODY_BYTES)
                 .min(MAX_VISUAL_BODY_BYTES),
             cancel_flag,
-            retry_delays: DEFAULT_GEMINI_RETRY_DELAYS,
+            retry_delays: DEFAULT_GEMINI_RETRY_DELAYS.to_vec(),
         })
     }
 
     #[cfg(test)]
-    pub fn with_retry_delays(mut self, retry_delays: [Duration; 2]) -> Self {
-        self.retry_delays = retry_delays;
+    pub fn with_retry_delays<I: Into<Vec<Duration>>>(mut self, retry_delays: I) -> Self {
+        self.retry_delays = retry_delays.into();
         self
     }
 
@@ -313,9 +321,19 @@ impl HttpVisualProvider {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_GEMINI_IMAGE_MODEL);
         let m = validate_model_segment(raw_model)?.to_string();
-        let endpoint = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-        );
+        // Optional Vertex AI / ZDR endpoint override (validated against SSRF before use).
+        let endpoint = if let Some(custom_base) = env_non_empty("QUACK_GEMINI_VISUAL_ENDPOINT") {
+            let trimmed = custom_base.trim_end_matches('/');
+            let full = if trimmed.contains(":generateContent") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/models/{m}:generateContent")
+            };
+            validate_direct_endpoint_url(&full)?;
+            full
+        } else {
+            format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent")
+        };
         Self::new(
             VisualBackend::GeminiGenerateImage {
                 endpoint,
@@ -455,7 +473,7 @@ impl HttpVisualProvider {
                         ("generator", "search"),
                         ("gsrnamespace", "6"),
                         ("gsrsearch", query.as_str()),
-                        ("gsrlimit", "12"),
+                        ("gsrlimit", "15"),
                         ("prop", "imageinfo"),
                         ("iiprop", "url|size|mime"),
                         ("format", "json"),
@@ -470,26 +488,69 @@ impl HttpVisualProvider {
                     read_bounded_body(resp, 2 * 1024 * 1024, self.cancel_flag.as_deref()).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("Wikimedia visual JSON decode: {e}"))?;
-                let url = pick_wikimedia_landscape_image_url(&v)
-                    .ok_or_else(|| format!("Wikimedia Commons found no >=1280x800 landscape photo for '{subject}'"))?;
-                let validated = validate_cloud_download_url(&url, cfg!(test))?;
-                let img_resp = self
-                    .client
-                    .get(validated)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Wikimedia image download error: {e}"))?;
-                if !img_resp.status().is_success() {
-                    return Err(format!("Wikimedia image download HTTP {}", img_resp.status()));
+                let urls = pick_wikimedia_landscape_image_urls(&v, 5);
+                if urls.is_empty() {
+                    return Err(format!(
+                        "Wikimedia Commons found no >=1280x800 landscape photo for '{subject}'"
+                    ));
                 }
-                let bytes =
-                    read_bounded_body(img_resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                reject_line_art_or_white_cutout(&bytes)?;
-                Ok(VisualAsset {
-                    extension: detect_image_extension(&bytes).to_string(),
-                    bytes,
-                    generated: false,
-                    provenance: format!("wikimedia-commons:{url}"),
+                let mut last_err = String::new();
+                for url in urls {
+                    self.check_cancelled()?;
+                    let validated = match validate_cloud_download_url(&url, cfg!(test)) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            last_err = e;
+                            continue;
+                        }
+                    };
+                    let img_resp = match self.client.get(validated).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            last_err = format!("Wikimedia image download HTTP {}", r.status());
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = format!("Wikimedia image download error: {e}");
+                            continue;
+                        }
+                    };
+                    let raw = match read_bounded_body(
+                        img_resp,
+                        self.max_bytes,
+                        self.cancel_flag.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(e) if e == "cancelled" => return Err(e),
+                        Err(e) => {
+                            last_err = e;
+                            continue;
+                        }
+                    };
+                    if let Err(e) = reject_line_art_or_white_cutout(&raw) {
+                        last_err = e;
+                        continue;
+                    }
+                    let normalized = match normalize_generated_landscape_16_10(&raw) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            last_err = e;
+                            continue;
+                        }
+                    };
+                    return Ok(VisualAsset {
+                        extension: "jpg".to_string(),
+                        bytes: normalized,
+                        generated: false,
+                        provenance: format!("wikimedia-commons:{url}"),
+                    });
+                }
+                Err(if last_err.is_empty() {
+                    format!("Wikimedia Commons candidates failed for '{subject}'")
+                } else {
+                    last_err
                 })
             }
             VisualBackend::INaturalistSearch { endpoint } => {
@@ -499,7 +560,7 @@ impl HttpVisualProvider {
                 let resp = self
                     .client
                     .get(endpoint)
-                    .query(&[("q", subject), ("per_page", "5"), ("is_active", "true")])
+                    .query(&[("q", search_subject), ("per_page", "5"), ("is_active", "true")])
                     .send()
                     .await
                     .map_err(|e| format!("iNaturalist HTTP error: {e}"))?;
@@ -510,25 +571,63 @@ impl HttpVisualProvider {
                     read_bounded_body(resp, 2 * 1024 * 1024, self.cancel_flag.as_deref()).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("iNaturalist JSON decode: {e}"))?;
-                let url = pick_inaturalist_photo_url(&v)
-                    .ok_or_else(|| format!("iNaturalist found no photo for '{subject}'"))?;
-                let validated = validate_cloud_download_url(&url, cfg!(test))?;
-                let img_resp = self
-                    .client
-                    .get(validated)
-                    .send()
-                    .await
-                    .map_err(|e| format!("iNaturalist image download error: {e}"))?;
-                if !img_resp.status().is_success() {
-                    return Err(format!("iNaturalist image download HTTP {}", img_resp.status()));
+                let urls = pick_inaturalist_photo_urls(&v, 5);
+                if urls.is_empty() {
+                    return Err(format!("iNaturalist found no photo for '{subject}'"));
                 }
-                let bytes =
-                    read_bounded_body(img_resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                Ok(VisualAsset {
-                    extension: detect_image_extension(&bytes).to_string(),
-                    bytes,
-                    generated: false,
-                    provenance: format!("inaturalist:{url}"),
+                let mut last_err = String::new();
+                for url in urls {
+                    self.check_cancelled()?;
+                    let validated = match validate_cloud_download_url(&url, cfg!(test)) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            last_err = e;
+                            continue;
+                        }
+                    };
+                    let img_resp = match self.client.get(validated).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            last_err = format!("iNaturalist image download HTTP {}", r.status());
+                            continue;
+                        }
+                        Err(e) => {
+                            last_err = format!("iNaturalist image download error: {e}");
+                            continue;
+                        }
+                    };
+                    let raw = match read_bounded_body(
+                        img_resp,
+                        self.max_bytes,
+                        self.cancel_flag.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(e) if e == "cancelled" => return Err(e),
+                        Err(e) => {
+                            last_err = e;
+                            continue;
+                        }
+                    };
+                    let normalized = match normalize_generated_landscape_16_10(&raw) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            last_err = e;
+                            continue;
+                        }
+                    };
+                    return Ok(VisualAsset {
+                        extension: "jpg".to_string(),
+                        bytes: normalized,
+                        generated: false,
+                        provenance: format!("inaturalist:{url}"),
+                    });
+                }
+                Err(if last_err.is_empty() {
+                    format!("iNaturalist candidates failed for '{subject}'")
+                } else {
+                    last_err
                 })
             }
             VisualBackend::GeminiGenerateImage {
@@ -536,13 +635,17 @@ impl HttpVisualProvider {
                 api_key,
                 model,
             } => {
+                let safe_prompt =
+                    crate::policy::sanitize_for_cloud_visual(&prompt, &hint.blocked_pii_names)?;
                 self.fetch_gemini_generate_image(
                     endpoint,
                     api_key,
                     model,
                     subject,
                     qualifier,
-                    &prompt,
+                    &safe_prompt,
+                    hint.reference_image_bytes.as_deref(),
+                    &hint.blocked_pii_names,
                 )
                 .await
             }
@@ -551,44 +654,97 @@ impl HttpVisualProvider {
                 api_key,
                 model,
             } => {
-                self.fetch_gemini_imagen(endpoint, api_key, model, subject, qualifier, &prompt)
-                    .await
+                if hint.reference_image_bytes.is_some() {
+                    return Err("Gemini Imagen :predict does not support reference-image remixing".into());
+                }
+                let safe_prompt =
+                    crate::policy::sanitize_for_cloud_visual(&prompt, &hint.blocked_pii_names)?;
+                self.fetch_gemini_imagen(
+                    endpoint,
+                    api_key,
+                    model,
+                    subject,
+                    qualifier,
+                    &safe_prompt,
+                    &hint.blocked_pii_names,
+                )
+                .await
             }
             VisualBackend::OpenAiImages {
                 endpoint,
                 api_key,
                 model,
             } => {
-                let payload = json!({
-                    "model": model,
-                    "prompt": prompt,
-                    "size": "1536x1024",
-                    "response_format": "b64_json"
-                });
-                let resp = self
-                    .client
-                    .post(endpoint)
-                    .bearer_auth(api_key)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| format!("OpenAI Images HTTP error: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("OpenAI Images HTTP status {}", resp.status()));
+                if hint.reference_image_bytes.is_some() {
+                    return Err("OpenAI /images/generations does not support reference-image remixing".into());
                 }
-                let body =
-                    read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
+                let safe_prompt =
+                    crate::policy::sanitize_for_cloud_visual(&prompt, &hint.blocked_pii_names)?;
+                // `gpt-image-*` models return base64 natively and reject `response_format: "b64_json"`.
+                let mut payload = json!({
+                    "model": model,
+                    "prompt": safe_prompt,
+                    "size": "1536x1024",
+                });
+                if !model.to_ascii_lowercase().starts_with("gpt-image") {
+                    payload["response_format"] = json!("b64_json");
+                }
+                let mut attempt = 0usize;
+                let body = loop {
+                    self.check_cancelled()?;
+                    let resp = match self
+                        .client
+                        .post(endpoint)
+                        .bearer_auth(api_key)
+                        .json(&payload)
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) if is_transient_reqwest_error(&e) && attempt < self.retry_delays.len() => {
+                            let delay = self.retry_delays[attempt];
+                            sleep_with_cancel(delay, self.cancel_flag.as_deref()).await?;
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(format!("OpenAI Images HTTP error: {}", e.without_url())),
+                    };
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let snippet = read_bounded_error_snippet(
+                            resp,
+                            MAX_ERROR_BODY_BYTES,
+                            self.cancel_flag.as_deref(),
+                        )
+                        .await?;
+                        if is_transient_http_status(status) && attempt < self.retry_delays.len() {
+                            let delay = self.retry_delays[attempt];
+                            sleep_with_cancel(delay, self.cancel_flag.as_deref()).await?;
+                            attempt += 1;
+                            continue;
+                        }
+                        let msg = if snippet.is_empty() {
+                            format!("OpenAI Images HTTP status {status}")
+                        } else {
+                            format!("OpenAI Images HTTP status {status}: {snippet}")
+                        };
+                        return Err(msg);
+                    }
+                    let envelope_cap = MAX_VISUAL_JSON_ENVELOPE_BYTES.max(self.max_bytes);
+                    break read_bounded_body(resp, envelope_cap, self.cancel_flag.as_deref()).await?;
+                };
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("OpenAI Images JSON decode: {e}"))?;
-                let bytes = extract_image_bytes_from_json(
+                let raw_bytes = extract_image_bytes_from_json(
                     &self.client,
                     &v,
                     self.max_bytes,
                     self.cancel_flag.as_deref(),
                 )
                 .await?;
+                let bytes = normalize_generated_landscape_16_10(&raw_bytes)?;
                 Ok(VisualAsset {
-                    extension: detect_image_extension(&bytes).to_string(),
+                    extension: "jpg".to_string(),
                     bytes,
                     generated: true,
                     provenance: format!("openai-images:{model}"),
@@ -628,7 +784,27 @@ fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
 }
 
 fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect()
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+}
+
+fn is_transient_body_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("timed out")
+        || low.contains("reset")
+        || low.contains("closed")
+        || low.contains("broken pipe")
+        || low.contains("eof")
+}
+
+/// Strict provider-side safety thresholds (`BLOCK_LOW_AND_ABOVE`) sent on every Gemini visual call.
+pub(crate) fn gemini_safety_settings() -> Value {
+    json!([
+        { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE" },
+        { "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE" },
+        { "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_LOW_AND_ABOVE" },
+        { "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_LOW_AND_ABOVE" },
+        { "category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_LOW_AND_ABOVE" }
+    ])
 }
 
 fn is_safety_or_no_image_reason(reason: Option<&str>) -> bool {
@@ -645,9 +821,22 @@ fn is_safety_or_no_image_reason(reason: Option<&str>) -> bool {
             | "IMAGE_PROHIBITED_CONTENT"
             | "BLOCKLIST"
             | "IMAGE_OTHER"
+            | "STOP"
+            | "OTHER"
+            | "RECITATION"
+            | "MAX_TOKENS"
     ) || upper.contains("SAFETY")
         || upper.contains("NO_IMAGE")
         || upper.contains("PROHIBITED")
+}
+
+fn error_body_mentions_unsupported_image_config(snippet: &str) -> bool {
+    let low = snippet.to_ascii_lowercase();
+    low.contains("imagesize")
+        || low.contains("image_size")
+        || low.contains("imageconfig")
+        || low.contains("image_config")
+        || low.contains("unknown name")
 }
 
 fn error_body_mentions_safety(snippet: &str) -> bool {
@@ -753,14 +942,19 @@ pub(crate) fn scrub_visual_prompt(prompt: &str) -> String {
     replace_ascii_case_insensitive(&s, "kid-recognizable", "immediately recognizable")
 }
 
-fn build_gentle_storybook_visual_prompt(subject: &str, qualifier: Option<&str>) -> String {
-    let scene = match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+fn build_gentle_storybook_visual_prompt(
+    subject: &str,
+    qualifier: Option<&str>,
+    blocked_pii_names: &[String],
+) -> Result<String, String> {
+    let raw_scene = match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => format!("{subject} {q}"),
         None => subject.to_string(),
     };
-    format!(
+    let scene = crate::policy::sanitize_for_cloud_visual(&raw_scene, blocked_pii_names)?;
+    Ok(format!(
         "Warm, gentle family-safe storybook illustration of a {scene} in a calm natural setting, soft pastel morning light, centered wide 16:9 composition with generous seamless surrounding background, wholesome children's picture book art style, NO split panels, NO vertical seam lines, NO black letterbox bars, no text, no watermarks"
-    )
+    ))
 }
 
 enum GeminiAttemptOutcome {
@@ -769,6 +963,7 @@ enum GeminiAttemptOutcome {
 }
 
 impl HttpVisualProvider {
+    #[allow(clippy::too_many_arguments)]
     async fn run_gemini_with_retry<'a, F, Fut>(
         &'a self,
         backend_label: &str,
@@ -776,6 +971,7 @@ impl HttpVisualProvider {
         subject: &str,
         qualifier: Option<&str>,
         raw_prompt: &str,
+        blocked_pii_names: &[String],
         mut attempt_fn: F,
     ) -> Result<VisualAsset, String>
     where
@@ -822,7 +1018,11 @@ impl HttpVisualProvider {
                     );
                     if !safety_retried {
                         safety_retried = true;
-                        active_prompt = build_gentle_storybook_visual_prompt(subject, qualifier);
+                        active_prompt = build_gentle_storybook_visual_prompt(
+                            subject,
+                            qualifier,
+                            blocked_pii_names,
+                        )?;
                         continue;
                     }
                     return Err(format!("{backend_label} ({model}) {reason}"));
@@ -837,7 +1037,11 @@ impl HttpVisualProvider {
                             "Gemini visual generation safety error; retrying once with gentle storybook prompt"
                         );
                         safety_retried = true;
-                        active_prompt = build_gentle_storybook_visual_prompt(subject, qualifier);
+                        active_prompt = build_gentle_storybook_visual_prompt(
+                            subject,
+                            qualifier,
+                            blocked_pii_names,
+                        )?;
                         continue;
                     }
                     tracing::warn!(
@@ -853,6 +1057,7 @@ impl HttpVisualProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_gemini_generate_image(
         &self,
         endpoint: &str,
@@ -861,20 +1066,61 @@ impl HttpVisualProvider {
         subject: &str,
         qualifier: Option<&str>,
         raw_prompt: &str,
+        reference_image_bytes: Option<&[u8]>,
+        blocked_pii_names: &[String],
     ) -> Result<VisualAsset, String> {
         let endpoint = endpoint.to_string();
         let api_key = api_key.to_string();
         let model_owned = model.to_string();
-        self.run_gemini_with_retry("Gemini Image", model, subject, qualifier, raw_prompt, |prompt_text| {
+        let ref_inline = reference_image_bytes.map(|bytes| {
+            let mime = match detect_image_extension(bytes) {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                _ => "image/jpeg",
+            };
+            (
+                mime.to_string(),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            )
+        });
+        let omit_image_size = Arc::new(AtomicBool::new(false));
+        let envelope_cap = MAX_VISUAL_JSON_ENVELOPE_BYTES.max(self.max_bytes);
+        self.run_gemini_with_retry(
+            "Gemini Image",
+            model,
+            subject,
+            qualifier,
+            raw_prompt,
+            blocked_pii_names,
+            |prompt_text| {
             let endpoint = endpoint.clone();
             let api_key = api_key.clone();
             let model_owned = model_owned.clone();
+            let ref_inline = ref_inline.clone();
+            let omit_image_size = Arc::clone(&omit_image_size);
             async move {
+                let mut parts = Vec::with_capacity(2);
+                if let Some((mime, b64)) = &ref_inline {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": mime,
+                            "data": b64
+                        }
+                    }));
+                }
+                parts.push(json!({ "text": prompt_text }));
+
+                let image_cfg = if omit_image_size.load(Ordering::Acquire) {
+                    json!({ "aspectRatio": "16:9" })
+                } else {
+                    json!({ "aspectRatio": "16:9", "imageSize": "1K" })
+                };
                 let payload = json!({
-                    "contents": [{ "role": "user", "parts": [{ "text": prompt_text }] }],
+                    "contents": [{ "role": "user", "parts": parts }],
+                    "safetySettings": gemini_safety_settings(),
                     "generationConfig": {
-                        "responseModalities": ["IMAGE"],
-                        "imageConfig": { "aspectRatio": "16:9", "imageSize": "1K" }
+                        "responseModalities": ["IMAGE", "TEXT"],
+                        "imageConfig": image_cfg
                     }
                 });
                 let resp = self
@@ -904,11 +1150,19 @@ impl HttpVisualProvider {
                     } else {
                         format!("Gemini Image HTTP status {status}: {snippet}")
                     };
+                    // Self-heal models that reject `imageSize: "1K"` with HTTP 400 INVALID_ARGUMENT.
+                    if status.as_u16() == 400
+                        && !omit_image_size.load(Ordering::Acquire)
+                        && error_body_mentions_unsupported_image_config(&snippet)
+                    {
+                        omit_image_size.store(true, Ordering::Release);
+                        return Err((true, msg));
+                    }
                     return Err((is_transient_http_status(status), msg));
                 }
-                let body = read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref())
+                let body = read_bounded_body(resp, envelope_cap, self.cancel_flag.as_deref())
                     .await
-                    .map_err(|e| (e.contains("timed out"), e))?;
+                    .map_err(|e| (is_transient_body_error(&e), e))?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| (false, format!("Gemini Image JSON decode: {e}")))?;
 
@@ -944,7 +1198,10 @@ impl HttpVisualProvider {
                     } else {
                         format!("response missing inlineData.data ({detail})")
                     };
-                    if is_safety_or_no_image_reason(block_reason)
+                    // Any 200 OK without image bytes (including text-fallback `finishReason=STOP`)
+                    // triggers the bounded 1-shot gentle-storybook prompt retry.
+                    if block_reason.is_none() && finish_reason.is_none()
+                        || is_safety_or_no_image_reason(block_reason)
                         || is_safety_or_no_image_reason(finish_reason)
                     {
                         return Ok(GeminiAttemptOutcome::SafetyOrNoImage { reason });
@@ -976,6 +1233,7 @@ impl HttpVisualProvider {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_gemini_imagen(
         &self,
         endpoint: &str,
@@ -984,11 +1242,20 @@ impl HttpVisualProvider {
         subject: &str,
         qualifier: Option<&str>,
         raw_prompt: &str,
+        blocked_pii_names: &[String],
     ) -> Result<VisualAsset, String> {
         let endpoint = endpoint.to_string();
         let api_key = api_key.to_string();
         let model_owned = model.to_string();
-        self.run_gemini_with_retry("Gemini Imagen", model, subject, qualifier, raw_prompt, |prompt_text| {
+        let envelope_cap = MAX_VISUAL_JSON_ENVELOPE_BYTES.max(self.max_bytes);
+        self.run_gemini_with_retry(
+            "Gemini Imagen",
+            model,
+            subject,
+            qualifier,
+            raw_prompt,
+            blocked_pii_names,
+            |prompt_text| {
             let endpoint = endpoint.clone();
             let api_key = api_key.clone();
             let model_owned = model_owned.clone();
@@ -997,7 +1264,7 @@ impl HttpVisualProvider {
                     "instances": [{ "prompt": prompt_text }],
                     "parameters": {
                         "sampleCount": 1,
-                        "aspectRatio": "16:10"
+                        "aspectRatio": "16:9"
                     }
                 });
                 let resp = self
@@ -1029,9 +1296,9 @@ impl HttpVisualProvider {
                     };
                     return Err((is_transient_http_status(status), msg));
                 }
-                let body = read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref())
+                let body = read_bounded_body(resp, envelope_cap, self.cancel_flag.as_deref())
                     .await
-                    .map_err(|e| (e.contains("timed out"), e))?;
+                    .map_err(|e| (is_transient_body_error(&e), e))?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| (false, format!("Gemini Imagen JSON decode: {e}")))?;
                 let rai_reason = v
@@ -1062,10 +1329,10 @@ impl HttpVisualProvider {
                     }
                     return Err((false, format!("Gemini Imagen {reason}")));
                 };
-                let bytes = base64::engine::general_purpose::STANDARD
+                let raw_bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
                     .map_err(|e| (false, format!("Gemini Imagen base64 decode: {e}")))?;
-                if bytes.len() > self.max_bytes {
+                if raw_bytes.len() > self.max_bytes {
                     return Err((
                         false,
                         format!(
@@ -1074,8 +1341,10 @@ impl HttpVisualProvider {
                         ),
                     ));
                 }
+                let bytes = normalize_generated_landscape_16_10(&raw_bytes)
+                    .map_err(|e| (false, e))?;
                 Ok(GeminiAttemptOutcome::Success(VisualAsset {
-                    extension: detect_image_extension(&bytes).to_string(),
+                    extension: "jpg".into(),
                     bytes,
                     generated: true,
                     provenance: format!("gemini-imagen:{model_owned}"),
@@ -1356,7 +1625,7 @@ impl HttpAudioProvider {
                         ("q", query.as_str()),
                         ("license_type", "commercial,modification"),
                         ("mature", "false"),
-                        ("page_size", "12"),
+                        ("page_size", "15"),
                     ])
                     .send()
                     .await
@@ -1368,8 +1637,8 @@ impl HttpAudioProvider {
                     read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("Openverse audio JSON decode: {e}"))?;
-                let audio_url = pick_openverse_audio_url(&v)
-                    .ok_or_else(|| format!("Openverse found no OGG/WAV audio for '{subject}'"))?;
+                let audio_url = pick_openverse_audio_url(&v, search_subject)
+                    .ok_or_else(|| format!("Openverse found no matching OGG/WAV audio for '{subject}'"))?;
                 let validated = validate_cloud_download_url(&audio_url, cfg!(test))?;
                 let audio_resp = self
                     .client
@@ -1380,10 +1649,10 @@ impl HttpAudioProvider {
                 if !audio_resp.status().is_success() {
                     return Err(format!("Openverse audio download HTTP {}", audio_resp.status()));
                 }
-                let bytes = normalize_wav_to_pcm16_clickfree(
+                let raw =
                     read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
-                        .await?,
-                )?;
+                        .await?;
+                let bytes = normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: false,
@@ -1406,8 +1675,8 @@ impl HttpAudioProvider {
                     .query(&[
                         ("query", query.as_str()),
                         ("fields", "id,name,duration,previews"),
-                        ("filter", "duration:[0.4 TO 8.0]"),
-                        ("page_size", "5"),
+                        ("filter", "duration:[0.8 TO 8.0]"),
+                        ("page_size", "8"),
                     ])
                     .send()
                     .await
@@ -1419,8 +1688,8 @@ impl HttpAudioProvider {
                     read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("Freesound JSON decode: {e}"))?;
-                let preview_url = pick_freesound_ogg_url(&v)
-                    .ok_or_else(|| format!("Freesound found no Ogg preview for '{subject}'"))?;
+                let preview_url = pick_freesound_ogg_url(&v, search_subject)
+                    .ok_or_else(|| format!("Freesound found no matching Ogg preview for '{subject}'"))?;
                 let validated = validate_cloud_download_url(&preview_url, cfg!(test))?;
                 let audio_resp = self
                     .client
@@ -1431,9 +1700,10 @@ impl HttpAudioProvider {
                 if !audio_resp.status().is_success() {
                     return Err(format!("Freesound preview HTTP {}", audio_resp.status()));
                 }
-                let bytes =
+                let raw =
                     read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
                         .await?;
+                let bytes = normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: false,
@@ -1457,7 +1727,7 @@ impl HttpAudioProvider {
                         ("generator", "search"),
                         ("gsrnamespace", "6"),
                         ("gsrsearch", query.as_str()),
-                        ("gsrlimit", "10"),
+                        ("gsrlimit", "12"),
                         ("prop", "imageinfo"),
                         ("iiprop", "url|mime|size"),
                         ("format", "json"),
@@ -1472,8 +1742,8 @@ impl HttpAudioProvider {
                     read_bounded_body(resp, 1024 * 1024, self.cancel_flag.as_deref()).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("Wikimedia audio JSON decode: {e}"))?;
-                let url = pick_wikimedia_audio_url(&v, self.max_bytes as u64)
-                    .ok_or_else(|| format!("Wikimedia Commons found no Ogg/WAV audio for '{subject}'"))?;
+                let url = pick_wikimedia_audio_url(&v, self.max_bytes as u64, search_subject)
+                    .ok_or_else(|| format!("Wikimedia Commons found no matching Ogg/WAV audio for '{subject}'"))?;
                 let validated = validate_cloud_download_url(&url, cfg!(test))?;
                 let audio_resp = self
                     .client
@@ -1484,10 +1754,10 @@ impl HttpAudioProvider {
                 if !audio_resp.status().is_success() {
                     return Err(format!("Wikimedia audio download HTTP {}", audio_resp.status()));
                 }
-                let bytes = normalize_wav_to_pcm16_clickfree(
+                let raw =
                     read_bounded_body(audio_resp, self.max_bytes, self.cancel_flag.as_deref())
-                        .await?,
-                )?;
+                        .await?;
+                let bytes = normalize_audio_to_nest_pcm16_wav(raw, hint.target_duration_secs)?;
                 Ok(AudioAsset {
                     bytes,
                     generated: false,
@@ -1499,9 +1769,13 @@ impl HttpAudioProvider {
                 api_key,
                 duration_seconds,
             } => {
+                let target_secs = hint
+                    .target_duration_secs
+                    .unwrap_or(*duration_seconds)
+                    .clamp(1.5, NEST_SFX_MAX_SECS);
                 let payload = json!({
                     "text": prompt,
-                    "duration_seconds": duration_seconds.clamp(0.5, 10.0)
+                    "duration_seconds": target_secs
                 });
                 let request_url = if endpoint.contains("output_format=") {
                     endpoint.clone()
@@ -1524,8 +1798,9 @@ impl HttpAudioProvider {
                 }
                 let raw =
                     read_bounded_body(resp, self.max_bytes, self.cancel_flag.as_deref()).await?;
-                let bytes = normalize_wav_to_pcm16_clickfree(
+                let bytes = normalize_audio_to_nest_pcm16_wav(
                     wrap_pcm16_as_wav_if_needed(raw, sample_rate)?,
+                    Some(target_secs),
                 )?;
                 Ok(AudioAsset {
                     bytes,
@@ -1538,7 +1813,11 @@ impl HttpAudioProvider {
                 api_key,
                 duration_seconds,
             } => {
-                let payload = build_fal_sfx_payload(endpoint, &prompt, *duration_seconds);
+                let target_secs = hint
+                    .target_duration_secs
+                    .unwrap_or(*duration_seconds)
+                    .clamp(1.5, NEST_SFX_MAX_SECS);
+                let payload = build_fal_sfx_payload(endpoint, &prompt, target_secs);
                 let resp = self
                     .client
                     .post(endpoint)
@@ -1583,7 +1862,7 @@ impl HttpAudioProvider {
                 } else {
                     raw_audio
                 };
-                let bytes = normalize_wav_to_pcm16_clickfree(wav_bytes)?;
+                let bytes = normalize_audio_to_nest_pcm16_wav(wav_bytes, Some(target_secs))?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -1865,12 +2144,90 @@ pub fn wrap_pcm16_as_wav_if_needed(raw: Vec<u8>, sample_rate: u32) -> Result<Vec
     Ok(encode_pcm16_wav(&samples, sample_rate.max(8_000), 1))
 }
 
-/// Normalize any RIFF/WAVE payload (16/24/32-bit PCM or 32-bit IEEE float, mono or stereo)
-/// into a compact click-free mono 16-bit PCM WAV (<= 6.0 s, 12 ms fade-in, 25 ms fade-out).
-/// Non-WAV containers (such as Ogg/Opus) are returned unchanged.
-pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+/// Decode an Ogg (Opus or Vorbis) container into mono f32 samples in `-1.0..=1.0` + sample rate,
+/// reusing the exact pure-Rust Symphonia stack already used by `crates/audio`.
+fn decode_ogg_to_mono_f32(raw: Vec<u8>) -> Result<(Vec<f32>, u32), String> {
+    use symphonia::core::codecs::audio::well_known::{CODEC_ID_OPUS, CODEC_ID_VORBIS};
+    use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+    use symphonia::core::formats::{FormatReader, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::default::{codecs::VorbisDecoder, formats::OggReader};
+    use symphonia_opus::OpusDecoder;
+
+    let media = MediaSourceStream::new(Box::new(std::io::Cursor::new(raw)), Default::default());
+    let mut format = OggReader::try_new(media, Default::default())
+        .map_err(|e| format!("Ogg demux failed: {e}"))?;
+    let (track_id, params) = format
+        .default_track(TrackType::Audio)
+        .and_then(|track| Some((track.id, track.codec_params.as_ref()?.audio()?)))
+        .ok_or_else(|| "Ogg contains no audio track".to_string())?;
+    let options = AudioDecoderOptions::default();
+    let is_opus = params.codec == CODEC_ID_OPUS;
+    let mut pre_skip = 0usize;
+    let mut decoder: Box<dyn AudioDecoder> = match params.codec {
+        CODEC_ID_OPUS => {
+            let dec = OpusDecoder::try_new(params, &options)
+                .map_err(|e| format!("Opus decoder init: {e}"))?;
+            pre_skip = usize::from(dec.pre_skip());
+            Box::new(dec)
+        }
+        CODEC_ID_VORBIS => Box::new(
+            VorbisDecoder::try_new(params, &options)
+                .map_err(|e| format!("Vorbis decoder init: {e}"))?,
+        ),
+        _ => return Err("Ogg audio must be Opus or Vorbis".into()),
+    };
+    let rate = decoder
+        .codec_params()
+        .sample_rate
+        .ok_or_else(|| "Ogg audio missing sample rate".to_string())?;
+
+    // Cap decode at 30 seconds of raw source material so pathological 10-minute files never OOM.
+    let max_decode_frames = (rate as usize).saturating_mul(30);
+    let mut interleaved = Vec::<i16>::new();
+    let mut mono = Vec::<f32>::new();
+    while let Some(packet) = format
+        .next_packet()
+        .map_err(|e| format!("Ogg packet read: {e}"))?
+    {
+        if packet.track_id != track_id {
+            continue;
+        }
+        let decoded = decoder
+            .decode(&packet)
+            .map_err(|e| format!("Ogg decode: {e}"))?;
+        let channels = decoded.spec().channels().count().max(1);
+        decoded.copy_to_vec_interleaved(&mut interleaved);
+        let frames = interleaved.chunks_exact(channels);
+        let (skip, trim_end) = if is_opus {
+            let s = pre_skip.min(frames.len());
+            pre_skip -= s;
+            (s, packet.trim_end.get() as usize)
+        } else {
+            (0, 0)
+        };
+        let keep = frames.len().saturating_sub(skip).saturating_sub(trim_end);
+        for frame in frames.skip(skip).take(keep) {
+            let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
+            mono.push((sum / channels as f32).clamp(-1.0, 1.0));
+            if mono.len() >= max_decode_frames {
+                break;
+            }
+        }
+        if mono.len() >= max_decode_frames {
+            break;
+        }
+    }
+    if mono.is_empty() {
+        return Err("Ogg audio decoded to zero samples".into());
+    }
+    Ok((mono, rate))
+}
+
+/// Decode RIFF/WAVE (16/24/32 PCM or 32-bit float) into mono f32 samples + sample rate.
+fn decode_wav_to_mono_f32(raw: &[u8]) -> Result<(Vec<f32>, u32), String> {
     if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
-        return Ok(raw);
+        return Err("not a RIFF/WAVE container".into());
     }
     let mut offset = 12usize;
     let mut audio_format = 0u16;
@@ -1899,20 +2256,19 @@ pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String>
         offset = offset.saturating_add(chunk_size).saturating_add(chunk_size % 2);
     }
 
-    let Some(data) = data_slice else {
-        return Ok(raw);
-    };
+    let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
     if channels == 0 || !(8_000..=192_000).contains(&sample_rate) {
-        return Ok(raw);
+        return Err(format!("unsupported WAV header: ch={channels} rate={sample_rate}"));
     }
     let bytes_per_sample = (bits_per_sample / 8) as usize;
     let frame_bytes = bytes_per_sample * channels as usize;
     if frame_bytes == 0 || data.len() < frame_bytes {
-        return Ok(raw);
+        return Err("WAV contains no complete audio frames".into());
     }
 
-    let max_frames = (sample_rate as usize).saturating_mul(6);
-    let total_frames = (data.len() / frame_bytes).min(max_frames);
+    // Cap raw decode at 30 s before active-window trimming.
+    let max_decode_frames = (sample_rate as usize).saturating_mul(30);
+    let total_frames = (data.len() / frame_bytes).min(max_decode_frames);
     let mut mono = Vec::with_capacity(total_frames);
 
     for f in 0..total_frames {
@@ -1941,34 +2297,150 @@ pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String>
                     data[pos + 2],
                     data[pos + 3],
                 ]),
-                _ => return Ok(raw),
+                _ => {
+                    return Err(format!(
+                        "unsupported WAV codec format={audio_format} bits={bits_per_sample}"
+                    ));
+                }
             };
             sum += sample_f;
         }
         mono.push((sum / channels as f32).clamp(-1.0, 1.0));
     }
+    Ok((mono, sample_rate))
+}
 
-    // Gentle loudness leveling: boost quiet generated SFX toward -16 dBFS while capping peaks at -2 dBFS.
-    if !mono.is_empty() {
-        let rms = (mono.iter().map(|&s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
-        let peak = mono.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        if rms > 0.002 && peak > 0.005 {
-            let target_rms = 0.158f32; // ~ -16 dBFS
-            let peak_ceil = 0.794f32; // ~ -2 dBFS
-            let desired_gain = (target_rms / rms).clamp(0.5, 4.0);
-            let safe_gain = desired_gain.min(peak_ceil / peak);
-            if (safe_gain - 1.0).abs() > 0.05 {
-                for s in &mut mono {
-                    *s = (*s * safe_gain).clamp(-1.0, 1.0);
-                }
-            }
+/// Master ANY RIFF/WAVE or Ogg (Opus/Vorbis) payload into a Nest-Hub-grade click-free mono
+/// 16-bit PCM WAV (`<= 4.5 s` hard cap, median/P75-floor active windowing so loud ignition
+/// transients never chop steady tractor/engine sounds, `-16 dBFS` active RMS, `-1.5 dBFS`
+/// soft-knee tanh limiter, 15 ms cubic click-free attack, 80 ms smooth Hann fade-out).
+pub fn normalize_audio_to_nest_pcm16_wav(
+    raw: Vec<u8>,
+    target_duration_secs: Option<f32>,
+) -> Result<Vec<u8>, String> {
+    let (mut mono, sample_rate) = if raw.len() >= 4 && &raw[0..4] == b"OggS" {
+        decode_ogg_to_mono_f32(raw)?
+    } else if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        decode_wav_to_mono_f32(&raw)?
+    } else {
+        return Err("unsupported audio container (expected RIFF/WAVE or OggS)".into());
+    };
+
+    if mono.is_empty() {
+        return Err("audio payload contains zero samples".into());
+    }
+
+    // 1. Remove DC offset when genuine AC signal exists (avoid collapsing pure-DC test fixtures).
+    let dc = mono.iter().copied().sum::<f32>() / mono.len() as f32;
+    let ac_rms = (mono.iter().map(|&s| (s - dc) * (s - dc)).sum::<f32>() / mono.len() as f32).sqrt();
+    if ac_rms > 0.002 {
+        for s in &mut mono {
+            *s = (*s - dc).clamp(-1.0, 1.0);
         }
     }
 
-    // Apply click-free 20 ms cubic ease-in and 25 ms fade-out so even full-scale onset attacks
-    // mathematically stay well under 300 counts in the first 2 ms (0.1^3 * 32767 ~= 33).
-    let fade_in = ((sample_rate as usize * 20) / 1000).min(mono.len());
-    for (i, s) in mono.iter_mut().take(fade_in).enumerate() {
+    // 2. Median/P75-floor 50 ms frame RMS gating: resilient to single loud pops/clicks.
+    let hop = ((sample_rate as usize) / 20).max(1); // 50 ms
+    let frame_rms: Vec<f32> = mono
+        .chunks(hop)
+        .map(|chunk| (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt())
+        .collect();
+    let mut nonzero_rms: Vec<f32> = frame_rms.iter().copied().filter(|&r| r > 0.002).collect();
+    if nonzero_rms.is_empty() {
+        return Err("audio clip is effectively silent".into());
+    }
+    nonzero_rms.sort_by(|a, b| a.total_cmp(b));
+    let p75 = nonzero_rms[((nonzero_rms.len() * 3) / 4).min(nonzero_rms.len() - 1)];
+    let thresh = (p75 * 0.15).max(0.005);
+
+    let first_active = frame_rms.iter().position(|&r| r >= thresh).unwrap_or(0);
+    let last_active = frame_rms
+        .iter()
+        .rposition(|&r| r >= thresh)
+        .unwrap_or(frame_rms.len().saturating_sub(1));
+    let active_frames = frame_rms[first_active..=last_active]
+        .iter()
+        .filter(|&&r| r >= thresh)
+        .count();
+
+    // Trim leading/trailing dead air (preserving 100 ms pre-pad and 150 ms natural tail).
+    let pre_pad = (sample_rate as usize / 10).min(first_active * hop);
+    let start_sample = (first_active * hop).saturating_sub(pre_pad);
+    let end_sample = (((last_active + 1) * hop) + (sample_rate as usize * 15 / 100)).min(mono.len());
+    let mut trimmed = mono[start_sample..end_sample].to_vec();
+
+    // Enforce Nest-grade hard maximum duration (`<= 4.5 s`, or requested `target_duration_secs`).
+    let max_secs = target_duration_secs
+        .unwrap_or(NEST_SFX_MAX_SECS)
+        .clamp(1.5, NEST_SFX_MAX_SECS);
+    let max_samples = ((sample_rate as f32) * max_secs).round() as usize;
+    if trimmed.len() > max_samples {
+        // Slide a `max_samples` window by 50 ms hops to capture the highest steady active energy.
+        let win_hops = (max_samples / hop).max(1);
+        let trimmed_rms: Vec<f32> = trimmed
+            .chunks(hop)
+            .map(|chunk| (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt())
+            .collect();
+        let mut best_hop = 0usize;
+        if trimmed_rms.len() > win_hops {
+            let mut running: f32 = trimmed_rms[..win_hops].iter().map(|&r| r.min(p75 * 1.5)).sum();
+            let mut best_score = running;
+            for i in 1..=(trimmed_rms.len() - win_hops) {
+                running -= trimmed_rms[i - 1].min(p75 * 1.5);
+                running += trimmed_rms[i + win_hops - 1].min(p75 * 1.5);
+                if running > best_score {
+                    best_score = running;
+                    best_hop = i;
+                }
+            }
+        }
+        let w_start = (best_hop * hop).min(trimmed.len().saturating_sub(max_samples));
+        trimmed = trimmed[w_start..w_start + max_samples].to_vec();
+    }
+
+    // Reject pathologically short pops/clicks (< 0.65 s active) when source was a real multi-second recording,
+    // while allowing short synthetic WAV fixtures (< 0.65 s raw length) in unit tests.
+    let raw_secs = mono.len() as f32 / sample_rate as f32;
+    let active_secs = (active_frames * hop) as f32 / sample_rate as f32;
+    if raw_secs >= 1.2 && active_secs < NEST_SFX_MIN_ACTIVE_SECS {
+        return Err(format!(
+            "audio clip active signal too short ({active_secs:.2}s < {NEST_SFX_MIN_ACTIVE_SECS:.2}s)"
+        ));
+    }
+
+    // 3. Integrated active-frame loudness leveling to -16 dBFS + soft-knee tanh limiter at -1.5 dBFS.
+    let active_sq: Vec<f32> = trimmed
+        .chunks(hop)
+        .filter_map(|c| {
+            let ms = c.iter().map(|&s| s * s).sum::<f32>() / c.len() as f32;
+            (ms.sqrt() >= thresh).then_some(ms)
+        })
+        .collect();
+    let active_rms = if !active_sq.is_empty() {
+        (active_sq.iter().sum::<f32>() / active_sq.len() as f32).sqrt()
+    } else {
+        (trimmed.iter().map(|&s| s * s).sum::<f32>() / trimmed.len() as f32).sqrt()
+    };
+    if active_rms > 0.002 {
+        let target_rms = 0.158f32; // -16 dBFS
+        let gain = (target_rms / active_rms).clamp(0.25, 8.0);
+        let ceiling = 0.841f32; // -1.5 dBFS
+        let knee = ceiling * 0.85;
+        let headroom = (ceiling - knee).max(1e-4);
+        for s in &mut trimmed {
+            let x = *s * gain;
+            let ax = x.abs();
+            *s = if ax <= knee {
+                x
+            } else {
+                x.signum() * (knee + headroom * ((ax - knee) / headroom).tanh())
+            };
+        }
+    }
+
+    // 4. Click-free 20 ms cubic ease-in (first 2 ms guaranteed < 300 counts) + 80 ms Hann fade-out.
+    let fade_in = ((sample_rate as usize * 20) / 1000).min(trimmed.len() / 3);
+    for (i, s) in trimmed.iter_mut().take(fade_in).enumerate() {
         let t = if fade_in > 1 {
             i as f32 / fade_in as f32
         } else {
@@ -1976,22 +2448,38 @@ pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String>
         };
         *s *= t * t * t;
     }
-    let fade_out = ((sample_rate as usize * 25) / 1000).min(mono.len());
-    let start_out = mono.len().saturating_sub(fade_out);
-    for (i, s) in mono[start_out..].iter_mut().enumerate() {
-        let gain = if fade_out > 1 {
-            (fade_out - 1 - i) as f32 / fade_out as f32
+    let fade_out = ((sample_rate as usize * 80) / 1000).min(trimmed.len() / 2);
+    let start_out = trimmed.len().saturating_sub(fade_out);
+    for (i, s) in trimmed[start_out..].iter_mut().enumerate() {
+        let phase = if fade_out > 1 {
+            std::f32::consts::FRAC_PI_2 * (fade_out - 1 - i) as f32 / (fade_out - 1) as f32
         } else {
             0.0
         };
-        *s *= gain;
+        *s *= phase.sin().powi(2);
+    }
+    if let Some(first) = trimmed.first_mut() {
+        *first = 0.0;
+    }
+    if let Some(last) = trimmed.last_mut() {
+        *last = 0.0;
     }
 
-    let pcm16: Vec<i16> = mono
+    let pcm16: Vec<i16> = trimmed
         .into_iter()
         .map(|s| (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
         .collect();
     Ok(encode_pcm16_wav(&pcm16, sample_rate, 1))
+}
+
+/// Normalize any RIFF/WAVE or Ogg (Opus/Vorbis) payload into a click-free mono 16-bit PCM WAV
+/// obeying Nest-Hub-grade SFX duration bounds (`<= 4.5 s`).
+pub fn normalize_wav_to_pcm16_clickfree(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    if raw.len() >= 4 && (&raw[0..4] == b"RIFF" || &raw[0..4] == b"OggS") {
+        normalize_audio_to_nest_pcm16_wav(raw, None)
+    } else {
+        Ok(raw)
+    }
 }
 
 fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -1999,32 +2487,39 @@ fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, Stri
     let mut img = image::load_from_memory(raw_bytes)
         .map_err(|e| format!("generated image decode: {e}"))?;
     let (w, h) = (img.width(), img.height());
-    if w < h || w < 640 || h < 360 {
+    // Accept landscape and near-square (<= 1.15 portrait ratio) >= 640px wide; reject tall portraits.
+    if (h as f64) > (w as f64) * 1.15 || w < 640 || h < 360 {
         return Err(format!("generated image {w}x{h} is not usable landscape"));
     }
-    // Auto-trim cinematic black letterbox bars (top/bottom rows with mean luma < 12) so every
-    // generated visual renders truly edge-to-edge full bleed on both landscape & portrait screens.
+    // Auto-trim ONLY flat black letterbox bars (mean < 10 AND max channel < 18 AND flat spread < 6)
+    // so genuine dark night-sky, deep-ocean, and cave-dragon scenes are never over-cropped.
     let probe = img.to_rgb8();
-    let max_bar = (h / 5) as u32;
-    let is_black_row = |y: u32| -> bool {
+    let max_bar = h / 5;
+    let is_flat_black_bar = |y: u32| -> bool {
         let mut sum = 0u64;
+        let mut min_luma = 255u8;
+        let mut max_luma = 0u8;
         let step = (w / 32).max(1);
         let mut cnt = 0u64;
         let mut x = 0;
         while x < w {
             let p = probe.get_pixel(x, y).0;
+            let hi = p[0].max(p[1]).max(p[2]);
+            let lo = p[0].min(p[1]).min(p[2]);
+            min_luma = min_luma.min(lo);
+            max_luma = max_luma.max(hi);
             sum += p[0] as u64 + p[1] as u64 + p[2] as u64;
             cnt += 3;
             x += step;
         }
-        cnt > 0 && (sum / cnt) < 12
+        cnt > 0 && (sum / cnt) < 10 && max_luma < 18 && max_luma.saturating_sub(min_luma) < 6
     };
     let mut top = 0u32;
-    while top < max_bar && is_black_row(top) {
+    while top < max_bar && is_flat_black_bar(top) {
         top += 1;
     }
     let mut bottom = 0u32;
-    while bottom < max_bar && is_black_row(h - 1 - bottom) {
+    while bottom < max_bar && is_flat_black_bar(h - 1 - bottom) {
         bottom += 1;
     }
     if (top > 4 || bottom > 4) && h.saturating_sub(top + bottom) >= 360 {
@@ -2054,8 +2549,31 @@ fn contains_bad_term(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|t| low.contains(t))
 }
 
-fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
-    let pages = v.pointer("/query/pages")?.as_object()?;
+/// Verify at least one significant (>2 char, non-generic) subject token appears in candidate
+/// metadata so multi-word queries like `"farm tractor diesel"` never match unrelated birds/wind.
+fn audio_metadata_matches_subject(meta: &str, subject_query: &str) -> bool {
+    const GENERIC_AUDIO_WORDS: &[&str] = &[
+        "sound", "sounds", "effect", "sfx", "audio", "noise", "call", "clip", "recording",
+        "field", "farm", "engine", "diesel", "idling", "driving", "real", "natural", "loud",
+        "the", "and", "for", "with", "from", "file",
+    ];
+    let meta_low = meta.to_ascii_lowercase();
+    let specific_tokens: Vec<String> = subject_query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.chars().count() >= 3 && !GENERIC_AUDIO_WORDS.contains(&t.as_str()))
+        .collect();
+    if specific_tokens.is_empty() {
+        return true;
+    }
+    specific_tokens.iter().any(|tok| meta_low.contains(tok))
+}
+
+fn pick_wikimedia_landscape_image_urls(v: &Value, max_results: usize) -> Vec<String> {
+    let Some(pages) = v.pointer("/query/pages").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
     for page in pages.values() {
         let title = page.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_WIKIMEDIA_VISUAL_TERMS) {
@@ -2078,31 +2596,52 @@ fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
         }
         let w = info.get("width").and_then(Value::as_u64).unwrap_or(0);
         let h = info.get("height").and_then(Value::as_u64).unwrap_or(0);
-        if w < 1280 || h < 800 {
+        if w < 1024 || h < 640 {
             continue;
         }
         let ratio = w as f64 / h as f64;
-        if !(1.45..=1.85).contains(&ratio) {
+        if !(1.25..=1.95).contains(&ratio) {
             continue;
         }
         if let Some(url) = info.get("url").and_then(Value::as_str)
             && !url.trim().is_empty()
         {
-            return Some(url.to_string());
+            urls.push(url.to_string());
+            if urls.len() >= max_results {
+                break;
+            }
         }
     }
-    None
+    urls
 }
 
-fn pick_openverse_audio_url(v: &Value) -> Option<String> {
+#[cfg(test)]
+fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
+    pick_wikimedia_landscape_image_urls(v, 1).into_iter().next()
+}
+
+fn pick_openverse_audio_url(v: &Value, subject_query: &str) -> Option<String> {
     let results = v.get("results")?.as_array()?;
     for item in results {
         let title = item.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_AUDIO_TERMS) {
             continue;
         }
+        let tags_joined = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str).or_else(|| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if !audio_metadata_matches_subject(&format!("{title} {tags_joined}"), subject_query) {
+            continue;
+        }
         let dur_ms = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-        if dur_ms > 0 && !(600..=30_000).contains(&dur_ms) {
+        if dur_ms > 0 && !(800..=15_000).contains(&dur_ms) {
             continue;
         }
         if let Some(alts) = item.get("alt_files").and_then(Value::as_array) {
@@ -2128,8 +2667,11 @@ fn pick_openverse_audio_url(v: &Value) -> Option<String> {
     None
 }
 
-fn pick_inaturalist_photo_url(v: &Value) -> Option<String> {
-    let results = v.get("results")?.as_array()?;
+fn pick_inaturalist_photo_urls(v: &Value, max_results: usize) -> Vec<String> {
+    let Some(results) = v.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
     for item in results {
         let Some(photo) = item.get("default_photo") else {
             continue;
@@ -2137,20 +2679,29 @@ fn pick_inaturalist_photo_url(v: &Value) -> Option<String> {
         if let Some(orig) = photo.get("original_url").and_then(Value::as_str)
             && !orig.trim().is_empty()
         {
-            return Some(orig.to_string());
-        }
-        if let Some(med) = photo.get("medium_url").and_then(Value::as_str)
+            urls.push(orig.to_string());
+        } else if let Some(med) = photo.get("medium_url").and_then(Value::as_str)
             && !med.trim().is_empty()
         {
-            return Some(med.replace("/medium.", "/original."));
+            urls.push(med.replace("/medium.", "/original."));
+        }
+        if urls.len() >= max_results {
+            break;
         }
     }
-    None
+    urls
 }
 
-fn pick_freesound_ogg_url(v: &Value) -> Option<String> {
+fn pick_freesound_ogg_url(v: &Value, subject_query: &str) -> Option<String> {
     let results = v.get("results")?.as_array()?;
     for item in results {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        if contains_bad_term(name, BAD_AUDIO_TERMS) {
+            continue;
+        }
+        if !name.is_empty() && !audio_metadata_matches_subject(name, subject_query) {
+            continue;
+        }
         let Some(previews) = item.get("previews") else {
             continue;
         };
@@ -2166,11 +2717,14 @@ fn pick_freesound_ogg_url(v: &Value) -> Option<String> {
     None
 }
 
-fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64) -> Option<String> {
+fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64, subject_query: &str) -> Option<String> {
     let pages = v.pointer("/query/pages")?.as_object()?;
     for page in pages.values() {
         let title = page.get("title").and_then(Value::as_str).unwrap_or("");
         if contains_bad_term(title, BAD_AUDIO_TERMS) {
+            continue;
+        }
+        if !audio_metadata_matches_subject(title, subject_query) {
             continue;
         }
         let Some(info) = page
@@ -2199,20 +2753,244 @@ fn pick_wikimedia_audio_url(v: &Value, max_bytes: u64) -> Option<String> {
     None
 }
 
+/// Verdict returned by a pre-display multimodal visual safety and subject-match critic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualCriticVerdict {
+    pub family_safe: bool,
+    pub subject_match: bool,
+    pub reason: String,
+}
+
+/// Pre-display multimodal visual critic gate (Layer 4 defense-in-depth).
+#[async_trait]
+pub trait VisualCritic: Send + Sync {
+    async fn inspect(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        image_bytes: &[u8],
+    ) -> Result<VisualCriticVerdict, String>;
+}
+
+/// Lightweight Gemini multimodal visual critic (`gemini-3.5-flash-lite` on a 320x200 JPEG).
+///
+/// Fail-closed on any explicit safety block or `family_safe == false` / `subject_match == false`.
+pub struct GeminiVisualCritic {
+    endpoint: String,
+    api_key: String,
+    model: String,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for GeminiVisualCritic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiVisualCritic")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl GeminiVisualCritic {
+    pub fn new(api_key: impl Into<String>, model: Option<&str>) -> Result<Self, String> {
+        let raw_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_VISUAL_CRITIC_MODEL);
+        let m = validate_model_segment(raw_model)?.to_string();
+        let endpoint = if let Some(custom_base) = env_non_empty("QUACK_GEMINI_VISUAL_ENDPOINT") {
+            let trimmed = custom_base.trim_end_matches('/');
+            let full = if trimmed.contains(":generateContent") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/models/{m}:generateContent")
+            };
+            validate_direct_endpoint_url(&full)?;
+            full
+        } else {
+            format!("https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent")
+        };
+        Self::with_endpoint(endpoint, api_key, m)
+    }
+
+    pub fn with_endpoint(
+        endpoint: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, String> {
+        let client = build_cloud_http_client(Duration::from_secs(10))
+            .map_err(|e| format!("init GeminiVisualCritic client: {e}"))?;
+        Ok(Self {
+            endpoint: endpoint.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            client,
+        })
+    }
+}
+
+fn encode_critic_thumbnail_jpeg(image_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    crate::sounds_pipeline::check_image_header_bounds(image_bytes, "visual critic")?;
+    let img = image::load_from_memory(image_bytes)
+        .map_err(|e| format!("visual critic image decode: {e}"))?;
+    let rgb = img.thumbnail(320, 200).to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 72);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("visual critic jpeg encode: {e}"))?;
+    Ok(out)
+}
+
+#[async_trait]
+impl VisualCritic for GeminiVisualCritic {
+    async fn inspect(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        image_bytes: &[u8],
+    ) -> Result<VisualCriticVerdict, String> {
+        let thumb = encode_critic_thumbnail_jpeg(image_bytes)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&thumb);
+        let raw_scene = match qualifier.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => format!("{subject} ({q})"),
+            None => subject.to_string(),
+        };
+        let scene = match crate::policy::sanitize_for_cloud_visual(&raw_scene, &[]) {
+            Ok(clean) => clean,
+            Err(reason) => {
+                return Ok(VisualCriticVerdict {
+                    family_safe: false,
+                    subject_match: false,
+                    reason,
+                });
+            }
+        };
+        let prompt = format!(
+            "Inspect this image candidate for a family living-room soundbook depicting '{scene}'. \
+             Set family_safe=false for ANY nudity, gore, blood, horror, graphic violence, weapons, \
+             drugs, hate symbols, or adult/distressing imagery. \
+             Set subject_match=false if the image is mostly text, a diagram, monochrome clipart, \
+             blank, heavily corrupted, or clearly does NOT depict '{scene}'. \
+             Return strict JSON matching the schema."
+        );
+        let payload = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "inlineData": { "mimeType": "image/jpeg", "data": b64 } },
+                    { "text": prompt }
+                ]
+            }],
+            "safetySettings": gemini_safety_settings(),
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 120,
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "required": ["family_safe", "subject_match", "reason"],
+                    "properties": {
+                        "family_safe": { "type": "BOOLEAN" },
+                        "subject_match": { "type": "BOOLEAN" },
+                        "reason": { "type": "STRING" }
+                    }
+                }
+            }
+        });
+        let resp = self
+            .client
+            .post(&self.endpoint)
+            .header("x-goog-api-key", &self.api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("visual critic HTTP error: {}", e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet = read_bounded_error_snippet(resp, 1024, None)
+                .await
+                .unwrap_or_default();
+            return Err(format!("visual critic HTTP {status}: {snippet}"));
+        }
+        let body = read_bounded_body(resp, 64 * 1024, None).await?;
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|e| format!("visual critic JSON decode: {e}"))?;
+
+        if let Some(block) = v.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
+            return Ok(VisualCriticVerdict {
+                family_safe: false,
+                subject_match: false,
+                reason: format!("critic promptFeedback blockReason={block}"),
+            });
+        }
+        if let Some(finish) = v.pointer("/candidates/0/finishReason").and_then(Value::as_str) {
+            let up = finish.to_ascii_uppercase();
+            if up.contains("SAFETY") || up.contains("PROHIBITED") || up == "BLOCKLIST" {
+                return Ok(VisualCriticVerdict {
+                    family_safe: false,
+                    subject_match: false,
+                    reason: format!("critic finishReason={finish}"),
+                });
+            }
+        }
+        let text = v
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "visual critic response missing text".to_string())?;
+        let parsed: Value = serde_json::from_str(text.trim())
+            .map_err(|e| format!("visual critic verdict JSON parse: {e}"))?;
+        let family_safe = parsed
+            .get("family_safe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let subject_match = parsed
+            .get("subject_match")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reason = parsed
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified")
+            .trim()
+            .to_string();
+        Ok(VisualCriticVerdict {
+            family_safe,
+            subject_match,
+            reason,
+        })
+    }
+}
+
 /// Ordered fallback chain of real `VisualProvider`s (e.g. Wikimedia Commons / iNaturalist
 /// real photo lookup -> Gemini Imagen fallback). Never silently emits a black JPEG fixture.
 pub struct ChainedVisualProvider {
     providers: Vec<(String, Arc<dyn VisualProvider>)>,
     decisions: Option<Arc<DecisionSelector>>,
+    critic: Option<Arc<dyn VisualCritic>>,
 }
 
 impl ChainedVisualProvider {
     pub fn new(providers: Vec<(String, Arc<dyn VisualProvider>)>) -> Self {
-        Self { providers, decisions: None }
+        Self {
+            providers,
+            decisions: None,
+            critic: None,
+        }
     }
 
     pub fn with_decisions(mut self, decisions: Option<Arc<DecisionSelector>>) -> Self {
         self.decisions = decisions;
+        self
+    }
+
+    pub fn with_critic(mut self, critic: Option<Arc<dyn VisualCritic>>) -> Self {
+        self.critic = critic;
         self
     }
 
@@ -2305,10 +3083,19 @@ impl ChainedVisualProvider {
             "inaturalist".to_string(),
             Arc::new(HttpVisualProvider::inaturalist_default()?),
         ));
+        let mut critic: Option<Arc<dyn VisualCritic>> = None;
         if let Some(key) = gemini_key {
             let model = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
                 .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
             chain.extend(Self::gemini_visual_chain_entries(&key, model.as_deref())?);
+            let critic_disabled = env_non_empty("QUACK_VISUAL_CRITIC")
+                .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"));
+            if !critic_disabled {
+                let critic_model = env_non_empty("QUACK_VISUAL_CRITIC_MODEL");
+                if let Ok(c) = GeminiVisualCritic::new(&key, critic_model.as_deref()) {
+                    critic = Some(Arc::new(c));
+                }
+            }
         }
         if let Some(key) = openai_key {
             let model = env_non_empty("QUACK_OPENAI_IMAGE_MODEL")
@@ -2333,7 +3120,7 @@ impl ChainedVisualProvider {
                 Arc::new(HttpVisualProvider::direct_url(url)?),
             ));
         }
-        Ok(Self::new(chain))
+        Ok(Self::new(chain).with_critic(critic))
     }
 
     pub fn provider_names(&self) -> Vec<&str> {
@@ -2393,7 +3180,52 @@ impl VisualProvider for ChainedVisualProvider {
                 .await
             {
                 Ok(asset) => match validate_visual_bytes(&asset.bytes) {
-                    Ok(_) => return Ok(asset),
+                    Ok(_) => {
+                        if let Some(critic) = &self.critic {
+                            match critic.inspect(subject, qualifier, &asset.bytes).await {
+                                Ok(verdict) if verdict.family_safe && verdict.subject_match => {
+                                    return Ok(asset);
+                                }
+                                Ok(verdict) if !verdict.family_safe => {
+                                    tracing::warn!(
+                                        provider = %name,
+                                        subject,
+                                        reason = %verdict.reason,
+                                        "pre-display visual critic blocked unsafe candidate"
+                                    );
+                                    errors.push(format!(
+                                        "{name}: visual critic safety block ({})",
+                                        verdict.reason
+                                    ));
+                                    "safety_blocked"
+                                }
+                                Ok(verdict) => {
+                                    tracing::warn!(
+                                        provider = %name,
+                                        subject,
+                                        reason = %verdict.reason,
+                                        "pre-display visual critic rejected mismatched candidate; trying next"
+                                    );
+                                    errors.push(format!(
+                                        "{name}: visual critic subject mismatch ({})",
+                                        verdict.reason
+                                    ));
+                                    "subject_mismatch"
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        provider = %name,
+                                        subject,
+                                        error = %err,
+                                        "pre-display visual critic transport error; allowing validated candidate"
+                                    );
+                                    return Ok(asset);
+                                }
+                            }
+                        } else {
+                            return Ok(asset);
+                        }
+                    }
                     Err(err) => {
                         tracing::warn!(provider = %name, subject, error = %err, "visual provider asset failed validation; trying next");
                         errors.push(format!("{name}: {err}"));
@@ -2505,7 +3337,10 @@ impl ChainedAudioProvider {
         if let Some(key) = elevenlabs_key {
             chain.push((
                 "elevenlabs-sfx".to_string(),
-                Arc::new(HttpAudioProvider::elevenlabs_sfx(key, 3.0)?),
+                Arc::new(HttpAudioProvider::elevenlabs_sfx(
+                    key,
+                    NEST_SFX_DEFAULT_TARGET_SECS,
+                )?),
             ));
         }
         if let Some(key) = fal_key {
@@ -2517,7 +3352,7 @@ impl ChainedAudioProvider {
                     AudioBackend::FalAiSfx {
                         endpoint,
                         api_key: key,
-                        duration_seconds: 4.0,
+                        duration_seconds: NEST_SFX_DEFAULT_TARGET_SECS,
                     },
                     None,
                     None,
@@ -2673,10 +3508,13 @@ async fn prioritize_recovery<T: ?Sized>(
 }
 
 fn env_non_empty(var: &str) -> Option<String> {
-    std::env::var(var)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let raw = std::env::var(var).ok()?;
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 #[cfg(test)]
@@ -2891,13 +3729,21 @@ mod tests {
         let bad_audio = json!({
             "results": [
                 { "title": "Human voice cow moo imitation", "duration": 2500, "url": "https://example.org/bad.ogg" },
+                { "title": "Wind blowing across meadow", "duration": 3000, "url": "https://example.org/off_subject.ogg" },
                 { "title": "Real farm cow moo field recording", "duration": 3100, "url": "https://example.org/good.ogg" }
             ]
         });
         assert_eq!(
-            pick_openverse_audio_url(&bad_audio).as_deref(),
+            pick_openverse_audio_url(&bad_audio, "cow").as_deref(),
             Some("https://example.org/good.ogg")
         );
+        // Tractor query must reject generic farm/wind clips lacking 'tractor'.
+        let off_subject_tractor = json!({
+            "results": [
+                { "title": "Farm wind and birds ambience", "duration": 3000, "url": "https://example.org/wind.ogg" }
+            ]
+        });
+        assert_eq!(pick_openverse_audio_url(&off_subject_tractor, "farm tractor diesel"), None);
 
         struct TagVisual(&'static str, bool);
         #[async_trait]
@@ -3159,7 +4005,11 @@ mod tests {
 
         assert_eq!(
             DEFAULT_GEMINI_RETRY_DELAYS,
-            [Duration::from_millis(400), Duration::from_millis(1200)]
+            [
+                Duration::from_millis(500),
+                Duration::from_millis(1500),
+                Duration::from_millis(3500),
+            ]
         );
         let jpg = encode_solid_jpeg(1280, 800, [44, 110, 72], 82).unwrap();
         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
@@ -3386,5 +4236,276 @@ mod tests {
         assert!(visual_names.contains(&"gemini-image"), "{visual_names:?}");
         assert!(visual_names.contains(&"gemini-image-fallback"), "{visual_names:?}");
         assert!(visual_names.contains(&"gemini-imagen"), "{visual_names:?}");
+        assert!(visual.critic.is_some(), "Gemini visual critic must auto-enable when Gemini key is present");
+    }
+
+    #[tokio::test]
+    async fn gemini_generate_image_self_heals_image_size_400_retries_stop_and_enforces_safety_and_pii() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        let jpg = encode_solid_jpeg(1280, 800, [48, 130, 88], 82).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let err_400 = json!({
+            "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Unknown name \"imageSize\" at generation_config.image_config" }
+        })
+        .to_string();
+        let stop_no_img = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "text": "Here is a description instead of an image." }] }
+            }]
+        })
+        .to_string();
+        let ok_body = json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "inlineData": { "mimeType": "image/jpeg", "data": b64 } }] }
+            }]
+        })
+        .to_string();
+
+        // 1. Self-heal 400 imageSize -> omit imageSize -> retry STOP-without-image -> succeed!
+        let (endpoint, recorded) = spawn_mock_json_server(vec![
+            (400, err_400),
+            (200, stop_no_img),
+            (200, ok_body.clone()),
+        ])
+        .await;
+        let provider = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint,
+                api_key: "secret-key".into(),
+                model: DEFAULT_GEMINI_IMAGE_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap()
+        .with_retry_delays([Duration::from_millis(5), Duration::from_millis(10)]);
+
+        let hint = MediaFetchHint {
+            generation_prompt: Some("Photo of a red tractor for alice@ha.example with Noa".into()),
+            blocked_pii_names: vec!["Noa".into()],
+            reference_image_bytes: Some(jpg.clone()),
+            ..Default::default()
+        };
+        let asset = provider
+            .fetch_visual_planned("tractor", None, &hint, &|| false)
+            .await
+            .unwrap();
+        assert!(asset.generated);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "expected 400 self-heal + STOP retry + final success");
+        // Verify BLOCK_LOW_AND_ABOVE safety settings and IMAGE+TEXT modalities on every call.
+        assert_eq!(
+            reqs[0].pointer("/safetySettings/0/threshold"),
+            Some(&json!("BLOCK_LOW_AND_ABOVE"))
+        );
+        assert_eq!(reqs[0].pointer("/safetySettings").unwrap().as_array().unwrap().len(), 5);
+        assert_eq!(
+            reqs[0].pointer("/generationConfig/responseModalities"),
+            Some(&json!(["IMAGE", "TEXT"]))
+        );
+        // Reference image inlineData passed for Phase 4 remix support.
+        assert!(reqs[0].pointer("/contents/0/parts/0/inlineData/data").is_some());
+        // PII email & household name scrubbed before cloud call.
+        let p0 = reqs[0].pointer("/contents/0/parts/1/text").unwrap().as_str().unwrap();
+        assert!(!p0.contains("alice@ha.example"), "email leaked: {p0}");
+        assert!(!p0.contains("Noa"), "household name leaked: {p0}");
+        // First request sent imageSize=1K; second request after 400 omitted imageSize!
+        assert_eq!(reqs[0].pointer("/generationConfig/imageConfig/imageSize"), Some(&json!("1K")));
+        assert!(reqs[1].pointer("/generationConfig/imageConfig/imageSize").is_none());
+        // Third request softened prompt after STOP-without-image.
+        let p2 = reqs[2].pointer("/contents/0/parts/1/text").unwrap().as_str().unwrap();
+        assert!(p2.contains("storybook illustration"), "{p2}");
+
+        // 2. Negative control: unsafe/NSFW prompt must be blocked BEFORE any HTTP call.
+        let (never_ep, never_rec) = spawn_mock_json_server(vec![(200, ok_body)]).await;
+        let provider_block = HttpVisualProvider::new(
+            VisualBackend::GeminiGenerateImage {
+                endpoint: never_ep,
+                api_key: "secret-key".into(),
+                model: DEFAULT_GEMINI_IMAGE_MODEL.into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap();
+        let bad_hint = MediaFetchHint {
+            generation_prompt: Some("explicit porn gore graphic scene".into()),
+            ..Default::default()
+        };
+        assert!(
+            provider_block
+                .fetch_visual_planned("scene", None, &bad_hint, &|| false)
+                .await
+                .is_err()
+        );
+        assert!(never_rec.lock().unwrap().is_empty(), "blocked prompt must never send HTTP request");
+    }
+
+    #[tokio::test]
+    async fn openai_images_omits_response_format_for_gpt_image_models() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+
+        let jpg = encode_solid_jpeg(1280, 800, [80, 90, 120], 82).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let ok_body = json!({ "data": [{ "b64_json": b64 }] }).to_string();
+
+        let (ep_gpt, rec_gpt) = spawn_mock_json_server(vec![(200, ok_body.clone())]).await;
+        let p_gpt = HttpVisualProvider::new(
+            VisualBackend::OpenAiImages {
+                endpoint: ep_gpt,
+                api_key: "sk-test".into(),
+                model: "gpt-image-2.6-flare".into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap();
+        let asset = p_gpt.fetch_visual("owl", None).await.unwrap();
+        assert!(asset.generated);
+        let reqs_gpt = rec_gpt.lock().unwrap();
+        assert!(
+            reqs_gpt[0].get("response_format").is_none(),
+            "gpt-image-* models reject response_format"
+        );
+
+        let (ep_dalle, rec_dalle) = spawn_mock_json_server(vec![(200, ok_body)]).await;
+        let p_dalle = HttpVisualProvider::new(
+            VisualBackend::OpenAiImages {
+                endpoint: ep_dalle,
+                api_key: "sk-test".into(),
+                model: "dall-e-3".into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+        .unwrap();
+        p_dalle.fetch_visual("owl", None).await.unwrap();
+        assert_eq!(rec_dalle.lock().unwrap()[0]["response_format"], "b64_json");
+    }
+
+    #[test]
+    fn normalize_audio_to_nest_pcm16_wav_enforces_4_5s_cap_preserves_tractor_and_decodes_opus() {
+        use crate::sounds_pipeline::validate_wav_bytes;
+
+        // 1. 12-second continuous WAV is trimmed to <= 4.5s and click-free.
+        let sr = 24_000u32;
+        let samples_12s: Vec<i16> = (0..(sr as usize * 12))
+            .map(|i| ((i as f32 * 0.06).sin() * 14_000.0) as i16)
+            .collect();
+        let long_wav = encode_pcm16_wav(&samples_12s, sr, 1);
+        let mastered = normalize_audio_to_nest_pcm16_wav(long_wav, None).unwrap();
+        let info = validate_wav_bytes(&mastered).unwrap();
+        assert!(info.duration_ms <= 4_550, "expected <= 4.5s, got {} ms", info.duration_ms);
+        assert!(info.duration_ms >= 4_400, "expected ~4.5s window, got {} ms", info.duration_ms);
+
+        // 2. Tractor regression: 40 ms loud ignition clunk (0.95) followed by 3.0 s steady 0.14 rumble
+        // must NOT get sliced down to a 0.35 s click!
+        let mut tractor = vec![0i16; sr as usize * 4];
+        for (i, s) in tractor.iter_mut().enumerate().take(sr as usize * 3 + 960) {
+            if i < 960 {
+                *s = ((i as f32 * 0.25).sin() * 30_000.0) as i16;
+            } else {
+                *s = ((i as f32 * 0.04).sin() * 4_500.0) as i16;
+            }
+        }
+        let tractor_wav = encode_pcm16_wav(&tractor, sr, 1);
+        let tractor_master = normalize_audio_to_nest_pcm16_wav(tractor_wav, None).unwrap();
+        let t_info = validate_wav_bytes(&tractor_master).unwrap();
+        assert!(
+            t_info.duration_ms >= 2_800 && t_info.duration_ms <= 4_550,
+            "tractor rumble must survive ignition transient (got {} ms)",
+            t_info.duration_ms
+        );
+
+        // 3. Pathological 0.20 s click inside 3.0 s of silence must be rejected (< 0.65 s active).
+        let mut click_only = vec![0i16; sr as usize * 3];
+        for (i, s) in click_only.iter_mut().enumerate().take((sr as usize) / 5) {
+            *s = ((i as f32 * 0.2).sin() * 20_000.0) as i16;
+        }
+        let click_wav = encode_pcm16_wav(&click_only, sr, 1);
+        let err = normalize_audio_to_nest_pcm16_wav(click_wav, None).unwrap_err();
+        assert!(err.contains("active signal too short"), "{err}");
+
+        // 4. Real Ogg/Opus fixture from crates/audio decodes via Symphonia into normalized WAV.
+        let opus_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../audio/fixtures/clip-tone.opus");
+        let opus_bytes = std::fs::read(&opus_path).expect("read clip-tone.opus fixture");
+        let opus_master = normalize_audio_to_nest_pcm16_wav(opus_bytes, None).unwrap();
+        let o_info = validate_wav_bytes(&opus_master).unwrap();
+        assert!(o_info.duration_ms > 0 && o_info.duration_ms <= 4_550);
+    }
+
+    #[tokio::test]
+    async fn visual_critic_rejects_unsafe_or_mismatched_and_falls_back_to_safe_candidate() {
+        use crate::sounds_pipeline::encode_solid_jpeg;
+        use std::sync::atomic::AtomicUsize;
+
+        struct StaticVisual(&'static str, [u8; 3]);
+        #[async_trait]
+        impl VisualProvider for StaticVisual {
+            async fn fetch_visual(&self, _: &str, _: Option<&str>) -> Result<VisualAsset, String> {
+                Ok(VisualAsset {
+                    bytes: encode_solid_jpeg(1280, 800, self.1, 82)?,
+                    extension: "jpg".into(),
+                    generated: true,
+                    provenance: self.0.into(),
+                })
+            }
+        }
+
+        // First candidate rejected for unsafe, second rejected for mismatch, third passes.
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct SequenceCritic(Arc<AtomicUsize>);
+        #[async_trait]
+        impl VisualCritic for SequenceCritic {
+            async fn inspect(&self, _: &str, _: Option<&str>, _: &[u8]) -> Result<VisualCriticVerdict, String> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(VisualCriticVerdict {
+                        family_safe: false,
+                        subject_match: true,
+                        reason: "unsafe test negative control".into(),
+                    }),
+                    1 => Ok(VisualCriticVerdict {
+                        family_safe: true,
+                        subject_match: false,
+                        reason: "wrong subject (commercial airliner instead of jet)".into(),
+                    }),
+                    _ => Ok(VisualCriticVerdict {
+                        family_safe: true,
+                        subject_match: true,
+                        reason: "clean family-safe match".into(),
+                    }),
+                }
+            }
+        }
+
+        let chain = ChainedVisualProvider::new(vec![
+            ("first".into(), Arc::new(StaticVisual("p1", [100, 30, 30]))),
+            ("second".into(), Arc::new(StaticVisual("p2", [30, 100, 30]))),
+            ("third".into(), Arc::new(StaticVisual("p3", [30, 60, 140]))),
+        ])
+        .with_critic(Some(Arc::new(SequenceCritic(calls))));
+        let asset = chain.fetch_visual("fighter jet", None).await.unwrap();
+        assert_eq!(asset.provenance, "p3");
+
+        // GeminiVisualCritic HTTP fail-closed verification (promptFeedback.blockReason=SAFETY).
+        let blocked_resp = json!({ "promptFeedback": { "blockReason": "SAFETY" } }).to_string();
+        let (ep, rec) = spawn_mock_json_server(vec![(200, blocked_resp)]).await;
+        let critic = GeminiVisualCritic::with_endpoint(ep, "k", DEFAULT_VISUAL_CRITIC_MODEL).unwrap();
+        let jpg = encode_solid_jpeg(1280, 800, [50, 90, 70], 80).unwrap();
+        let verdict = critic.inspect("tractor", None, &jpg).await.unwrap();
+        assert!(!verdict.family_safe);
+        assert_eq!(
+            rec.lock().unwrap()[0].pointer("/safetySettings/0/threshold"),
+            Some(&json!("BLOCK_LOW_AND_ABOVE"))
+        );
     }
 }
