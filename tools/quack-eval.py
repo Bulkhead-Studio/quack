@@ -1359,6 +1359,48 @@ def _strict_nonneg_finite_num(value: Any, field: str) -> float:
     return num
 
 
+def _validate_nonempty_str(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"expected non-empty string for '{field}'")
+    return value
+
+
+def _validate_artifacts(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"expected list of strings for '{field}'")
+    for idx, item in enumerate(value):
+        _validate_nonempty_str(item, f"{field}[{idx}]")
+    return value
+
+
+def _json_trees_equal(left: Any, right: Any) -> bool:
+    stack: list[tuple[Any, Any]] = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if type(a) is bool or type(b) is bool:
+            if a is not b:
+                return False
+            continue
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if a != b:
+                return False
+            continue
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            if a.keys() != b.keys():
+                return False
+            for key in a:
+                stack.append((a[key], b[key]))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
+
+
 def _count_nested_skipped(subchecks: Any) -> int:
     if not isinstance(subchecks, list):
         return 0
@@ -1383,31 +1425,44 @@ def _validate_c1_gates(
 
     t_pass = t_skip = t_fail = all_skip = all_fail = 0
     seen_top_ids: set[str] = set()
-    stack: list[tuple[Any, bool]] = [(node, True) for node in reversed(raw_gates)]
+    stack: list[tuple[Any, bool, set[str]]] = [
+        (node, True, seen_top_ids) for node in reversed(raw_gates)
+    ]
     while stack:
-        node, top_level = stack.pop()
+        node, top_level, sibling_ids = stack.pop()
         if not isinstance(node, dict):
             raise ValueError("expected JSON object entry in 'gates'/'subchecks'")
         gid = node.get("id")
         if not isinstance(gid, str) or not gid.strip():
             raise ValueError("gate/subcheck entry missing non-empty string 'id'")
+        if gid in sibling_ids:
+            kind = "top-level gate" if top_level else "nested subcheck"
+            raise ValueError(f"duplicate {kind} id {gid!r}")
+        sibling_ids.add(gid)
         status = node.get("status")
         if status not in ("pass", "skip", "fail"):
             raise ValueError(f"invalid gate status {status!r}")
         if top_level:
-            if gid in seen_top_ids:
-                raise ValueError(f"duplicate top-level gate id {gid!r}")
-            seen_top_ids.add(gid)
             if "duration_ms" not in node:
                 raise ValueError(f"gate {gid!r} missing 'duration_ms'")
             _strict_nonneg_finite_num(node["duration_ms"], f"gates[{gid!r}].duration_ms")
             if not isinstance(node.get("details"), str):
                 raise ValueError(f"gate {gid!r} missing string 'details'")
+            if "repro_cmd" not in node:
+                raise ValueError(f"gate {gid!r} missing 'repro_cmd'")
+            _validate_nonempty_str(node["repro_cmd"], f"gates[{gid!r}].repro_cmd")
+            if "artifacts" not in node:
+                raise ValueError(f"gate {gid!r} missing 'artifacts'")
+            _validate_artifacts(node["artifacts"], f"gates[{gid!r}].artifacts")
         else:
             if "duration_ms" in node:
                 _strict_nonneg_finite_num(node["duration_ms"], f"subcheck[{gid!r}].duration_ms")
             if "details" in node and not isinstance(node["details"], str):
                 raise ValueError(f"subcheck {gid!r} has non-string 'details'")
+            if "repro_cmd" in node:
+                _validate_nonempty_str(node["repro_cmd"], f"subcheck[{gid!r}].repro_cmd")
+            if "artifacts" in node:
+                _validate_artifacts(node["artifacts"], f"subcheck[{gid!r}].artifacts")
         if status == "pass" and top_level:
             t_pass += 1
         elif status == "skip":
@@ -1422,8 +1477,9 @@ def _validate_c1_gates(
             sub = node["subchecks"]
             if not isinstance(sub, list):
                 raise ValueError("expected 'subchecks' list in gate")
+            child_seen: set[str] = set()
             for child in reversed(sub):
-                stack.append((child, False))
+                stack.append((child, False, child_seen))
     missing = [req_id for req_id in REQUIRED_C1_GATE_IDS if req_id not in seen_top_ids]
     if missing:
         raise ValueError(f"scorecard missing required C1 gates: {', '.join(missing)}")
@@ -1724,9 +1780,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 rep_failed,
                 rep_all_skipped,
                 rep_all_failed,
-            ) or [(g["id"], g["status"]) for g in c1_subchecks] != [
-                (g["id"], g["status"]) for g in rep_subchecks
-            ]:
+            ) or not _json_trees_equal(c1_subchecks, rep_subchecks):
                 raise ValueError("stdout scorecard does not match c1-scores.json")
         else:
             c1_subchecks = rep_subchecks
