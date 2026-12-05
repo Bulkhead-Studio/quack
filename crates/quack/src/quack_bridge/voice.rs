@@ -3342,6 +3342,7 @@ impl QuackApplianceController {
                 cancel_bg.load(Ordering::Acquire).then_some(voice_sound).flatten()
             }) {
                 runtime.ctx.sounds.stop_presentation(id);
+                let _ = runtime.ctx.ambient.stop_if_owner(id);
                 ui_dirty.mark();
             }
             let preserve_idle = preserve_resume_bg.load(Ordering::Acquire) || idle_timeout_closed;

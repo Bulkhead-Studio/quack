@@ -583,6 +583,10 @@ pub struct CreatePackMetadata {
 /// Pure-Rust async Pack creation, LRU cache, and archive re-hydration manager.
 pub struct SoundsPipeline {
     root_dir: PathBuf,
+    /// Pinned directory descriptor for `root_dir` (`O_DIRECTORY | O_CLOEXEC`) opened once at startup
+    /// so all non-personal visual reads, remix writes, rollbacks, and pin updates stay anchored to
+    /// the original directory inode without re-resolving root pathnames.
+    root_dir_fd: Arc<crate::policy::ContainedDir>,
     archive_dir: Option<PathBuf>,
     budget: PackBudget,
     visual_provider: Arc<dyn VisualProvider>,
@@ -618,6 +622,7 @@ impl SoundsPipeline {
         let root_dir = root_dir.into();
         std::fs::create_dir_all(&root_dir)
             .map_err(|e| format!("create packs root dir: {e}"))?;
+        let root_dir_fd = Arc::new(crate::policy::ContainedDir::open_root(&root_dir)?);
         std::fs::create_dir_all(root_dir.join(".staging"))
             .map_err(|e| format!("create staging dir: {e}"))?;
         if let Some(ref adir) = archive_dir {
@@ -626,6 +631,7 @@ impl SoundsPipeline {
         let (ready_tx, _) = broadcast::channel(32);
         let pipeline = Self {
             root_dir,
+            root_dir_fd,
             archive_dir,
             budget,
             visual_provider,
@@ -1207,6 +1213,8 @@ impl SoundsPipeline {
 pub struct RemixVisualResult {
     pub pack_dir: PathBuf,
     pub image_id: String,
+    pub image_index: usize,
+    pub updated_pack: SoundPackEntry,
     pub path: PathBuf,
     pub relative_path: String,
     pub safe_variant_label: String,
@@ -1222,8 +1230,9 @@ pub struct RemixVisualResult {
 
 static REMIX_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Losslessly update or insert the top-level `pinned = <bool>` key in raw `pack.toml` text
-/// without touching `[[photos]]`, `[[images]]`, `sha256`, attribution, or comments.
+/// Losslessly update or insert the top-level `pinned = <bool>` key (including quoted `"pinned"` /
+/// `'pinned'` forms) in raw `pack.toml` text without touching `[[photos]]`, `[[images]]`, `sha256`,
+/// attribution, or comments.
 fn update_toml_top_level_pinned(raw: &str, pinned: bool) -> Result<String, String> {
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_top_level = true;
@@ -1241,8 +1250,8 @@ fn update_toml_top_level_pinned(raw: &str, pinned: bool) -> Result<String, Strin
             continue;
         }
         if in_top_level
-            && let Some(rest) = trimmed.strip_prefix("pinned")
-            && rest.trim_start().starts_with('=')
+            && let Some((lhs, _)) = trimmed.split_once('=')
+            && lhs.trim().trim_matches(|c| c == '"' || c == '\'') == "pinned"
         {
             if !replaced {
                 out_lines.push(pinned_line.clone());
@@ -1335,13 +1344,14 @@ impl SoundsPipeline {
         }
         let provenance = selected_img.and_then(|img| img.provenance.as_deref());
 
-        // Descriptor-relative O_NOFOLLOW validation + read (zero TOCTOU) + EXIF/GPS-free JPEG re-encode.
+        // Pinned-root descriptor-relative O_NOFOLLOW validation + read (zero TOCTOU) + EXIF-free JPEG re-encode.
         const MAX_REF_BYTES: u64 = 12 * 1024 * 1024;
         let root_for_read = self.root_dir.clone();
+        let root_fd_for_read = Arc::clone(&self.root_dir_fd);
         let ref_path_owned = PathBuf::from(ref_path_str);
         let prov_owned = provenance.map(String::from);
         let (canonical_ref, clean_ref_jpeg) = tokio::task::spawn_blocking(move || {
-            let (canon, raw_bytes) = crate::policy::open_validated_non_personal_visual(
+            let (canon, raw_bytes) = root_fd_for_read.open_validated_non_personal_visual(
                 &root_for_read,
                 &ref_path_owned,
                 prov_owned.as_deref(),
@@ -1383,8 +1393,7 @@ impl SoundsPipeline {
         let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_bytes);
         let digest = sha256_hex(&compact_bytes);
 
-        let canonical_root = std::fs::canonicalize(&self.root_dir)
-            .map_err(|e| format!("canonicalize packs root: {e}"))?;
+        let canonical_root = self.root_dir_fd.canonical_path().to_path_buf();
         // Resolve the actual owning pack directory from `canonical_ref` (supports both
         // `<packs_dir>/<id>/` and legacy `<packs_dir>/installed/<id>/` while staying strictly inside root).
         let pack_dir = {
@@ -1419,10 +1428,14 @@ impl SoundsPipeline {
             return Err("remix pack relative directory is empty".into());
         }
 
-        // Allocate unique filename + image ID AND commit JPEG + lossless `pack.toml` append
-        // atomically under `self.pack_manifest_lock` (serialized with `set_pinned` and other remixes).
+        // Allocate unique filename + image ID AND commit JPEG + lossless `pack.toml` append +
+        // catalog registration + SQLite FTS5 variant-label update atomically under ONE
+        // `self.pack_manifest_lock` and ONE pinned `pack_dir_fd` / `photos_dir_fd` pair!
         let lock = Arc::clone(&self.pack_manifest_lock);
-        let root_dir = self.root_dir.clone();
+        let root_fd = Arc::clone(&self.root_dir_fd);
+        let catalog = Arc::clone(&self.catalog);
+        let pack_index = Arc::clone(&self.pack_index);
+        let pack_fallback = pack.clone();
         let pack_id = pack.id.clone();
         let ext_owned = ext.to_string();
         let provenance_out = asset.provenance.clone();
@@ -1431,131 +1444,175 @@ impl SoundsPipeline {
         let digest_c = digest.clone();
         let pack_dir_c = pack_dir.clone();
 
-        let (image_id, final_path, relative_path) = tokio::task::spawn_blocking(move || {
-            let _guard = lock.lock().unwrap();
-            let epoch_ms = Utc::now().timestamp_millis().max(0);
-            let seq = REMIX_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let file_name = format!("remix_{epoch_ms}_{seq}.{ext_owned}");
-            let image_id = format!("{pack_id}-remix-{epoch_ms}-{seq}");
-            let relative_path = format!("photos/{file_name}");
+        let (image_id, final_path, relative_path, updated_pack, image_index) =
+            tokio::task::spawn_blocking(move || {
+                let _guard = lock.lock().unwrap();
+                let epoch_ms = Utc::now().timestamp_millis().max(0);
+                let seq = REMIX_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let file_name = format!("remix_{epoch_ms}_{seq}.{ext_owned}");
+                let image_id = format!("{pack_id}-remix-{epoch_ms}-{seq}");
+                let relative_path = format!("photos/{file_name}");
 
-            let mut photos_segs: Vec<&str> = rel_pack_segs.iter().map(String::as_str).collect();
-            photos_segs.push("photos");
-            let pack_segs: Vec<&str> = rel_pack_segs.iter().map(String::as_str).collect();
+                let pack_segs: Vec<&str> = rel_pack_segs.iter().map(String::as_str).collect();
+                // Pin `pack_dir_fd` and `photos_dir_fd` ONCE from `root_fd` so write, manifest
+                // update, and error rollback all target the exact same verified directory inodes.
+                let pack_dir_fd = root_fd
+                    .open_dir_chain(&pack_segs, false)
+                    .map_err(|e| format!("open remix pack dir fd: {e}"))?;
+                let photos_dir_fd = pack_dir_fd
+                    .open_subdir("photos", true)
+                    .map_err(|e| format!("open remix photos dir fd: {e}"))?;
 
-            // 1. Descriptor-relative atomic JPEG write strictly inside `<root>/<pack>/photos/`.
-            let final_path = crate::policy::write_contained_file_atomic(
-                &root_dir,
-                &photos_segs,
-                &file_name,
-                &compact_bytes,
-                true,
-            )
-            .map_err(|e| format!("commit remix visual atomically: {e}"))?;
+                // 1. Atomic JPEG write directly inside `photos_dir_fd`.
+                let final_path = photos_dir_fd
+                    .write_file_atomic(&file_name, &compact_bytes)
+                    .map_err(|e| format!("commit remix visual atomically: {e}"))?;
 
-            // 2. Descriptor-relative lossless `pack.toml` read + TOML-parsed array detection +
-            //    validation + atomic commit. On ANY failure, unlink the newly written JPEG so
-            //    zero orphan file is left behind!
-            let manifest_res: Result<(), String> = (|| {
-                let toml_bytes = crate::policy::read_contained_file_nofollow(
-                    &root_dir,
-                    &pack_dir_c.join("pack.toml"),
-                    1024 * 1024,
-                )
-                .map_err(|e| format!("read pack.toml for remix append: {e}"))?;
-                let existing = String::from_utf8(toml_bytes)
-                    .map_err(|e| format!("pack.toml is not valid UTF-8: {e}"))?;
-                let parsed_val: toml::Value = toml::from_str(&existing)
-                    .map_err(|e| format!("parse existing pack.toml: {e}"))?;
-                let uses_photos_array = parsed_val
-                    .as_table()
-                    .is_some_and(|t| t.contains_key("photos") && !t.contains_key("images"));
+                // 2. Lossless `pack.toml` read + TOML-parsed array detection + validation + atomic
+                //    write directly inside `pack_dir_fd`. Roll back JPEG via `photos_dir_fd` on error!
+                let manifest_res: Result<(), String> = (|| {
+                    let (_, toml_bytes) = pack_dir_fd
+                        .read_file("pack.toml", 1024 * 1024)
+                        .map_err(|e| format!("read pack.toml for remix append: {e}"))?;
+                    let existing = String::from_utf8(toml_bytes)
+                        .map_err(|e| format!("pack.toml is not valid UTF-8: {e}"))?;
+                    let parsed_val: toml::Value = toml::from_str(&existing)
+                        .map_err(|e| format!("parse existing pack.toml: {e}"))?;
+                    let uses_photos_array = parsed_val
+                        .as_table()
+                        .is_some_and(|t| t.contains_key("photos") && !t.contains_key("images"));
 
-                let q = |s: &str| toml::Value::String(s.to_string()).to_string();
-                let entry_block = if uses_photos_array {
-                    format!(
-                        "\n[[photos]]\n\
-                         id = {}\n\
-                         file = {}\n\
-                         width = {}\n\
-                         height = {}\n\
-                         bytes = {}\n\
-                         sha256 = {}\n\
-                         focal_x = {:.3}\n\
-                         focal_y = {:.3}\n\
-                         portrait_mode = \"cover\"\n\
-                         variant_label = {}\n\
-                         caption = {}\n\
-                         generated = true\n\
-                         source = {}\n",
-                        q(&image_id),
-                        q(&relative_path),
-                        width,
-                        height,
-                        compact_bytes.len(),
-                        q(&digest_c),
-                        focal_x,
-                        focal_y,
-                        q(&safe_variant_label_c),
-                        q(&safe_caption_c),
-                        q(&provenance_out),
-                    )
-                } else {
-                    format!(
-                        "\n[[images]]\n\
-                         id = {}\n\
-                         path = {}\n\
-                         focal_x = {:.3}\n\
-                         focal_y = {:.3}\n\
-                         portrait_mode = \"cover\"\n\
-                         variant_label = {}\n\
-                         caption = {}\n\
-                         generated = true\n\
-                         provenance = {}\n",
-                        q(&image_id),
-                        q(&relative_path),
-                        focal_x,
-                        focal_y,
-                        q(&safe_variant_label_c),
-                        q(&safe_caption_c),
-                        q(&provenance_out),
-                    )
-                };
+                    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+                    let entry_block = if uses_photos_array {
+                        format!(
+                            "\n[[photos]]\n\
+                             id = {}\n\
+                             file = {}\n\
+                             width = {}\n\
+                             height = {}\n\
+                             bytes = {}\n\
+                             sha256 = {}\n\
+                             focal_x = {:.3}\n\
+                             focal_y = {:.3}\n\
+                             portrait_mode = \"cover\"\n\
+                             variant_label = {}\n\
+                             caption = {}\n\
+                             generated = true\n\
+                             source = {}\n",
+                            q(&image_id),
+                            q(&relative_path),
+                            width,
+                            height,
+                            compact_bytes.len(),
+                            q(&digest_c),
+                            focal_x,
+                            focal_y,
+                            q(&safe_variant_label_c),
+                            q(&safe_caption_c),
+                            q(&provenance_out),
+                        )
+                    } else {
+                        format!(
+                            "\n[[images]]\n\
+                             id = {}\n\
+                             path = {}\n\
+                             focal_x = {:.3}\n\
+                             focal_y = {:.3}\n\
+                             portrait_mode = \"cover\"\n\
+                             variant_label = {}\n\
+                             caption = {}\n\
+                             generated = true\n\
+                             provenance = {}\n",
+                            q(&image_id),
+                            q(&relative_path),
+                            focal_x,
+                            focal_y,
+                            q(&safe_variant_label_c),
+                            q(&safe_caption_c),
+                            q(&provenance_out),
+                        )
+                    };
 
-                let mut combined = existing;
-                if !combined.ends_with('\n') {
-                    combined.push('\n');
+                    let mut combined = existing;
+                    if !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&entry_block);
+                    let _: SoundPackTomlManifest = toml::from_str(&combined)
+                        .map_err(|e| format!("validate appended pack.toml: {e}"))?;
+                    let _ = pack_dir_fd
+                        .write_file_atomic("pack.toml", combined.as_bytes())
+                        .map_err(|e| format!("persist pack.toml: {e}"))?;
+                    Ok(())
+                })();
+
+                if let Err(err) = manifest_res {
+                    if let Err(uerr) = photos_dir_fd.unlink_file(&file_name) {
+                        tracing::warn!(
+                            pack_id = %pack_id,
+                            file = %file_name,
+                            error = %uerr,
+                            "remix rollback unlink failed"
+                        );
+                    }
+                    return Err(err);
                 }
-                combined.push_str(&entry_block);
-                let _: SoundPackTomlManifest = toml::from_str(&combined)
-                    .map_err(|e| format!("validate appended pack.toml: {e}"))?;
-                let _ = crate::policy::write_contained_file_atomic(
-                    &root_dir,
-                    &pack_segs,
-                    "pack.toml",
-                    combined.as_bytes(),
-                    false,
-                )
-                .map_err(|e| format!("persist pack.toml: {e}"))?;
-                Ok(())
-            })();
 
-            if let Err(err) = manifest_res {
-                let _ = crate::policy::unlink_contained_file_nofollow(
-                    &root_dir,
-                    &photos_segs,
-                    &file_name,
+                // 3. Publish into catalog + SQLite FTS5 while STILL holding `pack_manifest_lock`,
+                //    using `add_variant_label` so concurrent pins/remixes never overwrite each other.
+                let mut new_img = crate::state::SoundImage::new(
+                    image_id.clone(),
+                    final_path.display().to_string(),
                 );
-                return Err(err);
-            }
-            Ok::<(String, PathBuf, String), String>((image_id, final_path, relative_path))
-        })
-        .await
-        .map_err(|e| format!("remix atomic commit task failed: {e}"))??;
+                new_img.variant_label = Some(safe_variant_label_c.clone());
+                new_img.caption = Some(safe_caption_c.clone());
+                new_img.generated = true;
+                new_img.provenance = Some(provenance_out);
+                new_img.focal_x = focal_x;
+                new_img.focal_y = focal_y;
+                new_img.portrait_mode = "cover".to_string();
+
+                let mut updated_pack = catalog.get_pack(&pack_id).unwrap_or(pack_fallback);
+                updated_pack.images.push(new_img);
+                let image_index = updated_pack.images.len().saturating_sub(1);
+                catalog.register_pack(updated_pack.clone());
+
+                let fallback_rec = PackRecord {
+                    canonical_id: updated_pack.id.clone(),
+                    subject: updated_pack.subject.clone(),
+                    title: updated_pack.title.clone(),
+                    qualifier: updated_pack.qualifier.clone().unwrap_or_default(),
+                    tags: updated_pack.tags.join(", "),
+                    category: updated_pack
+                        .category
+                        .clone()
+                        .unwrap_or_else(|| "everyday".into()),
+                    generated: updated_pack.generated,
+                    pinned: updated_pack.pinned,
+                    local_path: Some(pack_dir_c.display().to_string()),
+                    sha256: digest_c,
+                    visual_format: "jpeg".into(),
+                    audio_format: "wav".into(),
+                    ..Default::default()
+                };
+                pack_index.add_variant_label(&pack_id, &safe_variant_label_c, &fallback_rec)?;
+
+                Ok::<(String, PathBuf, String, SoundPackEntry, usize), String>((
+                    image_id,
+                    final_path,
+                    relative_path,
+                    updated_pack,
+                    image_index,
+                ))
+            })
+            .await
+            .map_err(|e| format!("remix atomic commit task failed: {e}"))??;
 
         Ok(RemixVisualResult {
             pack_dir,
             image_id,
+            image_index,
+            updated_pack,
             path: final_path,
             relative_path,
             safe_variant_label,
@@ -1573,54 +1630,29 @@ impl SoundsPipeline {
 
 impl SoundsPipeline {
     /// Toggle pin status on a Pack in SQLite FTS5, on-disk `pack.toml` (losslessly under
-    /// `self.pack_manifest_lock`, preserving `[[photos]]`/hashes/attribution), legacy
-    /// `manifest.json` if present, and live SoundsCatalog so favorites are protected from LRU eviction.
+    /// `self.pack_manifest_lock` and pinned `self.root_dir_fd`, preserving `[[photos]]`/hashes/
+    /// attribution), legacy `manifest.json` if present, and live SoundsCatalog.
     pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {
         let _guard = self.pack_manifest_lock.lock().unwrap();
         let updated = self.pack_index.set_pinned(canonical_id, pinned)?;
 
-        // Support both `<root>/installed/<id>` and flat `<root>/<id>` pack directories.
-        let candidates: Vec<(Vec<&str>, PathBuf)> = vec![
-            (vec!["installed", canonical_id], self.installed_dir().join(canonical_id)),
-            (vec![canonical_id], self.root_dir.join(canonical_id)),
-        ];
-        for (dir_segs, pack_dir) in candidates {
-            let toml_path = pack_dir.join("pack.toml");
-            if toml_path.is_file()
-                && let Ok(bytes) = crate::policy::read_contained_file_nofollow(
-                    &self.root_dir,
-                    &toml_path,
-                    1024 * 1024,
-                )
+        // Support both flat `<root>/<id>` and legacy `<root>/installed/<id>` anchored at `root_dir_fd`.
+        for dir_segs in [vec![canonical_id], vec!["installed", canonical_id]] {
+            let Ok(pack_dir_fd) = self.root_dir_fd.open_dir_chain(&dir_segs, false) else {
+                continue;
+            };
+            if let Ok((_, bytes)) = pack_dir_fd.read_file("pack.toml", 1024 * 1024)
                 && let Ok(raw) = String::from_utf8(bytes)
                 && let Ok(patched) = update_toml_top_level_pinned(&raw, pinned)
             {
-                let _ = crate::policy::write_contained_file_atomic(
-                    &self.root_dir,
-                    &dir_segs,
-                    "pack.toml",
-                    patched.as_bytes(),
-                    false,
-                );
+                let _ = pack_dir_fd.write_file_atomic("pack.toml", patched.as_bytes());
             }
-            let manifest_path = pack_dir.join("manifest.json");
-            if manifest_path.is_file()
-                && let Ok(bytes) = crate::policy::read_contained_file_nofollow(
-                    &self.root_dir,
-                    &manifest_path,
-                    1024 * 1024,
-                )
+            if let Ok((_, bytes)) = pack_dir_fd.read_file("manifest.json", 1024 * 1024)
                 && let Ok(mut manifest) = serde_json::from_slice::<PackManifest>(&bytes)
             {
                 manifest.pinned = pinned;
                 if let Ok(encoded) = serde_json::to_vec_pretty(&manifest) {
-                    let _ = crate::policy::write_contained_file_atomic(
-                        &self.root_dir,
-                        &dir_segs,
-                        "manifest.json",
-                        &encoded,
-                        false,
-                    );
+                    let _ = pack_dir_fd.write_file_atomic("manifest.json", &encoded);
                 }
             }
         }

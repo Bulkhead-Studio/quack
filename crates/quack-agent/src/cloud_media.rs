@@ -2527,6 +2527,17 @@ pub fn normalize_audio_to_nest_pcm16_wav(
         .collect();
 
     // 5. Final post-mastered PCM16 verification gate (exact parity with `audit_packs.py`).
+    let first_2ms_n = ((sample_rate as usize * 2) / 1000).min(pcm16.len());
+    let first_2ms_peak = pcm16[..first_2ms_n]
+        .iter()
+        .map(|&s| s.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if first_2ms_peak >= 300 {
+        return Err(format!(
+            "mastered audio start click (first_2ms_peak={first_2ms_peak} >= 300)"
+        ));
+    }
     let mastered_ms = ((pcm16.len() as f64) * 1000.0 / (sample_rate as f64)).round() as u64;
     if !(650..=4550).contains(&mastered_ms) {
         return Err(format!(
@@ -2534,9 +2545,20 @@ pub fn normalize_audio_to_nest_pcm16_wav(
         ));
     }
     let mastered_peak = pcm16.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
-    if mastered_peak < 1800 {
+    let whole_rms = (pcm16
+        .iter()
+        .map(|&s| (s as f64) * (s as f64))
+        .sum::<f64>()
+        / (pcm16.len().max(1) as f64))
+        .sqrt();
+    let rms_dbfs = if whole_rms > 0.0 {
+        20.0 * (whole_rms / 32768.0).log10()
+    } else {
+        -120.0
+    };
+    if mastered_peak < 1800 || rms_dbfs < -42.0 {
         return Err(format!(
-            "mastered audio too quiet (peak={mastered_peak} < 1800)"
+            "mastered audio too quiet (peak={mastered_peak}, rms={rms_dbfs:.2} dBFS)"
         ));
     }
     if mastered_peak > 31_800 {
@@ -3050,18 +3072,25 @@ impl VisualCritic for GeminiVisualCritic {
                 reason: format!("critic promptFeedback blockReason={block}"),
             });
         }
-        if let Some(finish) = v
+        let finish = v
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let up = finish.to_ascii_uppercase();
-            if up != "STOP" {
+            .filter(|s| !s.is_empty());
+        match finish {
+            Some(f) if f.eq_ignore_ascii_case("STOP") => {}
+            Some(f) => {
                 return Ok(VisualCriticVerdict {
                     family_safe: false,
                     subject_match: false,
-                    reason: format!("critic non-STOP finishReason={finish}"),
+                    reason: format!("critic non-STOP finishReason={f}"),
+                });
+            }
+            None => {
+                return Ok(VisualCriticVerdict {
+                    family_safe: false,
+                    subject_match: false,
+                    reason: "critic missing explicit STOP finishReason".to_string(),
                 });
             }
         }

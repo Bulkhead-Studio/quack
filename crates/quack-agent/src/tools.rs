@@ -141,6 +141,10 @@ pub struct RuntimeContext {
     /// Symmetric single-stop rendezvous between `music.play` and UI `project_music` so a local
     /// music start stops YouTube at most once across either ordering.
     music_youtube_stop: Mutex<Option<(u64, Option<u64>, bool)>>,
+    /// Serializes sound presentation commits (`commit_sound_over_youtube_opt`) against
+    /// navigation/close/stop fences (`app.open`, `sounds.close`, `media.stop`) so a superseded
+    /// async remix can never interleave and overwrite `active_app` or stop media after navigation.
+    sound_surface_lock: Mutex<()>,
     /// `turn_id` on which `conversation.end` was most recently invoked.
     conversation_ended_turn_id: AtomicU64,
     /// Last successful Home entity listing (fetched at, entities).
@@ -284,6 +288,7 @@ impl RuntimeContext {
         set_active_app: bool,
         publish: impl FnOnce() -> Result<Option<T>, E>,
     ) -> Result<Option<T>, E> {
+        let _surface_guard = self.sound_surface_lock.lock().unwrap();
         let mut outcome = None;
         let _ = self.youtube.stop_if_current(|commit_yt| {
             let res = publish();
@@ -1321,6 +1326,7 @@ impl QuackRuntime {
             strict_disk_packs: AtomicBool::new(cfg.strict_disk_packs),
             media_stop_requested: AtomicBool::new(false),
             music_youtube_stop: Mutex::new(None),
+            sound_surface_lock: Mutex::new(()),
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
             home_action_version: AtomicU64::new(0),
@@ -1808,9 +1814,7 @@ impl QuackRuntime {
         {
             parts.push(format!("youtube={title}"));
         }
-        if settings.active_app == "photos"
-            || self.ctx.screensaver.status_json(&settings)["active"] == true
-        {
+        if self.ctx.screensaver.status_json(&settings)["active"] == true {
             parts.push("photos=Photo Frame active (personal photos stay strictly on-device)".into());
         }
         parts.join(" | ")
@@ -3270,40 +3274,43 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         )));
                     }
                     let _ = c.canvas.close();
-                    // Advance presentation fence so any in-flight `sounds.remix` or late play
-                    // cannot reopen Sounds after navigation!
-                    let _ = c.sessions.begin_presentation();
-                    let active_sound_pid = c.sounds.active().map(|p| p.presentation_id);
-                    let _ = c.sounds.close();
-                    if let Some(pid) = active_sound_pid {
-                        let _ = c.ambient.stop_if_owner(pid);
-                    }
                     let mut screensaver_started = false;
-                    if app == "cameras" {
-                        c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
-                    } else if app == "photos" {
-                        let has_photos = c
-                            .screensaver
-                            .list_albums()
-                            .is_ok_and(|albs| albs.iter().any(|a| a.enabled && a.photo_count > 0));
-                        if has_photos {
-                            let s = c.settings.get();
-                            let portrait = c.orientation_snapshot().active_stance == "portrait";
-                            let slide = c
-                                .screensaver
-                                .start_with_on_this_day(
-                                    None,
-                                    None,
-                                    portrait,
-                                    &s.screensaver_style,
-                                    &s.screensaver_album_mix,
-                                    s.screensaver_on_this_day,
-                                )
-                                .map_err(|err| tool_err(err.to_string()))?;
-                            screensaver_started = slide.is_some();
+                    let settings = {
+                        // Hold `sound_surface_lock` across presentation-fence advance, sounds close,
+                        // ambient teardown, and `set_active_app` so no in-flight remix can interleave.
+                        let _surface_guard = c.sound_surface_lock.lock().unwrap();
+                        let _ = c.sessions.begin_presentation();
+                        let active_sound_pid = c.sounds.active().map(|p| p.presentation_id);
+                        let _ = c.sounds.close();
+                        if let Some(pid) = active_sound_pid {
+                            let _ = c.ambient.stop_if_owner(pid);
                         }
-                    }
-                    let settings = c.settings.set_active_app(&app).map_err(tool_err)?;
+                        if app == "cameras" {
+                            c.cameras.lock().unwrap().open(None, None, None).map_err(|err| tool_err(err.to_string()))?;
+                        } else if app == "photos" {
+                            let has_photos = c
+                                .screensaver
+                                .list_albums()
+                                .is_ok_and(|albs| albs.iter().any(|a| a.enabled && a.photo_count > 0));
+                            if has_photos {
+                                let s = c.settings.get();
+                                let portrait = c.orientation_snapshot().active_stance == "portrait";
+                                let slide = c
+                                    .screensaver
+                                    .start_with_on_this_day(
+                                        None,
+                                        None,
+                                        portrait,
+                                        &s.screensaver_style,
+                                        &s.screensaver_album_mix,
+                                        s.screensaver_on_this_day,
+                                    )
+                                    .map_err(|err| tool_err(err.to_string()))?;
+                                screensaver_started = slide.is_some();
+                            }
+                        }
+                        c.settings.set_active_app(&app).map_err(tool_err)?
+                    };
                     if app == "photos" {
                         Ok(json!({
                             "ok": true,
@@ -3343,12 +3350,25 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |tctx, _args| {
                 let c = c.clone();
                 async move {
-                    let stopped_sound = c.sounds.stop();
-                    let stopped_ambient = c.ambient.stop();
-                    let stopped_youtube = c.youtube.stop();
-                    let stopped_music = c.music.stop_local();
-                    let stopped_canvas = c.canvas.close();
-                    c.media_stop_requested.store(true, Ordering::Release);
+                    let (stopped_sound, stopped_ambient, stopped_youtube, stopped_music, stopped_canvas) = {
+                        // Advance presentation fence under `sound_surface_lock` so even after the
+                        // UI clears `media_stop_requested`, a slow in-flight remix cannot commit.
+                        let _surface_guard = c.sound_surface_lock.lock().unwrap();
+                        let _ = c.sessions.begin_presentation();
+                        let stopped_sound = c.sounds.stop();
+                        let stopped_ambient = c.ambient.stop();
+                        let stopped_youtube = c.youtube.stop();
+                        let stopped_music = c.music.stop_local();
+                        let stopped_canvas = c.canvas.close();
+                        c.media_stop_requested.store(true, Ordering::Release);
+                        (
+                            stopped_sound,
+                            stopped_ambient,
+                            stopped_youtube,
+                            stopped_music,
+                            stopped_canvas,
+                        )
+                    };
                     let new_turn_id = if CallerPrincipal::from_user_id(tctx.user_id()) == CallerPrincipal::FamilyVoice {
                         // Keep the voice turn alive through its silent tool response.
                         c.sessions.current_turn_id()
@@ -3725,22 +3745,21 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         if let Some(bed_query) = ambient_bed {
                             let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
                             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-                            if let Ok(st) = c.ambient.start_owned(
+                            let pid = pres.presentation_id;
+                            // Atomically check presentation ownership BEFORE stopping any existing
+                            // ambient source so a cancelled Sound Pack never kills an independent stream.
+                            if let Ok(Some(st)) = c.ambient.start_owned_if(
                                 bed_query,
                                 None,
                                 night_mode,
                                 now_ms,
-                                Some(pres.presentation_id),
+                                Some(pid),
+                                || c.sounds.is_active_presentation(pid),
                             ) {
-                                if c.sounds.set_active_ambient_bed(
-                                    pres.presentation_id,
-                                    st.preset_id.clone(),
-                                ) {
+                                if c.sounds.set_active_ambient_bed(pid, st.preset_id.clone()) {
                                     pres.ambient_bed = st.preset_id;
                                 } else {
-                                    // Presentation was superseded before bed attached; stop ONLY
-                                    // the bed owned by this presentation (never a newer stream!).
-                                    let _ = c.ambient.stop_if_owner(pres.presentation_id);
+                                    let _ = c.ambient.stop_if_owner(pid);
                                 }
                             }
                         }
@@ -4628,16 +4647,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    // Advance presentation fence so any in-flight `sounds.remix` cannot reopen Sounds.
-                    let _ = c.sessions.begin_presentation();
-                    let (stopped_sound, parent_surface) = c.sounds.close();
-                    let stopped_ambient = c.ambient.stop();
-                    let target_app = if parent_surface == "sounds" || args["return_to_library"] == true {
-                        "sounds"
-                    } else {
-                        "clock"
+                    let (stopped_sound, stopped_ambient, target_app, settings) = {
+                        // Hold `sound_surface_lock` across fence advance, sounds close, ambient
+                        // stop, and `set_active_app` so no in-flight remix can interleave.
+                        let _surface_guard = c.sound_surface_lock.lock().unwrap();
+                        let _ = c.sessions.begin_presentation();
+                        let (stopped_sound, parent_surface) = c.sounds.close();
+                        let stopped_ambient = c.ambient.stop();
+                        let target_app =
+                            if parent_surface == "sounds" || args["return_to_library"] == true {
+                                "sounds"
+                            } else {
+                                "clock"
+                            };
+                        let settings = c.settings.set_active_app(target_app).map_err(tool_err)?;
+                        (stopped_sound, stopped_ambient, target_app, settings)
                     };
-                    let settings = c.settings.set_active_app(target_app).map_err(tool_err)?;
                     Ok(json!({
                         "closed": true,
                         "stopped_sound": stopped_sound,
@@ -4994,6 +5019,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let presentation_id = c.sessions.begin_presentation();
                     let origin_turn_id = c.sessions.current_turn_id();
 
+                    // Disk JPEG, lossless `pack.toml`, live catalog registration, and FTS5
+                    // variant-label indexing are all committed atomically under `pack_manifest_lock`
+                    // inside `remix_pack_visual`.
                     let remix = c
                         .sounds_pipeline
                         .remix_pack_visual(&pack, ref_image_idx, instruction, &blocked_pii)
@@ -5002,74 +5030,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     let variant_label = remix.safe_variant_label.clone();
                     let new_image_id = remix.image_id.clone();
-                    let mut new_img = crate::state::SoundImage::new(
-                        new_image_id.clone(),
-                        remix.path.display().to_string(),
-                    );
-                    new_img.variant_label = Some(variant_label.clone());
-                    new_img.caption = Some(remix.safe_caption.clone());
-                    new_img.generated = true;
-                    new_img.provenance = Some(remix.provenance.clone());
-                    new_img.focal_x = remix.focal_x;
-                    new_img.focal_y = remix.focal_y;
-                    new_img.portrait_mode = "cover".to_string();
+                    let new_img_idx = remix.image_index;
+                    let updated_pack = remix.updated_pack.clone();
 
-                    let mut updated_pack = c
-                        .sounds
-                        .get_pack(&pack.id)
-                        .unwrap_or_else(|| pack.clone());
-                    updated_pack.images.push(new_img);
-                    let new_img_idx = updated_pack.images.len().saturating_sub(1);
-                    c.sounds.register_pack(updated_pack.clone());
-
-                    // Immediately index the new remix label in SQLite FTS5 (`variant_labels` is
-                    // indexed directly in `packs_fts` + prepended so caps never evict the newest remix).
-                    // Propagate index failures so a committed remix is never silently undiscoverable.
-                    let mut rec = match c.pack_index.get(&pack.id).map_err(tool_err)? {
-                        Some(existing) => existing,
-                        None => crate::pack_index::PackRecord {
-                            canonical_id: updated_pack.id.clone(),
-                            subject: updated_pack.subject.clone(),
-                            title: updated_pack.title.clone(),
-                            qualifier: updated_pack.qualifier.clone().unwrap_or_default(),
-                            tags: updated_pack.tags.join(", "),
-                            category: updated_pack
-                                .category
-                                .clone()
-                                .unwrap_or_else(|| "everyday".into()),
-                            generated: updated_pack.generated,
-                            pinned: updated_pack.pinned,
-                            local_path: Some(remix.pack_dir.display().to_string()),
-                            sha256: remix.sha256.clone(),
-                            visual_format: "jpeg".into(),
-                            audio_format: "wav".into(),
-                            ..Default::default()
-                        },
-                    };
-                    let existing_labels: Vec<&str> = rec
-                        .variant_labels
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case(&variant_label))
-                        .collect();
-                    let mut ordered_labels = Vec::with_capacity(existing_labels.len() + 1);
-                    ordered_labels.push(variant_label.as_str());
-                    ordered_labels.extend(existing_labels);
-                    rec.variant_labels = ordered_labels.join(", ");
-                    let existing_tags: Vec<&str> = rec
-                        .tags
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case(&variant_label))
-                        .collect();
-                    let mut ordered_tags = Vec::with_capacity(existing_tags.len() + 1);
-                    ordered_tags.push(variant_label.as_str());
-                    ordered_tags.extend(existing_tags);
-                    rec.tags = ordered_tags.join(", ");
-                    c.pack_index.upsert(&rec).map_err(tool_err)?;
-
-                    // Atomically verify ownership INSIDE `YouTubeService::playback` + `SoundsCatalog::active`
-                    // locks right at publication time (zero TOCTOU between check and live commit).
+                    // Atomically verify ownership INSIDE `sound_surface_lock` + `YouTubeService::playback`
+                    // + `SoundsCatalog::active` locks right at publication time (zero TOCTOU between
+                    // check and live commit, navigation, close, or Voice Stop).
                     let strict_disk = c.strict_disk_packs();
                     let check_owner = || {
                         c.sessions.current_presentation_id() == presentation_id
@@ -6720,7 +6686,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     c.screensaver.stop();
-                    let s = c.settings.get();
+                    let mut s = c.settings.get();
+                    if s.active_app == "photos"
+                        && let Ok(updated) = c.settings.set_active_app("clock")
+                    {
+                        s = updated;
+                    }
                     Ok(json!({
                         "stopped": true,
                         "status": c.screensaver.status_json(&s),
@@ -14489,13 +14460,19 @@ duration_ms = 3200
         assert!(pinned_toml.contains("sha256 = \"deadbeef\""), "{pinned_toml}");
         assert!(pinned_toml.contains("author = \"Curated Artist\""), "{pinned_toml}");
         assert!(pinned_toml.contains("photos/remix_"), "{pinned_toml}");
-        // Standalone secret tokens and embedded URLs are stripped before cloud visual egress.
+        // Standalone secret tokens, embedded URLs, invisible-char obfuscated markers, and
+        // space-separated phone numbers are stripped before cloud visual egress AND Live context.
         let scrubbed = crate::policy::sanitize_for_cloud_visual(
-            "party hat token=topsecret123 (https://private.example/cam)",
+            "party hat token=topsecret123 (https://private.example/cam) +1 555 234 5678",
             &[],
         )
         .unwrap();
         assert_eq!(scrubbed, "party hat");
+        let live_scrubbed = crate::policy::redact_live_context_text(
+            "Hello to\u{200B}ken=secret999 call (555) 123 4567 world",
+            120,
+        );
+        assert_eq!(live_scrubbed, "Hello call world");
         // Immediate FTS5 discovery of the new remix label without restart.
         let search_hits = rt.ctx.pack_index.search("birthday hat", 5).unwrap().matches;
         assert!(

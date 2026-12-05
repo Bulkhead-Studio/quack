@@ -245,6 +245,22 @@ impl AmbientController {
         now_ms: u64,
         owner_presentation_id: Option<u64>,
     ) -> Result<AmbientSessionState, String> {
+        self.start_owned_if(query, sleep_mins, night_mode, now_ms, owner_presentation_id, || true)
+            .map(|opt| opt.expect("unconditional start_owned always starts"))
+    }
+
+    /// Atomically check `allow_start()`, replace any prior ambient source, start the new source,
+    /// and record `owner_presentation_id` under `self.inner` so a cancelled presentation NEVER
+    /// silences an independent user ambient stream and concurrent starts NEVER orphan a source.
+    pub fn start_owned_if(
+        &self,
+        query: &str,
+        sleep_mins: Option<u32>,
+        night_mode: bool,
+        now_ms: u64,
+        owner_presentation_id: Option<u64>,
+        allow_start: impl FnOnce() -> bool,
+    ) -> Result<Option<AmbientSessionState>, String> {
         let preset = match match_ambient_preset(query) {
             Some(p) => p,
             None if night_mode => night_fallback_preset(),
@@ -256,25 +272,27 @@ impl AmbientController {
             }
         };
 
-        let prev_source = {
-            let guard = self.inner.lock().unwrap();
-            guard.state.source_id
-        };
-        if let Some(be) = self.backend.read().unwrap().as_ref() {
-            if prev_source.is_some() {
-                be.stop_ambient(prev_source);
-            }
-        }
-        let source_id = if let Some(be) = self.backend.read().unwrap().as_ref() {
-            Some(be.start_ambient(&preset.id)?)
-        } else {
-            None
-        };
-
         let clamped_mins = sleep_mins.map(|m| m.clamp(1, 720) as u64);
         let sleep_end_ms = clamped_mins.map(|m| now_ms.saturating_add(m * 60_000));
 
         let mut guard = self.inner.lock().unwrap();
+        if !allow_start() {
+            return Ok(None);
+        }
+        let prev_source = guard.state.source_id;
+        let backend_guard = self.backend.read().unwrap();
+        if let Some(be) = backend_guard.as_ref() {
+            if prev_source.is_some() {
+                be.stop_ambient(prev_source);
+            }
+        }
+        let source_id = if let Some(be) = backend_guard.as_ref() {
+            Some(be.start_ambient(&preset.id)?)
+        } else {
+            None
+        };
+        drop(backend_guard);
+
         guard.state = AmbientSessionState {
             active: true,
             preset_id: Some(preset.id),
@@ -287,7 +305,7 @@ impl AmbientController {
         };
         guard.owner_presentation_id = owner_presentation_id;
         guard.suppress_tts_on_stop = sleep_end_ms.is_some();
-        Ok(guard.state.clone())
+        Ok(Some(guard.state.clone()))
     }
 
     /// Attach, update, or clear a sleep timer on active ambient or music playback.

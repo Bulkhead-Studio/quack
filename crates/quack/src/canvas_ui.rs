@@ -398,8 +398,11 @@ impl CanvasUiState {
             self.clear_stage(screen);
         }
 
-        if self.web.is_disconnected() || self.web.is_idle_teardown_due(Instant::now()) {
-            // Clear Slint's borrowed texture reference BEFORE tearing down WPE GL textures!
+        // When Canvas is inactive, tear down any idle resident WPE helper cleanly (clearing Slint
+        // first). Active Canvas idle return is handled above by `CANVAS_STAGE_IDLE_RETURN`, which
+        // closes `canvas_svc` so WPE is never torn down and immediately re-spawned on the next tick.
+        if self.web.is_disconnected() || (!snap.active && self.web.is_idle_teardown_due(Instant::now()))
+        {
             self.clear_stage(screen);
         }
 

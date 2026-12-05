@@ -525,6 +525,58 @@ impl PackIndex {
         Ok(())
     }
 
+    /// Atomically prepend a new remix `variant_label` onto `variant_labels` and `tags` inside the
+    /// SQLite mutex without overwriting concurrent `pinned`, `play_count`, or `last_played_at`
+    /// mutations. Inserts `fallback` only if the row does not exist yet.
+    pub fn add_variant_label(
+        &self,
+        canonical_id: &str,
+        variant_label: &str,
+        fallback: &PackRecord,
+    ) -> Result<(), String> {
+        let label = sanitize_text(variant_label, 64);
+        if label.is_empty() {
+            return Ok(());
+        }
+        let db = self.db.lock().unwrap();
+        let existing: Option<(String, String)> = db
+            .query_row(
+                "SELECT variant_labels, tags FROM packs WHERE canonical_id = ?1",
+                params![canonical_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("read pack '{canonical_id}' for variant label: {e}"))?;
+        if let Some((cur_labels, cur_tags)) = existing {
+            let prepend_unique = |raw: &str, cap: usize| -> String {
+                let mut items = vec![label.as_str()];
+                for item in raw.split(',').map(str::trim) {
+                    if !item.is_empty() && !item.eq_ignore_ascii_case(&label) {
+                        items.push(item);
+                    }
+                }
+                sanitize_text(&items.join(", "), cap)
+            };
+            let new_labels = prepend_unique(&cur_labels, 512);
+            let new_tags = prepend_unique(&cur_tags, 384);
+            db.execute(
+                "UPDATE packs SET variant_labels = ?2, tags = ?3 WHERE canonical_id = ?1",
+                params![canonical_id, new_labels, new_tags],
+            )
+            .map_err(|e| format!("update pack '{canonical_id}' variant label: {e}"))?;
+            return Ok(());
+        }
+        drop(db);
+        let mut rec = fallback.clone();
+        rec.variant_labels = label.clone();
+        if rec.tags.trim().is_empty() {
+            rec.tags = label;
+        } else {
+            rec.tags = format!("{label}, {}", rec.tags);
+        }
+        self.upsert(&rec)
+    }
+
     pub fn get(&self, canonical_id: &str) -> Result<Option<PackRecord>, String> {
         let db = self.db.lock().unwrap();
         let sql = format!("SELECT {SELECT_PACK_COLUMNS} FROM packs p WHERE p.canonical_id = ?1");
@@ -1450,7 +1502,8 @@ fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("query packs_fts variant_labels: {e}"))?;
     if !fts_has_variants {
         conn.execute_batch(
-            "DROP TRIGGER IF EXISTS packs_ai;
+            "BEGIN IMMEDIATE;
+             DROP TRIGGER IF EXISTS packs_ai;
              DROP TRIGGER IF EXISTS packs_ad;
              DROP TRIGGER IF EXISTS packs_au;
              DROP TABLE IF EXISTS packs_fts;
@@ -1472,7 +1525,8 @@ fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
                  INSERT INTO packs_fts(rowid, canonical_id, subject, aliases_en, aliases_he, aliases_ru, qualifier, tags, variant_labels)
                  VALUES (new.rowid, new.canonical_id, new.subject, new.aliases_en, new.aliases_he, new.aliases_ru, new.qualifier, new.tags, new.variant_labels);
              END;
-             INSERT INTO packs_fts(packs_fts) VALUES('rebuild');",
+             INSERT INTO packs_fts(packs_fts) VALUES('rebuild');
+             COMMIT;",
         )
         .map_err(|e| format!("migrate packs_fts variant_labels: {e}"))?;
     }

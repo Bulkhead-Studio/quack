@@ -3548,9 +3548,9 @@ impl SoundsCatalog {
             pres.playing = true;
             pres.audio_stopped = false;
         } else {
-            // Single-take pack (or forced new take): do NOT advance `presentation_id` so the
-            // audio driver never silently replays the exact same audio clip claiming it's a
-            // different one while the background generation job creates a genuinely new take.
+            // Single-take pack (or forced new take): do NOT advance `presentation_id` and do NOT
+            // rebind `image_provenance` while `pres.visual_path` remains unchanged (prevents pairing
+            // an old visual path with a replaced catalog entry's provenance).
             pres.take_count = pack.takes.len().max(1);
             pres.image_count = pack.images.len().max(1);
             if let Some(img) = pack.images.get(pres.image_index) {
@@ -3559,12 +3559,6 @@ impl SoundsCatalog {
                 pres.portrait_mode = normalize_portrait_mode(&img.portrait_mode);
                 pres.variant_label = img
                     .variant_label
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                pres.image_provenance = img
-                    .provenance
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -3586,6 +3580,15 @@ impl SoundsCatalog {
         presentation_id: u64,
     ) -> Result<(ActiveSoundPresentation, bool), String> {
         self.different_with_options(presentation_id, false, "en")
+    }
+
+    /// Return `true` iff `presentation_id` is currently the active Sound Pack presentation.
+    pub fn is_active_presentation(&self, presentation_id: u64) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.presentation_id == presentation_id && p.playing)
     }
 
     /// Attach or clear an optional layered ambient soundscape bed (`-10 dB` on `AudioRail::Media`)

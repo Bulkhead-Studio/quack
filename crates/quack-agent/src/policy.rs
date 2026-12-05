@@ -965,9 +965,50 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
     is_email || is_url || is_phone || is_ip || is_secret_kv
 }
 
-/// Strip personal/household identifiers (emails, phone numbers, URLs, IPs, secret key/value
-/// tokens, household names) and enforce deterministic family-safety before sending any visual
-/// prompt to a cloud provider.
+fn is_phone_fragment(tok: &str) -> bool {
+    let mut digits = 0usize;
+    for c in tok.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';') {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+fn scrub_private_tokens(cleaned: &str) -> String {
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let tok = words[i];
+        if token_has_private_or_secret_marker(tok) {
+            i += 1;
+            continue;
+        }
+        // Strip multi-token space-separated phone numbers (e.g. "+1 555 234 5678", "(555) 123-4567").
+        if is_phone_fragment(tok) {
+            let mut j = i;
+            let mut combined_digits = 0usize;
+            while j < words.len() && j - i < 5 && is_phone_fragment(words[j]) {
+                combined_digits += words[j].chars().filter(|c| c.is_ascii_digit()).count();
+                j += 1;
+            }
+            if combined_digits >= 7 {
+                i = j;
+                continue;
+            }
+        }
+        kept.push(tok);
+        i += 1;
+    }
+    kept.join(" ")
+}
+
+/// Strip personal/household identifiers (emails, phone numbers including space-separated fragments,
+/// URLs, IPs, secret key/value tokens, household names) and enforce deterministic family-safety
+/// before sending any visual prompt to a cloud provider.
 pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result<String, String> {
     let cleaned = sanitize_text(text, 1_500);
     if cleaned.is_empty() {
@@ -977,12 +1018,8 @@ pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result
         return Err(format!("visual prompt rejected by family safety ({cat})"));
     }
 
-    // Unified token-level PII/secret scrubber (strictly at least as strict as live context redaction).
-    let kept_tokens: Vec<&str> = cleaned
-        .split_whitespace()
-        .filter(|tok| !token_has_private_or_secret_marker(tok))
-        .collect();
-    let mut out = kept_tokens.join(" ");
+    // Unified token + multi-token phone scrubber AFTER control/invisible character normalization.
+    let mut out = scrub_private_tokens(&cleaned);
 
     // Strip known household member / room names on word boundaries (case-insensitive).
     for raw_name in blocked_names {
@@ -1028,14 +1065,13 @@ pub fn sanitize_for_cloud_visual(text: &str, blocked_names: &[String]) -> Result
     Ok(final_out)
 }
 
-/// Redact URLs, emails, IPs, phone numbers, query/header secrets, and control characters from
-/// text injected into `# Recent Activity`, `# Live Device State`, or mid-session silent voice updates.
+/// Redact URLs, emails, IPs, single/multi-token phone numbers, query/header secrets, and control
+/// characters from text injected into `# Recent Activity`, `# Live Device State`, or silent voice updates.
+/// Strips invisible/control characters BEFORE token classification so obfuscated markers cannot bypass.
 pub fn redact_live_context_text(raw: &str, max_chars: usize) -> String {
-    let tokens: Vec<&str> = raw
-        .split_whitespace()
-        .filter(|tok| !token_has_private_or_secret_marker(tok))
-        .collect();
-    sanitize_text(&tokens.join(" "), max_chars)
+    let pre_clean = sanitize_text(raw, max_chars.saturating_mul(2).max(256));
+    let scrubbed = scrub_private_tokens(&pre_clean);
+    sanitize_text(&scrubbed, max_chars)
 }
 
 /// Fail-closed check for trusted non-personal Sound Pack image provenance.
@@ -1401,25 +1437,364 @@ mod contained_fs {
         Ok(final_path)
     }
 
+    pub(super) struct DirHandle {
+        fd: OwnedFd,
+        canonical_path: PathBuf,
+    }
+
+    impl DirHandle {
+        pub(super) fn open_root(root: &Path) -> Result<Self, String> {
+            let root_file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECTORY | O_CLOEXEC)
+                .open(root)
+                .map_err(|e| format!("open trusted root directory: {e}"))?;
+            let canonical_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            Ok(Self {
+                fd: root_file.into(),
+                canonical_path,
+            })
+        }
+
+        pub(super) fn canonical_path(&self) -> &Path {
+            &self.canonical_path
+        }
+
+        pub(super) fn open_subdir(&self, seg: &OsStr, create: bool) -> Result<Self, String> {
+            let c_seg = seg_to_cstr(seg)?;
+            if create {
+                let rc = unsafe { mkdirat(self.fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(format!("mkdirat '{}': {err}", seg.to_string_lossy()));
+                    }
+                }
+            }
+            let next = unsafe {
+                openat(
+                    self.fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                )
+            };
+            if next < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "openat contained directory '{}' (symlink/escape blocked): {err}",
+                    seg.to_string_lossy()
+                ));
+            }
+            Ok(Self {
+                fd: unsafe { OwnedFd::from_raw_fd(next) },
+                canonical_path: self.canonical_path.join(seg),
+            })
+        }
+
+        pub(super) fn open_dir_chain(
+            &self,
+            dir_segments: &[OsString],
+            create_dirs: bool,
+        ) -> Result<Self, String> {
+            let mut iter = dir_segments.iter();
+            let Some(first) = iter.next() else {
+                // Duplicate root fd via openat(".")? Simpler: dup via try_clone.
+                let cloned = self
+                    .fd
+                    .try_clone()
+                    .map_err(|e| format!("clone contained dir fd: {e}"))?;
+                return Ok(Self {
+                    fd: cloned,
+                    canonical_path: self.canonical_path.clone(),
+                });
+            };
+            let mut cur = self.open_subdir(first, create_dirs)?;
+            for seg in iter {
+                cur = cur.open_subdir(seg, create_dirs)?;
+            }
+            Ok(cur)
+        }
+
+        pub(super) fn read_file(&self, leaf: &OsStr, max_bytes: u64) -> Result<(PathBuf, Vec<u8>), String> {
+            let c_leaf = seg_to_cstr(leaf)?;
+            let raw_fd = unsafe {
+                openat(
+                    self.fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "openat contained file '{}' (symlink/escape blocked): {err}",
+                    leaf.to_string_lossy()
+                ));
+            }
+            let mut file = unsafe { File::from_raw_fd(raw_fd) };
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("fstat contained file descriptor: {e}"))?;
+            if !meta.is_file() {
+                return Err("contained descriptor is not a regular file".into());
+            }
+            if meta.len() == 0 || meta.len() > max_bytes {
+                return Err(format!(
+                    "contained file size out of bounds ({} bytes)",
+                    meta.len()
+                ));
+            }
+            let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+            std::io::Read::by_ref(&mut file)
+                .take(max_bytes.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read contained file descriptor: {e}"))?;
+            if buf.is_empty() || (buf.len() as u64) > max_bytes {
+                return Err(format!(
+                    "contained file byte length out of bounds ({} bytes)",
+                    buf.len()
+                ));
+            }
+            Ok((self.canonical_path.join(leaf), buf))
+        }
+
+        pub(super) fn write_file_atomic(&self, file_name: &OsStr, bytes: &[u8]) -> Result<PathBuf, String> {
+            let c_final = seg_to_cstr(file_name)?;
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(
+                ".{}.tmp.{}.{seq}",
+                file_name.to_string_lossy(),
+                std::process::id()
+            );
+            let c_tmp = seg_to_cstr(OsStr::new(&tmp_name))?;
+            let raw_fd = unsafe {
+                openat(
+                    self.fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0o644 as c_uint,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("openat atomic temp file '{tmp_name}': {err}"));
+            }
+            let mut tmp_file = unsafe { File::from_raw_fd(raw_fd) };
+            if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+                drop(tmp_file);
+                unsafe {
+                    let _ = unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(format!("write/fsync atomic temp file '{tmp_name}': {e}"));
+            }
+            drop(tmp_file);
+
+            let rc = unsafe {
+                renameat(
+                    self.fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.fd.as_raw_fd(),
+                    c_final.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(format!(
+                    "renameat '{}' -> '{}': {err}",
+                    tmp_name,
+                    file_name.to_string_lossy()
+                ));
+            }
+            let _ = unsafe { fsync(self.fd.as_raw_fd()) };
+            Ok(self.canonical_path.join(file_name))
+        }
+
+        pub(super) fn unlink_file(&self, file_name: &OsStr) -> Result<(), String> {
+            let c_name = seg_to_cstr(file_name)?;
+            let rc = unsafe { unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), 0) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "unlinkat '{}': {err}",
+                        file_name.to_string_lossy()
+                    ));
+                }
+            }
+            let _ = unsafe { fsync(self.fd.as_raw_fd()) };
+            Ok(())
+        }
+    }
+
+    pub(super) fn read_file_relative_from(
+        root_dir: &DirHandle,
+        segments: &[OsString],
+        max_bytes: u64,
+    ) -> Result<(PathBuf, Vec<u8>), String> {
+        let (leaf, parent_segs) = segments
+            .split_last()
+            .ok_or_else(|| "empty contained file path".to_string())?;
+        let dir = root_dir.open_dir_chain(parent_segs, false)?;
+        dir.read_file(leaf, max_bytes)
+    }
+
     pub(super) fn unlink_file_relative(
         root: &Path,
         dir_segments: &[OsString],
         file_name: &OsStr,
     ) -> Result<(), String> {
-        let dir_fd = open_dir_chain(root, dir_segments, false)?;
-        let c_name = seg_to_cstr(file_name)?;
-        let rc = unsafe { unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!(
-                    "unlinkat '{}': {err}",
-                    file_name.to_string_lossy()
-                ));
-            }
+        let root_dir = DirHandle::open_root(root)?;
+        let dir = root_dir.open_dir_chain(dir_segments, false)?;
+        dir.unlink_file(file_name)
+    }
+}
+
+/// Pinned trusted root/pack directory handle backed by an `OwnedFd` on Unix (`O_DIRECTORY | O_CLOEXEC`)
+/// so all descendant reads, atomic writes, and rollbacks execute strictly relative to the pinned
+/// descriptor without re-resolving root or intermediate pathnames.
+pub struct ContainedDir {
+    #[cfg(unix)]
+    inner: contained_fs::DirHandle,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl ContainedDir {
+    pub fn open_root(root: &std::path::Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                inner: contained_fs::DirHandle::open_root(root)?,
+            })
         }
-        let _ = unsafe { fsync(dir_fd.as_raw_fd()) };
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                path: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+            })
+        }
+    }
+
+    pub fn canonical_path(&self) -> &std::path::Path {
+        #[cfg(unix)]
+        {
+            self.inner.canonical_path()
+        }
+        #[cfg(not(unix))]
+        {
+            &self.path
+        }
+    }
+
+    pub fn open_subdir(&self, seg: &str, create: bool) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                inner: self.inner.open_subdir(std::ffi::OsStr::new(seg), create)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let next = self.path.join(seg);
+            if create {
+                std::fs::create_dir_all(&next).map_err(|e| format!("create dir: {e}"))?;
+            }
+            Ok(Self { path: next })
+        }
+    }
+
+    pub fn open_dir_chain(&self, segments: &[&str], create_dirs: bool) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            let segs: Vec<std::ffi::OsString> =
+                segments.iter().map(std::ffi::OsString::from).collect();
+            Ok(Self {
+                inner: self.inner.open_dir_chain(&segs, create_dirs)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut p = self.path.clone();
+            for s in segments {
+                p.push(s);
+            }
+            if create_dirs {
+                std::fs::create_dir_all(&p).map_err(|e| format!("create dir chain: {e}"))?;
+            }
+            Ok(Self { path: p })
+        }
+    }
+
+    pub fn read_file(&self, file_name: &str, max_bytes: u64) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+        #[cfg(unix)]
+        {
+            self.inner.read_file(std::ffi::OsStr::new(file_name), max_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let p = self.path.join(file_name);
+            let bytes = std::fs::read(&p).map_err(|e| format!("read file: {e}"))?;
+            if bytes.is_empty() || (bytes.len() as u64) > max_bytes {
+                return Err("file size out of bounds".into());
+            }
+            Ok((p, bytes))
+        }
+    }
+
+    pub fn write_file_atomic(&self, file_name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+        #[cfg(unix)]
+        {
+            self.inner.write_file_atomic(std::ffi::OsStr::new(file_name), bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let p = self.path.join(file_name);
+            crate::backup::write_file_atomic_durable(&p, bytes, 0o644)
+                .map_err(|e| format!("write file atomic: {e}"))?;
+            Ok(p)
+        }
+    }
+
+    pub fn unlink_file(&self, file_name: &str) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            self.inner.unlink_file(std::ffi::OsStr::new(file_name))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(self.path.join(file_name));
+            Ok(())
+        }
+    }
+
+    /// Validate provenance and read a non-personal Sound Pack visual directly relative to THIS
+    /// pinned `packs_dir` descriptor (never reopening the root pathname).
+    pub fn open_validated_non_personal_visual(
+        &self,
+        raw_root_hint: &std::path::Path,
+        visual_path: &std::path::Path,
+        provenance: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<(std::path::PathBuf, Vec<u8>), String> {
+        if !is_trusted_non_personal_visual_provenance(provenance) {
+            return Err(format!(
+                "remix reference blocked by fail-closed privacy provenance lock ({})",
+                provenance.unwrap_or("missing")
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let segs = contained_fs::relative_normal_segments(raw_root_hint, visual_path)
+                .or_else(|_| contained_fs::relative_normal_segments(self.canonical_path(), visual_path))?;
+            contained_fs::read_file_relative_from(&self.inner, &segs, max_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            open_validated_non_personal_visual(raw_root_hint, visual_path, provenance, max_bytes)
+        }
     }
 }
 

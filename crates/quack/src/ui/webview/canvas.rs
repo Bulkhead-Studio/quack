@@ -450,6 +450,7 @@ pub struct CanvasWebController {
     doomed_textures: Vec<super::gl::Imported>,
     disconnected: bool,
     document_ready: bool,
+    pending_loads: u32,
     pending_commands: VecDeque<CanvasBridgeCommand>,
 }
 
@@ -477,6 +478,7 @@ impl CanvasWebController {
             doomed_textures: Vec::new(),
             disconnected: false,
             document_ready: true,
+            pending_loads: 0,
             pending_commands: VecDeque::new(),
         }
     }
@@ -612,17 +614,20 @@ impl CanvasWebController {
         }
 
         // Fence document transitions: clear any buffered commands from an older document and wait
-        // for `LoadState::Ready` before dispatching commands to a live WPE helper.
+        // for ALL outstanding `CanvasLoad` navigations (`pending_loads == 0`) to finish before
+        // dispatching commands to a live WPE helper.
         self.pending_commands.clear();
         self.disconnected = false;
         if let Some(sock) = &self.sock {
             self.document_ready = false;
+            self.pending_loads = self.pending_loads.saturating_add(1);
             proto::send(sock.as_fd(), &Message::Show, &[])
                 .map_err(|e| format!("failed to send Show to canvas helper: {e}"))?;
             proto::send(sock.as_fd(), &load_msg, &[])
                 .map_err(|e| format!("failed to send CanvasLoad to canvas helper: {e}"))?;
         } else {
             self.document_ready = true;
+            self.pending_loads = 0;
         }
 
         self.open = true;
@@ -663,23 +668,27 @@ impl CanvasWebController {
     }
 
     fn flush_pending_commands(&mut self) {
-        if !self.document_ready || self.sock.is_none() {
+        if !self.document_ready || self.pending_loads > 0 || self.sock.is_none() {
             return;
         }
-        while let Some(cmd) = self.pending_commands.pop_front() {
+        while let Some(cmd) = self.pending_commands.front() {
             let Ok(json) = cmd.to_json() else {
+                self.pending_commands.pop_front();
                 continue;
             };
             if let Some(sock) = &self.sock
                 && let Err(e) = proto::send(sock.as_fd(), &Message::CanvasCommand { json }, &[])
             {
-                log::debug!("canvas: flush pending command failed: {e}");
+                // Preserve unsent command at front of queue for retry on next poll tick.
+                log::debug!("canvas: flush pending command deferred: {e}");
                 break;
             }
-            if self.command_history.len() >= MAX_COMMAND_HISTORY {
-                self.command_history.remove(0);
+            if let Some(sent) = self.pending_commands.pop_front() {
+                if self.command_history.len() >= MAX_COMMAND_HISTORY {
+                    self.command_history.remove(0);
+                }
+                self.command_history.push(sent);
             }
-            self.command_history.push(cmd);
         }
     }
 
@@ -749,6 +758,7 @@ impl CanvasWebController {
         self.retire_buffers_after_swap.clear();
         self.disconnected = false;
         self.document_ready = true;
+        self.pending_loads = 0;
         self.pending_commands.clear();
         self.open = false;
         self.last_loaded_html = None;
@@ -829,13 +839,17 @@ impl CanvasWebController {
                 },
                 WireItem::State(load_state) => match load_state {
                     proto::LoadState::Ready => {
-                        self.document_ready = true;
-                        self.flush_pending_commands();
+                        self.pending_loads = self.pending_loads.saturating_sub(1);
+                        if self.pending_loads == 0 {
+                            self.document_ready = true;
+                            self.flush_pending_commands();
+                        }
                     }
                     proto::LoadState::Loading => {
                         self.document_ready = false;
                     }
                     proto::LoadState::Error => {
+                        self.pending_loads = self.pending_loads.saturating_sub(1);
                         self.document_ready = false;
                         self.pending_commands.clear();
                     }
@@ -854,8 +868,12 @@ impl CanvasWebController {
             }
             self.pending_frame = None;
             self.pending_commands.clear();
+            self.pending_loads = 0;
             self.document_ready = false;
             self.disconnected = true;
+        } else if self.document_ready && !self.pending_commands.is_empty() {
+            // Retry any commands deferred by a transient non-blocking socket send error.
+            self.flush_pending_commands();
         }
         self.events.drain(..).collect()
     }
