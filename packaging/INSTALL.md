@@ -25,12 +25,12 @@ cd /tmp && tar xzf quack-<version>-arm64.tar.gz && cd quack-<version>-arm64
    ```sh
    /opt/quack/quack check-config --config /etc/quack/quack.toml
    ```
-3. Pair a phone over the local LAN via the touchscreen's **Settings → Phone Companion** QR code (`http://<device>:8080`, or optional private Tailscale Serve HTTPS per [`.agents/skills/quack-integrations/SKILL.md`](../.agents/skills/quack-integrations/SKILL.md)).
+3. Pair a phone over the local LAN via the touchscreen's **Settings → Phone Companion** QR code (`http://<device>:8080`, or optional private Tailscale Serve HTTPS via [`packaging/quack-companion-tailscale.sh`](quack-companion-tailscale.sh) — never public Funnel).
 
 ## 3. Upgrade, Remove & Logs
 
 - **Upgrade:** Unpack a newer release bundle and re-run `./install.sh` (existing configuration and state are preserved and services restart).
 - **Remove:** `./install.sh --uninstall` (keeps config/state) or `./install.sh --uninstall --purge` (removes all files).
-- **Logs & board overlays:** `journalctl -u quack -f`. For QuackOS board profiles and idempotent migrations (`os/boards/`, `os/migrations/`), see [`.agents/skills/quack-os-board/SKILL.md`](../.agents/skills/quack-os-board/SKILL.md).
+- **Logs & board overlays:** `journalctl -u quack -f`. QuackOS board profiles, overlay assembly, and idempotent migrations live in [`os/boards/`](../os/boards/), [`os/migrations/`](../os/migrations/), and [`os/build-quackos.sh`](../os/build-quackos.sh).
 
 License: [`LICENSE`](../LICENSE) (`GPL-3.0-or-later`).

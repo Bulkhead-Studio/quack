@@ -20,12 +20,9 @@ from typing import Any
 
 CONSTITUTIONAL_DOCS = (
     "README.md",
-    "ETHOS.md",
-    "ARCHITECTURE.md",
-    "DECISIONS.md",
-    "DESIGN.md",
-    "SECURITY.md",
     "AGENTS.md",
+    "DECISIONS.md",
+    "SECURITY.md",
 )
 INSTALL_DOC = "packaging/INSTALL.md"
 USER_INTEGRATOR_SKILLS = frozenset({"quack-setup", "quack-integrations", "quack-arch-view"})
@@ -749,11 +746,12 @@ def generate_llms_txt(
             desc = doc["description"] or doc["title"]
             lines.append(f"- [{doc['title']}]({repo_url}/blob/{sha}/{doc['path']}): {desc}")
 
-    lines.extend(["", "## Executable Skills (`npx skills add Guydada/quack`)", ""])
-    for sk in knowledge["skills"]:
-        lines.append(
-            f"- [{sk['name']}]({repo_url}/blob/{sha}/{sk['path']}) (`{sk['audience']}`): {sk['description']}"
-        )
+    if knowledge["skills"]:
+        lines.extend(["", "## Executable Skills (`npx skills add Guydada/quack`)", ""])
+        for sk in knowledge["skills"]:
+            lines.append(
+                f"- [{sk['name']}]({repo_url}/blob/{sha}/{sk['path']}) (`{sk['audience']}`): {sk['description']}"
+            )
 
     lines.extend(
         [

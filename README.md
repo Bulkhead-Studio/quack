@@ -3,7 +3,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Andrea Mattera -->
 
 <p align="center">
-  <a href="DESIGN.md">
+  <a href="brand/tokens.json">
     <img src="brand/quack-banner.png" width="820" alt="Quack — Open-source family voice hub" />
   </a>
 </p>
@@ -14,10 +14,10 @@
 
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/Rust-1.85%2B-efe9df?style=flat-square&logo=rust&logoColor=efe9df&labelColor=101116" alt="Rust 1.85+" /></a>
-  <a href="DESIGN.md"><img src="https://img.shields.io/badge/UI-Slint_60_fps-efe9df?style=flat-square&labelColor=101116" alt="Slint 60 fps UI" /></a>
-  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Linux-ARM64-efe9df?style=flat-square&logo=linux&logoColor=efe9df&labelColor=101116" alt="Linux ARM64" /></a>
-  <a href="ETHOS.md"><img src="https://img.shields.io/badge/Local--First-Zero_Cloud_Lock--In-6ec49c?style=flat-square&labelColor=101116" alt="Local-First, Zero Cloud Lock-In" /></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-6ec49c?style=flat-square&labelColor=101116" alt="Security Architecture" /></a>
+  <a href="brand/tokens.json"><img src="https://img.shields.io/badge/UI-Slint_60_fps-efe9df?style=flat-square&labelColor=101116" alt="Slint 60 fps UI" /></a>
+  <a href="os/boards/"><img src="https://img.shields.io/badge/Linux-ARM64-efe9df?style=flat-square&logo=linux&logoColor=efe9df&labelColor=101116" alt="Linux ARM64" /></a>
+  <a href="DECISIONS.md"><img src="https://img.shields.io/badge/Local--First-Zero_Cloud_Lock--In-6ec49c?style=flat-square&labelColor=101116" alt="Local-First, Zero Cloud Lock-In" /></a>
+  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-SECURITY.md-6ec49c?style=flat-square&labelColor=101116" alt="Security Policy" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-efe9df?style=flat-square&labelColor=101116" alt="GPL-3.0-or-later License" /></a>
 </p>
 
@@ -62,19 +62,16 @@ follow_spoken_language = true
 Validate config: `cargo run -p quack -- check-config --config /etc/quack/quack.toml`.
 Build ARM64 release: `cargo build --release --target aarch64-unknown-linux-gnu -p quack --no-default-features --features fbdev,gpu` (`./tools/release/build-bundle.sh` for device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
 
-## Agent-First Knowledge Map (No Prose `docs/`)
+## Source-First Knowledge Map (No Prose `docs/`)
 
-Code, Rust schemas, `brand/tokens.json`, and `os/boards/*` are the source of truth for *how* Quack works. Everything non-inferable lives in five thin root files and on-demand skills:
+Code, Rust schemas, [`brand/tokens.json`](brand/tokens.json), [`os/boards/`](os/boards/), and [`tools/check-invariants.py`](tools/check-invariants.py) are the source of truth. Only minimal root docs remain:
 
 | Path | Role |
 |---|---|
-| [`AGENTS.md`](AGENTS.md) | Entry router for coding agents, build/eval gates, non-inferable gotchas |
-| [`ETHOS.md`](ETHOS.md) | Product philosophy, household calm bar, agentic-first decisions, non-goals |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | System skeleton, crate/trait seams, System 1/1.5/2 split, RAM/FPS budgets |
-| [`DECISIONS.md`](DECISIONS.md) | Append-only ledger of rejected alternatives and why |
-| [`DESIGN.md`](DESIGN.md) | Visual, typography, motion, and brand standards (`brand/tokens.json`) |
-| [`SECURITY.md`](SECURITY.md) | Threat model, 5-layer defense-in-depth architecture, vulnerability reporting |
-| [`.agents/skills/`](.agents/skills/) | Executable skills: `quack-setup`, `quack-arch-view`, `quack-visual-qa`, `quack-integrations`, `quack-os-board`, `quack-packs-and-canvas` |
+| [`AGENTS.md`](AGENTS.md) | Minimal contributor/agent commands and non-automatable rules |
+| [`DECISIONS.md`](DECISIONS.md) | Append-only ledger of architectural decisions and rejected alternatives |
+| [`SECURITY.md`](SECURITY.md) | Security control pointers and vulnerability reporting policy |
+| [`packaging/INSTALL.md`](packaging/INSTALL.md) | Release bundle installation, pairing, and upgrade steps |
 
 Compile live `/llms.txt`, crate SVG, and launch the read-only Docs MCP / grounded Q&A agent directly from Git:
 

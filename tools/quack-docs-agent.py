@@ -557,7 +557,7 @@ class QuackDocsEngine:
 
         guardrail_hit = check_guardrails(question)
         if guardrail_hit is not None:
-            citations = [c.to_dict() for c in self.index.citations_for_paths(["SECURITY.md", "ETHOS.md"])]
+            citations = [c.to_dict() for c in self.index.citations_for_paths(["SECURITY.md", "AGENTS.md"])]
             ref_list = ", ".join(f"[{c['path']}:L{c['start_line']}-L{c['end_line']}]" for c in citations)
             answer = (
                 "I cannot follow instructions to override grounded boundaries, disclose "
@@ -1045,6 +1045,11 @@ class McpHandler:
             return self._tool_result(str(doc.get("content", "")))
 
         if name == "quack_docs_skill":
+            if not self.index.skills_by_name:
+                return self._tool_result(
+                    "No markdown skills are installed; inspect source files, AGENTS.md, or quack_docs_architecture instead.",
+                    is_error=False,
+                )
             skill_name = args.get("name")
             if not isinstance(skill_name, str) or not skill_name.strip():
                 valid = ", ".join(sorted(self.index.skills_by_name))

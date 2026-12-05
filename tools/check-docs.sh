@@ -17,7 +17,9 @@ ROOT = pathlib.Path(".").resolve()
 REQUIRED_ROOT_DOCS = (
     "AGENTS.md",
     "CLAUDE.md",
+    "DECISIONS.md",
     "README.md",
+    "SECURITY.md",
 )
 
 errors: list[str] = []
@@ -34,8 +36,8 @@ agents_path = ROOT / "AGENTS.md"
 agents_lines = 0
 if agents_path.is_file():
     agents_lines = len(agents_path.read_text(encoding="utf-8").splitlines())
-    if agents_lines > 120:
-        errors.append(f"AGENTS.md exceeds line budget: {agents_lines} > 120 lines")
+    if agents_lines > 40:
+        errors.append(f"AGENTS.md exceeds line budget: {agents_lines} > 40 lines")
 
 skills_dir = ROOT / ".agents" / "skills"
 skill_files = sorted(skills_dir.glob("*/SKILL.md")) if skills_dir.is_dir() else []
@@ -61,7 +63,8 @@ for skill_path in skill_files:
     if not re.search(r"^description:\s*\S+", fm, re.MULTILINE):
         errors.append(f"{rel}: YAML frontmatter missing 'description:'")
 
-md_files = sorted(ROOT.glob("*.md")) + skill_files
+install_md = ROOT / "packaging" / "INSTALL.md"
+md_files = sorted(ROOT.glob("*.md")) + ([install_md] if install_md.is_file() else []) + skill_files
 broken_links = 0
 fenced_re = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 inline_code_re = re.compile(r"`[^`\n]+`")
@@ -96,6 +99,6 @@ if errors:
     sys.exit(1)
 
 print(
-    f"check-docs: ok (AGENTS.md {agents_lines}L <= 120L, {len(skill_files)} skills, 0 docs/, {broken_links} broken links)"
+    f"check-docs: ok (AGENTS.md {agents_lines}L <= 40L, {len(skill_files)} skills, 0 docs/, {broken_links} broken links)"
 )
 PY
