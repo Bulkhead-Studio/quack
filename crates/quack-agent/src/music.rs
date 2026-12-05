@@ -5449,13 +5449,13 @@ mod tests {
         {
             let play_hook_calls = Arc::clone(&play_hook_calls);
             svc.attach_local_play_hook(Arc::new(move |_| {
-                play_hook_calls.fetch_add(1, StdOrdering::SeqCst);
+                play_hook_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }));
             let stop_hook_calls = Arc::clone(&stop_hook_calls);
             svc.attach_local_control_hook(Arc::new(move |action| {
                 if action == MusicTransportAction::Stop {
-                    stop_hook_calls.fetch_add(1, StdOrdering::SeqCst);
+                    stop_hook_calls.fetch_add(1, Ordering::SeqCst);
                 }
             }));
         }
@@ -5472,8 +5472,8 @@ mod tests {
         let (_track, dispatch, np) = play_task.await.unwrap().unwrap();
         assert!(!dispatch.started, "stale play must be fenced off by stop_local");
         assert!(!np.playing, "now_playing must stay stopped");
-        assert_eq!(play_hook_calls.load(StdOrdering::SeqCst), 0);
-        assert!(stop_hook_calls.load(StdOrdering::SeqCst) >= 1);
+        assert_eq!(play_hook_calls.load(Ordering::SeqCst), 0);
+        assert!(stop_hook_calls.load(Ordering::SeqCst) >= 1);
         assert_eq!(svc.playback_session_epoch(), epoch_before);
     }
 
@@ -5492,7 +5492,7 @@ mod tests {
             let stop_hook_calls = Arc::clone(&stop_hook_calls);
             svc.attach_local_control_hook(Arc::new(move |action| {
                 if action == MusicTransportAction::Stop {
-                    stop_hook_calls.fetch_add(1, StdOrdering::SeqCst);
+                    stop_hook_calls.fetch_add(1, Ordering::SeqCst);
                 }
             }));
         }
@@ -5503,7 +5503,7 @@ mod tests {
         assert!(ep1 >= 1);
         assert!(!svc.stop_local_if_epoch(ep1 + 99));
         assert!(svc.now_playing().playing);
-        assert_eq!(stop_hook_calls.load(StdOrdering::SeqCst), 0);
+        assert_eq!(stop_hook_calls.load(Ordering::SeqCst), 0);
 
         let (_, d2, np2) = svc.play("second", Some("mock_music"), None).await.unwrap();
         assert!(d2.started && np2.playing);
@@ -5514,11 +5514,11 @@ mod tests {
         assert!(!svc.stop_local_if_epoch(ep1));
         assert!(svc.now_playing().playing);
         assert_eq!(svc.now_playing().title, "Title second");
-        assert_eq!(stop_hook_calls.load(StdOrdering::SeqCst), 0);
+        assert_eq!(stop_hook_calls.load(Ordering::SeqCst), 0);
 
         // Matching current epoch stops playback cleanly.
         assert!(svc.stop_local_if_epoch(ep2));
         assert!(!svc.now_playing().playing);
-        assert_eq!(stop_hook_calls.load(StdOrdering::SeqCst), 1);
+        assert_eq!(stop_hook_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -1290,22 +1290,22 @@ mod tests {
             DuplexVadAction::None
         );
 
-        // 2. Speaking with AEC enabled: blocked during 350 ms grace, fires after 350 ms.
+        // 2. Speaking with AEC enabled: blocked during 220 ms grace, fires after 220 ms.
         assert!(ctrl.on_speaking(t0, true));
         let speak_epoch = ctrl.epoch();
-        assert!(!ctrl.can_local_barge_in(t0 + Duration::from_millis(349), true));
+        assert!(!ctrl.can_local_barge_in(t0 + Duration::from_millis(219), true));
         assert_eq!(
             ctrl.on_vad_frame(
-                t0 + Duration::from_millis(349),
+                t0 + Duration::from_millis(219),
                 vad_speech(true, false),
                 true
             ),
             DuplexVadAction::None
         );
-        assert!(ctrl.can_local_barge_in(t0 + Duration::from_millis(350), true));
+        assert!(ctrl.can_local_barge_in(t0 + Duration::from_millis(220), true));
         assert_eq!(
             ctrl.on_vad_frame(
-                t0 + Duration::from_millis(360),
+                t0 + Duration::from_millis(230),
                 vad_speech(true, false),
                 true
             ),

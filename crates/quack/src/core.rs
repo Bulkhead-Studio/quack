@@ -6825,7 +6825,9 @@ mod tests {
         //    through expiry (`SilentStop`) instead of restoring full gain on Track 2.
         play_on("spotify", MusicProviderKind::Spotify, "Spotify", "Track 1");
         let unix_ms = (now_unix() * 1000.0) as u64;
-        rt.ctx.ambient.set_sleep_timer(SleepTarget::Music, Some(1), unix_ms - 35_000);
+        rt.ctx
+            .ambient
+            .set_sleep_timer(quack_agent::ambient::SleepTarget::Music, Some(1), unix_ms - 35_000);
         core.tick_ambient_and_music_sleep(start);
         assert!(core.music_sleep_fade_start.is_some());
         core.tick_ambient_and_music_sleep(start + Duration::from_secs(15));
@@ -7471,7 +7473,8 @@ mod tests {
         assert_eq!(core.phase, Phase::Listening);
         rt.ctx.sessions.set_resume_token("res-home-wake-token");
         core.handle(CoreEvent::QuackVoiceSpeaking);
-        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        let turn_id = core.quack_voice.as_ref().expect("voice handle").turn_id();
+        core.handle(CoreEvent::QuackVoiceDone { turn_id, ok: true });
         assert_eq!(core.phase, Phase::Home);
         assert_eq!(
             rt.ctx.sessions.resume_token().as_deref(),
@@ -7514,7 +7517,9 @@ mod tests {
         let ep1 = rt.ctx.music.playback_session_epoch();
         let start = Instant::now();
         let unix_ms = (now_unix() * 1000.0) as u64;
-        rt.ctx.ambient.set_sleep_timer(SleepTarget::Music, Some(1), unix_ms - 35_000);
+        rt.ctx
+            .ambient
+            .set_sleep_timer(quack_agent::ambient::SleepTarget::Music, Some(1), unix_ms - 35_000);
         core.tick_ambient_and_music_sleep(start);
         assert!(core.music_sleep_fade_start.is_some());
 

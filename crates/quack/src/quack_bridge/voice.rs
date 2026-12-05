@@ -1820,12 +1820,13 @@ impl QuackApplianceController {
                                     &locale.spoken_languages,
                                 );
                             }
+                            let flush_immediately = completed.res.tool == "media.stop";
                             pending_tool_responses.push((
                                 completed.call_id,
                                 completed.wire_name,
                                 completed.res.output,
                             ));
-                            if in_flight_tools.is_empty() {
+                            if flush_immediately || in_flight_tools.is_empty() {
                                 flush_pending_tool_responses!();
                             }
                             if pending_sound.is_some()
@@ -7204,7 +7205,7 @@ mod capture_tests {
             progress: 1.0,
             result_ref: Some("sounds/frog".into()),
             error: None,
-            turn_id: 2,
+            turn_id: 1,
             created_at_ms: 3,
             updated_at_ms: 4,
         };
