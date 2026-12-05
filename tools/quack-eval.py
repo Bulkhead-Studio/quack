@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import json.decoder
 import math
 import os
 import platform
+import re
 import shlex
 import shutil
 import struct
@@ -1345,12 +1347,18 @@ REQUIRED_C1_GATE_IDS: tuple[str, ...] = (
 
 
 def _strict_nonneg_int(value: Any, field: str) -> int:
+    if isinstance(value, _ExactJsonNumber):
+        value = value.value
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"expected non-negative int for '{field}'")
     return value
 
 
 def _strict_nonneg_finite_num(value: Any, field: str) -> float:
+    if isinstance(value, _ExactJsonNumber):
+        if value.canonical[0] < 0:
+            raise ValueError(f"expected finite non-negative number for '{field}'")
+        value = value.value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"expected finite non-negative number for '{field}'")
     num = float(value)
@@ -1373,6 +1381,178 @@ def _validate_artifacts(value: Any, field: str) -> list[str]:
     return value
 
 
+class _ExactJsonNumber:
+    __slots__ = ("canonical", "value")
+
+    def __init__(self, canonical: tuple[int, str, int], value: int | float) -> None:
+        self.canonical = canonical
+        self.value = value
+
+
+_JSON_WS_RE = re.compile(r"[ \t\n\r]*")
+_JSON_NUM_RE = re.compile(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?")
+
+
+def _parse_exact_json_number(m: re.Match[str]) -> _ExactJsonNumber:
+    raw = m.group(0)
+    sign_str, int_part, frac_part, exp_str = m.groups()
+    is_float = frac_part is not None or exp_str is not None
+    if is_float:
+        fval = float(raw)
+        if not math.isfinite(fval):
+            raise ValueError(f"non-finite JSON float {raw!r}")
+        value: int | float = fval
+    else:
+        value = int(raw)
+    digits = int_part if frac_part is None else f"{int_part}{frac_part}"
+    stripped_l = digits.lstrip("0")
+    if not stripped_l:
+        canonical = (0, "0", 0)
+    else:
+        sig = stripped_l.rstrip("0")
+        trailing = len(stripped_l) - len(sig)
+        frac_len = len(frac_part) if frac_part is not None else 0
+        exp = int(exp_str) if exp_str is not None else 0
+        canonical = (-1 if sign_str == "-" else 1, sig, exp - frac_len + trailing)
+    return _ExactJsonNumber(canonical, value)
+
+
+def _loads_strict_json(text: str) -> Any:
+    """Iterative RFC-8259 JSON parser rejecting duplicate keys and non-finite floats
+    with zero recursion depth limit and arbitrary-precision number canonicalization."""
+    n = len(text)
+    pos = 0
+    stack: list[list[Any]] = []
+    scanstring = json.decoder.scanstring
+    while True:
+        pos = _JSON_WS_RE.match(text, pos).end()
+        if pos >= n:
+            raise ValueError("unexpected end of JSON input")
+        ch = text[pos]
+        if ch == "{":
+            pos = _JSON_WS_RE.match(text, pos + 1).end()
+            if pos < n and text[pos] == "}":
+                pos += 1
+                val: Any = {}
+            else:
+                if pos >= n or text[pos] != '"':
+                    raise ValueError(f"expected JSON object string key at index {pos}")
+                key, pos = scanstring(text, pos + 1, True)
+                pos = _JSON_WS_RE.match(text, pos).end()
+                if pos >= n or text[pos] != ":":
+                    raise ValueError(f"expected ':' after JSON object key at index {pos}")
+                pos += 1
+                stack.append(["object", {}, key])
+                continue
+        elif ch == "[":
+            pos = _JSON_WS_RE.match(text, pos + 1).end()
+            if pos < n and text[pos] == "]":
+                pos += 1
+                val = []
+            else:
+                stack.append(["array", []])
+                continue
+        elif ch == '"':
+            val, pos = scanstring(text, pos + 1, True)
+        elif ch == "t":
+            if not text.startswith("true", pos):
+                raise ValueError(f"invalid JSON token at index {pos}")
+            val = True
+            pos += 4
+        elif ch == "f":
+            if not text.startswith("false", pos):
+                raise ValueError(f"invalid JSON token at index {pos}")
+            val = False
+            pos += 5
+        elif ch == "n":
+            if not text.startswith("null", pos):
+                raise ValueError(f"invalid JSON token at index {pos}")
+            val = None
+            pos += 4
+        elif ch == "-" or ("0" <= ch <= "9"):
+            m = _JSON_NUM_RE.match(text, pos)
+            if m is None:
+                raise ValueError(f"invalid JSON number at index {pos}")
+            end = m.end()
+            if end < n and text[end] not in " \t\n\r,]}":
+                raise ValueError(f"invalid JSON number at index {pos}")
+            val = _parse_exact_json_number(m)
+            pos = end
+        else:
+            raise ValueError(f"unexpected JSON token at index {pos}")
+
+        while True:
+            if not stack:
+                pos = _JSON_WS_RE.match(text, pos).end()
+                if pos != n:
+                    raise ValueError(f"unexpected trailing JSON data at index {pos}")
+                return val
+            top = stack[-1]
+            if top[0] == "array":
+                top[1].append(val)
+                pos = _JSON_WS_RE.match(text, pos).end()
+                if pos >= n:
+                    raise ValueError("unterminated JSON array")
+                nxt = text[pos]
+                if nxt == ",":
+                    pos += 1
+                    break
+                if nxt == "]":
+                    pos += 1
+                    val = stack.pop()[1]
+                    continue
+                raise ValueError(f"expected ',' or ']' in JSON array at index {pos}")
+            else:
+                obj = top[1]
+                cur_key = top[2]
+                if cur_key in obj:
+                    raise ValueError(f"duplicate JSON key {cur_key!r}")
+                obj[cur_key] = val
+                pos = _JSON_WS_RE.match(text, pos).end()
+                if pos >= n:
+                    raise ValueError("unterminated JSON object")
+                nxt = text[pos]
+                if nxt == ",":
+                    pos = _JSON_WS_RE.match(text, pos + 1).end()
+                    if pos >= n or text[pos] != '"':
+                        raise ValueError(f"expected JSON object string key at index {pos}")
+                    next_key, pos = scanstring(text, pos + 1, True)
+                    if next_key in obj:
+                        raise ValueError(f"duplicate JSON key {next_key!r}")
+                    pos = _JSON_WS_RE.match(text, pos).end()
+                    if pos >= n or text[pos] != ":":
+                        raise ValueError(f"expected ':' after JSON object key at index {pos}")
+                    pos += 1
+                    top[2] = next_key
+                    break
+                if nxt == "}":
+                    pos += 1
+                    val = stack.pop()[1]
+                    continue
+                raise ValueError(f"expected ',' or '}}' in JSON object at index {pos}")
+
+
+def _materialize_json_tree(root: Any) -> Any:
+    if isinstance(root, _ExactJsonNumber):
+        return root.value
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                if isinstance(item, _ExactJsonNumber):
+                    node[idx] = item.value
+                elif isinstance(item, (list, dict)):
+                    stack.append(item)
+        elif isinstance(node, dict):
+            for key, item in node.items():
+                if isinstance(item, _ExactJsonNumber):
+                    node[key] = item.value
+                elif isinstance(item, (list, dict)):
+                    stack.append(item)
+    return root
+
+
 def _json_trees_equal(left: Any, right: Any) -> bool:
     stack: list[tuple[Any, Any]] = [(left, right)]
     while stack:
@@ -1381,6 +1561,12 @@ def _json_trees_equal(left: Any, right: Any) -> bool:
             if a is not b:
                 return False
             continue
+        if isinstance(a, _ExactJsonNumber) and isinstance(b, _ExactJsonNumber):
+            if a.canonical != b.canonical:
+                return False
+            continue
+        if isinstance(a, _ExactJsonNumber) or isinstance(b, _ExactJsonNumber):
+            return False
         if isinstance(a, (int, float)) and isinstance(b, (int, float)):
             if a != b:
                 return False
@@ -1486,37 +1672,12 @@ def _validate_c1_gates(
     return raw_gates, t_pass, t_skip, t_fail, all_skip, all_fail
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, val in pairs:
-        if key in obj:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        obj[key] = val
-    return obj
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant {token!r}")
-
-
-def _parse_finite_float(token: str) -> float:
-    val = float(token)
-    if not math.isfinite(val):
-        raise ValueError(f"non-finite JSON float {token!r}")
-    return val
-
-
 def _extract_validated_c1_scorecard(
     payload_text: str,
     *,
     require_summary_counts: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
-    scorecard = json.loads(
-        payload_text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_json_constant,
-        parse_float=_parse_finite_float,
-    )
+    scorecard = _loads_strict_json(payload_text)
     if not isinstance(scorecard, dict):
         raise ValueError("expected JSON object scorecard")
     if "gates" not in scorecard:
@@ -1789,6 +1950,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             c1_failed = rep_failed
             c1_all_skipped = rep_all_skipped
             c1_all_failed = rep_all_failed
+        c1_subchecks = _materialize_json_tree(c1_subchecks)
         c1_ok = (
             c1_res.returncode == 0
             and c1_failed == 0
