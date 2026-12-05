@@ -528,7 +528,12 @@ impl QuackUiDriver {
             }
         }
 
-        let provider = self.controller.runtime.ctx.music.now_playing();
+        let music = &self.controller.runtime.ctx.music;
+        let sampled_stop_fence = music.stop_fence_epoch();
+        let sampled_music_epoch = music.playback_session_epoch();
+        let provider = music.now_playing();
+        let snapshot_current = music.stop_fence_epoch() == sampled_stop_fence
+            && music.playback_session_epoch() == sampled_music_epoch;
         let is_airplay_shadow = provider.provider_kind == Some(MusicProviderKind::AppleMusic)
             && provider.active_provider_id.as_deref() == Some("apple_music")
             && (provider.source_label == "AirPlay"
@@ -542,7 +547,8 @@ impl QuackUiDriver {
                     | MusicProviderKind::AppleMusic
             )
         );
-        let local_music_active = !is_airplay_shadow
+        let local_music_active = snapshot_current
+            && !is_airplay_shadow
             && (provider.playing || provider.paused)
             && !provider.title.is_empty()
             && supported_local_kind;
@@ -552,26 +558,32 @@ impl QuackUiDriver {
 
         let mut drop_airplay_for_local = false;
         if local_just_started {
-            if self.sound.clear(&self.player) {
-                trim_allocator_heap();
-            }
-            self.controller.runtime.ctx.sounds.close();
-            if self.controller.runtime.ctx.ambient.state().active {
-                self.controller.runtime.ctx.ambient.stop();
-            }
-            let music_epoch = self
-                .controller
-                .runtime
-                .ctx
-                .music
-                .playback_session_epoch();
-            let rev = self
+            #[cfg(test)]
+            let mut before_stop_hook = self.before_music_reconcile_stop_hook.take();
+            #[cfg(not(test))]
+            let mut before_stop_hook: Option<Box<dyn FnOnce()>> = None;
+            let mut run_stop_hook = || {
+                if let Some(hook) = before_stop_hook.take() {
+                    hook();
+                }
+            };
+            let music_close_outcome = std::cell::Cell::new(None::<(bool, bool)>);
+            if let Some(rev) = self
                 .controller
                 .runtime
                 .ctx
                 .reconcile_music_youtube_stop_for_epoch(
-                    music_epoch,
-                    || self.controller.stop_youtube_receiver(),
+                    sampled_music_epoch,
+                    sampled_stop_fence,
+                    |ep, fence| {
+                        run_stop_hook();
+                        self.controller
+                            .stop_youtube_receiver_if_music_current(ep, fence)
+                            .map(|(rev, closed)| {
+                                music_close_outcome.set(Some((true, closed)));
+                                rev
+                            })
+                    },
                     |music_stop_rev| {
                         let (yt_state, yt_launch_rev, yt_stop_rev) = self
                             .controller
@@ -585,27 +597,57 @@ impl QuackUiDriver {
                             self.controller
                                 .stop_youtube_receiver_for_idle_revision(yt_launch_rev, yt_stop_rev);
                         }
+                        music_close_outcome.set(Some(
+                            self.controller.close_sounds_and_ambient_if_music_current(
+                                sampled_music_epoch,
+                                sampled_stop_fence,
+                            ),
+                        ));
                         music_stop_rev
                     },
-                );
-            self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
-            if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
-                let _ = self.core_tx.send(CoreEvent::Ui(
-                    crate::core::UiEvent::MusicTransport {
-                        target: "airplay".into(),
-                        action: quack_agent::music::MusicTransportAction::Stop,
-                    },
-                ));
-                self.controller.runtime.ctx.music.set_external_session(None);
-                *self.controller.airplay_music.lock().unwrap() = None;
-                drop_airplay_for_local = true;
+                )
+            {
+                self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
             }
-            if mirror_active {
-                let _ = self
-                    .core_tx
-                    .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
+            let (music_current, closed_sound) = music_close_outcome.get().unwrap_or_else(|| {
+                self.controller.close_sounds_and_ambient_if_music_current(
+                    sampled_music_epoch,
+                    sampled_stop_fence,
+                )
+            });
+            if closed_sound
+                || (music_current && self.controller.runtime.ctx.sounds.active().is_none())
+            {
+                if self.sound.clear(&self.player) {
+                    trim_allocator_heap();
+                }
+            }
+            if music_current
+                && music.stop_fence_epoch() == sampled_stop_fence
+                && music.playback_session_epoch() == sampled_music_epoch
+            {
+                if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
+                    let _ = self.core_tx.send(CoreEvent::Ui(
+                        crate::core::UiEvent::MusicTransport {
+                            target: "airplay".into(),
+                            action: quack_agent::music::MusicTransportAction::Stop,
+                        },
+                    ));
+                    self.controller.runtime.ctx.music.set_external_session(None);
+                    *self.controller.airplay_music.lock().unwrap() = None;
+                    drop_airplay_for_local = true;
+                }
+                if mirror_active {
+                    let _ = self
+                        .core_tx
+                        .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
+                }
             }
         }
+        let local_music_active = local_music_active
+            && music.stop_fence_epoch() == sampled_stop_fence
+            && music.playback_session_epoch() == sampled_music_epoch;
+        let local_music_playing = local_music_active && provider.playing;
         self.last_airplay_audio_active = airplay_audio_active && !drop_airplay_for_local;
         self.last_local_music_active = local_music_active;
         self.last_local_music_playing = local_music_playing;

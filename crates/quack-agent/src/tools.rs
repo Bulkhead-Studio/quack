@@ -267,32 +267,66 @@ impl RuntimeContext {
         (new_stop_rev, still_active)
     }
 
+    /// Stop YouTube playback, ambient, and local music atomically under `YouTubeService::playback`
+    /// only when `publish` succeeds, eliminating any window where an older `youtube.play` lookup
+    /// can observe the pre-stop revision and silence the newly published sound presentation.
+    fn commit_sound_over_youtube<T, E>(
+        &self,
+        set_active_app: bool,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut outcome = None;
+        let _ = self.youtube.stop_if_current(|commit_yt| {
+            let res = publish();
+            if res.is_ok() {
+                commit_yt();
+                let _ = self.ambient.stop();
+                let _ = self.music.stop_local();
+                if set_active_app {
+                    let _ = self.settings.set_active_app("sounds");
+                }
+            }
+            outcome = Some(res);
+        });
+        outcome.expect("stop_if_current always invokes closure")
+    }
+
     pub fn reconcile_music_youtube_stop_for_epoch(
         &self,
         music_epoch: u64,
-        stop_now: impl FnOnce() -> u64,
+        expected_stop_fence: u64,
+        stop_now_if_current: impl FnOnce(u64, u64) -> Option<u64>,
         reconcile_idle: impl FnOnce(u64) -> u64,
-    ) -> u64 {
+    ) -> Option<u64> {
         enum Action {
+            Stale,
             ReconcileIdle(u64),
             StopNow,
         }
         let action = {
             let mut guard = self.music_youtube_stop.lock().unwrap();
-            match *guard {
-                Some((ep, Some(yt_stop_rev), false)) if ep == music_epoch => {
-                    *guard = Some((music_epoch, Some(yt_stop_rev), true));
-                    Action::ReconcileIdle(yt_stop_rev)
-                }
-                _ => {
-                    *guard = Some((music_epoch, None, true));
-                    Action::StopNow
+            if self.music.stop_fence_epoch() != expected_stop_fence
+                || self.music.playback_session_epoch() != music_epoch
+            {
+                Action::Stale
+            } else {
+                match *guard {
+                    Some((ep, Some(yt_stop_rev), false)) if ep == music_epoch => {
+                        *guard = Some((music_epoch, Some(yt_stop_rev), true));
+                        Action::ReconcileIdle(yt_stop_rev)
+                    }
+                    Some((ep, _, true)) if ep >= music_epoch => Action::Stale,
+                    _ => {
+                        *guard = Some((music_epoch, None, true));
+                        Action::StopNow
+                    }
                 }
             }
         };
         match action {
-            Action::ReconcileIdle(yt_stop_rev) => reconcile_idle(yt_stop_rev),
-            Action::StopNow => stop_now(),
+            Action::Stale => None,
+            Action::ReconcileIdle(yt_stop_rev) => Some(reconcile_idle(yt_stop_rev)),
+            Action::StopNow => stop_now_if_current(music_epoch, expected_stop_fence),
         }
     }
 
@@ -677,6 +711,7 @@ pub struct QuackRuntimeConfig {
     pub home_adapter: Option<Arc<dyn HomeAdapter>>,
     pub youtube_service: Option<Arc<YouTubeService>>,
     pub music_config: MusicConfig,
+    pub music_service: Option<Arc<MusicService>>,
     pub calendar_service: Option<Arc<CalendarService>>,
     pub screensaver_config: ScreensaverConfig,
     pub screensaver_cache_dir: Option<PathBuf>,
@@ -713,6 +748,7 @@ impl QuackRuntimeConfig {
             home_adapter: None,
             youtube_service: None,
             music_config: MusicConfig::default(),
+            music_service: None,
             calendar_service: None,
             screensaver_config: ScreensaverConfig::default(),
             screensaver_cache_dir: None,
@@ -997,10 +1033,13 @@ impl QuackRuntime {
         if cfg.allow_media_fixtures {
             music_config.allow_fixture_fallback = true;
         }
-        let music = Arc::new(
-            MusicService::from_config(&music_config, &cfg.data_dir)
-                .map_err(|err| err.to_string())?,
-        );
+        let music = match cfg.music_service {
+            Some(svc) => svc,
+            None => Arc::new(
+                MusicService::from_config(&music_config, &cfg.data_dir)
+                    .map_err(|err| err.to_string())?,
+            ),
+        };
         if !cfg.allow_media_fixtures {
             let resolver: Arc<dyn crate::music::YouTubeAudioStreamResolver> =
                 youtube.clone() as Arc<dyn crate::music::YouTubeAudioStreamResolver>;
@@ -3237,20 +3276,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             });
 
                             if let Some(entry) = entry {
-                                match c.sounds.play_pack_entry_with_options(
-                                    presentation_id,
-                                    entry,
-                                    &lang,
-                                    &parent_surface,
-                                    strict_disk,
-                                ) {
+                                match c.commit_sound_over_youtube(true, || {
+                                    c.sounds.play_pack_entry_with_options(
+                                        presentation_id,
+                                        entry,
+                                        &lang,
+                                        &parent_surface,
+                                        strict_disk,
+                                    )
+                                }) {
                                     Ok(pres) => {
                                         let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
-                                        let _ = c.ambient.stop();
-                                        let _ = c.ambient.stop();
-                                        let _ = c.youtube.stop();
-                                        let _ = c.music.stop_local();
-                                        let _ = c.settings.set_active_app("sounds");
                                         return Ok(json!({
                                             "status": "playing",
                                             "cache_hit": true,
@@ -3284,18 +3320,16 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         .get_pack(&manifest.id)
                                         .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
                                     if let Some(entry) = entry
-                                        && let Ok(pres) = c.sounds.play_pack_entry_with_options(
-                                            presentation_id,
-                                            entry,
-                                            &lang,
-                                            &parent_surface,
-                                            strict_disk,
-                                        )
+                                        && let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                                            c.sounds.play_pack_entry_with_options(
+                                                presentation_id,
+                                                entry,
+                                                &lang,
+                                                &parent_surface,
+                                                strict_disk,
+                                            )
+                                        })
                                     {
-                                        let _ = c.ambient.stop();
-                                        let _ = c.youtube.stop();
-                                        let _ = c.music.stop_local();
-                                        let _ = c.settings.set_active_app("sounds");
                                         return Ok(json!({
                                             "status": "playing",
                                             "cache_hit": false,
@@ -3356,16 +3390,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     // 2. Fallback to direct in-memory catalog exact lookup (strict disk check enforced when active).
                     if let Some(pack) = c.sounds.find_pack(subject, qualifier) {
-                        if let Ok(pres) = c.sounds.play_pack_entry_with_options(
-                            presentation_id,
-                            pack.clone(),
-                            &lang,
-                            &parent_surface,
-                            strict_disk,
-                        ) {
-                            let _ = c.youtube.stop();
-                            let _ = c.music.stop_local();
-                            let _ = c.settings.set_active_app("sounds");
+                        if let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                            c.sounds.play_pack_entry_with_options(
+                                presentation_id,
+                                pack.clone(),
+                                &lang,
+                                &parent_surface,
+                                strict_disk,
+                            )
+                        }) {
                             return Ok(json!({
                                 "status": "playing",
                                 "cache_hit": true,
@@ -3826,10 +3859,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 let c = c.clone();
                 async move {
                     let presentation_id = c.sessions.begin_presentation();
-                    let pres = c.sounds.replay(presentation_id).map_err(tool_err)?;
-                    let _ = c.ambient.stop();
-                    let _ = c.youtube.stop();
-                    let _ = c.music.stop_local();
+                    let pres = c
+                        .commit_sound_over_youtube(false, || c.sounds.replay(presentation_id))
+                        .map_err(tool_err)?;
                     Ok(json!({
                         "status": "replaying",
                         "presentation": pres,
@@ -3864,12 +3896,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or_else(|| c.locale().ui_language);
                     let presentation_id = c.sessions.begin_presentation();
                     let (pres, needs_create) = c
-                        .sounds
-                        .different_with_options(presentation_id, force_new, &lang)
+                        .commit_sound_over_youtube(false, || {
+                            c.sounds.different_with_options(presentation_id, force_new, &lang)
+                        })
                         .map_err(tool_err)?;
-                    let _ = c.ambient.stop();
-                    let _ = c.youtube.stop();
-                    let _ = c.music.stop_local();
                     let create_job = if needs_create {
                         let pack_meta = c.sounds.get_pack(&pres.pack_id);
                         let qualifier = pack_meta.as_ref().and_then(|p| p.qualifier.as_deref());
@@ -3980,13 +4010,19 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(|m| m.clamp(1, 720) as u32);
                     let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
                     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-                    let st = c
-                        .ambient
-                        .start(query, sleep_mins, night_mode, now_ms)
+                    let mut ambient_outcome = None;
+                    let _ = c.youtube.stop_if_current(|commit_yt| {
+                        let res = c.ambient.start(query, sleep_mins, night_mode, now_ms);
+                        if res.is_ok() {
+                            commit_yt();
+                            let _ = c.sounds.stop();
+                            let _ = c.music.stop_local();
+                        }
+                        ambient_outcome = Some(res);
+                    });
+                    let st = ambient_outcome
+                        .expect("stop_if_current always invokes closure")
                         .map_err(tool_err)?;
-                    let _ = c.sounds.stop();
-                    let _ = c.youtube.stop();
-                    let _ = c.music.stop_local();
                     Ok(json!({
                         "status": "playing",
                         "mode": "ambient_loop",
@@ -4769,10 +4805,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         None
                     };
-                    let stop_epoch = c.music.stop_fence_epoch();
-                    let (track, dispatch, now_playing) = match c
+                    let yt_stop_rev = c.youtube.stop_revision();
+                    let (track, dispatch, now_playing, ownership) = match c
                         .music
-                        .play_with_history_for_speaker(
+                        .play_with_history_for_speaker_with_ownership(
                             query,
                             provider,
                             account,
@@ -4786,43 +4822,68 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             return Err(music_refusal_err(err.to_refusal(None)));
                         }
                     };
-                    if c.music.stop_fence_epoch() != stop_epoch {
-                        return Ok(json!({
-                            "ok": false,
-                            "superseded": true,
-                            "reason": "media.stop",
-                        }));
-                    }
                     // Single-mixer handoff: stop active Sounds & ambient; YT Music ALWAYS plays
                     // audio-only via the music UI (never YouTube Web TV).
-                    if track.provider_kind == crate::music::MusicProviderKind::YouTube
-                        && dispatch.mode == "youtube_wpe"
-                        && !track.track_id.trim().is_empty()
-                    {
-                        let _ = c.sounds.stop();
-                        let _ = c.ambient.stop();
-                        c.youtube
-                            .play(Some(&track.track_id), None)
-                            .await
-                            .map_err(|e| tool_err(format!("YouTube playback failed: {e}")))?;
-                        let _ = c.settings.set_active_app("youtube");
-                    } else {
-                        let music_epoch = c.music.playback_session_epoch();
-                        let (_, still_active) = c.stop_youtube_once_for_music_epoch_and_run(
-                            music_epoch,
-                            stop_epoch,
-                            || {
-                                let _ = c.sounds.stop();
-                                let _ = c.ambient.stop();
-                                let _ = c.settings.set_active_app("airplay");
-                            },
-                        );
-                        if !still_active {
+                    match ownership {
+                        crate::music::MusicPlayOwnership::Superseded => {
                             return Ok(json!({
                                 "ok": false,
                                 "superseded": true,
                                 "reason": "media.stop",
                             }));
+                        }
+                        crate::music::MusicPlayOwnership::NotStarted => {}
+                        crate::music::MusicPlayOwnership::Owned {
+                            session_epoch: music_epoch,
+                            stop_fence_epoch: stop_epoch,
+                        } => {
+                            if track.provider_kind == crate::music::MusicProviderKind::YouTube
+                                && dispatch.mode == "youtube_wpe"
+                                && !track.track_id.trim().is_empty()
+                            {
+                                let committed = c
+                                    .youtube
+                                    .play_if_current_and_run(
+                                        Some(&track.track_id),
+                                        None,
+                                        yt_stop_rev,
+                                        || {
+                                            c.music.stop_fence_epoch() == stop_epoch
+                                                && c.music.playback_session_epoch() == music_epoch
+                                        },
+                                        || {
+                                            let _ = c.sounds.stop();
+                                            let _ = c.ambient.stop();
+                                            let _ = c.settings.set_active_app("youtube");
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| tool_err(format!("YouTube playback failed: {e}")))?;
+                                if committed.is_none() {
+                                    return Ok(json!({
+                                        "ok": false,
+                                        "superseded": true,
+                                        "reason": "media.stop",
+                                    }));
+                                }
+                            } else {
+                                let (_, still_active) = c.stop_youtube_once_for_music_epoch_and_run(
+                                    music_epoch,
+                                    stop_epoch,
+                                    || {
+                                        let _ = c.sounds.stop();
+                                        let _ = c.ambient.stop();
+                                        let _ = c.settings.set_active_app("airplay");
+                                    },
+                                );
+                                if !still_active {
+                                    return Ok(json!({
+                                        "ok": false,
+                                        "superseded": true,
+                                        "reason": "media.stop",
+                                    }));
+                                }
+                            }
                         }
                     }
                     Ok(json!({
@@ -11499,5 +11560,713 @@ mod tests {
             rt.ctx.youtube.browse_category(), "All",
             "superseded youtube.search must not change browse_category"
         );
+    }
+
+    #[tokio::test]
+    async fn music_play_superseded_never_borrows_epoch_and_youtube_wpe_is_fenced() {
+        use crate::music::{
+            AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
+            MusicAccount, MusicAccountStore, MusicCapabilities, MusicError, MusicProvider,
+            MusicProviderKind, MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use crate::youtube::{YouTubeCatalogProvider, YouTubeService, YouTubeStatus, YouTubeVideo};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct GatedMusicProvider {
+            id: &'static str,
+            kind: MusicProviderKind,
+            mode: &'static str,
+            started_override: AtomicBool,
+            play_calls: AtomicUsize,
+            first_started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            first_release: Arc<tokio::sync::Semaphore>,
+        }
+
+        #[async_trait::async_trait]
+        impl MusicProvider for GatedMusicProvider {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn kind(&self) -> MusicProviderKind {
+                self.kind
+            }
+
+            fn display_name(&self) -> &str {
+                self.id
+            }
+
+            fn priority(&self) -> u8 {
+                1
+            }
+
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: "qkDuckSng01".into(),
+                    provider_id: self.id.into(),
+                    provider_kind: self.kind,
+                    title: "Mock Song".into(),
+                    artist: "Quack".into(),
+                    album: None,
+                    duration_ms: Some(120_000),
+                    cover_url: None,
+                    play_uri: "mock://track".into(),
+                }])
+            }
+
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                let idx = self.play_calls.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    if let Some(tx) = self.first_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let permit = self.first_release.acquire().await.unwrap();
+                    permit.forget();
+                }
+                Ok(PlaybackDispatch {
+                    started: self.started_override.load(Ordering::Acquire),
+                    mode: self.mode.into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some("http://192.0.2.10/song.ogg".into()),
+                })
+            }
+
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        // Part 1A: Superseded local `music.play` (call A replaced by call B -> epoch 0 -> 1) must
+        // NOT borrow replacement's epoch or stop replacement YouTube started after B.
+        let dir1 = tempdir().unwrap();
+        let (p1_started_tx, p1_started_rx) = tokio::sync::oneshot::channel();
+        let p1_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider_local = Arc::new(GatedMusicProvider {
+            id: "mock_spotify",
+            kind: MusicProviderKind::Spotify,
+            mode: "native_audio",
+            started_override: AtomicBool::new(true),
+            play_calls: AtomicUsize::new(0),
+            first_started: std::sync::Mutex::new(Some(p1_started_tx)),
+            first_release: Arc::clone(&p1_release),
+        });
+        let accounts_1 = Arc::new(MusicAccountStore::open(dir1.path()).unwrap());
+        let music_1 = Arc::new(MusicService::with_providers(
+            vec![provider_local],
+            accounts_1,
+            Some("mock_spotify".into()),
+            None,
+        ));
+        let yt_1 = Arc::new(YouTubeService::with_fixture());
+        yt_1.set_viewer_ready(true);
+        let mut rt_cfg_1 = QuackRuntimeConfig::new(dir1.path());
+        rt_cfg_1.allow_media_fixtures = true;
+        rt_cfg_1.music_service = Some(music_1);
+        rt_cfg_1.youtube_service = Some(yt_1);
+        let rt_1 = Arc::new(QuackRuntime::new(rt_cfg_1).unwrap());
+
+        rt_1.ctx
+            .youtube
+            .play(Some("qkDuckSng01"), None)
+            .await
+            .unwrap();
+        let _ = rt_1.ctx.settings.set_active_app("youtube");
+
+        let task_a = tokio::spawn({
+            let rt = Arc::clone(&rt_1);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "first song" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), p1_started_rx)
+            .await
+            .expect("first music.play entered provider.play")
+            .unwrap();
+
+        let res_b = rt_1
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "replacement song" }),
+            )
+            .await;
+        assert!(res_b.ok, "{:?}", res_b.output);
+        let epoch_b = rt_1.ctx.music.playback_session_epoch();
+        assert_eq!(epoch_b, 1);
+
+        rt_1.ctx
+            .youtube
+            .play(Some("qkLullaby02"), None)
+            .await
+            .unwrap();
+        let _ = rt_1.ctx.settings.set_active_app("youtube");
+        let rev_before_a = rt_1.ctx.youtube.stop_revision();
+        p1_release.add_permits(1);
+
+        let res_a = task_a.await.unwrap();
+        assert!(res_a.ok, "{:?}", res_a.output);
+        assert_eq!(res_a.output["superseded"], true);
+        assert_eq!(
+            rt_1.ctx.youtube.playback_state().status,
+            YouTubeStatus::Playing,
+            "superseded music.play must not borrow replacement's epoch to stop YouTube"
+        );
+        assert_eq!(
+            rt_1.ctx.youtube.playback_state().video_id.as_deref(),
+            Some("qkLullaby02")
+        );
+        assert_eq!(rt_1.ctx.youtube.stop_revision(), rev_before_a);
+        assert_eq!(rt_1.ctx.settings.get().active_app, "youtube");
+
+        // Part 1B: Receiver takeover (`ingest_receiver_state`, leaving `music_youtube_stop == None`
+        // and `stop_fence_epoch` unchanged) forces pre-fix code to stop replacement YouTube by
+        // borrowing the receiver's newly bumped `playback_session_epoch`.
+        let dir1b = tempdir().unwrap();
+        let (p1b_started_tx, p1b_started_rx) = tokio::sync::oneshot::channel();
+        let p1b_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider_local_1b = Arc::new(GatedMusicProvider {
+            id: "mock_spotify",
+            kind: MusicProviderKind::Spotify,
+            mode: "native_audio",
+            started_override: AtomicBool::new(true),
+            play_calls: AtomicUsize::new(0),
+            first_started: std::sync::Mutex::new(Some(p1b_started_tx)),
+            first_release: Arc::clone(&p1b_release),
+        });
+        let accounts_1b = Arc::new(MusicAccountStore::open(dir1b.path()).unwrap());
+        let music_1b = Arc::new(MusicService::with_providers(
+            vec![provider_local_1b],
+            accounts_1b,
+            Some("mock_spotify".into()),
+            None,
+        ));
+        let yt_1b = Arc::new(YouTubeService::with_fixture());
+        yt_1b.set_viewer_ready(true);
+        let mut rt_cfg_1b = QuackRuntimeConfig::new(dir1b.path());
+        rt_cfg_1b.allow_media_fixtures = true;
+        rt_cfg_1b.music_service = Some(music_1b);
+        rt_cfg_1b.youtube_service = Some(yt_1b);
+        let rt_1b = Arc::new(QuackRuntime::new(rt_cfg_1b).unwrap());
+
+        let task_a2 = tokio::spawn({
+            let rt = Arc::clone(&rt_1b);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "first song" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), p1b_started_rx)
+            .await
+            .expect("part 1b music.play entered provider.play")
+            .unwrap();
+
+        rt_1b.ctx.music.ingest_receiver_state(
+            "spotify_connect",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Receiver Song",
+            "Receiver Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        assert_eq!(rt_1b.ctx.music.playback_session_epoch(), 1);
+
+        rt_1b
+            .ctx
+            .youtube
+            .play(Some("qkLullaby02"), None)
+            .await
+            .unwrap();
+        let _ = rt_1b.ctx.settings.set_active_app("youtube");
+        let rev_before_a2 = rt_1b.ctx.youtube.stop_revision();
+        p1b_release.add_permits(1);
+
+        let res_a2 = task_a2.await.unwrap();
+        assert!(res_a2.ok, "{:?}", res_a2.output);
+        assert_eq!(res_a2.output["superseded"], true);
+        assert_eq!(
+            rt_1b.ctx.youtube.playback_state().status,
+            YouTubeStatus::Playing,
+            "superseded music.play must not borrow receiver epoch to stop replacement YouTube"
+        );
+        assert_eq!(
+            rt_1b.ctx.youtube.playback_state().video_id.as_deref(),
+            Some("qkLullaby02")
+        );
+        assert_eq!(rt_1b.ctx.youtube.stop_revision(), rev_before_a2);
+        assert_eq!(rt_1b.ctx.settings.get().active_app, "youtube");
+
+        // Part 1C: `MusicPlayOwnership::NotStarted` (`dispatch.started == false`) must NOT stop
+        // active YouTube playback or clobber `active_app`.
+        let dir1c = tempdir().unwrap();
+        let provider_ns = Arc::new(GatedMusicProvider {
+            id: "mock_spotify",
+            kind: MusicProviderKind::Spotify,
+            mode: "handoff",
+            started_override: AtomicBool::new(false),
+            play_calls: AtomicUsize::new(1),
+            first_started: std::sync::Mutex::new(None),
+            first_release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let accounts_1c = Arc::new(MusicAccountStore::open(dir1c.path()).unwrap());
+        let music_1c = Arc::new(MusicService::with_providers(
+            vec![provider_ns],
+            accounts_1c,
+            Some("mock_spotify".into()),
+            None,
+        ));
+        let yt_1c = Arc::new(YouTubeService::with_fixture());
+        yt_1c.set_viewer_ready(true);
+        let mut rt_cfg_1c = QuackRuntimeConfig::new(dir1c.path());
+        rt_cfg_1c.allow_media_fixtures = true;
+        rt_cfg_1c.music_service = Some(music_1c);
+        rt_cfg_1c.youtube_service = Some(yt_1c);
+        let rt_1c = Arc::new(QuackRuntime::new(rt_cfg_1c).unwrap());
+
+        rt_1c
+            .ctx
+            .youtube
+            .play(Some("qkLullaby02"), None)
+            .await
+            .unwrap();
+        let _ = rt_1c.ctx.settings.set_active_app("youtube");
+        let rev_before_ns = rt_1c.ctx.youtube.stop_revision();
+
+        let res_ns = rt_1c
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "unstarted track" }),
+            )
+            .await;
+        assert!(res_ns.ok, "{:?}", res_ns.output);
+        assert_ne!(
+            res_ns.output.get("superseded").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(res_ns.output["dispatch"]["started"], false);
+        assert_eq!(
+            rt_1c.ctx.youtube.playback_state().status,
+            YouTubeStatus::Playing,
+            "NotStarted music.play must not stop active YouTube"
+        );
+        assert_eq!(
+            rt_1c.ctx.youtube.playback_state().video_id.as_deref(),
+            Some("qkLullaby02")
+        );
+        assert_eq!(rt_1c.ctx.youtube.stop_revision(), rev_before_ns);
+        assert_eq!(rt_1c.ctx.settings.get().active_app, "youtube");
+
+        // Part 2: `youtube_wpe` branch checks music fence before YouTube lookup; intervening
+        // `media.stop` must prevent committing video or clobbering `active_app`.
+        struct GatedWpeCatalog {
+            started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<tokio::sync::Semaphore>,
+        }
+        #[async_trait::async_trait]
+        impl YouTubeCatalogProvider for GatedWpeCatalog {
+            async fn search(&self, _: &str, _: usize) -> Result<Vec<YouTubeVideo>, String> {
+                Ok(Vec::new())
+            }
+            async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let permit = self.release.acquire().await.unwrap();
+                permit.forget();
+                Ok(Some(YouTubeVideo {
+                    video_id: video_id.to_string(),
+                    title: "YT Music Track".into(),
+                    channel: "YouTube".into(),
+                    duration_secs: 60,
+                    thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                }))
+            }
+        }
+
+        let dir2 = tempdir().unwrap();
+        let (yt_started_tx, yt_started_rx) = tokio::sync::oneshot::channel();
+        let yt_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let yt_2 = Arc::new(
+            YouTubeService::new(
+                Arc::new(GatedWpeCatalog {
+                    started: std::sync::Mutex::new(Some(yt_started_tx)),
+                    release: Arc::clone(&yt_release),
+                }),
+                None,
+            )
+            .unwrap(),
+        );
+        yt_2.set_viewer_ready(true);
+        let provider_wpe = Arc::new(GatedMusicProvider {
+            id: "youtube_music",
+            kind: MusicProviderKind::YouTube,
+            mode: "youtube_wpe",
+            started_override: AtomicBool::new(true),
+            play_calls: AtomicUsize::new(1), // skip gating in provider.play; gate on yt lookup instead
+            first_started: std::sync::Mutex::new(None),
+            first_release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let accounts_2 = Arc::new(MusicAccountStore::open(dir2.path()).unwrap());
+        let music_2 = Arc::new(MusicService::with_providers(
+            vec![provider_wpe],
+            accounts_2,
+            Some("youtube_music".into()),
+            None,
+        ));
+        let mut rt_cfg_2 = QuackRuntimeConfig::new(dir2.path());
+        rt_cfg_2.allow_media_fixtures = true;
+        rt_cfg_2.music_service = Some(music_2);
+        rt_cfg_2.youtube_service = Some(yt_2);
+        let rt_2 = Arc::new(QuackRuntime::new(rt_cfg_2).unwrap());
+
+        let wpe_task = tokio::spawn({
+            let rt = Arc::clone(&rt_2);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "duck video" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), yt_started_rx)
+            .await
+            .expect("youtube_wpe lookup started")
+            .unwrap();
+        let stop_res = rt_2
+            .invoke(CallerPrincipal::FamilyVoice, "media.stop", json!({}))
+            .await;
+        assert!(stop_res.ok, "{:?}", stop_res.output);
+        let _ = rt_2.ctx.settings.set_active_app("clock");
+        yt_release.add_permits(1);
+
+        let wpe_res = wpe_task.await.unwrap();
+        assert!(wpe_res.ok, "{:?}", wpe_res.output);
+        assert_eq!(wpe_res.output["superseded"], true);
+        assert_eq!(rt_2.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(rt_2.ctx.settings.get().active_app, "clock");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn sounds_play_and_youtube_play_share_atomic_commit_boundary() {
+        use crate::youtube::{YouTubeCatalogProvider, YouTubeService, YouTubeStatus, YouTubeVideo};
+
+        struct GatedGetVideo {
+            started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<tokio::sync::Semaphore>,
+        }
+        #[async_trait::async_trait]
+        impl YouTubeCatalogProvider for GatedGetVideo {
+            async fn search(&self, _: &str, _: usize) -> Result<Vec<YouTubeVideo>, String> {
+                Ok(Vec::new())
+            }
+            async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let permit = self.release.acquire().await.unwrap();
+                permit.forget();
+                Ok(Some(YouTubeVideo {
+                    video_id: video_id.to_string(),
+                    title: "Racy Duck".into(),
+                    channel: "Quack".into(),
+                    duration_secs: 60,
+                    thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                }))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let (get_started_tx, get_started_rx) = tokio::sync::oneshot::channel();
+        let get_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let catalog = Arc::new(GatedGetVideo {
+            started: std::sync::Mutex::new(Some(get_started_tx)),
+            release: Arc::clone(&get_release),
+        });
+        let youtube = Arc::new(
+            YouTubeService::new(Arc::clone(&catalog) as Arc<dyn YouTubeCatalogProvider>, None)
+                .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path());
+        rt_cfg.youtube_service = Some(youtube);
+        let rt = Arc::new(QuackRuntime::new(rt_cfg).unwrap());
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![crate::state::SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        // Part A: Pause `youtube.play` at `before_commit_lock_hook`. While `sounds.play` is about
+        // to acquire `YouTubeService::playback`, verify `sounds` has NOT published yet, release
+        // `youtube.play` to commit under lock first, and confirm `sounds.play` then publishes
+        // atomically and stops YouTube without leaving both silent.
+        let (at_boundary_tx, at_boundary_rx) = tokio::sync::oneshot::channel();
+        let (boundary_release_tx, boundary_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        rt.ctx.youtube.set_before_commit_lock_hook(move || {
+            let _ = at_boundary_tx.send(());
+            boundary_release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("boundary release timed out");
+        });
+
+        let (yt_done_tx, yt_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let yt_task_a = tokio::spawn({
+            let rt = Arc::clone(&rt);
+            async move {
+                let res = rt
+                    .invoke(
+                        CallerPrincipal::TouchUi,
+                        "youtube.play",
+                        json!({ "video_id": "qkDuckSng01" }),
+                    )
+                    .await;
+                let _ = yt_done_tx.send(());
+                res
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), get_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        get_release.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), at_boundary_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let rt_hook = Arc::clone(&rt);
+        rt.ctx.youtube.set_before_stop_lock_hook(move || {
+            assert!(
+                rt_hook.ctx.sounds.active().is_none(),
+                "sounds.play must not publish active presentation before acquiring YouTube playback lock"
+            );
+            boundary_release_tx.send(()).unwrap();
+            yt_done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("youtube.play did not finish before sounds.play acquired playback lock");
+        });
+
+        let sound_res_a = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+            .await;
+        assert!(sound_res_a.ok, "{:?}", sound_res_a.output);
+        assert_eq!(sound_res_a.output["status"], "playing");
+        let yt_res_a = yt_task_a.await.unwrap();
+        assert!(yt_res_a.ok, "{:?}", yt_res_a.output);
+        assert_eq!(yt_res_a.output["status"], "playing");
+        assert!(
+            rt.ctx.sounds.active().is_some_and(|s| s.playing),
+            "atomic commit must not leave Sound Pack and YouTube both stopped"
+        );
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(rt.ctx.settings.get().active_app, "sounds");
+
+        // Part B: Reverse arrival order where `sounds.play` commits first while `youtube.play`
+        // waits at `before_commit_lock_hook`; the older `youtube.play` must be superseded.
+        let _ = rt.ctx.sounds.close();
+        let _ = rt.ctx.youtube.stop();
+        let (get_started_tx_b, get_started_rx_b) = tokio::sync::oneshot::channel();
+        *catalog.started.lock().unwrap() = Some(get_started_tx_b);
+        let (at_boundary_tx_b, at_boundary_rx_b) = tokio::sync::oneshot::channel();
+        let (boundary_release_tx_b, boundary_release_rx_b) = std::sync::mpsc::sync_channel::<()>(1);
+        rt.ctx.youtube.set_before_commit_lock_hook(move || {
+            let _ = at_boundary_tx_b.send(());
+            boundary_release_rx_b
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("boundary B release timed out");
+        });
+
+        let yt_task_b = tokio::spawn({
+            let rt = Arc::clone(&rt);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::TouchUi,
+                    "youtube.play",
+                    json!({ "video_id": "qkDuckSng01" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), get_started_rx_b)
+            .await
+            .unwrap()
+            .unwrap();
+        get_release.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), at_boundary_rx_b)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let sound_res_b = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+            .await;
+        assert!(sound_res_b.ok, "{:?}", sound_res_b.output);
+        assert_eq!(sound_res_b.output["status"], "playing");
+        boundary_release_tx_b.send(()).unwrap();
+
+        let yt_res_b = yt_task_b.await.unwrap();
+        assert!(yt_res_b.ok, "{:?}", yt_res_b.output);
+        assert_eq!(yt_res_b.output["status"], "superseded");
+        assert!(
+            rt.ctx.sounds.active().is_some_and(|s| s.playing),
+            "published Sound Pack must never be silenced by an older youtube.play commit"
+        );
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(rt.ctx.settings.get().active_app, "sounds");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_commit_rechecks_stop_revision_under_playback_lock_across_check_to_lock_gap() {
+        use crate::youtube::{YouTubeService, YouTubeStatus};
+
+        let dir = tempdir().unwrap();
+        let youtube = Arc::new(YouTubeService::with_fixture());
+        youtube.set_viewer_ready(true);
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path());
+        rt_cfg.youtube_service = Some(youtube);
+        let rt = Arc::new(QuackRuntime::new(rt_cfg).unwrap());
+
+        for (tool, args, label) in [
+            ("youtube.play", json!({ "video_id": "qkDuckSng01" }), "youtube.play"),
+            ("youtube.play", json!({ "query": "ducks" }), "youtube.play(query)"),
+            ("youtube.open", json!({ "query": "ducks" }), "youtube.open"),
+            ("youtube.search", json!({ "query": "ducks", "category": "Music" }), "youtube.search"),
+        ] {
+            rt.ctx.youtube.seed_qa_state(Vec::new(), None, Vec::new());
+            let _ = rt.ctx.youtube.stop();
+            let _ = rt.ctx.settings.set_active_app("clock");
+            let (in_lock_tx, in_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+            let yt_thread = Arc::clone(&rt.ctx.youtube);
+            let settings_thread = Arc::clone(&rt.ctx.settings);
+            let stopper = std::thread::spawn(move || {
+                yt_thread.stop_if_current(|commit| {
+                    in_lock_tx.send(()).unwrap();
+                    proceed_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("proceed signal timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    commit();
+                    let _ = settings_thread.set_active_app("sounds");
+                });
+            });
+
+            in_lock_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            rt.ctx.youtube.set_before_commit_lock_hook(move || {
+                let _ = proceed_tx.send(());
+            });
+
+            let res = rt.invoke(CallerPrincipal::TouchUi, tool, args).await;
+            stopper.join().unwrap();
+
+            assert!(res.ok, "{label}: {:?}", res.output);
+            assert_eq!(
+                res.output["status"], "superseded",
+                "{label} must reject commit when stop_revision bumps while waiting on playback lock"
+            );
+            assert_eq!(
+                rt.ctx.youtube.playback_state().status,
+                YouTubeStatus::Idle,
+                "{label} must leave YouTube Idle"
+            );
+            assert!(
+                rt.ctx.youtube.last_results().is_empty(),
+                "{label} must not write last_results when superseded under lock"
+            );
+            assert_eq!(
+                rt.ctx.settings.get().active_app, "sounds",
+                "{label} must not clobber active_app"
+            );
+        }
     }
 }

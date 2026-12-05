@@ -34,6 +34,10 @@ tokio::task_local! {
     static EXPECTED_PLAY_STOP_REV: u64;
 }
 
+tokio::task_local! {
+    static IN_TOUCH_FIFO_STOP: bool;
+}
+
 pub async fn scope_play_expected_stop_rev<F: std::future::Future>(
     stop_rev: u64,
     fut: F,
@@ -43,6 +47,14 @@ pub async fn scope_play_expected_stop_rev<F: std::future::Future>(
 
 pub fn current_expected_play_stop_rev() -> Option<u64> {
     EXPECTED_PLAY_STOP_REV.try_with(|r| *r).ok()
+}
+
+pub async fn scope_touch_fifo_stop<F: std::future::Future>(fut: F) -> F::Output {
+    IN_TOUCH_FIFO_STOP.scope(true, fut).await
+}
+
+fn is_in_touch_fifo_stop() -> bool {
+    IN_TOUCH_FIFO_STOP.try_with(|v| *v).unwrap_or(false)
 }
 pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
@@ -1218,6 +1230,7 @@ pub struct YouTubeService {
     playback: Mutex<YouTubePlaybackState>,
     launch_revision: AtomicU64,
     stop_revision: AtomicU64,
+    external_stop_revision: AtomicU64,
     control_revision: AtomicU64,
     seek_revision: AtomicU64,
     last_results: Mutex<Vec<YouTubeVideo>>,
@@ -1231,6 +1244,8 @@ pub struct YouTubeService {
     http: reqwest::Client,
     #[cfg(test)]
     before_stop_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_commit_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl YouTubeService {
@@ -1272,6 +1287,7 @@ impl YouTubeService {
             playback: Mutex::new(initial_pb),
             launch_revision: AtomicU64::new(0),
             stop_revision: AtomicU64::new(0),
+            external_stop_revision: AtomicU64::new(0),
             control_revision: AtomicU64::new(0),
             seek_revision: AtomicU64::new(0),
             last_results: Mutex::new(Vec::new()),
@@ -1289,6 +1305,8 @@ impl YouTubeService {
             http,
             #[cfg(test)]
             before_stop_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_commit_lock_hook: Mutex::new(None),
         })
     }
 
@@ -1524,6 +1542,11 @@ impl YouTubeService {
             .map(|(state, _)| state)
     }
 
+    #[cfg(test)]
+    pub fn set_before_commit_lock_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_commit_lock_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
     pub async fn open_with_search_if_stop_unmodified_and_run<R>(
         &self,
         query: Option<&str>,
@@ -1545,6 +1568,10 @@ impl YouTubeService {
             } else {
                 (None, None)
             };
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit_lock_hook.lock().unwrap().take() {
+            hook();
+        }
         let mut pb = self.playback.lock().unwrap();
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return None;
@@ -1602,6 +1629,26 @@ impl YouTubeService {
 
     pub fn stop_revision(&self) -> u64 {
         self.stop_revision.load(Ordering::Acquire)
+    }
+
+    pub fn external_stop_revision(&self) -> u64 {
+        self.external_stop_revision.load(Ordering::Acquire)
+    }
+
+    pub fn stop_revisions(&self) -> (u64, u64) {
+        let _pb = self.playback.lock().unwrap();
+        (
+            self.stop_revision.load(Ordering::Acquire),
+            self.external_stop_revision.load(Ordering::Acquire),
+        )
+    }
+
+    fn bump_stop_revision_locked(&self) -> u64 {
+        let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        if !is_in_touch_fifo_stop() {
+            self.external_stop_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        new_stop_rev
     }
 
     pub fn control_revision(&self) -> u64 {
@@ -1881,6 +1928,10 @@ impl YouTubeService {
             return Ok(None);
         }
         let results = self.provider.search(query, limit.clamp(1, 20)).await?;
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit_lock_hook.lock().unwrap().take() {
+            hook();
+        }
         let mut pb = self.playback.lock().unwrap();
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
@@ -1966,12 +2017,30 @@ impl YouTubeService {
         expected_stop_rev: u64,
         on_commit: impl FnOnce() -> R,
     ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
+        self.play_if_current_and_run(video_id, query, expected_stop_rev, || true, on_commit)
+            .await
+    }
+
+    /// Resolve a video and commit playback plus `on_commit` atomically under `self.playback` ONLY if
+    /// `stop_revision` remains `expected_stop_rev` and `allow_commit()` returns `true`.
+    pub async fn play_if_current_and_run<R>(
+        &self,
+        video_id: Option<&str>,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+        allow_commit: impl FnOnce() -> bool,
+        on_commit: impl FnOnce() -> R,
+    ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
         let (video, search_results) = self.resolve_play_video(video_id, query).await?;
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit_lock_hook.lock().unwrap().take() {
+            hook();
+        }
         let mut pb = self.playback.lock().unwrap();
-        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev || !allow_commit() {
             return Ok(None);
         }
         if let Some(results) = search_results {
@@ -2547,7 +2616,7 @@ impl YouTubeService {
                 ..YouTubePlaybackState::default()
             };
             self.launch_revision.fetch_add(1, Ordering::AcqRel);
-            self.stop_revision.fetch_add(1, Ordering::AcqRel);
+            self.bump_stop_revision_locked();
             self.control_revision.fetch_add(1, Ordering::AcqRel);
             pb.clone()
         }
@@ -3081,7 +3150,7 @@ impl YouTubeService {
                     autoplay_next,
                     ..YouTubePlaybackState::default()
                 };
-                self.stop_revision.fetch_add(1, Ordering::AcqRel);
+                self.bump_stop_revision_locked();
                 self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             "stop" => {
@@ -3091,7 +3160,7 @@ impl YouTubeService {
                     autoplay_next,
                     ..YouTubePlaybackState::default()
                 };
-                self.stop_revision.fetch_add(1, Ordering::AcqRel);
+                self.bump_stop_revision_locked();
                 self.control_revision.fetch_add(1, Ordering::AcqRel);
             }
             other => {
@@ -3116,8 +3185,12 @@ impl YouTubeService {
     /// Stop any active YouTube playback and return `(was_active, new_stop_revision)`
     /// captured atomically under `self.playback`.
     pub fn stop_with_revision(&self) -> (bool, u64) {
+        #[cfg(test)]
+        if let Some(hook) = self.before_stop_lock_hook.lock().unwrap().take() {
+            hook();
+        }
         let mut pb = self.playback.lock().unwrap();
-        let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let new_stop_rev = self.bump_stop_revision_locked();
         self.control_revision.fetch_add(1, Ordering::AcqRel);
         let was_active = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         if pb.status != YouTubeStatus::Idle {
@@ -3172,7 +3245,7 @@ impl YouTubeService {
                 autoplay_next,
                 ..YouTubePlaybackState::default()
             };
-            self.stop_revision.fetch_add(1, Ordering::AcqRel);
+            self.bump_stop_revision_locked();
             self.control_revision.fetch_add(1, Ordering::AcqRel);
             stopped = Some(pb.clone());
         };
@@ -3205,7 +3278,7 @@ impl YouTubeService {
                 autoplay_next,
                 ..YouTubePlaybackState::default()
             };
-            let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            let new_stop_rev = self.bump_stop_revision_locked();
             self.control_revision.fetch_add(1, Ordering::AcqRel);
             committed = Some(new_stop_rev);
             new_stop_rev

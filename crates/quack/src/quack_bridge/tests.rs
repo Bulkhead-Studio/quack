@@ -4336,6 +4336,93 @@ mod wave2_bridge_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn touch_queued_youtube_play_cancelled_by_external_voice_stop_and_sounds_play() {
+        use quack_agent::state::{SoundPackEntry, SoundTake};
+        use quack_agent::youtube::{YouTubeService, YouTubeStatus};
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-ext-stop-fifo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let youtube = Arc::new(YouTubeService::with_fixture());
+        youtube.set_viewer_ready(true);
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::clone(&youtube));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        controller.runtime.ctx.sounds.register_pack(SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: std::collections::BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: std::collections::BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        // Part 1: Queued `youtube.play` must NOT adopt the stop revision produced by a completed
+        // voice `media.stop` while the touch worker was paused.
+        let release_1 = controller.pause_touch_worker_for_test();
+        controller.invoke_touch("youtube.play", json!({ "video_id": "qkDuckSng01" }));
+        let stop_res = controller.invoke_sync(CallerPrincipal::FamilyVoice, "media.stop", json!({}));
+        assert!(stop_res.ok, "{:?}", stop_res.output);
+        let ext_rev_after_stop = youtube.external_stop_revision();
+        assert!(ext_rev_after_stop > 0);
+        release_1.notify_one();
+        controller.flush_touch_queue();
+        assert_eq!(
+            youtube.playback_state().status,
+            YouTubeStatus::Idle,
+            "queued youtube.play before external voice media.stop must not restart YouTube after resume"
+        );
+
+        // Part 2: Queued `youtube.play` must NOT adopt the stop revision produced by a completed
+        // voice `sounds.play` or stop the newly started replacement Sound Pack.
+        let release_2 = controller.pause_touch_worker_for_test();
+        controller.invoke_touch("youtube.play", json!({ "video_id": "qkLullaby02" }));
+        let sound_res = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "sounds.play",
+            json!({ "subject": "bell" }),
+        );
+        assert!(sound_res.ok, "{:?}", sound_res.output);
+        assert!(controller.runtime.ctx.sounds.active().is_some_and(|s| s.playing));
+        release_2.notify_one();
+        controller.flush_touch_queue();
+        assert_eq!(
+            youtube.playback_state().status,
+            YouTubeStatus::Idle,
+            "queued youtube.play before voice sounds.play must stay superseded"
+        );
+        assert!(
+            controller.runtime.ctx.sounds.active().is_some_and(|s| s.playing),
+            "superseded queued youtube.play must not stop replacement Sound Pack"
+        );
+        assert_eq!(
+            controller.runtime.ctx.settings.get().active_app,
+            "sounds"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(all(feature = "qa", feature = "fbdev"))]
     #[test]
     fn silent_qa_lease_downgrades_existing_audible_lease_and_enables_silent_tap() {
@@ -6087,6 +6174,74 @@ mod wave2_bridge_tests {
                     .is_some()
             );
             controller.stop_local_music();
+            driver.project_music(&prepared.screen);
+            let _ = controller.stop_youtube_receiver();
+            driver.project_youtube(&prepared.screen);
+
+            // Part 3E-5 (Delegate 23 Finding #2): UI `project_music` snapshots active local music
+            // (with NO recorded stop in `music_youtube_stop`), DIAL holds `YouTubeService::playback`,
+            // commits replacement `qkDuckSng01` + `stop_competing()` while UI waits to reconcile,
+            // and `StopNow` must re-check music epoch/fence at commit so DIAL stays Playing.
+            let stop_cb_3e5 = controller.stop_competing_media_callback();
+            controller.runtime.ctx.music.ingest_receiver_state(
+                "spotify",
+                MusicProviderKind::Spotify,
+                "Spotify",
+                "Song UI Race",
+                "Artist",
+                None,
+                None,
+                true,
+                0,
+                Some(180_000),
+                0,
+                ClockConfidence::Exact,
+                None,
+            );
+            let (exp_l_3e5, exp_s_3e5) = (youtube.launch_revision(), youtube.stop_revision());
+            let (in_lock_tx_3e5, in_lock_rx_3e5) = std::sync::mpsc::sync_channel::<()>(1);
+            let (proceed_tx_3e5, proceed_rx_3e5) = std::sync::mpsc::sync_channel::<()>(1);
+            let yt_dial_3e5 = Arc::clone(&youtube);
+            let stop_cb_thread = Arc::clone(&stop_cb_3e5);
+            let dial_thread_3e5 = std::thread::spawn(move || {
+                let local_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                local_rt.block_on(yt_dial_3e5.play_cast_video_if_unmodified_with_revisions(
+                    "qkDuckSng01",
+                    0,
+                    exp_l_3e5,
+                    exp_s_3e5,
+                    |commit| {
+                        in_lock_tx_3e5.send(()).unwrap();
+                        proceed_rx_3e5
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("project_music did not reach StopNow hook");
+                        std::thread::sleep(Duration::from_millis(20));
+                        commit();
+                        stop_cb_thread();
+                    },
+                ))
+            });
+            in_lock_rx_3e5.recv_timeout(Duration::from_secs(2)).unwrap();
+            driver.set_before_music_reconcile_stop_hook_for_test(move || {
+                let _ = proceed_tx_3e5.send(());
+            });
+            driver.project_music(&prepared.screen);
+            let dial_res_3e5 = dial_thread_3e5.join().unwrap().unwrap();
+            assert!(dial_res_3e5.is_some());
+            assert_eq!(
+                youtube.playback_state().status,
+                YouTubeStatus::Playing,
+                "stale UI StopNow must not stop DIAL launch that committed and stopped music under playback lock"
+            );
+            assert_eq!(
+                youtube.playback_state().video_id.as_deref(),
+                Some("qkDuckSng01")
+            );
+            assert_eq!(youtube.stop_revision(), exp_s_3e5);
+            assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
             driver.project_music(&prepared.screen);
             let _ = controller.stop_youtube_receiver();
             driver.project_youtube(&prepared.screen);

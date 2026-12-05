@@ -197,6 +197,7 @@ enum TouchCommand {
         tool: &'static str,
         args: Value,
         offline_cancel_rx: tokio::sync::watch::Receiver<u64>,
+        enqueue_external_stop_rev: u64,
     },
     #[cfg_attr(not(any(test, feature = "qa")), allow(dead_code))]
     Fence(tokio::sync::oneshot::Sender<()>),
@@ -362,7 +363,6 @@ impl QuackApplianceController {
             tokio::sync::mpsc::unbounded_channel::<TouchCommand>();
         let (offline_nav_cancel_raw, _) = tokio::sync::watch::channel(0u64);
         let offline_nav_cancel = Arc::new(offline_nav_cancel_raw);
-        let worker_offline_nav_cancel = Arc::clone(&offline_nav_cancel);
         let touch_runtime = Arc::clone(&runtime);
         let ui_dirty = UiDirtyWake::new(true);
         let touch_dirty = ui_dirty.clone();
@@ -457,13 +457,17 @@ impl QuackApplianceController {
                         tool,
                         args,
                         offline_cancel_rx,
+                        enqueue_external_stop_rev,
                     } => {
                         if offline_cancel_rx.has_changed().unwrap_or(true) {
                             continue;
                         }
                         let fifo_cancel_rx = fifo_nav_cancel.subscribe();
-                        let expected_stop_rev = touch_runtime.ctx.youtube.stop_revision();
-                        if offline_cancel_rx.has_changed().unwrap_or(true) {
+                        let (expected_stop_rev, cur_ext_stop_rev) =
+                            touch_runtime.ctx.youtube.stop_revisions();
+                        if cur_ext_stop_rev != enqueue_external_stop_rev
+                            || offline_cancel_rx.has_changed().unwrap_or(true)
+                        {
                             continue;
                         }
                         in_flight_async.fetch_add(1, Ordering::AcqRel);
@@ -484,28 +488,19 @@ impl QuackApplianceController {
                     }
                     TouchCommand::Invoke(tool, args) => (tool, args),
                 };
-                if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
-                    let offline_cancel_rx = worker_offline_nav_cancel.subscribe();
-                    let fifo_cancel_rx = fifo_nav_cancel.subscribe();
-                    let stop_rev = touch_runtime.ctx.youtube.stop_revision();
-                    if offline_cancel_rx.has_changed().unwrap_or(true) {
-                        continue;
-                    }
-                    in_flight_async.fetch_add(1, Ordering::AcqRel);
-                    if nav_tx
-                        .send((tool, args, offline_cancel_rx, fifo_cancel_rx, stop_rev))
-                        .is_err()
-                    {
-                        in_flight_async.fetch_sub(1, Ordering::AcqRel);
-                        eprintln!("quack: YouTube navigation worker closed");
-                    }
-                    continue;
-                }
-                if tool == "media.stop"
+                let is_youtube_superseding_tap = tool == "media.stop"
                     || (tool == "youtube.control"
                         && matches!(args["action"].as_str(), Some("stop" | "browse" | "next" | "previous")))
                     || (tool == "app.open" && args["app"].as_str() != Some("youtube"))
-                {
+                    || matches!(
+                        tool,
+                        "sounds.play"
+                            | "sounds.replay"
+                            | "sounds.different"
+                            | "sounds.ambient"
+                            | "music.play"
+                    );
+                if is_youtube_superseding_tap {
                     fifo_nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
                     // A cancelled tool may be finishing a synchronous state commit.
                     // Wait only for that commit before applying the superseding tap.
@@ -599,9 +594,18 @@ impl QuackApplianceController {
                     }
                 }
                 let volume_only = slider_patch_key(tool, &args) == Some("volume");
-                let result = touch_runtime
-                    .invoke(CallerPrincipal::TouchUi, tool, args)
-                    .await;
+                let result = if is_youtube_superseding_tap {
+                    quack_agent::youtube::scope_touch_fifo_stop(touch_runtime.invoke(
+                        CallerPrincipal::TouchUi,
+                        tool,
+                        args,
+                    ))
+                    .await
+                } else {
+                    touch_runtime
+                        .invoke(CallerPrincipal::TouchUi, tool, args)
+                        .await
+                };
                 if !result.ok {
                     eprintln!("quack: {tool}: {}", result.output);
                 } else if tool == "app.open"
@@ -1571,6 +1575,7 @@ impl QuackApplianceController {
                 tool,
                 args,
                 offline_cancel_rx: self.offline_nav_cancel.subscribe(),
+                enqueue_external_stop_rev: self.runtime.ctx.youtube.external_stop_revision(),
             }
         } else {
             TouchCommand::Invoke(tool, args)
@@ -1615,36 +1620,106 @@ impl QuackApplianceController {
     }
 
     pub(crate) fn stop_youtube_receiver(&self) -> u64 {
-        let youtube = &self.runtime.ctx.youtube;
-        let finish_commit = |commit_stop: &mut dyn FnMut()| -> u64 {
-            let mut apply_commit = || -> u64 {
-                commit_stop();
-                let new_stop_rev = youtube.stop_revision();
-                #[cfg(feature = "qa")]
-                crate::ui::webview::qa_set_youtube_active(false);
-                self.handled_youtube_stop_revision
-                    .fetch_max(new_stop_rev, Ordering::AcqRel);
-                new_stop_rev
-            };
-            let dial = self.dial.lock().unwrap();
-            if let Some(server) = dial.as_ref() {
-                server.commit_stop_and_clear(apply_commit)
+        self.stop_youtube_receiver_if(|| true, || ())
+            .map(|(rev, ())| rev)
+            .unwrap_or_else(|| self.runtime.ctx.youtube.stop_revision())
+    }
+
+    pub(crate) fn stop_youtube_receiver_if_music_current(
+        &self,
+        expected_music_epoch: u64,
+        expected_stop_fence: u64,
+    ) -> Option<(u64, bool)> {
+        let music = &self.runtime.ctx.music;
+        let sounds = &self.runtime.ctx.sounds;
+        let ambient = &self.runtime.ctx.ambient;
+        self.stop_youtube_receiver_if(
+            || {
+                music.stop_fence_epoch() == expected_stop_fence
+                    && music.playback_session_epoch() == expected_music_epoch
+            },
+            || {
+                let (closed_sound, _) = sounds.close();
+                if ambient.state().active {
+                    ambient.stop();
+                }
+                closed_sound
+            },
+        )
+    }
+
+    pub(crate) fn close_sounds_and_ambient_if_music_current(
+        &self,
+        expected_music_epoch: u64,
+        expected_stop_fence: u64,
+    ) -> (bool, bool) {
+        let music = &self.runtime.ctx.music;
+        let sounds = &self.runtime.ctx.sounds;
+        let ambient = &self.runtime.ctx.ambient;
+        self.runtime.ctx.youtube.with_playback_locked(|_, _, _| {
+            if music.stop_fence_epoch() == expected_stop_fence
+                && music.playback_session_epoch() == expected_music_epoch
+            {
+                let (closed_sound, _) = sounds.close();
+                if ambient.state().active {
+                    ambient.stop();
+                }
+                (true, closed_sound)
             } else {
-                apply_commit()
+                (false, false)
             }
+        })
+    }
+
+    fn stop_youtube_receiver_if<R>(
+        &self,
+        allow_commit: impl FnOnce() -> bool,
+        on_committed: impl FnOnce() -> R,
+    ) -> Option<(u64, R)> {
+        let youtube = &self.runtime.ctx.youtube;
+        let finish_commit = |commit_stop: &mut dyn FnMut(),
+                             allow: &mut dyn FnMut() -> bool,
+                             on_commit: &mut dyn FnMut() -> Option<R>|
+         -> Option<(u64, R)> {
+            if !allow() {
+                return None;
+            }
+            let new_stop_rev = {
+                let mut apply_commit = || -> u64 {
+                    commit_stop();
+                    let new_stop_rev = youtube.stop_revision();
+                    #[cfg(feature = "qa")]
+                    crate::ui::webview::qa_set_youtube_active(false);
+                    self.handled_youtube_stop_revision
+                        .fetch_max(new_stop_rev, Ordering::AcqRel);
+                    new_stop_rev
+                };
+                let dial = self.dial.lock().unwrap();
+                if let Some(server) = dial.as_ref() {
+                    server.commit_stop_and_clear(apply_commit)
+                } else {
+                    apply_commit()
+                }
+            };
+            let extra = on_commit().expect("on_committed called once");
+            Some((new_stop_rev, extra))
         };
-        let mut stop_rev = None;
+        let mut allow_slot = Some(allow_commit);
+        let mut check_allow = || allow_slot.take().is_none_or(|f| f());
+        let mut on_commit_slot = Some(on_committed);
+        let mut run_on_commit = || on_commit_slot.take().map(|f| f());
+        let mut outcome = None;
         let yt_player = self.youtube_player.lock().unwrap().clone();
         if let Some(yt_player) = yt_player {
             let _ = yt_player.stop_if_current(|commit_stop| {
-                stop_rev = Some(finish_commit(commit_stop));
+                outcome = finish_commit(commit_stop, &mut check_allow, &mut run_on_commit);
             });
         } else {
             let _ = youtube.stop_if_current(|commit_stop| {
-                stop_rev = Some(finish_commit(commit_stop));
+                outcome = finish_commit(commit_stop, &mut check_allow, &mut run_on_commit);
             });
         }
-        stop_rev.unwrap_or_else(|| youtube.stop_revision())
+        outcome
     }
 
     pub(crate) fn stop_youtube_receiver_for_idle_revision(

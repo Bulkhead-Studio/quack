@@ -518,6 +518,18 @@ pub struct PlaybackDispatch {
     pub handoff_url: Option<String>,
 }
 
+/// Ownership outcome returned alongside `play_with_history_for_speaker_with_ownership`
+/// so callers never borrow a replacement's `playback_session_epoch` after cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusicPlayOwnership {
+    Owned {
+        session_epoch: u64,
+        stop_fence_epoch: u64,
+    },
+    NotStarted,
+    Superseded,
+}
+
 /// Stored multi-account entry (persisted in `0600` `music-accounts.json`; tokens redacted in Debug).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MusicAccount {
@@ -3624,6 +3636,26 @@ impl MusicService {
         recent: Option<&[String]>,
         speaker_id: Option<&str>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
+        let (track, dispatch, np, _) = self
+            .play_with_history_for_speaker_with_ownership(
+                query,
+                explicit_provider,
+                explicit_account,
+                recent,
+                speaker_id,
+            )
+            .await?;
+        Ok((track, dispatch, np))
+    }
+
+    pub async fn play_with_history_for_speaker_with_ownership(
+        &self,
+        query: &str,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        recent: Option<&[String]>,
+        speaker_id: Option<&str>,
+    ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState, MusicPlayOwnership), MusicError> {
         let start_stop_epoch = self.stop_fence_epoch.load(Ordering::Acquire);
         let start_session_epoch = self.playback_session_epoch.load(Ordering::Acquire);
         let (provider, account) = self.resolve_target_for_speaker(
@@ -3690,7 +3722,7 @@ impl MusicService {
                 message: "Playback stopped before dispatch.".into(),
                 handoff_url: None,
             };
-            return Ok((track, dispatch, self.now_playing()));
+            return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
         let mut dispatch = provider.play(&track, fresh_account.as_ref()).await?;
         if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
@@ -3703,14 +3735,15 @@ impl MusicService {
                     .await;
             }
             dispatch.started = false;
-            return Ok((track, dispatch, self.now_playing()));
+            return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        let (my_epochs, np) = {
+        let (my_epochs, np, superseded_before_commit) = {
             let mut state = self.now_playing.lock().unwrap();
             let effective_started = dispatch.started
                 && self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
                 && self.playback_session_epoch.load(Ordering::Acquire) == start_session_epoch;
-            if dispatch.started && !effective_started {
+            let superseded_before_commit = dispatch.started && !effective_started;
+            if superseded_before_commit {
                 dispatch.started = false;
             }
             if effective_started {
@@ -3750,7 +3783,11 @@ impl MusicService {
                 *self.clock.lock().unwrap() =
                     PlaybackClock::anchored(0, true, 100, state.clock_confidence);
                 self.state_revision.fetch_add(1, Ordering::AcqRel);
-                (Some((my_epoch, my_local_epoch, my_transport_seq)), state.clone())
+                (
+                    Some((my_epoch, my_local_epoch, my_transport_seq)),
+                    state.clone(),
+                    false,
+                )
             } else {
                 (
                     None,
@@ -3771,6 +3808,7 @@ impl MusicService {
                         lyrics_visible: state.lyrics_visible,
                         clock_confidence: ClockConfidence::Unsynced,
                     },
+                    superseded_before_commit,
                 )
             }
         };
@@ -3892,7 +3930,21 @@ impl MusicService {
                 }
             }
         }
-        Ok((track, dispatch, final_np))
+        let ownership = if let Some((my_epoch, _, _)) = my_epochs {
+            if dispatch.started {
+                MusicPlayOwnership::Owned {
+                    session_epoch: my_epoch,
+                    stop_fence_epoch: start_stop_epoch,
+                }
+            } else {
+                MusicPlayOwnership::Superseded
+            }
+        } else if superseded_before_commit {
+            MusicPlayOwnership::Superseded
+        } else {
+            MusicPlayOwnership::NotStarted
+        };
+        Ok((track, dispatch, final_np, ownership))
     }
 
     pub async fn control(
