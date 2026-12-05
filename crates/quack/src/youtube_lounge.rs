@@ -147,7 +147,7 @@ pub async fn apply_lounge_command(
             ..
         } => {
             let start_revs = (youtube.launch_revision(), youtube.stop_revision());
-            if let Ok(Some((_pb, launch_rev, stop_rev))) = youtube
+            if let Ok(Some((pb, launch_rev, stop_rev))) = youtube
                 .play_cast_video_if_unmodified_with_revisions(
                     &video_id,
                     current_time_secs,
@@ -163,7 +163,7 @@ pub async fn apply_lounge_command(
                     player,
                     youtube,
                     &video_id,
-                    current_time_secs,
+                    pb.position_secs,
                     launch_rev,
                     stop_rev,
                     dial,
@@ -199,11 +199,11 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::SeekTo { position_secs } => {
-            if let Ok((_pb, launch_rev, stop_rev, _control_rev, seek_rev)) =
+            if let Ok((pb, launch_rev, stop_rev, _control_rev, seek_rev)) =
                 youtube.control_with_all_revisions("seek", Some(position_secs as i64))
             {
                 if let Some(p) = player {
-                    let _ = p.seek_for_revisions(position_secs, launch_rev, stop_rev, seek_rev);
+                    let _ = p.seek_for_revisions(pb.position_secs, launch_rev, stop_rev, seek_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -375,7 +375,7 @@ impl YouTubeLounge {
                     cancel_stale_or_failed_launch();
                     return;
                 }
-                let (_pb, launch_rev, stop_rev) = match youtube
+                let (pb, launch_rev, stop_rev) = match youtube
                     .play_cast_video_if_unmodified_with_revisions(
                         vid,
                         params.position_secs,
@@ -412,7 +412,7 @@ impl YouTubeLounge {
                     Some(&player),
                     &youtube,
                     vid,
-                    params.position_secs,
+                    pb.position_secs,
                     launch_rev,
                     stop_rev,
                     None,

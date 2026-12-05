@@ -193,8 +193,16 @@ pub(crate) struct VoiceToolPillState {
 
 enum TouchCommand {
     Invoke(&'static str, Value),
+    YoutubeNav {
+        tool: &'static str,
+        args: Value,
+        nav_cancel_rx: tokio::sync::watch::Receiver<u64>,
+        yt_stop_rev: u64,
+    },
     #[cfg_attr(not(any(test, feature = "qa")), allow(dead_code))]
     Fence(tokio::sync::oneshot::Sender<()>),
+    #[cfg(test)]
+    Pause(Arc<tokio::sync::Notify>, tokio::sync::oneshot::Sender<()>),
 }
 
 fn slider_patch_key(tool: &str, args: &Value) -> Option<&'static str> {
@@ -286,7 +294,7 @@ pub struct QuackApplianceController {
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
     qa_silence_seq: Mutex<u64>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
-    youtube_nav_cancel: Arc<tokio::sync::watch::Sender<()>>,
+    youtube_nav_cancel: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 
@@ -353,7 +361,7 @@ impl QuackApplianceController {
 
         let (touch_tx, mut touch_rx) =
             tokio::sync::mpsc::unbounded_channel::<TouchCommand>();
-        let (nav_cancel_raw, _) = tokio::sync::watch::channel(());
+        let (nav_cancel_raw, _) = tokio::sync::watch::channel(0u64);
         let youtube_nav_cancel = Arc::new(nav_cancel_raw);
         let worker_nav_cancel = Arc::clone(&youtube_nav_cancel);
         let touch_runtime = Arc::clone(&runtime);
@@ -376,7 +384,10 @@ impl QuackApplianceController {
             // One FIFO worker preserves tap order across catalog calls. Stop/Back can
             // cancel the current request before committing a newer playback intent.
             let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel::<(
-                &'static str, Value, tokio::sync::watch::Receiver<()>,
+                &'static str,
+                Value,
+                tokio::sync::watch::Receiver<u64>,
+                u64,
             )>();
             let nav_cancel = worker_nav_cancel;
             let youtube_nav_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -386,16 +397,23 @@ impl QuackApplianceController {
             let nav_count = Arc::clone(&in_flight_async);
             let nav_notify = Arc::clone(&in_flight_notify);
             tokio::spawn(async move {
-                while let Some((tool, args, mut cancelled)) = nav_rx.recv().await {
+                while let Some((tool, args, mut cancelled, expected_stop_rev)) = nav_rx.recv().await {
                     let _guard = nav_lock.lock().await;
-                    tokio::select! {
-                        biased;
-                        _ = cancelled.changed() => {}
-                        result = nav_runtime.invoke(CallerPrincipal::TouchUi, tool, args) => {
-                            if !result.ok {
-                                eprintln!("quack: {tool}: {}", result.output);
+                    if !cancelled.has_changed().unwrap_or(true)
+                        && nav_runtime.ctx.youtube.stop_revision() == expected_stop_rev
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.changed() => {}
+                            result = quack_agent::youtube::scope_play_expected_stop_rev(
+                                expected_stop_rev,
+                                nav_runtime.invoke(CallerPrincipal::TouchUi, tool, args),
+                            ) => {
+                                if !result.ok {
+                                    eprintln!("quack: {tool}: {}", result.output);
+                                }
+                                nav_dirty.mark();
                             }
-                            nav_dirty.mark();
                         }
                     }
                     if nav_count.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -419,11 +437,35 @@ impl QuackApplianceController {
                         let _ = reply.send(());
                         continue;
                     }
+                    #[cfg(test)]
+                    TouchCommand::Pause(release, ack) => {
+                        let _ = ack.send(());
+                        release.notified().await;
+                        continue;
+                    }
+                    TouchCommand::YoutubeNav {
+                        tool,
+                        args,
+                        nav_cancel_rx,
+                        yt_stop_rev,
+                    } => {
+                        in_flight_async.fetch_add(1, Ordering::AcqRel);
+                        if nav_tx
+                            .send((tool, args, nav_cancel_rx, yt_stop_rev))
+                            .is_err()
+                        {
+                            in_flight_async.fetch_sub(1, Ordering::AcqRel);
+                            eprintln!("quack: YouTube navigation worker closed");
+                        }
+                        continue;
+                    }
                     TouchCommand::Invoke(tool, args) => (tool, args),
                 };
                 if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
                     in_flight_async.fetch_add(1, Ordering::AcqRel);
-                    if nav_tx.send((tool, args, nav_cancel.subscribe())).is_err() {
+                    let cancel_rx = nav_cancel.subscribe();
+                    let stop_rev = touch_runtime.ctx.youtube.stop_revision();
+                    if nav_tx.send((tool, args, cancel_rx, stop_rev)).is_err() {
                         in_flight_async.fetch_sub(1, Ordering::AcqRel);
                         eprintln!("quack: YouTube navigation worker closed");
                     }
@@ -434,7 +476,7 @@ impl QuackApplianceController {
                         && matches!(args["action"].as_str(), Some("stop" | "browse" | "next" | "previous")))
                     || (tool == "app.open" && args["app"].as_str() != Some("youtube"))
                 {
-                    nav_cancel.send_replace(());
+                    nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
                     // A cancelled tool may be finishing a synchronous state commit.
                     // Wait only for that commit before applying the superseding tap.
                     drop(youtube_nav_lock.lock().await);
@@ -1361,7 +1403,7 @@ impl QuackApplianceController {
     /// Stop all active local/external media synchronously from the offline stop-word path
     /// without queuing an asynchronous second `media.stop` (`c.youtube.stop()`) onto `touch_tx`.
     pub(crate) fn stop_media_offline(&self) {
-        self.youtube_nav_cancel.send_replace(());
+        self.youtube_nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
         self.stop_local_music();
         let _ = self.runtime.ctx.sounds.stop();
         let _ = self.runtime.ctx.ambient.stop();
@@ -1494,9 +1536,33 @@ impl QuackApplianceController {
     }
 
     fn invoke_touch(&self, tool: &'static str, args: Value) {
-        if let Err(err) = self.touch_tx.send(TouchCommand::Invoke(tool, args)) {
+        let cmd = if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
+            TouchCommand::YoutubeNav {
+                tool,
+                args,
+                nav_cancel_rx: self.youtube_nav_cancel.subscribe(),
+                yt_stop_rev: self.runtime.ctx.youtube.stop_revision(),
+            }
+        } else {
+            TouchCommand::Invoke(tool, args)
+        };
+        if let Err(err) = self.touch_tx.send(cmd) {
             eprintln!("quack: queue {tool}: {err}");
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_touch_worker_for_test(&self) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.touch_tx
+            .send(TouchCommand::Pause(Arc::clone(&release), ack_tx))
+            .expect("touch worker closed");
+        self.tokio_rt
+            .block_on(async move { tokio::time::timeout(Duration::from_secs(2), ack_rx).await })
+            .expect("pause touch worker timeout")
+            .expect("pause touch ack dropped");
+        release
     }
 
     #[cfg(any(test, feature = "qa"))]

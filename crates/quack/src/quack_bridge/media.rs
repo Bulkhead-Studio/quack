@@ -565,30 +565,30 @@ impl QuackUiDriver {
                 .ctx
                 .music
                 .playback_session_epoch();
-            if let Some(music_stop_rev) = self
+            let rev = self
                 .controller
                 .runtime
                 .ctx
-                .take_music_youtube_stop_for_epoch(music_epoch)
-            {
-                let (yt_state, yt_launch_rev, yt_stop_rev) = self
-                    .controller
-                    .runtime
-                    .ctx
-                    .youtube
-                    .playback_with_revisions();
-                if matches!(yt_state.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
-                    && yt_stop_rev == music_stop_rev
-                {
-                    self.controller
-                        .stop_youtube_receiver_for_idle_revision(yt_launch_rev, yt_stop_rev);
-                }
-                self.last_youtube_stop_revision =
-                    self.last_youtube_stop_revision.max(music_stop_rev);
-            } else {
-                let rev = self.controller.stop_youtube_receiver();
-                self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
-            }
+                .reconcile_music_youtube_stop_for_epoch(
+                    music_epoch,
+                    || self.controller.stop_youtube_receiver(),
+                    |music_stop_rev| {
+                        let (yt_state, yt_launch_rev, yt_stop_rev) = self
+                            .controller
+                            .runtime
+                            .ctx
+                            .youtube
+                            .playback_with_revisions();
+                        if matches!(yt_state.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
+                            && yt_stop_rev == music_stop_rev
+                        {
+                            self.controller
+                                .stop_youtube_receiver_for_idle_revision(yt_launch_rev, yt_stop_rev);
+                        }
+                        music_stop_rev
+                    },
+                );
+            self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
             if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
                 let _ = self.core_tx.send(CoreEvent::Ui(
                     crate::core::UiEvent::MusicTransport {

@@ -138,9 +138,9 @@ pub struct RuntimeContext {
     strict_disk_packs: AtomicBool,
     /// A governed media stop is pending for playback owned by the appliance bridge.
     media_stop_requested: AtomicBool,
-    /// `(music_session_epoch, youtube_stop_revision)` recorded when `music.play` stops YouTube so
-    /// the UI projection's `local_just_started` transition reconciles instead of double-stopping.
-    music_youtube_stop: Mutex<Option<(u64, u64)>>,
+    /// Symmetric single-stop rendezvous between `music.play` and UI `project_music` so a local
+    /// music start stops YouTube at most once across either ordering.
+    music_youtube_stop: Mutex<Option<(u64, Option<u64>, bool)>>,
     /// `turn_id` on which `conversation.end` was most recently invoked.
     conversation_ended_turn_id: AtomicU64,
     /// Last successful Home entity listing (fetched at, entities).
@@ -225,22 +225,51 @@ impl RuntimeContext {
         self.media_stop_requested.swap(false, Ordering::AcqRel)
     }
 
-    pub fn record_music_youtube_stop(&self, music_epoch: u64, yt_stop_rev: u64) {
-        *self.music_youtube_stop.lock().unwrap() = Some((music_epoch, yt_stop_rev));
+    pub fn stop_youtube_once_for_music_epoch(
+        &self,
+        music_epoch: u64,
+        expected_stop_fence: u64,
+    ) -> Option<u64> {
+        let mut guard = self.music_youtube_stop.lock().unwrap();
+        if self.music.stop_fence_epoch() != expected_stop_fence
+            || self.music.playback_session_epoch() != music_epoch
+        {
+            return None;
+        }
+        if guard.is_some_and(|(ep, _, _)| ep >= music_epoch) {
+            return None;
+        }
+        let (_, yt_stop_rev) = self.youtube.stop_with_revision();
+        *guard = Some((music_epoch, Some(yt_stop_rev), false));
+        Some(yt_stop_rev)
     }
 
-    pub fn take_music_youtube_stop_for_epoch(&self, music_epoch: u64) -> Option<u64> {
-        let mut guard = self.music_youtube_stop.lock().unwrap();
-        match *guard {
-            Some((ep, rev)) if ep == music_epoch => {
-                *guard = None;
-                Some(rev)
+    pub fn reconcile_music_youtube_stop_for_epoch(
+        &self,
+        music_epoch: u64,
+        stop_now: impl FnOnce() -> u64,
+        reconcile_idle: impl FnOnce(u64) -> u64,
+    ) -> u64 {
+        enum Action {
+            ReconcileIdle(u64),
+            StopNow,
+        }
+        let action = {
+            let mut guard = self.music_youtube_stop.lock().unwrap();
+            match *guard {
+                Some((ep, Some(yt_stop_rev), false)) if ep == music_epoch => {
+                    *guard = Some((music_epoch, Some(yt_stop_rev), true));
+                    Action::ReconcileIdle(yt_stop_rev)
+                }
+                _ => {
+                    *guard = Some((music_epoch, None, true));
+                    Action::StopNow
+                }
             }
-            Some((ep, _)) if ep < music_epoch => {
-                *guard = None;
-                None
-            }
-            _ => None,
+        };
+        match action {
+            Action::ReconcileIdle(yt_stop_rev) => reconcile_idle(yt_stop_rev),
+            Action::StopNow => stop_now(),
         }
     }
 
@@ -4345,6 +4374,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
+                    let expected_stop_rev = crate::youtube::current_expected_play_stop_rev()
+                        .unwrap_or_else(|| c.youtube.stop_revision());
                     let query = args.get("query").and_then(Value::as_str);
                     let (search_ok, results_count) = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
                         match c.youtube.search(q, crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT).await {
@@ -4357,9 +4388,20 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         (None, c.youtube.last_results().len())
                     };
+                    let Some(playback) = c.youtube.open_if_stop_unmodified(query, expected_stop_rev) else {
+                        return Ok(json!({
+                            "status": "superseded",
+                            "reason": "media.stop",
+                        }));
+                    };
+                    if c.youtube.stop_revision() != expected_stop_rev {
+                        return Ok(json!({
+                            "status": "superseded",
+                            "reason": "media.stop",
+                        }));
+                    }
                     let _ = c.sounds.stop();
                     let _ = c.music.stop_local();
-                    let playback = c.youtube.open(query);
                     let _ = c.settings.set_active_app("youtube");
                     Ok(json!({
                         "playback": playback,
@@ -4429,9 +4471,27 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
+                    let expected_stop_rev = crate::youtube::current_expected_play_stop_rev()
+                        .unwrap_or_else(|| c.youtube.stop_revision());
                     let video_id = args.get("video_id").and_then(Value::as_str);
                     let query = args.get("query").and_then(Value::as_str);
-                    let playback = c.youtube.play(video_id, query).await.map_err(tool_err)?;
+                    let Some(playback) = c
+                        .youtube
+                        .play_if_stop_unmodified(video_id, query, expected_stop_rev)
+                        .await
+                        .map_err(tool_err)?
+                    else {
+                        return Ok(json!({
+                            "status": "superseded",
+                            "reason": "media.stop",
+                        }));
+                    };
+                    if c.youtube.stop_revision() != expected_stop_rev {
+                        return Ok(json!({
+                            "status": "superseded",
+                            "reason": "media.stop",
+                        }));
+                    }
                     let stopped_sound = c.sounds.stop();
                     let stopped_music = c.music.stop_local();
                     let _ = c.settings.set_active_app("youtube");
@@ -4718,8 +4778,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         let _ = c.settings.set_active_app("youtube");
                     } else {
                         let music_epoch = c.music.playback_session_epoch();
-                        let (_, yt_stop_rev) = c.youtube.stop_with_revision();
-                        c.record_music_youtube_stop(music_epoch, yt_stop_rev);
+                        let _ = c.stop_youtube_once_for_music_epoch(music_epoch, stop_epoch);
                         let _ = c.settings.set_active_app("airplay");
                     }
                     Ok(json!({

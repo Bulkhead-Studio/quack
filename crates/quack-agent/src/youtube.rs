@@ -29,6 +29,21 @@ use crate::security::{is_loopback_host, validate_parsed_ssrf_url, validate_ssrf_
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
+
+tokio::task_local! {
+    static EXPECTED_PLAY_STOP_REV: u64;
+}
+
+pub async fn scope_play_expected_stop_rev<F: std::future::Future>(
+    stop_rev: u64,
+    fut: F,
+) -> F::Output {
+    EXPECTED_PLAY_STOP_REV.scope(stop_rev, fut).await
+}
+
+pub fn current_expected_play_stop_rev() -> Option<u64> {
+    EXPECTED_PLAY_STOP_REV.try_with(|r| *r).ok()
+}
 pub const DEFAULT_GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const YOUTUBE_DEVICE_SCOPES: &str = "https://www.googleapis.com/auth/youtube.readonly";
 pub const YOUTUBE_TV_URL: &str = "https://www.youtube.com/tv";
@@ -1492,11 +1507,31 @@ impl YouTubeService {
 
     /// Open YouTube browsing state for the configured backend.
     pub fn open(&self, query: Option<&str>) -> YouTubePlaybackState {
+        let mut pb = self.playback.lock().unwrap();
+        self.open_locked(&mut pb, query)
+    }
+
+    pub fn open_if_stop_unmodified(
+        &self,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+    ) -> Option<YouTubePlaybackState> {
+        let mut pb = self.playback.lock().unwrap();
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return None;
+        }
+        Some(self.open_locked(&mut pb, query))
+    }
+
+    fn open_locked(
+        &self,
+        pb: &mut YouTubePlaybackState,
+        query: Option<&str>,
+    ) -> YouTubePlaybackState {
         let viewer_url = match query.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q) => format!("{YOUTUBE_TV_URL}#/search?q={}", pct_encode(q)),
             None => YOUTUBE_TV_URL.to_string(),
         };
-        let mut pb = self.playback.lock().unwrap();
         pb.viewer_backend = self.viewer_backend;
         pb.viewer_url = Some(viewer_url);
         if pb.status == YouTubeStatus::Idle {
@@ -1772,18 +1807,17 @@ impl YouTubeService {
         Ok(results)
     }
 
-    /// Play a video by `video_id` or by searching `query` and picking the top result.
-    pub async fn play(
+    async fn resolve_play_video(
         &self,
         video_id: Option<&str>,
         query: Option<&str>,
-    ) -> Result<YouTubePlaybackState, String> {
+    ) -> Result<YouTubeVideo, String> {
         if self.viewer_backend == YouTubeViewerBackend::NativeGStreamer && !self.viewer_ready() {
             return Err(
                 "YouTube native video player is offline; cannot start playback right now.".into(),
             );
         }
-        let video = if let Some(vid) = video_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(vid) = video_id.map(str::trim).filter(|s| !s.is_empty()) {
             if !is_valid_youtube_video_id(vid) {
                 return Err(format!("invalid YouTube video_id '{vid}'"));
             }
@@ -1795,23 +1829,50 @@ impl YouTubeService {
                 .find(|v| v.video_id == vid)
                 .cloned();
             if let Some(v) = cached {
-                v
+                Ok(v)
             } else if let Some(v) = self.provider.get_video(vid).await? {
-                v
+                Ok(v)
             } else {
-                return Err(format!("YouTube video '{vid}' not found"));
+                Err(format!("YouTube video '{vid}' not found"))
             }
         } else if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             let results = self.search(q, DEFAULT_YOUTUBE_BROWSE_LIMIT).await?;
             results
                 .into_iter()
                 .next()
-                .ok_or_else(|| format!("no YouTube results for '{q}'"))?
+                .ok_or_else(|| format!("no YouTube results for '{q}'"))
         } else {
-            return Err("youtube.play requires video_id or query".into());
-        };
+            Err("youtube.play requires video_id or query".into())
+        }
+    }
 
+    /// Play a video by `video_id` or by searching `query` and picking the top result.
+    pub async fn play(
+        &self,
+        video_id: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<YouTubePlaybackState, String> {
+        let video = self.resolve_play_video(video_id, query).await?;
         Ok(self.commit_video_playback(video, 0))
+    }
+
+    /// Resolve a video and commit playback ONLY if `stop_revision` remains `expected_stop_rev`
+    /// under `self.playback`, preventing a queued/in-flight touch `play` from committing after stop.
+    pub async fn play_if_stop_unmodified(
+        &self,
+        video_id: Option<&str>,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+    ) -> Result<Option<YouTubePlaybackState>, String> {
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return Ok(None);
+        }
+        let video = self.resolve_play_video(video_id, query).await?;
+        let mut pb = self.playback.lock().unwrap();
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return Ok(None);
+        }
+        Ok(Some(self.commit_video_playback_locked(&mut pb, video, 0, true)))
     }
 
     /// Start playback immediately from a direct mobile Cast (`DIAL` / `Lounge`) `video_id`

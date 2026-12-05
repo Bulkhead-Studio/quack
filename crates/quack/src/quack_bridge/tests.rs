@@ -4063,6 +4063,15 @@ mod wave2_bridge_tests {
         });
         assert!(youtube.stop_revision() > previous_stop);
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+
+        // Same blocked in-flight catalog lookup cancelled by synchronous `stop_media_offline()`:
+        controller.invoke_touch("youtube.play", json!({"video_id": "qkLullaby02"}));
+        waiting.recv_timeout(Duration::from_secs(2)).expect("second catalog lookup started");
+        let prev_stop_offline = youtube.stop_revision();
+        controller.stop_media_offline();
+        controller.flush_touch_queue();
+        assert_eq!(youtube.stop_revision(), prev_stop_offline + 1);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5578,15 +5587,20 @@ mod wave2_bridge_tests {
         let _ = controller.stop_youtube_receiver();
         driver.project_youtube(&prepared.screen);
 
-        // 3C. Offline stop-word (`stop_media_offline`) performs one synchronous stop without queueing
-        // a delayed `media.stop` (`c.youtube.stop()`) onto touch_tx that could erase a later POST.
+        // 3C. Offline stop-word (`stop_media_offline`) cancels already-queued AND in-flight
+        // `youtube.play` commands, performs one synchronous stop without queueing delayed
+        // `media.stop` (`c.youtube.stop()`) onto touch_tx, and preserves later DIAL POSTs.
         controller
             .tokio_rt
             .block_on(youtube.play(Some("qkLullaby02"), None))
             .unwrap();
         driver.project_youtube(&prepared.screen);
+        let rev_before_offline_stop = youtube.stop_revision();
+        let release_touch = controller.pause_touch_worker_for_test();
+        controller.invoke_touch("youtube.play", json!({"video_id": "qkDuckSng01"}));
         controller.stop_media_offline();
         let rev_after_offline_stop = youtube.stop_revision();
+        assert_eq!(rev_after_offline_stop, rev_before_offline_stop + 1);
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
         let post_after_offline = controller.tokio_rt.block_on(send_dial_http(
             dial_addr,
@@ -5596,11 +5610,17 @@ mod wave2_bridge_tests {
         ));
         assert!(post_after_offline.starts_with("HTTP/1.1 201"));
         let ev_after_offline = events.try_recv().unwrap();
+        release_touch.notify_one();
         controller.flush_touch_queue();
         assert_eq!(
             youtube.stop_revision(),
             rev_after_offline_stop,
             "flush_touch_queue after stop_media_offline must not run delayed youtube.stop()"
+        );
+        assert_eq!(
+            youtube.playback_state().status,
+            YouTubeStatus::Idle,
+            "queued youtube.play before stop_media_offline must be cancelled"
         );
         assert!(
             controller
@@ -5612,16 +5632,40 @@ mod wave2_bridge_tests {
                 .event_is_current(&ev_after_offline),
             "POST accepted after stop_media_offline must survive touch queue flush"
         );
+        assert!(
+            controller
+                .tokio_rt
+                .block_on(youtube.play_if_stop_unmodified(
+                    Some("qkDuckSng01"),
+                    None,
+                    rev_before_offline_stop,
+                ))
+                .unwrap()
+                .is_none(),
+            "in-flight play_if_stop_unmodified with pre-stop revision must not commit"
+        );
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+        assert_eq!(youtube.stop_revision(), rev_after_offline_stop);
+        assert!(
+            controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .consume_if_event_current(&ev_after_offline, || ())
+                .is_some()
+        );
         let _ = controller.stop_youtube_receiver();
         driver.project_youtube(&prepared.screen);
 
-        // 3E. Local `music.play` handoff records `(music_epoch, yt_stop_rev)` when stopping YouTube
-        // (`S -> S+1`) so `project_music`'s `local_just_started` reconciles idle/DIAL state without
-        // bumping `stop_revision` again or wiping a POST accepted between `music.play` and `project_music`.
+        // 3E. Local `music.play` vs UI `project_music` symmetric single-stop rendezvous:
+        // whether `music.play` stops YouTube first OR `project_music` runs first, YouTube stops
+        // at most once and a DIAL POST arriving between them is preserved.
         {
             use quack_agent::music::{ClockConfidence, MusicProviderKind};
 
-            // Part 3E-1: pre-music POST cleared without a second stop_revision bump.
+            // Part 3E-1: pre-music POST cleared without a second stop_revision bump when tool stops first.
             let post_pre_music = controller.tokio_rt.block_on(send_dial_http(
                 dial_addr,
                 format!(
@@ -5646,11 +5690,12 @@ mod wave2_bridge_tests {
                 None,
             );
             let music_epoch_1 = controller.runtime.ctx.music.playback_session_epoch();
-            let (_, yt_stop_rev_1) = youtube.stop_with_revision();
-            controller
+            let stop_fence_1 = controller.runtime.ctx.music.stop_fence_epoch();
+            let yt_stop_rev_1 = controller
                 .runtime
                 .ctx
-                .record_music_youtube_stop(music_epoch_1, yt_stop_rev_1);
+                .stop_youtube_once_for_music_epoch(music_epoch_1, stop_fence_1)
+                .expect("tool-first music handoff must perform the single stop");
             driver.project_music(&prepared.screen);
             assert_eq!(youtube.stop_revision(), yt_stop_rev_1);
             assert!(
@@ -5668,8 +5713,8 @@ mod wave2_bridge_tests {
             let _ = controller.stop_youtube_receiver();
             driver.project_youtube(&prepared.screen);
 
-            // Part 3E-2: active YouTube + POST arriving after music.play's stop (`S -> S+1`)
-            // and before `project_music` survives without a double stop, while old native player stops.
+            // Part 3E-2: active YouTube + tool-first stop (`S -> S+1`) + mid-handoff DIAL POST ->
+            // `project_music` stops old native player without bumping `stop_revision` again or wiping POST.
             controller
                 .tokio_rt
                 .block_on(youtube.play(Some("qkLullaby02"), None))
@@ -5693,12 +5738,13 @@ mod wave2_bridge_tests {
                 None,
             );
             let music_epoch_2 = controller.runtime.ctx.music.playback_session_epoch();
-            let (_, yt_stop_rev_2) = youtube.stop_with_revision();
-            assert_eq!(yt_stop_rev_2, s_mus + 1);
-            controller
+            let stop_fence_2 = controller.runtime.ctx.music.stop_fence_epoch();
+            let yt_stop_rev_2 = controller
                 .runtime
                 .ctx
-                .record_music_youtube_stop(music_epoch_2, yt_stop_rev_2);
+                .stop_youtube_once_for_music_epoch(music_epoch_2, stop_fence_2)
+                .unwrap();
+            assert_eq!(yt_stop_rev_2, s_mus + 1);
             let post_mid_music = controller.tokio_rt.block_on(send_dial_http(
                 dial_addr,
                 format!(
@@ -5735,6 +5781,78 @@ mod wave2_bridge_tests {
                     .as_ref()
                     .unwrap()
                     .consume_if_event_current(&ev_mid_music, || ())
+                    .is_some()
+            );
+            controller.stop_local_music();
+            driver.project_music(&prepared.screen);
+            let _ = controller.stop_youtube_receiver();
+            driver.project_youtube(&prepared.screen);
+
+            // Part 3E-3 (Delegate 21 Finding #1 exact race): `music.play` publishes `playing=true`,
+            // UI `project_music` runs FIRST (`S -> S+1`), a DIAL POST arrives at `S+1`, and then
+            // `music.play`'s trailing `stop_youtube_once_for_music_epoch` runs: must NOT stop again.
+            controller
+                .tokio_rt
+                .block_on(youtube.play(Some("qkLullaby02"), None))
+                .unwrap();
+            driver.project_youtube(&prepared.screen);
+            let (l_mus3, s_mus3) = (youtube.launch_revision(), youtube.stop_revision());
+            assert!(yt_player.activate_for_test("qkLullaby02", l_mus3, s_mus3));
+            controller.runtime.ctx.music.ingest_receiver_state(
+                "spotify",
+                MusicProviderKind::Spotify,
+                "Spotify",
+                "Song UI First",
+                "Artist",
+                None,
+                None,
+                true,
+                0,
+                Some(180_000),
+                0,
+                ClockConfidence::Exact,
+                None,
+            );
+            let music_epoch_3 = controller.runtime.ctx.music.playback_session_epoch();
+            let stop_fence_3 = controller.runtime.ctx.music.stop_fence_epoch();
+            driver.project_music(&prepared.screen);
+            assert_eq!(youtube.stop_revision(), s_mus3 + 1);
+            assert!(!crate::youtube_player::is_active());
+            let post_mid_music_3 = controller.tokio_rt.block_on(send_dial_http(
+                dial_addr,
+                format!(
+                    "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+                ),
+            ));
+            assert!(post_mid_music_3.starts_with("HTTP/1.1 201"));
+            let ev_mid_music_3 = events.try_recv().unwrap();
+            assert!(
+                controller
+                    .runtime
+                    .ctx
+                    .stop_youtube_once_for_music_epoch(music_epoch_3, stop_fence_3)
+                    .is_none(),
+                "music.play trailing stop after UI project_music already stopped must be skipped"
+            );
+            assert_eq!(youtube.stop_revision(), s_mus3 + 1);
+            assert!(
+                controller
+                    .dial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .event_is_current(&ev_mid_music_3),
+                "POST accepted after UI-first music stop must survive music.play trailing step"
+            );
+            assert!(
+                controller
+                    .dial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .consume_if_event_current(&ev_mid_music_3, || ())
                     .is_some()
             );
             controller.stop_local_music();
@@ -5924,7 +6042,7 @@ mod wave2_bridge_tests {
         assert!(get_b_still_running.contains("<state>running</state>"));
 
         // Variant B: DELETE -> B commits on service BEFORE project_youtube -> stale DELETE runs
-        // before project_youtube: must NOT stop B, and clears pending_stop_seq so project_youtube publishes B.
+        // before project_youtube: must NOT stop B, and clears pending_stop_seq BEFORE project_youtube.
         let del_b2 = controller.tokio_rt.block_on(send_dial_http(
             dial_addr,
             format!("DELETE /apps/YouTube/run HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
@@ -5936,6 +6054,16 @@ mod wave2_bridge_tests {
             .block_on(youtube.play(Some("qkPasta0003"), None))
             .unwrap();
         assert!(!controller.handle_dial_stop_event_for_test(&ev_del_b2));
+        assert!(
+            !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_stop(),
+            "stale DELETE must clear pending_stop_seq immediately before project_youtube"
+        );
         assert_eq!(youtube.playback_state().video_id.as_deref(), Some("qkPasta0003"));
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
         driver.project_youtube(&prepared.screen);
@@ -5947,9 +6075,68 @@ mod wave2_bridge_tests {
         let _ = controller.stop_youtube_receiver();
         driver.project_youtube(&prepared.screen);
 
+        // Variant C (Delegate 21 Finding #2 exact race): A projected -> local B commits BEFORE
+        // project_youtube -> DELETE while DIAL still advertises A binds to A's advertised revisions,
+        // NOT live B's revisions -> must NOT stop B, and clears pending_stop_seq immediately.
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        let (l_a_adv, s_a_adv) = (youtube.launch_revision(), youtube.stop_revision());
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkLullaby02"), None))
+            .unwrap();
+        let (l_b_unproj, s_b_unproj) = (youtube.launch_revision(), youtube.stop_revision());
+        assert!(l_b_unproj > l_a_adv && s_b_unproj == s_a_adv);
+        let del_stale_adv = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("DELETE /apps/YouTube/run HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(del_stale_adv.starts_with("HTTP/1.1 200"));
+        let ev_del_stale_adv = events.try_recv().unwrap();
+        assert!(matches!(
+            ev_del_stale_adv,
+            crate::dial::DialEvent::StopYouTube { expected_revs: Some((l, s)), .. }
+                if (l, s) == (l_a_adv, s_a_adv)
+        ));
+        assert!(!controller.handle_dial_stop_event_for_test(&ev_del_stale_adv));
+        assert!(
+            !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_stop()
+        );
+        assert_eq!(youtube.playback_state().video_id.as_deref(), Some("qkLullaby02"));
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
+        driver.project_youtube(&prepared.screen);
+        let get_b_running_2 = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(get_b_running_2.contains("<state>running</state>"));
+        let del_b_proj = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("DELETE /apps/YouTube/run HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(del_b_proj.starts_with("HTTP/1.1 200"));
+        let ev_del_b_proj = events.try_recv().unwrap();
+        assert!(matches!(
+            ev_del_b_proj,
+            crate::dial::DialEvent::StopYouTube { expected_revs: Some((l, s)), .. }
+                if (l, s) == (l_b_unproj, s_b_unproj)
+        ));
+        assert!(controller.handle_dial_stop_event_for_test(&ev_del_b_proj));
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+        driver.project_youtube(&prepared.screen);
+
         // 4D. Delegate 20 Blocker #3: identical DIAL POST A retry after local B commits at (L+1, S)
-        // must queue a fresh event at (L+1, S) and survive project_youtube for B; immediate duplicate
-        // at unchanged (L+1, S) is deduplicated.
+        // must queue a fresh event at (L+1, S) and survive project_youtube for B (for BOTH pending
+        // A and already-completed A via launched_at_revs), while immediate duplicate at (L+1, S) dedupes.
         let post_retry_1 = controller.tokio_rt.block_on(send_dial_http(
             dial_addr,
             format!(
@@ -6005,6 +6192,97 @@ mod wave2_bridge_tests {
                 .as_ref()
                 .unwrap()
                 .consume_if_event_current(&ev_retry_fresh, || ())
+                .is_some()
+        );
+
+        // Part 4D-2: COMPLETED A (`launched_at_revs`) -> local B at (L+1, S) -> identical POST A retry
+        // must re-queue against B's (L+1, S) and survive project_youtube for B.
+        let _ = controller.stop_youtube_receiver();
+        driver.project_youtube(&prepared.screen);
+        let post_done_a = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        ));
+        assert!(post_done_a.starts_with("HTTP/1.1 201"));
+        let ev_done_a = events.try_recv().unwrap();
+        let (url_done_a, revs_done_a) = match ev_done_a {
+            crate::dial::DialEvent::LaunchYouTube {
+                ref url,
+                expected_revs: Some(revs),
+                ..
+            } => (url.clone(), revs),
+            _ => panic!("expected LaunchYouTube for completed A"),
+        };
+        let handle_done_a = crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+            ev_done_a.clone(),
+            crate::dial::parse_launch_params(&url_done_a),
+            revs_done_a,
+            controller.tokio_rt.handle(),
+            &youtube,
+            &yt_player,
+            &controller.dial,
+            controller.stop_competing_media_callback(),
+            Arc::new(|| {}),
+        );
+        controller.tokio_rt.block_on(handle_done_a).unwrap();
+        assert!(
+            !controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_pending_launch()
+        );
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkLullaby02"), None))
+            .unwrap();
+        let (l_b_done, s_b_done) = (youtube.launch_revision(), youtube.stop_revision());
+        assert!(l_b_done > revs_done_a.0 && s_b_done == revs_done_a.1);
+        let post_done_retry = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        ));
+        assert!(post_done_retry.starts_with("HTTP/1.1 200"));
+        let ev_done_retry = events
+            .try_recv()
+            .expect("identical POST retry after completed A + same-stop local B must queue fresh LaunchYouTube");
+        assert!(matches!(
+            ev_done_retry,
+            crate::dial::DialEvent::LaunchYouTube { expected_revs: Some((l, s)), .. }
+                if (l, s) == (l_b_done, s_b_done)
+        ));
+        let post_done_dup = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        ));
+        assert!(post_done_dup.starts_with("HTTP/1.1 200"));
+        assert!(events.try_recv().is_err());
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .event_is_current(&ev_done_retry)
+        );
+        assert!(
+            controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .consume_if_event_current(&ev_done_retry, || ())
                 .is_some()
         );
 
@@ -6095,6 +6373,50 @@ mod wave2_bridge_tests {
         assert_eq!(cmd_rx.try_recv().as_deref(), Ok("pause\n"));
         assert!(yt_player.is_paused_for_test());
         let _ = youtube.control("resume", None).unwrap();
+        driver.sync_native_youtube_fast(&prepared.screen);
+        assert_eq!(cmd_rx.try_recv().as_deref(), Ok("resume\n"));
+        assert!(!yt_player.is_paused_for_test());
+
+        // Actual Lounge SeekTo clamping (Delegate 21 Finding #4) + Pause -> Touch Resume end-to-end:
+        assert_eq!(youtube.playback_state().video_id.as_deref(), Some("qkLullaby02"));
+        assert_eq!(youtube.playback_state().duration_secs, 1800);
+        let stop_cb_5b = controller.stop_competing_media_callback();
+        let seek_res = controller.tokio_rt.block_on(
+            crate::youtube_lounge::apply_lounge_command(
+                quack_agent::youtube::YouTubeLoungeCommand::SeekTo {
+                    position_secs: 2400,
+                },
+                &youtube,
+                Some(&yt_player),
+                Some(&controller.dial),
+                &*stop_cb_5b,
+                &|| {},
+            ),
+        );
+        assert_eq!(seek_res, Some(true));
+        assert_eq!(youtube.playback_state().position_secs, 1800);
+        assert_eq!(cmd_rx.try_recv().as_deref(), Ok("seek 1800\n"));
+        driver.sync_native_youtube_fast(&prepared.screen);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "fast sync must not send duplicate seek after clamped Lounge seek"
+        );
+
+        let pause_res = controller.tokio_rt.block_on(
+            crate::youtube_lounge::apply_lounge_command(
+                quack_agent::youtube::YouTubeLoungeCommand::Pause,
+                &youtube,
+                Some(&yt_player),
+                Some(&controller.dial),
+                &*stop_cb_5b,
+                &|| {},
+            ),
+        );
+        assert_eq!(pause_res, Some(true));
+        assert_eq!(cmd_rx.try_recv().as_deref(), Ok("pause\n"));
+        assert!(yt_player.is_paused_for_test());
+        controller.invoke_touch("youtube.control", json!({ "action": "resume" }));
+        controller.flush_touch_queue();
         driver.sync_native_youtube_fast(&prepared.screen);
         assert_eq!(cmd_rx.try_recv().as_deref(), Ok("resume\n"));
         assert!(!yt_player.is_paused_for_test());

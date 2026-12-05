@@ -4650,6 +4650,39 @@ mod tests {
         assert_eq!(cmd_rx.try_recv().as_deref(), Ok("pause\n"));
         assert!(player.is_paused_for_test());
 
+        // Same-status stale control_rev checks that fail if `cur_c != expected_control_rev` were removed:
+        // (1) Paused (st.paused == true): Resume(c_resume) -> Pause -> Resume(c_r2_same): service is Playing and st.paused == true.
+        let _ = yt.control("pause", None).unwrap();
+        let _ = yt.control("resume", None).unwrap();
+        let c_r2_same = yt.control_revision();
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Playing);
+        assert!(player.is_paused_for_test());
+        assert!(
+            !player.resume_for_revisions(l, s, c_resume),
+            "stale c_resume must be rejected even when pb.status is Playing and st.paused"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(player.is_paused_for_test());
+        assert!(player.resume_for_revisions(l, s, c_r2_same));
+        assert_eq!(cmd_rx.try_recv().as_deref(), Ok("resume\n"));
+        assert!(!player.is_paused_for_test());
+
+        // (2) Playing (!st.paused): Pause(c_pause_2) -> Resume -> Pause(c_p2_same): service is Paused and !st.paused.
+        let _ = yt.control("resume", None).unwrap();
+        let _ = yt.control("pause", None).unwrap();
+        let c_p2_same = yt.control_revision();
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Paused);
+        assert!(!player.is_paused_for_test());
+        assert!(
+            !player.pause_for_revisions(l, s, c_pause_2),
+            "stale c_pause_2 must be rejected even when pb.status is Paused and !st.paused"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(!player.is_paused_for_test());
+        assert!(player.pause_for_revisions(l, s, c_p2_same));
+        assert_eq!(cmd_rx.try_recv().as_deref(), Ok("pause\n"));
+        assert!(player.is_paused_for_test());
+
         // 4B. Stale seek A (k_a, 10s) must be rejected after newer Lounge seek B (k_b, 90s).
         let _ = yt.control("seek", Some(10)).unwrap();
         let k_a = yt.seek_revision();

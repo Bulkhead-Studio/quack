@@ -346,6 +346,11 @@ impl DialServer {
         self.state.lock().unwrap().pending_launch_seq.is_some()
     }
 
+    #[cfg(test)]
+    pub fn has_pending_stop(&self) -> bool {
+        self.state.lock().unwrap().pending_stop_seq.is_some()
+    }
+
     /// Update persistent YouTube Lounge `screenId` advertised inside `GET /apps/YouTube` `<additionalData>`.
     pub fn set_lounge_screen_id(&self, screen_id: Option<String>) {
         let mut state = self.state.lock().unwrap();
@@ -933,7 +938,10 @@ impl HttpApp {
                 if state.launch.is_none() {
                     return empty("404 Not Found");
                 }
-                let expected_revs = self.revisions_source.as_ref().map(|f| f());
+                let expected_revs = state
+                    .pending_launch_revs
+                    .or(state.launched_at_revs)
+                    .or_else(|| self.revisions_source.as_ref().map(|f| f()));
                 let next_seq = state.seq.wrapping_add(1);
                 if self
                     .events
