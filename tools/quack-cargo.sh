@@ -204,9 +204,25 @@ signal.signal(signal.SIGTERM, _forward)
 signal.signal(signal.SIGINT, _forward)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
-    if cancelled:
-        raise SystemExit(128 + cancelled)
-    proc = subprocess.Popen(cmd, stdin=sys.stdin, start_new_session=True)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        if cancelled:
+            raise SystemExit(128 + cancelled)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=sys.stdin,
+            start_new_session=True,
+            preexec_fn=lambda: signal.pthread_sigmask(
+                signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT}
+            ),
+        )
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+    if cancelled and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, cancelled)
+        except ProcessLookupError:
+            pass
     rc = proc.wait()
     if rc < 0:
         raise SystemExit(128 + (-rc))

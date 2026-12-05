@@ -644,7 +644,14 @@ def compute_voice_consistency(
     *, allow_container: bool = False,
 ) -> dict[str, Any]:
     """Compute cross-turn assistant voice consistency via CAM++ (or explicit spectral fallback)."""
-    existing = [p for p in turn_wavs if p.is_file() and p.stat().st_size > 44]
+    existing: list[Path] = []
+    failed_extractions: list[str] = []
+    for p in turn_wavs:
+        key = f"{p.parent.parent.name}/{p.name}"
+        if p.is_file() and p.stat().st_size > 44:
+            existing.append(p)
+        else:
+            failed_extractions.append(key)
     speaker_bin = locate_quack_speaker_binary()
 
     embeddings: list[tuple[str, list[float]]] = []
@@ -663,16 +670,13 @@ def compute_voice_consistency(
     )
     tier = "campplus_192d" if runnable_speaker or bundled else "spectral_fallback"
 
-    eligible_count = 0
-    failed_extractions: list[str] = []
+    eligible_count = len(failed_extractions)
     if tier == "campplus_192d":
         for p in existing:
             sr_p, _, mono_p = read_wav_pcm16(p)
             if len(mono_p) < int(0.4 * max(1, sr_p)):
                 continue
-            rms_p = math.sqrt(sum(s * s for s in mono_p) / max(1, len(mono_p)))
-            rms_dbfs_p = 20.0 * math.log10(rms_p / 32768.0) if rms_p > 0 else -120.0
-            if rms_dbfs_p <= -45.0:
+            if not any(s != 0 for s in mono_p):
                 continue
             eligible_count += 1
             key = f"{p.parent.parent.name}/{p.name}"
@@ -696,7 +700,7 @@ def compute_voice_consistency(
         return {
             "tier": tier,
             "turn_count": len(embeddings),
-            "eligible_turn_count": eligible_count if tier == "campplus_192d" else len(existing),
+            "eligible_turn_count": eligible_count if tier == "campplus_192d" else len(existing) + len(failed_extractions),
             "failed_extractions": failed_extractions,
             "pair_count": 0,
             "min_cosine": None,
@@ -3620,9 +3624,14 @@ def run_self_test() -> dict[str, Any]:
         failed_audit_ok, _ = evaluate_tier1_story_gates(
             [{"pass": False, "summary": {"blockers": 0, "majors": 0}}], [], {"silent_lease_active": True}
         )
-        zero_wav_ok, _ = evaluate_tier1_story_gates(
+        zero_wav_ok, zero_wav_reasons = evaluate_tier1_story_gates(
             [{"summary": {"blockers": 0, "majors": 0}}], [],
-            {"silent_lease_active": True, "wav_exists": True, "duration_ms": 0.0, "mp4_created": False, "frames_captured": 5},
+            {"silent_lease_active": True, "wav_exists": True, "duration_ms": 0.0, "mp4_created": True, "frames_captured": 5},
+            require_media_capture=True,
+        )
+        missing_mp4_ok, missing_mp4_reasons = evaluate_tier1_story_gates(
+            [{"summary": {"blockers": 0, "majors": 0}}], [],
+            {"silent_lease_active": True, "wav_exists": True, "duration_ms": 500.0, "frames_captured": 5, "mp4_created": False},
             require_media_capture=True,
         )
         zero_frames_ok, _ = evaluate_tier1_story_gates(
@@ -3630,6 +3639,30 @@ def run_self_test() -> dict[str, Any]:
             {"silent_lease_active": True, "wav_exists": True, "duration_ms": 500.0, "frames_captured": 0, "mp4_created": False},
             require_media_capture=True,
         )
+        capture_root = tmp / "clean_capture"
+        capture_frames = capture_root / "frames"
+        capture_frames.mkdir(parents=True, exist_ok=True)
+        stale_paths = [
+            capture_frames / "frame_0000.png",
+            capture_frames / "frames_manifest.json",
+            capture_root / "session.mp4",
+            capture_root / "session_duplex.wav",
+            capture_root / "audio_tap.wav",
+        ]
+        for sp in stale_paths:
+            sp.write_bytes(b"stale")
+        class _StubLeaseClient:
+            def __init__(self, silent: bool) -> None:
+                self._silent = silent
+            def call(self, _tool: str, **_kwargs: Any) -> dict[str, Any]:
+                return {"active": True, "silent_0db": self._silent}
+        _prepare_clean_silent_capture(_StubLeaseClient(True), capture_root, capture_frames)
+        stale_purged = all(not sp.exists() for sp in stale_paths)
+        unsafe_lease_rejected = False
+        try:
+            _prepare_clean_silent_capture(_StubLeaseClient(False), capture_root, capture_frames)
+        except RuntimeError:
+            unsafe_lease_rejected = True
         clean_live = {"status": "pass", "hw_nonzero_samples": 0, "sessions": [{"id": "s1"}], "failures": []}
         live_ok, live_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=False)
         live_neg_ok, live_neg_errs = _evaluate_live_story_result(True, clean_live, 1, negative_control=True)
@@ -3658,7 +3691,12 @@ def run_self_test() -> dict[str, Any]:
             and not empty_summary_ok
             and not failed_audit_ok
             and not zero_wav_ok
+            and any("duration_ms" in r for r in zero_wav_reasons)
+            and not missing_mp4_ok
+            and any("session.mp4" in r for r in missing_mp4_reasons)
             and not zero_frames_ok
+            and stale_purged
+            and unsafe_lease_rejected
             and ok_clean
             and (not ok_bad_layout)
             and (not ok_negctrl)
@@ -3704,13 +3742,24 @@ def run_self_test() -> dict[str, Any]:
         )
         cons_same = compute_voice_consistency([same_a, same_b])
         cons_diff = compute_voice_consistency([same_a, diff_voice])
+        quiet_voice = tmp / "quiet_voice.wav"
+        write_wav_pcm16(
+            quiet_voice,
+            _synthesize_tone_pcm16(1.2, [(220.0, 0.003)], noise_amp=0.0, seed=13),
+        )
         from unittest.mock import patch
         vec_match = [1.0, 0.0, 0.0]
+        called_paths: list[Path] = []
+        def _fake_extract(_b: Any, path: Path, _ac: bool) -> list[float] | None:
+            called_paths.append(path)
+            return None if path == diff_voice else vec_match
         with patch.dict(globals(), {
             "locate_quack_speaker_binary": lambda: Path("/usr/bin/true"),
-            "_extract_campplus_embedding": lambda _b, path, _ac: None if path == diff_voice else vec_match,
+            "_extract_campplus_embedding": _fake_extract,
         }):
             cons_partial_fail = compute_voice_consistency([same_a, same_b, diff_voice])
+            cons_missing_fail = compute_voice_consistency([same_a, same_b, tmp / "missing.wav"])
+            cons_quiet_ok = compute_voice_consistency([same_a, same_b, quiet_voice])
         cons_ok = (
             cons_same["passed"] is True
             and cons_diff["passed"] is False
@@ -3718,6 +3767,10 @@ def run_self_test() -> dict[str, Any]:
             and cons_partial_fail["tier"] == "campplus_192d"
             and len(cons_partial_fail.get("failed_extractions") or []) == 1
             and cons_partial_fail["passed"] is False
+            and cons_missing_fail["passed"] is False
+            and len(cons_missing_fail.get("failed_extractions") or []) == 1
+            and cons_quiet_ok["passed"] is True
+            and quiet_voice in called_paths
         )
         gates.append(
             GateResult(

@@ -1536,7 +1536,18 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
         c1_passed = int(c1_scorecard.get("passed", 0))
         c1_skipped = int(c1_scorecard.get("skipped", 0))
         c1_failed = int(c1_scorecard.get("failed", 0))
-        c1_ok = c1_res.returncode == 0 and c1_failed == 0 and c1_scores_path.is_file()
+        c1_subchecks = c1_scorecard.get("gates", [])
+        c1_subcheck_skipped = any(
+            isinstance(sc, dict) and sc.get("status") == "skip" for sc in c1_subchecks
+        )
+        c1_ok = (
+            c1_res.returncode == 0
+            and c1_failed == 0
+            and c1_skipped == 0
+            and not c1_subcheck_skipped
+            and c1_passed > 0
+            and c1_scores_path.is_file()
+        )
         c1_gate = GateResult(
             id="voice-live-c1-score",
             status="pass" if c1_ok else "fail",
@@ -1544,7 +1555,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             details=f"{c1_passed} passed, {c1_skipped} skipped, {c1_failed} failed",
             repro_cmd=score_repro,
             artifacts=c1_artifacts,
-            subchecks=c1_scorecard.get("gates", []),
+            subchecks=c1_subchecks,
         )
     except (OSError, json.JSONDecodeError) as exc:
         err_detail = _redact_secret(_tail_line(c1_res.stderr or c1_res.stdout, str(exc)), api_key)
@@ -1683,6 +1694,12 @@ def main() -> int:
     passed = sum(1 for g in gates if g.status == "pass")
     skipped = sum(1 for g in gates if g.status == "skip")
     failed = sum(1 for g in gates if g.status == "fail")
+    nested_skipped = sum(
+        1
+        for g in gates
+        for sc in (g.subchecks or [])
+        if isinstance(sc, dict) and sc.get("status") == "skip"
+    )
 
     if args.json:
         scorecard = {
@@ -1717,7 +1734,13 @@ def main() -> int:
             f"Total ({total_ms:.1f}ms): {passed} passed, {skipped} skipped, {failed} failed"
         )
 
-    return 0 if failed == 0 and not (skipped > 0 and (passed == 0 or args.scope == "voice-live")) else 1
+    return (
+        0
+        if failed == 0
+        and not (skipped > 0 and (passed == 0 or args.scope == "voice-live"))
+        and not (args.scope == "voice-live" and nested_skipped > 0)
+        else 1
+    )
 
 
 if __name__ == "__main__":
