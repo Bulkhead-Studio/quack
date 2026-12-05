@@ -4286,25 +4286,37 @@ mod tests {
         let first_req_c = Arc::clone(&first_req_bytes);
         let (req2_received_tx, req2_received_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (send_err_tx, send_err_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        fn read_request_line(stream: &mut std::net::TcpStream) -> String {
+            let mut buf = Vec::with_capacity(128);
+            let mut byte = [0u8; 1];
+            while buf.len() < 4096 {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        buf.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("failed reading request line from DACP socket: {e}"),
+                }
+            }
+            String::from_utf8(buf).expect("valid UTF-8 DACP request line")
+        }
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut s1, _)) = listener.accept() {
                 let _ = s1.set_read_timeout(Some(Duration::from_millis(200)));
-                let mut buf = [0u8; 512];
-                if let Ok(n) = s1.read(&mut buf) {
-                    first_req_c.lock().unwrap().extend_from_slice(&buf[..n]);
-                }
+                let req_line = read_request_line(&mut s1);
+                first_req_c.lock().unwrap().extend_from_slice(req_line.as_bytes());
                 let _ = s1.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
             }
             if let Ok((mut s2, _)) = listener.accept() {
                 let _ = s2.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut buf = [0u8; 512];
-                let n = s2
-                    .read(&mut buf)
-                    .expect("s2 must receive second DACP pause request");
-                let req_text = std::str::from_utf8(&buf[..n]).expect("valid UTF-8 DACP request");
+                let req_line = read_request_line(&mut s2);
                 assert!(
-                    n > 0 && req_text.contains("/ctrl-int/1/pause"),
-                    "s2 must receive real pause request before advancing epoch, got: {req_text:?}"
+                    req_line.contains("/ctrl-int/1/pause"),
+                    "s2 must receive full pause request line before advancing epoch, got: {req_line:?}"
                 );
                 let _ = req2_received_tx.send(());
                 let _ = send_err_rx.recv();
@@ -4473,6 +4485,18 @@ mod tests {
         music.qa_push_line("@hc client Phone 2", &transport_key);
         assert!(music.session() && !music.playing());
         assert!(!lock(&music.0.state).drop_fence_active);
+        let mut probe = [0u8; 1];
+        let n = unsafe { libc::read(registered_fd, probe.as_mut_ptr().cast(), 1) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(
+            n, -1,
+            "queued pre-End PCM bytes ([9; 64]) must already be drained while reader is paused, got byte {:?}",
+            probe[0]
+        );
+        assert!(
+            err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK),
+            "expected EAGAIN/EWOULDBLOCK on drained pipe, got {err:?}"
+        );
 
         rel_tx.send(()).unwrap();
         chunk_done_rx
@@ -4535,5 +4559,20 @@ mod tests {
         assert!(music.is_mirroring());
         assert!(!lock(&music.0.state).pcm_stopped);
         assert_eq!(lock(&music.0.state).mirror_uxplay_epoch, 3);
+
+        // Direct HLS -> mirror codec handoff retires HLS video-state, flushes, resets size,
+        // advances epoch, and starts screen mirroring cleanly.
+        music.qa_push_line(&format!("@hc video-state {transport_key} 123 10.0 120.0 0.0 120.0 1"), &transport_key);
+        assert!(lock(&music.0.state).video_transport.is_some());
+        music.qa_push_line(&format!("@hc video-state {transport_key} off"), &transport_key);
+        music.qa_push_line("@hc flush", &transport_key);
+        music.qa_push_line("@hc mirror-size reset", &transport_key);
+        music.qa_push_line(&format!("@hc session {transport_key} 4"), &transport_key);
+        music.qa_push_line("@hc mirror start", &transport_key);
+        assert!(music.is_mirroring());
+        let st = lock(&music.0.state);
+        assert_eq!(st.mirror_uxplay_epoch, 4);
+        assert!(st.video_transport.is_none());
+        assert!(!st.pcm_stopped);
     }
 }
