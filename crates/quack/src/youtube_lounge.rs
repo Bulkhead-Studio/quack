@@ -140,9 +140,16 @@ pub async fn apply_lounge_command(
             current_time_secs,
             ..
         } => {
+            let start_revs = (youtube.launch_revision(), youtube.stop_revision());
             stop_competing();
-            if let Ok((_pb, launch_rev, stop_rev)) = youtube
-                .play_cast_video_with_revisions(&video_id, current_time_secs)
+            if let Ok(Some((_pb, launch_rev, stop_rev))) = youtube
+                .play_cast_video_if_unmodified_with_revisions(
+                    &video_id,
+                    current_time_secs,
+                    start_revs.0,
+                    start_revs.1,
+                    || true,
+                )
                 .await
                 && launch_player_for_revisions(
                     player,
@@ -298,8 +305,11 @@ impl YouTubeLounge {
     }
 
     /// Dispatch a mobile DIAL `POST /apps/YouTube` request directly onto `youtube_player`.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_dial_launch(
+        dial_event: crate::dial::DialEvent,
         params: DialLaunchParams,
+        expected_revs: (u64, u64),
         tokio_rt: &tokio::runtime::Handle,
         youtube: &Arc<YouTubeService>,
         player: &YouTubePlayer,
@@ -311,16 +321,37 @@ impl YouTubeLounge {
         let player = player.clone();
         let dial = Arc::clone(dial);
         tokio_rt.spawn(async move {
+            let is_dial_current = || {
+                dial.lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|srv| srv.event_is_current(&dial_event))
+            };
             if let Some(ref vid) = params.video_id {
+                if !is_dial_current()
+                    || youtube.launch_revision() != expected_revs.0
+                    || youtube.stop_revision() != expected_revs.1
+                {
+                    return;
+                }
                 stop_competing();
-                let (_pb, launch_rev, stop_rev) =
-                    match youtube.play_cast_video_with_revisions(vid, params.position_secs).await {
-                        Ok(res) => res,
-                        Err(err) => {
-                            log::warn!(event = "dial_cast_play_failed", video_id = vid.as_str(); "{err}");
-                            return;
-                        }
-                    };
+                let (_pb, launch_rev, stop_rev) = match youtube
+                    .play_cast_video_if_unmodified_with_revisions(
+                        vid,
+                        params.position_secs,
+                        expected_revs.0,
+                        expected_revs.1,
+                        is_dial_current,
+                    )
+                    .await
+                {
+                    Ok(Some(res)) => res,
+                    Ok(None) => return,
+                    Err(err) => {
+                        log::warn!(event = "dial_cast_play_failed", video_id = vid.as_str(); "{err}");
+                        return;
+                    }
+                };
                 let _ = launch_player_for_revisions(
                     Some(&player),
                     &youtube,
@@ -332,6 +363,9 @@ impl YouTubeLounge {
                     &*ui_wake,
                 );
             } else if let Some(ref code) = params.pairing_code {
+                if !is_dial_current() {
+                    return;
+                }
                 if let Ok(Some(sid)) = youtube.lounge_get_screen_by_pairing_code(code).await {
                     log::info!(
                         event = "dial_pairing_resolved",

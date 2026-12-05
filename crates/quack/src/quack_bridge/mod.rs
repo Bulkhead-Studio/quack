@@ -932,10 +932,13 @@ impl QuackApplianceController {
                 }
                 match event {
                     crate::dial::DialEvent::LaunchYouTube(url) => {
+                        let expected_revs = (youtube.launch_revision(), youtube.stop_revision());
                         let params = crate::dial::parse_launch_params(&url);
                         let ui_wake_dirty = dirty.clone();
                         crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+                            crate::dial::DialEvent::LaunchYouTube(url),
                             params,
+                            expected_revs,
                             &tokio_rt,
                             &youtube,
                             &yt_player,

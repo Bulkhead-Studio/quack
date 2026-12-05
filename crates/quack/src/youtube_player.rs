@@ -976,7 +976,16 @@ impl YouTubePlayer {
         expected_revs: (u64, u64),
     ) {
         let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut reader = reader;
+        let mut raw_line = Vec::with_capacity(256);
+        loop {
+            raw_line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
             let still_active = {
                 let st = lock(&self.0.state);
                 self.child_matches_locked(&st, generation, Some(child_seq))
@@ -984,8 +993,15 @@ impl YouTubePlayer {
             if !still_active {
                 return;
             }
+            let line = String::from_utf8_lossy(&raw_line);
             if let Some(ev) = parse_yt_event(&line) {
-                self.on_event_for_child(ev, generation, Some(child_seq), Some(expected_revs));
+                self.on_event_for_child(
+                    ev,
+                    generation,
+                    Some(child_seq),
+                    Some(&expected_vid),
+                    Some(expected_revs),
+                );
             } else if !line.trim().is_empty() {
                 log::debug!(event = "yt_player_stdout"; "quack-video-player: {line}");
             }
@@ -1005,7 +1021,7 @@ impl YouTubePlayer {
             if !self.child_matches_locked(&st, generation, Some(child_seq)) {
                 return;
             }
-            st.child = None;
+            self.schedule_reap_locked(&mut st);
             self.clear_active_session_locked(
                 &mut st,
                 None,
@@ -1021,7 +1037,7 @@ impl YouTubePlayer {
 
     #[cfg(test)]
     fn on_event(&self, ev: YouTubePlayerEvent, generation: u64) {
-        self.on_event_for_child(ev, generation, None, None);
+        self.on_event_for_child(ev, generation, None, None, None);
     }
 
     fn on_event_for_child(
@@ -1029,6 +1045,7 @@ impl YouTubePlayer {
         ev: YouTubePlayerEvent,
         generation: u64,
         child_seq: Option<u64>,
+        expected_vid: Option<&str>,
         expected_revs: Option<(u64, u64)>,
     ) {
         {
@@ -1223,34 +1240,34 @@ impl YouTubePlayer {
                             if !self.child_matches_locked(&st, generation, child_seq) {
                                 return;
                             }
+                            let eff_vid = st.active_video_id.as_deref().or(expected_vid);
+                            let eff_revs = st
+                                .active_launch_revision
+                                .zip(st.active_stop_revision)
+                                .or(expected_revs);
+                            let (pb, cur_launch, cur_stop) =
+                                self.0.youtube.playback_with_revisions();
+                            let session_owned = eff_revs.is_none_or(|(l, s)| {
+                                l == cur_launch
+                                    && s == cur_stop
+                                    && eff_vid.is_none_or(|v| pb.video_id.as_deref() == Some(v))
+                            });
+                            let keep_eos_active = pb.eos_countdown_secs.is_some();
+                            let service_idle = matches!(
+                                pb.status,
+                                YouTubeStatus::Idle | YouTubeStatus::Browsing
+                            );
+                            if !session_owned && !service_idle {
+                                return;
+                            }
                             if let Some(stream) = st.audio_stream.take() {
                                 stream.finish();
                             }
                             st.paused = false;
-                            let pb = self.0.youtube.playback_state();
-                            let keep_eos_active = pb.eos_countdown_secs.is_some();
-                            let session_owned = st.active_video_id.as_deref().is_none_or(|vid| {
-                                st.active_launch_revision
-                                    .zip(st.active_stop_revision)
-                                    .or(expected_revs)
-                                    .is_none_or(|(l, s)| {
-                                        self.0
-                                            .youtube
-                                            .matches_playback_revisions(Some(vid), l, s)
-                                    })
-                            });
-                            if !keep_eos_active
-                                && (session_owned
-                                    || matches!(
-                                        pb.status,
-                                        YouTubeStatus::Idle | YouTubeStatus::Browsing
-                                    ))
-                            {
+                            if !keep_eos_active {
                                 NATIVE_YT_ACTIVE.store(false, Ordering::Release);
                             }
-                            if session_owned || !matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused) {
-                                NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-                            }
+                            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                         }
                         (self.0.ui_wake)();
                     }
@@ -1261,6 +1278,16 @@ impl YouTubePlayer {
                 let (vid, launch_rev, stop_rev, audio_only) = {
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
+                        return;
+                    }
+                    let eff_vid = st.active_video_id.as_deref().or(expected_vid);
+                    let eff_revs = st
+                        .active_launch_revision
+                        .zip(st.active_stop_revision)
+                        .or(expected_revs);
+                    if let Some((l, s)) = eff_revs
+                        && !self.0.youtube.matches_playback_revisions(eff_vid, l, s)
+                    {
                         return;
                     }
                     if let Some(stream) = st.audio_stream.take() {
@@ -1299,7 +1326,7 @@ impl YouTubePlayer {
                     self.clear_active_session_locked(
                         &mut st,
                         Some(message),
-                        None,
+                        expected_vid,
                         expected_revs,
                         true,
                     )
@@ -1536,50 +1563,61 @@ impl YouTubePlayer {
         if !self.child_matches_locked(&st, generation, child_seq) {
             return;
         }
-        if let Some((l, s)) = st.active_launch_revision.zip(st.active_stop_revision)
+        let active_revs = st.active_launch_revision.zip(st.active_stop_revision);
+        if let Some((l, s)) = active_revs
             && (self.0.youtube.launch_revision() != l || self.0.youtube.stop_revision() != s)
         {
             return;
         }
-        if st.paused || st.active_video_id.is_none() {
+        if st.paused {
             return;
         }
+        let Some(vid) = st.active_video_id.clone() else {
+            return;
+        };
         if let Some(until) = st.audio_seek_fence_until {
             if Instant::now() < until {
                 return;
             }
             st.audio_seek_fence_until = None;
         }
-        if st.audio_stream.is_none() {
-            let player = lock(&self.0.audio).clone();
-            let Some(player) = player else {
+        let mut push_pcm = || {
+            if st.audio_stream.is_none() {
+                let player = lock(&self.0.audio).clone();
+                let Some(player) = player else {
+                    return;
+                };
+                let stream = Arc::new(player.open_stream(YOUTUBE_PCM));
+                let mut gain_stream = lock(&self.0.gain_stream);
+                *gain_stream = Arc::downgrade(&stream);
+                stream.set_gain(if self.0.ducked.load(Ordering::Acquire) { self.0.duck } else { 1.0 });
+                st.audio_stream = Some(stream);
+            }
+            let Some(ref stream) = st.audio_stream else {
                 return;
             };
-            let stream = Arc::new(player.open_stream(YOUTUBE_PCM));
-            let mut gain_stream = lock(&self.0.gain_stream);
-            *gain_stream = Arc::downgrade(&stream);
-            stream.set_gain(if self.0.ducked.load(Ordering::Acquire) { self.0.duck } else { 1.0 });
-            st.audio_stream = Some(stream);
-        }
-        let Some(ref stream) = st.audio_stream else {
-            return;
-        };
-        if stream.queued() > MAX_AUDIO_QUEUE {
-            let should_log = st
-                .last_audio_drop_log
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-            if should_log {
-                st.last_audio_drop_log = Some(Instant::now());
-                log::warn!(
-                    event = "yt_audio_drop_sync";
-                    "YouTube audio queue exceeded {MAX_AUDIO_QUEUE:?}; dropping chunk to stay in lip-sync"
-                );
+            if stream.queued() > MAX_AUDIO_QUEUE {
+                let should_log = st
+                    .last_audio_drop_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                if should_log {
+                    st.last_audio_drop_log = Some(Instant::now());
+                    log::warn!(
+                        event = "yt_audio_drop_sync";
+                        "YouTube audio queue exceeded {MAX_AUDIO_QUEUE:?}; dropping chunk to stay in lip-sync"
+                    );
+                }
+                return;
             }
-            return;
-        }
-        if let Err(err) = stream.push(data) {
-            log::warn!(event = "yt_audio_push_failed"; "audio push error: {err}");
-            st.audio_stream = None;
+            if let Err(err) = stream.push(data) {
+                log::warn!(event = "yt_audio_push_failed"; "audio push error: {err}");
+                st.audio_stream = None;
+            }
+        };
+        if let Some((l, s)) = active_revs {
+            let _ = self.0.youtube.run_if_revisions(Some(&vid), l, s, push_pcm);
+        } else {
+            push_pcm();
         }
     }
 
@@ -1687,11 +1725,13 @@ fn reap_child_async(
             let _ = proc_handle.child.wait();
         }
         if unlink_sock_if_idle {
-            match owner.and_then(|w| w.upgrade()) {
-                Some(inner) => {
-                    let st = lock(&inner.state);
-                    if st.child.is_none() && !st.spawning {
-                        let _ = fs::remove_file(&video_sock);
+            match owner {
+                Some(weak) => {
+                    if let Some(inner) = weak.upgrade() {
+                        let st = lock(&inner.state);
+                        if st.child.is_none() && !st.spawning {
+                            let _ = fs::remove_file(&video_sock);
+                        }
                     }
                 }
                 None => {
@@ -2976,8 +3016,12 @@ mod tests {
         assert_eq!(pb2.video_id.as_deref(), Some("qkLullaby02"));
         assert!(rev2 > rev1);
 
-        // Part B: Even an ALREADY-installed helper hitting stdout EOF after a same-video replay
-        // (while player.0.generation has not yet been re-committed) must not clear the replay.
+        // Part B: Even an ALREADY-installed helper emitting stale EOS -> State("stopped"), stale PCM,
+        // or hitting stdout EOF after a same-video replay (while player.0.generation has not yet
+        // been re-committed) must not clear the replay, clear visibility/activity, push stale PCM,
+        // or leak the live child handle without reaping.
+        let headless_audio = audio::Player::headless(48_000);
+        player.set_audio_player(headless_audio);
         let gen2 = {
             let mut st = lock(&player.0.state);
             player
@@ -2991,6 +3035,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let installed_pid = installed_child.id();
         let (tx, _rx) = sync_channel::<String>(2);
         {
             let mut st = lock(&player.0.state);
@@ -3000,10 +3045,47 @@ mod tests {
                 seq: 99,
             });
         }
+        NATIVE_YT_VISIBLE.store(true, Ordering::Release);
         let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
         let rev3 = yt.launch_revision();
         assert!(rev3 > rev2);
         assert_eq!(player.0.generation.load(Ordering::Acquire), gen2);
+
+        // Stale EOS followed by State("stopped") for superseded (rev2, stop2) must keep active,
+        // visible, and active_video_id untouched.
+        player.on_event_for_child(
+            YouTubePlayerEvent::Eos,
+            gen2,
+            Some(99),
+            Some("qkLullaby02"),
+            Some((rev2, stop2)),
+        );
+        player.on_event_for_child(
+            YouTubePlayerEvent::State {
+                state: "stopped".into(),
+            },
+            gen2,
+            Some(99),
+            Some("qkLullaby02"),
+            Some((rev2, stop2)),
+        );
+        assert!(
+            is_active() && is_visible(),
+            "stale EOS -> stopped must not clear NATIVE_YT_ACTIVE or NATIVE_YT_VISIBLE"
+        );
+        assert_eq!(
+            lock(&player.0.state).active_video_id.as_deref(),
+            Some("qkLullaby02"),
+            "stale EOS -> stopped must preserve active_video_id before replacement commits"
+        );
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Playing);
+
+        // Stale PCM arriving for superseded (rev2, stop2) must not open or push to audio_stream.
+        player.on_pcm_for_child(gen2, Some(99), &[1; 1024]);
+        assert!(
+            lock(&player.0.state).audio_stream.is_none(),
+            "stale PCM after service replay must be dropped"
+        );
 
         // Wrong child_seq must be ignored even if generation matches.
         player.handle_stdout_eof(gen2, 98, "qkLullaby02", (rev2, stop2));
@@ -3012,16 +3094,29 @@ mod tests {
             "EOF from wrong child_seq must be ignored"
         );
 
-        // Matching child_seq cleans up its dead handle, yet preserves service replay at rev3.
+        // Matching child_seq schedules reaping of the live handle (preventing helper leak / sock
+        // race), while preserving service replay at rev3 and active/visible flags.
         player.handle_stdout_eof(gen2, 99, "qkLullaby02", (rev2, stop2));
-        assert!(lock(&player.0.state).child.is_none());
+        let reaper_eof = {
+            let mut st = lock(&player.0.state);
+            assert!(st.child.is_none());
+            st.reaping.take().expect("handle_stdout_eof must schedule reaper")
+        };
+        tokio::task::spawn_blocking(move || reaper_eof.join().unwrap())
+            .await
+            .unwrap();
+        let still_alive = unsafe { libc::kill(installed_pid as libc::pid_t, 0) } == 0;
+        assert!(
+            !still_alive,
+            "handle_stdout_eof must reap live helper pid {installed_pid}"
+        );
         let pb3 = yt.playback_state();
         assert_eq!(pb3.status, YouTubeStatus::Playing);
         assert_eq!(pb3.video_id.as_deref(), Some("qkLullaby02"));
         assert_eq!(yt.launch_revision(), rev3);
         assert!(
-            is_active(),
-            "stale stdout EOF must not clear NATIVE_YT_ACTIVE while replacement rev3 is Playing"
+            is_active() && is_visible(),
+            "stale stdout EOF must not clear NATIVE_YT_ACTIVE or NATIVE_YT_VISIBLE while rev3 is Playing"
         );
 
         player.shutdown();
@@ -3143,6 +3238,47 @@ mod tests {
             .await
             .unwrap();
         assert!(!sock.exists(), "idle reaper should remove stale video_sock");
+
+        // 4. Dropped Weak<Inner> owner -> reaper must NOT unlink video_sock without lock check.
+        fs::write(&sock, b"dropped-owner-sock").unwrap();
+        let dropped_player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::new(
+                YouTubeService::with_backend(
+                    Arc::new(FixtureYouTubeProvider::default()),
+                    YouTubeViewerBackend::NativeGStreamer,
+                    None,
+                )
+                .unwrap()
+                .with_innertube_base_url(format!("http://127.0.0.1:{closed_port}"))
+                .unwrap(),
+            ),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+        let dead_weak = Arc::downgrade(&dropped_player.0);
+        drop(dropped_player);
+        let (old_c4, old_tx4, _old_rx4) = spawn_dummy();
+        let r4 = reap_child_async(
+            None,
+            ChildProcess {
+                child: old_c4,
+                commands: old_tx4,
+                seq: 13,
+            },
+            sock.clone(),
+            Some(dead_weak),
+            true,
+        );
+        tokio::task::spawn_blocking(move || r4.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            sock.exists(),
+            "reaper with dropped Weak<Inner> owner must not unlink video_sock unlocked"
+        );
 
         player.shutdown();
         let _ = fs::remove_dir_all(&dir);

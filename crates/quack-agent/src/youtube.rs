@@ -1764,12 +1764,7 @@ impl YouTubeService {
         Ok(pb)
     }
 
-    pub async fn play_cast_video_with_revisions(
-        &self,
-        video_id: &str,
-        position_secs: u64,
-    ) -> Result<(YouTubePlaybackState, u64, u64), String> {
-        let vid = video_id.trim();
+    async fn resolve_cast_video_metadata(&self, vid: &str) -> Result<YouTubeVideo, String> {
         if !is_valid_youtube_video_id(vid) {
             return Err(format!("invalid YouTube video_id '{vid}'"));
         }
@@ -1785,7 +1780,7 @@ impl YouTubeService {
             .iter()
             .find(|v| v.video_id == vid)
             .cloned();
-        let video = if let Some(v) = cached {
+        Ok(if let Some(v) = cached {
             v
         } else if let Ok(Some(v)) = self.provider.get_video(vid).await {
             v
@@ -1797,8 +1792,44 @@ impl YouTubeService {
                 duration_secs: 0,
                 thumb_url: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
             }
-        };
+        })
+    }
+
+    pub async fn play_cast_video_with_revisions(
+        &self,
+        video_id: &str,
+        position_secs: u64,
+    ) -> Result<(YouTubePlaybackState, u64, u64), String> {
+        let vid = video_id.trim();
+        let video = self.resolve_cast_video_metadata(vid).await?;
         Ok(self.commit_video_playback_with_revisions(video, position_secs, true))
+    }
+
+    /// Resolve metadata for `video_id` and commit playback ONLY if revisions remain
+    /// `(expected_launch_revision, expected_stop_revision)` and `still_current()` returns `true`
+    /// while holding `self.playback`, preventing a superseded DIAL/Lounge cast from committing after
+    /// an intervening `stop()` or replacement.
+    pub async fn play_cast_video_if_unmodified_with_revisions(
+        &self,
+        video_id: &str,
+        position_secs: u64,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        still_current: impl FnOnce() -> bool,
+    ) -> Result<Option<(YouTubePlaybackState, u64, u64)>, String> {
+        let vid = video_id.trim();
+        let video = self.resolve_cast_video_metadata(vid).await?;
+        let mut pb = self.playback.lock().unwrap();
+        if self.launch_revision.load(Ordering::Acquire) != expected_launch_revision
+            || self.stop_revision.load(Ordering::Acquire) != expected_stop_revision
+            || !still_current()
+        {
+            return Ok(None);
+        }
+        let playback = self.commit_video_playback_locked(&mut pb, video, position_secs, true);
+        let launch_rev = self.launch_revision.load(Ordering::Acquire);
+        let stop_rev = self.stop_revision.load(Ordering::Acquire);
+        Ok(Some((playback, launch_rev, stop_rev)))
     }
 
     fn commit_video_playback(
@@ -2236,8 +2267,7 @@ impl YouTubeService {
         self.peek_next_video_locked(&pb)
     }
 
-    pub fn pop_next_video(&self) -> Option<YouTubeVideo> {
-        let mut pb = self.playback.lock().unwrap();
+    fn pop_next_video_locked(&self, pb: &mut YouTubePlaybackState) -> Option<YouTubeVideo> {
         if !pb.up_next.is_empty() {
             return Some(pb.up_next.remove(0));
         }
@@ -2248,6 +2278,11 @@ impl YouTubeService {
             .iter()
             .find(|v| Some(v.video_id.as_str()) != current && !recent.iter().any(|r| r == &v.video_id))
             .cloned()
+    }
+
+    pub fn pop_next_video(&self) -> Option<YouTubeVideo> {
+        let mut pb = self.playback.lock().unwrap();
+        self.pop_next_video_locked(&mut pb)
     }
 
     pub fn has_previous_video(&self) -> bool {
@@ -2591,12 +2626,13 @@ impl YouTubeService {
         position_secs: Option<i64>,
     ) -> Result<(YouTubePlaybackState, u64, u64), String> {
         let normalized = action.trim().to_ascii_lowercase();
+        let mut pb = self.playback.lock().unwrap();
         match normalized.as_str() {
             "next" => {
                 let next_video = self
-                    .pop_next_video()
+                    .pop_next_video_locked(&mut pb)
                     .ok_or_else(|| "no next YouTube video available".to_string())?;
-                return Ok(self.commit_video_playback_with_revisions(next_video, 0, true));
+                let _ = self.commit_video_playback_locked(&mut pb, next_video, 0, true);
             }
             "previous" => {
                 let prev_video = {
@@ -2604,26 +2640,18 @@ impl YouTubeService {
                     hist.pop()
                 }
                 .ok_or_else(|| "no previous YouTube video in history".to_string())?;
+                if let Some(current) = playback_state_to_video(&pb)
+                    && current.video_id != prev_video.video_id
                 {
-                    let mut pb = self.playback.lock().unwrap();
-                    if let Some(current) = playback_state_to_video(&pb)
-                        && current.video_id != prev_video.video_id
-                    {
-                        self.recent_ids
-                            .lock()
-                            .unwrap()
-                            .retain(|id| id != &current.video_id);
-                        pb.up_next.retain(|v| v.video_id != current.video_id);
-                        pb.up_next.insert(0, current);
-                    }
+                    self.recent_ids
+                        .lock()
+                        .unwrap()
+                        .retain(|id| id != &current.video_id);
+                    pb.up_next.retain(|v| v.video_id != current.video_id);
+                    pb.up_next.insert(0, current);
                 }
-                return Ok(self.commit_video_playback_with_revisions(prev_video, 0, false));
+                let _ = self.commit_video_playback_locked(&mut pb, prev_video, 0, false);
             }
-            _ => {}
-        }
-
-        let mut pb = self.playback.lock().unwrap();
-        match normalized.as_str() {
             "pause" => {
                 if pb.video_id.is_none() {
                     return Err("no active YouTube video to pause".into());
@@ -4933,5 +4961,108 @@ mod tests {
             yt.tick_eos_countdown_if_active(Some("qkPasta0003"), Some(rev_pasta), Some(stop0), 4),
             EosCountdownTick::Superseded
         );
+    }
+
+    #[tokio::test]
+    async fn cast_video_lookup_superseded_by_stop_or_stale_callback_never_commits() {
+        struct GateCastProvider {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl YouTubeCatalogProvider for GateCastProvider {
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<YouTubeVideo>, String> {
+                Ok(Vec::new())
+            }
+            async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Some(YouTubeVideo {
+                    video_id: video_id.to_string(),
+                    title: "Slow Cast".into(),
+                    channel: "Cast".into(),
+                    duration_secs: 60,
+                    thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                }))
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(GateCastProvider {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap(),
+        );
+        yt.set_viewer_ready(true);
+
+        // 1. Intervening stop() during async get_video() prevents superseded cast commit.
+        let r0 = yt.launch_revision();
+        let s0 = yt.stop_revision();
+        let yt_c = Arc::clone(&yt);
+        let task = tokio::spawn(async move {
+            yt_c.play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 5, r0, s0, || true)
+                .await
+        });
+        entered.notified().await;
+        let _ = yt.stop();
+        release.notify_one();
+        assert!(task.await.unwrap().unwrap().is_none());
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+
+        // 2. still_current() == false checked under self.playback prevents commit even with
+        // unchanged revisions, while returning Some((pb, rev, stop)) when still current.
+        let r1 = yt.launch_revision();
+        let s1 = yt.stop_revision();
+        let yt_c2 = Arc::clone(&yt);
+        let task2 = tokio::spawn(async move {
+            yt_c2
+                .play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 7, r1, s1, || false)
+                .await
+        });
+        entered.notified().await;
+        release.notify_one();
+        assert!(task2.await.unwrap().unwrap().is_none());
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+
+        let yt_c3 = Arc::clone(&yt);
+        let task3 = tokio::spawn(async move {
+            yt_c3
+                .play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 7, r1, s1, || true)
+                .await
+        });
+        entered.notified().await;
+        release.notify_one();
+        let (pb, r2, s2) = task3.await.unwrap().unwrap().expect("live cast must commit");
+        assert_eq!(pb.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert!(r2 > r1);
+        assert_eq!(s2, s1);
+
+        // 3. control_with_revisions next/previous run atomically with monotonic launch revisions.
+        yt.set_up_next(vec![YouTubeVideo {
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet".into(),
+            duration_secs: 180,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+        let (pb_next, r3, s3) = yt.control_with_revisions("next", None).unwrap();
+        assert_eq!(pb_next.video_id.as_deref(), Some("qkLullaby02"));
+        assert!(r3 > r2);
+        assert_eq!(s3, s2);
+        let (pb_prev, r4, s4) = yt.control_with_revisions("previous", None).unwrap();
+        assert_eq!(pb_prev.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert!(r4 > r3);
+        assert_eq!(s4, s3);
     }
 }
