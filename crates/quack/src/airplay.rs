@@ -185,6 +185,9 @@ pub struct NowPlaying {
     /// When the cover arrived: a sender may send it just before the new track's title.
     pub cover_at: Option<Instant>,
     pub playing: bool,
+    /// Monotonic session generation assigned by [`Music`] so stale DACP workers and delayed
+    /// stops cannot hit a replacement AirPlay sender.
+    pub session_gen: u64,
     audio_started: bool,
     audio_latency_ms: u64,
     timeline: Option<TrackTimeline>,
@@ -251,10 +254,10 @@ pub enum MusicEvent {
     Now(NowPlaying),
     /// The session ended: nothing to show any more.
     Gone,
-    /// The sender did not take a remote command (no DACP, session gone).
-    RemoteFailed(Remote),
-    /// Screen mirroring: the sender's name, the frames' socket (None = over).
-    Mirror(Option<(String, PathBuf)>),
+    /// The sender did not take a remote command (no DACP, session gone), tagged with `session_gen`.
+    RemoteFailed(Remote, u64),
+    /// Screen mirroring: the sender's name, the frames' socket (`None` = over), and `session_gen`.
+    Mirror(Option<(String, PathBuf)>, u64),
     /// The mirrored picture's aspect ratio (the frames may be padded to whole macroblocks).
     MirrorAspect(f32),
     MirrorTransport(Option<VideoTransport>),
@@ -413,6 +416,8 @@ struct State {
     /// When the stream opened, until its queue was logged (latency check).
     opened: Option<Instant>,
     now: NowPlaying,
+    /// Monotonic generation incremented on every new audio/mirror session or sender change.
+    session_gen: u64,
     /// A sender is connected (from its first sign of life to the end of the session).
     session: bool,
     /// The sender mirrors its screen.
@@ -439,6 +444,11 @@ struct Inner {
     /// The control center's switch: off, no daemon runs (the device leaves the AirPlay menu).
     enabled: AtomicBool,
     events: Arc<dyn Fn(MusicEvent) + Send + Sync>,
+    #[cfg(test)]
+    before_dacp_send_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    dacp_test_sender:
+        Mutex<Option<Arc<dyn Fn(SocketAddr, &str, &str) -> Result<u16, String> + Send + Sync>>>,
 }
 
 /// Handle kept by the core: duck, Stop, shutdown. Cheap to clone.
@@ -473,6 +483,7 @@ impl Music {
                 dropped: 0,
                 opened: None,
                 now: NowPlaying::default(),
+                session_gen: 0,
                 session: false,
                 mirroring: false,
                 video_transport: None,
@@ -487,6 +498,10 @@ impl Music {
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             events: Arc::new(events),
+            #[cfg(test)]
+            before_dacp_send_hook: Mutex::new(None),
+            #[cfg(test)]
+            dacp_test_sender: Mutex::new(None),
         }));
         {
             let m = m.clone();
@@ -533,6 +548,7 @@ impl Music {
                 dropped: 0,
                 opened: None,
                 now: NowPlaying::default(),
+                session_gen: 0,
                 session: false,
                 mirroring: false,
                 video_transport: None,
@@ -547,6 +563,10 @@ impl Music {
             quick: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             events: Arc::new(events),
+            #[cfg(test)]
+            before_dacp_send_hook: Mutex::new(None),
+            #[cfg(test)]
+            dacp_test_sender: Mutex::new(None),
         }));
         Ok((m, transport_key))
     }
@@ -600,41 +620,129 @@ impl Music {
         lock(&self.0.state).muted
     }
 
+    fn advance_session_gen_locked(st: &mut State) -> u64 {
+        st.session_gen = st.session_gen.wrapping_add(1).max(1);
+        st.now.session_gen = st.session_gen;
+        st.session_gen
+    }
+
+    pub fn session_gen(&self) -> u64 {
+        lock(&self.0.state).session_gen
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_dacp_send_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.0.before_dacp_send_hook) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dacp_test_sender(
+        &self,
+        sender: Arc<dyn Fn(SocketAddr, &str, &str) -> Result<u16, String> + Send + Sync>,
+    ) {
+        *lock(&self.0.dacp_test_sender) = Some(sender);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_session_dacp(
+        &self,
+        source: &str,
+        title: &str,
+        playing: bool,
+        dacp_id: &str,
+        active_remote: &str,
+        addr: SocketAddr,
+    ) -> u64 {
+        let mut st = lock(&self.0.state);
+        st.session = true;
+        let gen_id = Self::advance_session_gen_locked(&mut st);
+        st.now.source = source.to_string();
+        st.now.title = title.to_string();
+        st.now.audio_started = true;
+        st.now.set_playing(playing);
+        st.now.session_gen = gen_id;
+        st.dacp = Some(Dacp {
+            id: dacp_id.to_string(),
+            active_remote: active_remote.to_string(),
+            addr: Some(addr),
+        });
+        (self.0.events)(MusicEvent::Now(st.now.clone()));
+        gen_id
+    }
+
     /// Asks the sender to pause/play, change track or step its volume (in the background:
     /// resolving and asking take a moment). A refusal comes back as `RemoteFailed`.
     pub fn remote(&self, cmd: Remote) {
+        self.remote_for_gen(0, cmd);
+    }
+
+    /// Versioned `remote` fenced to `expected_gen` (`0` = current active session).
+    pub fn remote_for_gen(&self, expected_gen: u64, cmd: Remote) {
         // Pause/play shows at once: the sound follows about 2 s later (each packet at its
         // time), the sender's own answer is the end of the stream or new audio.
-        let flipped = match cmd {
-            Remote::PlayPause => self.flip_playing(),
-            Remote::Pause => self.set_playing(false),
-            Remote::Play => self.set_playing(true),
-            _ => false,
+        let (target_gen, flipped, prior_playing) = {
+            let mut st = lock(&self.0.state);
+            if !st.session || (expected_gen != 0 && st.session_gen != expected_gen) {
+                return;
+            }
+            let target_gen = st.session_gen;
+            let prior_playing = st.now.playing;
+            let flipped = match cmd {
+                Remote::PlayPause => {
+                    let playing = !st.now.playing;
+                    st.now.set_playing(playing);
+                    (self.0.events)(MusicEvent::Now(st.now.clone()));
+                    true
+                }
+                Remote::Pause => {
+                    if st.now.playing {
+                        st.now.set_playing(false);
+                        (self.0.events)(MusicEvent::Now(st.now.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Remote::Play => {
+                    if !st.now.playing {
+                        st.now.set_playing(true);
+                        (self.0.events)(MusicEvent::Now(st.now.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            (target_gen, flipped, prior_playing)
         };
         let m = self.clone();
         let _ = std::thread::Builder::new()
             .name("airplay-remote".into())
             .spawn(move || {
-                let res = m.send_remote(cmd);
+                let res = m.send_remote_for_gen(target_gen, cmd);
                 match &res {
-                    Ok(()) => log::info!(event = "airplay_remote", cmd = cmd.command(); "AirPlay: {} sent to the sender", cmd.command()),
+                    Ok(true) => log::info!(event = "airplay_remote", cmd = cmd.command(); "AirPlay: {} sent to the sender", cmd.command()),
+                    Ok(false) => log::info!(event = "airplay_remote", cmd = cmd.command(); "AirPlay: {} dropped for stale session", cmd.command()),
                     Err(e) => log::warn!(event = "airplay_remote", cmd = cmd.command(); "AirPlay: {} refused: {e}", cmd.command()),
                 }
                 if res.is_err() {
-                    if flipped {
-                        m.flip_playing();
+                    let mut still_current = false;
+                    {
+                        let mut st = lock(&m.0.state);
+                        if st.session && st.session_gen == target_gen {
+                            still_current = true;
+                            if flipped {
+                                st.now.set_playing(prior_playing);
+                                (m.0.events)(MusicEvent::Now(st.now.clone()));
+                            }
+                        }
                     }
-                    (m.0.events)(MusicEvent::RemoteFailed(cmd));
+                    if still_current {
+                        (m.0.events)(MusicEvent::RemoteFailed(cmd, target_gen));
+                    }
                 }
             });
-    }
-
-    /// Playing or paused on the screen now (only during a session); true if it changed.
-    fn set_playing(&self, on: bool) -> bool {
-        if lock(&self.0.state).now.playing == on {
-            return false;
-        }
-        self.flip_playing()
     }
 
     /// A sender is connected (music or a mirrored screen).
@@ -644,18 +752,6 @@ impl Music {
 
     pub fn is_mirroring(&self) -> bool {
         lock(&self.0.state).mirroring
-    }
-
-    /// Playing ⇄ paused on the screen now (only during a session); true if it changed.
-    fn flip_playing(&self) -> bool {
-        let mut st = lock(&self.0.state);
-        if !st.session {
-            return false;
-        }
-        let playing = !st.now.playing;
-        st.now.set_playing(playing);
-        (self.0.events)(MusicEvent::Now(st.now.clone()));
-        true
     }
 
     /// The control center's pause/play: a local mute (the sender keeps playing), or back.
@@ -730,10 +826,45 @@ impl Music {
     /// drop over UxPlay's control pipe so Avahi mDNS stays registered and GStreamer stays warm;
     /// falls back to restarting UxPlay only if the pipe is unavailable or fails to acknowledge.
     pub fn drop_session(&self) {
+        let _ = self.drop_session_for_gen(0);
+    }
+
+    /// Versioned `drop_session` fenced to `expected_gen` (`0` = unconditional).
+    /// Returns `true` if the target session was dropped (or was already inactive), or `false` if a
+    /// newer session generation is active.
+    pub fn drop_session_for_gen(&self, expected_gen: u64) -> bool {
+        {
+            let mut st = lock(&self.0.state);
+            if expected_gen != 0 {
+                if (st.session || st.mirroring) && st.session_gen != expected_gen {
+                    return false;
+                }
+                if !st.session && !st.mirroring {
+                    return true;
+                }
+            }
+            st.session_gen = st.session_gen.wrapping_add(1).max(1);
+            if st.mirroring {
+                st.mirroring = false;
+                st.pending_video_seek = None;
+                if st.video_transport.take().is_some() {
+                    (self.0.events)(MusicEvent::MirrorTransport(None));
+                }
+                log::info!(event = "airplay_mirror", on = false; "AirPlay: screen mirroring off");
+                (self.0.events)(MusicEvent::Mirror(None, 0));
+            }
+            if let Some(s) = st.stream.take() {
+                s.abort();
+                st.now.audio_latency_ms = 0;
+                log::info!(event = "airplay_audio", state = "flush"; "AirPlay: flushed (pause or jump)");
+            }
+            st.dacp = None;
+            if std::mem::take(&mut st.session) {
+                st.now = NowPlaying::default();
+                (self.0.events)(MusicEvent::Gone);
+            }
+        }
         log::info!(event = "airplay_session", state = "dropped"; "AirPlay: session closed from the device");
-        self.set_mirroring(false);
-        self.flush_stream();
-        self.end_session();
         let key = lock(&self.0.transport_key).clone();
         let sent = key.and_then(|key| {
             let ack_before = self.0.drop_ack.load(Ordering::Acquire);
@@ -764,6 +895,7 @@ impl Music {
             self.0.quick.store(true, Ordering::Relaxed);
             self.kill_child();
         }
+        true
     }
 
     fn kill_child(&self) {
@@ -774,34 +906,76 @@ impl Music {
 
     // ---- remote ------------------------------------------------------------------------
 
-    fn send_remote(&self, cmd: Remote) -> Result<(), String> {
-        let dacp = lock(&self.0.state)
-            .dacp
-            .clone()
-            .ok_or("no remote from this sender")?;
+    fn send_remote_for_gen(&self, target_gen: u64, cmd: Remote) -> Result<bool, String> {
+        let dacp = {
+            let st = lock(&self.0.state);
+            if !st.session || st.session_gen != target_gen {
+                return Ok(false);
+            }
+            st.dacp.clone().ok_or("no remote from this sender")?
+        };
         let addr = match dacp.addr {
             Some(a) => a,
             None => {
                 let a = resolve_dacp(&dacp.id)?;
-                if let Some(d) = lock(&self.0.state)
+                let mut st = lock(&self.0.state);
+                if !st.session || st.session_gen != target_gen {
+                    return Ok(false);
+                }
+                if let Some(d) = st
                     .dacp
                     .as_mut()
-                    .filter(|d| d.id == dacp.id)
+                    .filter(|d| d.id == dacp.id && d.active_remote == dacp.active_remote)
                 {
                     d.addr = Some(a);
                 }
                 a
             }
         };
+        #[cfg(test)]
+        {
+            let hook = lock(&self.0.before_dacp_send_hook).take();
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+        {
+            let st = lock(&self.0.state);
+            if !st.session
+                || st.session_gen != target_gen
+                || !st
+                    .dacp
+                    .as_ref()
+                    .is_some_and(|d| d.id == dacp.id && d.active_remote == dacp.active_remote)
+            {
+                return Ok(false);
+            }
+        }
+        #[cfg(test)]
+        let test_sender = lock(&self.0.dacp_test_sender).clone();
+        #[cfg(test)]
+        let status = if let Some(sender) = test_sender {
+            let validated = validate_dacp_addr(addr)?;
+            sender(validated, cmd.command(), &dacp.active_remote)
+        } else {
+            dacp_get(addr, cmd.command(), &dacp.active_remote)
+        };
+        #[cfg(not(test))]
         let status = dacp_get(addr, cmd.command(), &dacp.active_remote);
         if status.is_err() {
             // The sender may have moved to another port: resolve again next time.
-            if let Some(d) = lock(&self.0.state).dacp.as_mut() {
+            let mut st = lock(&self.0.state);
+            if st.session_gen == target_gen
+                && let Some(d) = st
+                    .dacp
+                    .as_mut()
+                    .filter(|d| d.id == dacp.id && d.active_remote == dacp.active_remote)
+            {
                 d.addr = None;
             }
         }
         match status? {
-            200..=299 => Ok(()),
+            200..=299 => Ok(true),
             s => Err(format!("HTTP {s}")),
         }
     }
@@ -982,7 +1156,11 @@ impl Music {
             st.now.audio_latency_ms = s.queued().as_millis() as u64;
             st.stream = Some(s);
             st.opened = Some(now);
-            st.session = true;
+            if !st.session {
+                st.session = true;
+                Self::advance_session_gen_locked(&mut st);
+            }
+            st.now.session_gen = st.session_gen;
             st.now.audio_started = true;
             st.now.set_playing(true);
             (self.0.events)(MusicEvent::Now(st.now.clone()));
@@ -1055,21 +1233,25 @@ impl Music {
             return;
         }
         st.mirroring = on;
-        if !on {
+        let mirror_gen = if on {
+            Self::advance_session_gen_locked(&mut st)
+        } else {
             st.pending_video_seek = None;
-        }
+            0
+        };
         if !on && st.video_transport.take().is_some() {
             (self.0.events)(MusicEvent::MirrorTransport(None));
         }
         log::info!(event = "airplay_mirror", on = on; "AirPlay: screen mirroring {}", if on { "on" } else { "off" });
         let ev = on.then(|| (st.now.source.clone(), video_socket(&self.0.dir)));
-        (self.0.events)(MusicEvent::Mirror(ev));
+        (self.0.events)(MusicEvent::Mirror(ev, mirror_gen));
     }
 
     fn end_session(&self) {
         let mut st = lock(&self.0.state);
         st.dacp = None;
         if std::mem::take(&mut st.session) {
+            st.session_gen = st.session_gen.wrapping_add(1).max(1);
             st.now = NowPlaying::default();
             (self.0.events)(MusicEvent::Gone);
         }
@@ -1148,22 +1330,37 @@ impl Music {
             Event::Dacp { id, active_remote } => {
                 log::info!(event = "airplay_dacp"; "AirPlay: the sender has a remote");
                 let resolve_id = id.clone();
-                lock(&self.0.state).dacp = Some(Dacp {
-                    id,
-                    active_remote,
-                    addr: None,
-                });
+                let dacp_gen = {
+                    let mut st = lock(&self.0.state);
+                    let changed_sender = st
+                        .dacp
+                        .as_ref()
+                        .is_some_and(|d| d.id != id || d.active_remote != active_remote);
+                    if !st.session || changed_sender {
+                        st.session = true;
+                        Self::advance_session_gen_locked(&mut st);
+                    }
+                    st.dacp = Some(Dacp {
+                        id,
+                        active_remote,
+                        addr: None,
+                    });
+                    if changed_sender && st.now.is_audio_session() {
+                        (self.0.events)(MusicEvent::Now(st.now.clone()));
+                    }
+                    st.session_gen
+                };
                 let m = self.clone();
                 let _ = std::thread::Builder::new()
                     .name("airplay-dacp-resolve".into())
                     .spawn(move || {
-                        if let Ok(addr) = resolve_dacp(&resolve_id)
-                            && let Some(d) = lock(&m.0.state)
-                                .dacp
-                                .as_mut()
-                                .filter(|d| d.id == resolve_id)
-                        {
-                            d.addr = Some(addr);
+                        if let Ok(addr) = resolve_dacp(&resolve_id) {
+                            let mut st = lock(&m.0.state);
+                            if st.session_gen == dacp_gen
+                                && let Some(d) = st.dacp.as_mut().filter(|d| d.id == resolve_id)
+                            {
+                                d.addr = Some(addr);
+                            }
                         }
                     });
             }
@@ -1192,6 +1389,8 @@ impl Music {
             Event::Flush | Event::Stop => self.flush_stream(),
             ev => {
                 let mut st = lock(&self.0.state);
+                let was_session = st.session;
+                let prev_source = st.now.source.clone();
                 st.session = true;
                 if matches!(ev, Event::Progress { .. }) {
                     st.now.audio_latency_ms = st
@@ -1199,7 +1398,20 @@ impl Music {
                         .as_ref()
                         .map_or(0, |s| s.queued().as_millis() as u64);
                 }
-                if let Some(out) = apply(&mut st.now, &ev) {
+                let mut out = apply(&mut st.now, &ev);
+                if !was_session || (!prev_source.is_empty() && st.now.source != prev_source) {
+                    Self::advance_session_gen_locked(&mut st);
+                    if let Some(MusicEvent::Now(ref mut n)) = out {
+                        n.session_gen = st.session_gen;
+                    } else if st.now.is_audio_session() {
+                        out = Some(MusicEvent::Now(st.now.clone()));
+                    }
+                }
+                st.now.session_gen = st.session_gen;
+                if let Some(mut out) = out {
+                    if let MusicEvent::Now(ref mut n) = out {
+                        n.session_gen = st.session_gen;
+                    }
                     (self.0.events)(out);
                 }
             }

@@ -8199,10 +8199,13 @@ mod wave2_bridge_tests {
         driver.project_music(&prepared.screen);
 
         // Mirror versioning: Mirror A -> YouTube queues MirrorStopIfSeq(m_seq1) -> Mirror B replaces A.
-        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
-            "iPad D1".into(),
-            std::path::PathBuf::from("/tmp/mirror.sock"),
-        )))));
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some((
+                "iPad D1".into(),
+                std::path::PathBuf::from("/tmp/mirror.sock"),
+            )),
+            1,
+        )));
         let m_seq_d1 = controller.airplay_mirror_seq();
         assert!(m_seq_d1 > 0);
         Screen::set_mirror(&prepared.screen, true, "iPad D1", 1280, 720);
@@ -8228,10 +8231,13 @@ mod wave2_bridge_tests {
             "bridge must emit MirrorStopIfSeq({m_seq_d1})"
         );
 
-        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
-            "iPad D2".into(),
-            std::path::PathBuf::from("/tmp/mirror.sock"),
-        )))));
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some((
+                "iPad D2".into(),
+                std::path::PathBuf::from("/tmp/mirror.sock"),
+            )),
+            2,
+        )));
         let m_seq_d2 = controller.airplay_mirror_seq();
         assert!(m_seq_d2 > m_seq_d1);
         for ev in mirror_events {
@@ -8246,13 +8252,13 @@ mod wave2_bridge_tests {
             core.airplay_mirror_session.as_ref().map(|(s, _)| s.as_str()),
             Some("iPad D2")
         );
-        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(None)));
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(None, 0)));
         Screen::set_mirror(&prepared.screen, false, "", 0, 0);
         driver.project_music(&prepared.screen);
 
         // Part C (Finding #2): Music sampled BEFORE AirPlay, `!local_music_active` gates AirPlay UI
-        // entry, and skipped/missed AirPlay teardown on Tick 1 retries on Tick 2 while local music
-        // stays current without ever closing Ambient or switching the page to `"airplay"`.
+        // entry, and skipped/missed AirPlay teardown on Tick 1 retries on Tick 2 while starting with
+        // `last_airplay_audio_active == false` without ever closing Ambient or switching to `"airplay"`.
         let _ = controller.stop_youtube_receiver();
         driver.project_youtube(&prepared.screen);
         let mut ap_retry = crate::airplay::NowPlaying::default();
@@ -8261,13 +8267,13 @@ mod wave2_bridge_tests {
         ap_retry.set_playing(true);
         core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap_retry.clone())));
         let seq_retry_base = controller.airplay_session_seq.load(Ordering::Acquire);
-        driver.project_music(&prepared.screen);
-        assert_eq!(prepared.screen.get_page(), "airplay");
+        Screen::set_page(&prepared.screen, "music");
         let _ = core_rx.try_iter().count();
 
         // Start local Spotify while hooking Tick 1 `before_music_reconcile_stop_hook` to inject
         // a higher `airplay_session_seq` WITHOUT calling `stop_local_music`, forcing Tick 1's
-        // `cur_seq == sampled_airplay_seq` check to skip clearing AirPlay cleanly.
+        // `cur_seq == sampled_airplay_seq` check to skip clearing AirPlay cleanly while
+        // `last_airplay_audio_active` starts `false`.
         controller.runtime.ctx.music.ingest_receiver_state(
             "spotify",
             MusicProviderKind::Spotify,
@@ -8292,18 +8298,30 @@ mod wave2_bridge_tests {
                 .airplay_session_seq
                 .store(seq_skew, Ordering::Release);
         }));
+        assert!(
+            !driver.last_airplay_audio_active,
+            "Part C Tick 1 must enter with last_airplay_audio_active == false"
+        );
         driver.project_music(&prepared.screen);
         assert!(
             controller.airplay_music.lock().unwrap().is_some(),
             "Tick 1 should observe skipped clear due to injected seq skew"
         );
-        Screen::set_page(&prepared.screen, "music");
+        assert_eq!(
+            prepared.screen.get_page(),
+            "music",
+            "Tick 1 must NOT switch to airplay while local music is active"
+        );
         let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
         let _ = core_rx.try_iter().count();
 
-        // Tick 2 (`local_just_started == false`, `local_music_active == true`) MUST retry AirPlay
-        // teardown, emit `AirPlayStopIfSeq(seq_skew)`, keep `screen.get_page() == "music"`, and
-        // keep Ambient intact (AirPlay UI entry never fires while local music is active).
+        // Tick 2 (`local_just_started == false`, `local_music_active == true`,
+        // `last_airplay_audio_active == false`) MUST retry AirPlay teardown, emit
+        // `AirPlayStopIfSeq(seq_skew)`, keep `screen.get_page() == "music"`, and keep Ambient intact.
+        assert!(
+            !driver.last_airplay_audio_active,
+            "Part C Tick 2 must enter with last_airplay_audio_active == false"
+        );
         driver.project_music(&prepared.screen);
         assert!(
             controller.airplay_music.lock().unwrap().is_none(),
@@ -8953,5 +8971,586 @@ mod wave2_bridge_tests {
         drop(driver);
         drop(controller);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_native_music_replacement_preserves_prior_track_metadata_and_pcm_via_production_hooks() {
+        use crate::music::NativeAudioPlayer;
+        use quack_agent::music::{
+            AccountLinkChallenge, AccountLinkPoll, DiscoveryAdvertisement, MusicAccount,
+            MusicAccountStore, MusicCapabilities, MusicError, MusicProvider, MusicProviderKind,
+            MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use quack_agent::youtube::YouTubeService;
+        use std::io::{BufRead, Write};
+
+        let mut wav_tone = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_tone), spec).unwrap();
+            for i in 0..240_000 {
+                let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 8_000.0)
+                    as i16;
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let mut wav_empty = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_empty), spec).unwrap();
+            w.finalize().unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let srv_done = Arc::new(AtomicBool::new(false));
+        let srv_done_t = Arc::clone(&srv_done);
+        let (hung_release_tx, hung_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let srv = std::thread::spawn(move || {
+            while !srv_done_t.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                if srv_done_t.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                if req_line.contains("/track1.wav") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_tone.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&wav_tone);
+                } else if req_line.contains("/empty.wav") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_empty.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&wav_empty);
+                } else if req_line.contains("/hung.wav") {
+                    let _ = hung_release_rx.recv_timeout(Duration::from_secs(2));
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        struct LoopbackWavProvider {
+            http_addr: std::net::SocketAddr,
+        }
+
+        #[async_trait::async_trait]
+        impl MusicProvider for LoopbackWavProvider {
+            fn id(&self) -> &str {
+                "mock_native"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::Spotify
+            }
+            fn display_name(&self) -> &str {
+                "Spotify"
+            }
+            fn priority(&self) -> u8 {
+                1
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: format!("id-{query}"),
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    title: format!("Title {query}"),
+                    artist: "Quack".into(),
+                    album: None,
+                    duration_ms: Some(120_000),
+                    cover_url: None,
+                    play_uri: format!("mock://{query}"),
+                }])
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                let path = if track.track_id.contains("track1") {
+                    "/track1.wav"
+                } else if track.track_id.contains("empty") {
+                    "/empty.wav"
+                } else if track.track_id.contains("hung") {
+                    "/hung.wav"
+                } else {
+                    "/missing.wav"
+                };
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some(format!("http://{}{}", self.http_addr, path)),
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        let accounts = Arc::new(MusicAccountStore::open(&rt_dir).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(LoopbackWavProvider { http_addr })],
+            accounts,
+            Some("mock_native".into()),
+            None,
+        ));
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(youtube);
+        runtime_cfg.music_service = Some(Arc::clone(&music));
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+
+        let player = audio::Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+        let native = Arc::new(NativeAudioPlayer::with_startup_timeout(
+            player.clone(),
+            true,
+            Duration::from_millis(120),
+        ));
+        // Wire BOTH production hooks identically to production boot (`quack_bridge/mod.rs`).
+        music.attach_local_control_hook(native.control_hook());
+        let native_play = Arc::clone(&native);
+        music.attach_local_play_hook(Arc::new(move |url| native_play.play_url(url)));
+
+        // Start valid Track 1 through `music.play`.
+        let ok_res = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({ "query": "track1" }),
+        );
+        assert!(ok_res.ok, "{:?}", ok_res.output);
+        assert!(native.is_active());
+        assert_eq!(music.now_playing().title, "Title track1");
+        assert!(music.now_playing().playing);
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "Track 1 must emit nonzero PCM"
+        );
+
+        // Failing Track 2 replacements (404, 0-sample WAV, timeout) via `music.play` must
+        // preserve Track 1 metadata, active native slot, and live PCM output.
+        for bad_query in ["missing", "empty", "hung"] {
+            let bad_res = controller.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": bad_query }),
+            );
+            assert!(!bad_res.ok, "{bad_query} must fail music.play");
+            assert!(
+                native.is_active(),
+                "{bad_query}: prior native Track 1 must remain active"
+            );
+            let np = music.now_playing();
+            assert!(np.playing && !np.paused, "{bad_query}: metadata playing lost");
+            assert_eq!(np.title, "Title track1");
+            player.clear_tap();
+            let _ = player.render_frames(960, 1);
+            assert!(
+                player.tap_snapshot().nonzero_frames > 0,
+                "{bad_query}: Track 1 PCM must continue uninterrupted"
+            );
+        }
+        let _ = hung_release_tx.send(());
+
+        // Subsequent Pause, Play, and Stop controls still govern preserved Track 1.
+        let np_pause = controller
+            .tokio_rt
+            .block_on(music.control(MusicTransportAction::Pause, None))
+            .unwrap();
+        assert!(np_pause.paused && !np_pause.playing);
+        let _ = player.render_frames(960, 1);
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "Pause after failed replacement must mute preserved Track 1 PCM"
+        );
+
+        let np_play = controller
+            .tokio_rt
+            .block_on(music.control(MusicTransportAction::Play, None))
+            .unwrap();
+        assert!(np_play.playing && !np_play.paused);
+        let _ = player.render_frames(960, 1);
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "Play after Pause must resume preserved Track 1 PCM"
+        );
+
+        let np_stop = controller
+            .tokio_rt
+            .block_on(music.control(MusicTransportAction::Stop, None))
+            .unwrap();
+        assert!(!np_stop.playing && !np_stop.paused);
+        assert!(!native.is_active());
+
+        srv_done.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(http_addr);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn airplay_preempted_by_sounds_before_first_ui_tick_never_closes_sound_or_switches_page() {
+        use crate::alarms::Alarms;
+        use crate::core::{Core, CoreConfig, Deps, UiEvent};
+        use crate::timers::Timers;
+        use crate::ui::Screen;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::state::{SoundPackEntry, SoundTake};
+        use quack_agent::youtube::YouTubeService;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(youtube);
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+        controller.runtime.ctx.sounds.register_pack(SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), player.clone(), core_tx.clone());
+        driver.sync_now(&prepared.screen);
+        Screen::set_page(&prepared.screen, "home");
+
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player,
+                ui: ui_tx,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&controller),
+            core_tx,
+        );
+
+        // AirPlay arrives before `project_music` ever sees it (`last_airplay_audio_active == false`).
+        let mut ap = crate::airplay::NowPlaying::default();
+        ap.source = "iPhone Early".into();
+        ap.title = "AirPlay Early".into();
+        ap.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap)));
+        let seq = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(seq > 0);
+        assert!(!driver.last_airplay_audio_active);
+        let _ = core_rx.try_iter().count();
+
+        // `sounds.play` + `ambient.start` preempt AirPlay BEFORE the first UI tick runs.
+        assert!(
+            controller
+                .invoke_sync(
+                    CallerPrincipal::FamilyVoice,
+                    "sounds.play",
+                    json!({ "subject": "bell" }),
+                )
+                .ok
+        );
+        let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+
+        driver.project_music(&prepared.screen);
+        assert!(
+            controller
+                .runtime
+                .ctx
+                .sounds
+                .active()
+                .is_some_and(|s| s.playing),
+            "AirPlay preemption before first UI tick must not close newer sounds.play"
+        );
+        assert!(
+            controller.runtime.ctx.ambient.state().active,
+            "AirPlay preemption before first UI tick must not stop newer ambient"
+        );
+        assert_ne!(
+            prepared.screen.get_page(),
+            "airplay",
+            "stale AirPlay UI entry must not switch screen to airplay over active Sound Pack"
+        );
+        assert!(controller.airplay_music.lock().unwrap().is_none());
+        let events: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(s)) if *s == seq)),
+            "sounds.play preemption must emit AirPlayStopIfSeq({seq})"
+        );
+    }
+
+    #[test]
+    fn lagging_screen_after_core_mirror_stop_emits_zero_bare_mirror_stop() {
+        use crate::alarms::Alarms;
+        use crate::core::{Core, CoreConfig, Deps, UiEvent};
+        use crate::timers::Timers;
+        use crate::ui::Screen;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::music::{ClockConfidence, MusicProviderKind};
+        use quack_agent::youtube::YouTubeService;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), player.clone(), core_tx.clone());
+        driver.sync_now(&prepared.screen);
+
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player,
+                ui: ui_tx,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&controller),
+            core_tx,
+        );
+
+        // Start Mirror A via Core, sync Screen to mirror active, then clear Mirror A via Core
+        // WITHOUT updating the lagging Screen (`prepared.screen.get_mirror_active()` stays `true`).
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some((
+                "iPad Lag".into(),
+                std::path::PathBuf::from("/tmp/mirror.sock"),
+            )),
+            1,
+        )));
+        assert!(controller.airplay_mirror_seq() > 0);
+        assert!(controller.airplay_mirror_managed_by_core());
+        Screen::set_mirror(&prepared.screen, true, "iPad Lag", 1280, 720);
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(None, 0)));
+        assert_eq!(controller.airplay_mirror_seq(), 0);
+        assert!(controller.airplay_mirror_managed_by_core());
+        assert!(prepared.screen.get_mirror_active());
+        let _ = core_rx.try_iter().count();
+
+        // While Screen lags behind Core's Mirror(None), exercise YouTube launch, media.stop,
+        // and local Spotify transition across driver projections.
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .invoke_sync(CallerPrincipal::FamilyVoice, "media.stop", json!({}))
+                .ok
+        );
+        driver.project_music(&prepared.screen);
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Spotify After Mirror",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(120_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        driver.project_music(&prepared.screen);
+
+        let emitted: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            !emitted
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::MirrorStop))),
+            "lagging Screen after Core Mirror(None) must emit ZERO bare MirrorStop events (emitted={})",
+            emitted.len()
+        );
+
+        // Start replacement Mirror B and replay emitted events into Core: Mirror B survives.
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some((
+                "iPad B".into(),
+                std::path::PathBuf::from("/tmp/mirror.sock"),
+            )),
+            2,
+        )));
+        for ev in emitted {
+            core.handle(ev);
+        }
+        assert_eq!(
+            core.airplay_mirror_session.as_ref().map(|(s, _)| s.as_str()),
+            Some("iPad B")
+        );
+        assert!(controller.airplay_mirror_seq() > 0);
     }
 }

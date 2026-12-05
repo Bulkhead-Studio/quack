@@ -13254,5 +13254,56 @@ mod tests {
         let np_after_rx = rt.ctx.music.now_playing();
         assert!(np_after_rx.playing);
         assert_eq!(np_after_rx.title, "Receiver Takeover");
+
+        // 5. External AirPlay takeover mid-WPE-lookup clears provisional `state.playing`,
+        // exposes the AirPlay session immediately while lookup is suspended, and keeps AirPlay
+        // active after WPE finishes as superseded.
+        let (tx_ap, rx_ap) = tokio::sync::oneshot::channel();
+        *catalog.started.lock().unwrap() = Some(tx_ap);
+        let rt_ap = Arc::clone(&rt);
+        let ap_task = tokio::spawn(async move {
+            rt_ap
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "music.play",
+                    json!({ "query": "sup_airplay" }),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx_ap)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt.ctx.music.update_external_session_for_seq(
+            42,
+            true,
+            || {
+                Some(Some(ExternalPlaybackSummary {
+                    provider_id: "apple_music".into(),
+                    provider_kind: MusicProviderKind::AppleMusic,
+                    source_label: "AirPlay · Phone".into(),
+                    title: "AirPlay Takeover".into(),
+                    artist: "Artist".into(),
+                    album: None,
+                    playing: true,
+                    paused: false,
+                    position_ms: 0,
+                    duration_ms: Some(180_000),
+                }))
+            },
+        ));
+        assert!(rt.ctx.music.is_external_session_active_for_seq(42));
+        assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+        let np_during_wpe = rt.ctx.music.now_playing();
+        assert!(np_during_wpe.playing);
+        assert_eq!(np_during_wpe.title, "AirPlay Takeover");
+
+        catalog.release.add_permits(1);
+        let ap_res = ap_task.await.unwrap();
+        assert!(ap_res.ok, "{:?}", ap_res.output);
+        assert_eq!(ap_res.output["superseded"], true);
+        let np_after_ap = rt.ctx.music.now_playing();
+        assert!(np_after_ap.playing);
+        assert_eq!(np_after_ap.title, "AirPlay Takeover");
     }
 }

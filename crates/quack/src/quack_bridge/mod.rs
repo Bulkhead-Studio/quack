@@ -243,6 +243,7 @@ pub struct QuackApplianceController {
     airplay_session_seq: Arc<AtomicU64>,
     airplay_cleared_seq: Arc<AtomicU64>,
     airplay_mirror_seq: Arc<AtomicU64>,
+    airplay_mirror_seen_seq: Arc<AtomicU64>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
     voice_in_conversation: AtomicBool,
@@ -674,6 +675,7 @@ impl QuackApplianceController {
             airplay_session_seq: Arc::new(AtomicU64::new(0)),
             airplay_cleared_seq: Arc::new(AtomicU64::new(0)),
             airplay_mirror_seq: Arc::new(AtomicU64::new(0)),
+            airplay_mirror_seen_seq: Arc::new(AtomicU64::new(0)),
             music_native_player: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
@@ -1629,12 +1631,17 @@ impl QuackApplianceController {
         self.airplay_mirror_seq.load(Ordering::Acquire)
     }
 
+    pub(crate) fn airplay_mirror_managed_by_core(&self) -> bool {
+        self.airplay_mirror_seen_seq.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn set_airplay_mirror_seq(&self, seq: u64) {
         if seq == 0 {
             self.airplay_mirror_seq.store(0, Ordering::Release);
             self.mark_ui_dirty();
             return;
         }
+        self.airplay_mirror_seen_seq.fetch_max(seq, Ordering::AcqRel);
         if seq > self.airplay_mirror_seq.load(Ordering::Acquire) {
             self.stop_local_music();
             self.runtime.ctx.sounds.close();

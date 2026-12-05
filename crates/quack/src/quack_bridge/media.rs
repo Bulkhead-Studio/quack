@@ -319,6 +319,7 @@ impl QuackApplianceController {
             self.stop_local_music();
             self.runtime.ctx.sounds.close();
             self.runtime.ctx.ambient.stop();
+            self.runtime.ctx.screensaver.stop();
             let _ = self.stop_youtube_receiver();
         }
         let _ = self.runtime.ctx.music.update_external_session_for_seq(seq, is_audio, || {
@@ -492,18 +493,19 @@ impl QuackUiDriver {
 
         let mirror_active = screen.get_mirror_active();
         let sampled_mirror_seq = self.controller.airplay_mirror_seq();
+        let mirror_managed_by_core = self.controller.airplay_mirror_managed_by_core();
         if sampled_mirror_seq == 0 {
             self.last_mirror_stop_sent_seq = 0;
         }
         if self.controller.runtime.ctx.take_media_stop_requested()
-            && (mirror_active || sampled_mirror_seq != 0)
+            && (sampled_mirror_seq != 0 || (mirror_active && !mirror_managed_by_core))
         {
             if sampled_mirror_seq != 0 {
                 self.last_mirror_stop_sent_seq = sampled_mirror_seq;
                 let _ = self.core_tx.send(CoreEvent::Ui(
                     crate::core::UiEvent::MirrorStopIfSeq(sampled_mirror_seq),
                 ));
-            } else {
+            } else if !mirror_managed_by_core {
                 let _ = self
                     .core_tx
                     .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
@@ -511,7 +513,7 @@ impl QuackUiDriver {
         }
         if mirror_active && !self.last_mirror_active {
             // AirPlay Mirror owns the display/audio path exclusively until torn down.
-            if sampled_mirror_seq == 0 {
+            if sampled_mirror_seq == 0 && !mirror_managed_by_core {
                 self.controller.stop_local_music();
                 if self.sound.clear(&self.player) {
                     trim_allocator_heap();
@@ -545,7 +547,7 @@ impl QuackUiDriver {
             .music
             .take_pending_external_controls_with_seq();
         if !pending_controls.is_empty() {
-            let (mut ap_playing, cur_airplay_seq) = {
+            let (mut ap_playing, mut cur_airplay_seq) = {
                 let ap = self.controller.airplay_music.lock().unwrap();
                 (
                     ap.as_ref().is_some_and(|s| s.playing),
@@ -555,6 +557,19 @@ impl QuackUiDriver {
             for control in pending_controls {
                 if control.action == quack_agent::music::MusicTransportAction::Stop {
                     if let Some(seq) = control.session_seq {
+                        {
+                            let mut ap = self.controller.airplay_music.lock().unwrap();
+                            let live_seq =
+                                self.controller.airplay_session_seq.load(Ordering::Acquire);
+                            if seq != 0 && live_seq == seq {
+                                self.controller
+                                    .airplay_cleared_seq
+                                    .fetch_max(seq, Ordering::AcqRel);
+                                *ap = None;
+                                ap_playing = false;
+                                cur_airplay_seq = 0;
+                            }
+                        }
                         let _ = self.core_tx.send(CoreEvent::Ui(
                             crate::core::UiEvent::AirPlayStopIfSeq(seq),
                         ));
@@ -604,7 +619,7 @@ impl QuackUiDriver {
                     quack_agent::music::MusicTransportAction::Pause => {
                         if ap_playing {
                             ap_playing = false;
-                            Some(quack_agent::music::MusicTransportAction::Toggle)
+                            Some(quack_agent::music::MusicTransportAction::Pause)
                         } else {
                             None
                         }
@@ -612,7 +627,7 @@ impl QuackUiDriver {
                     quack_agent::music::MusicTransportAction::Play => {
                         if !ap_playing {
                             ap_playing = true;
-                            Some(quack_agent::music::MusicTransportAction::Toggle)
+                            Some(quack_agent::music::MusicTransportAction::Play)
                         } else {
                             None
                         }
@@ -677,7 +692,7 @@ impl QuackUiDriver {
                 self.controller.airplay_session_seq.load(Ordering::Acquire),
             )
         };
-        let airplay_audio_active = !mirror_active
+        let airplay_bridge_active = !mirror_active
             && airplay
                 .as_ref()
                 .is_some_and(crate::airplay::NowPlaying::is_audio_session);
@@ -759,7 +774,7 @@ impl QuackUiDriver {
         let should_clear_airplay_for_local = (local_just_started && music_started_current)
             || (!local_just_started && local_music_active);
         if should_clear_airplay_for_local {
-            let cleared_airplay_seq = if airplay_audio_active {
+            let cleared_airplay_seq = if airplay_bridge_active {
                 music.clear_external_session_if_current(
                     sampled_music_epoch,
                     sampled_stop_fence,
@@ -791,7 +806,7 @@ impl QuackUiDriver {
                 ));
                 drop_airplay_for_local = true;
             }
-            if (mirror_active || sampled_mirror_seq != 0)
+            if (sampled_mirror_seq != 0 || (mirror_active && !mirror_managed_by_core))
                 && music
                     .with_session_locked_if_current(
                         sampled_music_epoch,
@@ -807,7 +822,7 @@ impl QuackUiDriver {
                             crate::core::UiEvent::MirrorStopIfSeq(sampled_mirror_seq),
                         ));
                     }
-                } else {
+                } else if !mirror_managed_by_core {
                     let _ = self
                         .core_tx
                         .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
@@ -819,37 +834,45 @@ impl QuackUiDriver {
             && music.playback_session_epoch() == sampled_music_epoch
             && !music.is_session_handoff_pending(sampled_music_epoch);
         let local_music_playing = local_music_active && provider.playing;
-        let airplay_ui_active =
-            !local_music_active && !drop_airplay_for_local && airplay_audio_active;
+        let airplay_ui_active = !local_music_active
+            && !drop_airplay_for_local
+            && airplay_bridge_active
+            && self.controller.runtime.ctx.sounds.active().is_none()
+            && music.is_external_session_active_for_seq(sampled_airplay_seq);
         if airplay_ui_active && !self.last_airplay_audio_active {
-            if self.sound.clear(&self.player) {
-                trim_allocator_heap();
-            }
-            self.controller.runtime.ctx.sounds.close();
-            self.controller.runtime.ctx.ambient.stop();
-            self.controller.runtime.ctx.screensaver.stop();
-            screen.set_screensaver_active(false);
-            let current_page = screen.get_page();
-            let current_state = screen.get_state();
-            let blocked_page = matches!(
-                current_page.as_str(),
-                "setup" | "ha" | "settings" | "quack-settings" | "wake-words"
-            );
-            let voice_or_ringing = matches!(
-                current_state.as_str(),
-                "ringing" | "listening" | "thinking" | "speaking"
-            );
-            if !blocked_page && !voice_or_ringing {
-                screen.set_page("airplay");
+            if self.controller.runtime.ctx.sounds.active().is_none()
+                && music.is_external_session_active_for_seq(sampled_airplay_seq)
+            {
+                if self.sound.clear(&self.player) {
+                    trim_allocator_heap();
+                }
+                self.controller.runtime.ctx.screensaver.stop();
+                screen.set_screensaver_active(false);
+                let current_page = screen.get_page();
+                let current_state = screen.get_state();
+                let blocked_page = matches!(
+                    current_page.as_str(),
+                    "setup" | "ha" | "settings" | "quack-settings" | "wake-words"
+                );
+                let voice_or_ringing = matches!(
+                    current_state.as_str(),
+                    "ringing" | "listening" | "thinking" | "speaking"
+                );
+                if !blocked_page && !voice_or_ringing {
+                    screen.set_page("airplay");
+                }
             }
         }
-        self.last_airplay_audio_active = airplay_ui_active;
+        let airplay_ui_confirmed = airplay_ui_active
+            && self.controller.runtime.ctx.sounds.active().is_none()
+            && music.is_external_session_active_for_seq(sampled_airplay_seq);
+        self.last_airplay_audio_active = airplay_ui_confirmed;
         self.last_local_music_active = local_music_active;
         self.last_local_music_playing = local_music_playing;
 
         let state = if mirror_active {
             None
-        } else if airplay_ui_active
+        } else if airplay_ui_confirmed
             && let Some(airplay) = airplay.filter(|session| session.is_audio_session())
         {
             let position = airplay.position_ms();
@@ -1705,9 +1728,10 @@ impl QuackUiDriver {
                 .then(|| self.controller.airplay_session_seq.load(Ordering::Acquire))
         };
         let mirror_seq_now = self.controller.airplay_mirror_seq();
+        let mirror_managed_by_core = self.controller.airplay_mirror_managed_by_core();
         let sampled_mirror_seq = if mirror_seq_now != 0 {
             Some(mirror_seq_now)
-        } else if screen.get_mirror_active() {
+        } else if screen.get_mirror_active() && !mirror_managed_by_core {
             Some(0)
         } else {
             None

@@ -874,8 +874,10 @@ pub struct Core {
     airplay_on: bool,
     now_playing: Option<crate::airplay::NowPlaying>,
     airplay_session_seq: u64,
+    airplay_dacp_gen: u64,
     pub(crate) airplay_mirror_session: Option<(String, std::path::PathBuf)>,
     airplay_mirror_seq: u64,
+    airplay_mirror_gen: u64,
     #[cfg(test)]
     pub(crate) airplay_transport_log: Vec<(u64, quack_agent::music::MusicTransportAction)>,
     external_media_playing: bool,
@@ -1142,8 +1144,10 @@ impl Core {
             airplay_on: true,
             now_playing: None,
             airplay_session_seq: 0,
+            airplay_dacp_gen: 0,
             airplay_mirror_session: None,
             airplay_mirror_seq: 0,
+            airplay_mirror_gen: 0,
             #[cfg(test)]
             airplay_transport_log: Vec::new(),
             external_media_playing: false,
@@ -2667,14 +2671,14 @@ impl Core {
                 }
             }
             UiEvent::MirrorStop => {
-                self.stop_mirror_session();
+                self.stop_mirror_session(false);
             }
             UiEvent::MirrorStopIfSeq(expected_seq) => {
                 if expected_seq != 0
                     && self.airplay_mirror_session.is_some()
                     && self.airplay_mirror_seq == expected_seq
                 {
-                    self.stop_mirror_session();
+                    self.stop_mirror_session(true);
                 }
             }
             UiEvent::DoNotDisturb(until) => {
@@ -2856,7 +2860,7 @@ impl Core {
                 let mut stopped_airplay = false;
                 if let Some(m) = self.d.music.clone().filter(|m| m.playing()) {
                     m.mute();
-                    m.remote(crate::airplay::Remote::Pause);
+                    m.remote_for_gen(self.airplay_dacp_gen, crate::airplay::Remote::Pause);
                     stopped_airplay = true;
                 }
                 if stopped_airplay || self.now_playing.is_some() {
@@ -2999,25 +3003,41 @@ impl Core {
                 && !airplay.is_mirroring()
         });
         if target == "airplay" {
+            let expected_gen = self.airplay_dacp_gen;
             if let Some(airplay) = airplay {
                 match action {
                     MusicTransportAction::Toggle => self.on_music_toggle(),
                     MusicTransportAction::Pause => {
                         if self.now_playing.as_ref().is_some_and(|n| n.playing) {
-                            self.on_music_toggle();
+                            if let Some(n) = &mut self.now_playing {
+                                n.set_playing(false);
+                            }
+                            airplay.remote_for_gen(expected_gen, Remote::Pause);
                         }
                     }
                     MusicTransportAction::Play => {
                         if self.now_playing.as_ref().is_some_and(|n| !n.playing) {
-                            self.on_music_toggle();
+                            if !airplay.muted() {
+                                if let Some(n) = &mut self.now_playing {
+                                    n.set_playing(true);
+                                }
+                                airplay.remote_for_gen(expected_gen, Remote::Play);
+                            } else {
+                                self.music_mute_toggle();
+                            }
                         }
                     }
-                    MusicTransportAction::Next => airplay.remote(Remote::Next),
-                    MusicTransportAction::Previous => airplay.remote(Remote::Previous),
+                    MusicTransportAction::Next => {
+                        airplay.remote_for_gen(expected_gen, Remote::Next);
+                    }
+                    MusicTransportAction::Previous => {
+                        airplay.remote_for_gen(expected_gen, Remote::Previous);
+                    }
                     MusicTransportAction::Stop => {
-                        airplay.drop_session();
-                        self.set_airplay_now_playing(None);
-                        self.send_control();
+                        if airplay.drop_session_for_gen(expected_gen) {
+                            self.set_airplay_now_playing(None);
+                            self.send_control();
+                        }
                     }
                     _ => (),
                 }
@@ -3057,6 +3077,7 @@ impl Core {
         {
             self.airplay_session_seq = self.airplay_session_seq.wrapping_add(1).max(1);
         }
+        self.airplay_dacp_gen = now_playing.as_ref().map_or(0, |n| n.session_gen);
         self.now_playing = now_playing.clone();
         self.quack
             .set_airplay_music_with_seq(now_playing.clone(), self.airplay_session_seq);
@@ -3078,13 +3099,25 @@ impl Core {
         self.quack.set_airplay_mirror_seq(published_seq);
     }
 
-    fn stop_mirror_session(&mut self) {
-        self.set_airplay_mirror_session(None);
-        if let Some(m) = &self.d.music {
-            m.drop_session();
+    fn stop_mirror_session(&mut self, versioned: bool) {
+        let expected_gen = self.airplay_mirror_gen;
+        let should_clear = if let Some(m) = &self.d.music {
+            if versioned {
+                m.drop_session_for_gen(expected_gen)
+            } else {
+                m.drop_session();
+                true
+            }
         } else {
-            self.ui(UiCommand::MirrorVideo(None));
-            self.ui(UiCommand::Mirror(None));
+            true
+        };
+        if should_clear {
+            self.airplay_mirror_gen = 0;
+            self.set_airplay_mirror_session(None);
+            if self.d.music.is_none() {
+                self.ui(UiCommand::MirrorVideo(None));
+                self.ui(UiCommand::Mirror(None));
+            }
         }
     }
 
@@ -3093,7 +3126,11 @@ impl Core {
     fn on_music_toggle(&mut self) {
         let Some(m) = &self.d.music else { return };
         if !m.muted() {
-            m.remote(crate::airplay::Remote::PlayPause);
+            let expected_gen = self.airplay_dacp_gen;
+            if let Some(n) = &mut self.now_playing {
+                n.set_playing(!n.playing);
+            }
+            m.remote_for_gen(expected_gen, crate::airplay::Remote::PlayPause);
             return;
         }
         self.music_mute_toggle();
@@ -3112,6 +3149,12 @@ impl Core {
     fn on_music(&mut self, e: crate::airplay::MusicEvent) {
         match e.clone() {
             crate::airplay::MusicEvent::Now(mut n) => {
+                if n.session_gen != 0
+                    && self.airplay_dacp_gen != 0
+                    && n.session_gen < self.airplay_dacp_gen
+                {
+                    return;
+                }
                 if self.d.music.as_ref().is_some_and(|m| m.muted()) {
                     n.set_playing(false);
                 }
@@ -3136,7 +3179,10 @@ impl Core {
                 self.on_volume_inner(VolumeRequest::Exact(p), false);
                 return;
             }
-            crate::airplay::MusicEvent::RemoteFailed(cmd) => {
+            crate::airplay::MusicEvent::RemoteFailed(cmd, failed_gen) => {
+                if failed_gen != 0 && self.airplay_dacp_gen != failed_gen {
+                    return;
+                }
                 // No remote on this sender: pause/play becomes a local mute.
                 let muted = self.d.music.as_ref().is_some_and(|m| m.muted());
                 match cmd {
@@ -3155,8 +3201,9 @@ impl Core {
                 self.ui(UiCommand::MirrorAspect(a));
                 return;
             }
-            crate::airplay::MusicEvent::Mirror(m) => {
+            crate::airplay::MusicEvent::Mirror(m, session_gen) => {
                 // The mirroring page is wired with the screen (ui/mirror.rs).
+                self.airplay_mirror_gen = if m.is_some() { session_gen } else { 0 };
                 self.set_airplay_mirror_session(m.clone());
                 self.ui(UiCommand::MirrorVideo(m));
                 return;
@@ -3233,11 +3280,14 @@ impl Core {
         // value back (`MusicEvent::Volume`): the phone and the device show the same volume.
         if let VolumeRequest::Step { dir, .. } = r {
             if let Some(m) = self.d.music.as_ref().filter(|m| m.playing()) {
-                m.remote(if dir > 0 {
-                    crate::airplay::Remote::VolumeUp
-                } else {
-                    crate::airplay::Remote::VolumeDown
-                });
+                m.remote_for_gen(
+                    self.airplay_dacp_gen,
+                    if dir > 0 {
+                        crate::airplay::Remote::VolumeUp
+                    } else {
+                        crate::airplay::Remote::VolumeDown
+                    },
+                );
             }
         }
         // Never persist 0% as the boot volume so alarms and bells remain audible across reboots.
@@ -7188,16 +7238,22 @@ mod tests {
 
         // 9. Versioned MirrorStopIfSeq drops stale MirrorStop after replacement Mirror session arrives.
         let _ = ui_rx.try_iter().count();
-        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
-            "iPad A".into(),
-            std::path::PathBuf::from("/tmp/mirror.sock"),
-        )))));
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some((
+                "iPad A".into(),
+                std::path::PathBuf::from("/tmp/mirror.sock"),
+            )),
+            1,
+        )));
         let m_seq1 = core.airplay_mirror_seq;
         assert!(m_seq1 > 0);
-        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(Some((
-            "iPad B".into(),
-            std::path::PathBuf::from("/tmp/mirror.sock"),
-        )))));
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some((
+                "iPad B".into(),
+                std::path::PathBuf::from("/tmp/mirror.sock"),
+            )),
+            2,
+        )));
         let m_seq2 = core.airplay_mirror_seq;
         assert!(m_seq2 > m_seq1);
         let _ = ui_rx.try_iter().count();
@@ -7765,5 +7821,219 @@ mod tests {
         // Matching epoch `ep2` stops playback cleanly.
         assert!(core.quack.stop_local_music_if_epoch(ep2));
         assert!(!rt.ctx.music.now_playing().playing);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn core_airplay_dacp_pause_play_are_idempotent_and_fenced_by_session_gen() {
+        use std::io::{BufRead, Write};
+        use quack_agent::music::MusicTransportAction;
+
+        fn spawn_dacp_mock() -> (
+            std::net::SocketAddr,
+            Arc<Mutex<Vec<String>>>,
+            Arc<AtomicBool>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reqs = Arc::new(Mutex::new(Vec::new()));
+            let reqs_t = Arc::clone(&reqs);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_t = Arc::clone(&done);
+            let handle = std::thread::spawn(move || {
+                while !done_t.load(Ordering::Acquire) {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        break;
+                    };
+                    if done_t.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) > 0 && !req_line.trim().is_empty()
+                    {
+                        reqs_t.lock().unwrap().push(req_line.trim().to_string());
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let _ = s.write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+            (addr, reqs, done, handle)
+        }
+
+        let (phone1_addr, phone1_reqs, phone1_done, phone1_srv) = spawn_dacp_mock();
+        let (phone2_addr, phone2_reqs, phone2_done, phone2_srv) = spawn_dacp_mock();
+
+        let (dir, mut core, _ui_rx) = spawn_plain_test_core();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let (music, _key) = crate::airplay::Music::new_headless_qa(
+            "Quack",
+            dir.path(),
+            core.d.player.clone(),
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+        )
+        .unwrap();
+        core.d.music = Some(music.clone());
+
+        let p1_map_addr: std::net::SocketAddr = "192.0.2.10:3689".parse().unwrap();
+        let p2_map_addr: std::net::SocketAddr = "192.0.2.20:3689".parse().unwrap();
+        music.set_dacp_test_sender(Arc::new(move |validated_addr, cmd, active_remote| {
+            let real_addr = if validated_addr == p1_map_addr {
+                phone1_addr
+            } else if validated_addr == p2_map_addr {
+                phone2_addr
+            } else {
+                return Err(format!("unexpected test DACP target {validated_addr}"));
+            };
+            let mut s = std::net::TcpStream::connect_timeout(&real_addr, Duration::from_secs(1))
+                .map_err(|e| e.to_string())?;
+            let req = crate::airplay::dacp_request(validated_addr, cmd, active_remote);
+            std::io::Write::write_all(&mut s, req.as_bytes()).map_err(|e| e.to_string())?;
+            let mut head = [0u8; 64];
+            let n = std::io::Read::read(&mut s, &mut head).map_err(|e| e.to_string())?;
+            crate::airplay::http_status(&head[..n]).ok_or_else(|| "not an HTTP answer".to_string())
+        }));
+
+        // #4A: Back-to-back Pause and Play send idempotent /pause and /play once each (0 /playpause).
+        let gen1 = music.set_test_session_dacp(
+            "iPhone 1",
+            "Song 1",
+            true,
+            "1111",
+            "ar1",
+            p1_map_addr,
+        );
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert_eq!(core.airplay_dacp_gen, gen1);
+        let seq1 = core.airplay_session_seq;
+        assert!(seq1 > 0);
+
+        for _ in 0..2 {
+            core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+                expected_seq: seq1,
+                action: MusicTransportAction::Pause,
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while phone1_reqs.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            *phone1_reqs.lock().unwrap(),
+            vec!["GET /ctrl-int/1/pause HTTP/1.1".to_string()],
+            "duplicate Pause must send exactly one /ctrl-int/1/pause and zero playpause"
+        );
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+
+        for _ in 0..2 {
+            core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+                expected_seq: seq1,
+                action: MusicTransportAction::Play,
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while phone1_reqs.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            *phone1_reqs.lock().unwrap(),
+            vec![
+                "GET /ctrl-int/1/pause HTTP/1.1".to_string(),
+                "GET /ctrl-int/1/play HTTP/1.1".to_string(),
+            ],
+            "duplicate Play must send exactly one /ctrl-int/1/play and zero playpause"
+        );
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+
+        // #4B: In-flight DACP Pause for gen1 paused before HTTP GET is aborted cleanly when
+        // Phone 2 takes over (gen2 > gen1): zero HTTP requests sent to Phone 2 or Phone 1.
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        music.set_before_dacp_send_hook(move || {
+            let _ = hook_entered_tx.send(());
+            let _ = hook_release_rx.recv();
+        });
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
+            expected_seq: seq1,
+            action: MusicTransportAction::Pause,
+        }));
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("airplay-remote worker must enter before_dacp_send_hook");
+
+        let gen2 = music.set_test_session_dacp(
+            "iPhone 2",
+            "Song 2",
+            true,
+            "2222",
+            "ar2",
+            p2_map_addr,
+        );
+        assert!(gen2 > gen1);
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert_eq!(core.airplay_dacp_gen, gen2);
+        assert!(core.now_playing.as_ref().is_some_and(|n| n.title == "Song 2" && n.playing));
+
+        let _ = hook_release_tx.send(());
+        std::thread::sleep(Duration::from_millis(80));
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert!(
+            phone2_reqs.lock().unwrap().is_empty(),
+            "stale gen1 DACP worker must send ZERO requests to replacement Phone 2: {:?}",
+            *phone2_reqs.lock().unwrap()
+        );
+        assert_eq!(
+            phone1_reqs.lock().unwrap().len(),
+            2,
+            "stale gen1 DACP worker must abort before hitting Phone 1 after gen2 takeover"
+        );
+        assert!(!music.muted(), "superseded DACP worker must not mute Phone 2");
+        assert!(
+            core.now_playing
+                .as_ref()
+                .is_some_and(|n| n.title == "Song 2" && n.playing),
+            "Phone 2 must remain playing after superseded gen1 DACP worker exits"
+        );
+        assert!(
+            !music.drop_session_for_gen(gen1),
+            "stale drop_session_for_gen(gen1) must not drop replacement Phone 2"
+        );
+        core.handle(CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(seq1)));
+        assert!(music.session());
+        assert!(
+            core.now_playing
+                .as_ref()
+                .is_some_and(|n| n.title == "Song 2" && n.playing)
+        );
+
+        phone1_done.store(true, Ordering::Release);
+        phone2_done.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(phone1_addr);
+        let _ = std::net::TcpStream::connect(phone2_addr);
+        let _ = phone1_srv.join();
+        let _ = phone2_srv.join();
     }
 }

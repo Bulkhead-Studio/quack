@@ -627,6 +627,8 @@ pub struct NativeAudioPlayer {
     allow_loopback: bool,
     startup_timeout: Duration,
     active: Mutex<Option<NativePlaybackSlot>>,
+    #[cfg(test)]
+    before_startup_ack_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl NativeAudioPlayer {
@@ -641,6 +643,8 @@ impl NativeAudioPlayer {
             allow_loopback,
             startup_timeout: DEFAULT_NATIVE_STARTUP_TIMEOUT,
             active: Mutex::new(None),
+            #[cfg(test)]
+            before_startup_ack_hook: Mutex::new(None),
         }
     }
 
@@ -655,7 +659,13 @@ impl NativeAudioPlayer {
             allow_loopback,
             startup_timeout,
             active: Mutex::new(None),
+            before_startup_ack_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_before_startup_ack_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_startup_ack_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn kill_child_pid(child_pid: &Mutex<Option<u32>>) {
@@ -716,15 +726,17 @@ impl NativeAudioPlayer {
         let paused = Arc::new(AtomicBool::new(false));
         let stream_holder: Arc<Mutex<Option<Stream>>> = Arc::new(Mutex::new(None));
         let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<(StreamFormat, Vec<u8>), String>>(1);
+        let (accept_tx, accept_rx) = mpsc::sync_channel::<bool>(1);
 
         let url_owned = url.to_string();
         let allow_loopback = self.allow_loopback;
-        let player = self.player.clone();
         let stop_t = Arc::clone(&stop);
         let paused_t = Arc::clone(&paused);
         let stream_t = Arc::clone(&stream_holder);
         let pid_t = Arc::clone(&child_pid);
+        #[cfg(test)]
+        let before_ack = self.before_startup_ack_hook.lock().unwrap().take();
 
         let thread = thread::Builder::new()
             .name("quack-native-audio".into())
@@ -732,20 +744,39 @@ impl NativeAudioPlayer {
                 Self::worker(
                     &url_owned,
                     allow_loopback,
-                    &player,
                     &stop_t,
                     &paused_t,
                     &stream_t,
                     &pid_t,
                     startup_tx,
+                    accept_rx,
+                    #[cfg(test)]
+                    before_ack,
                 );
             })
             .map_err(|e| format!("spawn native audio thread: {e}"))?;
 
         match startup_rx.recv_timeout(self.startup_timeout) {
-            Ok(Ok(())) => {
-                // Only replace active playback once the new worker has decoded and pushed initial
-                // PCM so failed/404/empty starts never silence working playback.
+            Ok(Ok((fmt, first_pcm))) => {
+                // Only open the `MixBus` stream after `play_url` accepts startup within
+                // `startup_timeout`, preventing `gain_now = 1.0` ramp leaks on timed-out or
+                // failed starts.
+                let s = self.player.open_stream_on_rail(fmt, AudioRail::Media, None);
+                s.set_gain(if paused.load(Ordering::Acquire) {
+                    0.0
+                } else {
+                    1.0
+                });
+                if s.push(&first_pcm).is_err() {
+                    s.abort();
+                    stop.store(true, Ordering::Release);
+                    Self::kill_child_pid(&child_pid);
+                    drop(accept_tx);
+                    let _ = thread.join();
+                    return Err("native audio startup stream push failed".into());
+                }
+                *stream_holder.lock().unwrap() = Some(s);
+                let _ = accept_tx.send(true);
                 let prev = self.active.lock().unwrap().replace(NativePlaybackSlot {
                     stop,
                     paused,
@@ -759,16 +790,23 @@ impl NativeAudioPlayer {
             Ok(Err(err)) => {
                 stop.store(true, Ordering::Release);
                 Self::kill_child_pid(&child_pid);
-                let _ = stream_holder.lock().unwrap().take();
+                drop(accept_tx);
+                if let Some(s) = stream_holder.lock().unwrap().take() {
+                    s.abort();
+                }
                 let _ = thread.join();
                 Err(err)
             }
             Err(_) => {
                 stop.store(true, Ordering::Release);
                 Self::kill_child_pid(&child_pid);
-                let _ = stream_holder.lock().unwrap().take();
+                drop(accept_tx);
+                if let Some(s) = stream_holder.lock().unwrap().take() {
+                    s.abort();
+                }
                 // Do not join on startup timeout: HTTP fetch on a stalled socket can block past
-                // `startup_timeout`; `stop` ensures the worker discards any stream without playing.
+                // `startup_timeout`; `stop` + closed `accept_tx` ensure the worker exits cleanly
+                // without ever opening or pushing to a `MixBus` stream.
                 drop(thread);
                 Err(format!(
                     "native audio stream startup timed out after {} ms",
@@ -782,12 +820,13 @@ impl NativeAudioPlayer {
     fn worker(
         url: &str,
         allow_loopback: bool,
-        player: &Player,
         stop: &AtomicBool,
         paused: &AtomicBool,
         stream_holder: &Mutex<Option<Stream>>,
         child_pid: &Mutex<Option<u32>>,
-        startup_tx: mpsc::SyncSender<Result<(), String>>,
+        startup_tx: mpsc::SyncSender<Result<(StreamFormat, Vec<u8>), String>>,
+        accept_rx: mpsc::Receiver<bool>,
+        #[cfg(test)] mut before_ack: Option<Box<dyn FnOnce() + Send>>,
     ) {
         // Prefer zero-subprocess pure-Rust decode when URL points to WAV/Ogg or downloads as one.
         let lower = url.to_ascii_lowercase();
@@ -816,34 +855,25 @@ impl NativeAudioPlayer {
                         return;
                     }
                     let first_chunk = NATIVE_AUDIO_PREBUFFER_FRAMES.min(clip.samples.len());
-                    let s =
-                        player.open_stream_on_rail(NATIVE_AUDIO_MONO_48K, AudioRail::Media, None);
-                    s.set_gain(if paused.load(Ordering::Acquire) {
-                        0.0
-                    } else {
-                        1.0
-                    });
                     let first_bytes: Vec<u8> = clip.samples[..first_chunk]
                         .iter()
                         .flat_map(|v| v.to_le_bytes())
                         .collect();
-                    if s.push(&first_bytes).is_err() {
-                        drop(s);
-                        let _ =
-                            startup_tx.send(Err("native audio startup stream push failed".into()));
+                    #[cfg(test)]
+                    if let Some(hook) = before_ack.take() {
+                        hook();
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = startup_tx.send(Ok((NATIVE_AUDIO_MONO_48K, first_bytes)));
+                    if accept_rx.recv() != Ok(true) || stop.load(Ordering::Acquire) {
+                        if let Some(stream) = stream_holder.lock().unwrap().take() {
+                            stream.abort();
+                        }
                         stop.store(true, Ordering::Release);
                         return;
                     }
-                    {
-                        let mut guard = stream_holder.lock().unwrap();
-                        if stop.load(Ordering::Acquire) {
-                            drop(guard);
-                            drop(s);
-                            return;
-                        }
-                        *guard = Some(s);
-                    }
-                    let _ = startup_tx.send(Ok(()));
                     let mut idx = first_chunk;
                     while idx < clip.samples.len() && !stop.load(Ordering::Acquire) {
                         if let Some(ref stream) = *stream_holder.lock().unwrap() {
@@ -874,8 +904,8 @@ impl NativeAudioPlayer {
                         && let Some(stream) = stream_holder.lock().unwrap().take()
                     {
                         stream.finish();
-                    } else {
-                        let _ = stream_holder.lock().unwrap().take();
+                    } else if let Some(stream) = stream_holder.lock().unwrap().take() {
+                        stream.abort();
                     }
                     stop.store(true, Ordering::Release);
                     return;
@@ -925,34 +955,19 @@ impl NativeAudioPlayer {
                 Ok(0) => break,
                 Ok(n) => {
                     if !started {
+                        #[cfg(test)]
+                        if let Some(hook) = before_ack.take() {
+                            hook();
+                        }
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let s = player.open_stream_on_rail(
-                            NATIVE_AUDIO_STEREO_48K,
-                            AudioRail::Media,
-                            None,
-                        );
-                        s.set_gain(if paused.load(Ordering::Acquire) {
-                            0.0
-                        } else {
-                            1.0
-                        });
-                        if s.push(&buf[..n]).is_err() {
-                            drop(s);
+                        started = true;
+                        let _ = startup_tx.send(Ok((NATIVE_AUDIO_STEREO_48K, buf[..n].to_vec())));
+                        if accept_rx.recv() != Ok(true) || stop.load(Ordering::Acquire) {
+                            stop.store(true, Ordering::Release);
                             break;
                         }
-                        {
-                            let mut guard = stream_holder.lock().unwrap();
-                            if stop.load(Ordering::Acquire) {
-                                drop(guard);
-                                drop(s);
-                                break;
-                            }
-                            *guard = Some(s);
-                        }
-                        started = true;
-                        let _ = startup_tx.send(Ok(()));
                     } else if let Some(ref stream) = *stream_holder.lock().unwrap() {
                         stream.set_gain(if paused.load(Ordering::Acquire) {
                             0.0
@@ -969,7 +984,7 @@ impl NativeAudioPlayer {
                 Err(_) => break,
             }
         }
-        if !started {
+        if !started && !stop.load(Ordering::Acquire) {
             let _ = startup_tx.send(Err("native audio decoder exited without producing audio".into()));
         }
         *child_pid.lock().unwrap() = None;
@@ -979,8 +994,8 @@ impl NativeAudioPlayer {
             && let Some(stream) = stream_holder.lock().unwrap().take()
         {
             stream.finish();
-        } else {
-            let _ = stream_holder.lock().unwrap().take();
+        } else if let Some(stream) = stream_holder.lock().unwrap().take() {
+            stream.abort();
         }
         stop.store(true, Ordering::Release);
     }
@@ -1558,6 +1573,131 @@ mod tests {
 
         native.stop();
         assert!(!native.is_active());
+        srv_done.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn native_audio_player_timeout_after_first_push_emits_zero_pcm() {
+        use std::io::BufRead;
+        let mut wav_tone = Vec::new();
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(std::io::Cursor::new(&mut wav_tone), spec).unwrap();
+            for i in 0..48_000 {
+                let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 8_000.0)
+                    as i16;
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_done = Arc::new(AtomicBool::new(false));
+        let srv_done_t = Arc::clone(&srv_done);
+        let srv = thread::spawn(move || {
+            while !srv_done_t.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                if srv_done_t.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut reader = io::BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_tone.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&wav_tone);
+            }
+        });
+
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000 * 4);
+        let native = Arc::new(NativeAudioPlayer::with_startup_timeout(
+            player.clone(),
+            true,
+            Duration::from_millis(60),
+        ));
+
+        let (hook_entered_tx, hook_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (hook_release_tx, hook_release_rx) = mpsc::sync_channel::<()>(1);
+        native.set_before_startup_ack_hook(move || {
+            let _ = hook_entered_tx.send(());
+            let _ = hook_release_rx.recv();
+        });
+
+        let native_t = Arc::clone(&native);
+        let url = format!("http://{addr}/track1.wav");
+        let url_t = url.clone();
+        let play_handle = thread::spawn(move || native_t.play_url(&url_t));
+
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must pause at startup ack hook after decoding first chunk");
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "pending native startup must emit zero PCM while waiting on startup ack"
+        );
+
+        let err = play_handle
+            .join()
+            .unwrap()
+            .expect_err("delayed startup ack past startup_timeout must fail play_url");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(!native.is_active());
+
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "timed-out play_url must emit zero PCM immediately after timeout"
+        );
+
+        let _ = hook_release_tx.send(());
+        thread::sleep(Duration::from_millis(50));
+        player.clear_tap();
+        let _ = player.render_frames(2_400, 1);
+        assert_eq!(
+            player.tap_snapshot().nonzero_frames,
+            0,
+            "released post-timeout worker must never open a MixBus stream or emit PCM"
+        );
+        assert!(!native.is_active());
+
+        // Negative control: normal startup without hook DOES open MixBus and emit nonzero PCM.
+        native
+            .play_url(&url)
+            .expect("normal startup without hook delay must succeed");
+        assert!(native.is_active());
+        player.clear_tap();
+        let _ = player.render_frames(960, 1);
+        assert!(
+            player.tap_snapshot().nonzero_frames > 0,
+            "negative control: accepted native playback must produce nonzero PCM"
+        );
+
+        native.stop();
         srv_done.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         let _ = srv.join();
