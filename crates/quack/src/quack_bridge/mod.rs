@@ -931,12 +931,12 @@ impl QuackApplianceController {
                     continue;
                 }
                 match event {
-                    crate::dial::DialEvent::LaunchYouTube(url) => {
+                    crate::dial::DialEvent::LaunchYouTube { url, seq } => {
                         let expected_revs = (youtube.launch_revision(), youtube.stop_revision());
                         let params = crate::dial::parse_launch_params(&url);
                         let ui_wake_dirty = dirty.clone();
                         crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
-                            crate::dial::DialEvent::LaunchYouTube(url),
+                            crate::dial::DialEvent::LaunchYouTube { url, seq },
                             params,
                             expected_revs,
                             &tokio_rt,
@@ -947,9 +947,12 @@ impl QuackApplianceController {
                             Arc::new(move || ui_wake_dirty.mark()),
                         );
                     }
-                    crate::dial::DialEvent::StopYouTube => {
+                    crate::dial::DialEvent::StopYouTube { seq } => {
                         let _ = youtube.control("stop", None);
                         yt_player.stop();
+                        if let Some(server) = owner.lock().unwrap().as_ref() {
+                            server.finish_stop_event(seq);
+                        }
                     }
                 }
                 dirty.mark();

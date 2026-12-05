@@ -123,8 +123,8 @@ pub fn parse_launch_params(url: &YouTubeLaunchUrl) -> DialLaunchParams {
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum DialEvent {
-    LaunchYouTube(YouTubeLaunchUrl),
-    StopYouTube,
+    LaunchYouTube { url: YouTubeLaunchUrl, seq: u64 },
+    StopYouTube { seq: u64 },
 }
 
 /// The tasks run on the caller's Tokio runtime and are stopped when the handle is dropped.
@@ -140,6 +140,8 @@ struct AppState {
     launch: Option<YouTubeLaunchUrl>,
     additional_data: BTreeMap<String, String>,
     lounge_screen_id: Option<String>,
+    seq: u64,
+    pending_stop_seq: Option<u64>,
 }
 
 struct HttpApp {
@@ -225,11 +227,34 @@ impl DialServer {
         self.addr
     }
 
+    fn event_matches_state(state: &AppState, event: &DialEvent) -> bool {
+        match event {
+            DialEvent::LaunchYouTube { url, seq } => {
+                state.seq == *seq && state.launch.as_ref() == Some(url)
+            }
+            DialEvent::StopYouTube { seq } => state.seq == *seq && state.launch.is_none(),
+        }
+    }
+
     pub fn event_is_current(&self, event: &DialEvent) -> bool {
         let state = self.state.lock().unwrap();
-        match event {
-            DialEvent::LaunchYouTube(url) => state.launch.as_ref() == Some(url),
-            DialEvent::StopYouTube => state.launch.is_none(),
+        Self::event_matches_state(&state, event)
+    }
+
+    /// Execute `f` while holding `self.state` if and only if `event` is still current.
+    pub fn run_if_event_current<R>(&self, event: &DialEvent, f: impl FnOnce() -> R) -> Option<R> {
+        let state = self.state.lock().unwrap();
+        if !Self::event_matches_state(&state, event) {
+            return None;
+        }
+        Some(f())
+    }
+
+    /// Clear `pending_stop_seq` once the bridge finishes applying `DialEvent::StopYouTube { seq }`.
+    pub fn finish_stop_event(&self, seq: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending_stop_seq == Some(seq) {
+            state.pending_stop_seq = None;
         }
     }
 
@@ -242,7 +267,7 @@ impl DialServer {
     /// Mark YouTube as running when playback starts outside DIAL (e.g., via Lounge or voice).
     pub fn mark_youtube_running(&self, video_id: &str) {
         let mut state = self.state.lock().unwrap();
-        if state.launch.is_none() {
+        if state.launch.is_none() && state.pending_stop_seq.is_none() {
             state.launch = Some(YouTubeLaunchUrl(format!("{YOUTUBE_ORIGIN}/tv?v={video_id}")));
         }
     }
@@ -250,11 +275,21 @@ impl DialServer {
     /// Call when the bridge closes YouTube itself or cannot complete a DIAL launch.
     pub fn mark_youtube_stopped(&self) {
         let mut state = self.state.lock().unwrap();
+        if state.pending_stop_seq.is_some() {
+            return;
+        }
+        let seq = if state.launch.is_some() {
+            state.seq.wrapping_add(1)
+        } else {
+            state.seq
+        };
         let screen_id = state.lounge_screen_id.clone();
         *state = AppState {
             launch: None,
             additional_data: BTreeMap::new(),
             lounge_screen_id: screen_id,
+            seq,
+            pending_stop_seq: None,
         };
     }
 }
@@ -601,8 +636,10 @@ impl HttpApp {
         if !*self.available.borrow() {
             let mut state = self.state.lock().unwrap();
             let screen_id = state.lounge_screen_id.clone();
+            let next_seq = state.seq.wrapping_add(1);
             *state = AppState {
                 lounge_screen_id: screen_id,
+                seq: next_seq,
                 ..AppState::default()
             };
             return empty("503 Service Unavailable");
@@ -628,11 +665,21 @@ impl HttpApp {
                     "201 Created"
                 };
                 if state.launch.is_none() || (!body.is_empty() && state.launch.as_ref() != Some(&url)) {
-                    if self.events.try_send(DialEvent::LaunchYouTube(url.clone())).is_err() {
+                    let next_seq = state.seq.wrapping_add(1);
+                    if self
+                        .events
+                        .try_send(DialEvent::LaunchYouTube {
+                            url: url.clone(),
+                            seq: next_seq,
+                        })
+                        .is_err()
+                    {
                         return empty("503 Service Unavailable");
                     }
+                    state.seq = next_seq;
                     state.launch = Some(url);
                     state.additional_data.clear();
+                    state.pending_stop_seq = None;
                 }
                 (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())
             }
@@ -661,12 +708,19 @@ impl HttpApp {
                 if state.launch.is_none() {
                     return empty("404 Not Found");
                 }
-                if self.events.try_send(DialEvent::StopYouTube).is_err() {
+                let next_seq = state.seq.wrapping_add(1);
+                if self
+                    .events
+                    .try_send(DialEvent::StopYouTube { seq: next_seq })
+                    .is_err()
+                {
                     return empty("503 Service Unavailable");
                 }
                 let screen_id = state.lounge_screen_id.clone();
                 *state = AppState {
                     lounge_screen_id: screen_id,
+                    seq: next_seq,
+                    pending_stop_seq: Some(next_seq),
                     ..AppState::default()
                 };
                 empty("200 OK")
@@ -890,7 +944,7 @@ mod tests {
         let launched = request(&server, "POST", APP, "Content-Type: text/plain\r\n", body).await;
         assert!(launched.starts_with("HTTP/1.1 201 Created\r\n"));
         assert!(launched.contains(&format!("\r\nLocation: http://{addr}{RUN}\r\n")));
-        let DialEvent::LaunchYouTube(url) = events.try_recv().unwrap() else {
+        let DialEvent::LaunchYouTube { url, .. } = events.try_recv().unwrap() else {
             panic!("expected the YouTube TV launch");
         };
         assert_eq!(
@@ -925,7 +979,10 @@ mod tests {
 
         let deleted = request(&server, "DELETE", RUN, "", "").await;
         assert!(deleted.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(matches!(events.try_recv().unwrap(), DialEvent::StopYouTube));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DialEvent::StopYouTube { .. }
+        ));
         let stopped = request(&server, "GET", APP, "", "").await;
         assert!(stopped.contains("<state>stopped</state>"));
         assert!(!stopped.contains("screenId"));
@@ -949,7 +1006,7 @@ mod tests {
         );
         assert!(matches!(
             events.try_recv().unwrap(),
-            DialEvent::LaunchYouTube(_)
+            DialEvent::LaunchYouTube { .. }
         ));
         assert!(
             request(&server, "POST", DATA, "Origin: https://www.youtube.com\r\n", "bad%3Ckey=value")
@@ -1013,7 +1070,7 @@ mod tests {
         )
         .await;
         assert!(post_res.starts_with("HTTP/1.1 201 Created\r\n"));
-        let DialEvent::LaunchYouTube(url) = events.try_recv().unwrap() else {
+        let DialEvent::LaunchYouTube { url, .. } = events.try_recv().unwrap() else {
             panic!("expected launch event");
         };
         let params = parse_launch_params(&url);
@@ -1036,7 +1093,7 @@ mod tests {
         ] {
             let response = request(&server, "POST", APP, "", body).await;
             assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
-            let DialEvent::LaunchYouTube(url) = events.try_recv().unwrap() else {
+            let DialEvent::LaunchYouTube { url, .. } = events.try_recv().unwrap() else {
                 panic!("expected the YouTube TV launch");
             };
             assert!(url.into_string().contains(body));
@@ -1054,5 +1111,55 @@ mod tests {
         assert!(request(&server, "POST", APP, "", "pairingCode=abc")
             .await.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dial_pending_stop_blocks_mark_youtube_running_and_aba_seq_rejects_stale_launch() {
+        let (server, mut events) = DialServer::start(config(), watch::channel(true).1).await.unwrap();
+        assert!(
+            request(&server, "POST", APP, "", "v=dQw4w9WgXcQ")
+                .await
+                .starts_with("HTTP/1.1 201")
+        );
+        let ev1 = events.try_recv().unwrap();
+        assert!(server.event_is_current(&ev1));
+
+        assert!(
+            request(&server, "DELETE", RUN, "", "")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        let stop_ev = events.try_recv().unwrap();
+        let DialEvent::StopYouTube { seq: stop_seq } = stop_ev else {
+            panic!("expected StopYouTube event");
+        };
+        assert!(!server.event_is_current(&ev1));
+        assert!(server.event_is_current(&stop_ev));
+
+        // Even if media sync calls mark_youtube_running while DELETE StopYouTube is pending,
+        // state.launch must remain empty and StopYouTube must remain current.
+        server.mark_youtube_running("dQw4w9WgXcQ");
+        assert!(server.event_is_current(&stop_ev));
+        assert!(
+            request(&server, "GET", APP, "", "")
+                .await
+                .contains("<state>stopped</state>")
+        );
+
+        server.finish_stop_event(stop_seq);
+        assert!(server.event_is_current(&stop_ev));
+
+        // ABA relaunch of the exact same video URL gets a fresh sequence number so ev1 remains stale.
+        assert!(
+            request(&server, "POST", APP, "", "v=dQw4w9WgXcQ")
+                .await
+                .starts_with("HTTP/1.1 201")
+        );
+        let ev2 = events.try_recv().unwrap();
+        assert!(server.event_is_current(&ev2));
+        assert!(!server.event_is_current(&ev1));
+        assert!(!server.event_is_current(&stop_ev));
+        assert!(server.run_if_event_current(&ev1, || ()).is_none());
+        assert!(server.run_if_event_current(&ev2, || ()).is_some());
     }
 }

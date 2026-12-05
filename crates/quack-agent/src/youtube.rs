@@ -1351,6 +1351,33 @@ impl YouTubeService {
         self.apply_playback_progress_locked(&mut pb, position_secs, duration_secs, status, title);
     }
 
+    /// Atomically verify session ownership, update playback progress when owned, and invoke `f`
+    /// with `(owned, &pb)` while still holding `self.playback`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_playback_progress_and_run_if_revisions<R>(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        position_secs: Option<u64>,
+        duration_secs: Option<u64>,
+        status: Option<YouTubeStatus>,
+        title: Option<&str>,
+        f: impl FnOnce(bool, &YouTubePlaybackState) -> R,
+    ) -> R {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            Some(expected_launch_revision),
+            Some(expected_stop_revision),
+        ) {
+            return f(false, &pb);
+        }
+        self.apply_playback_progress_locked(&mut pb, position_secs, duration_secs, status, title);
+        f(true, &pb)
+    }
+
     pub fn update_playback_progress_if_revisions(
         &self,
         expected_video_id: Option<&str>,
@@ -1361,17 +1388,16 @@ impl YouTubeService {
         status: Option<YouTubeStatus>,
         title: Option<&str>,
     ) -> bool {
-        let mut pb = self.playback.lock().unwrap();
-        if !self.eos_session_matches_locked(
-            &pb,
+        self.update_playback_progress_and_run_if_revisions(
             expected_video_id,
-            Some(expected_launch_revision),
-            Some(expected_stop_revision),
-        ) {
-            return false;
-        }
-        self.apply_playback_progress_locked(&mut pb, position_secs, duration_secs, status, title);
-        true
+            expected_launch_revision,
+            expected_stop_revision,
+            position_secs,
+            duration_secs,
+            status,
+            title,
+            |owned, _pb| owned,
+        )
     }
 
     fn apply_playback_progress_locked(
@@ -1806,30 +1832,39 @@ impl YouTubeService {
     }
 
     /// Resolve metadata for `video_id` and commit playback ONLY if revisions remain
-    /// `(expected_launch_revision, expected_stop_revision)` and `still_current()` returns `true`
-    /// while holding `self.playback`, preventing a superseded DIAL/Lounge cast from committing after
-    /// an intervening `stop()` or replacement.
+    /// `(expected_launch_revision, expected_stop_revision)` and `run_if_current` invokes the
+    /// commit callback while holding any external state guard (e.g. `DialServer::state`),
+    /// preventing a superseded DIAL/Lounge cast from committing after an intervening `stop()`,
+    /// `DELETE`, or replacement.
     pub async fn play_cast_video_if_unmodified_with_revisions(
         &self,
         video_id: &str,
         position_secs: u64,
         expected_launch_revision: u64,
         expected_stop_revision: u64,
-        still_current: impl FnOnce() -> bool,
+        run_if_current: impl FnOnce(&mut dyn FnMut()),
     ) -> Result<Option<(YouTubePlaybackState, u64, u64)>, String> {
         let vid = video_id.trim();
         let video = self.resolve_cast_video_metadata(vid).await?;
         let mut pb = self.playback.lock().unwrap();
         if self.launch_revision.load(Ordering::Acquire) != expected_launch_revision
             || self.stop_revision.load(Ordering::Acquire) != expected_stop_revision
-            || !still_current()
         {
             return Ok(None);
         }
-        let playback = self.commit_video_playback_locked(&mut pb, video, position_secs, true);
-        let launch_rev = self.launch_revision.load(Ordering::Acquire);
-        let stop_rev = self.stop_revision.load(Ordering::Acquire);
-        Ok(Some((playback, launch_rev, stop_rev)))
+        let mut committed = None;
+        let mut video_slot = Some(video);
+        let mut commit = || {
+            let Some(video) = video_slot.take() else {
+                return;
+            };
+            let playback = self.commit_video_playback_locked(&mut pb, video, position_secs, true);
+            let launch_rev = self.launch_revision.load(Ordering::Acquire);
+            let stop_rev = self.stop_revision.load(Ordering::Acquire);
+            committed = Some((playback, launch_rev, stop_rev));
+        };
+        run_if_current(&mut commit);
+        Ok(committed)
     }
 
     fn commit_video_playback(
@@ -2004,12 +2039,13 @@ impl YouTubeService {
 
     /// Atomically verify session ownership and initialize EOS countdown or finish cleanly under
     /// `self.playback` lock so concurrent replay/stop cannot lose an update or clobber replacement.
-    pub fn start_eos_countdown_if_active(
+    pub fn start_eos_countdown_if_active_with_on_finish(
         &self,
         expected_video_id: Option<&str>,
         expected_launch_revision: Option<u64>,
         expected_stop_revision: Option<u64>,
         secs: u8,
+        on_finish: impl FnOnce(),
     ) -> EosCountdownTick {
         let mut pb = self.playback.lock().unwrap();
         if !self.eos_session_matches_locked(
@@ -2025,18 +2061,36 @@ impl YouTubeService {
             EosCountdownTick::Updated
         } else {
             self.finish_eos_without_autoplay_locked(&mut pb);
+            on_finish();
             EosCountdownTick::FinishWithoutAutoplay
         }
     }
 
-    /// Atomically verify session ownership and active countdown before updating `eos_countdown_secs`,
-    /// or transition out of playback under `self.playback` lock so `cancel_autoplay` cannot be overwritten.
-    pub fn tick_eos_countdown_if_active(
+    pub fn start_eos_countdown_if_active(
         &self,
         expected_video_id: Option<&str>,
         expected_launch_revision: Option<u64>,
         expected_stop_revision: Option<u64>,
         secs: u8,
+    ) -> EosCountdownTick {
+        self.start_eos_countdown_if_active_with_on_finish(
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+            secs,
+            || (),
+        )
+    }
+
+    /// Atomically verify session ownership and active countdown before updating `eos_countdown_secs`,
+    /// or transition out of playback under `self.playback` lock so `cancel_autoplay` cannot be overwritten.
+    pub fn tick_eos_countdown_if_active_with_on_finish(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+        secs: u8,
+        on_finish: impl FnOnce(),
     ) -> EosCountdownTick {
         let mut pb = self.playback.lock().unwrap();
         if !self.eos_session_matches_locked(
@@ -2049,6 +2103,7 @@ impl YouTubeService {
         }
         if !pb.autoplay_next || pb.eos_countdown_secs.is_none() {
             self.finish_eos_without_autoplay_locked(&mut pb);
+            on_finish();
             EosCountdownTick::FinishWithoutAutoplay
         } else {
             pb.eos_countdown_secs = Some(secs);
@@ -2056,14 +2111,31 @@ impl YouTubeService {
         }
     }
 
-    /// Atomically verify expected playback ownership, active autoplay countdown, and advance to the
-    /// next video under `self.playback` lock so concurrent cancellation, same-video replay, or
-    /// service replacement cannot race with `control("next")`.
-    pub fn advance_eos_autoplay_if_active(
+    pub fn tick_eos_countdown_if_active(
         &self,
         expected_video_id: Option<&str>,
         expected_launch_revision: Option<u64>,
         expected_stop_revision: Option<u64>,
+        secs: u8,
+    ) -> EosCountdownTick {
+        self.tick_eos_countdown_if_active_with_on_finish(
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+            secs,
+            || (),
+        )
+    }
+
+    /// Atomically verify expected playback ownership, active autoplay countdown, and advance to the
+    /// next video under `self.playback` lock so concurrent cancellation, same-video replay, or
+    /// service replacement cannot race with `control("next")`.
+    pub fn advance_eos_autoplay_if_active_with_on_finish(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+        on_finish: impl FnOnce(),
     ) -> EosAutoplayAdvance {
         let mut pb = self.playback.lock().unwrap();
         if !self.eos_session_matches_locked(
@@ -2076,6 +2148,7 @@ impl YouTubeService {
         }
         if !pb.autoplay_next || pb.eos_countdown_secs.is_none() {
             self.finish_eos_without_autoplay_locked(&mut pb);
+            on_finish();
             return EosAutoplayAdvance::FinishWithoutAutoplay;
         }
         pb.eos_countdown_secs = None;
@@ -2095,6 +2168,7 @@ impl YouTubeService {
         };
         let Some(next_video) = next_video else {
             self.finish_eos_without_autoplay_locked(&mut pb);
+            on_finish();
             return EosAutoplayAdvance::FinishWithoutAutoplay;
         };
         let playback = self.commit_video_playback_locked(&mut pb, next_video, 0, true);
@@ -2105,6 +2179,30 @@ impl YouTubeService {
             launch_revision,
             stop_revision,
         }
+    }
+
+    pub fn advance_eos_autoplay_if_active(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: Option<u64>,
+        expected_stop_revision: Option<u64>,
+    ) -> EosAutoplayAdvance {
+        self.advance_eos_autoplay_if_active_with_on_finish(
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+            || (),
+        )
+    }
+
+    /// Execute `f` while holding `self.playback`, passing current state and revisions.
+    pub fn with_playback_locked<R>(&self, f: impl FnOnce(&YouTubePlaybackState, u64, u64) -> R) -> R {
+        let pb = self.playback.lock().unwrap();
+        f(
+            &pb,
+            self.launch_revision.load(Ordering::Acquire),
+            self.stop_revision.load(Ordering::Acquire),
+        )
     }
 
     pub fn matches_playback_revisions(
@@ -5011,8 +5109,10 @@ mod tests {
         let s0 = yt.stop_revision();
         let yt_c = Arc::clone(&yt);
         let task = tokio::spawn(async move {
-            yt_c.play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 5, r0, s0, || true)
-                .await
+            yt_c.play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 5, r0, s0, |commit| {
+                commit()
+            })
+            .await
         });
         entered.notified().await;
         let _ = yt.stop();
@@ -5020,14 +5120,14 @@ mod tests {
         assert!(task.await.unwrap().unwrap().is_none());
         assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
 
-        // 2. still_current() == false checked under self.playback prevents commit even with
-        // unchanged revisions, while returning Some((pb, rev, stop)) when still current.
+        // 2. Skipping `commit()` inside `run_if_current` under `self.playback` prevents commit
+        // even with unchanged revisions, while returning Some((pb, rev, stop)) when invoked.
         let r1 = yt.launch_revision();
         let s1 = yt.stop_revision();
         let yt_c2 = Arc::clone(&yt);
         let task2 = tokio::spawn(async move {
             yt_c2
-                .play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 7, r1, s1, || false)
+                .play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 7, r1, s1, |_commit| {})
                 .await
         });
         entered.notified().await;
@@ -5038,7 +5138,13 @@ mod tests {
         let yt_c3 = Arc::clone(&yt);
         let task3 = tokio::spawn(async move {
             yt_c3
-                .play_cast_video_if_unmodified_with_revisions("dQw4w9WgXcQ", 7, r1, s1, || true)
+                .play_cast_video_if_unmodified_with_revisions(
+                    "dQw4w9WgXcQ",
+                    7,
+                    r1,
+                    s1,
+                    |commit| commit(),
+                )
                 .await
         });
         entered.notified().await;

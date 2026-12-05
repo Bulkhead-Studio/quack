@@ -209,6 +209,10 @@ struct Inner {
     eos_after_tick_hook: Mutex<Option<Box<dyn FnMut(u8) + Send>>>,
     #[cfg(test)]
     eos_after_advance_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    event_before_playback_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    event_in_playback_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct SpawningReset<'a>(&'a Inner);
@@ -275,6 +279,10 @@ impl YouTubePlayer {
             eos_after_tick_hook: Mutex::new(None),
             #[cfg(test)]
             eos_after_advance_hook: Mutex::new(None),
+            #[cfg(test)]
+            event_before_playback_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            event_in_playback_lock_hook: Mutex::new(None),
         }))
     }
 
@@ -515,14 +523,12 @@ impl YouTubePlayer {
         }
     }
 
-    fn clear_active_session_locked(
-        &self,
+    fn reset_player_session_state_locked(
         st: &mut InnerState,
         error: Option<String>,
-        fallback_vid: Option<&str>,
-        fallback_revs: Option<(u64, u64)>,
         abort_audio: bool,
-    ) -> bool {
+        clear_flags: bool,
+    ) {
         if let Some(err) = error {
             st.stats.last_error = Some(err);
         }
@@ -539,48 +545,79 @@ impl YouTubePlayer {
         st.last_reported_pos_secs = None;
         st.seek_allow_pos_release = false;
         st.seek_min_fence_until = None;
+        st.active_video_id = None;
+        st.active_launch_revision = None;
+        st.active_stop_revision = None;
+        if clear_flags {
+            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+        }
+    }
+
+    fn clear_active_session_locked(
+        &self,
+        st: &mut InnerState,
+        error: Option<String>,
+        fallback_vid: Option<&str>,
+        fallback_revs: Option<(u64, u64)>,
+        abort_audio: bool,
+        only_if_owned: bool,
+    ) -> bool {
+        let vid = st.active_video_id.clone();
         let revs = st
             .active_launch_revision
-            .take()
-            .zip(st.active_stop_revision.take())
+            .zip(st.active_stop_revision)
             .or(fallback_revs);
-        let vid = st.active_video_id.take();
         if let Some(vid) = vid {
-            let owned = self.update_progress_for_session_locked(
-                &vid,
-                revs,
+            if let Some((launch_rev, stop_rev)) = revs {
+                return self.0.youtube.update_playback_progress_and_run_if_revisions(
+                    Some(&vid),
+                    launch_rev,
+                    stop_rev,
+                    None,
+                    None,
+                    Some(YouTubeStatus::Idle),
+                    None,
+                    |owned, pb| {
+                        if owned
+                            || (!only_if_owned
+                                && pb.eos_countdown_secs.is_none()
+                                && matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing))
+                        {
+                            Self::reset_player_session_state_locked(st, error, abort_audio, true);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                );
+            }
+            self.0.youtube.update_playback_progress(
+                Some(&vid),
                 None,
                 None,
                 Some(YouTubeStatus::Idle),
                 None,
             );
-            if owned
-                || matches!(
-                    self.0.youtube.playback_state().status,
-                    YouTubeStatus::Idle | YouTubeStatus::Browsing
-                )
-            {
-                NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-                NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-                return true;
-            }
-            return false;
-        }
-        let pb = self.0.youtube.playback_state();
-        let owned_idle = pb.eos_countdown_secs.is_none()
-            && (fallback_vid.is_some_and(|v| {
-                fallback_revs.is_some_and(|(l, s)| {
-                    self.0
-                        .youtube
-                        .matches_playback_revisions(Some(v), l, s)
-                })
-            }) || matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing));
-        if owned_idle {
-            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+            Self::reset_player_session_state_locked(st, error, abort_audio, true);
             return true;
         }
-        false
+        self.0.youtube.with_playback_locked(|pb, cur_launch, cur_stop| {
+            let revs_match = fallback_vid.is_some_and(|v| {
+                fallback_revs.is_some_and(|(l, s)| {
+                    l == cur_launch && s == cur_stop && pb.video_id.as_deref() == Some(v)
+                })
+            });
+            let service_idle = !only_if_owned
+                && matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing);
+            let owned_idle = pb.eos_countdown_secs.is_none() && (revs_match || service_idle);
+            if owned_idle {
+                Self::reset_player_session_state_locked(st, error, abort_audio, true);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     #[cfg(test)]
@@ -602,9 +639,7 @@ impl YouTubePlayer {
         }
         let should_wake = {
             let mut st = lock(&self.0.state);
-            if self.0.generation.load(Ordering::Acquire) != generation
-                || !self.revs_still_owned(video_id, expected_revs)
-            {
+            if self.0.generation.load(Ordering::Acquire) != generation {
                 return;
             }
             self.clear_active_session_locked(
@@ -612,6 +647,7 @@ impl YouTubePlayer {
                 Some(err.to_string()),
                 Some(video_id),
                 Some(expected_revs),
+                true,
                 true,
             )
         };
@@ -1028,6 +1064,7 @@ impl YouTubePlayer {
                 Some(expected_vid),
                 Some(expected_revs),
                 true,
+                false,
             )
         };
         if should_wake {
@@ -1090,19 +1127,32 @@ impl YouTubePlayer {
                     if !self.child_matches_locked(&st, generation, child_seq) {
                         return;
                     }
-                    if let Some(vid) = st.active_video_id.as_deref()
-                        && let Some((l, s)) = st
-                            .active_launch_revision
-                            .zip(st.active_stop_revision)
-                            .or(expected_revs)
-                        && !self.revs_still_owned(vid, (l, s))
-                    {
-                        return;
+                    let revs = st
+                        .active_launch_revision
+                        .zip(st.active_stop_revision)
+                        .or(expected_revs);
+                    let vid = st.active_video_id.clone();
+                    let vid_ref = vid.as_deref().or(expected_vid);
+                    let mut apply_first_frame = || {
+                        st.stats.width = width;
+                        st.stats.height = height;
+                        st.stats.first_frame_latency_ms = Some(latency_ms);
+                        NATIVE_YT_VISIBLE.store(!st.audio_only, Ordering::Release);
+                    };
+                    if let Some((l, s)) = revs {
+                        if self
+                            .0
+                            .youtube
+                            .run_if_revisions(vid_ref, l, s, apply_first_frame)
+                            .is_none()
+                        {
+                            return;
+                        }
+                    } else {
+                        self.0.youtube.with_playback_locked(|_pb, _l, _s| {
+                            apply_first_frame();
+                        });
                     }
-                    st.stats.width = width;
-                    st.stats.height = height;
-                    st.stats.first_frame_latency_ms = Some(latency_ms);
-                    NATIVE_YT_VISIBLE.store(!st.audio_only, Ordering::Release);
                 }
                 log::info!(
                     event = "yt_player_first_frame",
@@ -1182,26 +1232,62 @@ impl YouTubePlayer {
                             if !self.child_matches_locked(&st, generation, child_seq) {
                                 return;
                             }
-                            if let Some(vid) = st.active_video_id.clone() {
-                                let revs = st
-                                    .active_launch_revision
-                                    .zip(st.active_stop_revision)
-                                    .or(expected_revs);
-                                if !self.update_progress_for_session_locked(
-                                    &vid,
-                                    revs,
-                                    None,
-                                    None,
-                                    Some(YouTubeStatus::Playing),
-                                    None,
-                                ) {
+                            let vid = st.active_video_id.clone();
+                            let revs = st
+                                .active_launch_revision
+                                .zip(st.active_stop_revision)
+                                .or(expected_revs);
+                            let mut apply_playing = || {
+                                st.paused = false;
+                                let visible = !st.audio_only;
+                                NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+                                NATIVE_YT_VISIBLE.store(visible, Ordering::Release);
+                            };
+                            if let Some(vid) = vid {
+                                if let Some((l, s)) = revs {
+                                    if !self
+                                        .0
+                                        .youtube
+                                        .update_playback_progress_and_run_if_revisions(
+                                            Some(&vid),
+                                            l,
+                                            s,
+                                            None,
+                                            None,
+                                            Some(YouTubeStatus::Playing),
+                                            None,
+                                            |owned, _pb| {
+                                                if owned {
+                                                    apply_playing();
+                                                }
+                                                owned
+                                            },
+                                        )
+                                    {
+                                        return;
+                                    }
+                                } else {
+                                    self.0.youtube.update_playback_progress(
+                                        Some(&vid),
+                                        None,
+                                        None,
+                                        Some(YouTubeStatus::Playing),
+                                        None,
+                                    );
+                                    apply_playing();
+                                }
+                            } else if let Some((l, s)) = revs {
+                                if self
+                                    .0
+                                    .youtube
+                                    .run_if_revisions(expected_vid, l, s, apply_playing)
+                                    .is_none()
+                                {
                                     return;
                                 }
+                            } else {
+                                apply_playing();
                             }
-                            st.paused = false;
-                            let visible = !st.audio_only;
-                            NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-                            NATIVE_YT_VISIBLE.store(visible, Ordering::Release);
                         }
                         (self.0.ui_wake)();
                     }
@@ -1211,25 +1297,61 @@ impl YouTubePlayer {
                             if !self.child_matches_locked(&st, generation, child_seq) {
                                 return;
                             }
-                            if let Some(vid) = st.active_video_id.clone() {
-                                let revs = st
-                                    .active_launch_revision
-                                    .zip(st.active_stop_revision)
-                                    .or(expected_revs);
-                                if !self.update_progress_for_session_locked(
-                                    &vid,
-                                    revs,
-                                    None,
-                                    None,
-                                    Some(YouTubeStatus::Paused),
-                                    None,
-                                ) {
+                            let vid = st.active_video_id.clone();
+                            let revs = st
+                                .active_launch_revision
+                                .zip(st.active_stop_revision)
+                                .or(expected_revs);
+                            let mut apply_paused = || {
+                                st.paused = true;
+                                if let Some(stream) = st.audio_stream.take() {
+                                    stream.abort();
+                                }
+                            };
+                            if let Some(vid) = vid {
+                                if let Some((l, s)) = revs {
+                                    if !self
+                                        .0
+                                        .youtube
+                                        .update_playback_progress_and_run_if_revisions(
+                                            Some(&vid),
+                                            l,
+                                            s,
+                                            None,
+                                            None,
+                                            Some(YouTubeStatus::Paused),
+                                            None,
+                                            |owned, _pb| {
+                                                if owned {
+                                                    apply_paused();
+                                                }
+                                                owned
+                                            },
+                                        )
+                                    {
+                                        return;
+                                    }
+                                } else {
+                                    self.0.youtube.update_playback_progress(
+                                        Some(&vid),
+                                        None,
+                                        None,
+                                        Some(YouTubeStatus::Paused),
+                                        None,
+                                    );
+                                    apply_paused();
+                                }
+                            } else if let Some((l, s)) = revs {
+                                if self
+                                    .0
+                                    .youtube
+                                    .run_if_revisions(expected_vid, l, s, apply_paused)
+                                    .is_none()
+                                {
                                     return;
                                 }
-                            }
-                            st.paused = true;
-                            if let Some(stream) = st.audio_stream.take() {
-                                stream.abort();
+                            } else {
+                                apply_paused();
                             }
                         }
                         (self.0.ui_wake)();
@@ -1240,34 +1362,53 @@ impl YouTubePlayer {
                             if !self.child_matches_locked(&st, generation, child_seq) {
                                 return;
                             }
-                            let eff_vid = st.active_video_id.as_deref().or(expected_vid);
+                            #[cfg(test)]
+                            {
+                                let hook = self.0.event_before_playback_lock_hook.lock().unwrap().take();
+                                if let Some(cb) = hook {
+                                    cb();
+                                }
+                            }
+                            let eff_vid = st.active_video_id.clone();
+                            let eff_vid_ref = eff_vid.as_deref().or(expected_vid);
                             let eff_revs = st
                                 .active_launch_revision
                                 .zip(st.active_stop_revision)
                                 .or(expected_revs);
-                            let (pb, cur_launch, cur_stop) =
-                                self.0.youtube.playback_with_revisions();
-                            let session_owned = eff_revs.is_none_or(|(l, s)| {
-                                l == cur_launch
-                                    && s == cur_stop
-                                    && eff_vid.is_none_or(|v| pb.video_id.as_deref() == Some(v))
+                            let updated = self.0.youtube.with_playback_locked(|pb, cur_launch, cur_stop| {
+                                let session_owned = eff_revs.is_none_or(|(l, s)| {
+                                    l == cur_launch
+                                        && s == cur_stop
+                                        && eff_vid_ref.is_none_or(|v| pb.video_id.as_deref() == Some(v))
+                                });
+                                let keep_eos_active = pb.eos_countdown_secs.is_some();
+                                let service_idle = matches!(
+                                    pb.status,
+                                    YouTubeStatus::Idle | YouTubeStatus::Browsing
+                                );
+                                if !session_owned && !service_idle {
+                                    return false;
+                                }
+                                #[cfg(test)]
+                                {
+                                    let hook = self.0.event_in_playback_lock_hook.lock().unwrap().take();
+                                    if let Some(cb) = hook {
+                                        cb();
+                                    }
+                                }
+                                if let Some(stream) = st.audio_stream.take() {
+                                    stream.finish();
+                                }
+                                st.paused = false;
+                                if !keep_eos_active {
+                                    NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+                                }
+                                NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+                                true
                             });
-                            let keep_eos_active = pb.eos_countdown_secs.is_some();
-                            let service_idle = matches!(
-                                pb.status,
-                                YouTubeStatus::Idle | YouTubeStatus::Browsing
-                            );
-                            if !session_owned && !service_idle {
+                            if !updated {
                                 return;
                             }
-                            if let Some(stream) = st.audio_stream.take() {
-                                stream.finish();
-                            }
-                            st.paused = false;
-                            if !keep_eos_active {
-                                NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-                            }
-                            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                         }
                         (self.0.ui_wake)();
                     }
@@ -1275,37 +1416,56 @@ impl YouTubePlayer {
                 }
             }
             YouTubePlayerEvent::Eos => {
-                let (vid, launch_rev, stop_rev, audio_only) = {
+                let Some((vid, launch_rev, stop_rev, audio_only)) = ({
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
                         return;
                     }
-                    let eff_vid = st.active_video_id.as_deref().or(expected_vid);
+                    #[cfg(test)]
+                    {
+                        let hook = self.0.event_before_playback_lock_hook.lock().unwrap().take();
+                        if let Some(cb) = hook {
+                            cb();
+                        }
+                    }
+                    let eff_vid = st.active_video_id.clone();
+                    let eff_vid_ref = eff_vid.as_deref().or(expected_vid);
                     let eff_revs = st
                         .active_launch_revision
                         .zip(st.active_stop_revision)
                         .or(expected_revs);
-                    if let Some((l, s)) = eff_revs
-                        && !self.0.youtube.matches_playback_revisions(eff_vid, l, s)
-                    {
-                        return;
+                    let mut apply_eos = || {
+                        #[cfg(test)]
+                        {
+                            let hook = self.0.event_in_playback_lock_hook.lock().unwrap().take();
+                            if let Some(cb) = hook {
+                                cb();
+                            }
+                        }
+                        if let Some(stream) = st.audio_stream.take() {
+                            stream.finish();
+                        }
+                        st.paused = false;
+                        st.seek_hold = None;
+                        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+                        (
+                            st.active_video_id.take(),
+                            st.active_launch_revision
+                                .take()
+                                .or(expected_revs.map(|r| r.0)),
+                            st.active_stop_revision
+                                .take()
+                                .or(expected_revs.map(|r| r.1)),
+                            st.audio_only,
+                        )
+                    };
+                    if let Some((l, s)) = eff_revs {
+                        self.0.youtube.run_if_revisions(eff_vid_ref, l, s, apply_eos)
+                    } else {
+                        Some(self.0.youtube.with_playback_locked(|_pb, _l, _s| apply_eos()))
                     }
-                    if let Some(stream) = st.audio_stream.take() {
-                        stream.finish();
-                    }
-                    st.paused = false;
-                    st.seek_hold = None;
-                    NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-                    (
-                        st.active_video_id.take(),
-                        st.active_launch_revision
-                            .take()
-                            .or(expected_revs.map(|r| r.0)),
-                        st.active_stop_revision
-                            .take()
-                            .or(expected_revs.map(|r| r.1)),
-                        st.audio_only,
-                    )
+                }) else {
+                    return;
                 };
                 let _ = self.handle_eos_with_step_with_revs(
                     generation,
@@ -1329,6 +1489,7 @@ impl YouTubePlayer {
                         expected_vid,
                         expected_revs,
                         true,
+                        false,
                     )
                 };
                 if should_wake {
@@ -1399,17 +1560,15 @@ impl YouTubePlayer {
             }
             expected_launch_rev = launch_rev.or_else(|| Some(self.0.youtube.launch_revision()));
             expected_stop_rev = stop_rev.or_else(|| Some(self.0.youtube.stop_revision()));
-            match self.0.youtube.start_eos_countdown_if_active(
+            match self.0.youtube.start_eos_countdown_if_active_with_on_finish(
                 vid.as_deref(),
                 expected_launch_rev,
                 expected_stop_rev,
                 5,
+                Self::clear_native_eos_flags,
             ) {
                 EosCountdownTick::Updated => true,
-                EosCountdownTick::FinishWithoutAutoplay => {
-                    Self::clear_native_eos_flags();
-                    false
-                }
+                EosCountdownTick::FinishWithoutAutoplay => false,
                 EosCountdownTick::Superseded => return None,
             }
         };
@@ -1436,15 +1595,15 @@ impl YouTubePlayer {
                     if this.0.generation.load(Ordering::Acquire) != generation {
                         return;
                     }
-                    match this.0.youtube.tick_eos_countdown_if_active(
+                    match this.0.youtube.tick_eos_countdown_if_active_with_on_finish(
                         vid.as_deref(),
                         expected_launch_rev,
                         expected_stop_rev,
                         s,
+                        Self::clear_native_eos_flags,
                     ) {
                         EosCountdownTick::Updated => {}
                         EosCountdownTick::FinishWithoutAutoplay => {
-                            Self::clear_native_eos_flags();
                             drop(_st);
                             (this.0.ui_wake)();
                             return;
@@ -1471,10 +1630,11 @@ impl YouTubePlayer {
                 if this.0.generation.load(Ordering::Acquire) != generation {
                     return;
                 }
-                this.0.youtube.advance_eos_autoplay_if_active(
+                this.0.youtube.advance_eos_autoplay_if_active_with_on_finish(
                     vid.as_deref(),
                     expected_launch_rev,
                     expected_stop_rev,
+                    Self::clear_native_eos_flags,
                 )
             };
             #[cfg(test)]
@@ -1508,10 +1668,7 @@ impl YouTubePlayer {
                             None
                         }
                     }
-                    EosAutoplayAdvance::FinishWithoutAutoplay => {
-                        Self::clear_native_eos_flags();
-                        None
-                    }
+                    EosAutoplayAdvance::FinishWithoutAutoplay => None,
                     EosAutoplayAdvance::Superseded => return,
                 }
             };
@@ -3279,6 +3436,211 @@ mod tests {
             sock.exists(),
             "reaper with dropped Weak<Inner> owner must not unlink video_sock unlocked"
         );
+
+        player.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn youtube_events_fenced_atomically_across_mid_handler_same_video_replay() {
+        use quack_agent::youtube::FixtureYouTubeProvider;
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-event-fence-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                quack_agent::youtube::YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://127.0.0.1:{closed_port}"))
+            .unwrap(),
+        );
+        yt.set_viewer_ready(true);
+        let audio = audio::Player::headless(48_000);
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            Some(audio.clone()),
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        let _ = yt.search("lullaby", 3).await.unwrap();
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (rev1, stop1) = (yt.launch_revision(), yt.stop_revision());
+        let gen1 = {
+            let mut st = lock(&player.0.state);
+            player
+                .commit_play_locked(&mut st, "qkLullaby02", false, (rev1, stop1))
+                .expect("commit_play_locked should accept rev1")
+        };
+        {
+            let mut st = lock(&player.0.state);
+            st.audio_stream = Some(Arc::new(audio.open_stream(YOUTUBE_PCM)));
+        }
+        NATIVE_YT_VISIBLE.store(true, Ordering::Release);
+
+        // 1. Mid-handler gap BEFORE acquiring playback lock (`event_before_playback_lock_hook`):
+        // A same-video service replay committed while `Eos` holds `st` before acquiring `playback`
+        // must cause `Eos` to abort without clearing visibility or active_video_id.
+        let yt_eos = Arc::clone(&yt);
+        let rt = tokio::runtime::Handle::current();
+        *player.0.event_before_playback_lock_hook.lock().unwrap() = Some(Box::new(move || {
+            std::thread::spawn(move || {
+                let _ = rt.block_on(yt_eos.play(Some("qkLullaby02"), None)).unwrap();
+            })
+            .join()
+            .unwrap();
+        }));
+        player.on_event_for_child(
+            YouTubePlayerEvent::Eos,
+            gen1,
+            None,
+            Some("qkLullaby02"),
+            Some((rev1, stop1)),
+        );
+        let rev2 = yt.launch_revision();
+        assert!(rev2 > rev1);
+        assert!(is_active() && is_visible(), "pre-lock replay must keep active/visible true across Eos");
+        assert_eq!(
+            lock(&player.0.state).active_video_id.as_deref(),
+            Some("qkLullaby02"),
+            "Eos fenced after pre-lock replay must keep active_video_id intact"
+        );
+        assert!(
+            lock(&player.0.state).audio_stream.is_some(),
+            "Eos fenced after pre-lock replay must preserve audio_stream"
+        );
+
+        // 2. Same pre-lock replay window before `State("stopped")` acquires `playback`:
+        let yt_stop = Arc::clone(&yt);
+        let rt2 = tokio::runtime::Handle::current();
+        *player.0.event_before_playback_lock_hook.lock().unwrap() = Some(Box::new(move || {
+            std::thread::spawn(move || {
+                let _ = rt2.block_on(yt_stop.play(Some("qkLullaby02"), None)).unwrap();
+            })
+            .join()
+            .unwrap();
+        }));
+        player.on_event_for_child(
+            YouTubePlayerEvent::State {
+                state: "stopped".into(),
+            },
+            gen1,
+            None,
+            Some("qkLullaby02"),
+            Some((rev2, stop1)),
+        );
+        let rev3 = yt.launch_revision();
+        assert!(rev3 > rev2);
+        assert!(is_active() && is_visible(), "pre-lock replay must keep active/visible true across stopped");
+        assert!(
+            lock(&player.0.state).audio_stream.is_some(),
+            "stopped fenced after pre-lock replay must preserve audio_stream"
+        );
+
+        // 3. In-lock guarantee (`event_in_playback_lock_hook`): while `Eos` and `State("stopped")`
+        // mutate player flags, `YouTubeService::playback` stays held so a concurrent `yt.play()`
+        // blocks and cannot advance `launch_revision` until after the handler finishes.
+        let gen3 = {
+            let mut st = lock(&player.0.state);
+            player
+                .commit_play_locked(&mut st, "qkLullaby02", false, (rev3, stop1))
+                .expect("commit_play_locked should accept rev3")
+        };
+        NATIVE_YT_VISIBLE.store(true, Ordering::Release);
+        let replay_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let replay_completed_hook = Arc::clone(&replay_completed);
+        let (spawned_tx, spawned_rx) = std::sync::mpsc::sync_channel(1);
+        let yt_hold = Arc::clone(&yt);
+        let rt3 = tokio::runtime::Handle::current();
+        let replay_handle = Arc::new(Mutex::new(None));
+        let replay_handle_hook = Arc::clone(&replay_handle);
+        *player.0.event_in_playback_lock_hook.lock().unwrap() = Some(Box::new(move || {
+            let h = std::thread::spawn(move || {
+                spawned_tx.send(()).unwrap();
+                let _ = rt3.block_on(yt_hold.play(Some("qkLullaby02"), None)).unwrap();
+                replay_completed_hook.store(true, Ordering::Release);
+            });
+            spawned_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !replay_completed.load(Ordering::Acquire),
+                "playback lock must stay held continuously inside Eos flag writes"
+            );
+            *replay_handle_hook.lock().unwrap() = Some(h);
+        }));
+        player.on_event_for_child(
+            YouTubePlayerEvent::Eos,
+            gen3,
+            None,
+            Some("qkLullaby02"),
+            Some((rev3, stop1)),
+        );
+        if let Some(h) = replay_handle.lock().unwrap().take() {
+            tokio::task::spawn_blocking(move || h.join().unwrap())
+                .await
+                .unwrap();
+        }
+        let rev4 = yt.launch_revision();
+        assert!(rev4 > rev3, "concurrent replay should proceed once Eos releases playback");
+
+        // Same in-lock guarantee for `State("stopped")`:
+        let gen4 = {
+            let mut st = lock(&player.0.state);
+            player
+                .commit_play_locked(&mut st, "qkLullaby02", false, (rev4, stop1))
+                .expect("commit_play_locked should accept rev4")
+        };
+        NATIVE_YT_VISIBLE.store(true, Ordering::Release);
+        let stop_replay_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_replay_completed_hook = Arc::clone(&stop_replay_completed);
+        let (stop_spawned_tx, stop_spawned_rx) = std::sync::mpsc::sync_channel(1);
+        let yt_hold_stop = Arc::clone(&yt);
+        let rt4 = tokio::runtime::Handle::current();
+        let stop_replay_handle = Arc::new(Mutex::new(None));
+        let stop_replay_handle_hook = Arc::clone(&stop_replay_handle);
+        *player.0.event_in_playback_lock_hook.lock().unwrap() = Some(Box::new(move || {
+            let h = std::thread::spawn(move || {
+                stop_spawned_tx.send(()).unwrap();
+                let _ = rt4.block_on(yt_hold_stop.play(Some("qkLullaby02"), None)).unwrap();
+                stop_replay_completed_hook.store(true, Ordering::Release);
+            });
+            stop_spawned_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !stop_replay_completed.load(Ordering::Acquire),
+                "playback lock must stay held continuously inside State(\"stopped\") flag writes"
+            );
+            *stop_replay_handle_hook.lock().unwrap() = Some(h);
+        }));
+        player.on_event_for_child(
+            YouTubePlayerEvent::State {
+                state: "stopped".into(),
+            },
+            gen4,
+            None,
+            Some("qkLullaby02"),
+            Some((rev4, stop1)),
+        );
+        if let Some(h) = stop_replay_handle.lock().unwrap().take() {
+            tokio::task::spawn_blocking(move || h.join().unwrap())
+                .await
+                .unwrap();
+        }
+        assert!(yt.launch_revision() > rev4, "concurrent replay should proceed once State(\"stopped\") releases playback");
 
         player.shutdown();
         let _ = fs::remove_dir_all(&dir);
