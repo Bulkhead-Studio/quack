@@ -1181,8 +1181,8 @@ impl QuackUiDriver {
                     }
                     "stop" => {
                         self.qa.youtube_frame = None;
-                        self.controller.stop_youtube_receiver();
-                        let _ = self.controller.runtime.ctx.youtube.stop();
+                        let rev = self.controller.stop_youtube_receiver();
+                        self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
                         self.project(screen);
                         let _ = reply.send(Ok(json!({ "active": false })));
                     }
@@ -2280,8 +2280,8 @@ impl QuackUiDriver {
                 screen.set_music_cover(None, false);
                 screen.set_music_lyrics_open(false);
                 screen.set_music_lyrics("", "", "", "");
-                self.controller.stop_youtube_receiver();
-                let _ = self.controller.runtime.ctx.youtube.stop();
+                let rev = self.controller.stop_youtube_receiver();
+                self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
                 let _ = self.core_tx.send(CoreEvent::QaMirror(None));
                 self.project(screen);
                 self.qa.timeline.push("play_external_media", json!({ "action": "stop" }));

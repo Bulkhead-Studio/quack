@@ -268,8 +268,7 @@ impl QuackApplianceController {
             self.stop_local_music();
             self.runtime.ctx.sounds.close();
             self.runtime.ctx.ambient.stop();
-            let _ = self.runtime.ctx.youtube.stop();
-            self.stop_youtube_receiver();
+            let _ = self.stop_youtube_receiver();
         }
         self.runtime.ctx.music.set_external_session(ext);
         *self.airplay_music.lock().unwrap() = music;
@@ -441,8 +440,8 @@ impl QuackUiDriver {
             }
             self.controller.runtime.ctx.sounds.close();
             self.controller.runtime.ctx.ambient.stop();
-            let _ = self.controller.runtime.ctx.youtube.stop();
-            self.controller.stop_youtube_receiver();
+            let rev = self.controller.stop_youtube_receiver();
+            self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
         }
         self.last_mirror_active = mirror_active;
 
@@ -508,8 +507,8 @@ impl QuackUiDriver {
             }
             self.controller.runtime.ctx.sounds.close();
             self.controller.runtime.ctx.ambient.stop();
-            let _ = self.controller.runtime.ctx.youtube.stop();
-            self.controller.stop_youtube_receiver();
+            let rev = self.controller.stop_youtube_receiver();
+            self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
             self.controller.runtime.ctx.screensaver.stop();
             screen.set_screensaver_active(false);
             let current_page = screen.get_page();
@@ -558,8 +557,8 @@ impl QuackUiDriver {
             if self.controller.runtime.ctx.ambient.state().active {
                 self.controller.runtime.ctx.ambient.stop();
             }
-            let _ = self.controller.runtime.ctx.youtube.stop();
-            self.controller.stop_youtube_receiver();
+            let rev = self.controller.stop_youtube_receiver();
+            self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(rev);
             if airplay.as_ref().is_some_and(|s| s.is_audio_session()) {
                 let _ = self.core_tx.send(CoreEvent::Ui(
                     crate::core::UiEvent::MusicTransport {
@@ -1078,43 +1077,84 @@ pub(super) struct NativeYouTubeControls {
     control_rev: u64,
     seek_rev: u64,
     status: Option<YouTubeStatus>,
+    revs: Option<(u64, u64)>,
 }
 
 impl NativeYouTubeControls {
-    pub(super) fn take_changes(
-        &mut self, status: YouTubeStatus, control_rev: u64, seek_rev: u64,
+    pub(super) fn pending_changes(
+        &self,
+        status: YouTubeStatus,
+        control_rev: u64,
+        seek_rev: u64,
+        revs: (u64, u64),
     ) -> (Option<YouTubeStatus>, bool) {
-        let changed_status = (self.control_rev != control_rev && self.status != Some(status))
+        let session_changed = self.revs.is_some_and(|prev| prev != revs);
+        let changed_status = ((self.control_rev != control_rev || session_changed)
+            && (session_changed || self.status != Some(status)))
             .then_some(status);
         let seek = self.seek_rev != seek_rev
             && matches!(status, YouTubeStatus::Playing | YouTubeStatus::Paused);
+        (changed_status, seek)
+    }
+
+    pub(super) fn commit_status(
+        &mut self,
+        status: YouTubeStatus,
+        control_rev: u64,
+        revs: (u64, u64),
+    ) {
         self.control_rev = control_rev;
-        self.seek_rev = seek_rev;
         self.status = Some(status);
+        self.revs = Some(revs);
+    }
+
+    pub(super) fn commit_seek(&mut self, seek_rev: u64) {
+        self.seek_rev = seek_rev;
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_changes(
+        &mut self,
+        status: YouTubeStatus,
+        control_rev: u64,
+        seek_rev: u64,
+    ) -> (Option<YouTubeStatus>, bool) {
+        let revs = self.revs.unwrap_or((0, 0));
+        let (changed_status, seek) = self.pending_changes(status, control_rev, seek_rev, revs);
+        self.commit_status(status, control_rev, revs);
+        if seek || self.seek_rev != seek_rev {
+            self.commit_seek(seek_rev);
+        }
         (changed_status, seek)
     }
 }
 
+#[derive(Default)]
+struct NativeYouTubeUiSync {
+    video: Option<crate::youtube_player::UiYouTubeVideo>,
+    controls: NativeYouTubeControls,
+    thumbs: Arc<Mutex<YouTubeThumbCache>>,
+    last_browse_sig: Option<(String, Vec<String>, u64)>,
+    last_up_next_sig: Option<(Vec<String>, u64)>,
+    last_ext_sig: Option<(i32, i32, bool, i32)>,
+    last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
+    last_yt_playing: bool,
+}
+
+thread_local! {
+    static NATIVE_YT_UI: std::cell::RefCell<NativeYouTubeUiSync> =
+        std::cell::RefCell::new(NativeYouTubeUiSync::default());
+}
+
+#[cfg(test)]
+pub(super) fn reset_native_youtube_ui_sync_for_test() {
+    NATIVE_YT_UI.with(|cell| {
+        *cell.borrow_mut() = NativeYouTubeUiSync::default();
+    });
+}
+
 impl QuackUiDriver {
     pub(super) fn sync_native_youtube_fast(&mut self, screen: &impl Screen) {
-        use std::cell::RefCell;
-
-        #[derive(Default)]
-        struct NativeYouTubeUiSync {
-            video: Option<crate::youtube_player::UiYouTubeVideo>,
-            controls: NativeYouTubeControls,
-            thumbs: Arc<Mutex<YouTubeThumbCache>>,
-            last_browse_sig: Option<(String, Vec<String>, u64)>,
-            last_up_next_sig: Option<(Vec<String>, u64)>,
-            last_ext_sig: Option<(i32, i32, bool, i32)>,
-            last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
-            last_yt_playing: bool,
-        }
-
-        thread_local! {
-            static NATIVE_YT_UI: RefCell<NativeYouTubeUiSync> = RefCell::new(NativeYouTubeUiSync::default());
-        }
-
         let yt_player = self
             .controller
             .ensure_youtube_player(Some(self.player.clone()));
@@ -1123,8 +1163,26 @@ impl QuackUiDriver {
         );
 
         let youtube = &self.controller.runtime.ctx.youtube;
-        if crate::youtube_player::take_stop_requested() {
-            let _ = yt_player.stop_if_current(|commit| commit());
+        if let Some(target_gen) = crate::youtube_player::take_stop_requested_generation()
+            && let Some(new_stop_rev) = yt_player.stop_for_generation(target_gen, |commit| {
+                let mut do_commit = || {
+                    let rev = commit();
+                    #[cfg(feature = "qa")]
+                    crate::ui::webview::qa_set_youtube_active(false);
+                    self.controller
+                        .handled_youtube_stop_revision
+                        .fetch_max(rev, Ordering::AcqRel);
+                    rev
+                };
+                let dial_guard = self.controller.dial.lock().unwrap();
+                if let Some(server) = dial_guard.as_ref() {
+                    let _ = server.commit_stop_and_clear(do_commit);
+                } else {
+                    let _ = do_commit();
+                }
+            })
+        {
+            self.last_youtube_stop_revision = self.last_youtube_stop_revision.max(new_stop_rev);
         }
         let (pb, control_rev, seek_rev, launch_rev, stop_rev) =
             youtube.playback_control_with_revisions();
@@ -1149,21 +1207,27 @@ impl QuackUiDriver {
 
         let (frame, browse_rows, up_next_rows, ext_update, meta_changed, stopped_now) = NATIVE_YT_UI.with(|cell| {
             let mut st = cell.borrow_mut();
-            let (status, seek) = st.controls.take_changes(pb.status, control_rev, seek_rev);
-            match status {
-                Some(YouTubeStatus::Paused) => {
-                    let _ = yt_player.pause_for_revisions(launch_rev, stop_rev);
-                }
-                Some(YouTubeStatus::Playing) => {
-                    let _ = yt_player.resume_for_revisions(launch_rev, stop_rev);
-                }
+            let revs = (launch_rev, stop_rev);
+            let (status, seek) = st
+                .controls
+                .pending_changes(pb.status, control_rev, seek_rev, revs);
+            let status_applied = match status {
+                Some(YouTubeStatus::Paused) => yt_player.pause_for_revisions(launch_rev, stop_rev),
+                Some(YouTubeStatus::Playing) => yt_player.resume_for_revisions(launch_rev, stop_rev),
                 Some(YouTubeStatus::Idle | YouTubeStatus::Browsing) => {
-                    let _ = yt_player.stop_player_if_service_idle(launch_rev, stop_rev, || ());
+                    yt_player.stop_player_if_service_idle(launch_rev, stop_rev, || ())
                 }
-                None => {}
+                None => true,
+            };
+            if status_applied {
+                st.controls.commit_status(pb.status, control_rev, revs);
             }
             if seek {
-                let _ = yt_player.seek_for_revisions(pb.position_secs, launch_rev, stop_rev);
+                if yt_player.seek_for_revisions(pb.position_secs, launch_rev, stop_rev) {
+                    st.controls.commit_seek(seek_rev);
+                }
+            } else if !yt_playing {
+                st.controls.commit_seek(seek_rev);
             }
 
             // Drop the previous helper's cached pixels when a different video is selected.
@@ -1402,7 +1466,7 @@ impl QuackUiDriver {
                         stop_rev,
                         || {
                             if let Some(ref srv) = *self.controller.dial.lock().unwrap() {
-                                srv.mark_youtube_running_at_stop_rev(vid, stop_rev);
+                                srv.mark_youtube_running_for_revisions(vid, launch_rev, stop_rev);
                             }
                         },
                     );

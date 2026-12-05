@@ -2305,6 +2305,23 @@ impl YouTubeService {
         expected_stop_revision: u64,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
+        self.clear_eos_countdown_and_run_with_state_if_revisions(
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+            |_| f(),
+        )
+    }
+
+    /// Execute `f(&pb)` while holding `self.playback` and clear `eos_countdown_secs` iff session
+    /// ownership still matches `(expected_video_id, expected_launch_revision, expected_stop_revision)`.
+    pub fn clear_eos_countdown_and_run_with_state_if_revisions<R>(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        f: impl FnOnce(&YouTubePlaybackState) -> R,
+    ) -> Option<R> {
         let mut pb = self.playback.lock().unwrap();
         if !self.eos_session_matches_locked(
             &pb,
@@ -2315,7 +2332,7 @@ impl YouTubeService {
             return None;
         }
         pb.eos_countdown_secs = None;
-        Some(f())
+        Some(f(&pb))
     }
 
     pub fn clear_eos_countdown_for_video_and_revisions(&self, video_id: &str) -> Option<(u64, u64)> {
@@ -2949,35 +2966,72 @@ impl YouTubeService {
         stopped
     }
 
-    /// Atomically transition playback to `Idle` ONLY when `(launch_revision, stop_revision)` still
-    /// matches, service is neither `Idle` nor in an EOS countdown, and `predicate()` holds under
-    /// `self.playback`. Invokes `on_stopped(new_stop_rev)` while holding `self.playback`.
-    pub fn stop_if_revisions_when_inactive(
+    fn stop_with_try_commit_for_revisions(
         &self,
         expected_launch_rev: u64,
         expected_stop_rev: u64,
-        predicate: impl FnOnce() -> bool,
-        on_stopped: impl FnOnce(u64),
+        allow_pb: impl FnOnce(&YouTubePlaybackState) -> bool,
+        try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
     ) -> Option<u64> {
         let mut pb = self.playback.lock().unwrap();
         if self.launch_revision.load(Ordering::Acquire) != expected_launch_rev
             || self.stop_revision.load(Ordering::Acquire) != expected_stop_rev
-            || pb.status == YouTubeStatus::Idle
-            || pb.eos_countdown_secs.is_some()
-            || !predicate()
+            || !allow_pb(&pb)
         {
             return None;
         }
-        let autoplay_next = pb.autoplay_next;
-        *pb = YouTubePlaybackState {
-            viewer_backend: self.viewer_backend,
-            autoplay_next,
-            ..YouTubePlaybackState::default()
+        let mut committed = None;
+        let mut commit = || -> u64 {
+            if let Some(rev) = committed {
+                return rev;
+            }
+            let autoplay_next = pb.autoplay_next;
+            *pb = YouTubePlaybackState {
+                viewer_backend: self.viewer_backend,
+                autoplay_next,
+                ..YouTubePlaybackState::default()
+            };
+            let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            self.control_revision.fetch_add(1, Ordering::Relaxed);
+            committed = Some(new_stop_rev);
+            new_stop_rev
         };
-        let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        self.control_revision.fetch_add(1, Ordering::Relaxed);
-        on_stopped(new_stop_rev);
-        Some(new_stop_rev)
+        try_commit(&mut commit);
+        committed
+    }
+
+    /// Atomically transition playback to `Idle` and bump `stop_revision` ONLY when
+    /// `(launch_revision, stop_revision)` still matches, service is active (`Playing`/`Paused`),
+    /// and `try_commit` invokes its commit callback while holding `self.playback`.
+    pub fn stop_if_active_for_revisions(
+        &self,
+        expected_launch_rev: u64,
+        expected_stop_rev: u64,
+        try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
+    ) -> Option<u64> {
+        self.stop_with_try_commit_for_revisions(
+            expected_launch_rev,
+            expected_stop_rev,
+            |pb| matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused),
+            try_commit,
+        )
+    }
+
+    /// Atomically transition playback to `Idle` ONLY when `(launch_revision, stop_revision)` still
+    /// matches, service is neither `Idle` nor in an EOS countdown, and `try_commit` invokes its
+    /// commit callback while holding `self.playback`.
+    pub fn stop_if_revisions_when_inactive(
+        &self,
+        expected_launch_rev: u64,
+        expected_stop_rev: u64,
+        try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
+    ) -> Option<u64> {
+        self.stop_with_try_commit_for_revisions(
+            expected_launch_rev,
+            expected_stop_rev,
+            |pb| pb.status != YouTubeStatus::Idle && pb.eos_countdown_secs.is_none(),
+            try_commit,
+        )
     }
 
     /// Generate a fresh YouTube Lounge `screenId`.

@@ -41,14 +41,32 @@ const MAX_AUDIO_QUEUE: Duration = Duration::from_millis(800);
 const STALL_DISCONNECT_AFTER: Duration = Duration::from_secs(6);
 
 static NATIVE_YT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_YT_ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static NATIVE_YT_VISIBLE: AtomicBool = AtomicBool::new(false);
-static NATIVE_YT_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static NATIVE_YT_STOP_REQUESTED_GEN: AtomicU64 = AtomicU64::new(0);
+const STOP_REQUEST_UNSCOPED_SENTINEL: u64 = u64::MAX;
 #[cfg(test)]
 pub(crate) static NATIVE_YT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn set_native_active(generation: u64) {
+    NATIVE_YT_ACTIVE_GEN.store(generation, Ordering::Release);
+    NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+}
+
+fn clear_native_active() {
+    NATIVE_YT_ACTIVE_GEN.store(0, Ordering::Release);
+    NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+}
 
 /// True when native GStreamer YouTube playback is active (playing or paused).
 pub fn is_active() -> bool {
     NATIVE_YT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Generation of the currently active native GStreamer YouTube session, if any.
+pub fn active_generation() -> Option<u64> {
+    let active_gen = NATIVE_YT_ACTIVE_GEN.load(Ordering::Acquire);
+    (active_gen != 0 && NATIVE_YT_ACTIVE.load(Ordering::Acquire)).then_some(active_gen)
 }
 
 /// True when native GStreamer YouTube video is actively visible on screen (blocks screensaver).
@@ -58,12 +76,29 @@ pub fn is_visible() -> bool {
 
 /// Signal the active native YouTube supervisor to stop playback cleanly.
 pub fn request_stop() {
-    NATIVE_YT_STOP_REQUESTED.store(true, Ordering::Release);
+    let active_gen = active_generation().unwrap_or(STOP_REQUEST_UNSCOPED_SENTINEL);
+    NATIVE_YT_STOP_REQUESTED_GEN.store(active_gen, Ordering::Release);
+}
+
+/// Signal the currently active native YouTube generation to stop, if one is active.
+/// Returns `false` and leaves any stop request cleared if no session is active.
+pub fn request_stop_for_active() -> bool {
+    let Some(active_gen) = active_generation() else {
+        return false;
+    };
+    NATIVE_YT_STOP_REQUESTED_GEN.store(active_gen, Ordering::Release);
+    true
 }
 
 /// Consume any pending stop request raised via `webview::request_close_youtube` shims.
 pub fn take_stop_requested() -> bool {
-    NATIVE_YT_STOP_REQUESTED.swap(false, Ordering::AcqRel)
+    NATIVE_YT_STOP_REQUESTED_GEN.swap(0, Ordering::AcqRel) != 0
+}
+
+/// Consume any generation-scoped pending stop request raised by `request_stop_for_active`.
+pub fn take_stop_requested_generation() -> Option<u64> {
+    let target_gen = NATIVE_YT_STOP_REQUESTED_GEN.swap(0, Ordering::AcqRel);
+    (target_gen != 0 && target_gen != STOP_REQUEST_UNSCOPED_SENTINEL).then_some(target_gen)
 }
 
 /// Structured telemetry/lifecycle events emitted by `quack-video-player` on stdout as `@yt <json>`.
@@ -171,6 +206,7 @@ struct InnerState {
     active_video_id: Option<String>,
     active_launch_revision: Option<u64>,
     active_stop_revision: Option<u64>,
+    eos_revisions: Option<(u64, u64)>,
     audio_only: bool,
     paused: bool,
     stats: YouTubePlayerStats,
@@ -180,6 +216,13 @@ struct InnerState {
     last_reported_pos_secs: Option<u64>,
     seek_allow_pos_release: bool,
     seek_min_fence_until: Option<Instant>,
+}
+
+impl InnerState {
+    fn owns_revisions(&self, expected_launch_rev: u64, expected_stop_rev: u64) -> bool {
+        self.active_launch_revision == Some(expected_launch_rev)
+            && self.active_stop_revision == Some(expected_stop_rev)
+    }
 }
 
 struct Inner {
@@ -213,6 +256,8 @@ struct Inner {
     event_before_playback_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     event_in_playback_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    stop_before_bump_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct SpawningReset<'a>(&'a Inner);
@@ -257,6 +302,7 @@ impl YouTubePlayer {
                 active_video_id: None,
                 active_launch_revision: None,
                 active_stop_revision: None,
+                eos_revisions: None,
                 audio_only: false,
                 paused: false,
                 stats: YouTubePlayerStats::default(),
@@ -283,7 +329,17 @@ impl YouTubePlayer {
             event_before_playback_lock_hook: Mutex::new(None),
             #[cfg(test)]
             event_in_playback_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            stop_before_bump_hook: Mutex::new(None),
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stop_before_bump_hook_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self.0.stop_before_bump_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Attach or update the shared `audio::Player` once the audio subsystem is bound.
@@ -342,17 +398,18 @@ impl YouTubePlayer {
         on_commit: impl FnOnce(),
     ) -> Option<u64> {
         let (launch_rev, stop_rev) = expected_revs;
-        self.0.youtube.clear_eos_countdown_and_run_if_revisions(
+        self.0.youtube.clear_eos_countdown_and_run_with_state_if_revisions(
             Some(video_id),
             launch_rev,
             stop_rev,
-            || {
+            |pb| {
                 let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 st.active_video_id = Some(video_id.to_owned());
                 st.active_launch_revision = Some(launch_rev);
                 st.active_stop_revision = Some(stop_rev);
+                st.eos_revisions = None;
                 st.audio_only = audio_only;
-                st.paused = false;
+                st.paused = pb.status == YouTubeStatus::Paused;
                 st.stats = YouTubePlayerStats::default();
                 st.seek_hold = None;
                 st.audio_seek_fence_until = None;
@@ -363,7 +420,7 @@ impl YouTubePlayer {
                     stream.abort();
                 }
                 self.schedule_reap_locked(st);
-                NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+                set_native_active(generation);
                 NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                 on_commit();
                 generation
@@ -376,6 +433,39 @@ impl YouTubePlayer {
         let mut st = lock(&self.0.state);
         self.commit_play_locked(&mut st, video_id, false, (launch_rev, stop_rev))
             .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused_for_test(&self) -> bool {
+        lock(&self.0.state).paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_generation_for_test(&self) -> u64 {
+        self.0.generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_mock_child_for_test(
+        &self,
+    ) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(16);
+        let child_seq = self.0.next_child_seq.fetch_add(1, Ordering::Relaxed);
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep mock helper");
+        let mut st = lock(&self.0.state);
+        self.schedule_reap_locked(&mut st);
+        st.child = Some(ChildProcess {
+            child,
+            commands: tx,
+            seq: child_seq,
+        });
+        rx
     }
 
     fn spawn_play_tasks(
@@ -594,8 +684,9 @@ impl YouTubePlayer {
         st.active_video_id = None;
         st.active_launch_revision = None;
         st.active_stop_revision = None;
+        st.eos_revisions = None;
         if clear_flags {
-            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            clear_native_active();
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         }
     }
@@ -817,6 +908,9 @@ impl YouTubePlayer {
 
     pub fn pause_for_revisions(&self, expected_launch_rev: u64, expected_stop_rev: u64) -> bool {
         let mut st = lock(&self.0.state);
+        if !st.owns_revisions(expected_launch_rev, expected_stop_rev) {
+            return false;
+        }
         self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
             if cur_l != expected_launch_rev
                 || cur_s != expected_stop_rev
@@ -836,6 +930,9 @@ impl YouTubePlayer {
 
     pub fn resume_for_revisions(&self, expected_launch_rev: u64, expected_stop_rev: u64) -> bool {
         let mut st = lock(&self.0.state);
+        if !st.owns_revisions(expected_launch_rev, expected_stop_rev) {
+            return false;
+        }
         self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
             if cur_l != expected_launch_rev
                 || cur_s != expected_stop_rev
@@ -864,6 +961,9 @@ impl YouTubePlayer {
     ) -> bool {
         let armed_at = {
             let mut st = lock(&self.0.state);
+            if !st.owns_revisions(expected_launch_rev, expected_stop_rev) {
+                return false;
+            }
             self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
                 if cur_l != expected_launch_rev
                     || cur_s != expected_stop_rev
@@ -887,6 +987,7 @@ impl YouTubePlayer {
         st.active_video_id = None;
         st.active_launch_revision = None;
         st.active_stop_revision = None;
+        st.eos_revisions = None;
         st.paused = false;
         st.seek_hold = None;
         st.audio_seek_fence_until = None;
@@ -896,7 +997,7 @@ impl YouTubePlayer {
         if let Some(stream) = st.audio_stream.take() {
             stream.abort();
         }
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+        clear_native_active();
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         if clear_service_eos {
             self.0.youtube.set_eos_countdown(None);
@@ -920,7 +1021,16 @@ impl YouTubePlayer {
             self.0
                 .youtube
                 .stop_if_current(|commit_service_stop| {
+                    let mut committed = false;
                     let mut commit_all = || {
+                        if committed {
+                            return;
+                        }
+                        committed = true;
+                        #[cfg(test)]
+                        if let Some(hook) = self.0.stop_before_bump_hook.lock().unwrap().take() {
+                            hook();
+                        }
                         commit_service_stop();
                         self.stop_player_locked(&mut st, false);
                     };
@@ -936,23 +1046,84 @@ impl YouTubePlayer {
 
     /// Atomically stop both `YouTubeService` and `YouTubePlayer` ONLY when service revisions
     /// still match `(expected_launch_rev, expected_stop_rev)`, the service is active and not in
-    /// EOS countdown, and `predicate()` holds under `YouTubePlayer::state -> YouTubeService::playback`.
+    /// EOS countdown, and `try_commit` invokes its commit callback under `state -> playback`.
     pub fn stop_if_revisions_when_inactive(
         &self,
         expected_launch_rev: u64,
         expected_stop_rev: u64,
-        predicate: impl FnOnce() -> bool,
-        on_stopped: impl FnOnce(u64),
+        try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
     ) -> Option<u64> {
         let stopped = {
             let mut st = lock(&self.0.state);
             self.0.youtube.stop_if_revisions_when_inactive(
                 expected_launch_rev,
                 expected_stop_rev,
-                predicate,
-                |new_stop_rev| {
-                    self.stop_player_locked(&mut st, false);
-                    on_stopped(new_stop_rev);
+                |commit_service_stop| {
+                    let mut committed: Option<u64> = None;
+                    let mut commit_all = || -> u64 {
+                        if let Some(rev) = committed {
+                            return rev;
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = self.0.stop_before_bump_hook.lock().unwrap().take() {
+                            hook();
+                        }
+                        let new_stop_rev = commit_service_stop();
+                        self.stop_player_locked(&mut st, false);
+                        committed = Some(new_stop_rev);
+                        new_stop_rev
+                    };
+                    try_commit(&mut commit_all);
+                },
+            )
+        };
+        if stopped.is_some() {
+            (self.0.ui_wake)();
+        }
+        stopped
+    }
+
+    /// Atomically stop both `YouTubeService` and `YouTubePlayer` ONLY when `target_gen` is still
+    /// the live active generation and service revisions still match what `target_gen` owns.
+    pub fn stop_for_generation(
+        &self,
+        target_gen: u64,
+        try_commit: impl FnOnce(&mut dyn FnMut() -> u64),
+    ) -> Option<u64> {
+        let stopped = {
+            let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != target_gen
+                || NATIVE_YT_ACTIVE_GEN.load(Ordering::Acquire) != target_gen
+                || !NATIVE_YT_ACTIVE.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            let Some((expected_l, expected_s)) = st
+                .active_launch_revision
+                .zip(st.active_stop_revision)
+                .or(st.eos_revisions)
+            else {
+                return None;
+            };
+            self.0.youtube.stop_if_active_for_revisions(
+                expected_l,
+                expected_s,
+                |commit_service_stop| {
+                    let mut committed: Option<u64> = None;
+                    let mut commit_all = || -> u64 {
+                        if let Some(rev) = committed {
+                            return rev;
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = self.0.stop_before_bump_hook.lock().unwrap().take() {
+                            hook();
+                        }
+                        let new_stop_rev = commit_service_stop();
+                        self.stop_player_locked(&mut st, false);
+                        committed = Some(new_stop_rev);
+                        new_stop_rev
+                    };
+                    try_commit(&mut commit_all);
                 },
             )
         };
@@ -997,11 +1168,12 @@ impl YouTubePlayer {
         let (child, reaper) = {
             let mut st = lock(&self.0.state);
             self.0.generation.fetch_add(1, Ordering::AcqRel);
-            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+            clear_native_active();
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
             st.active_video_id = None;
             st.active_launch_revision = None;
             st.active_stop_revision = None;
+            st.eos_revisions = None;
             if let Some(stream) = st.audio_stream.take() {
                 stream.abort();
             }
@@ -1438,7 +1610,7 @@ impl YouTubePlayer {
                             let apply_playing = || {
                                 st.paused = false;
                                 let visible = !st.audio_only;
-                                NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+                                set_native_active(generation);
                                 NATIVE_YT_VISIBLE.store(visible, Ordering::Release);
                             };
                             if !self.0.youtube.update_transport_state_if_active(
@@ -1527,7 +1699,7 @@ impl YouTubePlayer {
                                 }
                                 st.paused = false;
                                 if !keep_eos_active {
-                                    NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+                                    clear_native_active();
                                 }
                                 NATIVE_YT_VISIBLE.store(false, Ordering::Release);
                                 true
@@ -1574,14 +1746,19 @@ impl YouTubePlayer {
                         st.paused = false;
                         st.seek_hold = None;
                         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+                        let eos_l = st
+                            .active_launch_revision
+                            .take()
+                            .or(expected_revs.map(|r| r.0));
+                        let eos_s = st
+                            .active_stop_revision
+                            .take()
+                            .or(expected_revs.map(|r| r.1));
+                        st.eos_revisions = eos_l.zip(eos_s);
                         (
                             st.active_video_id.take(),
-                            st.active_launch_revision
-                                .take()
-                                .or(expected_revs.map(|r| r.0)),
-                            st.active_stop_revision
-                                .take()
-                                .or(expected_revs.map(|r| r.1)),
+                            eos_l,
+                            eos_s,
                             st.audio_only,
                         )
                     };
@@ -1626,7 +1803,7 @@ impl YouTubePlayer {
     }
 
     fn clear_native_eos_flags() {
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+        clear_native_active();
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
     }
 
@@ -1680,7 +1857,7 @@ impl YouTubePlayer {
         let expected_launch_rev;
         let expected_stop_rev;
         let should_countdown = {
-            let _st = lock(&self.0.state);
+            let mut st = lock(&self.0.state);
             if self.0.generation.load(Ordering::Acquire) != generation {
                 return None;
             }
@@ -1694,8 +1871,14 @@ impl YouTubePlayer {
                 Self::clear_native_eos_flags,
             ) {
                 EosCountdownTick::Updated => true,
-                EosCountdownTick::FinishWithoutAutoplay => false,
-                EosCountdownTick::Superseded => return None,
+                EosCountdownTick::FinishWithoutAutoplay => {
+                    st.eos_revisions = None;
+                    false
+                }
+                EosCountdownTick::Superseded => {
+                    st.eos_revisions = None;
+                    return None;
+                }
             }
         };
         (self.0.ui_wake)();
@@ -1717,7 +1900,7 @@ impl YouTubePlayer {
                     }
                 }
                 {
-                    let _st = lock(&this.0.state);
+                    let mut st = lock(&this.0.state);
                     if this.0.generation.load(Ordering::Acquire) != generation {
                         return;
                     }
@@ -1730,11 +1913,15 @@ impl YouTubePlayer {
                     ) {
                         EosCountdownTick::Updated => {}
                         EosCountdownTick::FinishWithoutAutoplay => {
-                            drop(_st);
+                            st.eos_revisions = None;
+                            drop(st);
                             (this.0.ui_wake)();
                             return;
                         }
-                        EosCountdownTick::Superseded => return,
+                        EosCountdownTick::Superseded => {
+                            st.eos_revisions = None;
+                            return;
+                        }
                     }
                 }
                 (this.0.ui_wake)();
@@ -1790,12 +1977,19 @@ impl YouTubePlayer {
                             )
                             .map(|next_gen| (next_gen, next_vid.to_owned(), (*launch_revision, *stop_revision)))
                         } else {
+                            st.eos_revisions = None;
                             Self::clear_native_eos_flags();
                             None
                         }
                     }
-                    EosAutoplayAdvance::FinishWithoutAutoplay => None,
-                    EosAutoplayAdvance::Superseded => return,
+                    EosAutoplayAdvance::FinishWithoutAutoplay => {
+                        st.eos_revisions = None;
+                        None
+                    }
+                    EosAutoplayAdvance::Superseded => {
+                        st.eos_revisions = None;
+                        return;
+                    }
                 }
             };
             let Some((next_gen, next_vid, next_revs)) = next_launch else {
@@ -1905,8 +2099,9 @@ impl YouTubePlayer {
     }
 
     #[allow(dead_code)]
-    fn finish_eos_without_autoplay_locked(&self, _st: &mut InnerState, vid: Option<&str>) {
-        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+    fn finish_eos_without_autoplay_locked(&self, st: &mut InnerState, vid: Option<&str>) {
+        st.eos_revisions = None;
+        clear_native_active();
         NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         self.0.youtube.set_eos_countdown(None);
         let target = if self.0.youtube.last_results().is_empty() {
@@ -4103,6 +4298,182 @@ mod tests {
         );
         assert!(!is_visible(), "late FirstFrame/playing must never restore visibility during EOS countdown");
         assert_eq!(yt.playback_state().eos_countdown_secs, Some(5));
+
+        player.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_close_request_is_generation_and_revision_scoped() {
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeViewerBackend};
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let _ = take_stop_requested();
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-deferred-close-scope-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap(),
+        );
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        // (a) Replacement generation on player rejects deferred close captured on generation A.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l_a, s_a) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l_a, s_a));
+        let gen_a = player.active_generation_for_test();
+        crate::ui::webview::request_close_youtube();
+        let target_a = take_stop_requested_generation().expect("active close must capture gen_a");
+        assert_eq!(target_a, gen_a);
+
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (l_b, s_b) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkLullaby02", l_b, s_b));
+        assert!(
+            player.stop_for_generation(target_a, |commit| {
+                let _ = commit();
+            }).is_none(),
+            "stale deferred close for gen_a must not stop replacement gen_b"
+        );
+        assert_eq!(yt.stop_revision(), s_b);
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkLullaby02"));
+        assert!(is_active());
+
+        // (b) Replacement service revision before player commit also rejects deferred close for gen_b.
+        crate::ui::webview::request_close_youtube();
+        let target_b = take_stop_requested_generation().expect("active close must capture gen_b");
+        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        let (l_c, s_c) = (yt.launch_revision(), yt.stop_revision());
+        assert!(
+            player.stop_for_generation(target_b, |commit| {
+                let _ = commit();
+            }).is_none(),
+            "deferred close for gen_b must not stop newer service revision l_c"
+        );
+        assert_eq!(yt.launch_revision(), l_c);
+        assert_eq!(yt.stop_revision(), s_c);
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkPasta0003"));
+
+        // (c) Voice stop before deferred close runs leaves service Idle without bumping stop_revision again.
+        assert!(player.activate_for_test("qkPasta0003", l_c, s_c));
+        crate::ui::webview::request_close_youtube();
+        let target_c = take_stop_requested_generation().expect("active close must capture gen_c");
+        assert!(yt.stop());
+        let s_after_voice = yt.stop_revision();
+        assert_eq!(s_after_voice, s_c + 1);
+        assert!(
+            player.stop_for_generation(target_c, |commit| {
+                let _ = commit();
+            }).is_none(),
+            "deferred close after service stop must not bump stop_revision again while Idle"
+        );
+        assert_eq!(yt.stop_revision(), s_after_voice);
+
+        // (d) Matching live generation + service revisions stop cleanly and advance stop_revision.
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l_d, s_d) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l_d, s_d));
+        crate::ui::webview::request_close_youtube();
+        let target_d = take_stop_requested_generation().expect("active close must capture gen_d");
+        let stopped_rev = player
+            .stop_for_generation(target_d, |commit| {
+                let _ = commit();
+            })
+            .expect("matching generation and service revisions must stop");
+        assert_eq!(stopped_rev, s_d + 1);
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert!(!is_active());
+        assert!(!request_stop_for_active());
+        assert!(take_stop_requested_generation().is_none());
+
+        player.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn revision_transport_controls_require_player_ownership_and_commit_inherits_paused() {
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeViewerBackend};
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let _ = take_stop_requested();
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-transport-ownership-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap(),
+        );
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        let (l_a, s_a) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkDuckSng01", l_a, s_a));
+        let cmd_rx = player.install_mock_child_for_test();
+
+        // Advance service to B and pause B before YouTubePlayer commits B.
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (l_b, s_b) = (yt.launch_revision(), yt.stop_revision());
+        let _ = yt.control("pause", None).unwrap();
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Paused);
+
+        assert!(!player.pause_for_revisions(l_b, s_b));
+        assert!(!player.seek_for_revisions(42, l_b, s_b));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "service pause/seek for B must never forward commands to previous helper A"
+        );
+        assert!(!player.is_paused_for_test());
+
+        let _ = yt.control("play", None).unwrap();
+        assert!(!player.resume_for_revisions(l_b, s_b));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "service resume for B must never forward commands to previous helper A"
+        );
+
+        let _ = yt.control("pause", None).unwrap();
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Paused);
+
+        // Committing B on YouTubePlayer while service is Paused must initialize st.paused = true.
+        assert!(player.activate_for_test("qkLullaby02", l_b, s_b));
+        assert!(
+            player.is_paused_for_test(),
+            "committing B while YouTubeService is Paused must initialize player paused=true"
+        );
+        assert!(player.pause_for_revisions(l_b, s_b));
+        assert!(!player.resume_for_revisions(l_b, s_b));
+        assert!(player.seek_for_revisions(42, l_b, s_b));
 
         player.shutdown();
         let _ = fs::remove_dir_all(&dir);

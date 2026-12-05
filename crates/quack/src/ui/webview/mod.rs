@@ -290,9 +290,7 @@ pub fn qa_youtube_active() -> bool {
 pub fn request_close_youtube() {
     #[cfg(feature = "qa")]
     QA_YOUTUBE_ACTIVE.store(false, Ordering::Release);
-    if crate::youtube_player::is_active() {
-        crate::youtube_player::request_stop();
-    }
+    let _ = crate::youtube_player::request_stop_for_active();
 }
 
 /// The words of "Casa" in the user's language.

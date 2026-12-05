@@ -109,7 +109,7 @@ fn launch_player_for_revisions(
         if let Some(dial_lock) = dial
             && let Some(ref srv) = *dial_lock.lock().unwrap()
         {
-            srv.mark_youtube_running_at_stop_rev(video_id, stop_rev);
+            srv.mark_youtube_running_for_revisions(video_id, launch_rev, stop_rev);
         }
     };
     let launched = match player {
@@ -1238,7 +1238,7 @@ mod tests {
         let dial = Arc::new(Mutex::new(Some(dial_srv)));
 
         // 3A. StopVideo stops service + player + DIAL atomically, while preserving newer POSTs
-        // whose pending_launch_stop_rev >= new_stop_rev.
+        // whose pending_launch_revs.stop_rev >= new_stop_rev.
         let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
         let (l0, s0) = (yt.launch_revision(), yt.stop_revision());
         assert!(player.activate_for_test("qkLullaby02", l0, s0));
@@ -1247,7 +1247,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .mark_youtube_running_at_stop_rev("qkLullaby02", s0);
+            .mark_youtube_running_for_revisions("qkLullaby02", l0, s0);
         assert!(
             send_dial_http(
                 dial_addr,

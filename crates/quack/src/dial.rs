@@ -149,7 +149,7 @@ struct AppState {
     seq: u64,
     pending_stop_seq: Option<u64>,
     pending_launch_seq: Option<u64>,
-    pending_launch_stop_rev: Option<u64>,
+    pending_launch_revs: Option<(u64, u64)>,
     launched_at_stop_rev: Option<u64>,
 }
 
@@ -286,7 +286,7 @@ impl DialServer {
             }
             DialEvent::LaunchYouTube { seq, .. } if state.pending_launch_seq == Some(*seq) => {
                 state.pending_launch_seq = None;
-                state.pending_launch_stop_rev = None;
+                state.pending_launch_revs = None;
                 state.launched_at_stop_rev = launched_at_stop_rev;
             }
             _ => {}
@@ -339,11 +339,38 @@ impl DialServer {
         }
     }
 
-    /// Mark YouTube as running when playback starts outside DIAL and record `stop_rev` atomically.
-    pub fn mark_youtube_running_at_stop_rev(&self, video_id: &str, stop_rev: u64) {
+    /// Mark YouTube as running when playback starts outside DIAL, superseding any staler pending
+    /// or pre-stop launch and recording `(launch_rev, stop_rev)` / `stop_rev` atomically.
+    pub fn mark_youtube_running_for_revisions(
+        &self,
+        video_id: &str,
+        launch_rev: u64,
+        stop_rev: u64,
+    ) {
         let mut state = self.state.lock().unwrap();
-        if state.launch.is_none() && state.pending_stop_seq.is_none() {
+        if state.pending_stop_seq.is_some() {
+            return;
+        }
+        let superseded_pending = state.pending_launch_seq.is_some()
+            && state.pending_launch_revs.is_some_and(|(pl, ps)| {
+                ps < stop_rev
+                    || (pl < launch_rev
+                        && state
+                            .launch
+                            .as_ref()
+                            .is_some_and(|u| parse_launch_params(u).video_id.is_some()))
+            });
+        let superseded_completed = state.pending_launch_seq.is_none()
+            && state.launch.is_some()
+            && state.launched_at_stop_rev.is_some_and(|rev| rev < stop_rev);
+        if state.launch.is_none() || superseded_pending || superseded_completed {
+            if state.launch.is_some() {
+                state.seq = state.seq.wrapping_add(1);
+            }
             state.launch = Some(YouTubeLaunchUrl(format!("{YOUTUBE_ORIGIN}/tv?v={video_id}")));
+            state.additional_data.clear();
+            state.pending_launch_seq = None;
+            state.pending_launch_revs = None;
             state.launched_at_stop_rev = Some(stop_rev);
         }
     }
@@ -373,19 +400,47 @@ impl DialServer {
         Self::clear_youtube_state_locked(&mut state);
     }
 
-    /// Mark YouTube stopped in DIAL only when neither a DIAL stop/launch owned at `stop_rev` or
-    /// newer is pending nor this completed launch already observed `stop_rev` or newer.
-    pub fn mark_youtube_stopped_for_stop_rev(&self, stop_rev: u64) {
-        let mut state = self.state.lock().unwrap();
+    fn mark_youtube_stopped_for_stop_rev_locked(state: &mut AppState, stop_rev: u64) {
         let protected_pending_launch = state.pending_launch_seq.is_some()
-            && state.pending_launch_stop_rev.is_none_or(|rev| rev >= stop_rev);
+            && state.pending_launch_revs.is_none_or(|(_, rev)| rev >= stop_rev);
         if state.pending_stop_seq.is_some()
             || protected_pending_launch
             || state.launched_at_stop_rev.is_some_and(|rev| rev >= stop_rev)
         {
             return;
         }
-        Self::clear_youtube_state_locked(&mut state);
+        Self::clear_youtube_state_locked(state);
+    }
+
+    /// Mark YouTube stopped in DIAL only when neither a DIAL stop/launch owned at `stop_rev` or
+    /// newer is pending nor this completed launch already observed `stop_rev` or newer.
+    pub fn mark_youtube_stopped_for_stop_rev(&self, stop_rev: u64) {
+        let mut state = self.state.lock().unwrap();
+        Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, stop_rev);
+    }
+
+    /// Execute `commit()` while holding `self.state` continuously across checking
+    /// `pending_launch_seq`, committing the service/player stop, and clearing DIAL state.
+    pub fn commit_stop_if_no_pending_launch(
+        &self,
+        commit: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        if state.pending_launch_seq.is_some() {
+            return None;
+        }
+        let new_stop_rev = commit()?;
+        Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, new_stop_rev);
+        Some(new_stop_rev)
+    }
+
+    /// Execute `commit()` while holding `self.state` continuously across committing the stop
+    /// (incrementing `stop_revision`) and clearing DIAL state for `new_stop_rev`.
+    pub fn commit_stop_and_clear(&self, commit: impl FnOnce() -> u64) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        let new_stop_rev = commit();
+        Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, new_stop_rev);
+        new_stop_rev
     }
 
     /// Clear a pending DIAL launch iff `event` is a `LaunchYouTube` event that is still current.
@@ -781,9 +836,9 @@ impl HttpApp {
                 let expected_revs = self.revisions_source.as_ref().map(|f| f());
                 let launch_stale_after_stop = expected_revs.is_some_and(|(_, cur_s)| {
                     state.launch.is_some()
-                        && state.pending_launch_stop_rev.map_or(
+                        && state.pending_launch_revs.map_or(
                             state.launched_at_stop_rev.is_some_and(|rev| rev < cur_s),
-                            |rev| rev < cur_s,
+                            |(_, rev)| rev < cur_s,
                         )
                 });
                 if state.launch.is_none()
@@ -807,7 +862,7 @@ impl HttpApp {
                     state.additional_data.clear();
                     state.pending_stop_seq = None;
                     state.pending_launch_seq = Some(next_seq);
-                    state.pending_launch_stop_rev = expected_revs.map(|(_, stop_rev)| stop_rev);
+                    state.pending_launch_revs = expected_revs;
                     state.launched_at_stop_rev = None;
                 }
                 (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())

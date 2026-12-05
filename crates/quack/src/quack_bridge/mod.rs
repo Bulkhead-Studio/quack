@@ -1463,16 +1463,37 @@ impl QuackApplianceController {
         }
     }
 
-    pub(crate) fn stop_youtube_receiver(&self) {
-        let dial = self.dial.lock().unwrap();
-        if let Some(server) = dial.as_ref() {
-            server.mark_youtube_stopped();
+    pub(crate) fn stop_youtube_receiver(&self) -> u64 {
+        let youtube = &self.runtime.ctx.youtube;
+        let finish_commit = |commit_stop: &mut dyn FnMut()| -> u64 {
+            let mut apply_commit = || -> u64 {
+                commit_stop();
+                let new_stop_rev = youtube.stop_revision();
+                #[cfg(feature = "qa")]
+                crate::ui::webview::qa_set_youtube_active(false);
+                self.handled_youtube_stop_revision
+                    .fetch_max(new_stop_rev, Ordering::AcqRel);
+                new_stop_rev
+            };
+            let dial = self.dial.lock().unwrap();
+            if let Some(server) = dial.as_ref() {
+                server.commit_stop_and_clear(apply_commit)
+            } else {
+                apply_commit()
+            }
+        };
+        let mut stop_rev = None;
+        let yt_player = self.youtube_player.lock().unwrap().clone();
+        if let Some(yt_player) = yt_player {
+            let _ = yt_player.stop_if_current(|commit_stop| {
+                stop_rev = Some(finish_commit(commit_stop));
+            });
+        } else {
+            let _ = youtube.stop_if_current(|commit_stop| {
+                stop_rev = Some(finish_commit(commit_stop));
+            });
         }
-        drop(dial);
-        if let Some(ref yt_player) = *self.youtube_player.lock().unwrap() {
-            yt_player.stop();
-        }
-        crate::ui::webview::request_close_youtube();
+        stop_rev.unwrap_or_else(|| youtube.stop_revision())
     }
 
     pub(crate) fn stop_youtube_receiver_for_idle_revision(
@@ -1525,34 +1546,33 @@ impl QuackApplianceController {
         launch_rev: u64,
         stop_rev: u64,
     ) -> Option<u64> {
-        let predicate = || {
-            !crate::ui::webview::youtube_active()
-                && !self
-                    .dial
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|s| s.has_pending_launch())
-        };
-        let on_stopped = |new_stop_rev| {
-            #[cfg(feature = "qa")]
-            crate::ui::webview::qa_set_youtube_active(false);
-            self.handled_youtube_stop_revision
-                .fetch_max(new_stop_rev, Ordering::AcqRel);
-            if let Some(server) = self.dial.lock().unwrap().as_ref() {
-                server.mark_youtube_stopped_for_stop_rev(new_stop_rev);
+        let try_commit = |commit: &mut dyn FnMut() -> u64| {
+            let mut apply = || -> Option<u64> {
+                if crate::ui::webview::youtube_active() {
+                    return None;
+                }
+                let new_stop_rev = commit();
+                #[cfg(feature = "qa")]
+                crate::ui::webview::qa_set_youtube_active(false);
+                self.handled_youtube_stop_revision
+                    .fetch_max(new_stop_rev, Ordering::AcqRel);
+                Some(new_stop_rev)
+            };
+            let dial = self.dial.lock().unwrap();
+            if let Some(server) = dial.as_ref() {
+                let _ = server.commit_stop_if_no_pending_launch(apply);
+            } else {
+                let _ = apply();
             }
         };
         let yt_player = self.youtube_player.lock().unwrap().clone();
         if let Some(yt_player) = yt_player {
-            yt_player.stop_if_revisions_when_inactive(launch_rev, stop_rev, predicate, on_stopped)
+            yt_player.stop_if_revisions_when_inactive(launch_rev, stop_rev, try_commit)
         } else {
-            self.runtime.ctx.youtube.stop_if_revisions_when_inactive(
-                launch_rev,
-                stop_rev,
-                predicate,
-                on_stopped,
-            )
+            self.runtime
+                .ctx
+                .youtube
+                .stop_if_revisions_when_inactive(launch_rev, stop_rev, try_commit)
         }
     }
 
