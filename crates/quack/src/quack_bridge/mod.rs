@@ -1624,7 +1624,7 @@ impl QuackApplianceController {
     }
 
     pub(crate) fn stop_youtube_receiver(&self) -> u64 {
-        self.stop_youtube_receiver_if(|| true, || ())
+        self.stop_youtube_receiver_with_guard(|commit_stop| Some((commit_stop(), ())))
             .map(|(rev, ())| rev)
             .unwrap_or_else(|| self.runtime.ctx.youtube.stop_revision())
     }
@@ -1639,19 +1639,20 @@ impl QuackApplianceController {
         let ambient = &self.runtime.ctx.ambient;
         let from_touch_fifo = music.is_touch_fifo_session_epoch(expected_music_epoch);
         let run_stop = || {
-            self.stop_youtube_receiver_if(
-                || {
-                    music.stop_fence_epoch() == expected_stop_fence
-                        && music.playback_session_epoch() == expected_music_epoch
-                },
-                || {
-                    let (closed_sound, _) = sounds.close();
-                    if ambient.state().active {
-                        ambient.stop();
-                    }
-                    closed_sound
-                },
-            )
+            self.stop_youtube_receiver_with_guard(|commit_stop| {
+                music.with_session_locked_if_current(
+                    expected_music_epoch,
+                    expected_stop_fence,
+                    || {
+                        let new_stop_rev = commit_stop();
+                        let (closed_sound, _) = sounds.close();
+                        if ambient.state().active {
+                            ambient.stop();
+                        }
+                        (new_stop_rev, closed_sound)
+                    },
+                )
+            })
         };
         if from_touch_fifo {
             quack_agent::youtube::with_sync_touch_fifo_stop(run_stop)
@@ -1669,66 +1670,55 @@ impl QuackApplianceController {
         let sounds = &self.runtime.ctx.sounds;
         let ambient = &self.runtime.ctx.ambient;
         self.runtime.ctx.youtube.with_playback_locked(|_, _, _| {
-            if music.stop_fence_epoch() == expected_stop_fence
-                && music.playback_session_epoch() == expected_music_epoch
-            {
-                let (closed_sound, _) = sounds.close();
-                if ambient.state().active {
-                    ambient.stop();
-                }
-                (true, closed_sound)
-            } else {
-                (false, false)
-            }
+            music
+                .with_session_locked_if_current(expected_music_epoch, expected_stop_fence, || {
+                    let (closed_sound, _) = sounds.close();
+                    if ambient.state().active {
+                        ambient.stop();
+                    }
+                    (true, closed_sound)
+                })
+                .unwrap_or((false, false))
         })
     }
 
-    fn stop_youtube_receiver_if<R>(
+    fn stop_youtube_receiver_with_guard<R>(
         &self,
-        allow_commit: impl FnOnce() -> bool,
-        on_committed: impl FnOnce() -> R,
+        commit_guarded: impl FnOnce(&mut dyn FnMut() -> u64) -> Option<(u64, R)>,
     ) -> Option<(u64, R)> {
         let youtube = &self.runtime.ctx.youtube;
         let finish_commit = |commit_stop: &mut dyn FnMut(),
-                             allow: &mut dyn FnMut() -> bool,
-                             on_commit: &mut dyn FnMut() -> Option<R>|
+                             guard: &mut dyn FnMut(&mut dyn FnMut() -> u64) -> Option<(u64, R)>|
          -> Option<(u64, R)> {
-            if !allow() {
-                return None;
-            }
-            let new_stop_rev = {
-                let mut apply_commit = || -> u64 {
-                    commit_stop();
-                    let new_stop_rev = youtube.stop_revision();
-                    #[cfg(feature = "qa")]
-                    crate::ui::webview::qa_set_youtube_active(false);
-                    self.handled_youtube_stop_revision
-                        .fetch_max(new_stop_rev, Ordering::AcqRel);
-                    new_stop_rev
-                };
-                let dial = self.dial.lock().unwrap();
-                if let Some(server) = dial.as_ref() {
-                    server.commit_stop_and_clear(apply_commit)
-                } else {
-                    apply_commit()
-                }
+            let mut apply_commit = || -> u64 {
+                commit_stop();
+                let new_stop_rev = youtube.stop_revision();
+                #[cfg(feature = "qa")]
+                crate::ui::webview::qa_set_youtube_active(false);
+                self.handled_youtube_stop_revision
+                    .fetch_max(new_stop_rev, Ordering::AcqRel);
+                new_stop_rev
             };
-            let extra = on_commit().expect("on_committed called once");
-            Some((new_stop_rev, extra))
+            let dial = self.dial.lock().unwrap();
+            if let Some(server) = dial.as_ref() {
+                server.commit_stop_and_clear_if(|| guard(&mut apply_commit))
+            } else {
+                guard(&mut apply_commit)
+            }
         };
-        let mut allow_slot = Some(allow_commit);
-        let mut check_allow = || allow_slot.take().is_none_or(|f| f());
-        let mut on_commit_slot = Some(on_committed);
-        let mut run_on_commit = || on_commit_slot.take().map(|f| f());
+        let mut guard_slot = Some(commit_guarded);
+        let mut run_guard = |apply_commit: &mut dyn FnMut() -> u64| {
+            guard_slot.take().and_then(|f| f(apply_commit))
+        };
         let mut outcome = None;
         let yt_player = self.youtube_player.lock().unwrap().clone();
         if let Some(yt_player) = yt_player {
             let _ = yt_player.stop_if_current(|commit_stop| {
-                outcome = finish_commit(commit_stop, &mut check_allow, &mut run_on_commit);
+                outcome = finish_commit(commit_stop, &mut run_guard);
             });
         } else {
             let _ = youtube.stop_if_current(|commit_stop| {
-                outcome = finish_commit(commit_stop, &mut check_allow, &mut run_on_commit);
+                outcome = finish_commit(commit_stop, &mut run_guard);
             });
         }
         outcome

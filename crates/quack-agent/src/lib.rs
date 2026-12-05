@@ -109,10 +109,10 @@ pub use music::{
     DiscoveryAdvertisement, DiscoveryMode, HttpPluginMusicProvider, MusicAccount,
     MusicAccountPublic, MusicAccountStore, MusicAuthConfig, MusicCapabilities, MusicConfig,
     MusicError, MusicProvider, MusicProviderKind, MusicRefusal, MusicService, MusicSourceConfig,
-    MusicTrack, MusicTransportAction, NowPlayingState, OAuthRefreshConfig, PlaybackClock,
-    PlaybackDispatch, ProviderSummary, ResolvedAudioStream, SPEAKER_MUSIC_PREFS_FILE,
-    SpeakerMusicPref, SpeakerMusicPrefStore, SpotifyProvider, YouTubeAudioStreamResolver,
-    YouTubeMusicProvider,
+    MusicTrack, MusicTransportAction, NowPlayingState, OAuthRefreshConfig, PendingExternalControl,
+    PlaybackClock, PlaybackDispatch, ProviderSummary, ResolvedAudioStream,
+    SPEAKER_MUSIC_PREFS_FILE, SpeakerMusicPref, SpeakerMusicPrefStore, SpotifyProvider,
+    YouTubeAudioStreamResolver, YouTubeMusicProvider,
 };
 pub use music_cache::{
     MUSIC_CACHE_DB_FILE, MAX_RECENT_TRACK_ROWS, PREFETCH_TTL, PrefetchHit,

@@ -237,7 +237,10 @@ impl QuackApplianceController {
                 .as_ref()
                 .is_some_and(|s| s.is_audio_session() && s.playing);
             let next_source = music.as_ref().map(|s| s.source.as_str());
-            let cur_seq = self.airplay_session_seq.load(Ordering::Acquire);
+            let cur_seq = self
+                .airplay_session_seq
+                .load(Ordering::Acquire)
+                .max(self.airplay_cleared_seq.load(Ordering::Acquire));
             if prev_audio != next_audio
                 || (!prev_playing && next_playing)
                 || (prev_audio && next_audio && prev_source != next_source)
@@ -259,14 +262,19 @@ impl QuackApplianceController {
         let is_playing = music
             .as_ref()
             .is_some_and(|s| s.is_audio_session() && s.playing);
-        let (was_audio, was_playing) = {
+        let (was_audio, was_playing, prev_seq) = {
             let cur = self.airplay_music.lock().unwrap();
-            if is_audio && seq != 0 && seq <= self.airplay_cleared_seq.load(Ordering::Acquire) {
+            let cur_seq = self.airplay_session_seq.load(Ordering::Acquire);
+            if seq != 0
+                && ((is_audio && seq <= self.airplay_cleared_seq.load(Ordering::Acquire))
+                    || seq < cur_seq)
+            {
                 return;
             }
             (
                 cur.as_ref().is_some_and(|s| s.is_audio_session()),
                 cur.as_ref().is_some_and(|s| s.is_audio_session() && s.playing),
+                cur_seq,
             )
         };
         let ext = music
@@ -292,30 +300,40 @@ impl QuackApplianceController {
                 position_ms: session.position_ms().unwrap_or(0),
                 duration_ms: session.duration_ms(),
             });
-        if (!was_audio && is_audio) || (!was_playing && is_playing) {
-            // Clear AirPlay's external shadow before calling `stop_local_music()` so
-            // `stop_local_for(None)` never queues a `Stop` action back to the new AirPlay session.
-            self.runtime.ctx.music.set_external_session(None);
+        if (!was_audio && is_audio)
+            || (!was_playing && is_playing)
+            || (is_audio && seq != 0 && prev_seq != 0 && seq != prev_seq)
+        {
+            if seq != 0
+                && ((is_audio && seq <= self.airplay_cleared_seq.load(Ordering::Acquire))
+                    || seq < self.airplay_session_seq.load(Ordering::Acquire))
+            {
+                return;
+            }
+            // Clear any older AirPlay shadow before calling `stop_local_music()` so
+            // `stop_local_for(None)` never queues a `Stop` action back to this session.
+            self.runtime
+                .ctx
+                .music
+                .clear_external_session_for_replacement(seq);
             self.stop_local_music();
             self.runtime.ctx.sounds.close();
             self.runtime.ctx.ambient.stop();
             let _ = self.stop_youtube_receiver();
         }
-        let stale_after_teardown = {
+        let _ = self.runtime.ctx.music.update_external_session_for_seq(seq, is_audio, || {
             let mut ap = self.airplay_music.lock().unwrap();
-            if is_audio && seq != 0 && seq <= self.airplay_cleared_seq.load(Ordering::Acquire) {
-                true
-            } else {
-                *ap = music;
-                self.airplay_session_seq.store(seq, Ordering::Release);
-                false
+            let cur_seq = self.airplay_session_seq.load(Ordering::Acquire);
+            if seq != 0
+                && ((is_audio && seq <= self.airplay_cleared_seq.load(Ordering::Acquire))
+                    || seq < cur_seq)
+            {
+                return None;
             }
-        };
-        if stale_after_teardown {
-            self.runtime.ctx.music.set_external_session(None);
-        } else {
-            self.runtime.ctx.music.set_external_session(ext);
-        }
+            *ap = music;
+            self.airplay_session_seq.store(seq, Ordering::Release);
+            Some(ext)
+        });
         self.mark_ui_dirty();
     }
 
@@ -498,17 +516,38 @@ impl QuackUiDriver {
             .runtime
             .ctx
             .music
-            .take_pending_external_controls();
+            .take_pending_external_controls_with_seq();
         if !pending_controls.is_empty() {
-            let mut ap_playing = self
-                .controller
-                .airplay_music
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|s| s.playing);
-            for action in pending_controls {
-                let mapped = match action {
+            let (mut ap_playing, cur_airplay_seq) = {
+                let ap = self.controller.airplay_music.lock().unwrap();
+                (
+                    ap.as_ref().is_some_and(|s| s.playing),
+                    self.controller.airplay_session_seq.load(Ordering::Acquire),
+                )
+            };
+            for control in pending_controls {
+                if control.action == quack_agent::music::MusicTransportAction::Stop {
+                    if let Some(seq) = control.session_seq {
+                        let _ = self.core_tx.send(CoreEvent::Ui(
+                            crate::core::UiEvent::AirPlayStopIfSeq(seq),
+                        ));
+                    } else {
+                        let _ = self.core_tx.send(CoreEvent::Ui(
+                            crate::core::UiEvent::MusicTransport {
+                                target: "airplay".into(),
+                                action: quack_agent::music::MusicTransportAction::Stop,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                if control
+                    .session_seq
+                    .is_some_and(|seq| cur_airplay_seq != 0 && seq != cur_airplay_seq)
+                {
+                    continue;
+                }
+                let mapped = match control.action {
                     quack_agent::music::MusicTransportAction::Pause => {
                         if ap_playing {
                             ap_playing = false;
@@ -530,9 +569,9 @@ impl QuackUiDriver {
                         Some(quack_agent::music::MusicTransportAction::Toggle)
                     }
                     other @ (quack_agent::music::MusicTransportAction::Next
-                    | quack_agent::music::MusicTransportAction::Previous
-                    | quack_agent::music::MusicTransportAction::Stop) => Some(other),
-                    quack_agent::music::MusicTransportAction::Seek { .. } => None,
+                    | quack_agent::music::MusicTransportAction::Previous) => Some(other),
+                    quack_agent::music::MusicTransportAction::Stop
+                    | quack_agent::music::MusicTransportAction::Seek { .. } => None,
                 };
                 if let Some(mapped) = mapped {
                     let _ = self.core_tx.send(CoreEvent::Ui(
@@ -544,7 +583,13 @@ impl QuackUiDriver {
                 }
             }
         }
-        let airplay = self.controller.airplay_music.lock().unwrap().clone();
+        let (airplay, sampled_airplay_seq) = {
+            let ap = self.controller.airplay_music.lock().unwrap();
+            (
+                ap.clone(),
+                self.controller.airplay_session_seq.load(Ordering::Acquire),
+            )
+        };
         let airplay_audio_active = !mirror_active
             && airplay
                 .as_ref()
@@ -575,9 +620,12 @@ impl QuackUiDriver {
         let music = &self.controller.runtime.ctx.music;
         let sampled_stop_fence = music.stop_fence_epoch();
         let sampled_music_epoch = music.playback_session_epoch();
+        let handoff_pending = music.is_session_handoff_pending(sampled_music_epoch);
         let provider = music.now_playing();
-        let snapshot_current = music.stop_fence_epoch() == sampled_stop_fence
-            && music.playback_session_epoch() == sampled_music_epoch;
+        let snapshot_current = !handoff_pending
+            && music.stop_fence_epoch() == sampled_stop_fence
+            && music.playback_session_epoch() == sampled_music_epoch
+            && !music.is_session_handoff_pending(sampled_music_epoch);
         let is_airplay_shadow = provider.provider_kind == Some(MusicProviderKind::AppleMusic)
             && provider.active_provider_id.as_deref() == Some("apple_music")
             && (provider.source_label == "AirPlay"
@@ -666,31 +714,48 @@ impl QuackUiDriver {
                     trim_allocator_heap();
                 }
             }
-            if music_current
-                && music.stop_fence_epoch() == sampled_stop_fence
-                && music.playback_session_epoch() == sampled_music_epoch
-            {
-                let cleared_airplay_seq = {
-                    let mut ap = self.controller.airplay_music.lock().unwrap();
-                    if ap.as_ref().is_some_and(|s| s.is_audio_session()) {
-                        let seq = self.controller.airplay_session_seq.load(Ordering::Acquire);
-                        self.controller
-                            .airplay_cleared_seq
-                            .fetch_max(seq, Ordering::AcqRel);
-                        *ap = None;
-                        Some(seq)
-                    } else {
-                        None
-                    }
+            if music_current {
+                let cleared_airplay_seq = if airplay_audio_active {
+                    music.clear_external_session_if_current(
+                        sampled_music_epoch,
+                        sampled_stop_fence,
+                        || {
+                            let mut ap = self.controller.airplay_music.lock().unwrap();
+                            let cur_seq = self
+                                .controller
+                                .airplay_session_seq
+                                .load(Ordering::Acquire);
+                            if cur_seq == sampled_airplay_seq
+                                && ap.as_ref().is_some_and(|s| s.is_audio_session())
+                            {
+                                self.controller
+                                    .airplay_cleared_seq
+                                    .fetch_max(cur_seq, Ordering::AcqRel);
+                                *ap = None;
+                                Some(cur_seq)
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                } else {
+                    None
                 };
                 if let Some(seq) = cleared_airplay_seq {
-                    self.controller.runtime.ctx.music.set_external_session(None);
                     let _ = self.core_tx.send(CoreEvent::Ui(
                         crate::core::UiEvent::AirPlayStopIfSeq(seq),
                     ));
                     drop_airplay_for_local = true;
                 }
-                if mirror_active {
+                if mirror_active
+                    && music
+                        .with_session_locked_if_current(
+                            sampled_music_epoch,
+                            sampled_stop_fence,
+                            || (),
+                        )
+                        .is_some()
+                {
                     let _ = self
                         .core_tx
                         .send(CoreEvent::Ui(crate::core::UiEvent::MirrorStop));
@@ -699,7 +764,8 @@ impl QuackUiDriver {
         }
         let local_music_active = local_music_active
             && music.stop_fence_epoch() == sampled_stop_fence
-            && music.playback_session_epoch() == sampled_music_epoch;
+            && music.playback_session_epoch() == sampled_music_epoch
+            && !music.is_session_handoff_pending(sampled_music_epoch);
         let local_music_playing = local_music_active && provider.playing;
         self.last_airplay_audio_active = airplay_audio_active && !drop_airplay_for_local;
         self.last_local_music_active = local_music_active;
@@ -1550,7 +1616,18 @@ impl QuackUiDriver {
     }
 
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
-        let sampled_music_epoch = self.controller.runtime.ctx.music.playback_session_epoch();
+        let sampled_music_epoch = self
+            .controller
+            .runtime
+            .ctx
+            .music
+            .ready_playback_session_epoch();
+        let sampled_airplay_seq = {
+            let ap = self.controller.airplay_music.lock().unwrap();
+            ap.as_ref()
+                .is_some_and(|s| s.is_audio_session())
+                .then(|| self.controller.airplay_session_seq.load(Ordering::Acquire))
+        };
         let youtube = &self.controller.runtime.ctx.youtube;
         let (state, launch_rev, stop_rev) = youtube.playback_with_revisions();
         let stopped_by_control = stop_rev != self.last_youtube_stop_revision;
@@ -1580,25 +1657,37 @@ impl QuackUiDriver {
                         if self.controller.runtime.ctx.ambient.state().active {
                             self.controller.runtime.ctx.ambient.stop();
                         }
-                        self.controller
-                            .runtime
-                            .ctx
-                            .music
-                            .stop_local_if_epoch(sampled_music_epoch);
-                        {
-                            let mut ap = self.controller.airplay_music.lock().unwrap();
-                            if ap.as_ref().is_some_and(|s| s.is_audio_session()) {
-                                let seq =
-                                    self.controller.airplay_session_seq.load(Ordering::Acquire);
-                                self.controller
-                                    .airplay_cleared_seq
-                                    .fetch_max(seq, Ordering::AcqRel);
-                                *ap = None;
-                                cleared_airplay_seq = Some(seq);
-                            }
+                        if let Some(ep) = sampled_music_epoch {
+                            self.controller
+                                .runtime
+                                .ctx
+                                .music
+                                .stop_local_if_epoch(ep);
                         }
-                        if cleared_airplay_seq.is_some() {
-                            self.controller.runtime.ctx.music.set_external_session(None);
+                        if let Some(expected_ap_seq) = sampled_airplay_seq {
+                            cleared_airplay_seq = self
+                                .controller
+                                .runtime
+                                .ctx
+                                .music
+                                .clear_external_session_with(|| {
+                                    let mut ap = self.controller.airplay_music.lock().unwrap();
+                                    let cur_seq = self
+                                        .controller
+                                        .airplay_session_seq
+                                        .load(Ordering::Acquire);
+                                    if cur_seq == expected_ap_seq
+                                        && ap.as_ref().is_some_and(|s| s.is_audio_session())
+                                    {
+                                        self.controller
+                                            .airplay_cleared_seq
+                                            .fetch_max(cur_seq, Ordering::AcqRel);
+                                        *ap = None;
+                                        Some(cur_seq)
+                                    } else {
+                                        None
+                                    }
+                                });
                         }
                     }
                 });

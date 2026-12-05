@@ -250,20 +250,18 @@ impl RuntimeContext {
         let mut new_stop_rev = None;
         let mut still_active = false;
         let _ = self.youtube.stop_if_current(|commit| {
-            if self.music.stop_fence_epoch() == expected_stop_fence
-                && self.music.playback_session_epoch() == music_epoch
-            {
-                if !already_stopped {
-                    commit();
-                    new_stop_rev = Some(self.youtube.stop_revision());
-                }
-                still_active = true;
-                on_still_active();
-            }
+            self.music
+                .with_session_locked_if_current(music_epoch, expected_stop_fence, || {
+                    if !already_stopped {
+                        commit();
+                        let yt_stop_rev = self.youtube.stop_revision();
+                        new_stop_rev = Some(yt_stop_rev);
+                        *guard = Some((music_epoch, Some(yt_stop_rev), false));
+                    }
+                    still_active = true;
+                    on_still_active();
+                });
         });
-        if let Some(yt_stop_rev) = new_stop_rev {
-            *guard = Some((music_epoch, Some(yt_stop_rev), false));
-        }
         (new_stop_rev, still_active)
     }
 
@@ -663,6 +661,17 @@ impl RuntimeContext {
             .ok_or_else(|| format!("entity '{entity_id}' not found"))?;
         let safety = self.safety.lock().unwrap();
         Ok(safety.entity_gate(entity_id, &entity.device_class, &entity.friendly_name))
+    }
+}
+
+struct ClearPendingHandoffGuard {
+    music: Arc<crate::music::MusicService>,
+    epoch: u64,
+}
+
+impl Drop for ClearPendingHandoffGuard {
+    fn drop(&mut self) {
+        self.music.clear_pending_handoff_if_epoch(self.epoch);
     }
 }
 
@@ -4804,33 +4813,35 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let yt_stop_rev = c.youtube.stop_revision();
                     let (track, dispatch, now_playing, ownership) = match c
                         .music
-                        .play_with_history_for_speaker_with_commit_fence(
+                        .play_with_history_for_speaker_with_handoff(
                             query,
                             provider,
                             account,
                             recent.as_deref(),
                             speaker_id.as_deref(),
-                            |track, dispatch, commit_now_playing| {
+                            |my_epoch, stop_epoch, track, dispatch| {
                                 let is_youtube_wpe =
                                     track.provider_kind == crate::music::MusicProviderKind::YouTube
                                         && dispatch.mode == "youtube_wpe"
                                         && !track.track_id.trim().is_empty();
-                                if !dispatch.started || is_youtube_wpe {
-                                    let _ = commit_now_playing();
+                                if is_youtube_wpe {
+                                    c.music.stop_fence_epoch() == stop_epoch
+                                        && c.music.playback_session_epoch() == my_epoch
                                 } else {
                                     // Canonical lock order:
                                     // `music_youtube_stop -> L2 (YouTubeService::playback) -> now_playing -> leaves`
-                                    let mut guard = c.music_youtube_stop.lock().unwrap();
-                                    let _ = c.youtube.stop_if_current(|commit_yt| {
-                                        if let Some(my_epoch) = commit_now_playing() {
-                                            commit_yt();
-                                            let new_stop_rev = c.youtube.stop_revision();
-                                            *guard = Some((my_epoch, Some(new_stop_rev), false));
+                                    c.stop_youtube_once_for_music_epoch_and_run(
+                                        my_epoch,
+                                        stop_epoch,
+                                        || {
                                             let _ = c.sounds.stop();
                                             let _ = c.ambient.stop();
                                             let _ = c.settings.set_active_app("airplay");
-                                        }
-                                    });
+                                            c.music
+                                                .clear_pending_handoff_if_epoch_locked(my_epoch);
+                                        },
+                                    )
+                                    .1
                                 }
                             },
                         )
@@ -4860,6 +4871,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 && dispatch.mode == "youtube_wpe"
                                 && !track.track_id.trim().is_empty()
                             {
+                                let _pending_guard = ClearPendingHandoffGuard {
+                                    music: Arc::clone(&c.music),
+                                    epoch: music_epoch,
+                                };
                                 let committed = c
                                     .youtube
                                     .play_if_current_and_run(
@@ -4870,14 +4885,19 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             c.music.with_session_locked_if_current(
                                                 music_epoch,
                                                 stop_epoch,
-                                                || commit(),
+                                                || {
+                                                    let pb = commit();
+                                                    let _ = c.sounds.stop();
+                                                    let _ = c.ambient.stop();
+                                                    let _ = c.settings.set_active_app("youtube");
+                                                    c.music.clear_pending_handoff_if_epoch_locked(
+                                                        music_epoch,
+                                                    );
+                                                    pb
+                                                },
                                             )
                                         },
-                                        || {
-                                            let _ = c.sounds.stop();
-                                            let _ = c.ambient.stop();
-                                            let _ = c.settings.set_active_app("youtube");
-                                        },
+                                        || {},
                                     )
                                     .await
                                     .map_err(|e| tool_err(format!("YouTube playback failed: {e}")))?;
@@ -4888,14 +4908,6 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         "reason": "media.stop",
                                     }));
                                 }
-                            } else if c.music.stop_fence_epoch() != stop_epoch
-                                || c.music.playback_session_epoch() != music_epoch
-                            {
-                                return Ok(json!({
-                                    "ok": false,
-                                    "superseded": true,
-                                    "reason": "media.stop",
-                                }));
                             }
                         }
                     }
@@ -12529,6 +12541,386 @@ mod tests {
                 rt.ctx.settings.get().active_app, "sounds",
                 "{label} must not clobber active_app"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn music_play_failed_start_and_mid_hook_superseded_preserve_active_media() {
+        use crate::music::{
+            AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
+            MusicAccount, MusicAccountStore, MusicCapabilities, MusicError, MusicProvider,
+            MusicProviderKind, MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use crate::youtube::{YouTubeService, YouTubeStatus};
+
+        struct NativeMockProvider;
+
+        #[async_trait::async_trait]
+        impl MusicProvider for NativeMockProvider {
+            fn id(&self) -> &str {
+                "mock_spotify"
+            }
+
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::Spotify
+            }
+
+            fn display_name(&self) -> &str {
+                "Spotify"
+            }
+
+            fn priority(&self) -> u8 {
+                1
+            }
+
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+
+            async fn search(
+                &self,
+                query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: format!("track-{query}"),
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    title: format!("Song {query}"),
+                    artist: "Quack".into(),
+                    album: None,
+                    duration_ms: Some(180_000),
+                    cover_url: None,
+                    play_uri: "mock://track".into(),
+                }])
+            }
+
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some("http://192.0.2.10/song.ogg".into()),
+                })
+            }
+
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(NativeMockProvider)],
+            accounts,
+            Some("mock_spotify".into()),
+            None,
+        ));
+        let youtube = Arc::new(YouTubeService::with_fixture());
+        youtube.set_viewer_ready(true);
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.music_service = Some(Arc::clone(&music));
+        cfg.youtube_service = Some(Arc::clone(&youtube));
+        let rt = Arc::new(QuackRuntime::new(cfg).unwrap());
+        rt.ctx.sounds.register_pack(crate::state::SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: std::collections::BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![crate::state::SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: std::collections::BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        let seed_active_media = || {
+            let rt_seed = Arc::clone(&rt);
+            async move {
+                rt_seed.ctx.youtube.play(Some("qkDuckSng01"), None).await.unwrap();
+                assert!(
+                    rt_seed
+                        .invoke(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+                        .await
+                        .ok
+                );
+                // Re-activate YouTube + ambient alongside Sounds to prove none are touched on failed/superseded start.
+                rt_seed.ctx.youtube.play(Some("qkDuckSng01"), None).await.unwrap();
+                let _ = rt_seed.ctx.ambient.start("rain", None, false, 0);
+                let _ = rt_seed.ctx.settings.set_active_app("youtube");
+            }
+        };
+
+        // Case 1 (Finding #4): Failed `local_play_hook` must leave YouTube, Sounds, Ambient, and `active_app` intact.
+        seed_active_media().await;
+        let stop_rev_before_fail = rt.ctx.youtube.stop_revision();
+        music.attach_local_play_hook(Arc::new(|_| Err("blocked url".into())));
+        let err_res = rt
+            .invoke(CallerPrincipal::FamilyVoice, "music.play", json!({ "query": "bad-url" }))
+            .await;
+        assert!(!err_res.ok, "failed decoder hook must error: {:?}", err_res.output);
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Playing);
+        assert_eq!(rt.ctx.youtube.stop_revision(), stop_rev_before_fail);
+        assert!(rt.ctx.sounds.active().is_some_and(|s| s.playing));
+        assert!(rt.ctx.ambient.state().active);
+        assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+        assert!(!rt.ctx.music.now_playing().playing);
+        assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+
+        // Case 2A (Finding #3 Part 1): Non-WPE `music.play` superseded during `local_play_hook` by `music.control(stop)`
+        // or `ingest_receiver_state` must return `superseded: true` and must NOT stop YouTube, Sounds, Ambient,
+        // or change `active_app`.
+        for mode in ["control_stop", "receiver_takeover"] {
+            seed_active_media().await;
+            let stop_rev_before = rt.ctx.youtube.stop_revision();
+            let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (hook_release_tx, hook_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let entered_slot = std::sync::Mutex::new(Some(hook_entered_tx));
+            let release_slot = std::sync::Mutex::new(Some(hook_release_rx));
+            music.attach_local_play_hook(Arc::new(move |_| {
+                if let Some(tx) = entered_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_slot.lock().unwrap().take() {
+                    rx.recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("hook release timed out");
+                }
+                Ok(())
+            }));
+
+            let rt_play = Arc::clone(&rt);
+            let play_task = tokio::spawn(async move {
+                rt_play
+                    .invoke(
+                        CallerPrincipal::FamilyVoice,
+                        "music.play",
+                        json!({ "query": mode }),
+                    )
+                    .await
+            });
+            hook_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("music.play did not reach local_play_hook");
+            assert!(
+                rt.ctx.music.ready_playback_session_epoch().is_none(),
+                "{mode}: pending handoff must be hidden from ready_playback_session_epoch mid-hook"
+            );
+
+            let (mutated_tx, mutated_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let mutated_slot = std::sync::Mutex::new(Some(mutated_tx));
+            rt.ctx.music.set_on_epoch_mutation_hook(Some(Box::new(move || {
+                if let Some(tx) = mutated_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            })));
+
+            let rt_supersede = Arc::clone(&rt);
+            let mode_owned = mode.to_string();
+            let supersede_task = tokio::spawn(async move {
+                if mode_owned == "control_stop" {
+                    let _ = rt_supersede
+                        .ctx
+                        .music
+                        .control(MusicTransportAction::Stop, None)
+                        .await
+                        .unwrap();
+                } else {
+                    rt_supersede.ctx.music.ingest_receiver_state(
+                        "spotify",
+                        MusicProviderKind::Spotify,
+                        "Spotify",
+                        "Receiver Takeover",
+                        "Artist",
+                        None,
+                        None,
+                        true,
+                        0,
+                        Some(180_000),
+                        0,
+                        ClockConfidence::Exact,
+                        None,
+                    );
+                }
+            });
+
+            mutated_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("concurrent supersede did not commit epoch/fence mutation");
+            hook_release_tx.send(()).unwrap();
+            supersede_task.await.unwrap();
+            rt.ctx.music.set_on_epoch_mutation_hook(None);
+
+            let play_res = play_task.await.unwrap();
+            assert!(play_res.ok, "{mode}: {:?}", play_res.output);
+            assert_eq!(
+                play_res.output["superseded"], true,
+                "{mode}: mid-hook superseded music.play must return superseded"
+            );
+            assert_eq!(
+                rt.ctx.youtube.playback_state().status,
+                YouTubeStatus::Playing,
+                "{mode}: superseded music.play must not stop YouTube"
+            );
+            assert_eq!(rt.ctx.youtube.stop_revision(), stop_rev_before);
+            assert!(rt.ctx.sounds.active().is_some_and(|s| s.playing));
+            assert!(rt.ctx.ambient.state().active);
+            assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+            assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+            if mode == "receiver_takeover" {
+                assert_eq!(rt.ctx.music.now_playing().title, "Receiver Takeover");
+            }
+            let _ = rt.ctx.music.stop_local();
+        }
+
+        // Case 2B (Finding #3 Part 1 post-hook pre-after_install): Non-WPE `music.play` superseded
+        // AFTER `local_play_hook` returns and releases `local_hook_mu`, BEFORE `after_install`
+        // acquires `L2 -> music.now_playing`, must return `superseded: true`, stop its installed
+        // native decoder once, and leave YouTube, Sounds, Ambient, and `active_app` untouched.
+        for mode in ["after_hook_control_stop", "after_hook_receiver_takeover"] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let _ = rt.ctx.music.stop_local();
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            music.attach_local_play_hook(Arc::new(|_| Ok(())));
+            music.attach_local_control_hook(Arc::new(move |action| {
+                if action == MusicTransportAction::Stop {
+                    stop_calls_hook.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+
+            seed_active_media().await;
+            let stop_rev_before = rt.ctx.youtube.stop_revision();
+            let (before_handoff_tx, before_handoff_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_handoff_tx, release_handoff_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            rt.ctx.youtube.set_before_stop_lock_hook(move || {
+                before_handoff_tx.send(()).unwrap();
+                release_handoff_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("after_hook handoff release timed out");
+            });
+
+            let rt_play = Arc::clone(&rt);
+            let play_task = tokio::spawn(async move {
+                rt_play
+                    .invoke(
+                        CallerPrincipal::FamilyVoice,
+                        "music.play",
+                        json!({ "query": mode }),
+                    )
+                    .await
+            });
+            before_handoff_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("music.play did not reach after_install YouTube stop");
+
+            if mode == "after_hook_control_stop" {
+                let _ = rt
+                    .ctx
+                    .music
+                    .control(MusicTransportAction::Stop, None)
+                    .await
+                    .unwrap();
+            } else {
+                rt.ctx.music.ingest_receiver_state(
+                    "spotify",
+                    MusicProviderKind::Spotify,
+                    "Spotify",
+                    "Receiver Takeover After Hook",
+                    "Artist",
+                    None,
+                    None,
+                    true,
+                    0,
+                    Some(180_000),
+                    0,
+                    ClockConfidence::Exact,
+                    None,
+                );
+            }
+            assert_eq!(
+                stop_calls.load(Ordering::Acquire),
+                1,
+                "{mode}: supersede must stop installed native decoder once before after_install resumes"
+            );
+
+            release_handoff_tx.send(()).unwrap();
+            let play_res = play_task.await.unwrap();
+            assert!(play_res.ok, "{mode}: {:?}", play_res.output);
+            assert_eq!(
+                play_res.output["superseded"], true,
+                "{mode}: post-hook superseded music.play must return superseded"
+            );
+            assert_eq!(stop_calls.load(Ordering::Acquire), 1);
+            assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Playing);
+            assert_eq!(rt.ctx.youtube.stop_revision(), stop_rev_before);
+            assert!(rt.ctx.sounds.active().is_some_and(|s| s.playing));
+            assert!(rt.ctx.ambient.state().active);
+            assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+            assert!(rt.ctx.music.ready_playback_session_epoch().is_some());
+            if mode == "after_hook_receiver_takeover" {
+                assert_eq!(
+                    rt.ctx.music.now_playing().title,
+                    "Receiver Takeover After Hook"
+                );
+            }
+            let _ = rt.ctx.music.stop_local();
         }
     }
 }

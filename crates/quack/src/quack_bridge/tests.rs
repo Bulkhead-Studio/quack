@@ -7216,15 +7216,74 @@ mod wave2_bridge_tests {
         });
         driver.project_youtube(&prepared.screen);
         let music_c1_thread = c1_handle_rx.recv().unwrap();
+        // Before `local_play_hook` finishes, YouTube must STILL be Playing and ticking
+        // `project_music` must not preempt YouTube prematurely (Finding #4).
+        driver.project_music(&prepared.screen);
+        assert_eq!(
+            youtube.playback_state().status,
+            YouTubeStatus::Playing,
+            "YouTube must remain Playing before music.play local_play_hook finishes"
+        );
+        assert!(
+            controller.runtime.ctx.music.now_playing().playing,
+            "mid-call music.play must remain playing across project_youtube"
+        );
         c1_release_tx.send(()).unwrap();
         let res_c1 = music_c1_thread.join().unwrap();
         assert!(res_c1.ok, "{:?}", res_c1.output);
         assert!(
             controller.runtime.ctx.music.now_playing().playing,
-            "mid-call music.play must remain playing across project_youtube"
+            "mid-call music.play must remain playing after handoff commits"
         );
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
         assert_eq!(controller.runtime.ctx.settings.get().active_app, "airplay");
+        driver.project_music(&prepared.screen);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+
+        // Sub-case C1b: Direct `project_youtube` starting while `music.play` is mid-hook
+        // (`ready_playback_session_epoch() == None`) must NOT kill the in-flight `music.play`.
+        assert!(
+            controller
+                .invoke_sync(CallerPrincipal::FamilyVoice, "media.stop", json!({}))
+                .ok
+        );
+        driver.project_music(&prepared.screen);
+        driver.project_youtube(&prepared.screen);
+        let (c1b_visible_tx, c1b_visible_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (c1b_release_tx, c1b_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let c1b_visible_slot = std::sync::Mutex::new(Some(c1b_visible_tx));
+        let c1b_release_slot = std::sync::Mutex::new(Some(c1b_release_rx));
+        controller.runtime.ctx.music.attach_local_play_hook(Arc::new(move |_| {
+            if let Some(tx) = c1b_visible_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = c1b_release_slot.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("c1b release timed out");
+            }
+            Ok(())
+        }));
+        let ctrl_c1b = Arc::clone(&controller);
+        let music_c1b_thread = std::thread::spawn(move || {
+            ctrl_c1b.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "chill beats" }),
+            )
+        });
+        c1b_visible_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("music.play did not reach local_play_hook");
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        c1b_release_tx.send(()).unwrap();
+        let res_c1b = music_c1b_thread.join().unwrap();
+        assert!(res_c1b.ok, "{:?}", res_c1b.output);
+        assert!(controller.runtime.ctx.music.now_playing().playing);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
 
         // Sub-case C2 (Delegate 25 Finding #2): Direct receiver `ingest_receiver_state` commits
         // AFTER `project_youtube` sampled `playback_session_epoch` + YouTube revisions, leaving
@@ -7481,12 +7540,18 @@ mod wave2_bridge_tests {
             "same-provider position/playing update must preserve touch FIFO provenance"
         );
         driver.project_music(&prepared.screen);
-        assert_eq!(youtube.stop_revision(), stop_rev_before + 1);
+        // Before `local_play_hook` finishes, `music.play` must not preempt YouTube prematurely.
+        assert_eq!(youtube.stop_revision(), stop_rev_before);
         assert_eq!(youtube.external_stop_revision(), ext_rev_before);
 
         ui_reconciled_tx.send(()).unwrap();
         controller.flush_touch_queue();
 
+        assert_eq!(
+            youtube.external_stop_revision(),
+            ext_rev_before,
+            "touch music.play + queued youtube.play handoff must NOT bump external_stop_revision"
+        );
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
         assert_eq!(
             youtube.playback_state().video_id.as_deref(),
@@ -7599,6 +7664,709 @@ mod wave2_bridge_tests {
             Some("qkLullaby02")
         );
         assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
+
+        drop(driver);
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn airplay_versioned_stop_queue_and_stale_music_projection_preserve_replacement_airplay() {
+        use crate::alarms::Alarms;
+        use crate::core::{Core, CoreConfig, Deps, UiEvent};
+        use crate::timers::Timers;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::music::{
+            AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
+            MusicAccount, MusicAccountStore, MusicCapabilities, MusicError, MusicProvider,
+            MusicProviderKind, MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use quack_agent::youtube::{YouTubeService, YouTubeStatus};
+
+        struct LocalMockProvider;
+
+        #[async_trait::async_trait]
+        impl MusicProvider for LocalMockProvider {
+            fn id(&self) -> &str {
+                "mock_spotify"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::Spotify
+            }
+            fn display_name(&self) -> &str {
+                "Spotify"
+            }
+            fn priority(&self) -> u8 {
+                1
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: format!("t-{query}"),
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    title: format!("Song {query}"),
+                    artist: "Quack".into(),
+                    album: None,
+                    duration_ms: Some(180_000),
+                    cover_url: None,
+                    play_uri: "mock://track".into(),
+                }])
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some("http://192.0.2.10/song.ogg".into()),
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-airplay-versioned-stop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let accounts = Arc::new(MusicAccountStore::open(&rt_dir).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(LocalMockProvider)],
+            accounts,
+            Some("mock_spotify".into()),
+            None,
+        ));
+        music.attach_local_play_hook(Arc::new(|_| Ok(())));
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        runtime_cfg.music_service = Some(Arc::clone(&music));
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver =
+            QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx.clone());
+        driver.sync_now(&prepared.screen);
+
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio.player(),
+                ui: ui_tx,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&controller),
+            core_tx,
+        );
+
+        // Part A (Finding #1): Real bridge queue drain -> Core handles AirPlay B replacing AirPlay A.
+        let mut ap1 = crate::airplay::NowPlaying::default();
+        ap1.source = "Phone A".into();
+        ap1.title = "Song A".into();
+        ap1.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap1.clone())));
+        let seq1 = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(seq1 > 0);
+        driver.project_music(&prepared.screen);
+
+        // YouTube launches; `project_youtube` tears down AirPlay A and pushes `Stop` to
+        // `pending_external_controls`.
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+
+        // Replacement AirPlay B arrives BEFORE `project_music` drains `pending_external_controls`
+        // and BEFORE Core handles the queued events.
+        let mut ap2 = crate::airplay::NowPlaying::default();
+        ap2.source = "Phone B".into();
+        ap2.title = "Song B".into();
+        ap2.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(ap2)));
+        let seq2 = controller.airplay_session_seq.load(Ordering::Acquire);
+        assert!(seq2 > seq1);
+
+        driver.project_music(&prepared.screen);
+        let drained_events: Vec<_> = core_rx.try_iter().collect();
+        let drained_count = drained_events.len();
+        assert!(
+            !drained_events.iter().any(|ev| matches!(
+                ev,
+                CoreEvent::Ui(UiEvent::MusicTransport {
+                    target,
+                    action: MusicTransportAction::Stop,
+                }) if target == "airplay"
+            )),
+            "bridge must never emit bare MusicTransport(airplay, Stop) when session_seq is known (count={drained_count})"
+        );
+        assert!(
+            drained_events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(s)) if *s == seq1)),
+            "expected versioned AirPlayStopIfSeq({seq1}) in {drained_count} drained events"
+        );
+        for ev in drained_events {
+            core.handle(ev);
+        }
+        assert_eq!(
+            controller
+                .airplay_music
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|n| n.title.as_str()),
+            Some("Song B"),
+            "replacement AirPlay B must stay active in Core and controller after versioned stops drain"
+        );
+        assert_eq!(music.now_playing().title, "Song B");
+
+        // Part B1 (Finding #2): Stale `project_music` paused at `before_music_reconcile_stop_hook`
+        // while AirPlay A was snapshotted, then AirPlay B replaces A via `set_airplay_music_with_seq`.
+        let _ = controller.stop_youtube_receiver();
+        driver.project_youtube(&prepared.screen);
+        controller.set_airplay_music(Some(ap1.clone()));
+        let seq_a = controller.airplay_session_seq.load(Ordering::Acquire);
+        driver.project_music(&prepared.screen);
+
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Local Race",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            0,
+            ClockConfidence::Exact,
+            None,
+        );
+        let ctrl_hook = Arc::clone(&controller);
+        let mut ap_b = crate::airplay::NowPlaying::default();
+        ap_b.source = "Phone C".into();
+        ap_b.title = "Song C".into();
+        ap_b.set_playing(true);
+        let seq_c = seq_a + 1;
+        driver.set_before_music_reconcile_stop_hook_for_test(move || {
+            ctrl_hook.set_airplay_music_with_seq(Some(ap_b), seq_c);
+        });
+        let _ = core_rx.try_iter().count();
+        driver.project_music(&prepared.screen);
+        let events_b1: Vec<_> = core_rx.try_iter().collect();
+        let events_b1_count = events_b1.len();
+        assert!(
+            !events_b1
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(s)) if *s == seq_c)),
+            "stale project_music must never emit AirPlayStopIfSeq({seq_c}) for replacement AirPlay C (count={events_b1_count})"
+        );
+        assert_eq!(
+            controller
+                .airplay_music
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|n| n.title.as_str()),
+            Some("Song C")
+        );
+        assert_eq!(music.now_playing().title, "Song C");
+
+        // Part B2 (Finding #2): Lagging `set_airplay_music_with_seq(Some(ap1), seq_c)` after
+        // seq_c is cleared by YouTube launch cannot republish the cleared session into `MusicService`.
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(controller.airplay_music.lock().unwrap().is_none());
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
+
+        controller.set_airplay_music_with_seq(Some(ap1), seq_c);
+        assert!(
+            controller.airplay_music.lock().unwrap().is_none(),
+            "lagging publication at cleared seq {seq_c} must not restore airplay_music"
+        );
+        assert!(
+            !music.now_playing().playing && !music.now_playing().paused,
+            "lagging publication at cleared seq {seq_c} must not republish MusicService::external_session"
+        );
+
+        drop(driver);
+        drop(core);
+        drop(controller);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_stop_now_holds_music_lock_and_failed_native_music_start_preserves_media() {
+        use crate::core::UiEvent;
+        use crate::dial::{DialConfig, DialRevisionSource, DialServer};
+        use crate::music::NativeAudioPlayer;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::music::{
+            AccountLinkChallenge, AccountLinkPoll, ClockConfidence, DiscoveryAdvertisement,
+            MusicAccount, MusicAccountStore, MusicCapabilities, MusicError, MusicProvider,
+            MusicProviderKind, MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+        };
+        use quack_agent::state::{SoundPackEntry, SoundTake};
+        use quack_agent::youtube::{YouTubeService, YouTubeStatus};
+        use std::collections::BTreeMap;
+        use std::net::Ipv4Addr;
+
+        struct BadUrlMockProvider;
+
+        #[async_trait::async_trait]
+        impl MusicProvider for BadUrlMockProvider {
+            fn id(&self) -> &str {
+                "mock_native"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::Spotify
+            }
+            fn display_name(&self) -> &str {
+                "Spotify"
+            }
+            fn priority(&self) -> u8 {
+                1
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities {
+                    native_lan_discovery: false,
+                    same_wifi_zero_login: false,
+                    multi_account_qr: false,
+                    catalog_search: true,
+                    direct_playback: true,
+                    remote_transport: true,
+                    exact_lyrics_clock: false,
+                }
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "mock".into(),
+                    service_type: "_mock._tcp".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(vec![MusicTrack {
+                    track_id: format!("id-{query}"),
+                    provider_id: self.id().into(),
+                    provider_kind: self.kind(),
+                    title: format!("Title {query}"),
+                    artist: "Quack".into(),
+                    album: None,
+                    duration_ms: Some(120_000),
+                    cover_url: None,
+                    play_uri: "mock://track".into(),
+                }])
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("playing {}", track.title),
+                    handoff_url: Some("http://127.0.0.1/blocked.ogg".into()),
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Backend("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Ok(AccountLinkPoll::Expired)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-stopnow-lock-and-native-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::CatTube,
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let accounts = Arc::new(MusicAccountStore::open(&rt_dir).unwrap());
+        let music = Arc::new(MusicService::with_providers(
+            vec![Arc::new(BadUrlMockProvider)],
+            accounts,
+            Some("mock_native".into()),
+            None,
+        ));
+        let mut runtime_cfg = QuackRuntimeConfig::new(&rt_dir);
+        runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        runtime_cfg.music_service = Some(Arc::clone(&music));
+        runtime_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+        controller.runtime.ctx.sounds.register_pack(SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        let rev_src: DialRevisionSource = Arc::new({
+            let yt = Arc::clone(&youtube);
+            move || (yt.launch_revision(), yt.stop_revision())
+        });
+        let (dial, _dial_rx) = controller
+            .tokio_rt
+            .block_on(DialServer::start_with_revisions(
+                DialConfig {
+                    friendly_name: "Quack".into(),
+                    uuid: "33333333-3333-4333-8333-333333333333".into(),
+                    lan_ip: Ipv4Addr::LOCALHOST,
+                    port: 0,
+                },
+                tokio::sync::watch::channel(true).1,
+                Some(rev_src),
+            ))
+            .unwrap();
+        dial.mark_youtube_running("qkDuckSng01");
+        let dial_addr = dial.local_addr();
+        *controller.dial.lock().unwrap() = Some(dial);
+
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        // Part A (Finding #3 Part 2): `stop_youtube_receiver_if_music_current` checks music epoch/fence
+        // INSIDE `DialServer::state -> music.now_playing`, so a concurrent `music.control(stop)` that
+        // advances `stop_fence_epoch` while `DialServer` waits at `before_commit_if_hook` prevents
+        // YouTube stop, DIAL state clear, and Sounds/Ambient teardown cleanly; and when still current,
+        // commit runs with BOTH `DialServer::state` and `music.now_playing` held.
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .invoke_sync(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+                .ok
+        );
+        controller
+            .tokio_rt
+            .block_on(youtube.play(Some("qkDuckSng01"), None))
+            .unwrap();
+        let _ = controller.runtime.ctx.ambient.start("rain", None, false, 0);
+        let _ = controller.runtime.ctx.settings.set_active_app("youtube");
+        controller.runtime.ctx.music.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Track A",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(120_000),
+            0,
+            quack_agent::music::ClockConfidence::Exact,
+            None,
+        );
+        let ep_a = music.playback_session_epoch();
+        let fence_a = music.stop_fence_epoch();
+        let yt_stop_before = youtube.stop_revision();
+
+        let (before_dial_tx, before_dial_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_dial_tx, release_dial_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        controller
+            .dial
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set_before_commit_if_hook(move || {
+                before_dial_tx.send(()).unwrap();
+                release_dial_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("before_commit_if release timed out");
+            });
+        let ctrl_stopnow = Arc::clone(&controller);
+        let stopnow_thread = std::thread::spawn(move || {
+            ctrl_stopnow.stop_youtube_receiver_if_music_current(ep_a, fence_a)
+        });
+        before_dial_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        // Concurrent `music.control(stop)` bumps `stop_fence_epoch` BEFORE `DialServer::state -> music.now_playing`.
+        let _ = controller
+            .tokio_rt
+            .block_on(music.control(MusicTransportAction::Stop, None))
+            .unwrap();
+        release_dial_tx.send(()).unwrap();
+        assert_eq!(
+            stopnow_thread.join().unwrap(),
+            None,
+            "stale StopNow must abort under DialServer::state -> music.now_playing after control(stop)"
+        );
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
+        assert_eq!(youtube.stop_revision(), yt_stop_before);
+        assert!(controller.runtime.ctx.sounds.active().is_some_and(|s| s.playing));
+        assert!(controller.runtime.ctx.ambient.state().active);
+        let get_after_stale_stopnow = controller.tokio_rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut client = tokio::net::TcpStream::connect(dial_addr).await.unwrap();
+            client
+                .write_all(
+                    format!(
+                        "GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        });
+        assert!(
+            get_after_stale_stopnow.contains("<state>running</state>"),
+            "DIAL /apps/YouTube must remain <state>running</state> after stale StopNow aborts: {get_after_stale_stopnow}"
+        );
+
+        // Part B1 (Finding #4 end-to-end with real `NativeAudioPlayer::play_url`): bad URL fails
+        // synchronously inside `local_play_hook` while `driver.project_music` also ticks mid-hook:
+        // YouTube, Sounds, Ambient, and `active_app` all stay intact.
+        let native = Arc::new(NativeAudioPlayer::new(audio.player()));
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let entered_slot = std::sync::Mutex::new(Some(hook_entered_tx));
+        let release_slot = std::sync::Mutex::new(Some(hook_release_rx));
+        let native_hook = Arc::clone(&native);
+        music.attach_local_play_hook(Arc::new(move |url: &str| {
+            if let Some(tx) = entered_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_slot.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("native hook release timed out");
+            }
+            native_hook.play_url(url)
+        }));
+        let ctrl_bad = Arc::clone(&controller);
+        let bad_play = std::thread::spawn(move || {
+            ctrl_bad.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "blocked" }),
+            )
+        });
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        driver.project_music(&prepared.screen);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
+        hook_release_tx.send(()).unwrap();
+        let bad_res = bad_play.join().unwrap();
+        assert!(!bad_res.ok, "NativeAudioPlayer bad URL must error: {:?}", bad_res.output);
+        driver.project_music(&prepared.screen);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Playing);
+        assert_eq!(youtube.stop_revision(), yt_stop_before);
+        assert!(controller.runtime.ctx.sounds.active().is_some_and(|s| s.playing));
+        assert!(controller.runtime.ctx.ambient.state().active);
+        assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
+        assert!(!native.is_active());
+
+        // Part B2 (Finding #4 vs AirPlay): Active AirPlay session stays active and zero
+        // `AirPlayStopIfSeq` is emitted when failing `music.play` fails on `NativeAudioPlayer::play_url`.
+        let _ = controller.stop_youtube_receiver();
+        driver.project_youtube(&prepared.screen);
+        let mut ap = crate::airplay::NowPlaying::default();
+        ap.source = "iPhone".into();
+        ap.title = "AirPlay Safe".into();
+        ap.set_playing(true);
+        controller.set_airplay_music(Some(ap));
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release2_tx, release2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let entered2_slot = std::sync::Mutex::new(Some(entered2_tx));
+        let release2_slot = std::sync::Mutex::new(Some(release2_rx));
+        let native_hook2 = Arc::clone(&native);
+        music.attach_local_play_hook(Arc::new(move |url: &str| {
+            if let Some(tx) = entered2_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release2_slot.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("native2 release timed out");
+            }
+            native_hook2.play_url(url)
+        }));
+        let ctrl_bad2 = Arc::clone(&controller);
+        let bad_play2 = std::thread::spawn(move || {
+            ctrl_bad2.invoke_sync(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "blocked-airplay" }),
+            )
+        });
+        entered2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        driver.project_music(&prepared.screen);
+        release2_tx.send(()).unwrap();
+        let bad_res2 = bad_play2.join().unwrap();
+        assert!(!bad_res2.ok);
+        driver.project_music(&prepared.screen);
+        let ap_events: Vec<_> = core_rx.try_iter().collect();
+        let ap_events_count = ap_events.len();
+        assert!(
+            !ap_events.iter().any(|ev| matches!(ev, CoreEvent::Ui(UiEvent::AirPlayStopIfSeq(_)))
+                || matches!(
+                    ev,
+                    CoreEvent::Ui(UiEvent::MusicTransport {
+                        target,
+                        action: MusicTransportAction::Stop
+                    }) if target == "airplay"
+                )),
+            "failed music.play must not emit AirPlay stop events (count={ap_events_count})"
+        );
+        assert_eq!(
+            controller
+                .airplay_music
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|n| n.title.as_str()),
+            Some("AirPlay Safe")
+        );
 
         drop(driver);
         drop(controller);

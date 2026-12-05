@@ -142,6 +142,8 @@ pub struct DialServer {
     http: Vec<JoinHandle<()>>,
     ssdp: Option<JoinHandle<()>>,
     state: Arc<Mutex<AppState>>,
+    #[cfg(test)]
+    before_commit_if_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -241,6 +243,8 @@ impl DialServer {
                 http,
                 ssdp,
                 state,
+                #[cfg(test)]
+                before_commit_if_hook: Mutex::new(None),
             },
             rx,
         ))
@@ -483,6 +487,32 @@ impl DialServer {
         let new_stop_rev = commit();
         Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, new_stop_rev);
         new_stop_rev
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_commit_if_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_commit_if_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_state_locked(&self) -> bool {
+        self.state.try_lock().is_err()
+    }
+
+    /// Execute `commit()` while holding `self.state` continuously across an optional stop
+    /// commit (`Some((new_stop_rev, extra))`) and clearing DIAL state for `new_stop_rev`.
+    pub fn commit_stop_and_clear_if<R>(
+        &self,
+        commit: impl FnOnce() -> Option<(u64, R)>,
+    ) -> Option<(u64, R)> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit_if_hook.lock().unwrap().take() {
+            hook();
+        }
+        let mut state = self.state.lock().unwrap();
+        let (new_stop_rev, extra) = commit()?;
+        Self::mark_youtube_stopped_for_stop_rev_locked(&mut state, new_stop_rev);
+        Some((new_stop_rev, extra))
     }
 
     /// Clear a pending DIAL launch iff `event` is a `LaunchYouTube` event that is still current.

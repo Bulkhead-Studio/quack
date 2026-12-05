@@ -2801,6 +2801,21 @@ pub struct ExternalPlaybackSummary {
     pub duration_ms: Option<u64>,
 }
 
+/// External playback control queued for UI/Core (e.g. AirPlay DACP) tagged with the
+/// external session sequence it was issued for so stale stops cannot disconnect a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingExternalControl {
+    pub action: MusicTransportAction,
+    pub session_seq: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExternalSessionSlot {
+    summary: Option<ExternalPlaybackSummary>,
+    seq: u64,
+    cleared_seq: u64,
+}
+
 #[derive(Clone, Debug)]
 struct PersonalAccountLease {
     provider_id: String,
@@ -2838,13 +2853,15 @@ pub struct MusicService {
     control_before_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     receiver_before_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_epoch_mutation_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
     default_provider: Mutex<Option<String>>,
     default_account: Mutex<Option<String>>,
     idle_revert_minutes: u32,
     personal_lease: Mutex<Option<PersonalAccountLease>>,
     now_playing: Mutex<NowPlayingState>,
-    external_session: Mutex<Option<ExternalPlaybackSummary>>,
-    pending_external_controls: Mutex<Vec<MusicTransportAction>>,
+    external_session: Mutex<ExternalSessionSlot>,
+    pending_external_controls: Mutex<Vec<PendingExternalControl>>,
     pending_lyrics_open: Mutex<Option<bool>>,
     clock: Mutex<PlaybackClock>,
     active_challenge: Mutex<Option<AccountLinkChallenge>>,
@@ -2883,6 +2900,11 @@ pub struct MusicService {
     /// whenever superseded or stopped), allowing UI `StopNow` reconciliation to preserve touch
     /// FIFO provenance.
     touch_fifo_session_epoch: AtomicU64,
+    /// Playback session epoch whose `music.play` cross-service handoff is still in progress
+    /// (cleared under `now_playing` once handoff commits or installation fails/is superseded),
+    /// preventing UI projection from preempting active YouTube/Sounds/Ambient/AirPlay before
+    /// the decoder installs.
+    pending_handoff_session_epoch: AtomicU64,
 }
 
 impl MusicService {
@@ -2935,12 +2957,14 @@ impl MusicService {
             control_before_hook: Mutex::new(None),
             #[cfg(test)]
             receiver_before_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_epoch_mutation_hook: Mutex::new(None),
             default_provider: Mutex::new(config.default_provider.clone()),
             default_account: Mutex::new(config.default_account.clone()),
             idle_revert_minutes: config.idle_revert_minutes,
             personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
-            external_session: Mutex::new(None),
+            external_session: Mutex::new(ExternalSessionSlot::default()),
             pending_external_controls: Mutex::new(Vec::new()),
             pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
@@ -2956,6 +2980,7 @@ impl MusicService {
             local_transport_seq: AtomicU64::new(0),
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
+            pending_handoff_session_epoch: AtomicU64::new(0),
         })
     }
 
@@ -2988,12 +3013,14 @@ impl MusicService {
             control_before_hook: Mutex::new(None),
             #[cfg(test)]
             receiver_before_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_epoch_mutation_hook: Mutex::new(None),
             default_provider: Mutex::new(default_provider),
             default_account: Mutex::new(default_account),
             idle_revert_minutes: 45,
             personal_lease: Mutex::new(None),
             now_playing: Mutex::new(NowPlayingState::default()),
-            external_session: Mutex::new(None),
+            external_session: Mutex::new(ExternalSessionSlot::default()),
             pending_external_controls: Mutex::new(Vec::new()),
             pending_lyrics_open: Mutex::new(None),
             clock: Mutex::new(PlaybackClock::default()),
@@ -3009,6 +3036,7 @@ impl MusicService {
             local_transport_seq: AtomicU64::new(0),
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
+            pending_handoff_session_epoch: AtomicU64::new(0),
         }
     }
 
@@ -3206,6 +3234,18 @@ impl MusicService {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_on_epoch_mutation_hook(&self, hook: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_epoch_mutation_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn notify_epoch_mutation(&self) {
+        if let Some(cb) = self.on_epoch_mutation_hook.lock().unwrap().as_mut() {
+            cb();
+        }
+    }
+
     /// Revert any temporary personal account override back to the household default once playback has
     /// been idle for `idle_revert_minutes` (45 m default).
     pub fn maybe_revert_idle_account(&self, now_epoch_secs: u64) -> bool {
@@ -3215,7 +3255,7 @@ impl MusicService {
         let is_idle = {
             let np = self.now_playing.lock().unwrap();
             !np.playing && !np.paused
-        } && self.external_session.lock().unwrap().is_none();
+        } && self.external_session.lock().unwrap().summary.is_none();
         if !is_idle {
             return false;
         }
@@ -3247,15 +3287,44 @@ impl MusicService {
     }
 
     pub fn set_external_session(&self, session: Option<ExternalPlaybackSummary>) {
-        // Canonical lock order: `now_playing -> external_session -> pending_external_controls`.
+        let is_audio = session.is_some();
+        let _ = self.update_external_session_for_seq(0, is_audio, || Some(session));
+    }
+
+    /// Atomically validate and update both the caller's external bridge state (`sync`) and
+    /// `MusicService::external_session` for session sequence `seq` under canonical lock order
+    /// `now_playing -> external_session -> caller_lock`.
+    ///
+    /// Rejects stale publications BEFORE calling `sync` when `seq != 0` and either an audio
+    /// session has already been cleared at `>= seq` or a newer sequence (`> seq`) has landed.
+    pub fn update_external_session_for_seq(
+        &self,
+        seq: u64,
+        is_audio: bool,
+        sync: impl FnOnce() -> Option<Option<ExternalPlaybackSummary>>,
+    ) -> bool {
+        // Canonical lock order: `now_playing -> external_session -> caller_lock`.
         let _np = self.now_playing.lock().unwrap();
-        let mut ext = self.external_session.lock().unwrap();
-        let new_session = match (&*ext, &session) {
+        let mut slot = self.external_session.lock().unwrap();
+        if seq != 0 && ((is_audio && seq <= slot.cleared_seq) || seq < slot.seq) {
+            return false;
+        }
+        let Some(session) = sync() else {
+            return false;
+        };
+        if session.is_some() && seq != 0 && (seq <= slot.cleared_seq || seq < slot.seq) {
+            return false;
+        }
+        if session.is_none() && seq != 0 && seq < slot.seq {
+            return false;
+        }
+        let new_session = match (&slot.summary, &session) {
             (Some(prev), Some(next)) => {
                 (next.playing && !prev.playing)
                     || ((next.playing || next.paused)
                         && (!(prev.playing || prev.paused)
-                            || prev.provider_id != next.provider_id))
+                            || prev.provider_id != next.provider_id
+                            || (seq != 0 && slot.seq != seq)))
             }
             (None, Some(next)) => next.playing || next.paused,
             _ => false,
@@ -3265,14 +3334,103 @@ impl MusicService {
         if new_session {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
+            self.pending_handoff_session_epoch.store(0, Ordering::Release);
+            #[cfg(test)]
+            self.notify_epoch_mutation();
         }
-        *ext = session;
-        drop(ext);
+        slot.summary = session;
+        slot.seq = if slot.summary.is_some() { seq } else { 0 };
+        if slot.summary.is_none() && seq != 0 {
+            slot.cleared_seq = slot.cleared_seq.max(seq);
+        }
+        drop(slot);
         drop(_np);
         self.state_revision.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Clear any older or matching `external_session` shadow before tearing down local playback
+    /// for an incoming external session `seq` without advancing `cleared_seq` past `seq`.
+    pub fn clear_external_session_for_replacement(&self, incoming_seq: u64) {
+        let _np = self.now_playing.lock().unwrap();
+        let mut slot = self.external_session.lock().unwrap();
+        if slot.summary.is_some() && (incoming_seq == 0 || slot.seq <= incoming_seq) {
+            slot.summary = None;
+            slot.seq = 0;
+            drop(slot);
+            drop(_np);
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Clear external session shadow and caller bridge state only when `(expected_session_epoch,
+    /// expected_stop_fence)` still owns an active local playback session.
+    pub fn clear_external_session_if_current(
+        &self,
+        expected_session_epoch: u64,
+        expected_stop_fence: u64,
+        clear_bridge: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let state = self.now_playing.lock().unwrap();
+        if !(state.playing || state.paused)
+            || self.stop_fence_epoch.load(Ordering::Acquire) != expected_stop_fence
+            || self.playback_session_epoch.load(Ordering::Acquire) != expected_session_epoch
+        {
+            return None;
+        }
+        let mut slot = self.external_session.lock().unwrap();
+        let seq = clear_bridge()?;
+        if seq != 0 {
+            slot.cleared_seq = slot.cleared_seq.max(seq);
+        }
+        let mut changed = false;
+        if slot.summary.is_some() && (seq == 0 || (slot.seq != 0 && slot.seq <= seq)) {
+            slot.summary = None;
+            slot.seq = 0;
+            changed = true;
+        }
+        drop(slot);
+        drop(state);
+        if changed {
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(seq)
+    }
+
+    /// Clear external session shadow and caller bridge state atomically under canonical lock
+    /// order `now_playing -> external_session -> caller_lock`.
+    pub fn clear_external_session_with(
+        &self,
+        clear_bridge: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let _np = self.now_playing.lock().unwrap();
+        let mut slot = self.external_session.lock().unwrap();
+        let seq = clear_bridge()?;
+        if seq != 0 {
+            slot.cleared_seq = slot.cleared_seq.max(seq);
+        }
+        let mut changed = false;
+        if slot.summary.is_some() && (seq == 0 || (slot.seq != 0 && slot.seq <= seq)) {
+            slot.summary = None;
+            slot.seq = 0;
+            changed = true;
+        }
+        drop(slot);
+        drop(_np);
+        if changed {
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(seq)
     }
 
     pub fn take_pending_external_controls(&self) -> Vec<MusicTransportAction> {
+        self.take_pending_external_controls_with_seq()
+            .into_iter()
+            .map(|c| c.action)
+            .collect()
+    }
+
+    pub fn take_pending_external_controls_with_seq(&self) -> Vec<PendingExternalControl> {
         std::mem::take(&mut *self.pending_external_controls.lock().unwrap())
     }
 
@@ -3297,7 +3455,7 @@ impl MusicService {
                 return true;
             }
         }
-        if self.external_session.lock().unwrap().is_some() {
+        if self.external_session.lock().unwrap().summary.is_some() {
             return true;
         }
         self.has_catalog_provider()
@@ -3642,22 +3800,63 @@ impl MusicService {
         epoch != 0 && self.touch_fifo_session_epoch.load(Ordering::Acquire) == epoch
     }
 
-    /// Execute `f` while holding `self.now_playing` ONLY when `stop_fence_epoch` and
-    /// `playback_session_epoch` still match `(expected_stop_fence, expected_session_epoch)`.
-    /// Caller must respect canonical lock order (`YouTubeService::playback (L2) -> now_playing (leaf)`).
+    /// Execute `f` while holding `self.now_playing` ONLY when the session is still active
+    /// (`playing || paused`) and `stop_fence_epoch` and `playback_session_epoch` still match
+    /// `(expected_stop_fence, expected_session_epoch)`.
+    /// Caller must respect canonical lock order (`YouTubeService::playback (L2) -> now_playing`).
     pub fn with_session_locked_if_current<R>(
         &self,
         expected_session_epoch: u64,
         expected_stop_fence: u64,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
-        let _state = self.now_playing.lock().unwrap();
-        if self.stop_fence_epoch.load(Ordering::Acquire) != expected_stop_fence
+        let state = self.now_playing.lock().unwrap();
+        if !(state.playing || state.paused)
+            || self.stop_fence_epoch.load(Ordering::Acquire) != expected_stop_fence
             || self.playback_session_epoch.load(Ordering::Acquire) != expected_session_epoch
         {
             return None;
         }
         Some(f())
+    }
+
+    pub fn is_session_handoff_pending(&self, session_epoch: u64) -> bool {
+        session_epoch != 0
+            && self.pending_handoff_session_epoch.load(Ordering::Acquire) == session_epoch
+    }
+
+    /// Return the current `playback_session_epoch` under `now_playing` lock ONLY if that session
+    /// is not waiting on an in-progress `music.play` cross-service handoff (`None` when a start is
+    /// mid-decoder/handoff so `project_youtube` does not race an uncommitted session).
+    pub fn ready_playback_session_epoch(&self) -> Option<u64> {
+        let _state = self.now_playing.lock().unwrap();
+        let ep = self.playback_session_epoch.load(Ordering::Acquire);
+        if ep != 0 && self.pending_handoff_session_epoch.load(Ordering::Acquire) == ep {
+            None
+        } else {
+            Some(ep)
+        }
+    }
+
+    /// Clear `pending_handoff_session_epoch` while caller holds `self.now_playing` (or inside a
+    /// `with_session_locked_if_current` closure).
+    pub fn clear_pending_handoff_if_epoch_locked(&self, expected_epoch: u64) {
+        if expected_epoch != 0
+            && self
+                .pending_handoff_session_epoch
+                .compare_exchange(expected_epoch, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn clear_pending_handoff_if_epoch(&self, expected_epoch: u64) {
+        if expected_epoch == 0 {
+            return;
+        }
+        let _state = self.now_playing.lock().unwrap();
+        self.clear_pending_handoff_if_epoch_locked(expected_epoch);
     }
 
     #[cfg(test)]
@@ -3693,30 +3892,54 @@ impl MusicService {
         recent: Option<&[String]>,
         speaker_id: Option<&str>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState, MusicPlayOwnership), MusicError> {
-        self.play_with_history_for_speaker_with_commit_fence(
+        self.play_with_history_for_speaker_inner(
             query,
             explicit_provider,
             explicit_account,
             recent,
             speaker_id,
-            |_, _, commit| {
-                let _ = commit();
-            },
+            false,
+            |_, _, _, _| true,
         )
         .await
     }
 
-    pub async fn play_with_history_for_speaker_with_commit_fence<F>(
+    pub async fn play_with_history_for_speaker_with_handoff<F>(
         &self,
         query: &str,
         explicit_provider: Option<&str>,
         explicit_account: Option<&str>,
         recent: Option<&[String]>,
         speaker_id: Option<&str>,
-        around_commit: F,
+        after_install: F,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState, MusicPlayOwnership), MusicError>
     where
-        F: FnOnce(&MusicTrack, &PlaybackDispatch, &mut dyn FnMut() -> Option<u64>),
+        F: FnOnce(u64, u64, &MusicTrack, &PlaybackDispatch) -> bool,
+    {
+        self.play_with_history_for_speaker_inner(
+            query,
+            explicit_provider,
+            explicit_account,
+            recent,
+            speaker_id,
+            true,
+            after_install,
+        )
+        .await
+    }
+
+    async fn play_with_history_for_speaker_inner<F>(
+        &self,
+        query: &str,
+        explicit_provider: Option<&str>,
+        explicit_account: Option<&str>,
+        recent: Option<&[String]>,
+        speaker_id: Option<&str>,
+        defer_handoff: bool,
+        after_install: F,
+    ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState, MusicPlayOwnership), MusicError>
+    where
+        F: FnOnce(u64, u64, &MusicTrack, &PlaybackDispatch) -> bool,
     {
         let start_stop_epoch = self.stop_fence_epoch.load(Ordering::Acquire);
         let start_session_epoch = self.playback_session_epoch.load(Ordering::Acquire);
@@ -3799,26 +4022,22 @@ impl MusicService {
             dispatch.started = false;
             return Ok((track, dispatch, self.now_playing(), MusicPlayOwnership::Superseded));
         }
-        let mut commit_result: Option<(Option<(u64, u64, u64)>, NowPlayingState, bool)> = None;
-        let mut dispatch_slot = Some(dispatch);
-        let dispatch_snap = dispatch_slot.as_ref().unwrap().clone();
-        let track_clone = track.clone();
-        let mut commit_now_playing = || -> Option<u64> {
-            if let Some((ref my_epochs, _, _)) = commit_result {
-                return my_epochs.map(|(ep, _, _)| ep);
-            }
-            let mut dispatch_owned = dispatch_slot.take().expect("dispatch slot present");
+        let (my_epochs, np, superseded_before_commit) = {
             let mut state = self.now_playing.lock().unwrap();
-            let effective_started = dispatch_owned.started
+            let effective_started = dispatch.started
                 && self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch
                 && self.playback_session_epoch.load(Ordering::Acquire) == start_session_epoch;
-            let superseded_before_commit = dispatch_owned.started && !effective_started;
+            let superseded_before_commit = dispatch.started && !effective_started;
             if superseded_before_commit {
-                dispatch_owned.started = false;
+                dispatch.started = false;
             }
-            let res = if effective_started {
+            if effective_started {
                 let prev = self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
                 let my_epoch = prev + 1;
+                self.pending_handoff_session_epoch.store(
+                    if defer_handoff { my_epoch } else { 0 },
+                    Ordering::Release,
+                );
                 self.touch_fifo_session_epoch.store(
                     if crate::youtube::is_in_touch_fifo_stop() {
                         my_epoch
@@ -3827,7 +4046,7 @@ impl MusicService {
                     },
                     Ordering::Release,
                 );
-                let my_local_epoch = if dispatch_owned.mode == "native_audio" {
+                let my_local_epoch = if dispatch.mode == "native_audio" {
                     self.native_session_epoch.store(my_epoch, Ordering::Release);
                     self.local_desired_state
                         .store(LOCAL_DESIRED_PLAYING, Ordering::Release);
@@ -3861,6 +4080,8 @@ impl MusicService {
                 *self.clock.lock().unwrap() =
                     PlaybackClock::anchored(0, true, 100, state.clock_confidence);
                 self.state_revision.fetch_add(1, Ordering::AcqRel);
+                #[cfg(test)]
+                self.notify_epoch_mutation();
                 (
                     Some((my_epoch, my_local_epoch, my_transport_seq)),
                     state.clone(),
@@ -3888,18 +4109,8 @@ impl MusicService {
                     },
                     superseded_before_commit,
                 )
-            };
-            drop(state);
-            let out_ep = res.0.map(|(ep, _, _)| ep);
-            commit_result = Some(res);
-            dispatch_slot = Some(dispatch_owned);
-            out_ep
+            }
         };
-        around_commit(&track_clone, &dispatch_snap, &mut commit_now_playing);
-        let _ = commit_now_playing();
-        let mut dispatch = dispatch_slot.expect("dispatch slot present");
-        let (my_epochs, np, superseded_before_commit) =
-            commit_result.expect("commit_result initialized");
         let mut final_np = np;
         if let Some((my_epoch, my_local_epoch, _my_transport_seq)) = my_epochs {
             #[cfg(test)]
@@ -3944,6 +4155,7 @@ impl MusicService {
                             }
                             drop(hook_guard);
                             let mut state = self.now_playing.lock().unwrap();
+                            self.clear_pending_handoff_if_epoch_locked(my_epoch);
                             if self.playback_session_epoch.load(Ordering::Acquire) == my_epoch
                                 && self.local_playback_epoch.load(Ordering::Acquire)
                                     == my_local_epoch
@@ -4010,6 +4222,26 @@ impl MusicService {
                     final_np = self.now_playing();
                 }
             }
+            if !dispatch.started {
+                self.clear_pending_handoff_if_epoch(my_epoch);
+            } else if defer_handoff {
+                let still_owned = after_install(my_epoch, start_stop_epoch, &track, &dispatch);
+                if !still_owned {
+                    self.clear_pending_handoff_if_epoch(my_epoch);
+                    if dispatch.mode == "native_audio" {
+                        let hook_guard = self.local_hook_mu.lock().unwrap();
+                        if self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch {
+                            self.fire_local_stop_hook_once_locked(
+                                &hook_guard,
+                                my_local_epoch,
+                                false,
+                            );
+                        }
+                    }
+                    dispatch.started = false;
+                }
+                final_np = self.now_playing();
+            }
             if dispatch.started {
                 self.record_playback_activity(now_epoch());
                 if recent.is_none()
@@ -4045,6 +4277,7 @@ impl MusicService {
             local_active,
             observed_active_id,
             observed_provider_kind,
+            lyrics_visible,
             observed_session_epoch,
             observed_local_epoch,
             observed_transport_seq,
@@ -4054,6 +4287,7 @@ impl MusicService {
                 state.playing || state.paused,
                 state.active_provider_id.clone(),
                 state.provider_kind,
+                state.lyrics_visible,
                 self.playback_session_epoch.load(Ordering::Acquire),
                 self.local_playback_epoch.load(Ordering::Acquire),
                 self.local_transport_seq.load(Ordering::Acquire),
@@ -4061,7 +4295,8 @@ impl MusicService {
         };
         if !local_active {
             let mut ext_guard = self.external_session.lock().unwrap();
-            if let Some(ext) = ext_guard.as_mut() {
+            let ext_seq = (ext_guard.seq != 0).then_some(ext_guard.seq);
+            if let Some(ext) = ext_guard.summary.as_mut() {
                 let matches_explicit = explicit_provider
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -4070,7 +4305,12 @@ impl MusicService {
                             || MusicProviderKind::from_alias(p) == Some(ext.provider_kind)
                     });
                 if matches_explicit {
-                    self.pending_external_controls.lock().unwrap().push(action);
+                    self.pending_external_controls.lock().unwrap().push(
+                        PendingExternalControl {
+                            action,
+                            session_seq: ext_seq,
+                        },
+                    );
                     match action {
                         MusicTransportAction::Play => {
                             ext.playing = true;
@@ -4085,9 +4325,13 @@ impl MusicService {
                             ext.paused = !ext.playing;
                         }
                         MusicTransportAction::Stop => {
-                            *ext_guard = None;
+                            ext_guard.summary = None;
+                            let taken_seq = std::mem::replace(&mut ext_guard.seq, 0);
+                            if taken_seq != 0 {
+                                ext_guard.cleared_seq = ext_guard.cleared_seq.max(taken_seq);
+                            }
                             drop(ext_guard);
-                            let lyrics_visible = self.now_playing.lock().unwrap().lyrics_visible;
+                            self.state_revision.fetch_add(1, Ordering::AcqRel);
                             let mut idle = NowPlayingState::default();
                             idle.lyrics_visible = lyrics_visible;
                             return Ok(idle);
@@ -4101,7 +4345,7 @@ impl MusicService {
                     }
                     let ext_snap = ext.clone();
                     drop(ext_guard);
-                    let lyrics_visible = self.now_playing.lock().unwrap().lyrics_visible;
+                    self.state_revision.fetch_add(1, Ordering::AcqRel);
                     return Ok(external_summary_to_state(&ext_snap, lyrics_visible));
                 }
             }
@@ -4192,7 +4436,10 @@ impl MusicService {
                 && self.native_session_epoch.load(Ordering::Acquire) == observed_session_epoch;
             if action == MusicTransportAction::Stop {
                 self.native_session_epoch.store(0, Ordering::Release);
+                self.pending_handoff_session_epoch.store(0, Ordering::Release);
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+                #[cfg(test)]
+                self.notify_epoch_mutation();
             }
             self.apply_transport(&mut state, action);
             let hook_action = match action {
@@ -4421,6 +4668,9 @@ impl MusicService {
             return false;
         }
         self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending_handoff_session_epoch.store(0, Ordering::Release);
+        #[cfg(test)]
+        self.notify_epoch_mutation();
         let stop_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
         let was_playing = state.playing || state.paused;
         self.native_session_epoch.store(0, Ordering::Release);
@@ -4434,21 +4684,26 @@ impl MusicService {
         state.paused = false;
         state.position_ms = 0;
         *self.clock.lock().unwrap() = PlaybackClock::default();
-        drop(state);
         let was_external = {
             let mut ext = self.external_session.lock().unwrap();
-            if self.playback_session_epoch.load(Ordering::Acquire) == expected_epoch
-                && ext.take().is_some()
-            {
+            if ext.summary.take().is_some() {
+                let taken_seq = std::mem::replace(&mut ext.seq, 0);
+                if taken_seq != 0 {
+                    ext.cleared_seq = ext.cleared_seq.max(taken_seq);
+                }
                 self.pending_external_controls
                     .lock()
                     .unwrap()
-                    .push(MusicTransportAction::Stop);
+                    .push(PendingExternalControl {
+                        action: MusicTransportAction::Stop,
+                        session_seq: (taken_seq != 0).then_some(taken_seq),
+                    });
                 true
             } else {
                 false
             }
         };
+        drop(state);
         if was_playing {
             #[cfg(test)]
             {
@@ -4483,11 +4738,22 @@ impl MusicService {
         }
         if provider.is_none() {
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
-            if self.external_session.lock().unwrap().take().is_some() {
+            self.pending_handoff_session_epoch.store(0, Ordering::Release);
+            #[cfg(test)]
+            self.notify_epoch_mutation();
+            let mut ext = self.external_session.lock().unwrap();
+            if ext.summary.take().is_some() {
+                let taken_seq = std::mem::replace(&mut ext.seq, 0);
+                if taken_seq != 0 {
+                    ext.cleared_seq = ext.cleared_seq.max(taken_seq);
+                }
                 self.pending_external_controls
                     .lock()
                     .unwrap()
-                    .push(MusicTransportAction::Stop);
+                    .push(PendingExternalControl {
+                        action: MusicTransportAction::Stop,
+                        session_seq: (taken_seq != 0).then_some(taken_seq),
+                    });
                 was_external = true;
             }
         }
@@ -4535,7 +4801,7 @@ impl MusicService {
         let mut snap = state.clone();
         drop(state);
         if !(snap.playing || snap.paused)
-            && let Some(ext) = self.external_session.lock().unwrap().as_ref()
+            && let Some(ext) = self.external_session.lock().unwrap().summary.as_ref()
         {
             snap = external_summary_to_state(ext, visible);
         }
@@ -4551,7 +4817,7 @@ impl MusicService {
         let mut snap = state.clone();
         drop(state);
         if !(snap.playing || snap.paused)
-            && let Some(ext) = self.external_session.lock().unwrap().as_ref()
+            && let Some(ext) = self.external_session.lock().unwrap().summary.as_ref()
         {
             snap = external_summary_to_state(ext, visible);
         }
@@ -4569,7 +4835,7 @@ impl MusicService {
         }
         let lyrics_visible = state.lyrics_visible;
         drop(state);
-        if let Some(ext) = self.external_session.lock().unwrap().as_ref() {
+        if let Some(ext) = self.external_session.lock().unwrap().summary.as_ref() {
             return external_summary_to_state(ext, lyrics_visible);
         }
         NowPlayingState {
@@ -4611,6 +4877,9 @@ impl MusicService {
             (now_active && (!was_active || owner_changed)) || (playing && !was_playing);
         if epoch_advanced {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
+            self.pending_handoff_session_epoch.store(0, Ordering::Release);
+            #[cfg(test)]
+            self.notify_epoch_mutation();
         }
         self.native_session_epoch.store(0, Ordering::Release);
         if epoch_advanced || !now_active {
@@ -7938,7 +8207,7 @@ mod tests {
 
     #[test]
     fn with_session_locked_if_current_serializes_against_ingest_receiver_state() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
         let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
@@ -7959,10 +8228,12 @@ mod tests {
             .build()
             .unwrap();
 
-        // Exercise ALL THREE epoch/fence writers (`ingest_receiver_state`, `stop_local`, and
-        // `set_external_session`) against `with_session_locked_if_current` with zero sleeps:
-        // assert `svc.is_now_playing_locked()` + `Barrier` + atomic `writer_done`.
-        for case in 0..3 {
+        // Exercise ALL FIVE epoch/fence writers (`ingest_receiver_state`, `stop_local`,
+        // `set_external_session`, `stop_local_if_epoch`, and `control(Stop)`) against
+        // `with_session_locked_if_current` deterministically via `on_epoch_mutation_hook`
+        // (proving every writer mutates epoch/fence ONLY while holding `now_playing` AND strictly
+        // after `hold_thread` releases it — zero timing/scheduler assumptions).
+        for case in 0..5 {
             let (_track, disp, np, ownership) = rt
                 .block_on(svc.play_with_history_for_speaker_with_ownership(
                     &format!("serialize test {case}"),
@@ -7988,7 +8259,7 @@ mod tests {
                 svc_hold.with_session_locked_if_current(ep, fence, || {
                     assert!(
                         svc_hold.is_now_playing_locked(),
-                        "with_session_locked_if_current must hold now_playing lock"
+                        "case {case}: with_session_locked_if_current must hold now_playing lock"
                     );
                     entered_tx.send(()).unwrap();
                     release_rx
@@ -8002,13 +8273,27 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap();
 
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let writer_done = Arc::new(AtomicBool::new(false));
+            let hold_released = Arc::new(AtomicBool::new(false));
+            let mutations = Arc::new(AtomicUsize::new(0));
+            {
+                let svc_hook = Arc::clone(&svc);
+                let hold_released_hook = Arc::clone(&hold_released);
+                let mutations_hook = Arc::clone(&mutations);
+                *svc.on_epoch_mutation_hook.lock().unwrap() = Some(Box::new(move || {
+                    assert!(
+                        svc_hook.is_now_playing_locked(),
+                        "case {case}: epoch/fence writer must hold now_playing lock during mutation"
+                    );
+                    assert!(
+                        hold_released_hook.load(Ordering::Acquire),
+                        "case {case}: epoch/fence writer must not mutate before hold_thread releases now_playing"
+                    );
+                    mutations_hook.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+
             let svc_writer = Arc::clone(&svc);
-            let b_writer = Arc::clone(&barrier);
-            let done_flag = Arc::clone(&writer_done);
             let writer_thread = std::thread::spawn(move || {
-                b_writer.wait();
                 match case {
                     0 => svc_writer.ingest_receiver_state(
                         "spotify_connect",
@@ -8028,7 +8313,7 @@ mod tests {
                     1 => {
                         svc_writer.stop_local();
                     }
-                    _ => {
+                    2 => {
                         svc_writer.set_external_session(Some(ExternalPlaybackSummary {
                             provider_id: "apple_music".into(),
                             provider_kind: MusicProviderKind::AppleMusic,
@@ -8042,25 +8327,46 @@ mod tests {
                             duration_ms: Some(180_000),
                         }));
                     }
+                    3 => {
+                        assert!(svc_writer.stop_local_if_epoch(ep));
+                    }
+                    _ => {
+                        let case_rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let _ = case_rt
+                            .block_on(svc_writer.control(MusicTransportAction::Stop, None))
+                            .unwrap();
+                    }
                 }
-                done_flag.store(true, Ordering::Release);
             });
 
-            barrier.wait();
             assert!(
                 svc.is_now_playing_locked(),
                 "case {case}: now_playing lock must remain held before release"
             );
-            assert!(
-                !writer_done.load(Ordering::Acquire),
-                "case {case}: writer must block on now_playing lock while with_session_locked_if_current holds it"
+            assert_eq!(
+                mutations.load(Ordering::Acquire),
+                0,
+                "case {case}: writer cannot have mutated epochs while hold_thread holds now_playing"
             );
 
+            hold_released.store(true, Ordering::Release);
             release_tx.send(()).unwrap();
             assert_eq!(hold_thread.join().unwrap(), Some(42));
             writer_thread.join().unwrap();
-            assert!(writer_done.load(Ordering::Acquire));
+            *svc.on_epoch_mutation_hook.lock().unwrap() = None;
 
+            assert_eq!(
+                mutations.load(Ordering::Acquire),
+                1,
+                "case {case}: writer must have triggered deterministic epoch/fence mutation under lock"
+            );
+            assert!(
+                !svc.is_now_playing_locked(),
+                "case {case}: now_playing lock must be released after threads finish"
+            );
             assert!(
                 svc.with_session_locked_if_current(ep, fence, || {
                     panic!("case {case}: stale epoch/fence must be rejected after writer");
@@ -8073,5 +8379,78 @@ mod tests {
             }
             svc.stop_local();
         }
+    }
+
+    #[tokio::test]
+    async fn external_session_slot_and_pending_control_versioning_fences_stale_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MusicConfig::default();
+        let svc = MusicService::from_config(&cfg, dir.path()).unwrap();
+
+        let make_ext = |title: &str| ExternalPlaybackSummary {
+            provider_id: "apple_music".into(),
+            provider_kind: MusicProviderKind::AppleMusic,
+            source_label: "AirPlay · iPhone".into(),
+            title: title.into(),
+            artist: "Quack".into(),
+            album: None,
+            playing: true,
+            paused: false,
+            position_ms: 0,
+            duration_ms: Some(180_000),
+        };
+
+        assert!(svc.update_external_session_for_seq(1, true, || Some(Some(make_ext("AirPlay 1")))));
+        let ep1 = svc.playback_session_epoch();
+        let _ = svc.control(MusicTransportAction::Pause, None).await.unwrap();
+        assert!(svc.stop_local_if_epoch(ep1));
+        assert_eq!(
+            svc.take_pending_external_controls_with_seq(),
+            vec![
+                PendingExternalControl {
+                    action: MusicTransportAction::Pause,
+                    session_seq: Some(1),
+                },
+                PendingExternalControl {
+                    action: MusicTransportAction::Stop,
+                    session_seq: Some(1),
+                },
+            ]
+        );
+
+        // Lagging publication at cleared seq=1 must be rejected BEFORE calling `sync`.
+        let mut sync_called = false;
+        assert!(!svc.update_external_session_for_seq(1, true, || {
+            sync_called = true;
+            Some(Some(make_ext("Stale 1")))
+        }));
+        assert!(!sync_called, "stale seq must abort before invoking bridge sync");
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+
+        // Fresh session seq=2 succeeds, and a stale seq=1 arrival cannot clobber seq=2.
+        assert!(svc.update_external_session_for_seq(2, true, || Some(Some(make_ext("AirPlay 2")))));
+        let mut stale_sync_called = false;
+        assert!(!svc.update_external_session_for_seq(1, true, || {
+            stale_sync_called = true;
+            Some(Some(make_ext("Stale 1")))
+        }));
+        assert!(!stale_sync_called, "seq < slot.seq must abort before invoking bridge sync");
+        assert_eq!(svc.now_playing().title, "AirPlay 2");
+
+        // Explicit Stop queues Stop tagged with Some(2) and blocks seq=2 republication.
+        let _ = svc.control(MusicTransportAction::Stop, None).await.unwrap();
+        assert_eq!(
+            svc.take_pending_external_controls_with_seq(),
+            vec![PendingExternalControl {
+                action: MusicTransportAction::Stop,
+                session_seq: Some(2),
+            }]
+        );
+        let mut blocked_sync_called = false;
+        assert!(!svc.update_external_session_for_seq(2, true, || {
+            blocked_sync_called = true;
+            Some(Some(make_ext("Stale 2")))
+        }));
+        assert!(!blocked_sync_called, "cleared seq must abort before invoking bridge sync");
     }
 }
