@@ -1539,7 +1539,7 @@ fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
             .query_row("SELECT COUNT(*) FROM packs_fts_docsize", [], |r| r.get(0))
             .unwrap_or(-1);
         let integrity_ok = conn
-            .execute_batch("INSERT INTO packs_fts(packs_fts) VALUES('integrity-check');")
+            .execute_batch("INSERT INTO packs_fts(packs_fts, rank) VALUES('integrity-check', 1);")
             .is_ok();
         if fts_count != packs_count || !integrity_ok {
             conn.execute_batch(

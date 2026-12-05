@@ -5461,7 +5461,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let Some((playback, (stopped_sound, stopped_music))) = c
                         .youtube
                         .play_if_stop_unmodified_and_run(video_id, query, expected_stop_rev, || {
+                            // Advance presentation fence under `YouTubeService::playback` so no
+                            // slow in-flight `sounds.play` rehydration or `sounds.remix` can commit
+                            // afterward and stop this newly started YouTube video.
+                            let _ = c.sessions.begin_presentation();
+                            let active_pid = c.sounds.active().map(|p| p.presentation_id);
                             let stopped_sound = c.sounds.stop();
+                            if let Some(pid) = active_pid {
+                                let _ = c.ambient.stop_if_owner(pid);
+                            }
                             let stopped_music = c.music.stop_local();
                             let _ = c.settings.set_active_app("youtube");
                             (stopped_sound, stopped_music)
