@@ -2117,6 +2117,24 @@ impl YouTubeService {
         expected_launch_revision: u64,
         expected_stop_revision: u64,
     ) -> bool {
+        self.clear_eos_countdown_and_run_if_revisions(
+            expected_video_id,
+            expected_launch_revision,
+            expected_stop_revision,
+            || (),
+        )
+        .is_some()
+    }
+
+    /// Execute `f` while holding `self.playback` and clear `eos_countdown_secs` iff session
+    /// ownership still matches `(expected_video_id, expected_launch_revision, expected_stop_revision)`.
+    pub fn clear_eos_countdown_and_run_if_revisions<R>(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         let mut pb = self.playback.lock().unwrap();
         if !self.eos_session_matches_locked(
             &pb,
@@ -2124,10 +2142,10 @@ impl YouTubeService {
             Some(expected_launch_revision),
             Some(expected_stop_revision),
         ) {
-            return false;
+            return None;
         }
         pb.eos_countdown_secs = None;
-        true
+        Some(f())
     }
 
     pub fn clear_eos_countdown_for_video_and_revisions(&self, video_id: &str) -> Option<(u64, u64)> {
@@ -2561,13 +2579,24 @@ impl YouTubeService {
         action: &str,
         position_secs: Option<i64>,
     ) -> Result<YouTubePlaybackState, String> {
+        self.control_with_revisions(action, position_secs)
+            .map(|(pb, _, _)| pb)
+    }
+
+    /// Control active YouTube playback and return `(state, launch_revision, stop_revision)` captured
+    /// atomically under the playback lock so callers can launch `YouTubePlayer` with revision fencing.
+    pub fn control_with_revisions(
+        &self,
+        action: &str,
+        position_secs: Option<i64>,
+    ) -> Result<(YouTubePlaybackState, u64, u64), String> {
         let normalized = action.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "next" => {
                 let next_video = self
                     .pop_next_video()
                     .ok_or_else(|| "no next YouTube video available".to_string())?;
-                return Ok(self.commit_video_playback_internal(next_video, 0, true));
+                return Ok(self.commit_video_playback_with_revisions(next_video, 0, true));
             }
             "previous" => {
                 let prev_video = {
@@ -2588,7 +2617,7 @@ impl YouTubeService {
                         pb.up_next.insert(0, current);
                     }
                 }
-                return Ok(self.commit_video_playback_internal(prev_video, 0, false));
+                return Ok(self.commit_video_playback_with_revisions(prev_video, 0, false));
             }
             _ => {}
         }
@@ -2704,7 +2733,9 @@ impl YouTubeService {
                 ));
             }
         }
-        Ok(pb.clone())
+        let launch_rev = self.launch_revision.load(Ordering::Acquire);
+        let stop_rev = self.stop_revision.load(Ordering::Acquire);
+        Ok((pb.clone(), launch_rev, stop_rev))
     }
 
     /// Stop any active YouTube playback (used by single-mixer speaker handoff & `media.stop`).

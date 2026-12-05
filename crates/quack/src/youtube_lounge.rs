@@ -94,6 +94,37 @@ fn persist_credentials(path: &Path, creds: &YouTubeLoungeScreenCredentials) -> R
     Ok(())
 }
 
+fn launch_player_for_revisions(
+    player: Option<&YouTubePlayer>,
+    youtube: &YouTubeService,
+    video_id: &str,
+    start_pos_secs: u64,
+    launch_rev: u64,
+    stop_rev: u64,
+    dial: Option<&Arc<Mutex<Option<DialServer>>>>,
+    ui_wake: &(dyn Fn() + Send + Sync),
+) -> bool {
+    let launched = match player {
+        Some(p) => p.play_for_revisions(
+            video_id.to_owned(),
+            start_pos_secs,
+            false,
+            launch_rev,
+            stop_rev,
+        ),
+        None => youtube.matches_playback_revisions(Some(video_id), launch_rev, stop_rev),
+    };
+    if launched {
+        if let Some(dial_lock) = dial
+            && let Some(ref srv) = *dial_lock.lock().unwrap()
+        {
+            srv.mark_youtube_running(video_id);
+        }
+        ui_wake();
+    }
+    launched
+}
+
 /// Apply one Lounge command cleanly to `YouTubeService`, `YouTubePlayer`, and `DialServer`.
 pub async fn apply_lounge_command(
     cmd: YouTubeLoungeCommand,
@@ -110,20 +141,20 @@ pub async fn apply_lounge_command(
             ..
         } => {
             stop_competing();
-            if youtube
-                .play_cast_video(&video_id, current_time_secs)
+            if let Ok((_pb, launch_rev, stop_rev)) = youtube
+                .play_cast_video_with_revisions(&video_id, current_time_secs)
                 .await
-                .is_ok()
+                && launch_player_for_revisions(
+                    player,
+                    youtube,
+                    &video_id,
+                    current_time_secs,
+                    launch_rev,
+                    stop_rev,
+                    dial,
+                    ui_wake,
+                )
             {
-                if let Some(p) = player {
-                    p.play(video_id.clone(), current_time_secs, false);
-                }
-                if let Some(dial_lock) = dial
-                    && let Some(ref srv) = *dial_lock.lock().unwrap()
-                {
-                    srv.mark_youtube_running(&video_id);
-                }
-                ui_wake();
                 return Some(true);
             }
             Some(false)
@@ -171,34 +202,25 @@ pub async fn apply_lounge_command(
             ui_wake();
             Some(true)
         }
-        YouTubeLoungeCommand::Next => {
-            if let Ok(pb) = youtube.control("next", None) {
+        YouTubeLoungeCommand::Next | YouTubeLoungeCommand::Previous => {
+            let action = if matches!(cmd, YouTubeLoungeCommand::Next) {
+                "next"
+            } else {
+                "previous"
+            };
+            if let Ok((pb, launch_rev, stop_rev)) = youtube.control_with_revisions(action, None) {
                 if let Some(vid) = pb.video_id {
-                    if let Some(p) = player {
-                        p.play(vid.clone(), 0, false);
-                    }
-                    if let Some(dial_lock) = dial
-                        && let Some(ref srv) = *dial_lock.lock().unwrap()
-                    {
-                        srv.mark_youtube_running(&vid);
-                    }
-                }
-                ui_wake();
-                return Some(true);
-            }
-            None
-        }
-        YouTubeLoungeCommand::Previous => {
-            if let Ok(pb) = youtube.control("previous", None) {
-                if let Some(vid) = pb.video_id {
-                    if let Some(p) = player {
-                        p.play(vid.clone(), 0, false);
-                    }
-                    if let Some(dial_lock) = dial
-                        && let Some(ref srv) = *dial_lock.lock().unwrap()
-                    {
-                        srv.mark_youtube_running(&vid);
-                    }
+                    return launch_player_for_revisions(
+                        player,
+                        youtube,
+                        &vid,
+                        0,
+                        launch_rev,
+                        stop_rev,
+                        dial,
+                        ui_wake,
+                    )
+                    .then_some(true);
                 }
                 ui_wake();
                 return Some(true);
@@ -299,18 +321,16 @@ impl YouTubeLounge {
                             return;
                         }
                     };
-                if player.play_for_revisions(
-                    vid.clone(),
+                let _ = launch_player_for_revisions(
+                    Some(&player),
+                    &youtube,
+                    vid,
                     params.position_secs,
-                    false,
                     launch_rev,
                     stop_rev,
-                ) {
-                    if let Some(ref srv) = *dial.lock().unwrap() {
-                        srv.mark_youtube_running(vid);
-                    }
-                    ui_wake();
-                }
+                    Some(&dial),
+                    &*ui_wake,
+                );
             } else if let Some(ref code) = params.pairing_code {
                 if let Ok(Some(sid)) = youtube.lounge_get_screen_by_pairing_code(code).await {
                     log::info!(
@@ -603,5 +623,74 @@ mod tests {
             Some(true)
         );
         assert_eq!(yt.playback_state().video_id.as_deref(), Some("dQw4w9WgXcQ"));
+
+        // Verify Lounge SetPlaylist / Next / Previous fence YouTubePlayer launches against revisions.
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let p_dir = std::env::temp_dir().join(format!(
+            "quack-lounge-player-fence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p_dir);
+        fs::create_dir_all(&p_dir).unwrap();
+        let yt_arc = Arc::new(yt);
+        let player = YouTubePlayer::new(
+            p_dir.clone(),
+            Arc::clone(&yt_arc),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+        yt_arc.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet".into(),
+            duration_secs: 1800,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+        assert_eq!(
+            apply_lounge_command(
+                YouTubeLoungeCommand::SetPlaylist {
+                    video_id: "qkDuckSng01".into(),
+                    current_time_secs: 12,
+                    list_id: None,
+                },
+                &yt_arc,
+                Some(&player),
+                None,
+                &|| {},
+                &|| {},
+            )
+            .await,
+            Some(true)
+        );
+        assert_eq!(
+            apply_lounge_command(
+                YouTubeLoungeCommand::Next,
+                &yt_arc,
+                Some(&player),
+                None,
+                &|| {},
+                &|| {},
+            )
+            .await,
+            Some(true)
+        );
+        assert_eq!(yt_arc.playback_state().video_id.as_deref(), Some("qkLullaby02"));
+        assert_eq!(
+            apply_lounge_command(
+                YouTubeLoungeCommand::Previous,
+                &yt_arc,
+                Some(&player),
+                None,
+                &|| {},
+                &|| {},
+            )
+            .await,
+            Some(true)
+        );
+        assert_eq!(yt_arc.playback_state().video_id.as_deref(), Some("qkDuckSng01"));
+        player.shutdown();
+        let _ = fs::remove_dir_all(&p_dir);
     }
 }
