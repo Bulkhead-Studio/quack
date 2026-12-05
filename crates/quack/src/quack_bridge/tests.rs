@@ -9574,13 +9574,24 @@ mod wave2_bridge_tests {
         // Case B: Stop reaches Core FIRST (clearing `airplay_dacp_gen` to 0) BEFORE a queued
         // same-gen `Now(playing=true)` and BEFORE `Gone`: `airplay_stopped_gen` must still
         // block resurrection of `gen2` AND buffered PCM / trailing stdout updates after Stop must
-        // never reopen the stream or resurrect AirPlay under a fresh `session_gen`, while allowing a
-        // genuinely new `@hc session <key> 3` session `gen3` afterward.
+        // never reopen the stream or resurrect AirPlay under a fresh `session_gen` — including
+        // pre-session epoch-0 PCM, bare `@hc session` before `@hc client`, and in-flight pre-Stop
+        // PCM delivered after `@hc client` — while allowing fresh `gen3` PCM afterward.
+        music_rx.qa_push_pcm(&[5u8; 64]);
+        assert!(!music_rx.session() && !music_rx.playing());
+        for ev in ev_rx.try_iter() {
+            assert!(
+                !matches!(ev, crate::airplay::MusicEvent::Now(_)),
+                "pre-session PCM before stdout session/client must not emit MusicEvent::Now: {ev:?}"
+            );
+            core.handle(CoreEvent::Music(ev));
+        }
         music_rx.qa_push_line(&format!("@hc session {transport_key} 2"), &transport_key);
         music_rx.qa_push_line("@hc client iPhone Early 2", &transport_key);
         music_rx.qa_push_line("@hc meta minm Track 2", &transport_key);
         music_rx.qa_push_line("@hc meta-end", &transport_key);
         music_rx.qa_push_pcm(&[1u8; 64]);
+        let seq_before_stop = music_rx.qa_pcm_drop_seq();
         let mut ap_gen2 = None;
         for ev in ev_rx.try_iter() {
             if let crate::airplay::MusicEvent::Now(ref np) = ev
@@ -9661,11 +9672,55 @@ mod wave2_bridge_tests {
             "queued same-gen resume and buffered PCM after Stop must not stop active ambient"
         );
 
-        // Connect a genuinely new AirPlay sender `gen3 > gen2` on epoch 3: must succeed.
+        // Bare `@hc session 3` (without `@hc client` yet) plus delayed PCM (direct or from pre-Stop
+        // `seq_before_stop`) MUST NOT release the drop fence or reopen AirPlay.
         music_rx.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
+        music_rx.qa_push_pcm(&[55u8; 64]);
+        music_rx.qa_push_pcm_from_seq(&[66u8; 64], seq_before_stop);
+        for ev in ev_rx.try_iter() {
+            assert!(
+                !matches!(ev, crate::airplay::MusicEvent::Now(_)),
+                "bare @hc session 3 + delayed PCM must not emit MusicEvent::Now before @hc client: {ev:?}"
+            );
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert!(!music_rx.session());
+        assert!(core.now_playing.is_none());
+        assert_eq!(prepared.screen.get_page(), "sounds-library");
+        assert!(
+            controller
+                .runtime
+                .ctx
+                .sounds
+                .active()
+                .is_some_and(|s| s.playing)
+        );
+        assert!(controller.runtime.ctx.ambient.state().active);
+
+        // Now connect a genuinely new AirPlay sender `gen3 > gen2` on epoch 3 (`@hc client`),
+        // verify a stale pre-Stop chunk (`seq_before_stop`) is still dropped without setting
+        // `playing = true`, and then push fresh post-Stop PCM to start `Track 3` playback.
         music_rx.qa_push_line("@hc client iPhone Fresh 3", &transport_key);
         music_rx.qa_push_line("@hc meta minm Track 3", &transport_key);
         music_rx.qa_push_line("@hc meta-end", &transport_key);
+        for ev in ev_rx.try_iter() {
+            core.handle(CoreEvent::Music(ev));
+        }
+        music_rx.qa_push_pcm_from_seq(&[77u8; 64], seq_before_stop);
+        assert!(!music_rx.playing());
+        for ev in ev_rx.try_iter() {
+            assert!(
+                !matches!(ev, crate::airplay::MusicEvent::Now(ref np) if np.playing),
+                "stale pre-Stop PCM chunk delivered after @hc client must not set playing=true: {ev:?}"
+            );
+            core.handle(CoreEvent::Music(ev));
+        }
+        assert!(
+            core.now_playing
+                .as_ref()
+                .is_some_and(|n| n.title == "Track 3" && !n.playing && n.session_gen > gen2)
+        );
+
         music_rx.qa_push_pcm(&[7u8; 64]);
         for ev in ev_rx.try_iter() {
             core.handle(CoreEvent::Music(ev));

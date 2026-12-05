@@ -8071,7 +8071,7 @@ mod tests {
             let _ = in_write_entered_tx.send(());
             let _ = in_write_release_rx.recv();
         });
-        let done_before_gen2 = music.dacp_worker_done_count();
+        let gen2_worker_done_rx = music.subscribe_dacp_worker_done_for_test();
         core.handle(CoreEvent::Ui(UiEvent::AirPlayTransportIfSeq {
             expected_seq: seq2,
             action: MusicTransportAction::Pause,
@@ -8084,7 +8084,7 @@ mod tests {
             "self.0.state must remain locked across final check and nonblocking write"
         );
         let music_t3 = music.clone();
-        let (p3_at_lock_tx, p3_at_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (p3_contended_tx, p3_contended_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         let (p3_done_tx, p3_done_rx) = std::sync::mpsc::sync_channel::<u64>(1);
         let t3 = std::thread::spawn(move || {
             let gen3 = music_t3.set_test_session_dacp_notifying(
@@ -8094,16 +8094,20 @@ mod tests {
                 "3333",
                 "ar3",
                 p1_map_addr,
-                Some(p3_at_lock_tx),
+                Some(p3_contended_tx),
             );
             let _ = p3_done_tx.send(gen3);
         });
-        p3_at_lock_rx
+        let contended = p3_contended_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("Phone 3 takeover thread must reach self.0.state lock attempt");
+            .expect("Phone 3 takeover thread must probe self.0.state lock");
         assert!(
-            p3_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
-            "concurrent sender takeover must block on self.0.state until DACP write completes"
+            contended,
+            "Phone 3 takeover must directly observe self.0.state contended by DACP write"
+        );
+        assert!(
+            p3_done_rx.try_recv().is_err(),
+            "concurrent sender takeover cannot complete while DACP write holds state lock"
         );
         in_write_release_tx.send(()).unwrap();
         let gen3 = p3_done_rx
@@ -8111,17 +8115,27 @@ mod tests {
             .expect("Phone 3 takeover must complete once DACP write releases state lock");
         assert!(gen3 > gen2);
         let _ = t3.join();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (phone2_reqs.lock().unwrap().is_empty()
-            || music.dacp_worker_done_count() <= done_before_gen2)
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
+        let gen2_done_deadline = Instant::now() + Duration::from_secs(2);
+        let mut gen2_worker_finished = false;
+        while Instant::now() < gen2_done_deadline {
+            let remaining = gen2_done_deadline.saturating_duration_since(Instant::now());
+            match gen2_worker_done_rx.recv_timeout(remaining) {
+                Ok(done_gen) if done_gen == gen2 => {
+                    gen2_worker_finished = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
         }
         assert!(
-            music.dacp_worker_done_count() > done_before_gen2,
-            "Phone 2 DACP worker must complete cleanly"
+            gen2_worker_finished,
+            "Phone 2 DACP worker (gen2={gen2}) must complete cleanly"
         );
+        let reqs_deadline = Instant::now() + Duration::from_secs(2);
+        while phone2_reqs.lock().unwrap().is_empty() && Instant::now() < reqs_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             *phone2_reqs.lock().unwrap(),
             vec!["GET /ctrl-int/1/pause HTTP/1.1".to_string()],
