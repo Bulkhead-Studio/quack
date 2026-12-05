@@ -3074,11 +3074,9 @@ impl VisualCritic for GeminiVisualCritic {
         }
         let finish = v
             .pointer("/candidates/0/finishReason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .and_then(Value::as_str);
         match finish {
-            Some(f) if f.eq_ignore_ascii_case("STOP") => {}
+            Some("STOP") => {}
             Some(f) => {
                 return Ok(VisualCriticVerdict {
                     family_safe: false,

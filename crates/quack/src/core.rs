@@ -1920,7 +1920,20 @@ impl Core {
                 "sound pack stopped by voice stop word {}", d.name
             );
             self.d.player.stop(sid);
+            // Advance presentation fence so a slow in-flight `sounds.remix` cannot restart
+            // playback after the offline Stop word, and stop any Sound Pack-owned ambient bed.
+            let _ = self.quack.runtime().ctx.sessions.begin_presentation();
+            let active_pid = self
+                .quack
+                .runtime()
+                .ctx
+                .sounds
+                .active()
+                .map(|p| p.presentation_id);
             self.quack.runtime().ctx.sounds.stop();
+            if let Some(pid) = active_pid {
+                let _ = self.quack.runtime().ctx.ambient.stop_if_owner(pid);
+            }
             self.mic_pause_started_at = None;
             self.vad.reset();
             self.listening_gate.reset();

@@ -1030,7 +1030,16 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
         if (app.youtube_mode && app.load_state != HCW_STATE_ERROR
             && !is_youtube_tv_url(webkit_web_view_get_uri(web_view))) {
             set_state(HCW_STATE_ERROR, 0, "YouTube TV receiver was redirected");
-        } else if (app.canvas_mode || (app.youtube_mode && app.load_state != HCW_STATE_ERROR)) {
+        } else if (app.canvas_mode) {
+            const char *uri = webkit_web_view_get_uri(web_view);
+            // Ignore the initial startup `about:blank` placeholder so it never emits a
+            // spurious Ready before the first real `CanvasLoad` document finishes.
+            if (uri && strncmp(uri, "about:blank", 11) != 0) {
+                app.ready = TRUE;
+                app.drawn_logged = FALSE;
+                set_state(HCW_STATE_READY, 1000, NULL);
+            }
+        } else if (app.youtube_mode && app.load_state != HCW_STATE_ERROR) {
             app.ready = TRUE;
             app.drawn_logged = FALSE;
             set_state(HCW_STATE_READY, 1000, NULL);

@@ -619,12 +619,13 @@ impl CanvasWebController {
         self.pending_commands.clear();
         self.disconnected = false;
         if let Some(sock) = &self.sock {
-            self.document_ready = false;
-            self.pending_loads = self.pending_loads.saturating_add(1);
             proto::send(sock.as_fd(), &Message::Show, &[])
                 .map_err(|e| format!("failed to send Show to canvas helper: {e}"))?;
             proto::send(sock.as_fd(), &load_msg, &[])
                 .map_err(|e| format!("failed to send CanvasLoad to canvas helper: {e}"))?;
+            // Increment `pending_loads` strictly AFTER `CanvasLoad` is accepted on the socket.
+            self.document_ready = false;
+            self.pending_loads = self.pending_loads.saturating_add(1);
         } else {
             self.document_ready = true;
             self.pending_loads = 0;

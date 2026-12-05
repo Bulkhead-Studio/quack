@@ -1250,11 +1250,15 @@ fn update_toml_top_level_pinned(raw: &str, pinned: bool) -> Result<String, Strin
             continue;
         }
         if in_top_level
-            && let Some((lhs, _)) = trimmed.split_once('=')
+            && let Some((lhs, rhs)) = trimmed.split_once('=')
             && lhs.trim().trim_matches(|c| c == '"' || c == '\'') == "pinned"
         {
             if !replaced {
-                out_lines.push(pinned_line.clone());
+                let comment = rhs
+                    .find('#')
+                    .map(|idx| format!(" {}", rhs[idx..].trim_end()))
+                    .unwrap_or_default();
+                out_lines.push(format!("{pinned_line}{comment}"));
                 replaced = true;
             }
             continue;
@@ -3208,6 +3212,8 @@ fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
         if meta.is_file() {
             std::fs::copy(&p, dst.join(entry.file_name()))
                 .map_err(|e| format!("copy {}: {e}", p.display()))?;
+        } else if meta.is_dir() {
+            copy_dir_files(&p, &dst.join(entry.file_name()))?;
         }
     }
     Ok(())

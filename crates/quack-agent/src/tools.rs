@@ -4716,12 +4716,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(|m| m.clamp(1, 720) as u32);
                     let night_mode = c.settings.get().focus_mode == FocusMode::Sleep;
                     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    if crate::ambient::match_ambient_preset(query).is_none() && !night_mode {
+                        return Err(tool_err(format!(
+                            "unknown ambient sound '{}'; try rain, white_noise, pink_noise, brown_noise, ocean, fan, or fireplace",
+                            query.trim()
+                        )));
+                    }
                     let mut ambient_outcome = None;
+                    let _surface_guard = c.sound_surface_lock.lock().unwrap();
                     let _ = c.youtube.stop_if_current(|commit_yt| {
+                        // Invalidate any active Sound Pack BEFORE starting standalone ambient so an
+                        // older `sounds.play(ambient_bed=...)` cannot displace this standalone stream.
+                        let _ = c.sessions.begin_presentation();
+                        let _ = c.sounds.stop();
                         let res = c.ambient.start(query, sleep_mins, night_mode, now_ms);
                         if res.is_ok() {
                             commit_yt();
-                            let _ = c.sounds.stop();
                             let _ = c.music.stop_local();
                         }
                         ambient_outcome = Some(res);
@@ -14469,7 +14479,7 @@ duration_ms = 3200
         .unwrap();
         assert_eq!(scrubbed, "party hat");
         let live_scrubbed = crate::policy::redact_live_context_text(
-            "Hello to\u{200B}ken=secret999 call (555) 123 4567 world",
+            "Hello to\u{200B}ken=secret999 call (555) 123 4567! world",
             120,
         );
         assert_eq!(live_scrubbed, "Hello call world");

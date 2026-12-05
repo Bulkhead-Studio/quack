@@ -935,9 +935,12 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
         || low.starts_with("file://")
         || low.starts_with("www.")
         || low.contains("://");
-    let digit_count = raw_tok.chars().filter(|c| c.is_ascii_digit()).count();
+    let phone_trimmed = raw_tok.trim_matches(|c: char| {
+        matches!(c, '!' | '?' | ':' | '"' | '\'' | '[' | ']' | '{' | '}' | '<' | '>')
+    });
+    let digit_count = phone_trimmed.chars().filter(|c| c.is_ascii_digit()).count();
     let is_phone = digit_count >= 7
-        && raw_tok
+        && phone_trimmed
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';'));
     let is_ip = trimmed.parse::<std::net::IpAddr>().is_ok();
@@ -966,8 +969,11 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
 }
 
 fn is_phone_fragment(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| {
+        matches!(c, '!' | '?' | ':' | '"' | '\'' | '[' | ']' | '{' | '}' | '<' | '>')
+    });
     let mut digits = 0usize;
-    for c in tok.chars() {
+    for c in trimmed.chars() {
         if c.is_ascii_digit() {
             digits += 1;
         } else if !matches!(c, '+' | '-' | '(' | ')' | '.' | ',' | ';') {

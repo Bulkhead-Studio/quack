@@ -1529,6 +1529,23 @@ fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
              COMMIT;",
         )
         .map_err(|e| format!("migrate packs_fts variant_labels: {e}"))?;
+    } else {
+        // Guard against an existing `packs` table whose `packs_fts` was newly created empty.
+        let needs_rebuild: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM packs) AND NOT EXISTS(SELECT 1 FROM packs_fts)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        if needs_rebuild {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO packs_fts(packs_fts) VALUES('rebuild');
+                 COMMIT;",
+            )
+            .map_err(|e| format!("rebuild empty packs_fts: {e}"))?;
+        }
     }
     Ok(())
 }
