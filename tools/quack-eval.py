@@ -10,6 +10,7 @@ import argparse
 import glob
 import json
 import json.decoder
+import json.encoder
 import math
 import os
 import platform
@@ -1384,13 +1385,38 @@ def _validate_artifacts(value: Any, field: str) -> list[str]:
 class _ExactJsonNumber:
     __slots__ = ("canonical", "value")
 
-    def __init__(self, canonical: tuple[int, str, int], value: int | float) -> None:
+    def __init__(self, canonical: tuple[int, str, int | str], value: int | float) -> None:
         self.canonical = canonical
         self.value = value
 
 
 _JSON_WS_RE = re.compile(r"[ \t\n\r]*")
 _JSON_NUM_RE = re.compile(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?")
+_EXP_INT_LIMIT = 10**100
+
+
+def _canonical_json_exp(exp_str: str | None, delta: int) -> int | str:
+    if exp_str is None:
+        return delta
+    exp_sign = -1 if exp_str.startswith("-") else 1
+    exp_digits = exp_str.lstrip("+-").lstrip("0")
+    if not exp_digits:
+        return delta
+    if len(exp_digits) <= 100:
+        val = exp_sign * int(exp_digits) + delta
+        return val if abs(val) < _EXP_INT_LIMIT else str(val)
+    chars = [int(c) for c in exp_digits]
+    carry = delta * exp_sign
+    i = len(chars) - 1
+    while carry != 0 and i >= 0:
+        carry, digit = divmod(chars[i] + carry, 10)
+        chars[i] = digit
+        i -= 1
+    prefix = str(carry) if carry > 0 else ""
+    res_digits = f"{prefix}{''.join(str(d) for d in chars)}".lstrip("0") or "0"
+    if len(res_digits) <= 100:
+        return exp_sign * int(res_digits)
+    return f"{'-' if exp_sign < 0 else ''}{res_digits}"
 
 
 def _parse_exact_json_number(m: re.Match[str]) -> _ExactJsonNumber:
@@ -1407,13 +1433,16 @@ def _parse_exact_json_number(m: re.Match[str]) -> _ExactJsonNumber:
     digits = int_part if frac_part is None else f"{int_part}{frac_part}"
     stripped_l = digits.lstrip("0")
     if not stripped_l:
-        canonical = (0, "0", 0)
+        canonical: tuple[int, str, int | str] = (0, "0", 0)
     else:
         sig = stripped_l.rstrip("0")
         trailing = len(stripped_l) - len(sig)
         frac_len = len(frac_part) if frac_part is not None else 0
-        exp = int(exp_str) if exp_str is not None else 0
-        canonical = (-1 if sign_str == "-" else 1, sig, exp - frac_len + trailing)
+        canonical = (
+            -1 if sign_str == "-" else 1,
+            sig,
+            _canonical_json_exp(exp_str, trailing - frac_len),
+        )
     return _ExactJsonNumber(canonical, value)
 
 
@@ -1551,6 +1580,68 @@ def _materialize_json_tree(root: Any) -> Any:
                 elif isinstance(item, (list, dict)):
                     stack.append(item)
     return root
+
+
+def _format_json_scalar(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite float in JSON output: {val!r}")
+        return repr(val)
+    if isinstance(val, str):
+        return json.encoder.encode_basestring_ascii(val)
+    raise TypeError(f"Object of type {type(val).__name__} is not JSON serializable")
+
+
+def _dumps_strict_json(root: Any, *, indent: int = 2) -> str:
+    """Iterative JSON serializer matching `json.dumps(..., indent=2, allow_nan=False)`
+    without Python recursion limits on deeply nested scorecards."""
+    out: list[str] = []
+    stack: list[tuple[Any, ...]] = [("value", root, 0)]
+    while stack:
+        op = stack.pop()
+        if op[0] == "literal":
+            out.append(op[1])
+            continue
+        _, val, depth = op
+        if isinstance(val, dict):
+            if not val:
+                out.append("{}")
+                continue
+            pad = " " * (indent * (depth + 1))
+            end_pad = " " * (indent * depth)
+            items = list(val.items())
+            out.append("{\n")
+            stack.append(("literal", f"\n{end_pad}}}"))
+            for idx in range(len(items) - 1, -1, -1):
+                k, v = items[idx]
+                if not isinstance(k, str):
+                    raise TypeError(f"JSON object keys must be str, got {type(k).__name__}")
+                if idx < len(items) - 1:
+                    stack.append(("literal", ",\n"))
+                stack.append(("value", v, depth + 1))
+                stack.append(("literal", f"{pad}{json.encoder.encode_basestring_ascii(k)}: "))
+        elif isinstance(val, (list, tuple)):
+            if not val:
+                out.append("[]")
+                continue
+            pad = " " * (indent * (depth + 1))
+            end_pad = " " * (indent * depth)
+            out.append("[\n")
+            stack.append(("literal", f"\n{end_pad}]"))
+            for idx in range(len(val) - 1, -1, -1):
+                if idx < len(val) - 1:
+                    stack.append(("literal", ",\n"))
+                stack.append(("value", val[idx], depth + 1))
+                stack.append(("literal", pad))
+        else:
+            out.append(_format_json_scalar(val))
+    return "".join(out)
 
 
 def _json_trees_equal(left: Any, right: Any) -> bool:
@@ -2123,7 +2214,7 @@ def main() -> int:
             "total_ms": total_ms,
             "gates": [g.to_dict() for g in gates],
         }
-        print(json.dumps(scorecard, indent=2, allow_nan=False))
+        print(_dumps_strict_json(scorecard, indent=2))
     else:
         print(f"\nQuack Unified Evaluation (scope={args.scope})")
         print("=" * 96)
