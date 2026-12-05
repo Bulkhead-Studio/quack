@@ -230,18 +230,41 @@ impl RuntimeContext {
         music_epoch: u64,
         expected_stop_fence: u64,
     ) -> Option<u64> {
+        self.stop_youtube_once_for_music_epoch_and_run(music_epoch, expected_stop_fence, || ())
+            .0
+    }
+
+    fn stop_youtube_once_for_music_epoch_and_run(
+        &self,
+        music_epoch: u64,
+        expected_stop_fence: u64,
+        on_still_active: impl FnOnce(),
+    ) -> (Option<u64>, bool) {
         let mut guard = self.music_youtube_stop.lock().unwrap();
         if self.music.stop_fence_epoch() != expected_stop_fence
             || self.music.playback_session_epoch() != music_epoch
         {
-            return None;
+            return (None, false);
         }
-        if guard.is_some_and(|(ep, _, _)| ep >= music_epoch) {
-            return None;
+        let already_stopped = guard.is_some_and(|(ep, _, _)| ep >= music_epoch);
+        let mut new_stop_rev = None;
+        let mut still_active = false;
+        let _ = self.youtube.stop_if_current(|commit| {
+            if self.music.stop_fence_epoch() == expected_stop_fence
+                && self.music.playback_session_epoch() == music_epoch
+            {
+                if !already_stopped {
+                    commit();
+                    new_stop_rev = Some(self.youtube.stop_revision());
+                }
+                still_active = true;
+                on_still_active();
+            }
+        });
+        if let Some(yt_stop_rev) = new_stop_rev {
+            *guard = Some((music_epoch, Some(yt_stop_rev), false));
         }
-        let (_, yt_stop_rev) = self.youtube.stop_with_revision();
-        *guard = Some((music_epoch, Some(yt_stop_rev), false));
-        Some(yt_stop_rev)
+        (new_stop_rev, still_active)
     }
 
     pub fn reconcile_music_youtube_stop_for_epoch(
@@ -4377,32 +4400,24 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let expected_stop_rev = crate::youtube::current_expected_play_stop_rev()
                         .unwrap_or_else(|| c.youtube.stop_revision());
                     let query = args.get("query").and_then(Value::as_str);
-                    let (search_ok, results_count) = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-                        match c.youtube.search(q, crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT).await {
-                            Ok(results) => (Some(true), results.len()),
-                            Err(error) => {
-                                tracing::warn!(%error, "YouTube browse search failed");
-                                (Some(false), 0)
-                            }
-                        }
-                    } else {
-                        (None, c.youtube.last_results().len())
-                    };
-                    let Some(playback) = c.youtube.open_if_stop_unmodified(query, expected_stop_rev) else {
+                    let Some((playback, search_ok, results_count, ())) = c
+                        .youtube
+                        .open_with_search_if_stop_unmodified_and_run(
+                            query,
+                            expected_stop_rev,
+                            || {
+                                let _ = c.sounds.stop();
+                                let _ = c.music.stop_local();
+                                let _ = c.settings.set_active_app("youtube");
+                            },
+                        )
+                        .await
+                    else {
                         return Ok(json!({
                             "status": "superseded",
                             "reason": "media.stop",
                         }));
                     };
-                    if c.youtube.stop_revision() != expected_stop_rev {
-                        return Ok(json!({
-                            "status": "superseded",
-                            "reason": "media.stop",
-                        }));
-                    }
-                    let _ = c.sounds.stop();
-                    let _ = c.music.stop_local();
-                    let _ = c.settings.set_active_app("youtube");
                     Ok(json!({
                         "playback": playback,
                         "link": c.youtube.link_state(),
@@ -4429,6 +4444,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
+                    let expected_stop_rev = crate::youtube::current_expected_play_stop_rev()
+                        .unwrap_or_else(|| c.youtube.stop_revision());
                     let query = args
                         .get("query")
                         .and_then(Value::as_str)
@@ -4440,7 +4457,24 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or(crate::youtube::DEFAULT_YOUTUBE_BROWSE_LIMIT as u64)
                         .clamp(1, 20) as usize;
                     let category = args.get("category").and_then(Value::as_str);
-                    let videos = c.youtube.search_category(query, limit, category).await.map_err(tool_err)?;
+                    let Some(videos) = c
+                        .youtube
+                        .search_category_if_stop_unmodified(
+                            query,
+                            limit,
+                            category,
+                            expected_stop_rev,
+                        )
+                        .await
+                        .map_err(tool_err)?
+                    else {
+                        return Ok(json!({
+                            "status": "superseded",
+                            "reason": "media.stop",
+                            "query": query,
+                            "results": [],
+                        }));
+                    };
                     Ok(json!({
                         "query": query,
                         "results": videos,
@@ -4475,9 +4509,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or_else(|| c.youtube.stop_revision());
                     let video_id = args.get("video_id").and_then(Value::as_str);
                     let query = args.get("query").and_then(Value::as_str);
-                    let Some(playback) = c
+                    let Some((playback, (stopped_sound, stopped_music))) = c
                         .youtube
-                        .play_if_stop_unmodified(video_id, query, expected_stop_rev)
+                        .play_if_stop_unmodified_and_run(video_id, query, expected_stop_rev, || {
+                            let stopped_sound = c.sounds.stop();
+                            let stopped_music = c.music.stop_local();
+                            let _ = c.settings.set_active_app("youtube");
+                            (stopped_sound, stopped_music)
+                        })
                         .await
                         .map_err(tool_err)?
                     else {
@@ -4486,15 +4525,6 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             "reason": "media.stop",
                         }));
                     };
-                    if c.youtube.stop_revision() != expected_stop_rev {
-                        return Ok(json!({
-                            "status": "superseded",
-                            "reason": "media.stop",
-                        }));
-                    }
-                    let stopped_sound = c.sounds.stop();
-                    let stopped_music = c.music.stop_local();
-                    let _ = c.settings.set_active_app("youtube");
                     Ok(json!({
                         "status": "playing",
                         "stopped_sound": stopped_sound,
@@ -4765,12 +4795,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     }
                     // Single-mixer handoff: stop active Sounds & ambient; YT Music ALWAYS plays
                     // audio-only via the music UI (never YouTube Web TV).
-                    let _ = c.sounds.stop();
-                    let _ = c.ambient.stop();
                     if track.provider_kind == crate::music::MusicProviderKind::YouTube
                         && dispatch.mode == "youtube_wpe"
                         && !track.track_id.trim().is_empty()
                     {
+                        let _ = c.sounds.stop();
+                        let _ = c.ambient.stop();
                         c.youtube
                             .play(Some(&track.track_id), None)
                             .await
@@ -4778,8 +4808,22 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         let _ = c.settings.set_active_app("youtube");
                     } else {
                         let music_epoch = c.music.playback_session_epoch();
-                        let _ = c.stop_youtube_once_for_music_epoch(music_epoch, stop_epoch);
-                        let _ = c.settings.set_active_app("airplay");
+                        let (_, still_active) = c.stop_youtube_once_for_music_epoch_and_run(
+                            music_epoch,
+                            stop_epoch,
+                            || {
+                                let _ = c.sounds.stop();
+                                let _ = c.ambient.stop();
+                                let _ = c.settings.set_active_app("airplay");
+                            },
+                        );
+                        if !still_active {
+                            return Ok(json!({
+                                "ok": false,
+                                "superseded": true,
+                                "reason": "media.stop",
+                            }));
+                        }
                     }
                     Ok(json!({
                         "track": track,
@@ -11179,6 +11223,281 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn music_play_trailing_stop_rechecks_epochs_under_youtube_playback_lock() {
+        let dir = tempdir().unwrap();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path());
+        rt_cfg.allow_media_fixtures = true;
+        let youtube = Arc::new(crate::youtube::YouTubeService::with_fixture());
+        youtube.set_viewer_ready(true);
+        rt_cfg.youtube_service = Some(youtube);
+        let rt = Arc::new(QuackRuntime::new(rt_cfg).unwrap());
+
+        let (exp_l, exp_s) = (
+            rt.ctx.youtube.launch_revision(),
+            rt.ctx.youtube.stop_revision(),
+        );
+        let (in_lock_tx, in_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (before_lock_tx, before_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let yt_for_dial = Arc::clone(&rt.ctx.youtube);
+        let music_for_dial = Arc::clone(&rt.ctx.music);
+        let settings_for_dial = Arc::clone(&rt.ctx.settings);
+        let dial_thread = std::thread::spawn(move || {
+            let local_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            local_rt.block_on(yt_for_dial.play_cast_video_if_unmodified_with_revisions(
+                "qkDuckSng01",
+                0,
+                exp_l,
+                exp_s,
+                |commit| {
+                    in_lock_tx.send(()).unwrap();
+                    before_lock_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("music.play did not reach before_music_youtube_stop_lock_hook");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    commit();
+                    music_for_dial.stop_local();
+                    let _ = settings_for_dial.set_active_app("youtube");
+                },
+            ))
+        });
+
+        in_lock_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        rt.ctx.youtube.set_before_stop_lock_hook(move || {
+            let _ = before_lock_tx.send(());
+        });
+
+        let music_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "chill beats" }),
+            )
+            .await;
+        assert!(music_res.ok, "{:?}", music_res.output);
+        let dial_res = dial_thread.join().unwrap().unwrap();
+        assert!(dial_res.is_some(), "concurrent DIAL launch should commit");
+        assert_eq!(
+            music_res.output["superseded"], true,
+            "trailing music.play stop waiting on YouTubeService::playback must abort once DIAL commit advances stop_fence_epoch"
+        );
+        assert_eq!(
+            rt.ctx.youtube.playback_state().status,
+            crate::youtube::YouTubeStatus::Playing,
+            "trailing music.play stop must never stop replacement DIAL playback"
+        );
+        assert_eq!(
+            rt.ctx.youtube.playback_state().video_id.as_deref(),
+            Some("qkDuckSng01")
+        );
+        assert_eq!(rt.ctx.youtube.stop_revision(), exp_s);
+        assert_eq!(
+            rt.ctx.settings.get().active_app, "youtube",
+            "superseded music.play must not overwrite active_app to airplay"
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_play_and_open_under_lock_recheck_blocks_late_lookup_and_side_effects() {
+        use crate::youtube::{YouTubeCatalogProvider, YouTubeService, YouTubeStatus, YouTubeVideo};
+
+        struct GatedCatalogProvider {
+            get_started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            get_release: Arc<tokio::sync::Semaphore>,
+            search_started: tokio::sync::mpsc::UnboundedSender<()>,
+            search_release: Arc<tokio::sync::Semaphore>,
+        }
+
+        #[async_trait::async_trait]
+        impl YouTubeCatalogProvider for GatedCatalogProvider {
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<YouTubeVideo>, String> {
+                let _ = self.search_started.send(());
+                let permit = self.search_release.acquire().await.unwrap();
+                permit.forget();
+                Ok(vec![YouTubeVideo {
+                    video_id: "qkDuckSng01".into(),
+                    title: "Slow Search Duck".into(),
+                    channel: "Quack".into(),
+                    duration_secs: 60,
+                    thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
+                }])
+            }
+
+            async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+                if let Some(tx) = self.get_started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let permit = self.get_release.acquire().await.unwrap();
+                permit.forget();
+                Ok(Some(YouTubeVideo {
+                    video_id: video_id.to_string(),
+                    title: "Slow Lookup Duck".into(),
+                    channel: "Quack".into(),
+                    duration_secs: 60,
+                    thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                }))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let (get_started_tx, get_started_rx) = tokio::sync::oneshot::channel();
+        let get_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let (search_started_tx, mut search_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let search_release = Arc::new(tokio::sync::Semaphore::new(0));
+        let provider = Arc::new(GatedCatalogProvider {
+            get_started: std::sync::Mutex::new(Some(get_started_tx)),
+            get_release: Arc::clone(&get_release),
+            search_started: search_started_tx,
+            search_release: Arc::clone(&search_release),
+        });
+        let youtube = Arc::new(YouTubeService::new(provider, None).unwrap());
+        youtube.set_viewer_ready(true);
+
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path());
+        rt_cfg.youtube_service = Some(youtube);
+        let rt = Arc::new(QuackRuntime::new(rt_cfg).unwrap());
+
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            titles: BTreeMap::new(),
+            qualifier: None,
+            visual_path: "packs/bell/cover.jpg".into(),
+            images: vec![],
+            takes: vec![crate::state::SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            generated: false,
+            pinned: false,
+        });
+
+        // Part 1: `youtube.play` passes pre-lookup stop check, then stop advances `stop_revision`
+        // and starts replacement sound + sets active_app = "clock" BEFORE `get_video` resolves.
+        let play_task = tokio::spawn({
+            let rt = Arc::clone(&rt);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::TouchUi,
+                    "youtube.play",
+                    json!({ "video_id": "qkDuckSng01" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), get_started_rx)
+            .await
+            .expect("get_video started after pre-lookup check")
+            .unwrap();
+        let sound_start = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+            .await;
+        assert!(sound_start.ok, "{:?}", sound_start.output);
+        let _ = rt.ctx.settings.set_active_app("clock");
+        get_release.add_permits(1);
+
+        let play_res = play_task.await.unwrap();
+        assert!(play_res.ok, "{:?}", play_res.output);
+        assert_eq!(play_res.output["status"], "superseded");
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert!(
+            rt.ctx.sounds.active().is_some_and(|s| s.playing),
+            "superseded youtube.play must not stop replacement sound"
+        );
+        assert_eq!(
+            rt.ctx.settings.get().active_app, "clock",
+            "superseded youtube.play must not clobber active_app"
+        );
+
+        // Part 2: `youtube.open` passes initial `expected_stop_rev`, then stop advances
+        // `stop_revision` and starts replacement sound + sets active_app = "clock" BEFORE `search` resolves.
+        let open_task = tokio::spawn({
+            let rt = Arc::clone(&rt);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::TouchUi,
+                    "youtube.open",
+                    json!({ "query": "ducks" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), search_started_rx.recv())
+            .await
+            .expect("search started after initial stop_revision sample")
+            .unwrap();
+        let sound_start_2 = rt
+            .invoke(CallerPrincipal::FamilyVoice, "sounds.play", json!({ "subject": "bell" }))
+            .await;
+        assert!(sound_start_2.ok, "{:?}", sound_start_2.output);
+        let _ = rt.ctx.settings.set_active_app("clock");
+        search_release.add_permits(1);
+
+        let open_res = open_task.await.unwrap();
+        assert!(open_res.ok, "{:?}", open_res.output);
+        assert_eq!(open_res.output["status"], "superseded");
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert!(
+            rt.ctx.youtube.last_results().is_empty(),
+            "superseded youtube.open(query) must not populate browse results after stop"
+        );
+        assert!(
+            rt.ctx.sounds.active().is_some_and(|s| s.playing),
+            "superseded youtube.open must not stop replacement sound"
+        );
+        assert_eq!(
+            rt.ctx.settings.get().active_app, "clock",
+            "superseded youtube.open must not clobber active_app"
+        );
+
+        // Part 3: `youtube.search` passes initial `expected_stop_rev`, then stop advances
+        // `stop_revision` BEFORE `search` resolves: must not flip Idle -> Browsing or mutate results/category.
+        let search_task = tokio::spawn({
+            let rt = Arc::clone(&rt);
+            async move {
+                rt.invoke(
+                    CallerPrincipal::TouchUi,
+                    "youtube.search",
+                    json!({ "query": "ducks", "category": "Music" }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), search_started_rx.recv())
+            .await
+            .expect("youtube.search started after initial stop_revision sample")
+            .unwrap();
+        let _ = rt.ctx.youtube.stop_with_revision();
+        search_release.add_permits(1);
+
+        let search_res = search_task.await.unwrap();
+        assert!(search_res.ok, "{:?}", search_res.output);
+        assert_eq!(search_res.output["status"], "superseded");
+        assert_eq!(rt.ctx.youtube.playback_state().status, YouTubeStatus::Idle);
+        assert!(
+            rt.ctx.youtube.last_results().is_empty(),
+            "superseded youtube.search must not populate last_results after stop"
+        );
+        assert_eq!(
+            rt.ctx.youtube.browse_category(), "All",
+            "superseded youtube.search must not change browse_category"
         );
     }
 }

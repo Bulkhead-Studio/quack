@@ -196,8 +196,7 @@ enum TouchCommand {
     YoutubeNav {
         tool: &'static str,
         args: Value,
-        nav_cancel_rx: tokio::sync::watch::Receiver<u64>,
-        yt_stop_rev: u64,
+        offline_cancel_rx: tokio::sync::watch::Receiver<u64>,
     },
     #[cfg_attr(not(any(test, feature = "qa")), allow(dead_code))]
     Fence(tokio::sync::oneshot::Sender<()>),
@@ -294,7 +293,7 @@ pub struct QuackApplianceController {
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
     qa_silence_seq: Mutex<u64>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
-    youtube_nav_cancel: Arc<tokio::sync::watch::Sender<u64>>,
+    offline_nav_cancel: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 
@@ -361,9 +360,9 @@ impl QuackApplianceController {
 
         let (touch_tx, mut touch_rx) =
             tokio::sync::mpsc::unbounded_channel::<TouchCommand>();
-        let (nav_cancel_raw, _) = tokio::sync::watch::channel(0u64);
-        let youtube_nav_cancel = Arc::new(nav_cancel_raw);
-        let worker_nav_cancel = Arc::clone(&youtube_nav_cancel);
+        let (offline_nav_cancel_raw, _) = tokio::sync::watch::channel(0u64);
+        let offline_nav_cancel = Arc::new(offline_nav_cancel_raw);
+        let worker_offline_nav_cancel = Arc::clone(&offline_nav_cancel);
         let touch_runtime = Arc::clone(&runtime);
         let ui_dirty = UiDirtyWake::new(true);
         let touch_dirty = ui_dirty.clone();
@@ -381,15 +380,17 @@ impl QuackApplianceController {
                 Arc::new(Mutex::new(HashMap::new()));
             let in_flight_async = Arc::new(AtomicU64::new(0));
             let in_flight_notify = Arc::new(tokio::sync::Notify::new());
-            // One FIFO worker preserves tap order across catalog calls. Stop/Back can
-            // cancel the current request before committing a newer playback intent.
+            // One FIFO worker preserves tap order across catalog calls. Offline stops cancel
+            // queued/in-flight navigation from enqueue time, while superseding FIFO taps cancel
+            // only earlier navigation already handed off to the nav worker.
             let (nav_tx, mut nav_rx) = tokio::sync::mpsc::unbounded_channel::<(
                 &'static str,
                 Value,
                 tokio::sync::watch::Receiver<u64>,
+                tokio::sync::watch::Receiver<u64>,
                 u64,
             )>();
-            let nav_cancel = worker_nav_cancel;
+            let (fifo_nav_cancel, _fifo_nav_cancel_rx) = tokio::sync::watch::channel(0u64);
             let youtube_nav_lock = Arc::new(tokio::sync::Mutex::new(()));
             let nav_lock = Arc::clone(&youtube_nav_lock);
             let nav_runtime = Arc::clone(&touch_runtime);
@@ -397,14 +398,23 @@ impl QuackApplianceController {
             let nav_count = Arc::clone(&in_flight_async);
             let nav_notify = Arc::clone(&in_flight_notify);
             tokio::spawn(async move {
-                while let Some((tool, args, mut cancelled, expected_stop_rev)) = nav_rx.recv().await {
+                while let Some((
+                    tool,
+                    args,
+                    mut offline_cancelled,
+                    mut fifo_cancelled,
+                    expected_stop_rev,
+                )) = nav_rx.recv().await
+                {
                     let _guard = nav_lock.lock().await;
-                    if !cancelled.has_changed().unwrap_or(true)
+                    if !offline_cancelled.has_changed().unwrap_or(true)
+                        && !fifo_cancelled.has_changed().unwrap_or(true)
                         && nav_runtime.ctx.youtube.stop_revision() == expected_stop_rev
                     {
                         tokio::select! {
                             biased;
-                            _ = cancelled.changed() => {}
+                            _ = offline_cancelled.changed() => {}
+                            _ = fifo_cancelled.changed() => {}
                             result = quack_agent::youtube::scope_play_expected_stop_rev(
                                 expected_stop_rev,
                                 nav_runtime.invoke(CallerPrincipal::TouchUi, tool, args),
@@ -446,12 +456,25 @@ impl QuackApplianceController {
                     TouchCommand::YoutubeNav {
                         tool,
                         args,
-                        nav_cancel_rx,
-                        yt_stop_rev,
+                        offline_cancel_rx,
                     } => {
+                        if offline_cancel_rx.has_changed().unwrap_or(true) {
+                            continue;
+                        }
+                        let fifo_cancel_rx = fifo_nav_cancel.subscribe();
+                        let expected_stop_rev = touch_runtime.ctx.youtube.stop_revision();
+                        if offline_cancel_rx.has_changed().unwrap_or(true) {
+                            continue;
+                        }
                         in_flight_async.fetch_add(1, Ordering::AcqRel);
                         if nav_tx
-                            .send((tool, args, nav_cancel_rx, yt_stop_rev))
+                            .send((
+                                tool,
+                                args,
+                                offline_cancel_rx,
+                                fifo_cancel_rx,
+                                expected_stop_rev,
+                            ))
                             .is_err()
                         {
                             in_flight_async.fetch_sub(1, Ordering::AcqRel);
@@ -462,10 +485,17 @@ impl QuackApplianceController {
                     TouchCommand::Invoke(tool, args) => (tool, args),
                 };
                 if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
-                    in_flight_async.fetch_add(1, Ordering::AcqRel);
-                    let cancel_rx = nav_cancel.subscribe();
+                    let offline_cancel_rx = worker_offline_nav_cancel.subscribe();
+                    let fifo_cancel_rx = fifo_nav_cancel.subscribe();
                     let stop_rev = touch_runtime.ctx.youtube.stop_revision();
-                    if nav_tx.send((tool, args, cancel_rx, stop_rev)).is_err() {
+                    if offline_cancel_rx.has_changed().unwrap_or(true) {
+                        continue;
+                    }
+                    in_flight_async.fetch_add(1, Ordering::AcqRel);
+                    if nav_tx
+                        .send((tool, args, offline_cancel_rx, fifo_cancel_rx, stop_rev))
+                        .is_err()
+                    {
                         in_flight_async.fetch_sub(1, Ordering::AcqRel);
                         eprintln!("quack: YouTube navigation worker closed");
                     }
@@ -476,7 +506,7 @@ impl QuackApplianceController {
                         && matches!(args["action"].as_str(), Some("stop" | "browse" | "next" | "previous")))
                     || (tool == "app.open" && args["app"].as_str() != Some("youtube"))
                 {
-                    nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
+                    fifo_nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
                     // A cancelled tool may be finishing a synchronous state commit.
                     // Wait only for that commit before applying the superseding tap.
                     drop(youtube_nav_lock.lock().await);
@@ -619,7 +649,7 @@ impl QuackApplianceController {
                 && cfg.airplay.hls != crate::airplay::HlsMode::Off,
             ui_dirty,
             touch_tx,
-            youtube_nav_cancel,
+            offline_nav_cancel,
             screensaver_sync_notify: Arc::new(tokio::sync::Notify::new()),
             screensaver_syncing: Arc::new(AtomicBool::new(false)),
             photos_setup_requested,
@@ -1403,7 +1433,7 @@ impl QuackApplianceController {
     /// Stop all active local/external media synchronously from the offline stop-word path
     /// without queuing an asynchronous second `media.stop` (`c.youtube.stop()`) onto `touch_tx`.
     pub(crate) fn stop_media_offline(&self) {
-        self.youtube_nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
+        self.offline_nav_cancel.send_modify(|g| *g = g.wrapping_add(1));
         self.stop_local_music();
         let _ = self.runtime.ctx.sounds.stop();
         let _ = self.runtime.ctx.ambient.stop();
@@ -1540,8 +1570,7 @@ impl QuackApplianceController {
             TouchCommand::YoutubeNav {
                 tool,
                 args,
-                nav_cancel_rx: self.youtube_nav_cancel.subscribe(),
-                yt_stop_rev: self.runtime.ctx.youtube.stop_revision(),
+                offline_cancel_rx: self.offline_nav_cancel.subscribe(),
             }
         } else {
             TouchCommand::Invoke(tool, args)
@@ -1568,7 +1597,17 @@ impl QuackApplianceController {
     #[cfg(any(test, feature = "qa"))]
     pub(super) fn flush_touch_queue(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.touch_tx.send(TouchCommand::Fence(tx)).is_ok() {
+        let sent = self.touch_tx.send(TouchCommand::Fence(tx));
+        #[cfg(test)]
+        {
+            sent.expect("touch worker closed before flush fence");
+            self.tokio_rt
+                .block_on(async move { tokio::time::timeout(Duration::from_secs(2), rx).await })
+                .expect("flush_touch_queue fence timed out")
+                .expect("flush_touch_queue fence dropped");
+        }
+        #[cfg(not(test))]
+        if sent.is_ok() {
             let _ = self.tokio_rt.block_on(async move {
                 tokio::time::timeout(Duration::from_secs(2), rx).await
             });

@@ -4065,12 +4065,96 @@ mod wave2_bridge_tests {
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
 
         // Same blocked in-flight catalog lookup cancelled by synchronous `stop_media_offline()`:
+        // combined with `flush_touch_queue()`'s strict timeout assertion in `#[cfg(test)]`,
+        // removing offline watch notification deadlocks on `PendingVideo` and panics the test.
         controller.invoke_touch("youtube.play", json!({"video_id": "qkLullaby02"}));
         waiting.recv_timeout(Duration::from_secs(2)).expect("second catalog lookup started");
         let prev_stop_offline = youtube.stop_revision();
         controller.stop_media_offline();
         controller.flush_touch_queue();
         assert_eq!(youtube.stop_revision(), prev_stop_offline + 1);
+        assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_media_offline_blocks_in_flight_play_lookup_under_lock() {
+        use quack_agent::youtube::{YouTubeCatalogProvider, YouTubeVideo};
+
+        struct GatedVideo {
+            started: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Arc<tokio::sync::Semaphore>,
+        }
+        #[async_trait::async_trait]
+        impl YouTubeCatalogProvider for GatedVideo {
+            async fn search(&self, _: &str, _: usize) -> Result<Vec<YouTubeVideo>, String> {
+                Ok(Vec::new())
+            }
+
+            async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let permit = self.release.acquire().await.unwrap();
+                permit.forget();
+                Ok(Some(YouTubeVideo {
+                    video_id: video_id.to_string(),
+                    title: "Gated Duck".into(),
+                    channel: "Quack".into(),
+                    duration_secs: 60,
+                    thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-offline-underlock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let youtube = Arc::new(
+            YouTubeService::new(
+                Arc::new(GatedVideo {
+                    started: std::sync::Mutex::new(Some(started_tx)),
+                    release: Arc::clone(&release),
+                }),
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.join("runtime"));
+        runtime.youtube_service = Some(Arc::clone(&youtube));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+
+        let rev_before_stop = youtube.stop_revision();
+        let yt_play = Arc::clone(&youtube);
+        let in_flight = controller.tokio_rt.spawn(async move {
+            yt_play
+                .play_if_stop_unmodified(Some("qkDuckSng01"), None, rev_before_stop)
+                .await
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("get_video started before stop_media_offline");
+        controller.stop_media_offline();
+        assert_eq!(youtube.stop_revision(), rev_before_stop + 1);
+        release.add_permits(1);
+        let commit_res = controller
+            .tokio_rt
+            .block_on(in_flight)
+            .unwrap()
+            .unwrap();
+        assert!(
+            commit_res.is_none(),
+            "in-flight lookup started before stop_media_offline must be rejected under playback lock once it resolves after stop"
+        );
         assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4181,6 +4265,73 @@ mod wave2_bridge_tests {
         controller.flush_touch_queue();
         assert_eq!(controller.runtime.ctx.youtube.browse_category(), "Nature");
         assert_eq!(controller.runtime.ctx.youtube.launch_revision(), launch);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_fifo_stop_and_browse_do_not_cancel_later_queued_youtube_commands() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeStatus};
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-fifo-followup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let driver = QuackUiDriver::new(
+            Arc::clone(&controller),
+            audio::Player::headless(48_000),
+            core_tx,
+        );
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        driver.wire_callbacks(&prepared.screen);
+
+        // Part 1: `youtube_back_to_browse` with empty results cache queues `browse` followed
+        // immediately by `youtube.search`. The earlier `browse` must NOT cancel its follow-up search.
+        let active = FixtureYouTubeProvider::default_videos()[0].clone();
+        controller
+            .runtime
+            .ctx
+            .youtube
+            .seed_qa_state(Vec::new(), Some((active, 15)), Vec::new());
+        assert!(controller.runtime.ctx.youtube.needs_default_browse());
+        let release_browse = controller.pause_touch_worker_for_test();
+        prepared.screen.invoke_youtube_back_to_browse();
+        release_browse.notify_one();
+        controller.flush_touch_queue();
+        let pb_browse = controller.runtime.ctx.youtube.playback_state();
+        assert_eq!(pb_browse.status, YouTubeStatus::Browsing);
+        assert!(pb_browse.video_id.is_none());
+        assert_eq!(controller.runtime.ctx.youtube.browse_category(), "All");
+        assert!(
+            !controller.runtime.ctx.youtube.last_results().is_empty(),
+            "Back to Browse with empty cache must execute follow-up youtube.search rather than self-cancelling it"
+        );
+
+        // Part 2: Queue `youtube.play(A) -> youtube.control(stop) -> youtube.play(B)` before
+        // the worker runs. `stop` must cancel only `play(A)` while `play(B)` commits cleanly.
+        let release_play = controller.pause_touch_worker_for_test();
+        controller.invoke_touch("youtube.play", json!({ "video_id": "qkDuckSng01" }));
+        controller.invoke_touch("youtube.control", json!({ "action": "stop" }));
+        controller.invoke_touch("youtube.play", json!({ "video_id": "qkLullaby02" }));
+        release_play.notify_one();
+        controller.flush_touch_queue();
+        let pb_play = controller.runtime.ctx.youtube.playback_state();
+        assert_eq!(
+            pb_play.status,
+            YouTubeStatus::Playing,
+            "later queued youtube.play(B) behind stop must commit"
+        );
+        assert_eq!(pb_play.video_id.as_deref(), Some("qkLullaby02"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5214,6 +5365,7 @@ mod wave2_bridge_tests {
         youtube.set_viewer_ready(true);
         let mut runtime_cfg = QuackRuntimeConfig::new(dir.join("runtime"));
         runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        runtime_cfg.music_config.allow_fixture_fallback = true;
         let controller =
             QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
 
@@ -5853,6 +6005,85 @@ mod wave2_bridge_tests {
                     .as_ref()
                     .unwrap()
                     .consume_if_event_current(&ev_mid_music_3, || ())
+                    .is_some()
+            );
+            controller.stop_local_music();
+            driver.project_music(&prepared.screen);
+            let _ = controller.stop_youtube_receiver();
+            driver.project_youtube(&prepared.screen);
+
+            // Part 3E-4: Full registered `music.play` tool call site -> UI `project_music` single-stop
+            // rendezvous, preserving mid-handoff DIAL POSTs and clearing pre-music DIAL POSTs.
+            controller
+                .tokio_rt
+                .block_on(youtube.play(Some("qkLullaby02"), None))
+                .unwrap();
+            driver.project_youtube(&prepared.screen);
+            let (l_tool, s_tool) = (youtube.launch_revision(), youtube.stop_revision());
+            assert!(yt_player.activate_for_test("qkLullaby02", l_tool, s_tool));
+            let post_pre_tool = controller.tokio_rt.block_on(send_dial_http(
+                dial_addr,
+                format!(
+                    "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+                ),
+            ));
+            assert!(post_pre_tool.starts_with("HTTP/1.1 200"));
+            let ev_pre_tool = events.try_recv().unwrap();
+            let tool_res = controller.tokio_rt.block_on(controller.runtime.invoke(
+                CallerPrincipal::FamilyVoice,
+                "music.play",
+                json!({ "query": "chill beats" }),
+            ));
+            assert!(tool_res.ok, "{:?}", tool_res.output);
+            assert_eq!(youtube.playback_state().status, YouTubeStatus::Idle);
+            assert_eq!(youtube.stop_revision(), s_tool + 1);
+            assert_eq!(controller.runtime.ctx.settings.get().active_app, "airplay");
+            let post_mid_tool = controller.tokio_rt.block_on(send_dial_http(
+                dial_addr,
+                format!(
+                    "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+                ),
+            ));
+            assert!(post_mid_tool.starts_with("HTTP/1.1 200"));
+            let ev_mid_tool = events.try_recv().unwrap();
+            driver.project_music(&prepared.screen);
+            assert_eq!(
+                youtube.stop_revision(),
+                s_tool + 1,
+                "project_music must not bump stop_revision again after music.play tool stopped YouTube"
+            );
+            assert!(
+                !crate::youtube_player::is_active(),
+                "project_music reconciling music.play tool stop must stop active native player"
+            );
+            assert!(
+                !controller
+                    .dial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .event_is_current(&ev_pre_tool),
+                "pre-music DIAL POST must be cleared after music.play tool + project_music"
+            );
+            assert!(
+                controller
+                    .dial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .event_is_current(&ev_mid_tool),
+                "DIAL POST accepted between music.play tool and project_music must survive"
+            );
+            assert!(
+                controller
+                    .dial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .consume_if_event_current(&ev_mid_tool, || ())
                     .is_some()
             );
             controller.stop_local_music();

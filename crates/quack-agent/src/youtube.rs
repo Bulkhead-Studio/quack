@@ -1229,6 +1229,8 @@ pub struct YouTubeService {
     device_flow_cfg: Option<YouTubeDeviceFlowConfig>,
     innertube_base_url: String,
     http: reqwest::Client,
+    #[cfg(test)]
+    before_stop_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl YouTubeService {
@@ -1285,6 +1287,8 @@ impl YouTubeService {
             device_flow_cfg,
             innertube_base_url: DEFAULT_YOUTUBE_INNERTUBE_BASE_URL.to_string(),
             http,
+            #[cfg(test)]
+            before_stop_lock_hook: Mutex::new(None),
         })
     }
 
@@ -1516,11 +1520,62 @@ impl YouTubeService {
         query: Option<&str>,
         expected_stop_rev: u64,
     ) -> Option<YouTubePlaybackState> {
+        self.open_if_stop_unmodified_and_run(query, expected_stop_rev, || ())
+            .map(|(state, _)| state)
+    }
+
+    pub async fn open_with_search_if_stop_unmodified_and_run<R>(
+        &self,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+        on_commit: impl FnOnce() -> R,
+    ) -> Option<(YouTubePlaybackState, Option<bool>, usize, R)> {
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return None;
+        }
+        let (search_ok, searched_results) =
+            if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+                match self.provider.search(q, DEFAULT_YOUTUBE_BROWSE_LIMIT).await {
+                    Ok(results) => (Some(true), Some(results)),
+                    Err(error) => {
+                        tracing::warn!(%error, "YouTube browse search failed");
+                        (Some(false), None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
         let mut pb = self.playback.lock().unwrap();
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return None;
         }
-        Some(self.open_locked(&mut pb, query))
+        let results_count = if let Some(results) = searched_results {
+            let count = results.len();
+            *self.last_results.lock().unwrap() = results;
+            count
+        } else if search_ok == Some(false) {
+            0
+        } else {
+            self.last_results.lock().unwrap().len()
+        };
+        let state = self.open_locked(&mut pb, query);
+        let side = on_commit();
+        Some((state, search_ok, results_count, side))
+    }
+
+    pub fn open_if_stop_unmodified_and_run<R>(
+        &self,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+        on_commit: impl FnOnce() -> R,
+    ) -> Option<(YouTubePlaybackState, R)> {
+        let mut pb = self.playback.lock().unwrap();
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return None;
+        }
+        let state = self.open_locked(&mut pb, query);
+        let side = on_commit();
+        Some((state, side))
     }
 
     fn open_locked(
@@ -1784,6 +1839,21 @@ impl YouTubeService {
         self.viewer_ready.load(Ordering::Acquire)
     }
 
+    fn apply_search_results_locked(
+        &self,
+        pb: &mut YouTubePlaybackState,
+        results: &[YouTubeVideo],
+        category: Option<&str>,
+    ) {
+        *self.last_results.lock().unwrap() = results.to_vec();
+        if let Some(category) = category {
+            self.set_browse_category(category);
+        }
+        if pb.status == YouTubeStatus::Idle {
+            pb.status = YouTubeStatus::Browsing;
+        }
+    }
+
     /// Search videos and cache results for subsequent playback by `video_id`.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
         self.search_category(query, limit, None).await
@@ -1793,25 +1863,37 @@ impl YouTubeService {
         &self, query: &str, limit: usize, category: Option<&str>,
     ) -> Result<Vec<YouTubeVideo>, String> {
         let results = self.provider.search(query, limit.clamp(1, 20)).await?;
-        {
-            let mut previous = self.last_results.lock().unwrap();
-            *previous = results.clone();
-            if let Some(category) = category {
-                self.set_browse_category(category);
-            }
-        }
         let mut pb = self.playback.lock().unwrap();
-        if pb.status == YouTubeStatus::Idle {
-            pb.status = YouTubeStatus::Browsing;
-        }
+        self.apply_search_results_locked(&mut pb, &results, category);
         Ok(results)
+    }
+
+    /// Search videos and commit results + browsing transition ONLY if `stop_revision` remains
+    /// `expected_stop_rev` under `self.playback`.
+    pub async fn search_category_if_stop_unmodified(
+        &self,
+        query: &str,
+        limit: usize,
+        category: Option<&str>,
+        expected_stop_rev: u64,
+    ) -> Result<Option<Vec<YouTubeVideo>>, String> {
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return Ok(None);
+        }
+        let results = self.provider.search(query, limit.clamp(1, 20)).await?;
+        let mut pb = self.playback.lock().unwrap();
+        if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
+            return Ok(None);
+        }
+        self.apply_search_results_locked(&mut pb, &results, category);
+        Ok(Some(results))
     }
 
     async fn resolve_play_video(
         &self,
         video_id: Option<&str>,
         query: Option<&str>,
-    ) -> Result<YouTubeVideo, String> {
+    ) -> Result<(YouTubeVideo, Option<Vec<YouTubeVideo>>), String> {
         if self.viewer_backend == YouTubeViewerBackend::NativeGStreamer && !self.viewer_ready() {
             return Err(
                 "YouTube native video player is offline; cannot start playback right now.".into(),
@@ -1829,18 +1911,19 @@ impl YouTubeService {
                 .find(|v| v.video_id == vid)
                 .cloned();
             if let Some(v) = cached {
-                Ok(v)
+                Ok((v, None))
             } else if let Some(v) = self.provider.get_video(vid).await? {
-                Ok(v)
+                Ok((v, None))
             } else {
                 Err(format!("YouTube video '{vid}' not found"))
             }
         } else if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            let results = self.search(q, DEFAULT_YOUTUBE_BROWSE_LIMIT).await?;
-            results
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("no YouTube results for '{q}'"))
+            let results = self.provider.search(q, DEFAULT_YOUTUBE_BROWSE_LIMIT).await?;
+            let first = results
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("no YouTube results for '{q}'"))?;
+            Ok((first, Some(results)))
         } else {
             Err("youtube.play requires video_id or query".into())
         }
@@ -1852,8 +1935,12 @@ impl YouTubeService {
         video_id: Option<&str>,
         query: Option<&str>,
     ) -> Result<YouTubePlaybackState, String> {
-        let video = self.resolve_play_video(video_id, query).await?;
-        Ok(self.commit_video_playback(video, 0))
+        let (video, search_results) = self.resolve_play_video(video_id, query).await?;
+        let mut pb = self.playback.lock().unwrap();
+        if let Some(results) = search_results {
+            *self.last_results.lock().unwrap() = results;
+        }
+        Ok(self.commit_video_playback_locked(&mut pb, video, 0, true))
     }
 
     /// Resolve a video and commit playback ONLY if `stop_revision` remains `expected_stop_rev`
@@ -1864,15 +1951,35 @@ impl YouTubeService {
         query: Option<&str>,
         expected_stop_rev: u64,
     ) -> Result<Option<YouTubePlaybackState>, String> {
+        Ok(self
+            .play_if_stop_unmodified_and_run(video_id, query, expected_stop_rev, || ())
+            .await?
+            .map(|(state, _)| state))
+    }
+
+    /// Resolve a video and commit playback plus `on_commit` atomically under `self.playback` ONLY if
+    /// `stop_revision` remains `expected_stop_rev`.
+    pub async fn play_if_stop_unmodified_and_run<R>(
+        &self,
+        video_id: Option<&str>,
+        query: Option<&str>,
+        expected_stop_rev: u64,
+        on_commit: impl FnOnce() -> R,
+    ) -> Result<Option<(YouTubePlaybackState, R)>, String> {
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
-        let video = self.resolve_play_video(video_id, query).await?;
+        let (video, search_results) = self.resolve_play_video(video_id, query).await?;
         let mut pb = self.playback.lock().unwrap();
         if self.stop_revision.load(Ordering::Acquire) != expected_stop_rev {
             return Ok(None);
         }
-        Ok(Some(self.commit_video_playback_locked(&mut pb, video, 0, true)))
+        if let Some(results) = search_results {
+            *self.last_results.lock().unwrap() = results;
+        }
+        let state = self.commit_video_playback_locked(&mut pb, video, 0, true);
+        let side = on_commit();
+        Ok(Some((state, side)))
     }
 
     /// Start playback immediately from a direct mobile Cast (`DIAL` / `Lounge`) `video_id`
@@ -1963,14 +2070,6 @@ impl YouTubeService {
         };
         run_if_current(&mut commit);
         Ok(committed)
-    }
-
-    fn commit_video_playback(
-        &self,
-        video: YouTubeVideo,
-        position_secs: u64,
-    ) -> YouTubePlaybackState {
-        self.commit_video_playback_internal(video, position_secs, true)
     }
 
     fn commit_video_playback_internal(
@@ -3041,6 +3140,11 @@ impl YouTubeService {
         self.stop_if_revisions_and_current(None, |_, commit| run_if_current(commit))
     }
 
+    #[cfg(test)]
+    pub fn set_before_stop_lock_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_stop_lock_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
     /// Atomically transition playback to `Idle` and bump `stop_revision` ONLY when `expected_revs`
     /// still matches and `run(revs_match, &mut commit)` invokes `commit()` while holding `self.playback`.
     pub fn stop_if_revisions_and_current(
@@ -3048,6 +3152,10 @@ impl YouTubeService {
         expected_revs: Option<(u64, u64)>,
         run: impl FnOnce(bool, &mut dyn FnMut()),
     ) -> Option<YouTubePlaybackState> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_stop_lock_hook.lock().unwrap().take() {
+            hook();
+        }
         let mut pb = self.playback.lock().unwrap();
         let revs_match = expected_revs.is_none_or(|(exp_l, exp_s)| {
             self.launch_revision.load(Ordering::Acquire) == exp_l
