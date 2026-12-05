@@ -281,6 +281,11 @@ pub fn qa_set_youtube_active(active: bool) {
     QA_YOUTUBE_ACTIVE.store(active, Ordering::Release);
 }
 
+#[cfg(all(test, feature = "qa"))]
+pub fn qa_youtube_active() -> bool {
+    QA_YOUTUBE_ACTIVE.load(Ordering::Acquire)
+}
+
 /// Signal active native YouTube playback to stop and clear QA overlay state.
 pub fn request_close_youtube() {
     #[cfg(feature = "qa")]

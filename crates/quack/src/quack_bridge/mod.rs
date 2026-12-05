@@ -919,7 +919,17 @@ impl QuackApplianceController {
             };
 
             let (_avail_tx, avail_rx) = tokio::sync::watch::channel(true);
-            let (server, mut events) = match crate::dial::DialServer::start(config, avail_rx).await {
+            let rev_src: crate::dial::DialRevisionSource = Arc::new({
+                let yt = Arc::clone(&youtube);
+                move || (yt.launch_revision(), yt.stop_revision())
+            });
+            let (server, mut events) = match crate::dial::DialServer::start_with_revisions(
+                config,
+                avail_rx,
+                Some(rev_src),
+            )
+            .await
+            {
                 Ok(started) => started,
                 Err(err) => {
                     log::warn!("DIAL unavailable: {err}");
@@ -935,8 +945,16 @@ impl QuackApplianceController {
             while let Some(event) = events.recv().await {
                 let Some(owner) = dial.upgrade() else { break };
                 match event {
-                    crate::dial::DialEvent::LaunchYouTube { url, seq } => {
-                        let dial_event = crate::dial::DialEvent::LaunchYouTube { url: url.clone(), seq };
+                    crate::dial::DialEvent::LaunchYouTube {
+                        url,
+                        seq,
+                        expected_revs,
+                    } => {
+                        let dial_event = crate::dial::DialEvent::LaunchYouTube {
+                            url: url.clone(),
+                            seq,
+                            expected_revs,
+                        };
                         let is_current = {
                             let guard = owner.lock().unwrap();
                             let Some(server) = guard.as_ref() else { break };
@@ -945,7 +963,8 @@ impl QuackApplianceController {
                         if !is_current {
                             continue;
                         }
-                        let expected_revs = (youtube.launch_revision(), youtube.stop_revision());
+                        let expected_revs = expected_revs
+                            .unwrap_or_else(|| (youtube.launch_revision(), youtube.stop_revision()));
                         let params = crate::dial::parse_launch_params(&url);
                         let ui_wake_dirty = dirty.clone();
                         crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
@@ -1498,6 +1517,42 @@ impl QuackApplianceController {
                     server.mark_youtube_stopped_for_stop_rev(stop_rev);
                 }
             });
+        }
+    }
+
+    pub(crate) fn stop_youtube_receiver_if_inactive_for_revisions(
+        &self,
+        launch_rev: u64,
+        stop_rev: u64,
+    ) -> Option<u64> {
+        let predicate = || {
+            !crate::ui::webview::youtube_active()
+                && !self
+                    .dial
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.has_pending_launch())
+        };
+        let on_stopped = |new_stop_rev| {
+            #[cfg(feature = "qa")]
+            crate::ui::webview::qa_set_youtube_active(false);
+            self.handled_youtube_stop_revision
+                .fetch_max(new_stop_rev, Ordering::AcqRel);
+            if let Some(server) = self.dial.lock().unwrap().as_ref() {
+                server.mark_youtube_stopped_for_stop_rev(new_stop_rev);
+            }
+        };
+        let yt_player = self.youtube_player.lock().unwrap().clone();
+        if let Some(yt_player) = yt_player {
+            yt_player.stop_if_revisions_when_inactive(launch_rev, stop_rev, predicate, on_stopped)
+        } else {
+            self.runtime.ctx.youtube.stop_if_revisions_when_inactive(
+                launch_rev,
+                stop_rev,
+                predicate,
+                on_stopped,
+            )
         }
     }
 

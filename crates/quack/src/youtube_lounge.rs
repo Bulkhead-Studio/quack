@@ -105,22 +105,27 @@ fn launch_player_for_revisions(
     dial: Option<&Arc<Mutex<Option<DialServer>>>>,
     ui_wake: &(dyn Fn() + Send + Sync),
 ) -> bool {
+    let mark_running = || {
+        if let Some(dial_lock) = dial
+            && let Some(ref srv) = *dial_lock.lock().unwrap()
+        {
+            srv.mark_youtube_running_at_stop_rev(video_id, stop_rev);
+        }
+    };
     let launched = match player {
-        Some(p) => p.play_for_revisions(
+        Some(p) => p.play_for_revisions_with_on_commit(
             video_id.to_owned(),
             start_pos_secs,
             false,
             launch_rev,
             stop_rev,
+            mark_running,
         ),
-        None => youtube.matches_playback_revisions(Some(video_id), launch_rev, stop_rev),
+        None => youtube
+            .run_if_revisions(Some(video_id), launch_rev, stop_rev, mark_running)
+            .is_some(),
     };
     if launched {
-        if let Some(dial_lock) = dial
-            && let Some(ref srv) = *dial_lock.lock().unwrap()
-        {
-            srv.mark_youtube_running(video_id);
-        }
         ui_wake();
     }
     launched
@@ -170,9 +175,10 @@ pub async fn apply_lounge_command(
             Some(false)
         }
         YouTubeLoungeCommand::Play => {
-            if youtube.control("resume", None).is_ok() {
+            if let Ok((_pb, launch_rev, stop_rev)) = youtube.control_with_revisions("resume", None)
+            {
                 if let Some(p) = player {
-                    p.resume();
+                    let _ = p.resume_for_revisions(launch_rev, stop_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -180,9 +186,10 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::Pause => {
-            if youtube.control("pause", None).is_ok() {
+            if let Ok((_pb, launch_rev, stop_rev)) = youtube.control_with_revisions("pause", None)
+            {
                 if let Some(p) = player {
-                    p.pause();
+                    let _ = p.pause_for_revisions(launch_rev, stop_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -190,9 +197,11 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::SeekTo { position_secs } => {
-            if youtube.control("seek", Some(position_secs as i64)).is_ok() {
+            if let Ok((_pb, launch_rev, stop_rev)) =
+                youtube.control_with_revisions("seek", Some(position_secs as i64))
+            {
                 if let Some(p) = player {
-                    p.seek(position_secs);
+                    let _ = p.seek_for_revisions(position_secs, launch_rev, stop_rev);
                 }
                 ui_wake();
                 return Some(true);
@@ -200,14 +209,22 @@ pub async fn apply_lounge_command(
             None
         }
         YouTubeLoungeCommand::StopVideo => {
-            let _ = youtube.control("stop", None);
-            if let Some(p) = player {
-                p.stop();
-            }
-            if let Some(dial_lock) = dial
-                && let Some(ref srv) = *dial_lock.lock().unwrap()
-            {
-                srv.mark_youtube_stopped();
+            let clear_dial_and_commit = |commit: &mut dyn FnMut()| {
+                commit();
+                let new_stop_rev = youtube.stop_revision();
+                if let Some(dial_lock) = dial
+                    && let Some(ref srv) = *dial_lock.lock().unwrap()
+                {
+                    srv.mark_youtube_stopped_for_stop_rev(new_stop_rev);
+                }
+            };
+            match player {
+                Some(p) => {
+                    let _ = p.stop_if_current(clear_dial_and_commit);
+                }
+                None => {
+                    let _ = youtube.stop_if_current(clear_dial_and_commit);
+                }
             }
             ui_wake();
             Some(true)
@@ -1133,6 +1150,271 @@ mod tests {
             "consume_if_event_current must clear pending_stop_seq after StopYouTube completes"
         );
 
+        player.shutdown();
+        let _ = fs::remove_dir_all(&p_dir);
+    }
+
+    #[tokio::test]
+    async fn lounge_stop_video_and_running_publication_respect_dial_and_stop_revisions() {
+        use quack_agent::youtube::FixtureYouTubeProvider;
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        async fn send_dial_http(addr: std::net::SocketAddrV4, req: String) -> String {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        }
+
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let innertube_port = listener.local_addr().unwrap().port();
+        let player_gate = Arc::new(tokio::sync::Notify::new());
+        let gate_srv = Arc::clone(&player_gate);
+        let innertube_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let gate = Arc::clone(&gate_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf).await;
+                    gate.notified().await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://127.0.0.1:{innertube_port}"))
+            .unwrap(),
+        );
+        yt.set_viewer_ready(true);
+
+        let p_dir = std::env::temp_dir().join(format!(
+            "quack-lounge-dial-order-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&p_dir);
+        fs::create_dir_all(&p_dir).unwrap();
+        let player = YouTubePlayer::new(
+            p_dir.clone(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        let rev_src: crate::dial::DialRevisionSource = Arc::new({
+            let yt = Arc::clone(&yt);
+            move || (yt.launch_revision(), yt.stop_revision())
+        });
+        let (dial_srv, mut events) = crate::dial::DialServer::start_with_revisions(
+            crate::dial::DialConfig {
+                friendly_name: "Quack".into(),
+                uuid: "33333333-3333-4333-8333-333333333333".into(),
+                lan_ip: Ipv4Addr::LOCALHOST,
+                port: 0,
+            },
+            tokio::sync::watch::channel(true).1,
+            Some(rev_src),
+        )
+        .await
+        .unwrap();
+        let dial_addr = dial_srv.local_addr();
+        let dial = Arc::new(Mutex::new(Some(dial_srv)));
+
+        // 3A. StopVideo stops service + player + DIAL atomically, while preserving newer POSTs
+        // whose pending_launch_stop_rev >= new_stop_rev.
+        let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+        let (l0, s0) = (yt.launch_revision(), yt.stop_revision());
+        assert!(player.activate_for_test("qkLullaby02", l0, s0));
+        assert!(crate::youtube_player::is_active());
+        dial.lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mark_youtube_running_at_stop_rev("qkLullaby02", s0);
+        assert!(
+            send_dial_http(
+                dial_addr,
+                format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await
+            .contains("<state>running</state>")
+        );
+
+        assert_eq!(
+            apply_lounge_command(
+                YouTubeLoungeCommand::StopVideo,
+                &yt,
+                Some(&player),
+                Some(&dial),
+                &|| {},
+                &|| {},
+            )
+            .await,
+            Some(true)
+        );
+        assert_eq!(yt.playback_state().status, YouTubeStatus::Idle);
+        assert!(!crate::youtube_player::is_active());
+        assert!(
+            send_dial_http(
+                dial_addr,
+                format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await
+            .contains("<state>stopped</state>")
+        );
+
+        let cur_stop = yt.stop_revision();
+        let post_newer = send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        )
+        .await;
+        assert!(post_newer.starts_with("HTTP/1.1 201"));
+        let ev_newer = events.try_recv().unwrap();
+        assert!(matches!(
+            ev_newer,
+            crate::dial::DialEvent::LaunchYouTube { expected_revs: Some((_, r)), .. } if r == cur_stop
+        ));
+        dial.lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mark_youtube_stopped_for_stop_rev(cur_stop);
+        assert!(dial.lock().unwrap().as_ref().unwrap().event_is_current(&ev_newer));
+        assert!(
+            send_dial_http(
+                dial_addr,
+                format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await
+            .contains("<state>running</state>")
+        );
+        assert!(
+            dial.lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .consume_if_event_current(&ev_newer, || ())
+                .is_some()
+        );
+        dial.lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mark_youtube_stopped_for_stop_rev(cur_stop + 1);
+        assert!(
+            send_dial_http(
+                dial_addr,
+                format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await
+            .contains("<state>stopped</state>")
+        );
+
+        // 3B. launch_player_for_revisions with Some(&player) and None must never publish
+        // <state>running</state> after an intervening stop, and must record stop_rev when live.
+        for with_player in [true, false] {
+            let target_player = with_player.then_some(&player);
+            let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+            let (l_live, s_live) = (yt.launch_revision(), yt.stop_revision());
+            assert!(yt.stop());
+            let s_after = yt.stop_revision();
+            assert!(s_after > s_live);
+            dial.lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .mark_youtube_stopped_for_stop_rev(s_after);
+            assert!(!launch_player_for_revisions(
+                target_player,
+                &yt,
+                "qkLullaby02",
+                0,
+                l_live,
+                s_live,
+                Some(&dial),
+                &|| {},
+            ));
+            assert!(
+                send_dial_http(
+                    dial_addr,
+                    format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+                )
+                .await
+                .contains("<state>stopped</state>")
+            );
+
+            let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
+            let (l_ok, s_ok) = (yt.launch_revision(), yt.stop_revision());
+            assert!(launch_player_for_revisions(
+                target_player,
+                &yt,
+                "qkLullaby02",
+                0,
+                l_ok,
+                s_ok,
+                Some(&dial),
+                &|| {},
+            ));
+            assert!(
+                send_dial_http(
+                    dial_addr,
+                    format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+                )
+                .await
+                .contains("<state>running</state>")
+            );
+            dial.lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .mark_youtube_stopped_for_stop_rev(s_ok);
+            assert!(
+                send_dial_http(
+                    dial_addr,
+                    format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+                )
+                .await
+                .contains("<state>running</state>")
+            );
+            let _ = yt.stop();
+            player.stop();
+            dial.lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .mark_youtube_stopped_for_stop_rev(yt.stop_revision());
+            assert!(
+                send_dial_http(
+                    dial_addr,
+                    format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+                )
+                .await
+                .contains("<state>stopped</state>")
+            );
+        }
+
+        innertube_task.abort();
+        player_gate.notify_waiters();
         player.shutdown();
         let _ = fs::remove_dir_all(&p_dir);
     }

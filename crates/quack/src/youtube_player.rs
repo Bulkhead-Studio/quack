@@ -330,6 +330,17 @@ impl YouTubePlayer {
         audio_only: bool,
         expected_revs: (u64, u64),
     ) -> Option<u64> {
+        self.commit_play_locked_with_on_commit(st, video_id, audio_only, expected_revs, || ())
+    }
+
+    fn commit_play_locked_with_on_commit(
+        &self,
+        st: &mut InnerState,
+        video_id: &str,
+        audio_only: bool,
+        expected_revs: (u64, u64),
+        on_commit: impl FnOnce(),
+    ) -> Option<u64> {
         let (launch_rev, stop_rev) = expected_revs;
         self.0.youtube.clear_eos_countdown_and_run_if_revisions(
             Some(video_id),
@@ -354,6 +365,7 @@ impl YouTubePlayer {
                 self.schedule_reap_locked(st);
                 NATIVE_YT_ACTIVE.store(true, Ordering::Release);
                 NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+                on_commit();
                 generation
             },
         )
@@ -454,6 +466,36 @@ impl YouTubePlayer {
     }
 
     /// Resolve streams and launch `quack-video-player` ONLY while service ownership matches
+    /// `(launch_rev, stop_rev)` for `video_id`, invoking `on_commit` under `state -> playback`.
+    pub fn play_for_revisions_with_on_commit(
+        &self,
+        video_id: impl Into<String>,
+        start_pos_secs: u64,
+        audio_only: bool,
+        launch_rev: u64,
+        stop_rev: u64,
+        on_commit: impl FnOnce(),
+    ) -> bool {
+        let video_id = video_id.into();
+        let expected_revs = (launch_rev, stop_rev);
+        let Some(generation) = ({
+            let mut st = lock(&self.0.state);
+            self.commit_play_locked_with_on_commit(
+                &mut st,
+                &video_id,
+                audio_only,
+                expected_revs,
+                on_commit,
+            )
+        }) else {
+            return false;
+        };
+        (self.0.ui_wake)();
+        self.spawn_play_tasks(generation, video_id, start_pos_secs, audio_only, expected_revs);
+        true
+    }
+
+    /// Resolve streams and launch `quack-video-player` ONLY while service ownership matches
     /// `(launch_rev, stop_rev)` for `video_id`.
     pub fn play_for_revisions(
         &self,
@@ -463,17 +505,14 @@ impl YouTubePlayer {
         launch_rev: u64,
         stop_rev: u64,
     ) -> bool {
-        let video_id = video_id.into();
-        let expected_revs = (launch_rev, stop_rev);
-        let Some(generation) = ({
-            let mut st = lock(&self.0.state);
-            self.commit_play_locked(&mut st, &video_id, audio_only, expected_revs)
-        }) else {
-            return false;
-        };
-        (self.0.ui_wake)();
-        self.spawn_play_tasks(generation, video_id, start_pos_secs, audio_only, expected_revs);
-        true
+        self.play_for_revisions_with_on_commit(
+            video_id,
+            start_pos_secs,
+            audio_only,
+            launch_rev,
+            stop_rev,
+            || (),
+        )
     }
 
     fn schedule_reap_locked(&self, st: &mut InnerState) {
@@ -725,42 +764,37 @@ impl YouTubePlayer {
         Ok(())
     }
 
-    pub fn pause(&self) {
-        {
-            let mut st = lock(&self.0.state);
-            st.paused = true;
-            st.seek_hold = None;
-            st.seek_allow_pos_release = false;
-            st.seek_min_fence_until = None;
-            if let Some(stream) = st.audio_stream.take() {
-                stream.abort();
-            }
+    fn apply_pause_locked(&self, st: &mut InnerState) {
+        st.paused = true;
+        st.seek_hold = None;
+        st.seek_allow_pos_release = false;
+        st.seek_min_fence_until = None;
+        if let Some(stream) = st.audio_stream.take() {
+            stream.abort();
         }
-        self.send_command("pause\n".into());
+        self.send_command_locked(st, "pause\n".into());
     }
 
-    pub fn resume(&self) {
-        {
-            let mut st = lock(&self.0.state);
-            st.paused = false;
-        }
-        self.send_command("resume\n".into());
+    fn apply_resume_locked(&self, st: &mut InnerState) {
+        st.paused = false;
+        self.send_command_locked(st, "resume\n".into());
     }
 
-    pub fn seek(&self, position_secs: u64) {
+    fn apply_seek_locked(&self, st: &mut InnerState, position_secs: u64) -> Instant {
         let armed_at = Instant::now();
-        {
-            let mut st = lock(&self.0.state);
-            if let Some(stream) = st.audio_stream.take() {
-                stream.abort();
-            }
-            st.seek_allow_pos_release =
-                st.last_reported_pos_secs.is_none_or(|p| p.abs_diff(position_secs) > 2);
-            st.seek_hold = Some((position_secs, armed_at));
-            st.seek_min_fence_until = Some(armed_at + Duration::from_millis(250));
-            st.audio_seek_fence_until = Some(armed_at + PCM_SEEK_FENCE);
+        if let Some(stream) = st.audio_stream.take() {
+            stream.abort();
         }
-        self.send_command(format!("seek {position_secs}\n"));
+        st.seek_allow_pos_release =
+            st.last_reported_pos_secs.is_none_or(|p| p.abs_diff(position_secs) > 2);
+        st.seek_hold = Some((position_secs, armed_at));
+        st.seek_min_fence_until = Some(armed_at + Duration::from_millis(250));
+        st.audio_seek_fence_until = Some(armed_at + PCM_SEEK_FENCE);
+        self.send_command_locked(st, format!("seek {position_secs}\n"));
+        armed_at
+    }
+
+    fn spawn_seek_hold_clear(&self, position_secs: u64, armed_at: Instant) {
         let inner = Arc::downgrade(&self.0);
         self.0.tokio_rt.spawn(async move {
             tokio::time::sleep_until((armed_at + SEEK_HOLD).into()).await;
@@ -774,6 +808,78 @@ impl YouTubePlayer {
                 }
             }
         });
+    }
+
+    pub fn pause(&self) {
+        let mut st = lock(&self.0.state);
+        self.apply_pause_locked(&mut st);
+    }
+
+    pub fn pause_for_revisions(&self, expected_launch_rev: u64, expected_stop_rev: u64) -> bool {
+        let mut st = lock(&self.0.state);
+        self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+            if cur_l != expected_launch_rev
+                || cur_s != expected_stop_rev
+                || pb.status != YouTubeStatus::Paused
+            {
+                return false;
+            }
+            self.apply_pause_locked(&mut st);
+            true
+        })
+    }
+
+    pub fn resume(&self) {
+        let mut st = lock(&self.0.state);
+        self.apply_resume_locked(&mut st);
+    }
+
+    pub fn resume_for_revisions(&self, expected_launch_rev: u64, expected_stop_rev: u64) -> bool {
+        let mut st = lock(&self.0.state);
+        self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+            if cur_l != expected_launch_rev
+                || cur_s != expected_stop_rev
+                || pb.status != YouTubeStatus::Playing
+            {
+                return false;
+            }
+            self.apply_resume_locked(&mut st);
+            true
+        })
+    }
+
+    pub fn seek(&self, position_secs: u64) {
+        let armed_at = {
+            let mut st = lock(&self.0.state);
+            self.apply_seek_locked(&mut st, position_secs)
+        };
+        self.spawn_seek_hold_clear(position_secs, armed_at);
+    }
+
+    pub fn seek_for_revisions(
+        &self,
+        position_secs: u64,
+        expected_launch_rev: u64,
+        expected_stop_rev: u64,
+    ) -> bool {
+        let armed_at = {
+            let mut st = lock(&self.0.state);
+            self.0.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+                if cur_l != expected_launch_rev
+                    || cur_s != expected_stop_rev
+                    || !matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+                {
+                    return None;
+                }
+                Some(self.apply_seek_locked(&mut st, position_secs))
+            })
+        };
+        if let Some(armed_at) = armed_at {
+            self.spawn_seek_hold_clear(position_secs, armed_at);
+            true
+        } else {
+            false
+        }
     }
 
     fn stop_player_locked(&self, st: &mut InnerState, clear_service_eos: bool) {
@@ -823,6 +929,34 @@ impl YouTubePlayer {
                 .is_some()
         };
         if stopped {
+            (self.0.ui_wake)();
+        }
+        stopped
+    }
+
+    /// Atomically stop both `YouTubeService` and `YouTubePlayer` ONLY when service revisions
+    /// still match `(expected_launch_rev, expected_stop_rev)`, the service is active and not in
+    /// EOS countdown, and `predicate()` holds under `YouTubePlayer::state -> YouTubeService::playback`.
+    pub fn stop_if_revisions_when_inactive(
+        &self,
+        expected_launch_rev: u64,
+        expected_stop_rev: u64,
+        predicate: impl FnOnce() -> bool,
+        on_stopped: impl FnOnce(u64),
+    ) -> Option<u64> {
+        let stopped = {
+            let mut st = lock(&self.0.state);
+            self.0.youtube.stop_if_revisions_when_inactive(
+                expected_launch_rev,
+                expected_stop_rev,
+                predicate,
+                |new_stop_rev| {
+                    self.stop_player_locked(&mut st, false);
+                    on_stopped(new_stop_rev);
+                },
+            )
+        };
+        if stopped.is_some() {
             (self.0.ui_wake)();
         }
         stopped
@@ -884,13 +1018,12 @@ impl YouTubePlayer {
         let _ = fs::remove_file(self.video_sock());
     }
 
-    fn send_command(&self, cmd: String) {
-        let mut st = lock(&self.0.state);
+    fn send_command_locked(&self, st: &mut InnerState, cmd: String) {
         if let Some(child) = &st.child
             && child.commands.try_send(cmd).is_err()
         {
             log::warn!("quack-video-player command queue unavailable; reaping helper");
-            self.schedule_reap_locked(&mut st);
+            self.schedule_reap_locked(st);
         }
     }
 

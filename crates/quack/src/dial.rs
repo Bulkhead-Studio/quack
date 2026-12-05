@@ -123,9 +123,15 @@ pub fn parse_launch_params(url: &YouTubeLaunchUrl) -> DialLaunchParams {
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum DialEvent {
-    LaunchYouTube { url: YouTubeLaunchUrl, seq: u64 },
+    LaunchYouTube {
+        url: YouTubeLaunchUrl,
+        seq: u64,
+        expected_revs: Option<(u64, u64)>,
+    },
     StopYouTube { seq: u64 },
 }
+
+pub type DialRevisionSource = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
 
 /// The tasks run on the caller's Tokio runtime and are stopped when the handle is dropped.
 pub struct DialServer {
@@ -143,6 +149,7 @@ struct AppState {
     seq: u64,
     pending_stop_seq: Option<u64>,
     pending_launch_seq: Option<u64>,
+    pending_launch_stop_rev: Option<u64>,
     launched_at_stop_rev: Option<u64>,
 }
 
@@ -154,12 +161,21 @@ struct HttpApp {
     events: mpsc::Sender<DialEvent>,
     state: Arc<Mutex<AppState>>,
     available: watch::Receiver<bool>,
+    revisions_source: Option<DialRevisionSource>,
 }
 
 impl DialServer {
     pub async fn start(
         config: DialConfig,
         available: watch::Receiver<bool>,
+    ) -> io::Result<(Self, mpsc::Receiver<DialEvent>)> {
+        Self::start_with_revisions(config, available, None).await
+    }
+
+    pub async fn start_with_revisions(
+        config: DialConfig,
+        available: watch::Receiver<bool>,
+        revisions_source: Option<DialRevisionSource>,
     ) -> io::Result<(Self, mpsc::Receiver<DialEvent>)> {
         if !valid_uuid(&config.uuid)
             || config.lan_ip.is_unspecified()
@@ -189,6 +205,7 @@ impl DialServer {
             events,
             state: state.clone(),
             available: available.clone(),
+            revisions_source,
         });
 
         let ssdp = if config.lan_ip.is_loopback() {
@@ -231,7 +248,7 @@ impl DialServer {
 
     fn event_matches_state(state: &AppState, event: &DialEvent) -> bool {
         match event {
-            DialEvent::LaunchYouTube { url, seq } => {
+            DialEvent::LaunchYouTube { url, seq, .. } => {
                 state.seq == *seq && state.launch.as_ref() == Some(url)
             }
             DialEvent::StopYouTube { seq } => state.seq == *seq && state.launch.is_none(),
@@ -269,6 +286,7 @@ impl DialServer {
             }
             DialEvent::LaunchYouTube { seq, .. } if state.pending_launch_seq == Some(*seq) => {
                 state.pending_launch_seq = None;
+                state.pending_launch_stop_rev = None;
                 state.launched_at_stop_rev = launched_at_stop_rev;
             }
             _ => {}
@@ -303,7 +321,6 @@ impl DialServer {
         Arc::new(move || state.try_lock().is_err())
     }
 
-    #[cfg(test)]
     pub fn has_pending_launch(&self) -> bool {
         self.state.lock().unwrap().pending_launch_seq.is_some()
     }
@@ -319,6 +336,15 @@ impl DialServer {
         let mut state = self.state.lock().unwrap();
         if state.launch.is_none() && state.pending_stop_seq.is_none() {
             state.launch = Some(YouTubeLaunchUrl(format!("{YOUTUBE_ORIGIN}/tv?v={video_id}")));
+        }
+    }
+
+    /// Mark YouTube as running when playback starts outside DIAL and record `stop_rev` atomically.
+    pub fn mark_youtube_running_at_stop_rev(&self, video_id: &str, stop_rev: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.launch.is_none() && state.pending_stop_seq.is_none() {
+            state.launch = Some(YouTubeLaunchUrl(format!("{YOUTUBE_ORIGIN}/tv?v={video_id}")));
+            state.launched_at_stop_rev = Some(stop_rev);
         }
     }
 
@@ -347,12 +373,14 @@ impl DialServer {
         Self::clear_youtube_state_locked(&mut state);
     }
 
-    /// Mark YouTube stopped in DIAL only when neither a DIAL stop/launch is pending nor this
-    /// completed launch already observed `stop_rev` or newer.
+    /// Mark YouTube stopped in DIAL only when neither a DIAL stop/launch owned at `stop_rev` or
+    /// newer is pending nor this completed launch already observed `stop_rev` or newer.
     pub fn mark_youtube_stopped_for_stop_rev(&self, stop_rev: u64) {
         let mut state = self.state.lock().unwrap();
+        let protected_pending_launch = state.pending_launch_seq.is_some()
+            && state.pending_launch_stop_rev.is_none_or(|rev| rev >= stop_rev);
         if state.pending_stop_seq.is_some()
-            || state.pending_launch_seq.is_some()
+            || protected_pending_launch
             || state.launched_at_stop_rev.is_some_and(|rev| rev >= stop_rev)
         {
             return;
@@ -750,13 +778,25 @@ impl HttpApp {
                 } else {
                     "201 Created"
                 };
-                if state.launch.is_none() || (!body.is_empty() && state.launch.as_ref() != Some(&url)) {
+                let expected_revs = self.revisions_source.as_ref().map(|f| f());
+                let launch_stale_after_stop = expected_revs.is_some_and(|(_, cur_s)| {
+                    state.launch.is_some()
+                        && state.pending_launch_stop_rev.map_or(
+                            state.launched_at_stop_rev.is_some_and(|rev| rev < cur_s),
+                            |rev| rev < cur_s,
+                        )
+                });
+                if state.launch.is_none()
+                    || launch_stale_after_stop
+                    || (!body.is_empty() && state.launch.as_ref() != Some(&url))
+                {
                     let next_seq = state.seq.wrapping_add(1);
                     if self
                         .events
                         .try_send(DialEvent::LaunchYouTube {
                             url: url.clone(),
                             seq: next_seq,
+                            expected_revs,
                         })
                         .is_err()
                     {
@@ -767,6 +807,7 @@ impl HttpApp {
                     state.additional_data.clear();
                     state.pending_stop_seq = None;
                     state.pending_launch_seq = Some(next_seq);
+                    state.pending_launch_stop_rev = expected_revs.map(|(_, stop_rev)| stop_rev);
                     state.launched_at_stop_rev = None;
                 }
                 (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())

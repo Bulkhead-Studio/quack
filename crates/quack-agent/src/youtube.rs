@@ -1526,6 +1526,17 @@ impl YouTubeService {
         (pb.clone(), self.control_revision(), self.seek_revision())
     }
 
+    pub fn playback_control_with_revisions(&self) -> (YouTubePlaybackState, u64, u64, u64, u64) {
+        let pb = self.playback.lock().unwrap();
+        (
+            pb.clone(),
+            self.control_revision(),
+            self.seek_revision(),
+            self.launch_revision.load(Ordering::Acquire),
+            self.stop_revision.load(Ordering::Acquire),
+        )
+    }
+
     pub fn playback_with_revisions(&self) -> (YouTubePlaybackState, u64, u64) {
         let pb = self.playback.lock().unwrap();
         (
@@ -2936,6 +2947,37 @@ impl YouTubeService {
         };
         run_if_current(&mut commit);
         stopped
+    }
+
+    /// Atomically transition playback to `Idle` ONLY when `(launch_revision, stop_revision)` still
+    /// matches, service is neither `Idle` nor in an EOS countdown, and `predicate()` holds under
+    /// `self.playback`. Invokes `on_stopped(new_stop_rev)` while holding `self.playback`.
+    pub fn stop_if_revisions_when_inactive(
+        &self,
+        expected_launch_rev: u64,
+        expected_stop_rev: u64,
+        predicate: impl FnOnce() -> bool,
+        on_stopped: impl FnOnce(u64),
+    ) -> Option<u64> {
+        let mut pb = self.playback.lock().unwrap();
+        if self.launch_revision.load(Ordering::Acquire) != expected_launch_rev
+            || self.stop_revision.load(Ordering::Acquire) != expected_stop_rev
+            || pb.status == YouTubeStatus::Idle
+            || pb.eos_countdown_secs.is_some()
+            || !predicate()
+        {
+            return None;
+        }
+        let autoplay_next = pb.autoplay_next;
+        *pb = YouTubePlaybackState {
+            viewer_backend: self.viewer_backend,
+            autoplay_next,
+            ..YouTubePlaybackState::default()
+        };
+        let new_stop_rev = self.stop_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.control_revision.fetch_add(1, Ordering::Relaxed);
+        on_stopped(new_stop_rev);
+        Some(new_stop_rev)
     }
 
     /// Generate a fresh YouTube Lounge `screenId`.

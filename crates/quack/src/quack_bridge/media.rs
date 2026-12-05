@@ -1124,12 +1124,10 @@ impl QuackUiDriver {
 
         let youtube = &self.controller.runtime.ctx.youtube;
         if crate::youtube_player::take_stop_requested() {
-            yt_player.stop();
-            if youtube.playback_state().status != YouTubeStatus::Idle {
-                let _ = youtube.stop();
-            }
+            let _ = yt_player.stop_if_current(|commit| commit());
         }
-        let (pb, control_rev, seek_rev) = youtube.playback_control_snapshot();
+        let (pb, control_rev, seek_rev, launch_rev, stop_rev) =
+            youtube.playback_control_with_revisions();
         let on_youtube_page = screen.get_page() == "youtube";
         let yt_playing = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         let (results, category) = youtube.browse_snapshot();
@@ -1153,13 +1151,19 @@ impl QuackUiDriver {
             let mut st = cell.borrow_mut();
             let (status, seek) = st.controls.take_changes(pb.status, control_rev, seek_rev);
             match status {
-                Some(YouTubeStatus::Paused) => yt_player.pause(),
-                Some(YouTubeStatus::Playing) => yt_player.resume(),
-                Some(YouTubeStatus::Idle | YouTubeStatus::Browsing) => yt_player.stop(),
+                Some(YouTubeStatus::Paused) => {
+                    let _ = yt_player.pause_for_revisions(launch_rev, stop_rev);
+                }
+                Some(YouTubeStatus::Playing) => {
+                    let _ = yt_player.resume_for_revisions(launch_rev, stop_rev);
+                }
+                Some(YouTubeStatus::Idle | YouTubeStatus::Browsing) => {
+                    let _ = yt_player.stop_player_if_service_idle(launch_rev, stop_rev, || ());
+                }
                 None => {}
             }
             if seek {
-                yt_player.seek(pb.position_secs);
+                let _ = yt_player.seek_for_revisions(pb.position_secs, launch_rev, stop_rev);
             }
 
             // Drop the previous helper's cached pixels when a different video is selected.
@@ -1390,16 +1394,18 @@ impl QuackUiDriver {
                     let yt_player = self
                         .controller
                         .ensure_youtube_player(Some(self.player.clone()));
-                    if yt_player.play_for_revisions(
+                    let _ = yt_player.play_for_revisions_with_on_commit(
                         vid.clone(),
                         state.position_secs,
                         false,
                         launch_rev,
                         stop_rev,
-                    ) && let Some(ref srv) = *self.controller.dial.lock().unwrap()
-                    {
-                        srv.mark_youtube_running(vid);
-                    }
+                        || {
+                            if let Some(ref srv) = *self.controller.dial.lock().unwrap() {
+                                srv.mark_youtube_running_at_stop_rev(vid, stop_rev);
+                            }
+                        },
+                    );
                 }
             }
         }
@@ -1416,17 +1422,13 @@ impl QuackUiDriver {
             && !receiver_active
             && !just_launched
             && !stopped_by_control
+            && let Some(after_stop_rev) = self
+                .controller
+                .stop_youtube_receiver_if_inactive_for_revisions(launch_rev, stop_rev)
         {
-            let state = youtube.playback_state();
-            if state.status != YouTubeStatus::Idle && state.eos_countdown_secs.is_none() {
-                let _ = youtube.stop();
-                let (_stopped_state, after_launch_rev, after_stop_rev) =
-                    youtube.playback_with_revisions();
-                self.controller
-                    .stop_youtube_receiver_for_idle_revision(after_launch_rev, after_stop_rev);
-                self.last_youtube_stop_revision = after_stop_rev;
-            }
+            self.last_youtube_stop_revision = after_stop_rev;
         }
+        let receiver_active = crate::ui::webview::youtube_active();
         self.last_youtube_webview_active = receiver_active;
         let dial = self.controller.dial.lock().unwrap();
         screen.set_youtube_receiver_available(true, dial.is_some());
