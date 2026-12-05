@@ -4302,21 +4302,30 @@ mod tests {
                     Err(e) => panic!("failed reading request line from DACP socket: {e}"),
                 }
             }
+            assert!(
+                buf.ends_with(b"\r\n"),
+                "DACP request line must end with CRLF before acknowledging receipt, got: {:?}",
+                String::from_utf8_lossy(&buf)
+            );
             String::from_utf8(buf).expect("valid UTF-8 DACP request line")
         }
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut s1, _)) = listener.accept() {
                 let _ = s1.set_read_timeout(Some(Duration::from_millis(200)));
                 let req_line = read_request_line(&mut s1);
+                assert_eq!(
+                    req_line, "GET /ctrl-int/1/pause HTTP/1.1\r\n",
+                    "s1 must receive complete pause request line"
+                );
                 first_req_c.lock().unwrap().extend_from_slice(req_line.as_bytes());
                 let _ = s1.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
             }
             if let Ok((mut s2, _)) = listener.accept() {
                 let _ = s2.set_read_timeout(Some(Duration::from_millis(500)));
                 let req_line = read_request_line(&mut s2);
-                assert!(
-                    req_line.contains("/ctrl-int/1/pause"),
-                    "s2 must receive full pause request line before advancing epoch, got: {req_line:?}"
+                assert_eq!(
+                    req_line, "GET /ctrl-int/1/pause HTTP/1.1\r\n",
+                    "s2 must receive complete pause request line before advancing epoch"
                 );
                 let _ = req2_received_tx.send(());
                 let _ = send_err_rx.recv();
@@ -4552,27 +4561,97 @@ mod tests {
         assert!(!music.muted());
         assert!(lock(&music.0.state).pcm_stopped);
 
-        // Later `main()` announces replacement mirror after old renderer destruction.
-        music.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
+        // Later `main()` announces HLS launch after old renderer destruction.
+        events.lock().unwrap().clear();
         music.qa_push_line("@hc flush", &transport_key);
+        music.qa_push_line("@hc mirror-size reset", &transport_key);
+        music.qa_push_line(&format!("@hc video-state {transport_key} off"), &transport_key);
+        music.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
         music.qa_push_line("@hc mirror start", &transport_key);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, MusicEvent::MirrorAspect(a) if *a == 0.0)),
+            "HLS launch from main() must emit MirrorAspect(0.0)"
+        );
         assert!(music.is_mirroring());
         assert!(!lock(&music.0.state).pcm_stopped);
         assert_eq!(lock(&music.0.state).mirror_uxplay_epoch, 3);
 
-        // Direct HLS -> mirror codec handoff retires HLS video-state, flushes, resets size,
-        // advances epoch, and starts screen mirroring cleanly.
+        // Live HLS video transport + active PCM audio before direct HLS -> mirror handoff.
         music.qa_push_line(&format!("@hc video-state {transport_key} 123 10.0 120.0 0.0 120.0 1"), &transport_key);
         assert!(lock(&music.0.state).video_transport.is_some());
+        music.qa_push_pcm_from_seq(&[1u8; 64], music.qa_pcm_drop_seq());
+        assert!(music.playing());
+        assert!(lock(&music.0.state).stream.is_some());
+
+        // Direct HLS -> mirror codec handoff: report size, retire HLS transport, flush active PCM,
+        // advance epoch, and emit mirror start WITHOUT overwriting the incoming aspect with reset.
+        events.lock().unwrap().clear();
+        let drop_seq_before_handoff = music.qa_pcm_drop_seq();
+
+        // Step A (`video_report_size`): incoming sender picture aspect.
+        music.qa_push_line("@hc mirror-size 1112 1600 556 800", &transport_key);
+        let expected_aspect = 1112.0_f32 / 1600.0_f32;
+        assert!(
+            events.lock().unwrap().iter().any(
+                |ev| matches!(ev, MusicEvent::MirrorAspect(a) if (*a - expected_aspect).abs() < 1e-6)
+            ),
+            "incoming mirror-size must emit MirrorAspect({expected_aspect})"
+        );
+
+        // Step B (`video_set_codec` transport retire): cleared BEFORE flush / session / mirror start.
         music.qa_push_line(&format!("@hc video-state {transport_key} off"), &transport_key);
+        assert!(lock(&music.0.state).video_transport.is_none());
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, MusicEvent::MirrorTransport(None))),
+            "video-state off must emit MirrorTransport(None) before mirror start"
+        );
+
+        // Step C (`video_set_codec` flush): advances pcm_drop_seq and aborts active PCM stream BEFORE mirror start.
         music.qa_push_line("@hc flush", &transport_key);
-        music.qa_push_line("@hc mirror-size reset", &transport_key);
+        assert!(music.qa_pcm_drop_seq() > drop_seq_before_handoff);
+        assert!(!music.playing());
+        assert!(lock(&music.0.state).stream.is_none());
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, MusicEvent::Now(n) if !n.playing)),
+            "flush must emit Now {{ playing: false }} before mirror start"
+        );
+
+        // Step D (`video_set_codec` epoch + mirror start, NO mirror-size reset).
         music.qa_push_line(&format!("@hc session {transport_key} 4"), &transport_key);
         music.qa_push_line("@hc mirror start", &transport_key);
         assert!(music.is_mirroring());
-        let st = lock(&music.0.state);
-        assert_eq!(st.mirror_uxplay_epoch, 4);
-        assert!(st.video_transport.is_none());
-        assert!(!st.pcm_stopped);
+        {
+            let st = lock(&music.0.state);
+            assert_eq!(st.mirror_uxplay_epoch, 4);
+            assert!(st.video_transport.is_none());
+            assert!(!st.pcm_stopped);
+        }
+        let last_aspect = events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                MusicEvent::MirrorAspect(a) => Some(*a),
+                _ => None,
+            })
+            .expect("incoming MirrorAspect must remain in events across direct handoff");
+        assert!(
+            (last_aspect - expected_aspect).abs() < 1e-6,
+            "incoming MirrorAspect must survive direct handoff without mirror-size reset, got {last_aspect}"
+        );
+        assert_eq!(crate::ui::mirror_video::visible(560, 800, Some(last_aspect)), (556, 800));
     }
 }
