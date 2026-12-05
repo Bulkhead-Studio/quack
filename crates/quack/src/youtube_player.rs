@@ -260,32 +260,39 @@ impl YouTubePlayer {
         }
     }
 
-    /// Resolve streams for `video_id` asynchronously and start playback on `quack-video-player`.
-    pub fn play(&self, video_id: impl Into<String>, start_pos_secs: u64, audio_only: bool) {
-        let video_id = video_id.into();
-        let generation = {
-            let mut st = lock(&self.0.state);
-            let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            st.active_video_id = Some(video_id.clone());
-            st.audio_only = audio_only;
-            st.paused = false;
-            st.stats = YouTubePlayerStats::default();
-            st.seek_hold = None;
-            st.audio_seek_fence_until = None;
-            st.last_reported_pos_secs = None;
-            st.seek_allow_pos_release = false;
-            st.seek_min_fence_until = None;
-            if let Some(stream) = st.audio_stream.take() {
-                stream.abort();
-            }
-            NATIVE_YT_ACTIVE.store(true, Ordering::Release);
-            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-            generation
-        };
-        self.schedule_reap();
+    fn commit_play_locked(
+        &self,
+        st: &mut InnerState,
+        video_id: &str,
+        audio_only: bool,
+    ) -> u64 {
+        let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        st.active_video_id = Some(video_id.to_owned());
+        st.audio_only = audio_only;
+        st.paused = false;
+        st.stats = YouTubePlayerStats::default();
+        st.seek_hold = None;
+        st.audio_seek_fence_until = None;
+        st.last_reported_pos_secs = None;
+        st.seek_allow_pos_release = false;
+        st.seek_min_fence_until = None;
+        if let Some(stream) = st.audio_stream.take() {
+            stream.abort();
+        }
+        self.schedule_reap_locked(st);
+        NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         self.0.youtube.set_eos_countdown(None);
-        (self.0.ui_wake)();
+        generation
+    }
 
+    fn spawn_play_tasks(
+        &self,
+        generation: u64,
+        video_id: String,
+        start_pos_secs: u64,
+        audio_only: bool,
+    ) {
         let up_next_this = self.clone();
         let up_next_vid = video_id.clone();
         self.0.tokio_rt.spawn(async move {
@@ -334,9 +341,15 @@ impl YouTubePlayer {
         });
     }
 
-    fn schedule_reap(&self) {
-        let mut st = lock(&self.0.state);
-        self.schedule_reap_locked(&mut st);
+    /// Resolve streams for `video_id` asynchronously and start playback on `quack-video-player`.
+    pub fn play(&self, video_id: impl Into<String>, start_pos_secs: u64, audio_only: bool) {
+        let video_id = video_id.into();
+        let generation = {
+            let mut st = lock(&self.0.state);
+            self.commit_play_locked(&mut st, &video_id, audio_only)
+        };
+        (self.0.ui_wake)();
+        self.spawn_play_tasks(generation, video_id, start_pos_secs, audio_only);
     }
 
     fn schedule_reap_locked(&self, st: &mut InnerState) {
@@ -489,9 +502,9 @@ impl YouTubePlayer {
             }
             NATIVE_YT_ACTIVE.store(false, Ordering::Release);
             NATIVE_YT_VISIBLE.store(false, Ordering::Release);
+            self.0.youtube.set_eos_countdown(None);
+            self.schedule_reap_locked(&mut st);
         }
-        self.0.youtube.set_eos_countdown(None);
-        self.schedule_reap();
         (self.0.ui_wake)();
     }
 
@@ -913,50 +926,77 @@ impl YouTubePlayer {
         audio_only: bool,
         step_delay: Duration,
     ) {
-        let pb = self.0.youtube.playback_state();
-        if pb.autoplay_next && self.0.youtube.peek_next_video().is_some() {
-            self.0.youtube.set_eos_countdown(Some(5));
-            (self.0.ui_wake)();
-            let this = self.clone();
-            self.0.tokio_rt.spawn(async move {
-                for s in [5u8, 4, 3, 2, 1] {
+        let should_countdown = {
+            let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let pb = self.0.youtube.playback_state();
+            if pb.autoplay_next && self.0.youtube.peek_next_video().is_some() {
+                self.0.youtube.set_eos_countdown(Some(5));
+                true
+            } else {
+                self.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
+                false
+            }
+        };
+        (self.0.ui_wake)();
+        if !should_countdown {
+            return;
+        }
+        let this = self.clone();
+        self.0.tokio_rt.spawn(async move {
+            for s in [5u8, 4, 3, 2, 1] {
+                {
+                    let mut st = lock(&this.0.state);
                     if this.0.generation.load(Ordering::Acquire) != generation {
                         return;
                     }
                     let cur = this.0.youtube.playback_state();
                     if !cur.autoplay_next || cur.eos_countdown_secs.is_none() {
-                        this.finish_eos_without_autoplay(generation, vid.as_deref());
+                        this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
+                        drop(st);
+                        (this.0.ui_wake)();
                         return;
                     }
                     this.0.youtube.set_eos_countdown(Some(s));
-                    (this.0.ui_wake)();
-                    tokio::time::sleep(step_delay).await;
                 }
+                (this.0.ui_wake)();
+                tokio::time::sleep(step_delay).await;
+            }
+            let next_launch = {
+                let mut st = lock(&this.0.state);
                 if this.0.generation.load(Ordering::Acquire) != generation {
                     return;
                 }
                 let cur = this.0.youtube.playback_state();
                 if !cur.autoplay_next || cur.eos_countdown_secs.is_none() {
-                    this.finish_eos_without_autoplay(generation, vid.as_deref());
-                    return;
-                }
-                this.0.youtube.set_eos_countdown(None);
-                match this.0.youtube.control("next", None) {
-                    Ok(next_pb) => {
-                        if let Some(next_vid) = next_pb.video_id {
-                            this.play(next_vid, 0, audio_only);
-                        } else {
-                            this.finish_eos_without_autoplay(generation, vid.as_deref());
+                    this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
+                    None
+                } else {
+                    this.0.youtube.set_eos_countdown(None);
+                    match this.0.youtube.control("next", None) {
+                        Ok(next_pb) => {
+                            if let Some(next_vid) = next_pb.video_id {
+                                let next_gen = this.commit_play_locked(&mut st, &next_vid, audio_only);
+                                Some((next_gen, next_vid))
+                            } else {
+                                this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
+                                None
+                            }
+                        }
+                        Err(_) => {
+                            this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
+                            None
                         }
                     }
-                    Err(_) => {
-                        this.finish_eos_without_autoplay(generation, vid.as_deref());
-                    }
                 }
-            });
-        } else {
-            self.finish_eos_without_autoplay(generation, vid.as_deref());
-        }
+            };
+            (this.0.ui_wake)();
+            if let Some((next_gen, next_vid)) = next_launch {
+                this.spawn_play_tasks(next_gen, next_vid, 0, audio_only);
+            }
+        });
     }
 
     fn read_pcm(&self, audio_rd: OwnedFd, generation: u64) {
@@ -1028,15 +1068,9 @@ impl YouTubePlayer {
         }
     }
 
-    fn finish_eos_without_autoplay(&self, generation: u64, vid: Option<&str>) {
-        {
-            let _st = lock(&self.0.state);
-            if self.0.generation.load(Ordering::Acquire) != generation {
-                return;
-            }
-            NATIVE_YT_ACTIVE.store(false, Ordering::Release);
-            NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-        }
+    fn finish_eos_without_autoplay_locked(&self, _st: &mut InnerState, vid: Option<&str>) {
+        NATIVE_YT_ACTIVE.store(false, Ordering::Release);
+        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
         self.0.youtube.set_eos_countdown(None);
         let target = if self.0.youtube.last_results().is_empty() {
             YouTubeStatus::Idle
@@ -1046,6 +1080,17 @@ impl YouTubePlayer {
         self.0
             .youtube
             .update_playback_progress(vid, None, None, Some(target), None);
+    }
+
+    #[allow(dead_code)]
+    fn finish_eos_without_autoplay(&self, generation: u64, vid: Option<&str>) {
+        {
+            let mut st = lock(&self.0.state);
+            if self.0.generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            self.finish_eos_without_autoplay_locked(&mut st, vid);
+        }
         (self.0.ui_wake)();
     }
 }
@@ -1785,6 +1830,99 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("seek hold expires without another mpv report");
+
+        player.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eos_countdown_lost_race_to_replacement_play_never_advances_queue_or_clobbers_replacement() {
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeVideo, YouTubeViewerBackend};
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-eos-race-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Keep in-flight stream resolution pending locally so replacement play stays active
+        // without hitting external networks or triggering an early helper binary error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut rx = stop_rx;
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        if let Ok((sock, _)) = res {
+                            held.push(sock);
+                        }
+                    }
+                    _ = rx.changed() => break,
+                }
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap(),
+        );
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.set_up_next(vec![YouTubeVideo {
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet Night".into(),
+            duration_secs: 180,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        let gen1 = player.0.generation.load(Ordering::Acquire);
+        NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+        player.handle_eos_with_step(
+            gen1,
+            Some("qkDuckSng01".into()),
+            false,
+            Duration::from_millis(25),
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        let rev_after_replacement = yt.launch_revision();
+        player.play("qkPasta0003", 0, false);
+
+        // Wait longer than the full 5 * 25ms countdown so any unraced EOS completion would fire.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(is_active(), "replacement play must keep NATIVE_YT_ACTIVE true");
+        assert_eq!(
+            lock(&player.0.state).active_video_id.as_deref(),
+            Some("qkPasta0003"),
+            "lost EOS countdown must never overwrite replacement video"
+        );
+        assert_eq!(
+            yt.playback_state().video_id.as_deref(),
+            Some("qkPasta0003"),
+            "lost EOS countdown must never call youtube.control(\"next\") over replacement"
+        );
+        assert_eq!(yt.launch_revision(), rev_after_replacement);
 
         player.stop();
         let _ = fs::remove_dir_all(&dir);

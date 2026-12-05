@@ -7040,6 +7040,7 @@ mod capture_tests {
         while session.tool_response_count.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
         let responses = session.tool_responses.lock().unwrap().clone();
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].0, "stale-timer-1");
@@ -7063,6 +7064,14 @@ mod capture_tests {
         while session.tool_response_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 2);
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert!(responses.iter().any(|(id, _, p)| {
+            id == "stale-memory-pre-ack"
+                && p["ok"] == json!(false)
+                && p["superseded"] == json!(true)
+                && p["reason"] == json!("barge_in")
+        }));
         assert_eq!(
             controller.runtime().ctx.sessions.resume_token().as_deref(),
             Some("res-before-fenced-memory"),
@@ -7089,6 +7098,14 @@ mod capture_tests {
         while session.tool_response_count.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 3);
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert!(responses.iter().any(|(id, _, p)| {
+            id == "stale-timer-post-ack"
+                && p["ok"] == json!(false)
+                && p["superseded"] == json!(true)
+                && p["reason"] == json!("barge_in")
+        }));
         assert!(
             controller.runtime().ctx.timers.list().is_empty(),
             "queued stale ToolCall arriving after server Interrupted ack before replacement speech must stay fenced"
@@ -7106,6 +7123,14 @@ mod capture_tests {
         while session.tool_response_count.load(Ordering::Acquire) < 4 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 4);
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert!(responses.iter().any(|(id, _, p)| {
+            id == "stale-timer-second-interrupted"
+                && p["ok"] == json!(false)
+                && p["superseded"] == json!(true)
+                && p["reason"] == json!("barge_in")
+        }));
         assert!(
             controller.runtime().ctx.timers.list().is_empty(),
             "repeated server Interrupted before replacement speech must preserve barge-in fence"
@@ -7124,6 +7149,14 @@ mod capture_tests {
         while session.tool_response_count.load(Ordering::Acquire) < 5 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 5);
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert!(responses.iter().any(|(id, _, p)| {
+            id == "stale-timer-after-empty-tc"
+                && p["ok"] == json!(false)
+                && p["superseded"] == json!(true)
+                && p["reason"] == json!("barge_in")
+        }));
         assert!(
             controller.runtime().ctx.timers.list().is_empty(),
             "empty trailing TurnComplete before replacement speech must preserve barge-in fence"
@@ -7140,11 +7173,14 @@ mod capture_tests {
         while session.tool_response_count.load(Ordering::Acquire) < 6 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 6);
+        let timers = controller.runtime().ctx.timers.list();
         assert_eq!(
-            controller.runtime().ctx.timers.list().len(),
+            timers.len(),
             1,
             "real replacement ToolCall after InputTranscript must execute cleanly"
         );
+        assert_eq!(timers[0].label, "real");
         handle.cancel(&controller);
     }
 

@@ -3717,6 +3717,8 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
         let (init_home, init_ss) = clock_pixels(&w.window().take_snapshot().expect("initial home"));
         assert!(init_home > 1_000 && init_ss == 0, "{label}: home={init_home}, ss={init_ss}");
 
+        // Refresh Slint's animation clock after take_snapshot() so fade-in starts at t=0.
+        slint::platform::update_timers_and_animations();
         Screen::set_screensaver_active(w, true);
         let mut saw_mid_fade_in = false;
         for step in 0..45 {
@@ -3750,6 +3752,9 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
             "{label}: settled screensaver must show only bottom-left clock (home={active_home}, ss={active_ss})"
         );
 
+        // Refresh Slint's animation clock after take_snapshot() so fade-out starts at t=0
+        // rather than absorbing the screenshot duration into the 220ms fade window.
+        slint::platform::update_timers_and_animations();
         Screen::set_screensaver_active(w, false);
         let mut saw_mid_fade_out = false;
         for step in 0..45 {
