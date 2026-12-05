@@ -913,11 +913,6 @@ pub struct Core {
     /// VAD noise-floor adaptation while AEC3's residual echo suppressor (+ 500 ms reverb tail)
     /// is actively attenuating room noise (including right after the wake chime).
     last_playback_active_at: Option<Instant>,
-    /// True once the current live conversation turn produced spoken output or active media.
-    active_voice_turn_answered: bool,
-    /// Armed when an answered turn returns to `Home`, so the next fresh wake from `Home` clears
-    /// stale provider `sessionResumption` state instead of bleeding prior-wake accent/context.
-    clear_resume_on_next_home_wake: bool,
     sunrise_dismissed: bool,
     sunrise_activity_seq: u64,
     sunrise_last_pct: Option<u8>,
@@ -1151,8 +1146,6 @@ impl Core {
             thinking_started_at: None,
             thinking_render_started_at: None,
             last_playback_active_at: None,
-            active_voice_turn_answered: false,
-            clear_resume_on_next_home_wake: false,
             sunrise_dismissed: false,
             sunrise_activity_seq: 0,
             sunrise_last_pct: None,
@@ -1423,7 +1416,6 @@ impl Core {
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
                     self.mic_pause_started_at = None;
-                    self.active_voice_turn_answered = true;
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
                         self.listening_gate.reset();
@@ -1677,10 +1669,6 @@ impl Core {
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
         self.thinking_started_at = None;
-        if self.active_voice_turn_answered {
-            self.clear_resume_on_next_home_wake = true;
-            self.active_voice_turn_answered = false;
-        }
         self.mic_idle();
         self.d.mic.request_reset();
         self.vad.reset();
@@ -1758,10 +1746,6 @@ impl Core {
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
         }
-        if self.phase == Phase::Home && self.clear_resume_on_next_home_wake {
-            self.clear_resume_on_next_home_wake = false;
-            self.quack.runtime().ctx.clear_resume_token();
-        }
         if self.should_play_wake_chime(trigger) {
             self.cue("wake");
         }
@@ -1773,7 +1757,6 @@ impl Core {
         ) {
             Ok(handle) => {
                 self.quack_voice = Some(handle);
-                self.active_voice_turn_answered = false;
                 self.mic_pause_started_at = None;
                 self.duplex
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
@@ -3457,9 +3440,14 @@ impl Core {
                 }
             }
             quack_agent::ambient::SleepTimerAction::SilentStop { target, .. } => {
+                let fade_epoch = self.music_sleep_fade_start.as_ref().map(|(_, (_, ep))| *ep);
                 self.release_music_sleep_fade();
                 if target == quack_agent::ambient::SleepTarget::Music {
-                    self.quack.stop_local_music();
+                    if let Some(epoch) = fade_epoch.or_else(|| self.music_fade_owner().map(|(_, ep)| ep)) {
+                        self.quack.stop_local_music_if_epoch(epoch);
+                    } else {
+                        self.quack.stop_local_music();
+                    }
                 }
             }
             _ => {}
@@ -7462,5 +7450,85 @@ mod tests {
             Phase::Listening,
             "normal wake after > 900 ms media grace must enter Listening cleanly"
         );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn home_wake_preserves_unexpired_resume_token_after_go_idle() {
+        let (_dir, mut core, _commands) = spawn_plain_test_core();
+        let rt = Arc::clone(core.quack.runtime());
+        core.quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.95,
+            threshold: 0.85,
+            language_hint: Some("en".into()),
+            at: Duration::from_millis(100),
+            at_samples: 1_600,
+        }));
+        assert_eq!(core.phase, Phase::Listening);
+        rt.ctx.sessions.set_resume_token("res-home-wake-token");
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
+        assert_eq!(
+            rt.ctx.sessions.resume_token().as_deref(),
+            Some("res-home-wake-token"),
+            "go_idle must leave valid SessionManager resume token intact for 45s follow-up"
+        );
+
+        core.quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::MicroWakeWord,
+            score: 0.95,
+            threshold: 0.85,
+            language_hint: Some("en".into()),
+            at: Duration::from_millis(500),
+            at_samples: 8_000,
+        }));
+        assert_eq!(core.phase, Phase::Listening);
+        assert_eq!(
+            rt.ctx.sessions.resume_token().as_deref(),
+            Some("res-home-wake-token"),
+            "fresh Home wake within SessionManager TTL must preserve resume_token"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn music_sleep_fade_silent_stop_stops_matching_epoch_only() {
+        use quack_agent::music::{ClockConfidence, MusicProviderKind};
+        let (_dir, mut core, _) = spawn_plain_test_core();
+        let rt = Arc::clone(core.quack.runtime());
+        let play_on = |provider, kind, label, title| {
+            rt.ctx.music.ingest_receiver_state(
+                provider, kind, label, title, "Artist",
+                None, None, true, 0, None, 0, ClockConfidence::Exact, None,
+            );
+        };
+        play_on("spotify", MusicProviderKind::Spotify, "Spotify", "Track 1");
+        let ep1 = rt.ctx.music.playback_session_epoch();
+        let start = Instant::now();
+        let unix_ms = (now_unix() * 1000.0) as u64;
+        rt.ctx.ambient.set_sleep_timer(SleepTarget::Music, Some(1), unix_ms - 35_000);
+        core.tick_ambient_and_music_sleep(start);
+        assert!(core.music_sleep_fade_start.is_some());
+
+        // Stop & restart onto a new playback session epoch: stale `ep1` stop must NOT kill `ep2`.
+        rt.ctx.music.stop_local();
+        play_on("spotify", MusicProviderKind::Spotify, "Spotify", "Track 2");
+        let ep2 = rt.ctx.music.playback_session_epoch();
+        assert!(ep2 > ep1);
+        assert!(!core.quack.stop_local_music_if_epoch(ep1));
+        assert!(rt.ctx.music.now_playing().playing);
+        assert_eq!(rt.ctx.music.now_playing().title, "Track 2");
+
+        // Matching epoch `ep2` stops playback cleanly.
+        assert!(core.quack.stop_local_music_if_epoch(ep2));
+        assert!(!rt.ctx.music.now_playing().playing);
     }
 }

@@ -4652,6 +4652,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     } else {
                         None
                     };
+                    let stop_epoch = c.music.stop_fence_epoch();
                     let (track, dispatch, now_playing) = match c
                         .music
                         .play_with_history_for_speaker(
@@ -4668,6 +4669,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             return Err(music_refusal_err(err.to_refusal(None)));
                         }
                     };
+                    if c.music.stop_fence_epoch() != stop_epoch {
+                        return Ok(json!({
+                            "ok": false,
+                            "superseded": true,
+                            "reason": "media.stop",
+                        }));
+                    }
                     // Single-mixer handoff: stop active Sounds & ambient; YT Music ALWAYS plays
                     // audio-only via the music UI (never YouTube Web TV).
                     let _ = c.sounds.stop();

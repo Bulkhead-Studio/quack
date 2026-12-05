@@ -282,6 +282,15 @@ impl QuackApplianceController {
         self.mark_ui_dirty();
     }
 
+    pub(crate) fn stop_local_music_if_epoch(&self, epoch: u64) -> bool {
+        let stopped = self.runtime.ctx.music.stop_local_if_epoch(epoch);
+        if stopped {
+            *self.active_lyrics.lock().unwrap() = None;
+            self.mark_ui_dirty();
+        }
+        stopped
+    }
+
     pub(crate) fn touch_music_provider(
         &self,
         provider_id: String,

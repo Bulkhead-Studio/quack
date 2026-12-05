@@ -515,9 +515,10 @@ mod imp {
                     (0usize, max_lag, 4usize)
                 };
                 // Subsample dot product by 2 (160 taps per lag) for ~0.02 ms overhead.
+                // Check amplitude/ERL qualification per lag rather than only at argmax correlation,
+                // so a quiet tonal far-end alias cannot mask a real converged-loudspeaker echo lag.
                 let y_sub_sq: f32 = cap_win.iter().step_by(2).map(|&s| s * s).sum();
-                let mut best_corr = 0.0f32;
-                let mut best_x_rms = 0.0f32;
+                let mut matched_echo = false;
                 if y_sub_sq > 1e-8 {
                     let y_norm = y_sub_sq.sqrt();
                     let end = self.cold_far_hist.len();
@@ -537,17 +538,18 @@ mod imp {
                         }
                         if x_sq > 1e-6 {
                             let c = (dot / (x_sq.sqrt() * y_norm)).abs();
-                            if c > best_corr {
-                                best_corr = c;
-                                best_x_rms = (x_sq / (win / 2) as f32).sqrt();
+                            let x_rms = (x_sq / (win / 2) as f32).sqrt();
+                            let erl_ok = !self.converged
+                                || (x_rms >= WARM_LEAK_FAR_RMS_THRESH && y_rms <= x_rms * 0.85);
+                            if c >= corr_thresh && erl_ok {
+                                matched_echo = true;
+                                break;
                             }
                         }
                         lag += step;
                     }
                 }
-                let erl_consistent = !self.converged
-                    || (best_x_rms >= WARM_LEAK_FAR_RMS_THRESH && y_rms <= best_x_rms * 0.85);
-                if best_corr >= corr_thresh && erl_consistent {
+                if matched_echo {
                     self.cold_leak_hold_10ms = 2;
                 }
             }
@@ -2417,6 +2419,44 @@ mod tests {
         assert!(
             none_close_corr > 0.99 && none_close_corr > low_close_corr,
             "NS=None must preserve clean speech waveform without attenuation ({none_close_corr:.3} vs {low_close_corr:.3})"
+        );
+    }
+
+    #[test]
+    fn warm_echo_guard_qualifies_valid_lag_despite_quiet_tonal_alias() {
+        let mut aec = Aec3::new(CAPTURE_RATE).unwrap();
+        aec.mark_converged();
+        aec.last_delay_ms = None;
+
+        // Place a loud qualifying far-end burst at lag=64 samples (above WARM_LEAK_FAR_RMS_THRESH=0.04,
+        // with non-zero distortion so corr ~= 0.95 >= WARM_LEAK_CORR_THRESH=0.78) and a completely
+        // disjoint quiet sub-threshold pure replica at lag=480 samples (rms < 0.04, corr = 1.00)
+        // that would win argmax correlation first if ERL/amplitude qualification ran afterward.
+        let win = AEC_FRAME_SAMPLES * 2;
+        let n = aec.cold_far_hist.len();
+        assert!(n >= win + 480);
+        aec.cold_far_hist.fill(0.0);
+        for i in 0..win {
+            let phase = 2.0 * std::f32::consts::PI * 630.0 * (i as f32) / 16000.0;
+            let harmonic = 2.0 * std::f32::consts::PI * 1890.0 * (i as f32) / 16000.0;
+            aec.cold_far_hist[n - win - 64 + i] = 0.25 * phase.sin() + 0.08 * harmonic.sin();
+        }
+        for i in 0..win {
+            let phase = 2.0 * std::f32::consts::PI * 630.0 * (i as f32) / 16000.0;
+            aec.cold_far_hist[n - win - 480 + i] = 0.015 * phase.sin();
+        }
+        for i in 0..AEC_FRAME_SAMPLES {
+            let phase = 2.0 * std::f32::consts::PI * 630.0 * (i as f32) / 16000.0;
+            aec.cold_cap_prev[i] = 0.12 * phase.sin();
+        }
+        for i in 0..AEC_FRAME_SAMPLES {
+            let phase = 2.0 * std::f32::consts::PI * 630.0 * ((i + AEC_FRAME_SAMPLES) as f32) / 16000.0;
+            aec.cap_frame[i] = 0.12 * phase.sin();
+        }
+        aec.suppress_cold_unconverged_echo_leak();
+        assert!(
+            aec.cold_leak_hold_10ms > 0,
+            "warm echo guard must suppress when an amplitude-qualified echo lag matches even if a sub-threshold lag has higher correlation"
         );
     }
 }

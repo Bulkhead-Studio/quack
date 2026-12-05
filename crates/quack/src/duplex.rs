@@ -373,7 +373,7 @@ impl Default for FollowupPolicy {
             media_base: Duration::from_millis(4_500),
             media_extend: Duration::from_millis(3_500),
             media_max: Duration::from_secs(8),
-            speaking_barge_in_grace: Duration::from_millis(350),
+            speaking_barge_in_grace: Duration::from_millis(220),
             media_barge_in_grace: Duration::from_millis(450),
             // After 420 ms of FIFO/reverb mute, buffer the onset of a quick "again"
             // (often 450–650 ms after playback). Sustained neural VAD confirms 260 ms

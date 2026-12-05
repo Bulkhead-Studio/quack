@@ -2821,6 +2821,9 @@ pub struct MusicService {
     /// or restarting after stopped/paused, but stays stable across natural track advancement on
     /// the same active player so a music sleep fade completes cleanly across playlist tracks.
     playback_session_epoch: AtomicU64,
+    /// Monotonic fence bumped on every global stop (`stop_local()` / `stop_local_if_epoch()`),
+    /// superseding any concurrent async `play*()` awaiting provider discovery or dispatch.
+    stop_fence_epoch: AtomicU64,
 }
 
 impl MusicService {
@@ -2872,6 +2875,7 @@ impl MusicService {
             active_challenge: Mutex::new(None),
             state_revision: AtomicU64::new(0),
             playback_session_epoch: AtomicU64::new(0),
+            stop_fence_epoch: AtomicU64::new(0),
         })
     }
 
@@ -2903,6 +2907,7 @@ impl MusicService {
             active_challenge: Mutex::new(None),
             state_revision: AtomicU64::new(0),
             playback_session_epoch: AtomicU64::new(0),
+            stop_fence_epoch: AtomicU64::new(0),
         }
     }
 
@@ -3479,6 +3484,10 @@ impl MusicService {
         .await
     }
 
+    pub fn stop_fence_epoch(&self) -> u64 {
+        self.stop_fence_epoch.load(Ordering::Acquire)
+    }
+
     pub async fn play_with_history_for_speaker(
         &self,
         query: &str,
@@ -3487,6 +3496,7 @@ impl MusicService {
         recent: Option<&[String]>,
         speaker_id: Option<&str>,
     ) -> Result<(MusicTrack, PlaybackDispatch, NowPlayingState), MusicError> {
+        let start_stop_epoch = self.stop_fence_epoch.load(Ordering::Acquire);
         let (provider, account) = self.resolve_target_for_speaker(
             explicit_provider,
             explicit_account,
@@ -3542,7 +3552,26 @@ impl MusicService {
                 ))
             })?
         };
-        let dispatch = provider.play(&track, fresh_account.as_ref()).await?;
+        if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch {
+            let dispatch = PlaybackDispatch {
+                started: false,
+                mode: "cancelled".into(),
+                message: "Playback stopped before dispatch.".into(),
+                handoff_url: None,
+            };
+            return Ok((track, dispatch, self.now_playing()));
+        }
+        let mut dispatch = provider.play(&track, fresh_account.as_ref()).await?;
+        if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch {
+            if dispatch.started && dispatch.mode != "native_audio" {
+                let _ = provider
+                    .control(MusicTransportAction::Stop, fresh_account.as_ref())
+                    .await;
+            }
+            dispatch.started = false;
+            self.fire_local_control_hook(MusicTransportAction::Stop);
+            return Ok((track, dispatch, self.now_playing()));
+        }
         if dispatch.started {
             if dispatch.mode == "native_audio" {
                 if let Some(url) = dispatch.handoff_url.as_deref()
@@ -3554,17 +3583,16 @@ impl MusicService {
                 self.fire_local_control_hook(MusicTransportAction::Stop);
             }
         }
-        if dispatch.started {
-            self.record_playback_activity(now_epoch());
-            if recent.is_none()
-                && let Some(ref cache) = self.track_cache
-            {
-                let _ = cache.record_play(query, &track, now_epoch() as i64);
-            }
-        }
+        let mut late_stop_after_hook = false;
         let np = {
             let mut state = self.now_playing.lock().unwrap();
-            if dispatch.started {
+            let effective_started =
+                dispatch.started && self.stop_fence_epoch.load(Ordering::Acquire) == start_stop_epoch;
+            if dispatch.started && !effective_started {
+                dispatch.started = false;
+                late_stop_after_hook = true;
+            }
+            if effective_started {
                 state.active_provider_id = Some(provider.id().to_string());
                 state.provider_kind = Some(provider.kind());
                 state.source_label = provider.display_name().to_string();
@@ -3608,6 +3636,16 @@ impl MusicService {
                 }
             }
         };
+        if late_stop_after_hook {
+            self.fire_local_control_hook(MusicTransportAction::Stop);
+        } else if dispatch.started {
+            self.record_playback_activity(now_epoch());
+            if recent.is_none()
+                && let Some(ref cache) = self.track_cache
+            {
+                let _ = cache.record_play(query, &track, now_epoch() as i64);
+            }
+        }
         Ok((track, dispatch, np))
     }
 
@@ -3815,11 +3853,47 @@ impl MusicService {
         self.stop_local_for(None)
     }
 
+    /// Stop local music playback only if `playback_session_epoch` still matches `expected_epoch`,
+    /// ensuring a music sleep fade cannot stop replacement playback started concurrently.
+    pub fn stop_local_if_epoch(&self, expected_epoch: u64) -> bool {
+        let mut state = self.now_playing.lock().unwrap();
+        if self.playback_session_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+        let was_external = if self.external_session.lock().unwrap().take().is_some() {
+            self.pending_external_controls
+                .lock()
+                .unwrap()
+                .push(MusicTransportAction::Stop);
+            true
+        } else {
+            false
+        };
+        let was_playing = state.playing || state.paused;
+        state.playing = false;
+        state.paused = false;
+        state.position_ms = 0;
+        *self.clock.lock().unwrap() = PlaybackClock::default();
+        drop(state);
+        if was_playing {
+            self.fire_local_control_hook(MusicTransportAction::Stop);
+        }
+        if was_playing || was_external {
+            self.record_playback_activity(now_epoch());
+            self.state_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        was_playing || was_external
+    }
+
     pub fn stop_receiver(&self, provider: &str) -> bool {
         self.stop_local_for(Some(provider))
     }
 
     fn stop_local_for(&self, provider: Option<&str>) -> bool {
+        if provider.is_none() {
+            self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let mut was_external = false;
         if provider.is_none()
             && self.external_session.lock().unwrap().take().is_some()
@@ -5246,5 +5320,205 @@ mod tests {
             !is_forbidden_audio_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20)), false),
             "RFC1918 IPv4 LAN should stay allowed for local music relays"
         );
+    }
+
+    struct GateableMockMusicProvider {
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    }
+
+    #[async_trait]
+    impl MusicProvider for GateableMockMusicProvider {
+        fn id(&self) -> &str {
+            "mock_music"
+        }
+
+        fn kind(&self) -> MusicProviderKind {
+            MusicProviderKind::Spotify
+        }
+
+        fn display_name(&self) -> &str {
+            "Mock Music"
+        }
+
+        fn priority(&self) -> u8 {
+            1
+        }
+
+        fn capabilities(&self) -> MusicCapabilities {
+            MusicCapabilities {
+                native_lan_discovery: false,
+                same_wifi_zero_login: false,
+                multi_account_qr: false,
+                catalog_search: true,
+                direct_playback: true,
+                remote_transport: true,
+                exact_lyrics_clock: false,
+            }
+        }
+
+        fn discovery_info(&self) -> DiscoveryAdvertisement {
+            DiscoveryAdvertisement {
+                protocol: "mock".into(),
+                service_type: "_mock._tcp".into(),
+                port: None,
+                active: false,
+                same_wifi_hint: String::new(),
+            }
+        }
+
+        fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+            true
+        }
+
+        async fn search(
+            &self,
+            query: &str,
+            _limit: usize,
+            _account: Option<&MusicAccount>,
+        ) -> Result<Vec<MusicTrack>, MusicError> {
+            Ok(vec![MusicTrack {
+                track_id: format!("track-{query}"),
+                provider_id: self.id().into(),
+                provider_kind: self.kind(),
+                title: format!("Title {query}"),
+                artist: "Mock Artist".into(),
+                album: None,
+                duration_ms: Some(120_000),
+                cover_url: None,
+                play_uri: "mock://track".into(),
+            }])
+        }
+
+        async fn play(
+            &self,
+            track: &MusicTrack,
+            _account: Option<&MusicAccount>,
+        ) -> Result<PlaybackDispatch, MusicError> {
+            if let Some((entered, release)) = &self.gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(PlaybackDispatch {
+                started: true,
+                mode: "native_audio".into(),
+                message: format!("playing {}", track.title),
+                handoff_url: Some("http://192.0.2.20/stream.ogg".into()),
+            })
+        }
+
+        async fn control(
+            &self,
+            _action: MusicTransportAction,
+            _account: Option<&MusicAccount>,
+        ) -> Result<(), MusicError> {
+            Ok(())
+        }
+
+        async fn start_account_link(
+            &self,
+            _label: Option<&str>,
+            _lan_callback_url: Option<&str>,
+        ) -> Result<AccountLinkChallenge, MusicError> {
+            Err(MusicError::Backend("unused".into()))
+        }
+
+        async fn poll_account_link(
+            &self,
+            _challenge_id: &str,
+        ) -> Result<AccountLinkPoll, MusicError> {
+            Ok(AccountLinkPoll::Expired)
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_local_during_provider_play_await_fences_late_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let play_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let play_hook_calls = Arc::clone(&play_hook_calls);
+            svc.attach_local_play_hook(Arc::new(move |_| {
+                play_hook_calls.fetch_add(1, StdOrdering::SeqCst);
+                Ok(())
+            }));
+            let stop_hook_calls = Arc::clone(&stop_hook_calls);
+            svc.attach_local_control_hook(Arc::new(move |action| {
+                if action == MusicTransportAction::Stop {
+                    stop_hook_calls.fetch_add(1, StdOrdering::SeqCst);
+                }
+            }));
+        }
+
+        let svc_bg = Arc::clone(&svc);
+        let play_task = tokio::spawn(async move {
+            svc_bg.play("lullaby", Some("mock_music"), None).await
+        });
+        entered.notified().await;
+        let epoch_before = svc.playback_session_epoch();
+        svc.stop_local();
+        release.notify_one();
+
+        let (_track, dispatch, np) = play_task.await.unwrap().unwrap();
+        assert!(!dispatch.started, "stale play must be fenced off by stop_local");
+        assert!(!np.playing, "now_playing must stay stopped");
+        assert_eq!(play_hook_calls.load(StdOrdering::SeqCst), 0);
+        assert!(stop_hook_calls.load(StdOrdering::SeqCst) >= 1);
+        assert_eq!(svc.playback_session_epoch(), epoch_before);
+    }
+
+    #[tokio::test]
+    async fn stop_local_if_epoch_only_stops_matching_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider { gate: None })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        );
+        let stop_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let stop_hook_calls = Arc::clone(&stop_hook_calls);
+            svc.attach_local_control_hook(Arc::new(move |action| {
+                if action == MusicTransportAction::Stop {
+                    stop_hook_calls.fetch_add(1, StdOrdering::SeqCst);
+                }
+            }));
+        }
+
+        let (_, d1, np1) = svc.play("first", Some("mock_music"), None).await.unwrap();
+        assert!(d1.started && np1.playing);
+        let ep1 = svc.playback_session_epoch();
+        assert!(ep1 >= 1);
+        assert!(!svc.stop_local_if_epoch(ep1 + 99));
+        assert!(svc.now_playing().playing);
+        assert_eq!(stop_hook_calls.load(StdOrdering::SeqCst), 0);
+
+        let (_, d2, np2) = svc.play("second", Some("mock_music"), None).await.unwrap();
+        assert!(d2.started && np2.playing);
+        let ep2 = svc.playback_session_epoch();
+        assert!(ep2 > ep1);
+
+        // Stale epoch from track 1 must NOT stop track 2.
+        assert!(!svc.stop_local_if_epoch(ep1));
+        assert!(svc.now_playing().playing);
+        assert_eq!(svc.now_playing().title, "Title second");
+        assert_eq!(stop_hook_calls.load(StdOrdering::SeqCst), 0);
+
+        // Matching current epoch stops playback cleanly.
+        assert!(svc.stop_local_if_epoch(ep2));
+        assert!(!svc.now_playing().playing);
+        assert_eq!(stop_hook_calls.load(StdOrdering::SeqCst), 1);
     }
 }

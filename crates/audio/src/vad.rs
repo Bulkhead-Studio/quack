@@ -45,10 +45,10 @@ const NOISE_FLOOR_ALPHA_UP: f32 = 0.05;
 /// Fast downward EMA factor per 16 ms chunk so the floor recovers rapidly when room noise stops.
 const NOISE_FLOOR_ALPHA_DOWN: f32 = 0.15;
 /// Required SNR margin above the adaptive ambient noise floor for voiced speech and barge-in.
-/// `8.0 dB` keeps barge-in immunity above `±5–6 dB` 16 ms pink-noise/AGC crest peaks in `-34 dBFS`
-/// noisy kitchens while leaving quiet bedrooms (`max(-32.0, -55 + 8) = -32.0 dBFS`) unchanged.
+/// `6.0 dB` allows `-24 dBFS` human double-talk to interrupt reliably over `-30 dBFS` room noise
+/// while keeping quiet bedrooms (`max(-34.0, -55 + 6) = -34.0 dBFS`) immune to echo residuals.
 const ADAPTIVE_VOICED_MARGIN_DB: f32 = 4.5;
-const ADAPTIVE_BARGE_IN_MARGIN_DB: f32 = 8.0;
+const ADAPTIVE_BARGE_IN_MARGIN_DB: f32 = 6.0;
 
 /// Brief unvoiced gap bridged across plosive / stop-consonant closures (3 chunks = 48 ms)
 /// inside continuous human speech without merging separate transient clinks or baby coos.
@@ -204,8 +204,10 @@ impl NeuralVad {
         self.barge_in_speech_ms
     }
 
-    /// Instantaneous per-frame voiced speech indicator from the most recent `feed*` call,
-    /// without the 250 ms trailing hangover applied to [`VadFrameUpdate::voice_active`].
+    /// Instantaneous per-chunk (`256`-sample / `16 ms` at `16 kHz`) voiced speech indicator from the
+    /// most recent `feed*` call, without the 250 ms trailing hangover applied to
+    /// [`VadFrameUpdate::voice_active`]. When a single `feed*` call processes a partial + full chunk,
+    /// this reflects `OR` across the 16 ms chunks processed during that call (`false` if none ran).
     pub fn last_chunk_voiced(&self) -> bool {
         self.last_chunk_voiced
     }
@@ -869,6 +871,21 @@ mod tests {
             "feed_during_playback must freeze downward floor pull ({:.2} -> {:.2})",
             floor_before_playback,
             vad.noise_floor_dbfs()
+        );
+    }
+
+    #[test]
+    fn adaptive_barge_in_accepts_minus24_speech_over_minus30_noise_floor() {
+        let mut vad = NeuralVad::new(VadConfig::for_speaking_barge_in());
+        vad.seed_noise_floor_dbfs(-30.0);
+        let speech = active_real_speech_slice(420, -24.0);
+        let mut saw_barge = false;
+        for chunk in speech.chunks_exact(FRAME_SAMPLES) {
+            saw_barge |= vad.feed_during_playback(chunk).barge_in_triggered;
+        }
+        assert!(
+            saw_barge,
+            "-24 dBFS human speech must trigger barge-in over -30 dBFS noise floor (+6 dB margin)"
         );
     }
 }

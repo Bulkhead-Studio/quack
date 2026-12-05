@@ -588,6 +588,18 @@ pub trait VoiceSession: Send + Sync {
     async fn send_text(&self, text: &str) -> Result<(), String>;
     async fn send_tool_response(&self, call_id: &str, name: &str, response: Value)
     -> Result<(), String>;
+    /// Send a batch of completed tool responses cleanly. Multi-call frames and cross-frame parallel
+    /// calls can be coalesced into a single wire `toolResponse.functionResponses` frame so Gemini
+    /// generates one combined spoken confirmation instead of repeating per tool call.
+    async fn send_tool_response_batch(
+        &self,
+        responses: Vec<(String, String, Value)>,
+    ) -> Result<(), String> {
+        for (call_id, name, response) in responses {
+            self.send_tool_response(&call_id, &name, response).await?;
+        }
+        Ok(())
+    }
     /// Settle (drop/cancel) tool call IDs cancelled via `VoiceEvent::ToolCallCancelled`, removing
     /// any buffered responses for those IDs and flushing any completed sibling batch on a
     /// cancellation-safe write path.
@@ -1244,6 +1256,32 @@ impl TungsteniteGeminiLiveSession {
         }
     }
 
+    fn stage_tool_responses(&self, items: Vec<(String, String, Value)>) -> Vec<Value> {
+        let mut ready = Vec::with_capacity(items.len());
+        let mut batches = self.pending_tool_batches.lock().unwrap();
+        for (call_id, name, response) in items {
+            let payload = normalize_gemini_live_tool_response(response);
+            let entry = json!({
+                "id": call_id,
+                "name": name,
+                "response": payload
+            });
+            if let Some(pos) = batches
+                .iter()
+                .position(|b| b.pending_ids.iter().any(|id| id == &call_id))
+            {
+                batches[pos].pending_ids.retain(|id| id != &call_id);
+                batches[pos].responses.push(entry);
+                if batches[pos].pending_ids.is_empty() {
+                    ready.extend(batches.remove(pos).responses);
+                }
+            } else {
+                ready.push(entry);
+            }
+        }
+        ready
+    }
+
     fn cancel_tool_call_batch_ids(&self, cancelled: &[String]) -> Vec<Vec<Value>> {
         let mut batches = self.pending_tool_batches.lock().unwrap();
         let mut ready = Vec::new();
@@ -1448,33 +1486,22 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
         name: &str,
         response: Value,
     ) -> Result<(), String> {
-        let payload = normalize_gemini_live_tool_response(response);
-        let entry = json!({
-            "id": call_id,
-            "name": name,
-            "response": payload
-        });
-        let to_send: Option<Vec<Value>> = {
-            let mut batches = self.pending_tool_batches.lock().unwrap();
-            if let Some(pos) = batches
-                .iter()
-                .position(|b| b.pending_ids.iter().any(|id| id == call_id))
-            {
-                batches[pos].pending_ids.retain(|id| id != call_id);
-                batches[pos].responses.push(entry);
-                if batches[pos].pending_ids.is_empty() {
-                    Some(batches.remove(pos).responses)
-                } else {
-                    None
-                }
-            } else {
-                Some(vec![entry])
-            }
-        };
-        if let Some(responses) = to_send {
+        self.send_tool_response_batch(vec![(call_id.to_string(), name.to_string(), response)])
+            .await
+    }
+
+    async fn send_tool_response_batch(
+        &self,
+        responses: Vec<(String, String, Value)>,
+    ) -> Result<(), String> {
+        if responses.is_empty() {
+            return Ok(());
+        }
+        let ready = self.stage_tool_responses(responses);
+        if !ready.is_empty() {
             self.send_json(&json!({
                 "toolResponse": {
-                    "functionResponses": responses
+                    "functionResponses": ready
                 }
             }))
             .await?;
@@ -3875,5 +3902,88 @@ mod tests {
         let evts2 =
             TungsteniteGeminiLiveSession::parse_frame(&frame_only_tokens.to_string()).unwrap();
         assert!(evts2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tungstenite_send_tool_response_batch_coalesces_cross_frame_calls_into_one_wire_frame() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // setup
+            ws.send(Message::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await
+                .unwrap();
+
+            // Two separate single-call toolCall frames back-to-back (e.g. timer cancel then timer set).
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "xf-cancel", "name": "timer", "args": {"action": "cancel"}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "xf-set", "name": "timer", "args": {"action": "set", "duration_secs": 300}}
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let msg = ws.next().await.unwrap().unwrap();
+            let parsed: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let responses = parsed
+                .pointer("/toolResponse/functionResponses")
+                .and_then(Value::as_array)
+                .expect("expected coalesced cross-frame toolResponse");
+            assert_eq!(responses.len(), 2);
+            assert_eq!(responses[0]["id"], json!("xf-cancel"));
+            assert_eq!(responses[1]["id"], json!("xf-set"));
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
+            system_instruction: "be brief".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.to_string(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let url = format!("ws://{addr}");
+        let s = connect_voice_session_to_url(&url, "", cfg, VoiceConnectOptions::default())
+            .await
+            .unwrap()
+            .session;
+        let _ = s.next_event(Duration::from_secs(2)).await.unwrap(); // SessionReady
+        let e1 = s.next_event(Duration::from_secs(2)).await.unwrap().unwrap();
+        let e2 = s.next_event(Duration::from_secs(2)).await.unwrap().unwrap();
+        assert!(matches!(e1, VoiceEvent::ToolCall { .. }));
+        assert!(matches!(e2, VoiceEvent::ToolCall { .. }));
+
+        s.send_tool_response_batch(vec![
+            ("xf-cancel".into(), "timer".into(), json!({"ok": true})),
+            ("xf-set".into(), "timer".into(), json!({"ok": true, "duration_secs": 300})),
+        ])
+        .await
+        .unwrap();
+        s.close().await.unwrap();
+        server.await.unwrap();
     }
 }
