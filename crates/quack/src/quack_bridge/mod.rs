@@ -230,8 +230,8 @@ pub struct QuackApplianceController {
     airplay_hls_enabled: bool,
     ui_dirty: UiDirtyWake,
     mcp_server: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
-    active_lyrics: Mutex<Option<ActiveLyricsState>>,
-    airplay_music: Mutex<Option<crate::airplay::NowPlaying>>,
+    active_lyrics: Arc<Mutex<Option<ActiveLyricsState>>>,
+    airplay_music: Arc<Mutex<Option<crate::airplay::NowPlaying>>>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
     voice_in_conversation: AtomicBool,
@@ -240,6 +240,7 @@ pub struct QuackApplianceController {
     camera: Option<CameraPrivacyMonitor>,
     voice_sound_boundary: Arc<AtomicU64>,
     dial: Arc<Mutex<Option<crate::dial::DialServer>>>,
+    handled_youtube_stop_revision: Arc<AtomicU64>,
     youtube_player: Mutex<Option<crate::youtube_player::YouTubePlayer>>,
     youtube_lounge: Mutex<Option<Arc<crate::youtube_lounge::YouTubeLounge>>>,
     spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
@@ -584,8 +585,8 @@ impl QuackApplianceController {
             family_link_sync_task: Mutex::new(None),
             presence_hardware: Mutex::new(None),
             mcp_server: Mutex::new(None),
-            active_lyrics: Mutex::new(None),
-            airplay_music: Mutex::new(None),
+            active_lyrics: Arc::new(Mutex::new(None)),
+            airplay_music: Arc::new(Mutex::new(None)),
             music_native_player: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
             presence_config: cfg.quack.presence.clone(),
@@ -612,6 +613,7 @@ impl QuackApplianceController {
             voice_tool_pill: Arc::new(Mutex::new(None)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
             dial: Arc::new(Mutex::new(None)),
+            handled_youtube_stop_revision: Arc::new(AtomicU64::new(0)),
             youtube_player: Mutex::new(None),
             youtube_lounge: Mutex::new(None),
             spotify: Mutex::new(None),
@@ -826,18 +828,27 @@ impl QuackApplianceController {
     }
 
     fn stop_competing_media_callback(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
-        let c = Arc::downgrade(self);
+        // Capture only `alive.strong_count()` plus pure leaf handles so firing this callback under
+        // `YouTubeService::playback` or `DialServer::state` can never upgrade & drop the last
+        // `Arc<QuackApplianceController>` (whose `Drop` acquires `spawn_mu` in `shutdown()`).
+        let alive = Arc::downgrade(self);
+        let sounds = Arc::clone(&self.runtime.ctx.sounds);
+        let music = Arc::clone(&self.runtime.ctx.music);
+        let airplay_music = Arc::clone(&self.airplay_music);
+        let active_lyrics = Arc::clone(&self.active_lyrics);
+        let settings = Arc::clone(&self.runtime.ctx.settings);
+        let dirty_flag = self.ui_dirty.dirty_flag();
         Arc::new(move || {
-            let Some(ctrl) = c.upgrade() else {
+            if alive.strong_count() == 0 {
                 return;
-            };
-            ctrl.runtime.ctx.sounds.close();
-            ctrl.runtime.ctx.music.stop_local();
-            ctrl.runtime.ctx.music.set_external_session(None);
-            *ctrl.airplay_music.lock().unwrap() = None;
-            *ctrl.active_lyrics.lock().unwrap() = None;
-            let _ = ctrl.runtime.ctx.settings.set_active_app("youtube");
-            ctrl.mark_ui_dirty();
+            }
+            sounds.close();
+            music.stop_local();
+            music.set_external_session(None);
+            *airplay_music.lock().unwrap() = None;
+            *active_lyrics.lock().unwrap() = None;
+            let _ = settings.set_active_app("youtube");
+            dirty_flag.store(true, Ordering::Release);
         })
     }
 
@@ -883,6 +894,7 @@ impl QuackApplianceController {
         let state_dir = cfg.state_dir();
         let dirty = self.ui_dirty.clone();
         let dial = Arc::downgrade(&self.dial);
+        let handled_yt_stop_rev = Arc::clone(&self.handled_youtube_stop_revision);
         let tokio_rt = self.tokio_rt.handle().clone();
         self.tokio_rt.spawn(async move {
             let mut retry_delay = Duration::from_secs(2);
@@ -953,7 +965,11 @@ impl QuackApplianceController {
                         let stopped = yt_player.stop_if_current(|commit_stop| {
                             let guard = owner.lock().unwrap();
                             if let Some(server) = guard.as_ref() {
-                                let _ = server.consume_if_event_current(&stop_ev, commit_stop);
+                                let _ = server.consume_if_event_current(&stop_ev, || {
+                                    commit_stop();
+                                    handled_yt_stop_rev
+                                        .fetch_max(youtube.stop_revision(), Ordering::AcqRel);
+                                });
                             }
                         });
                         if !stopped {
@@ -1438,6 +1454,50 @@ impl QuackApplianceController {
             yt_player.stop();
         }
         crate::ui::webview::request_close_youtube();
+    }
+
+    pub(crate) fn stop_youtube_receiver_for_idle_revision(
+        &self,
+        launch_rev: u64,
+        stop_rev: u64,
+    ) {
+        if self.handled_youtube_stop_revision.load(Ordering::Acquire) >= stop_rev {
+            let still_idle = self.runtime.ctx.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+                cur_l == launch_rev
+                    && cur_s == stop_rev
+                    && matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
+            });
+            if still_idle {
+                crate::ui::webview::request_close_youtube();
+            }
+            return;
+        }
+        let yt_player = self.youtube_player.lock().unwrap().clone();
+        let stopped = if let Some(yt_player) = yt_player {
+            yt_player.stop_player_if_service_idle(launch_rev, stop_rev, || {
+                let dial = self.dial.lock().unwrap();
+                if let Some(server) = dial.as_ref() {
+                    server.mark_youtube_stopped_if_no_pending_launch();
+                }
+            })
+        } else {
+            self.runtime.ctx.youtube.with_playback_locked(|pb, cur_l, cur_s| {
+                if cur_l != launch_rev
+                    || cur_s != stop_rev
+                    || !matches!(pb.status, YouTubeStatus::Idle | YouTubeStatus::Browsing)
+                {
+                    return false;
+                }
+                let dial = self.dial.lock().unwrap();
+                if let Some(server) = dial.as_ref() {
+                    server.mark_youtube_stopped_if_no_pending_launch();
+                }
+                true
+            })
+        };
+        if stopped {
+            crate::ui::webview::request_close_youtube();
+        }
     }
 
     pub fn set_voice_in_conversation(&self, active: bool) {

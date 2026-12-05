@@ -142,6 +142,7 @@ struct AppState {
     lounge_screen_id: Option<String>,
     seq: u64,
     pending_stop_seq: Option<u64>,
+    pending_launch_seq: Option<u64>,
 }
 
 struct HttpApp {
@@ -251,7 +252,7 @@ impl DialServer {
     }
 
     /// Execute `f` while holding `self.state` iff `event` is current, and consume
-    /// `pending_stop_seq` atomically in the same critical section when `event` is `StopYouTube`.
+    /// `pending_stop_seq` or `pending_launch_seq` atomically in the same critical section.
     pub fn consume_if_event_current<R>(
         &self,
         event: &DialEvent,
@@ -262,10 +263,14 @@ impl DialServer {
             return None;
         }
         let out = f();
-        if let DialEvent::StopYouTube { seq } = event
-            && state.pending_stop_seq == Some(*seq)
-        {
-            state.pending_stop_seq = None;
+        match event {
+            DialEvent::StopYouTube { seq } if state.pending_stop_seq == Some(*seq) => {
+                state.pending_stop_seq = None;
+            }
+            DialEvent::LaunchYouTube { seq, .. } if state.pending_launch_seq == Some(*seq) => {
+                state.pending_launch_seq = None;
+            }
+            _ => {}
         }
         Some(out)
     }
@@ -307,8 +312,48 @@ impl DialServer {
             additional_data: BTreeMap::new(),
             lounge_screen_id: screen_id,
             seq,
-            pending_stop_seq: None,
+            ..AppState::default()
         };
+    }
+
+    /// Mark YouTube stopped in DIAL only when neither a DIAL stop nor a newer DIAL launch is pending.
+    pub fn mark_youtube_stopped_if_no_pending_launch(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending_stop_seq.is_some() || state.pending_launch_seq.is_some() {
+            return;
+        }
+        let seq = if state.launch.is_some() {
+            state.seq.wrapping_add(1)
+        } else {
+            state.seq
+        };
+        let screen_id = state.lounge_screen_id.clone();
+        *state = AppState {
+            launch: None,
+            additional_data: BTreeMap::new(),
+            lounge_screen_id: screen_id,
+            seq,
+            ..AppState::default()
+        };
+    }
+
+    /// Clear a pending DIAL launch iff `event` is a `LaunchYouTube` event that is still current.
+    pub fn cancel_launch_if_event_current(&self, event: &DialEvent) -> bool {
+        let DialEvent::LaunchYouTube { .. } = event else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap();
+        if !Self::event_matches_state(&state, event) {
+            return false;
+        }
+        let screen_id = state.lounge_screen_id.clone();
+        let next_seq = state.seq.wrapping_add(1);
+        *state = AppState {
+            lounge_screen_id: screen_id,
+            seq: next_seq,
+            ..AppState::default()
+        };
+        true
     }
 }
 
@@ -698,6 +743,7 @@ impl HttpApp {
                     state.launch = Some(url);
                     state.additional_data.clear();
                     state.pending_stop_seq = None;
+                    state.pending_launch_seq = Some(next_seq);
                 }
                 (status, vec![("Location", format!("{}{RUN}", self.base))], String::new())
             }

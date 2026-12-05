@@ -1378,6 +1378,31 @@ impl YouTubeService {
         f(true, &pb)
     }
 
+    /// Atomically verify active video session ownership, absence of an EOS countdown, and
+    /// active transport state before updating `pb.status` and invoking `on_owned` under `self.playback`.
+    pub fn update_transport_state_if_active(
+        &self,
+        expected_video_id: &str,
+        expected_revisions: Option<(u64, u64)>,
+        status: YouTubeStatus,
+        on_owned: impl FnOnce(),
+    ) -> bool {
+        let mut pb = self.playback.lock().unwrap();
+        let (exp_launch, exp_stop) = match expected_revisions {
+            Some((l, s)) => (Some(l), Some(s)),
+            None => (None, None),
+        };
+        if !self.eos_session_matches_locked(&pb, Some(expected_video_id), exp_launch, exp_stop)
+            || pb.eos_countdown_secs.is_some()
+            || !matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused)
+        {
+            return false;
+        }
+        self.apply_playback_progress_locked(&mut pb, None, None, Some(status), None);
+        on_owned();
+        true
+    }
+
     pub fn update_playback_progress_if_revisions(
         &self,
         expected_video_id: Option<&str>,

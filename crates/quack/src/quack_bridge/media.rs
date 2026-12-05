@@ -1333,14 +1333,16 @@ impl QuackUiDriver {
 
     pub(super) fn project_youtube(&mut self, screen: &impl Screen) {
         let youtube = &self.controller.runtime.ctx.youtube;
-        let revision = youtube.stop_revision();
-        let stopped_by_control = revision != self.last_youtube_stop_revision;
+        let (state, launch_rev, stop_rev) = youtube.playback_with_revisions();
+        let stopped_by_control = stop_rev != self.last_youtube_stop_revision;
         if stopped_by_control {
-            self.last_youtube_stop_revision = revision;
-            self.controller.stop_youtube_receiver();
+            self.last_youtube_stop_revision = stop_rev;
+            if matches!(state.status, YouTubeStatus::Idle | YouTubeStatus::Browsing) {
+                self.controller
+                    .stop_youtube_receiver_for_idle_revision(launch_rev, stop_rev);
+            }
         }
 
-        let (state, launch_rev, stop_rev) = youtube.playback_with_revisions();
         let just_launched = launch_rev != self.last_youtube_launch_revision;
         if just_launched {
             self.last_youtube_launch_revision = launch_rev;
@@ -1418,8 +1420,11 @@ impl QuackUiDriver {
             let state = youtube.playback_state();
             if state.status != YouTubeStatus::Idle && state.eos_countdown_secs.is_none() {
                 let _ = youtube.stop();
-                self.controller.stop_youtube_receiver();
-                self.last_youtube_stop_revision = youtube.stop_revision();
+                let (_stopped_state, after_launch_rev, after_stop_rev) =
+                    youtube.playback_with_revisions();
+                self.controller
+                    .stop_youtube_receiver_for_idle_revision(after_launch_rev, after_stop_rev);
+                self.last_youtube_stop_revision = after_stop_rev;
             }
         }
         self.last_youtube_webview_active = receiver_active;

@@ -4268,4 +4268,218 @@ mod wave2_bridge_tests {
         driver.release_qa_lease(&prepared.screen, None);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn project_youtube_after_dial_or_voice_stop_preserves_newer_dial_launch_and_callback_avoids_controller_drop() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        async fn send_dial_http(addr: std::net::SocketAddrV4, req: String) -> String {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8(buf).unwrap()
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "quack-dial-project-youtube-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packs/rain")).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 80, 255]))
+            .save(dir.join("packs/rain/visual.png"))
+            .unwrap();
+        audio::wav::write_mono(&dir.join("packs/rain/rain-take-1.wav"), 24_000, &vec![0; 4_800])
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.display().to_string();
+        cfg.audio.backend = "null".into();
+        let youtube = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(quack_agent::youtube::FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap(),
+        );
+        youtube.set_viewer_ready(true);
+        let mut runtime_cfg = QuackRuntimeConfig::new(dir.join("runtime"));
+        runtime_cfg.youtube_service = Some(Arc::clone(&youtube));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(runtime_cfg)).unwrap();
+
+        let yt_player = controller.ensure_youtube_player(None);
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+        driver.sync_now(&prepared.screen);
+
+        let (dial_srv, mut events) = controller.tokio_rt.block_on(async {
+            crate::dial::DialServer::start(
+                crate::dial::DialConfig {
+                    friendly_name: "Quack".into(),
+                    uuid: "22222222-2222-4222-8222-222222222222".into(),
+                    lan_ip: Ipv4Addr::LOCALHOST,
+                    port: 0,
+                },
+                tokio::sync::watch::channel(true).1,
+            )
+            .await
+            .unwrap()
+        });
+        let dial_addr = dial_srv.local_addr();
+        *controller.dial.lock().unwrap() = Some(dial_srv);
+
+        // 1A. DIAL DELETE -> atomic StopYouTube -> newer POST -> project_youtube must keep new POST alive.
+        let post1 = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        ));
+        assert!(post1.starts_with("HTTP/1.1 201"));
+        let _ev1 = events.try_recv().unwrap();
+        controller.tokio_rt.block_on(youtube.play(Some("qkDuckSng01"), None)).unwrap();
+        driver.sync_now(&prepared.screen);
+
+        let del1 = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("DELETE /apps/YouTube/run HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(del1.starts_with("HTTP/1.1 200"));
+        let stop_ev = events.try_recv().unwrap();
+        assert!(matches!(stop_ev, crate::dial::DialEvent::StopYouTube { .. }));
+        let dial_ref = Arc::clone(&controller.dial);
+        let handled = yt_player.stop_if_current(|commit_stop| {
+            let guard = dial_ref.lock().unwrap();
+            if let Some(srv) = guard.as_ref() {
+                let _ = srv.consume_if_event_current(&stop_ev, || {
+                    commit_stop();
+                    controller
+                        .handled_youtube_stop_revision
+                        .fetch_max(youtube.stop_revision(), Ordering::AcqRel);
+                });
+            }
+        });
+        assert!(handled);
+
+        // Newer POST lands after atomic StopYouTube but before next UI project_youtube() tick.
+        let post2 = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkLullaby02"
+            ),
+        ));
+        assert!(post2.starts_with("HTTP/1.1 201"));
+        let ev_v2 = events.try_recv().unwrap();
+
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .event_is_current(&ev_v2),
+            "UI project_youtube after handled DIAL StopYouTube must preserve newer POST"
+        );
+        let url_v2 = match ev_v2 {
+            crate::dial::DialEvent::LaunchYouTube { ref url, .. } => url.clone(),
+            crate::dial::DialEvent::StopYouTube { .. } => panic!("expected LaunchYouTube"),
+        };
+        let params_v2 = crate::dial::parse_launch_params(&url_v2);
+        let revs_v2 = (youtube.launch_revision(), youtube.stop_revision());
+        crate::youtube_lounge::YouTubeLounge::dispatch_dial_launch(
+            ev_v2.clone(),
+            params_v2,
+            revs_v2,
+            controller.tokio_rt.handle(),
+            &youtube,
+            &yt_player,
+            &controller.dial,
+            controller.stop_competing_media_callback(),
+            Arc::new(|| {}),
+        );
+        for _ in 0..50 {
+            if youtube.playback_state().video_id.as_deref() == Some("qkLullaby02") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(youtube.playback_state().video_id.as_deref(), Some("qkLullaby02"));
+
+        // 1B. Non-DIAL voice stop followed by newer POST before project_youtube() must also keep new POST alive.
+        let _ = youtube.control("stop", None).unwrap();
+        let post3 = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!(
+                "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
+            ),
+        ));
+        assert!(post3.starts_with("HTTP/1.1 200"));
+        let ev_v3 = events.try_recv().unwrap();
+        driver.project_youtube(&prepared.screen);
+        assert!(
+            controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .event_is_current(&ev_v3),
+            "UI project_youtube after non-DIAL stop must preserve newer pending POST"
+        );
+
+        // Once the pending POST consumes/commits and a later non-DIAL stop occurs with no pending POST,
+        // project_youtube clears DIAL state cleanly back to <state>stopped</state>.
+        assert!(
+            controller
+                .dial
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .consume_if_event_current(&ev_v3, || ())
+                .is_some()
+        );
+        controller.tokio_rt.block_on(youtube.play(Some("qkDuckSng01"), None)).unwrap();
+        driver.project_youtube(&prepared.screen);
+        let _ = youtube.control("stop", None).unwrap();
+        driver.project_youtube(&prepared.screen);
+        let get_stopped = controller.tokio_rt.block_on(send_dial_http(
+            dial_addr,
+            format!("GET /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert!(
+            get_stopped.contains("<state>stopped</state>"),
+            "non-DIAL stop with no pending POST must reconcile DIAL to stopped: {get_stopped}"
+        );
+
+        // 2. Shutdown lock-order safety: stop_competing_media_callback holds Weak/leaf handles only,
+        // runs cleanly under YouTubeService::playback while alive, and becomes a no-op once controller drops.
+        let stop_cb = controller.stop_competing_media_callback();
+        let weak_ctrl = Arc::downgrade(&controller);
+        assert!(controller.invoke_sync(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "rain" })).ok);
+        youtube.with_playback_locked(|_, _, _| {
+            stop_cb();
+        });
+        assert!(controller.runtime.ctx.sounds.active().is_none());
+
+        drop(driver);
+        drop(yt_player);
+        drop(controller);
+        assert!(
+            weak_ctrl.upgrade().is_none(),
+            "stop_competing_media_callback must not retain strong references to controller"
+        );
+        youtube.with_playback_locked(|_, _, _| {
+            stop_cb();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

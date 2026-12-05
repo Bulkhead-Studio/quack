@@ -330,11 +330,22 @@ impl YouTubeLounge {
                     .as_ref()
                     .is_some_and(|srv| srv.event_is_current(&dial_event))
             };
+            let clear_pending_launch = || {
+                if let Some(srv) = dial.lock().unwrap().as_ref() {
+                    let _ = srv.consume_if_event_current(&dial_event, || ());
+                }
+            };
+            let cancel_stale_or_failed_launch = || {
+                if let Some(srv) = dial.lock().unwrap().as_ref() {
+                    let _ = srv.cancel_launch_if_event_current(&dial_event);
+                }
+            };
             if let Some(ref vid) = params.video_id {
                 if !is_dial_current()
                     || youtube.launch_revision() != expected_revs.0
                     || youtube.stop_revision() != expected_revs.1
                 {
+                    cancel_stale_or_failed_launch();
                     return;
                 }
                 let (_pb, launch_rev, stop_rev) = match youtube
@@ -346,7 +357,7 @@ impl YouTubeLounge {
                         |commit| {
                             let guard = dial.lock().unwrap();
                             if let Some(srv) = guard.as_ref() {
-                                let _ = srv.run_if_event_current(&dial_event, || {
+                                let _ = srv.consume_if_event_current(&dial_event, || {
                                     commit();
                                     stop_competing();
                                 });
@@ -356,9 +367,13 @@ impl YouTubeLounge {
                     .await
                 {
                     Ok(Some(res)) => res,
-                    Ok(None) => return,
+                    Ok(None) => {
+                        cancel_stale_or_failed_launch();
+                        return;
+                    }
                     Err(err) => {
                         log::warn!(event = "dial_cast_play_failed", video_id = vid.as_str(); "{err}");
+                        cancel_stale_or_failed_launch();
                         return;
                     }
                 };
@@ -386,6 +401,9 @@ impl YouTubeLounge {
                         "DIAL pairingCode resolved via YouTube Lounge"
                     );
                 }
+                clear_pending_launch();
+            } else {
+                clear_pending_launch();
             }
         });
     }
