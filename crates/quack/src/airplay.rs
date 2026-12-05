@@ -479,9 +479,13 @@ struct Inner {
     #[cfg(test)]
     dacp_worker_done_count: AtomicU64,
     #[cfg(test)]
+    dacp_worker_err_count: AtomicU64,
+    #[cfg(test)]
     dacp_worker_done_tx: Mutex<Option<std::sync::mpsc::Sender<u64>>>,
     #[cfg(test)]
     after_pcm_read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pcm_chunk_done_tx: Mutex<Option<std::sync::mpsc::Sender<u64>>>,
 }
 
 /// Handle kept by the core: duck, Stop, shutdown. Cheap to clone.
@@ -553,9 +557,13 @@ impl Music {
             #[cfg(test)]
             dacp_worker_done_count: AtomicU64::new(0),
             #[cfg(test)]
+            dacp_worker_err_count: AtomicU64::new(0),
+            #[cfg(test)]
             dacp_worker_done_tx: Mutex::new(None),
             #[cfg(test)]
             after_pcm_read_hook: Mutex::new(None),
+            #[cfg(test)]
+            pcm_chunk_done_tx: Mutex::new(None),
         }));
         {
             let m = m.clone();
@@ -639,9 +647,13 @@ impl Music {
             #[cfg(test)]
             dacp_worker_done_count: AtomicU64::new(0),
             #[cfg(test)]
+            dacp_worker_err_count: AtomicU64::new(0),
+            #[cfg(test)]
             dacp_worker_done_tx: Mutex::new(None),
             #[cfg(test)]
             after_pcm_read_hook: Mutex::new(None),
+            #[cfg(test)]
+            pcm_chunk_done_tx: Mutex::new(None),
         }));
         Ok((m, transport_key))
     }
@@ -753,6 +765,13 @@ impl Music {
     pub(crate) fn subscribe_dacp_worker_done_for_test(&self) -> std::sync::mpsc::Receiver<u64> {
         let (tx, rx) = std::sync::mpsc::channel();
         *lock(&self.0.dacp_worker_done_tx) = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_pcm_chunk_done_for_test(&self) -> std::sync::mpsc::Receiver<u64> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&self.0.pcm_chunk_done_tx) = Some(tx);
         rx
     }
 
@@ -919,6 +938,8 @@ impl Music {
                     Err(e) => log::warn!(event = "airplay_remote", cmd = cmd.command(); "AirPlay: {} refused: {e}", cmd.command()),
                 }
                 if res.is_err() {
+                    #[cfg(test)]
+                    m.0.dacp_worker_err_count.fetch_add(1, Ordering::AcqRel);
                     let mut still_current = false;
                     {
                         let mut st = lock(&m.0.state);
@@ -1735,6 +1756,18 @@ impl Music {
             if n == 0 {
                 return;
             }
+            #[cfg(test)]
+            struct ChunkDone<'a>(&'a Inner, u64);
+            #[cfg(test)]
+            impl Drop for ChunkDone<'_> {
+                fn drop(&mut self) {
+                    if let Some(tx) = lock(&self.0.pcm_chunk_done_tx).as_ref() {
+                        let _ = tx.send(self.1);
+                    }
+                }
+            }
+            #[cfg(test)]
+            let _chunk_done = ChunkDone(&self.0, seq_before_read);
             #[cfg(test)]
             {
                 let hook = lock(&self.0.after_pcm_read_hook).take();
@@ -4263,9 +4296,16 @@ mod tests {
                 let _ = s1.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
             }
             if let Ok((mut s2, _)) = listener.accept() {
-                let _ = s2.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = s2.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut buf = [0u8; 512];
-                let _ = s2.read(&mut buf);
+                let n = s2
+                    .read(&mut buf)
+                    .expect("s2 must receive second DACP pause request");
+                let req_text = std::str::from_utf8(&buf[..n]).expect("valid UTF-8 DACP request");
+                assert!(
+                    n > 0 && req_text.contains("/ctrl-int/1/pause"),
+                    "s2 must receive real pause request before advancing epoch, got: {req_text:?}"
+                );
                 let _ = req2_received_tx.send(());
                 let _ = send_err_rx.recv();
                 // Return invalid HTTP response AFTER epoch advances so `send_remote_for_gen`
@@ -4324,6 +4364,11 @@ mod tests {
 
         send_err_tx.send(()).unwrap();
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(surviving_gen));
+        assert_eq!(
+            music.0.dacp_worker_err_count.load(Ordering::Acquire),
+            1,
+            "worker must genuinely take res.is_err() rollback branch"
+        );
         assert!(
             !lock(&music.0.state).now.playing,
             "stale DACP error after epoch advance must not roll back UI state"
@@ -4388,6 +4433,7 @@ mod tests {
         let mut wr_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
 
         assert_eq!(music.0.pcm_pipe_fd.load(Ordering::Acquire), -1);
+        let chunk_done_rx = music.subscribe_pcm_chunk_done_for_test();
         let pcm_thread = music
             .start_pcm_reader(rd_fd)
             .expect("start_pcm_reader must register O_NONBLOCK fd cleanly");
@@ -4406,12 +4452,8 @@ mod tests {
 
         music.qa_push_line(&format!("@hc session {transport_key} 1"), &transport_key);
         music.qa_push_line("@hc client Phone 1", &transport_key);
-        let (c1_tx, c1_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        music.set_after_pcm_read_hook(move || {
-            let _ = c1_tx.send(());
-        });
         wr_file.write_all(&[1u8; 64]).unwrap();
-        c1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        chunk_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         wait_playing();
 
         let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -4433,19 +4475,65 @@ mod tests {
         assert!(!lock(&music.0.state).drop_fence_active);
 
         rel_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        chunk_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("paused stale chunk must complete drop check before checking silence");
         assert!(!music.playing());
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, MusicEvent::Now(n) if n.playing)),
+            "stale pre-End bytes must never reopen Phone 2 playback"
+        );
 
-        let (c2_tx, c2_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        music.set_after_pcm_read_hook(move || {
-            let _ = c2_tx.send(());
-        });
         wr_file.write_all(&[10u8; 64]).unwrap();
-        c2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        chunk_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         wait_playing();
 
         drop(wr_file);
         pcm_thread.join().unwrap();
         assert_eq!(music.0.pcm_pipe_fd.load(Ordering::Acquire), -1);
+    }
+
+    #[test]
+    fn hls_replacement_acceptance_epoch_blocks_stale_remote_failed_and_fences_pcm() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_c = Arc::clone(&events);
+        let player = Player::headless(48_000);
+        let (music, transport_key) =
+            Music::new_headless_qa("Quack", dir.path(), player, move |ev| {
+                events_c.lock().unwrap().push(ev);
+            })
+            .unwrap();
+
+        // Active Phone 1 audio session on epoch 1.
+        music.qa_push_line(&format!("@hc session {transport_key} 1"), &transport_key);
+        music.qa_push_line("@hc client Phone 1", &transport_key);
+        music.qa_push_line("@hc dacp 1111 ar1", &transport_key);
+        let gen1 = music.session_gen();
+        assert_eq!(lock(&music.0.state).latest_uxplay_epoch, 1);
+
+        // Replacement `/play` acceptance emits epoch 2 and `@hc stop` BEFORE renderer teardown
+        // completes and before `main()` announces epoch 3 + `@hc mirror start`.
+        music.qa_push_line(&format!("@hc session {transport_key} 2"), &transport_key);
+        music.qa_push_line("@hc stop", &transport_key);
+        assert_eq!(
+            music.apply_remote_failed_mute(Remote::Pause, gen1, 1),
+            None,
+            "acceptance epoch on replacement /play must block stale RemoteFailed mute immediately"
+        );
+        assert!(!music.muted());
+        assert!(lock(&music.0.state).pcm_stopped);
+
+        // Later `main()` announces replacement mirror after old renderer destruction.
+        music.qa_push_line(&format!("@hc session {transport_key} 3"), &transport_key);
+        music.qa_push_line("@hc flush", &transport_key);
+        music.qa_push_line("@hc mirror start", &transport_key);
+        assert!(music.is_mirroring());
+        assert!(!lock(&music.0.state).pcm_stopped);
+        assert_eq!(lock(&music.0.state).mirror_uxplay_epoch, 3);
     }
 }
