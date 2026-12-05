@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import platform
 import shlex
@@ -1329,10 +1330,33 @@ def run_media_gate(require_runnable: bool = False) -> GateResult:
     )
 
 
+REQUIRED_C1_GATE_IDS: tuple[str, ...] = (
+    "c1-language-match",
+    "c1-out-of-household-lang",
+    "c1-naturalness-mos",
+    "c1-timbre-fit",
+    "c1-groundedness-hallucinations",
+    "c1-tool-accuracy",
+    "c1-premature-turn-complete",
+    "c1-audio-clipping",
+    "c1-audio-truncation",
+    "c1-ttfa-avg",
+)
+
+
 def _strict_nonneg_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"expected non-negative int for '{field}'")
     return value
+
+
+def _strict_nonneg_finite_num(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"expected finite non-negative number for '{field}'")
+    num = float(value)
+    if not math.isfinite(num) or num < 0:
+        raise ValueError(f"expected finite non-negative number for '{field}'")
+    return num
 
 
 def _count_nested_skipped(subchecks: Any) -> int:
@@ -1358,14 +1382,32 @@ def _validate_c1_gates(
         raise ValueError("expected non-empty 'gates' list in scorecard")
 
     t_pass = t_skip = t_fail = all_skip = all_fail = 0
+    seen_top_ids: set[str] = set()
     stack: list[tuple[Any, bool]] = [(node, True) for node in reversed(raw_gates)]
     while stack:
         node, top_level = stack.pop()
         if not isinstance(node, dict):
             raise ValueError("expected JSON object entry in 'gates'/'subchecks'")
+        gid = node.get("id")
+        if not isinstance(gid, str) or not gid.strip():
+            raise ValueError("gate/subcheck entry missing non-empty string 'id'")
         status = node.get("status")
         if status not in ("pass", "skip", "fail"):
             raise ValueError(f"invalid gate status {status!r}")
+        if top_level:
+            if gid in seen_top_ids:
+                raise ValueError(f"duplicate top-level gate id {gid!r}")
+            seen_top_ids.add(gid)
+            if "duration_ms" not in node:
+                raise ValueError(f"gate {gid!r} missing 'duration_ms'")
+            _strict_nonneg_finite_num(node["duration_ms"], f"gates[{gid!r}].duration_ms")
+            if not isinstance(node.get("details"), str):
+                raise ValueError(f"gate {gid!r} missing string 'details'")
+        else:
+            if "duration_ms" in node:
+                _strict_nonneg_finite_num(node["duration_ms"], f"subcheck[{gid!r}].duration_ms")
+            if "details" in node and not isinstance(node["details"], str):
+                raise ValueError(f"subcheck {gid!r} has non-string 'details'")
         if status == "pass" and top_level:
             t_pass += 1
         elif status == "skip":
@@ -1382,6 +1424,9 @@ def _validate_c1_gates(
                 raise ValueError("expected 'subchecks' list in gate")
             for child in reversed(sub):
                 stack.append((child, False))
+    missing = [req_id for req_id in REQUIRED_C1_GATE_IDS if req_id not in seen_top_ids]
+    if missing:
+        raise ValueError(f"scorecard missing required C1 gates: {', '.join(missing)}")
     return raw_gates, t_pass, t_skip, t_fail, all_skip, all_fail
 
 
@@ -1398,13 +1443,23 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return val
+
+
 def _extract_validated_c1_scorecard(
     payload_text: str,
+    *,
+    require_summary_counts: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
     scorecard = json.loads(
         payload_text,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
     )
     if not isinstance(scorecard, dict):
         raise ValueError("expected JSON object scorecard")
@@ -1413,6 +1468,10 @@ def _extract_validated_c1_scorecard(
     subchecks, top_passed, top_skipped, top_failed, all_skipped, all_failed = _validate_c1_gates(
         scorecard.get("gates")
     )
+    if require_summary_counts:
+        for key in ("passed", "skipped", "failed"):
+            if key not in scorecard:
+                raise ValueError(f"missing '{key}' summary count in scorecard")
     c1_passed = (
         _strict_nonneg_int(scorecard["passed"], "passed")
         if "passed" in scorecard
@@ -1655,14 +1714,19 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
                 c1_failed,
                 c1_all_skipped,
                 c1_all_failed,
-            ) = _extract_validated_c1_scorecard(c1_res.stdout)
+            ) = _extract_validated_c1_scorecard(
+                c1_res.stdout,
+                require_summary_counts=True,
+            )
             if (c1_passed, c1_skipped, c1_failed, c1_all_skipped, c1_all_failed) != (
                 rep_passed,
                 rep_skipped,
                 rep_failed,
                 rep_all_skipped,
                 rep_all_failed,
-            ):
+            ) or [(g["id"], g["status"]) for g in c1_subchecks] != [
+                (g["id"], g["status"]) for g in rep_subchecks
+            ]:
                 raise ValueError("stdout scorecard does not match c1-scores.json")
         else:
             c1_subchecks = rep_subchecks
@@ -1692,12 +1756,14 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             subchecks=c1_subchecks,
         )
     except (OSError, json.JSONDecodeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
-        err_detail = _redact_secret(_tail_line(c1_res.stderr or c1_res.stdout, str(exc)), api_key)
+        err_msg = _redact_secret(str(exc), api_key)
+        tail = _redact_secret(_tail_line(c1_res.stderr, ""), api_key)
+        err_detail = f"{err_msg} ({tail})" if tail else err_msg
         c1_gate = GateResult(
             id="voice-live-c1-score",
             status="fail",
             duration_ms=c1_ms,
-            details=f"invalid JSON from quack-voice-bakeoff.py --score-dir (rc={c1_res.returncode}): {err_detail}",
+            details=f"invalid C1 scorecard from quack-voice-bakeoff.py --score-dir (rc={c1_res.returncode}): {err_detail}",
             repro_cmd=score_repro,
             artifacts=c1_artifacts,
             subchecks=[],
@@ -1841,7 +1907,7 @@ def main() -> int:
             "total_ms": total_ms,
             "gates": [g.to_dict() for g in gates],
         }
-        print(json.dumps(scorecard, indent=2))
+        print(json.dumps(scorecard, indent=2, allow_nan=False))
     else:
         print(f"\nQuack Unified Evaluation (scope={args.scope})")
         print("=" * 96)
