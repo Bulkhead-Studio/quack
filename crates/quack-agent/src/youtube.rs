@@ -1137,7 +1137,11 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone)]
 pub enum EosAutoplayAdvance {
-    Advanced(YouTubePlaybackState),
+    Advanced {
+        playback: YouTubePlaybackState,
+        launch_revision: u64,
+        stop_revision: u64,
+    },
     FinishWithoutAutoplay,
     Superseded,
 }
@@ -1344,6 +1348,40 @@ impl YouTubeService {
         {
             return;
         }
+        self.apply_playback_progress_locked(&mut pb, position_secs, duration_secs, status, title);
+    }
+
+    pub fn update_playback_progress_if_revisions(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        position_secs: Option<u64>,
+        duration_secs: Option<u64>,
+        status: Option<YouTubeStatus>,
+        title: Option<&str>,
+    ) -> bool {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            Some(expected_launch_revision),
+            Some(expected_stop_revision),
+        ) {
+            return false;
+        }
+        self.apply_playback_progress_locked(&mut pb, position_secs, duration_secs, status, title);
+        true
+    }
+
+    fn apply_playback_progress_locked(
+        &self,
+        pb: &mut YouTubePlaybackState,
+        position_secs: Option<u64>,
+        duration_secs: Option<u64>,
+        status: Option<YouTubeStatus>,
+        title: Option<&str>,
+    ) {
         if let Some(d) = duration_secs.filter(|d| *d > 0) {
             pb.duration_secs = d;
         }
@@ -1363,7 +1401,7 @@ impl YouTubeService {
             pb.title = Some(sanitize_text(t, 160));
         }
         if let Some(st) = status {
-            self.apply_eos_finished_status_locked(&mut pb, st);
+            self.apply_eos_finished_status_locked(pb, st);
         }
     }
 
@@ -1994,7 +2032,60 @@ impl YouTubeService {
             self.finish_eos_without_autoplay_locked(&mut pb);
             return EosAutoplayAdvance::FinishWithoutAutoplay;
         };
-        EosAutoplayAdvance::Advanced(self.commit_video_playback_locked(&mut pb, next_video, 0, true))
+        let playback = self.commit_video_playback_locked(&mut pb, next_video, 0, true);
+        let launch_revision = self.launch_revision.load(Ordering::Acquire);
+        let stop_revision = self.stop_revision.load(Ordering::Acquire);
+        EosAutoplayAdvance::Advanced {
+            playback,
+            launch_revision,
+            stop_revision,
+        }
+    }
+
+    pub fn matches_playback_revisions(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+    ) -> bool {
+        let pb = self.playback.lock().unwrap();
+        self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            Some(expected_launch_revision),
+            Some(expected_stop_revision),
+        )
+    }
+
+    pub fn clear_eos_countdown_if_revisions(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+    ) -> bool {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            Some(expected_launch_revision),
+            Some(expected_stop_revision),
+        ) {
+            return false;
+        }
+        pb.eos_countdown_secs = None;
+        true
+    }
+
+    pub fn clear_eos_countdown_for_video_and_revisions(&self, video_id: &str) -> Option<(u64, u64)> {
+        let mut pb = self.playback.lock().unwrap();
+        if pb.video_id.as_deref() != Some(video_id) {
+            return None;
+        }
+        pb.eos_countdown_secs = None;
+        Some((
+            self.launch_revision.load(Ordering::Acquire),
+            self.stop_revision.load(Ordering::Acquire),
+        ))
     }
 
     /// Deterministically seed browse results and optional active playback state for headless QA
@@ -2031,8 +2122,7 @@ impl YouTubeService {
         }
     }
 
-    pub fn set_up_next(&self, videos: Vec<YouTubeVideo>) {
-        let mut pb = self.playback.lock().unwrap();
+    fn set_up_next_locked(pb: &mut YouTubePlaybackState, videos: Vec<YouTubeVideo>) {
         let current = pb.video_id.clone().unwrap_or_default();
         let mut seen = HashSet::new();
         if !current.is_empty() {
@@ -2042,6 +2132,31 @@ impl YouTubeService {
             .into_iter()
             .filter(|v| seen.insert(v.video_id.clone()))
             .collect();
+    }
+
+    pub fn set_up_next(&self, videos: Vec<YouTubeVideo>) {
+        let mut pb = self.playback.lock().unwrap();
+        Self::set_up_next_locked(&mut pb, videos);
+    }
+
+    pub fn set_up_next_if_revisions(
+        &self,
+        expected_video_id: Option<&str>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        videos: Vec<YouTubeVideo>,
+    ) -> bool {
+        let mut pb = self.playback.lock().unwrap();
+        if !self.eos_session_matches_locked(
+            &pb,
+            expected_video_id,
+            Some(expected_launch_revision),
+            Some(expected_stop_revision),
+        ) {
+            return false;
+        }
+        Self::set_up_next_locked(&mut pb, videos);
+        true
     }
 
     pub fn peek_next_video(&self) -> Option<YouTubeVideo> {

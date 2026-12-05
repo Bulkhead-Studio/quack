@@ -3989,19 +3989,31 @@ impl MusicService {
                 }
             }
             let hook_guard = self.local_hook_mu.lock().unwrap();
-            let local_ok = self.local_playback_epoch.load(Ordering::Acquire)
-                == observed_local_epoch
-                && self.local_transport_seq.load(Ordering::Acquire) == my_transport_seq;
+            let same_local_epoch =
+                self.local_playback_epoch.load(Ordering::Acquire) == observed_local_epoch;
+            let seq_ok = self.local_transport_seq.load(Ordering::Acquire) == my_transport_seq;
+            let desired_now = self.local_desired_state.load(Ordering::Acquire);
             let session_ok =
                 self.playback_session_epoch.load(Ordering::Acquire) == observed_session_epoch;
             let decoder_ready =
                 self.local_decoder_installed_epoch.load(Ordering::Acquire) == observed_local_epoch;
             let allow_hook = match hook_action {
                 MusicTransportAction::Stop => {
-                    local_ok && (decoder_ready || self.local_decoder_active.load(Ordering::Acquire))
+                    same_local_epoch
+                        && seq_ok
+                        && desired_now == LOCAL_DESIRED_STOPPED
+                        && (decoder_ready || self.local_decoder_active.load(Ordering::Acquire))
                 }
-                MusicTransportAction::Pause => local_ok && decoder_ready,
-                _ => local_ok && session_ok && decoder_ready,
+                MusicTransportAction::Pause => {
+                    same_local_epoch && decoder_ready && desired_now == LOCAL_DESIRED_PAUSED
+                }
+                MusicTransportAction::Play => {
+                    same_local_epoch
+                        && session_ok
+                        && decoder_ready
+                        && desired_now == LOCAL_DESIRED_PLAYING
+                }
+                _ => same_local_epoch && seq_ok && session_ok && decoder_ready,
             };
             if allow_hook {
                 if hook_action == MusicTransportAction::Stop {
@@ -4043,8 +4055,11 @@ impl MusicService {
         if let Some((state, _)) = updated_local {
             return Ok(state);
         }
+        if !local_active {
+            return Ok(self.now_playing());
+        }
         let mut state = self.now_playing.lock().unwrap();
-        if (!local_active && (state.playing || state.paused))
+        if !(state.playing || state.paused)
             || self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
             || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch
             || self.local_transport_seq.load(Ordering::Acquire) != expected_transport_seq
@@ -4053,14 +4068,6 @@ impl MusicService {
             return Ok(self.now_playing());
         }
         self.apply_transport(&mut state, action);
-        let desired = if state.playing {
-            LOCAL_DESIRED_PLAYING
-        } else if state.paused {
-            LOCAL_DESIRED_PAUSED
-        } else {
-            LOCAL_DESIRED_STOPPED
-        };
-        self.local_desired_state.store(desired, Ordering::Release);
         self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
         self.state_revision.fetch_add(1, Ordering::AcqRel);
         Ok(state.clone())
@@ -6744,7 +6751,8 @@ mod tests {
         assert_eq!(svc.now_playing().title, "Title B");
         assert!(svc.now_playing().playing);
 
-        // Part B: C pauses between state commit and decoder install; new decoder installs paused.
+        // Part B: C pauses between state commit and decoder install; old decoder stays untouched
+        // until install, and new decoder installs paused.
         let (c_reached_tx, c_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (c_release_tx, c_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
         *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
@@ -6758,6 +6766,10 @@ mod tests {
 
         let np_c_paused = svc.control(MusicTransportAction::Pause, None).await.unwrap();
         assert!(np_c_paused.paused);
+        let (_, url_during_c, paused_during_c, play_calls_during_c, _) = decoder.snapshot();
+        assert_eq!(url_during_c.as_deref(), Some("http://192.0.2.20/track-B.ogg"));
+        assert!(!paused_during_c, "pre-install Pause for C must NOT pause old Track B decoder");
+        assert_eq!(play_calls_during_c, 2);
 
         c_release_tx.send(()).unwrap();
         let _ = play_c.await.unwrap().unwrap();
@@ -6767,5 +6779,137 @@ mod tests {
         assert_eq!(play_calls_c, 3);
         assert!(svc.now_playing().paused && !svc.now_playing().playing);
         assert_eq!(svc.now_playing().title, "Title C");
+
+        // Part C: D stops between state commit and decoder install; old decoder stops immediately
+        // and Track D never installs a replacement decoder.
+        let (d_reached_tx, d_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (d_release_tx, d_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
+            d_reached_tx.send(()).unwrap();
+            d_release_rx.recv().unwrap();
+        }));
+
+        let svc_d = Arc::clone(&svc);
+        let play_d = tokio::spawn(async move { svc_d.play("D", Some("mock_fast"), None).await });
+        d_reached_rx.recv().unwrap();
+
+        let np_d_stopped = svc.control(MusicTransportAction::Stop, None).await.unwrap();
+        assert!(!np_d_stopped.playing && !np_d_stopped.paused);
+        let (active_during_d, _, _, play_calls_during_d, stop_calls_during_d) = decoder.snapshot();
+        assert!(!active_during_d, "pre-install Stop must immediately stop old Track C decoder");
+        assert_eq!(play_calls_during_d, 3);
+        assert_eq!(stop_calls_during_d, 1);
+
+        d_release_tx.send(()).unwrap();
+        let (_td, disp_d, _) = play_d.await.unwrap().unwrap();
+        assert!(!disp_d.started, "pre-install stopped play D must report started=false");
+        let (active_after_d, _, _, play_calls_after_d, stop_calls_after_d) = decoder.snapshot();
+        assert!(!active_after_d);
+        assert_eq!(play_calls_after_d, 3, "stopped play D must never install its decoder");
+        assert_eq!(stop_calls_after_d, 1, "Stop hook must not double-fire after pre-install Stop");
+        assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_followed_by_concurrent_seek_still_pauses_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let decoder = FakeNativeDecoder::new();
+        svc.attach_local_play_hook(decoder.play_hook());
+        svc.attach_local_control_hook(decoder.control_hook());
+
+        let (_, d_a, np_a) = svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(d_a.started && np_a.playing);
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.control_before_hook.lock().unwrap() = Some(Box::new(move || {
+            reached_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+
+        let svc_pause = Arc::clone(&svc);
+        let pause_task = tokio::spawn(async move {
+            svc_pause.control(MusicTransportAction::Pause, None).await
+        });
+        reached_rx.recv().unwrap();
+
+        let np_seek = svc
+            .control(MusicTransportAction::Seek { position_ms: 42_000 }, None)
+            .await
+            .unwrap();
+        assert!(np_seek.paused && np_seek.position_ms == 42_000);
+
+        release_tx.send(()).unwrap();
+        let _ = pause_task.await.unwrap().unwrap();
+
+        let (active, _, decoder_paused, _, _) = decoder.snapshot();
+        assert!(active);
+        assert!(
+            decoder_paused,
+            "pending Pause after concurrent Seek must still pause the native decoder"
+        );
+        let cur = svc.now_playing();
+        assert!(cur.paused && !cur.playing);
+        assert_eq!(cur.position_ms, 42_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_explicit_provider_play_does_not_hide_paused_external_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let ctrl_entered = Arc::new(tokio::sync::Notify::new());
+        let ctrl_release = Arc::new(tokio::sync::Notify::new());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+                control_gate: Some((Arc::clone(&ctrl_entered), Arc::clone(&ctrl_release))),
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+
+        let svc_ctrl = Arc::clone(&svc);
+        let ctrl_task = tokio::spawn(async move {
+            svc_ctrl
+                .control(MusicTransportAction::Play, Some("mock_music"))
+                .await
+        });
+        ctrl_entered.notified().await;
+
+        svc.set_external_session(Some(ExternalPlaybackSummary {
+            provider_id: "apple_music".into(),
+            provider_kind: MusicProviderKind::AppleMusic,
+            source_label: "AirPlay · iPhone".into(),
+            title: "Paused AirPlay".into(),
+            artist: "Artist".into(),
+            album: None,
+            playing: false,
+            paused: true,
+            position_ms: 5_000,
+            duration_ms: Some(180_000),
+        }));
+
+        ctrl_release.notify_one();
+        let _ = ctrl_task.await.unwrap().unwrap();
+
+        let cur = svc.now_playing();
+        assert_eq!(
+            cur.title, "Paused AirPlay",
+            "idle explicit Play must not create phantom local state hiding paused AirPlay session"
+        );
+        assert!(cur.paused && !cur.playing);
     }
 }
