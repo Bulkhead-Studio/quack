@@ -281,6 +281,18 @@ impl RuntimeContext {
             .map(|opt| opt.expect("unconditional commit_sound_over_youtube returns Some"))
     }
 
+    /// Atomically fence presentations, stop active Sound Pack playback, and tear down any
+    /// Sound Pack-owned ambient bed under `sound_surface_lock` (used by the offline Stop word).
+    pub fn stop_sound_for_offline_stop_word(&self) {
+        let _surface_guard = self.sound_surface_lock.lock().unwrap();
+        let _ = self.sessions.begin_presentation();
+        let active_pid = self.sounds.active().map(|p| p.presentation_id);
+        let _ = self.sounds.stop();
+        if let Some(pid) = active_pid {
+            let _ = self.ambient.stop_if_owner(pid);
+        }
+    }
+
     /// Like `commit_sound_over_youtube`, but only commits side effects (stopping YouTube,
     /// ambient, music, and setting `active_app = "sounds"`) when `publish()` returns `Ok(Some(_))`.
     fn commit_sound_over_youtube_opt<T, E>(
@@ -3890,27 +3902,45 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         .sounds
                                         .get_pack(&manifest.id)
                                         .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
-                                    if let Some(entry) = entry
-                                        && let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
-                                            c.sounds.play_pack_entry_with_options(
+                                    if let Some(entry) = entry {
+                                        let check_rehydrate_owner = || {
+                                            c.sessions.current_presentation_id() == presentation_id
+                                                && !c.media_stop_requested.load(Ordering::Acquire)
+                                        };
+                                        match c.commit_sound_over_youtube_opt(true, || {
+                                            c.sounds.play_pack_entry_with_image_if(
                                                 presentation_id,
                                                 entry,
                                                 &lang,
                                                 &parent_surface,
                                                 strict_disk,
+                                                None,
+                                                check_rehydrate_owner,
                                             )
-                                        })
-                                    {
-                                        attach_ambient_bed(&c, &mut pres);
-                                        return Ok(json!({
-                                            "status": "playing",
-                                            "cache_hit": false,
-                                            "rehydrated": true,
-                                            "regenerated": false,
-                                            "reply_lang": lang,
-                                            "ambient_bed": pres.ambient_bed,
-                                            "presentation": pres,
-                                        }));
+                                        }) {
+                                            Ok(Some(mut pres)) => {
+                                                attach_ambient_bed(&c, &mut pres);
+                                                return Ok(json!({
+                                                    "status": "playing",
+                                                    "cache_hit": false,
+                                                    "rehydrated": true,
+                                                    "regenerated": false,
+                                                    "reply_lang": lang,
+                                                    "ambient_bed": pres.ambient_bed,
+                                                    "presentation": pres,
+                                                }));
+                                            }
+                                            Ok(None) => {
+                                                return Ok(json!({
+                                                    "status": "superseded",
+                                                    "cache_hit": false,
+                                                    "rehydrated": true,
+                                                    "regenerated": false,
+                                                    "reply_lang": lang,
+                                                }));
+                                            }
+                                            Err(_) => {}
+                                        }
                                     }
                                     return Ok(json!({
                                         "status": "cache_miss",

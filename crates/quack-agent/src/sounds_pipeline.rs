@@ -2012,9 +2012,10 @@ impl SoundsPipeline {
         let mut titles: BTreeMap<String, String> = BTreeMap::new();
         let mut aliases_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-        // When adding a new take to an existing pack on disk, carry over existing files & manifest lists.
+        // When adding a new take to an existing pack on disk, carry over existing files (including
+        // `photos/remix_*.jpg`) & manifest lists; fail closed if any copy/symlink check fails.
         if metadata.add_take && existing_dest.is_dir() {
-            let _ = copy_dir_files(&existing_dest, stage_path);
+            copy_dir_files(&existing_dest, stage_path)?;
             if let Ok(prev_toml_raw) = std::fs::read_to_string(existing_dest.join("pack.toml"))
                 && let Ok(prev) = toml::from_str::<SoundPackTomlManifest>(&prev_toml_raw)
             {

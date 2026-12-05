@@ -1064,6 +1064,9 @@ static void on_title(WebKitWebView *web_view, GParamSpec *pspec, gpointer data)
     (void)web_view;
     (void)pspec;
     (void)data;
+    // Canvas mode does not use browser tab titles; avoid re-emitting Ready on title updates.
+    if (app.canvas_mode)
+        return;
     send_state();
 }
 

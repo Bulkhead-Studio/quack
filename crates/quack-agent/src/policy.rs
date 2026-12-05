@@ -935,9 +935,8 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
         || low.starts_with("file://")
         || low.starts_with("www.")
         || low.contains("://");
-    let phone_trimmed = raw_tok.trim_matches(|c: char| {
-        matches!(c, '!' | '?' | ':' | '"' | '\'' | '[' | ']' | '{' | '}' | '<' | '>')
-    });
+    let phone_trimmed = raw_tok
+        .trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '-' | '(' | ')' | '.'));
     let digit_count = phone_trimmed.chars().filter(|c| c.is_ascii_digit()).count();
     let is_phone = digit_count >= 7
         && phone_trimmed
@@ -969,9 +968,8 @@ fn token_has_private_or_secret_marker(raw_tok: &str) -> bool {
 }
 
 fn is_phone_fragment(tok: &str) -> bool {
-    let trimmed = tok.trim_matches(|c: char| {
-        matches!(c, '!' | '?' | ':' | '"' | '\'' | '[' | ']' | '{' | '}' | '<' | '>')
-    });
+    let trimmed = tok
+        .trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '-' | '(' | ')' | '.'));
     let mut digits = 0usize;
     for c in trimmed.chars() {
         if c.is_ascii_digit() {
