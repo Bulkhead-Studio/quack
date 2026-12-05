@@ -2092,6 +2092,8 @@ pub struct SoundPackTomlManifest {
     #[serde(default)]
     pub thumb: Option<String>,
     #[serde(default)]
+    pub thumb_sha256: Option<String>,
+    #[serde(default)]
     pub generated: bool,
     #[serde(default)]
     pub pinned: bool,
@@ -2105,8 +2107,47 @@ fn default_pack_schema_v2() -> u32 {
     2
 }
 
+/// The 7 clean user-facing UI categories for Sound Packs.
+pub const VALID_PACK_CATEGORIES: [&str; 7] = [
+    "animals",
+    "vehicles",
+    "instruments",
+    "nature",
+    "everyday",
+    "fantasy",
+    "scenes",
+];
+
+/// Map any legacy 13-bucket catalog category or free-form label into one of the 7 clean UI domains.
+pub fn try_normalize_pack_category(raw: &str) -> Option<&'static str> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "animals" | "animal" | "pets" | "pet" | "farm" | "safari" | "birds" | "bird"
+        | "ocean" | "forest" | "wildlife" | "reptiles_insects" | "insects" | "reptiles" => {
+            Some("animals")
+        }
+        "vehicles" | "vehicle" | "transport" | "transportation" | "machines" | "construction"
+        | "aircraft" | "emergency" => Some("vehicles"),
+        "instruments" | "instrument" | "music" | "musical" => Some("instruments"),
+        "nature" | "weather" | "water" | "ambient" | "elements" | "environment" => Some("nature"),
+        "everyday" | "household" | "home" | "tools" | "tool" | "objects" | "object"
+        | "kitchen" | "human" | "people" | "fun" | "people_fun" => Some("everyday"),
+        "fantasy" | "mythical" | "dinosaurs" | "dinosaur" | "sci-fi" | "scifi" | "magic"
+        | "monsters" | "fictional" | "creatures" => Some("fantasy"),
+        "scenes" | "scene" | "story" | "stories" | "soundscape" | "soundscapes" | "world_scenes"
+        | "remix" => Some("scenes"),
+        _ => None,
+    }
+}
+
+/// Map any legacy 13-bucket catalog category or free-form label into one of the 7 clean UI domains,
+/// defaulting to `"everyday"` for unrecognized labels.
+pub fn normalize_pack_category(raw: &str) -> &'static str {
+    try_normalize_pack_category(raw).unwrap_or("everyday")
+}
+
 /// An installed Sound Pack entry in the local catalog.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SoundPackEntry {
     pub id: String,
     pub subject: String,
@@ -2114,6 +2155,12 @@ pub struct SoundPackEntry {
     /// Localized display titles keyed by ISO-639-1 tag (e.g. `"en"`, `"he"`, `"ru"`).
     #[serde(default)]
     pub titles: BTreeMap<String, String>,
+    /// Normalized 7-domain UI category (`animals`, `vehicles`, `instruments`, `nature`, `everyday`, `fantasy`, `scenes`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Free-form descriptive & legacy habitat tags (e.g. `"farm"`, `"safari"`, `"dinosaur"`).
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub qualifier: Option<String>,
     pub generated: bool,
     pub pinned: bool,
@@ -2316,11 +2363,27 @@ impl SoundPackEntry {
             if takes.is_empty() {
                 return Err(format!("pack '{}' missing audio asset on disk", id));
             }
+            let raw_cat = parsed.category.as_deref().unwrap_or("");
+            let category = if raw_cat.trim().is_empty() {
+                None
+            } else {
+                Some(normalize_pack_category(raw_cat).to_string())
+            };
+            let mut tags = parsed.tags;
+            let raw_cat_trimmed = raw_cat.trim().to_ascii_lowercase();
+            if !raw_cat_trimmed.is_empty()
+                && category.as_deref() != Some(raw_cat_trimmed.as_str())
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case(&raw_cat_trimmed))
+            {
+                tags.push(raw_cat_trimmed);
+            }
             return Ok(Self {
                 id,
                 subject,
                 title,
                 titles,
+                category,
+                tags,
                 qualifier: parsed.qualifier.filter(|q| !q.trim().is_empty()),
                 generated: parsed.generated,
                 pinned: parsed.pinned,
@@ -2424,11 +2487,39 @@ impl SoundPackEntry {
             return Err(format!("pack '{}' missing audio asset on disk", id));
         }
 
+        let raw_cat = meta
+            .as_ref()
+            .and_then(|m| m.get("category").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let category = raw_cat.map(|c| normalize_pack_category(c).to_string());
+        let mut tags: Vec<String> = meta
+            .as_ref()
+            .and_then(|m| m.get("tags").and_then(Value::as_array))
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(rc) = raw_cat {
+            let low = rc.to_ascii_lowercase();
+            if category.as_deref() != Some(low.as_str())
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case(&low))
+            {
+                tags.push(low);
+            }
+        }
         Ok(Self {
             id,
             subject,
             title,
             titles,
+            category,
+            tags,
             qualifier,
             generated,
             pinned,
@@ -2611,6 +2702,9 @@ pub struct ActiveSoundPresentation {
     /// NEVER raw `take_id` like `"duck-take-1"` or `"lion-take-1"`).
     #[serde(default)]
     pub subtitle: String,
+    /// Normalized 7-domain UI category for the active Pack (`animals`, `vehicles`, ...).
+    #[serde(default)]
+    pub category: Option<String>,
     /// Optional specific breed/species/subtype for the active photo (e.g. `"Labrador"`, `"Barn Owl"`).
     #[serde(default)]
     pub variant_label: Option<String>,
@@ -2819,11 +2913,13 @@ impl SoundsCatalog {
 
     pub fn with_default_packs() -> Self {
         let mut packs = BTreeMap::new();
-        for (id, subject, title, titles_kv, takes) in [
+        for (id, subject, title, cat, tags_raw, titles_kv, takes) in [
             (
                 "duck",
                 "duck",
                 "Duck",
+                "animals",
+                &["bird", "farm", "water"][..],
                 [("en", "Duck"), ("he", "ברווז"), ("ru", "Утка")],
                 vec![("duck-take-1", None), ("duck-mallard-call", Some("Mallard call"))],
             ),
@@ -2831,6 +2927,8 @@ impl SoundsCatalog {
                 "dump-truck",
                 "dump truck",
                 "Dump truck",
+                "vehicles",
+                &["construction", "truck"][..],
                 [("en", "Dump truck"), ("he", "משאית עפר"), ("ru", "Самосвал")],
                 vec![("dump-truck-take-1", None)],
             ),
@@ -2838,6 +2936,8 @@ impl SoundsCatalog {
                 "jet",
                 "jet",
                 "Jet plane",
+                "vehicles",
+                &["aircraft", "aviation"][..],
                 [("en", "Jet plane"), ("he", "מטוס סילון"), ("ru", "Самолёт")],
                 vec![("jet-take-1", None)],
             ),
@@ -2845,6 +2945,8 @@ impl SoundsCatalog {
                 "hammer",
                 "hammer",
                 "Hammer on a nail",
+                "everyday",
+                &["tool", "workshop"][..],
                 [("en", "Hammer on a nail"), ("he", "פטיש ומסמר"), ("ru", "Молоток")],
                 vec![("hammer-take-1", None)],
             ),
@@ -2852,6 +2954,8 @@ impl SoundsCatalog {
                 "lion",
                 "lion",
                 "Lion",
+                "animals",
+                &["safari", "big cat", "roar"][..],
                 [("en", "Lion"), ("he", "אריה"), ("ru", "Лев")],
                 vec![("lion-roar-1", None), ("lion-roar-2", None)],
             ),
@@ -2879,6 +2983,8 @@ impl SoundsCatalog {
                     subject: subject.to_string(),
                     title: title.to_string(),
                     titles,
+                    category: Some(cat.to_string()),
+                    tags: tags_raw.iter().map(|s| (*s).to_string()).collect(),
                     qualifier: None,
                     generated: false,
                     pinned: id == "duck" || id == "dump-truck",
@@ -3012,6 +3118,27 @@ impl SoundsCatalog {
         self.find_pack_exact(subject, qualifier)
     }
 
+    /// Match a specific `SoundImage.variant_label` across installed packs (e.g. `"Golden Retriever"`
+    /// inside `"dog"`) so `sounds.play` can immediately open that exact photo index.
+    pub fn find_pack_by_variant_label(&self, query: &str) -> Option<(SoundPackEntry, usize)> {
+        let q = normalize_subject(query);
+        if q.is_empty() {
+            return None;
+        }
+        let packs = self.packs.lock().unwrap();
+        for pack in packs.values() {
+            for (idx, img) in pack.images.iter().enumerate() {
+                if let Some(ref lbl) = img.variant_label
+                    && !lbl.trim().is_empty()
+                    && normalize_subject(lbl) == q
+                {
+                    return Some((pack.clone(), idx));
+                }
+            }
+        }
+        None
+    }
+
     fn select_indices_for_play(&self, pack: &SoundPackEntry) -> (usize, usize) {
         let image_count = pack.images.len().max(1);
         let take_count = pack.takes.len().max(1);
@@ -3106,7 +3233,31 @@ impl SoundsCatalog {
         parent_surface: &str,
         strict_disk: bool,
     ) -> Result<ActiveSoundPresentation, String> {
-        let (image_idx, take_idx) = self.select_indices_for_play(&pack);
+        self.play_pack_entry_with_image(
+            presentation_id,
+            pack,
+            lang,
+            parent_surface,
+            strict_disk,
+            None,
+        )
+    }
+
+    /// Play a specific local pack, optionally jumping directly to `forced_image_index`
+    /// (used for `variant_label` breed/subtype jumps and live image remix crossfades).
+    pub fn play_pack_entry_with_image(
+        &self,
+        presentation_id: u64,
+        pack: SoundPackEntry,
+        lang: &str,
+        parent_surface: &str,
+        strict_disk: bool,
+        forced_image_index: Option<usize>,
+    ) -> Result<ActiveSoundPresentation, String> {
+        let (default_image_idx, take_idx) = self.select_indices_for_play(&pack);
+        let image_idx = forced_image_index
+            .filter(|&i| i < pack.images.len())
+            .unwrap_or(default_image_idx);
         let visual_path_str = pack.visual_path_for_index(image_idx).to_string();
         let visual_path_obj = Path::new(&visual_path_str);
         let visual_disk = std::fs::read(visual_path_obj).ok();
@@ -3205,6 +3356,7 @@ impl SoundsCatalog {
             title,
             titles: pack.titles,
             subtitle,
+            category: pack.category,
             variant_label,
             take_id,
             take_index: take_idx,
@@ -4258,6 +4410,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
         catalog.register_pack(SoundPackEntry {
             id: "rooster".into(),
@@ -4292,6 +4445,7 @@ mod tests {
             ],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         // Qualifier matches canonical pack: ("chicken", Some("rooster")) -> rooster!
@@ -4436,6 +4590,7 @@ image_id = "duck-img-2"
             visual_path: dir.path().join("ghost/visual.jpg").display().to_string(),
             images: vec![],
             takes: vec![],
+            ..Default::default()
         };
         assert!(
             cat.play_pack_entry_with_options(3, missing, "en", "clock", true)

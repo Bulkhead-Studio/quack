@@ -675,6 +675,7 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
     w.set_night(false, "", false);
     // Keep character_visible=true to prove Sounds Library NEVER shows the character.
     w.set_character_visible(true);
+    w.set_sounds_library_filters("all", "Sort: Latest", "All packs");
     w.set_sounds_library_packs(&packs);
     w.set_state("home");
     w.set_page("sounds-library");
@@ -694,6 +695,77 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
         count_bright_pixels(&s15, 300, 772, 980, 798, 40),
         0,
         "Sounds Library bottom safe-area margin (y=772..798) must remain clean dark"
+    );
+}
+
+#[test]
+fn render_sounds_library_portrait_800x1280() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    if let Some(fb_win) = prepared.fb_window() {
+        fb_win.set_size(slint::PhysicalSize::new(800, 1280));
+    }
+    render_sounds_library_portrait(&prepared.screen, &root, &out_dir);
+}
+
+fn render_sounds_library_portrait<S: Screen>(w: &S, root: &Path, out_dir: &Path) {
+    let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
+    let packs = vec![
+        SoundPackTileView {
+            id: "mallard-duck".into(),
+            title: "Mallard Duck".into(),
+            subtitle: format!("{} · Утка", wrap_rtl_isolate("ברווז")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("mallard-duck.png")),
+            pinned: true,
+            generated: false,
+            ..Default::default()
+        },
+        SoundPackTileView {
+            id: "dump-truck".into(),
+            title: "Dump Truck".into(),
+            subtitle: format!("{} · Самосвал", wrap_rtl_isolate("משאית עפר")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("dump-truck.png")),
+            pinned: true,
+            generated: false,
+            ..Default::default()
+        },
+        SoundPackTileView {
+            id: "fighter-jet".into(),
+            title: "Fighter Jet".into(),
+            subtitle: format!("{} · Истребитель", wrap_rtl_isolate("מטוס קרב")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("jet.png")),
+            pinned: false,
+            generated: false,
+            ..Default::default()
+        },
+        SoundPackTileView {
+            id: "alien-underwater".into(),
+            title: "Tiny Alien".into(),
+            subtitle: format!("{} · Пришелец", wrap_rtl_isolate("חייזר קטן")),
+            thumb: load_thumb_320x200(&thumbs_dir.join("alien-underwater.png")),
+            pinned: false,
+            generated: true,
+            ..Default::default()
+        },
+    ];
+    w.clear_sounds_fullbleed();
+    w.set_still(true);
+    w.set_night(false, "", false);
+    w.set_character_visible(false);
+    w.set_sounds_library_filters("animals", "Sort: Most Played", "Custom");
+    w.set_sounds_library_packs(&packs);
+    w.set_state("home");
+    w.set_page("sounds-library");
+
+    let img = render_and_save_at_size(w, out_dir, "15b-sounds-library-grid-portrait.png", (800, 1280));
+    let bg = pixel_at(&img, 12, 240);
+    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0), "Portrait Sounds Library must keep #000000 canvas");
+    assert!(
+        count_bright_pixels(&img, 64, 146, 736, 620, 120) > 15_000,
+        "Portrait 2-col Sounds Library must render rich visual tiles below filter rail"
     );
 }
 

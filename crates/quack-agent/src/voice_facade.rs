@@ -108,13 +108,14 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Play, ambient loop, or stop sounds.")
+            .with_description("Sounds & ambient.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "ambient", "replay", "different", "close", "create"] },
-                    "subject": { "type": "string", "description": "Subject or sound." },
+                    "action": { "type": "string", "enum": ["play", "search", "ambient", "replay", "different", "close", "create"] },
+                    "subject": { "type": "string" },
                     "qualifier": { "type": "string" },
+                    "category": { "type": "string" },
                     "sleep_mins": { "type": "integer" },
                     "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." }
                 },
@@ -492,6 +493,18 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     copy_opt_str(&mut out, &obj, "qualifier");
                     copy_opt_str(&mut out, &obj, "lang");
                     Ok((format!("sounds.{action}"), Value::Object(out)))
+                }
+                "search" => {
+                    let mut out = Map::new();
+                    if let Some(q) = non_empty_str(&obj, "subject")
+                        .or_else(|| non_empty_str(&obj, "query"))
+                    {
+                        out.insert("query".into(), json!(q));
+                    }
+                    copy_opt_str(&mut out, &obj, "category");
+                    copy_opt_str(&mut out, &obj, "sort");
+                    copy_opt_str(&mut out, &obj, "source");
+                    Ok(("sounds.search".into(), Value::Object(out)))
                 }
                 "ambient" => {
                     let subject = non_empty_str(&obj, "subject")
@@ -1428,6 +1441,7 @@ mod tests {
 
         let cases: Vec<(&str, Value, &str)> = vec![
             ("sounds", json!({ "action": "play", "subject": "duck" }), "sounds.play"),
+            ("sounds", json!({ "action": "search", "subject": "truck", "category": "vehicles" }), "sounds.search"),
             ("sounds", json!({ "action": "ambient", "subject": "rain", "sleep_mins": 45 }), "sounds.ambient"),
             ("sounds", json!({ "action": "replay" }), "sounds.replay"),
             ("sounds", json!({ "action": "different", "lang": "en" }), "sounds.different"),

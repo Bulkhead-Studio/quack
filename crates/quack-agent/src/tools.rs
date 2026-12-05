@@ -393,33 +393,111 @@ impl RuntimeContext {
             dirs.sort();
             for dir in dirs {
                 if let Ok(mut entry) = SoundPackEntry::from_pack_dir(&dir) {
-                    let (def_en, def_he, def_ru) = multilingual_aliases_for(&entry.subject);
-                    let mut aliases_en = def_en;
-                    let mut aliases_he = def_he;
-                    let mut aliases_ru = def_ru;
-                    if let Ok(raw) = std::fs::read_to_string(dir.join("pack.toml"))
-                        && let Ok(manifest) = toml::from_str::<crate::state::SoundPackTomlManifest>(&raw)
-                    {
-                        if let Some(list) = manifest.aliases.get("en")
-                            && !list.is_empty()
-                        {
-                            aliases_en = list.join(", ");
-                        }
-                        if let Some(list) = manifest.aliases.get("he")
-                            && !list.is_empty()
-                        {
-                            aliases_he = list.join(", ");
-                        }
-                        if let Some(list) = manifest.aliases.get("ru")
-                            && !list.is_empty()
-                        {
-                            aliases_ru = list.join(", ");
-                        }
-                    }
                     let existing_row = self.pack_index.get(&entry.id)?;
+                    let (def_en, def_he, def_ru) = multilingual_aliases_for(&entry.subject);
+                    let toml_meta = std::fs::read_to_string(dir.join("pack.toml"))
+                        .ok()
+                        .and_then(|raw| toml::from_str::<crate::state::SoundPackTomlManifest>(&raw).ok());
+                    let merge_aliases = |lang: &str, fallback: String, existing: Option<&str>| -> String {
+                        let mut terms: Vec<String> = toml_meta
+                            .as_ref()
+                            .and_then(|m| m.aliases.get(lang))
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(t) = entry.titles.get(lang)
+                            && !t.trim().is_empty()
+                            && !terms.iter().any(|x| x.eq_ignore_ascii_case(t))
+                        {
+                            terms.push(t.clone());
+                        }
+                        if terms.is_empty()
+                            && let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            return prev.to_string();
+                        }
+                        if terms.is_empty() {
+                            return fallback;
+                        }
+                        if lang == "en" {
+                            let spaced = entry.id.replace(['-', '_'], " ");
+                            if !terms.iter().any(|x| x.eq_ignore_ascii_case(&spaced)) {
+                                terms.push(spaced);
+                            }
+                        }
+                        terms.join(", ")
+                    };
+                    let aliases_en = merge_aliases(
+                        "en",
+                        def_en,
+                        existing_row.as_ref().map(|r| r.aliases_en.as_str()),
+                    );
+                    let aliases_he = merge_aliases(
+                        "he",
+                        def_he,
+                        existing_row.as_ref().map(|r| r.aliases_he.as_str()),
+                    );
+                    let aliases_ru = merge_aliases(
+                        "ru",
+                        def_ru,
+                        existing_row.as_ref().map(|r| r.aliases_ru.as_str()),
+                    );
                     if let Some(row) = &existing_row {
                         entry.pinned = row.pinned;
                     }
+                    let variant_labels_vec: Vec<String> = entry
+                        .images
+                        .iter()
+                        .filter_map(|i| i.variant_label.as_deref().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    let variant_labels = variant_labels_vec.join(", ");
+                    let mut tags_vec = entry.tags.clone();
+                    for lbl in &variant_labels_vec {
+                        if !tags_vec.iter().any(|t| t.eq_ignore_ascii_case(lbl)) {
+                            tags_vec.push(lbl.clone());
+                        }
+                    }
+                    let tags = if !tags_vec.is_empty() {
+                        tags_vec.join(", ")
+                    } else {
+                        existing_row
+                            .as_ref()
+                            .map(|r| r.tags.clone())
+                            .unwrap_or_default()
+                    };
+                    let category = entry
+                        .category
+                        .as_deref()
+                        .map(crate::state::normalize_pack_category)
+                        .or_else(|| {
+                            existing_row
+                                .as_ref()
+                                .map(|r| r.category.as_str())
+                                .filter(|c| !c.trim().is_empty())
+                                .map(crate::state::normalize_pack_category)
+                        })
+                        .unwrap_or("everyday")
+                        .to_string();
+                    let duration_ms = entry
+                        .takes
+                        .iter()
+                        .map(|t| t.duration_ms)
+                        .find(|&d| d > 0)
+                        .or_else(|| existing_row.as_ref().map(|r| r.duration_ms))
+                        .unwrap_or(0);
+                    let created_at_unix = existing_row
+                        .as_ref()
+                        .map(|r| r.created_at_unix)
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| {
+                            std::fs::metadata(&dir)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                        })
+                        .unwrap_or(0);
                     self.pack_index.upsert(&PackRecord {
                         canonical_id: entry.id.clone(),
                         subject: entry.subject.clone(),
@@ -428,10 +506,12 @@ impl RuntimeContext {
                         aliases_he,
                         aliases_ru,
                         qualifier: entry.qualifier.clone().unwrap_or_default(),
-                        tags: existing_row
-                            .as_ref()
-                            .map(|r| r.tags.clone())
-                            .unwrap_or_default(),
+                        tags,
+                        category,
+                        duration_ms,
+                        play_count: existing_row.as_ref().map(|r| r.play_count).unwrap_or(0),
+                        created_at_unix,
+                        variant_labels,
                         generated: entry.generated,
                         pinned: entry.pinned,
                         size_bytes: existing_row.as_ref().map(|r| r.size_bytes).unwrap_or(0),
@@ -1547,6 +1627,24 @@ impl QuackRuntime {
             .into_iter()
             .map(|p| p.id)
             .collect();
+        let sounds_digest = self.ctx.pack_index.category_digest(6).ok().and_then(
+            |(cats, recent)| {
+                if cats.is_empty() {
+                    return None;
+                }
+                let cat_str = cats
+                    .iter()
+                    .map(|(k, n)| format!("{k}:{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let recent_str = if recent.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | recent/custom=[{}]", recent.join(", "))
+                };
+                Some(format!("categories=({cat_str}){recent_str}"))
+            },
+        );
         let home_entities = self
             .ctx
             .voice_visible_home_entities(entities)
@@ -1608,6 +1706,7 @@ impl QuackRuntime {
             active_sound,
             active_timers,
             sounds_packs,
+            sounds_digest,
             background_jobs: self.ctx.jobs.prompt_summaries(5),
             calendar_next,
             home_entities,
@@ -3393,8 +3492,37 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                     }
 
+                    // 1b. Exact `variant_label` photo jump (e.g. "golden retriever" -> dog pack photo index).
+                    if qualifier.is_none()
+                        && let Some((entry, img_idx)) = c.sounds.find_pack_by_variant_label(subject)
+                    {
+                        let pack_id = entry.id.clone();
+                        if let Ok(pres) = c.commit_sound_over_youtube(true, || {
+                            c.sounds.play_pack_entry_with_image(
+                                presentation_id,
+                                entry,
+                                &lang,
+                                &parent_surface,
+                                strict_disk,
+                                Some(img_idx),
+                            )
+                        }) {
+                            let _ = c.pack_index.mark_played(&pack_id, now_ts);
+                            return Ok(json!({
+                                "status": "playing",
+                                "cache_hit": true,
+                                "variant_matched": true,
+                                "rehydrated": false,
+                                "regenerated": false,
+                                "reply_lang": lang,
+                                "presentation": pres,
+                            }));
+                        }
+                    }
+
                     // 2. Fallback to direct in-memory catalog exact lookup (strict disk check enforced when active).
                     if let Some(pack) = c.sounds.find_pack(subject, qualifier) {
+                        let pack_id = pack.id.clone();
                         if let Ok(pres) = c.commit_sound_over_youtube(true, || {
                             c.sounds.play_pack_entry_with_options(
                                 presentation_id,
@@ -3404,6 +3532,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 strict_disk,
                             )
                         }) {
+                            let _ = c.pack_index.mark_played(&pack_id, now_ts);
                             return Ok(json!({
                                 "status": "playing",
                                 "cache_hit": true,
@@ -3417,7 +3546,66 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                     }
 
-                    // 3. Clean cache miss: auto-enqueue background `sounds.create` (coalesced if already pending).
+                    // 3. Model-first disambiguation via <2 ms SQLite FTS5:
+                    //    - Build top-12 structured `candidates` so the voice model decides semantically.
+                    //    - If close title/subject/alias candidates exist (e.g. "truck" -> dump-truck,
+                    //      fire-truck) and no qualifier was forced, return `ambiguous_miss` WITHOUT
+                    //      wasteful blind generation so the model can immediately play or ask or create.
+                    //    - If ZERO close candidates exist (e.g. "cat" when only "lion" exists, or
+                    //      "baby elephant"), auto-enqueue background `sounds.create` right away.
+                    let search_q = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(q) => format!("{subject} {q}"),
+                        None => subject.to_string(),
+                    };
+                    let close_hits = if qualifier.is_none() {
+                        c.pack_index.find_close_candidates(subject, 12).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let fts_hits = c
+                        .pack_index
+                        .search(&search_q, 12)
+                        .map(|r| r.matches)
+                        .unwrap_or_default();
+                    let mut combined_hits = close_hits.clone();
+                    for h in fts_hits {
+                        if !combined_hits.iter().any(|x| x.canonical_id == h.canonical_id) {
+                            combined_hits.push(h);
+                        }
+                        if combined_hits.len() >= 12 {
+                            break;
+                        }
+                    }
+                    let candidates: Vec<Value> = combined_hits
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "id": h.canonical_id,
+                                "category": h.category,
+                                "title": h.title,
+                                "custom": h.generated,
+                                "variant_labels": h.variant_labels,
+                            })
+                        })
+                        .collect();
+
+                    if !close_hits.is_empty() && qualifier.is_none() {
+                        return Ok(json!({
+                            "status": "ambiguous_miss",
+                            "cache_hit": false,
+                            "rehydrated": false,
+                            "rehydrate_unavailable": false,
+                            "subject": subject,
+                            "qualifier": qualifier,
+                            "reply_lang": lang,
+                            "presentation_id": presentation_id,
+                            "create_job": Value::Null,
+                            "candidates": candidates,
+                            "hint": "No exact pack matches this broad subject, but close installed packs appear in `candidates`. Decide directly: call `sounds(action=\"play\")` for the best matching candidate right away (or ask briefly which one), OR call `sounds(action=\"create\")` if they want a brand-new pack."
+                        }));
+                    }
+
+                    // Clean cache miss with zero close candidates: auto-enqueue background `sounds.create`.
                     let create_job = if auto_create {
                         c.sounds_pipeline
                             .enqueue_create_with_metadata(
@@ -3436,7 +3624,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         None
                     };
 
-                    // Pure LLM-first similarity: supply authoritative installed pack IDs (zero engineered similarity algorithm).
+                    // Keep compact available_packs alongside structured top-12 candidates for compatibility.
                     let mut available_packs: Vec<String> = c
                         .sounds
                         .list_packs()
@@ -3448,9 +3636,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     available_packs.truncate(300);
 
                     let hint = if create_job.is_some() {
-                        "Exact subject not installed; background creation is already queued in create_job. Review available_packs: if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
+                        "Exact subject not installed; background creation is already queued in create_job. Review `candidates` (and `available_packs`): if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
                     } else {
-                        "Exact subject not installed. Call sounds.create before acknowledging generation; optionally pick a genuinely similar pack from available_packs and explain why."
+                        "Exact subject not installed. Call sounds.create before acknowledging generation; optionally pick a genuinely similar pack from `candidates` and explain why."
                     };
                     Ok(json!({
                         "status": "cache_miss",
@@ -3462,6 +3650,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "reply_lang": lang,
                         "presentation_id": presentation_id,
                         "create_job": create_job,
+                        "candidates": candidates,
                         "available_packs": available_packs,
                         "hint": hint
                     }))
@@ -3481,26 +3670,53 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         })));
     }
 
-    // 16b. sounds.search (SQLite FTS5 keyword search across EN/HE/RU aliases, qualifiers, tags;
-    //      empty or "*" query returns pinned-first Grid Library ordering)
+    // 16b. sounds.search (SQLite FTS5 keyword search + category/source/sort filters across EN/HE/RU)
     {
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.search",
-            "Search the SQLite FTS5 Sounds Pack index across English, Hebrew, and Russian aliases, subjects, qualifiers, and tags (<2 ms); empty or '*' returns pinned-first Grid Library.",
+            "Search or browse the SQLite FTS5 Sounds Pack library across English, Hebrew, and Russian aliases, subjects, categories, and tags (<2 ms).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
                     let query = args
                         .get("query")
+                        .or_else(|| args.get("subject"))
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "*")
+                        .map(String::from);
+                    let category = args
+                        .get("category")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                        .map(String::from);
+                    let sort = args
+                        .get("sort")
+                        .and_then(Value::as_str)
+                        .map(crate::pack_index::PackSort::parse)
+                        .unwrap_or(crate::pack_index::PackSort::PinnedFirst);
+                    let source = args
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(crate::pack_index::PackSourceFilter::parse)
+                        .unwrap_or(crate::pack_index::PackSourceFilter::All);
                     let limit = args
                         .get("limit")
                         .and_then(Value::as_u64)
                         .unwrap_or(20)
-                        .clamp(1, 100) as usize;
-                    let resp = c.pack_index.search(query, limit).map_err(tool_err)?;
+                        .clamp(1, 200) as usize;
+                    let resp = c
+                        .pack_index
+                        .query_library(&crate::pack_index::PackLibraryQuery {
+                            sort,
+                            source,
+                            category,
+                            query,
+                            limit: Some(limit),
+                        })
+                        .map_err(tool_err)?;
                     Ok(serde_json::to_value(resp).unwrap())
                 }
             },
@@ -3510,8 +3726,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Keyword query in EN/HE/RU (e.g. duck, ברווז, утка, in a cave), or ''/'*' for pinned-first Grid Library." },
-                "limit": { "type": "integer", "description": "Maximum matches to return (1..100)." }
+                "query": { "type": "string", "description": "Keyword query in EN/HE/RU (e.g. duck, ברווז, утка, truck), or omit for library browse." },
+                "category": { "type": "string", "description": "Optional category filter: animals, vehicles, instruments, nature, everyday, fantasy, scenes." },
+                "sort": { "type": "string", "description": "Optional sort: latest_heard, alpha, most_played, newest, pinned_first." },
+                "source": { "type": "string", "description": "Optional origin filter: all, custom, built_in, pinned." },
+                "limit": { "type": "integer", "description": "Maximum matches to return (1..200)." }
             }
         })));
     }
@@ -10744,6 +10963,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         };
         let rooster = SoundPackEntry {
             id: "rooster".into(),
@@ -10778,6 +10998,7 @@ mod tests {
             ],
             generated: false,
             pinned: false,
+            ..Default::default()
         };
         rt.ctx.sounds.register_pack(chicken.clone());
         rt.ctx.sounds.register_pack(rooster.clone());
@@ -10800,6 +11021,7 @@ mod tests {
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
             sha256: "abc".into(),
+            ..Default::default()
         }).unwrap();
         rt.ctx.pack_index.upsert(&crate::pack_index::PackRecord {
             canonical_id: "rooster".into(),
@@ -10820,6 +11042,7 @@ mod tests {
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
             sha256: "def".into(),
+            ..Default::default()
         }).unwrap();
 
         // Exact forensic repro: sounds.play(subject="chicken", qualifier="rooster") hits rooster!
@@ -11094,6 +11317,7 @@ mod tests {
             ],
             generated: false,
             pinned: false,
+            ..Default::default()
         };
         rt.ctx.sounds.register_pack(two_take_pack);
 
@@ -11473,6 +11697,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         // Part 1: `youtube.play` passes pre-lookup stop check, then stop advances `stop_revision`
@@ -12355,6 +12580,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         // Part A: Pause `youtube.play` at `before_commit_lock_hook`. While `sounds.play` is about
@@ -12688,6 +12914,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let seed_active_media = || {
@@ -13105,6 +13332,7 @@ mod tests {
             }],
             generated: false,
             pinned: false,
+            ..Default::default()
         });
 
         let seed_active = || async {
@@ -13309,5 +13537,112 @@ mod tests {
         let np_after_ap = rt.ctx.music.now_playing();
         assert!(np_after_ap.playing);
         assert_eq!(np_after_ap.title, "AirPlay Takeover");
+    }
+
+    #[tokio::test]
+    async fn sounds_v3_model_first_ambiguous_miss_variant_jump_search_and_reconcile_preserve() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Ambiguous broad subject "truck" returns `ambiguous_miss` with structured `dump-truck`
+        //    candidate and does NOT blindly enqueue a generic creation job.
+        let truck = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "truck", "lang": "en" }),
+            )
+            .await;
+        assert!(truck.ok, "{:?}", truck.output);
+        assert_eq!(truck.output["status"], "ambiguous_miss");
+        assert!(truck.output["create_job"].is_null());
+        let cands = truck.output["candidates"].as_array().unwrap();
+        assert!(
+            cands.iter().any(|c| c["id"] == "dump-truck" && c["category"] == "vehicles"),
+            "expected dump-truck in structured candidates: {cands:?}"
+        );
+
+        // 2. Variant-label photo jump: asking for "Golden Retriever" jumps straight to photo index 1 in `dog`!
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "dog".into(),
+            subject: "dog".into(),
+            title: "Dog".into(),
+            titles: BTreeMap::from([("en".into(), "Dog".into())]),
+            category: Some("animals".into()),
+            visual_path: "packs/dog/img1.jpg".into(),
+            images: vec![
+                crate::state::SoundImage {
+                    variant_label: Some("Border Collie".into()),
+                    ..crate::state::SoundImage::new("dog-img-1", "packs/dog/img1.jpg")
+                },
+                crate::state::SoundImage {
+                    variant_label: Some("Golden Retriever".into()),
+                    ..crate::state::SoundImage::new("dog-img-2", "packs/dog/img2.jpg")
+                },
+            ],
+            takes: vec![crate::state::SoundTake::new("dog-take-1", "packs/dog/t1.wav")],
+            ..Default::default()
+        });
+        let retriever = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "Golden Retriever", "lang": "en" }),
+            )
+            .await;
+        assert!(retriever.ok, "{:?}", retriever.output);
+        assert_eq!(retriever.output["status"], "playing");
+        assert_eq!(retriever.output["variant_matched"], true);
+        assert_eq!(retriever.output["presentation"]["pack_id"], "dog");
+        assert_eq!(retriever.output["presentation"]["image_index"], 1);
+        assert_eq!(retriever.output["presentation"]["variant_label"], "Golden Retriever");
+
+        // 3. `sounds.search` supports category + sort + source filters cleanly (<2 ms).
+        let vehicles = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.search",
+                json!({ "category": "vehicles", "sort": "alpha", "limit": 10 }),
+            )
+            .await;
+        assert!(vehicles.ok, "{:?}", vehicles.output);
+        let hits = vehicles.output["matches"].as_array().unwrap();
+        assert!(hits.iter().all(|h| h["category"] == "vehicles"), "{hits:?}");
+        assert!(hits.iter().any(|h| h["canonical_id"] == "dump-truck"));
+
+        // 4. `reconcile_sound_packs` preserves localized aliases & normalized category without clobbering.
+        let packs_dir = dir.path().join("disk-packs");
+        let pack_dir = packs_dir.join("tractor");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("visual.jpg"), b"fake").unwrap();
+        std::fs::write(pack_dir.join("audio.wav"), b"fake").unwrap();
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+canonical_id = "tractor"
+category = "farm"
+[titles]
+en = "Tractor"
+he = "טרקטור"
+ru = "Трактор"
+[aliases]
+en = ["tractor", "farm tractor"]
+he = ["טרקטור"]
+ru = ["трактор"]
+[[photos]]
+file = "visual.jpg"
+[[takes]]
+file = "audio.wav"
+duration_ms = 3200
+"#,
+        )
+        .unwrap();
+        rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds).unwrap();
+        rt.ctx.reconcile_sound_packs(&packs_dir).unwrap();
+        let row = rt.ctx.pack_index.get("tractor").unwrap().unwrap();
+        assert!(row.aliases_he.contains("טרקטור"), "reconcile clobbered Hebrew alias: {:?}", row);
+        assert_eq!(row.category, "animals", "legacy 'farm' must normalize cleanly");
+        assert_eq!(row.duration_ms, 3200);
     }
 }

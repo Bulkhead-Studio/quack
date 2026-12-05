@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS packs (
     aliases_ru TEXT NOT NULL DEFAULT '',
     qualifier TEXT NOT NULL DEFAULT '',
     tags TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'everyday',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    play_count INTEGER NOT NULL DEFAULT 0,
+    created_at_unix INTEGER NOT NULL DEFAULT 0,
+    variant_labels TEXT NOT NULL DEFAULT '',
     generated INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -68,8 +73,136 @@ CREATE TRIGGER IF NOT EXISTS packs_au AFTER UPDATE ON packs BEGIN
 END;
 ";
 
+/// Shared sort modes for the Touch Sounds Library, Companion PWA, and voice `sounds.search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackSort {
+    #[default]
+    LatestHeard,
+    Alpha,
+    MostPlayed,
+    Newest,
+    PinnedFirst,
+}
+
+impl PackSort {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "alpha" | "az" | "a-z" | "title" | "name" => Self::Alpha,
+            "most_played" | "most-played" | "popular" | "plays" => Self::MostPlayed,
+            "newest" | "recent_created" | "created" => Self::Newest,
+            "pinned" | "pinned_first" | "pinned-first" | "favorites" => Self::PinnedFirst,
+            _ => Self::LatestHeard,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LatestHeard => "latest_heard",
+            Self::Alpha => "alpha",
+            Self::MostPlayed => "most_played",
+            Self::Newest => "newest",
+            Self::PinnedFirst => "pinned_first",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::LatestHeard => "Latest",
+            Self::Alpha => "A–Z",
+            Self::MostPlayed => "Most Played",
+            Self::Newest => "Newest",
+            Self::PinnedFirst => "Pinned",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::LatestHeard => Self::Alpha,
+            Self::Alpha => Self::MostPlayed,
+            Self::MostPlayed => Self::Newest,
+            Self::Newest => Self::PinnedFirst,
+            Self::PinnedFirst => Self::LatestHeard,
+        }
+    }
+
+    fn order_by_sql(self) -> &'static str {
+        match self {
+            Self::LatestHeard => "p.last_played_at DESC, p.pinned DESC, p.title COLLATE NOCASE ASC, p.canonical_id ASC",
+            Self::Alpha => "p.title COLLATE NOCASE ASC, p.canonical_id ASC",
+            Self::MostPlayed => "p.play_count DESC, p.last_played_at DESC, p.title COLLATE NOCASE ASC, p.canonical_id ASC",
+            Self::Newest => "p.created_at_unix DESC, p.generated DESC, p.rowid DESC",
+            Self::PinnedFirst => "p.pinned DESC, p.last_played_at DESC, p.title COLLATE NOCASE ASC, p.canonical_id ASC",
+        }
+    }
+}
+
+/// Shared origin/filter modes for the Sounds Library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackSourceFilter {
+    #[default]
+    All,
+    Custom,
+    BuiltIn,
+    Pinned,
+}
+
+impl PackSourceFilter {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "custom" | "generated" | "ai" => Self::Custom,
+            "builtin" | "built_in" | "built-in" | "stock" => Self::BuiltIn,
+            "pinned" | "favorites" => Self::Pinned,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Custom => "custom",
+            Self::BuiltIn => "built_in",
+            Self::Pinned => "pinned",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Custom => "Custom",
+            Self::BuiltIn => "Built-in",
+            Self::Pinned => "Pinned",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Custom,
+            Self::Custom => Self::BuiltIn,
+            Self::BuiltIn => Self::Pinned,
+            Self::Pinned => Self::All,
+        }
+    }
+}
+
+/// Unified query across Touch UI, Companion PWA, and voice `sounds.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PackLibraryQuery {
+    #[serde(default)]
+    pub sort: PackSort,
+    #[serde(default)]
+    pub source: PackSourceFilter,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// Stored row in the SQLite `packs` table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PackRecord {
     pub canonical_id: String,
     pub subject: String,
@@ -79,6 +212,16 @@ pub struct PackRecord {
     pub aliases_ru: String,
     pub qualifier: String,
     pub tags: String,
+    #[serde(default = "default_pack_category")]
+    pub category: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub play_count: u64,
+    #[serde(default)]
+    pub created_at_unix: u64,
+    #[serde(default)]
+    pub variant_labels: String,
     pub generated: bool,
     pub pinned: bool,
     pub size_bytes: u64,
@@ -91,13 +234,22 @@ pub struct PackRecord {
     pub audio_format: String,
 }
 
+fn default_pack_category() -> String {
+    "everyday".to_string()
+}
+
 /// Ranked result returned by `sounds.search` and `PackIndex::list_library`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackSearchHit {
     pub canonical_id: String,
     pub subject: String,
     pub title: String,
+    pub category: String,
     pub qualifier: Option<String>,
+    pub variant_labels: Vec<String>,
+    pub duration_ms: u64,
+    pub play_count: u64,
+    pub created_at_unix: u64,
     pub local_cached: bool,
     pub archived: bool,
     pub generated: bool,
@@ -123,8 +275,14 @@ pub struct PackIndex {
     db: Mutex<Connection>,
 }
 
+const SELECT_PACK_COLUMNS: &str = "p.canonical_id, p.subject, p.title, p.aliases_en, p.aliases_he, p.aliases_ru,
+        p.qualifier, p.tags, p.category, p.duration_ms, p.play_count, p.created_at_unix, p.variant_labels,
+        p.generated, p.pinned, p.size_bytes, p.last_played_at,
+        p.local_path, p.thumb_path, p.archive_uri, p.sha256, p.visual_format, p.audio_format";
+
 const SEARCH_PACKS_FTS_SQL: &str = "SELECT p.canonical_id, p.subject, p.title, p.aliases_en, p.aliases_he, p.aliases_ru,
-       p.qualifier, p.tags, p.generated, p.pinned, p.size_bytes, p.last_played_at,
+       p.qualifier, p.tags, p.category, p.duration_ms, p.play_count, p.created_at_unix, p.variant_labels,
+       p.generated, p.pinned, p.size_bytes, p.last_played_at,
        p.local_path, p.thumb_path, p.archive_uri, p.sha256, p.visual_format, p.audio_format
 FROM packs_fts
 JOIN packs p ON p.rowid = packs_fts.rowid
@@ -149,7 +307,7 @@ impl PackIndex {
     fn from_connection(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(PACK_INDEX_SCHEMA)
             .map_err(|e| format!("init packs schema: {e}"))?;
-        ensure_thumb_path_column(&conn)?;
+        ensure_v3_columns(&conn)?;
         // Prepare the multilingual search when opening the index, before the first UI lookup.
         conn.prepare_cached(SEARCH_PACKS_FTS_SQL)
             .map_err(|e| format!("prepare packs_fts search: {e}"))?;
@@ -171,6 +329,7 @@ impl PackIndex {
                 aliases_ru: "утка, кряква, утёнок".into(),
                 qualifier: String::new(),
                 tags: "animal bird water farm quack".into(),
+                category: "animals".into(),
                 generated: false,
                 pinned: true,
                 size_bytes: 210_000,
@@ -181,6 +340,7 @@ impl PackIndex {
                 sha256: "builtin-duck".into(),
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
+                ..Default::default()
             },
             PackRecord {
                 canonical_id: "dump-truck".into(),
@@ -191,6 +351,7 @@ impl PackIndex {
                 aliases_ru: "самосвал, грузовик".into(),
                 qualifier: String::new(),
                 tags: "vehicle construction engine lorry".into(),
+                category: "vehicles".into(),
                 generated: false,
                 pinned: true,
                 size_bytes: 245_000,
@@ -201,6 +362,7 @@ impl PackIndex {
                 sha256: "builtin-dump-truck".into(),
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
+                ..Default::default()
             },
             PackRecord {
                 canonical_id: "jet".into(),
@@ -211,6 +373,7 @@ impl PackIndex {
                 aliases_ru: "самолёт, самолет, реактивный самолёт".into(),
                 qualifier: String::new(),
                 tags: "vehicle sky aviation aircraft".into(),
+                category: "vehicles".into(),
                 generated: false,
                 pinned: false,
                 size_bytes: 195_000,
@@ -221,6 +384,7 @@ impl PackIndex {
                 sha256: "builtin-jet".into(),
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
+                ..Default::default()
             },
             PackRecord {
                 canonical_id: "hammer".into(),
@@ -231,6 +395,7 @@ impl PackIndex {
                 aliases_ru: "молоток, молоток и гвоздь".into(),
                 qualifier: String::new(),
                 tags: "tool workshop nail bang".into(),
+                category: "everyday".into(),
                 generated: false,
                 pinned: false,
                 size_bytes: 165_000,
@@ -241,6 +406,7 @@ impl PackIndex {
                 sha256: "builtin-hammer".into(),
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
+                ..Default::default()
             },
             PackRecord {
                 canonical_id: "lion".into(),
@@ -251,6 +417,7 @@ impl PackIndex {
                 aliases_ru: "лев, львица".into(),
                 qualifier: String::new(),
                 tags: "animal wild big cat safari roar".into(),
+                category: "animals".into(),
                 generated: false,
                 pinned: false,
                 size_bytes: 185_000,
@@ -261,6 +428,7 @@ impl PackIndex {
                 sha256: "builtin-lion".into(),
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
+                ..Default::default()
             },
         ];
 
@@ -268,17 +436,18 @@ impl PackIndex {
             match self.get(&rec.canonical_id)? {
                 None => self.upsert(&rec)?,
                 Some(existing) if existing.sha256.starts_with("builtin-") => {
-                    // Upgrade legacy built-in alias strings (e.g. removing "big cat" from lion aliases)
-                    // while preserving local_path, pinned, and last_played_at.
+                    // Upgrade legacy built-in alias strings & normalized categories while preserving user stats.
                     if existing.aliases_en != rec.aliases_en
                         || existing.aliases_he != rec.aliases_he
                         || existing.aliases_ru != rec.aliases_ru
+                        || existing.category != rec.category
                     {
                         let mut upgraded = existing;
                         upgraded.aliases_en = rec.aliases_en;
                         upgraded.aliases_he = rec.aliases_he;
                         upgraded.aliases_ru = rec.aliases_ru;
                         upgraded.tags = rec.tags;
+                        upgraded.category = rec.category;
                         self.upsert(&upgraded)?;
                     }
                 }
@@ -289,13 +458,19 @@ impl PackIndex {
     }
 
     pub fn upsert(&self, rec: &PackRecord) -> Result<(), String> {
+        let norm_cat = if rec.category.trim().is_empty() {
+            "everyday"
+        } else {
+            crate::state::normalize_pack_category(&rec.category)
+        };
         let db = self.db.lock().unwrap();
         db.execute(
             "INSERT INTO packs (
                 canonical_id, subject, title, aliases_en, aliases_he, aliases_ru,
-                qualifier, tags, generated, pinned, size_bytes, last_played_at,
+                qualifier, tags, category, duration_ms, play_count, created_at_unix, variant_labels,
+                generated, pinned, size_bytes, last_played_at,
                 local_path, thumb_path, archive_uri, sha256, visual_format, audio_format
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
             ON CONFLICT(canonical_id) DO UPDATE SET
                 subject = excluded.subject,
                 title = excluded.title,
@@ -304,10 +479,15 @@ impl PackIndex {
                 aliases_ru = excluded.aliases_ru,
                 qualifier = excluded.qualifier,
                 tags = excluded.tags,
+                category = excluded.category,
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE packs.duration_ms END,
+                play_count = MAX(packs.play_count, excluded.play_count),
+                created_at_unix = CASE WHEN packs.created_at_unix > 0 THEN packs.created_at_unix ELSE excluded.created_at_unix END,
+                variant_labels = CASE WHEN excluded.variant_labels != '' THEN excluded.variant_labels ELSE packs.variant_labels END,
                 generated = excluded.generated,
                 pinned = excluded.pinned,
                 size_bytes = excluded.size_bytes,
-                last_played_at = excluded.last_played_at,
+                last_played_at = MAX(packs.last_played_at, excluded.last_played_at),
                 local_path = excluded.local_path,
                 thumb_path = excluded.thumb_path,
                 archive_uri = coalesce(excluded.archive_uri, packs.archive_uri),
@@ -322,7 +502,12 @@ impl PackIndex {
                 sanitize_text(&rec.aliases_he, 256),
                 sanitize_text(&rec.aliases_ru, 256),
                 sanitize_text(&rec.qualifier, 128),
-                sanitize_text(&rec.tags, 256),
+                sanitize_text(&rec.tags, 384),
+                norm_cat,
+                rec.duration_ms as i64,
+                rec.play_count as i64,
+                rec.created_at_unix as i64,
+                sanitize_text(&rec.variant_labels, 256),
                 i64::from(rec.generated),
                 i64::from(rec.pinned),
                 rec.size_bytes as i64,
@@ -341,16 +526,10 @@ impl PackIndex {
 
     pub fn get(&self, canonical_id: &str) -> Result<Option<PackRecord>, String> {
         let db = self.db.lock().unwrap();
-        db.query_row(
-            "SELECT canonical_id, subject, title, aliases_en, aliases_he, aliases_ru,
-                    qualifier, tags, generated, pinned, size_bytes, last_played_at,
-                    local_path, thumb_path, archive_uri, sha256, visual_format, audio_format
-             FROM packs WHERE canonical_id = ?1",
-            params![canonical_id],
-            row_to_record,
-        )
-        .optional()
-        .map_err(|e| format!("get pack '{canonical_id}': {e}"))
+        let sql = format!("SELECT {SELECT_PACK_COLUMNS} FROM packs p WHERE p.canonical_id = ?1");
+        db.query_row(&sql, params![canonical_id], row_to_record)
+            .optional()
+            .map_err(|e| format!("get pack '{canonical_id}': {e}"))
     }
 
     /// Mark a Pack evicted from local eMMC hot cache (`local_path = NULL`, `thumb_path = NULL`),
@@ -410,7 +589,7 @@ impl PackIndex {
     pub fn mark_played(&self, canonical_id: &str, played_at: u64) -> Result<(), String> {
         let db = self.db.lock().unwrap();
         db.execute(
-            "UPDATE packs SET last_played_at = ?2 WHERE canonical_id = ?1",
+            "UPDATE packs SET last_played_at = ?2, play_count = play_count + 1 WHERE canonical_id = ?1",
             params![canonical_id, played_at as i64],
         )
         .map_err(|e| format!("mark_played '{canonical_id}': {e}"))?;
@@ -420,17 +599,16 @@ impl PackIndex {
     /// List Grid Library Packs ordered pinned favorites first (`pinned DESC`),
     /// then most recently played (`last_played_at DESC`), then `canonical_id ASC`.
     pub fn list_library(&self, limit: usize) -> Result<Vec<PackSearchHit>, String> {
-        let limit = limit.clamp(1, 200) as i64;
+        let limit = limit.clamp(1, 500) as i64;
         let db = self.db.lock().unwrap();
+        let sql = format!(
+            "SELECT {SELECT_PACK_COLUMNS}
+             FROM packs p
+             ORDER BY p.pinned DESC, p.last_played_at DESC, p.canonical_id ASC
+             LIMIT ?1"
+        );
         let mut stmt = db
-            .prepare(
-                "SELECT canonical_id, subject, title, aliases_en, aliases_he, aliases_ru,
-                        qualifier, tags, generated, pinned, size_bytes, last_played_at,
-                        local_path, thumb_path, archive_uri, sha256, visual_format, audio_format
-                 FROM packs
-                 ORDER BY pinned DESC, last_played_at DESC, canonical_id ASC
-                 LIMIT ?1",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("list_library prepare: {e}"))?;
         let records = stmt
             .query_map(params![limit], row_to_record)
@@ -438,6 +616,192 @@ impl PackIndex {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("list_library collect: {e}"))?;
         Ok(records.into_iter().map(record_to_hit).collect())
+    }
+
+    /// Shared <2 ms SQLite query engine for Touch UI, Companion PWA, and voice `sounds.search`.
+    pub fn query_library(&self, req: &PackLibraryQuery) -> Result<PackSearchResponse, String> {
+        let start = Instant::now();
+        let limit = req.limit.unwrap_or(100).clamp(1, 500) as i64;
+        let raw_query = req.query.as_deref().unwrap_or("").trim();
+        let norm_cat = req
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("all"))
+            .map(crate::state::normalize_pack_category);
+
+        let mut filters: Vec<&'static str> = Vec::new();
+        match req.source {
+            PackSourceFilter::All => {}
+            PackSourceFilter::Custom => filters.push("p.generated = 1"),
+            PackSourceFilter::BuiltIn => filters.push("p.generated = 0"),
+            PackSourceFilter::Pinned => filters.push("p.pinned = 1"),
+        }
+        if norm_cat.is_some() {
+            filters.push("p.category = ?2");
+        }
+
+        let db = self.db.lock().unwrap();
+        let records: Vec<PackRecord> = if !raw_query.is_empty() && raw_query != "*" {
+            if let Some(fts) = build_pack_fts_query(raw_query) {
+                let mut where_parts = vec!["packs_fts MATCH ?1"];
+                where_parts.extend(filters.iter().copied());
+                let where_clause = where_parts.join(" AND ");
+                let limit_param = if norm_cat.is_some() { "?3" } else { "?2" };
+                let sql = format!(
+                    "SELECT {SELECT_PACK_COLUMNS}
+                     FROM packs_fts
+                     JOIN packs p ON p.rowid = packs_fts.rowid
+                     WHERE {where_clause}
+                     ORDER BY bm25(packs_fts) - (CASE WHEN p.local_path IS NOT NULL THEN 0.5 ELSE 0.0 END), {}
+                     LIMIT {limit_param}",
+                    req.sort.order_by_sql()
+                );
+                let mut stmt = db
+                    .prepare(&sql)
+                    .map_err(|e| format!("query_library fts prepare: {e}"))?;
+                let mut run = |q_str: &str| -> Result<Vec<PackRecord>, String> {
+                    if let Some(cat) = norm_cat {
+                        stmt.query_map(params![q_str, cat, limit], row_to_record)
+                            .map_err(|e| format!("query_library fts run: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("query_library fts read: {e}"))
+                    } else {
+                        stmt.query_map(params![q_str, limit], row_to_record)
+                            .map_err(|e| format!("query_library fts run: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("query_library fts read: {e}"))
+                    }
+                };
+                let strict = run(&fts.and_query)?;
+                if !strict.is_empty() || fts.or_query == fts.and_query {
+                    strict
+                } else {
+                    run(&fts.or_query)?
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            let where_clause = if filters.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", filters.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT {SELECT_PACK_COLUMNS}
+                 FROM packs p
+                 {where_clause}
+                 ORDER BY {}
+                 LIMIT ?1",
+                req.sort.order_by_sql()
+            );
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| format!("query_library list prepare: {e}"))?;
+            if let Some(cat) = norm_cat {
+                stmt.query_map(params![limit, cat], row_to_record)
+                    .map_err(|e| format!("query_library list run: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("query_library list read: {e}"))?
+            } else {
+                stmt.query_map(params![limit], row_to_record)
+                    .map_err(|e| format!("query_library list run: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("query_library list read: {e}"))?
+            }
+        };
+
+        let query_us = start.elapsed().as_micros() as u64;
+        let matches = records.into_iter().map(record_to_hit).collect();
+        Ok(PackSearchResponse {
+            query: raw_query.to_string(),
+            query_us,
+            matches,
+        })
+    }
+
+    /// Return close title/subject/alias/variant-label candidates for model-first disambiguation
+    /// (e.g. `"truck"` -> `dump-truck`, `fire-truck`, `garbage-truck`).
+    ///
+    /// STRICTLY excludes broad `tags` (so `"cat"` NEVER treats `"lion"` with tag `"big cat"` as
+    /// a close candidate).
+    pub fn find_close_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<PackSearchHit>, String> {
+        let q_norm = normalize_exact_phrase(query);
+        if q_norm.chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+        let records = self.list_all_records()?;
+        let mut hits: Vec<(bool, u64, PackRecord)> = Vec::new();
+        for rec in records {
+            if rec.local_path.is_none() {
+                continue;
+            }
+            let haystacks = [
+                normalize_exact_phrase(&rec.subject),
+                normalize_exact_phrase(&rec.title),
+                normalize_exact_phrase(&rec.aliases_en),
+                normalize_exact_phrase(&rec.aliases_he),
+                normalize_exact_phrase(&rec.aliases_ru),
+                normalize_exact_phrase(&rec.variant_labels),
+            ];
+            let matched = haystacks.iter().any(|h| {
+                if h.is_empty() {
+                    return false;
+                }
+                let words: Vec<&str> = h.split_whitespace().collect();
+                q_tokens.iter().all(|qt| {
+                    words
+                        .iter()
+                        .any(|w| *w == *qt || (qt.chars().count() >= 4 && w.starts_with(qt)))
+                })
+            });
+            if matched {
+                hits.push((rec.pinned, rec.last_played_at, rec));
+            }
+        }
+        hits.sort_by(|a, b| {
+            (b.0, b.1, a.2.title.to_lowercase()).cmp(&(a.0, a.1, b.2.title.to_lowercase()))
+        });
+        hits.truncate(limit.clamp(1, 24));
+        Ok(hits.into_iter().map(|(_, _, r)| record_to_hit(r)).collect())
+    }
+
+    /// Compact category counts + recent/custom highlights for ~80-token prompt injection.
+    pub fn category_digest(
+        &self,
+        recent_limit: usize,
+    ) -> Result<(Vec<(String, usize)>, Vec<String>), String> {
+        let db = self.db.lock().unwrap();
+        let mut cat_stmt = db
+            .prepare(
+                "SELECT category, COUNT(*) FROM packs WHERE local_path IS NOT NULL GROUP BY category ORDER BY COUNT(*) DESC, category ASC",
+            )
+            .map_err(|e| format!("category_digest cats: {e}"))?;
+        let cats: Vec<(String, usize)> = cat_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize)))
+            .map_err(|e| format!("category_digest query: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("category_digest collect: {e}"))?;
+
+        let mut recent_stmt = db
+            .prepare(
+                "SELECT canonical_id FROM packs WHERE local_path IS NOT NULL
+                 ORDER BY generated DESC, last_played_at DESC, play_count DESC, canonical_id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("category_digest recent: {e}"))?;
+        let recent: Vec<String> = recent_stmt
+            .query_map(params![recent_limit.clamp(1, 24) as i64], |r| r.get(0))
+            .map_err(|e| format!("category_digest recent query: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("category_digest recent collect: {e}"))?;
+        Ok((cats, recent))
     }
 
     /// Fast (<2 ms) SQLite FTS5 keyword search across EN/HE/RU aliases, subjects, qualifiers, and tags.
@@ -477,15 +841,14 @@ impl PackIndex {
                     .map_err(|e| format!("read packs_fts OR: {e}"))?
             }
         } else {
+            let sql = format!(
+                "SELECT {SELECT_PACK_COLUMNS}
+                 FROM packs p
+                 ORDER BY p.pinned DESC, p.last_played_at DESC, p.canonical_id ASC
+                 LIMIT ?1"
+            );
             let mut stmt = db
-                .prepare(
-                    "SELECT canonical_id, subject, title, aliases_en, aliases_he, aliases_ru,
-                            qualifier, tags, generated, pinned, size_bytes, last_played_at,
-                            local_path, thumb_path, archive_uri, sha256, visual_format, audio_format
-                     FROM packs
-                     ORDER BY pinned DESC, last_played_at DESC, canonical_id ASC
-                     LIMIT ?1",
-                )
+                .prepare(&sql)
                 .map_err(|e| format!("list packs: {e}"))?;
             stmt.query_map(params![limit], row_to_record)
                 .map_err(|e| format!("query packs: {e}"))?
@@ -515,14 +878,9 @@ impl PackIndex {
     /// List all Pack records currently in the index.
     pub fn list_all_records(&self) -> Result<Vec<PackRecord>, String> {
         let db = self.db.lock().unwrap();
+        let sql = format!("SELECT {SELECT_PACK_COLUMNS} FROM packs p ORDER BY p.canonical_id ASC");
         let mut stmt = db
-            .prepare(
-                "SELECT canonical_id, subject, title, aliases_en, aliases_he, aliases_ru,
-                        qualifier, tags, generated, pinned, size_bytes, last_played_at,
-                        local_path, thumb_path, archive_uri, sha256, visual_format, audio_format
-                 FROM packs
-                 ORDER BY canonical_id ASC",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("list_all_records prepare: {e}"))?;
         let records = stmt
             .query_map([], row_to_record)
@@ -628,18 +986,40 @@ impl PackIndex {
                         .find(|p| p.is_file())
                         .map(|p| p.display().to_string())
                 });
-            let tags = toml_meta
-                .as_ref()
-                .map(|m| {
-                    let mut t = m.tags.clone();
-                    if let Some(ref cat) = m.category
-                        && !cat.trim().is_empty()
-                    {
-                        t.push(cat.clone());
-                    }
-                    t.join(", ")
-                })
-                .unwrap_or_default();
+            let variant_labels_vec: Vec<String> = entry
+                .images
+                .iter()
+                .filter_map(|img| img.variant_label.as_deref().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let variant_labels = variant_labels_vec.join(", ");
+            let mut tags_vec = entry.tags.clone();
+            for lbl in &variant_labels_vec {
+                if !tags_vec.iter().any(|t| t.eq_ignore_ascii_case(lbl)) {
+                    tags_vec.push(lbl.clone());
+                }
+            }
+            let tags = tags_vec.join(", ");
+            let category = entry
+                .category
+                .as_deref()
+                .map(crate::state::normalize_pack_category)
+                .unwrap_or("everyday")
+                .to_string();
+            let duration_ms = entry
+                .takes
+                .iter()
+                .map(|t| t.duration_ms)
+                .find(|&d| d > 0)
+                .unwrap_or(0);
+            let created_at_unix = std::fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let existing_row = self.get(&entry.id).ok().flatten();
             let visual_format = Path::new(&entry.visual_path)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -673,18 +1053,22 @@ impl PackIndex {
                 aliases_ru: aliases_for("ru"),
                 qualifier: entry.qualifier.clone().unwrap_or_default(),
                 tags,
+                category,
+                duration_ms,
+                play_count: existing_row.as_ref().map(|r| r.play_count).unwrap_or(0),
+                created_at_unix: existing_row
+                    .as_ref()
+                    .map(|r| r.created_at_unix)
+                    .filter(|&ts| ts > 0)
+                    .unwrap_or(created_at_unix),
+                variant_labels,
                 generated: entry.generated,
-                pinned: entry.pinned,
+                pinned: existing_row.as_ref().map(|r| r.pinned).unwrap_or(entry.pinned),
                 size_bytes,
-                last_played_at: self
-                    .get(&entry.id)
-                    .ok()
-                    .flatten()
-                    .map(|existing| existing.last_played_at)
-                    .unwrap_or(0),
+                last_played_at: existing_row.as_ref().map(|r| r.last_played_at).unwrap_or(0),
                 local_path: Some(dir.display().to_string()),
                 thumb_path,
-                archive_uri: None,
+                archive_uri: existing_row.and_then(|r| r.archive_uri),
                 sha256: String::new(),
                 visual_format,
                 audio_format,
@@ -1018,25 +1402,71 @@ fn alias_field_exact_match(raw_aliases: &str, query_norm: &str, multiword_subjec
     false
 }
 
-fn ensure_thumb_path_column(conn: &Connection) -> Result<(), String> {
-    let has_col: bool = conn
-        .prepare("SELECT 1 FROM pragma_table_info('packs') WHERE name = 'thumb_path'")
-        .map_err(|e| format!("check thumb_path column: {e}"))?
-        .exists([])
-        .map_err(|e| format!("query thumb_path column: {e}"))?;
-    if !has_col {
-        conn.execute_batch("ALTER TABLE packs ADD COLUMN thumb_path TEXT")
-            .map_err(|e| format!("migrate add thumb_path: {e}"))?;
+fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
+    let migrations: [(&str, &str); 6] = [
+        ("thumb_path", "ALTER TABLE packs ADD COLUMN thumb_path TEXT"),
+        (
+            "category",
+            "ALTER TABLE packs ADD COLUMN category TEXT NOT NULL DEFAULT 'everyday'",
+        ),
+        (
+            "duration_ms",
+            "ALTER TABLE packs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "play_count",
+            "ALTER TABLE packs ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "created_at_unix",
+            "ALTER TABLE packs ADD COLUMN created_at_unix INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "variant_labels",
+            "ALTER TABLE packs ADD COLUMN variant_labels TEXT NOT NULL DEFAULT ''",
+        ),
+    ];
+    for (col, ddl) in migrations {
+        let has_col: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('packs') WHERE name = ?1")
+            .map_err(|e| format!("check {col} column: {e}"))?
+            .exists(params![col])
+            .map_err(|e| format!("query {col} column: {e}"))?;
+        if !has_col {
+            conn.execute_batch(ddl)
+                .map_err(|e| format!("migrate add {col}: {e}"))?;
+        }
     }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_packs_cat_sort
+         ON packs(category, generated, pinned, last_played_at, play_count, created_at_unix);",
+    )
+    .map_err(|e| format!("create idx_packs_cat_sort: {e}"))?;
     Ok(())
 }
 
 fn record_to_hit(r: PackRecord) -> PackSearchHit {
+    let variant_labels: Vec<String> = r
+        .variant_labels
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
     PackSearchHit {
         canonical_id: r.canonical_id,
         subject: r.subject,
         title: r.title,
+        category: if r.category.trim().is_empty() {
+            "everyday".into()
+        } else {
+            r.category
+        },
         qualifier: (!r.qualifier.is_empty()).then_some(r.qualifier),
+        variant_labels,
+        duration_ms: r.duration_ms,
+        play_count: r.play_count,
+        created_at_unix: r.created_at_unix,
         local_cached: r.local_path.is_some(),
         archived: r.archive_uri.is_some(),
         generated: r.generated,
@@ -1061,16 +1491,21 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PackRecord> {
         aliases_ru: r.get(5)?,
         qualifier: r.get(6)?,
         tags: r.get(7)?,
-        generated: r.get::<_, i64>(8)? != 0,
-        pinned: r.get::<_, i64>(9)? != 0,
-        size_bytes: r.get::<_, i64>(10)?.max(0) as u64,
-        last_played_at: r.get::<_, i64>(11)?.max(0) as u64,
-        local_path: r.get(12)?,
-        thumb_path: r.get(13)?,
-        archive_uri: r.get(14)?,
-        sha256: r.get(15)?,
-        visual_format: r.get(16)?,
-        audio_format: r.get(17)?,
+        category: r.get(8)?,
+        duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+        play_count: r.get::<_, i64>(10)?.max(0) as u64,
+        created_at_unix: r.get::<_, i64>(11)?.max(0) as u64,
+        variant_labels: r.get(12)?,
+        generated: r.get::<_, i64>(13)? != 0,
+        pinned: r.get::<_, i64>(14)? != 0,
+        size_bytes: r.get::<_, i64>(15)?.max(0) as u64,
+        last_played_at: r.get::<_, i64>(16)?.max(0) as u64,
+        local_path: r.get(17)?,
+        thumb_path: r.get(18)?,
+        archive_uri: r.get(19)?,
+        sha256: r.get(20)?,
+        visual_format: r.get(21)?,
+        audio_format: r.get(22)?,
     })
 }
 
@@ -1157,6 +1592,7 @@ mod tests {
             sha256: "abc123".into(),
             visual_format: "jpeg".into(),
             audio_format: "ogg".into(),
+            ..Default::default()
         })
         .unwrap();
         idx.upsert(&PackRecord {
@@ -1168,6 +1604,7 @@ mod tests {
             aliases_ru: "пришелец под водой".into(),
             qualifier: "underwater".into(),
             tags: "scifi water bubbles".into(),
+            category: "fantasy".into(),
             generated: true,
             pinned: false,
             size_bytes: 88_000,
@@ -1178,6 +1615,7 @@ mod tests {
             sha256: "def456".into(),
             visual_format: "jpeg".into(),
             audio_format: "opus".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1349,5 +1787,112 @@ duration_ms = 4200
         assert_eq!(entry.title_for_lang("he"), "משאית זבל");
         assert_eq!(entry.title_for_lang("ru"), "Мусоровоз");
         assert!(entry.images[0].thumb_path.as_deref().unwrap().ends_with("thumb.webp"));
+    }
+
+    #[test]
+    fn query_library_supports_all_sorts_filters_categories_and_close_candidates() {
+        let idx = PackIndex::open_in_memory().unwrap();
+        idx.upsert(&PackRecord {
+            canonical_id: "fire-truck".into(),
+            subject: "fire truck".into(),
+            title: "Fire Truck".into(),
+            aliases_en: "fire truck, fire engine".into(),
+            category: "vehicles".into(),
+            generated: true,
+            pinned: false,
+            created_at_unix: 500,
+            last_played_at: 20,
+            play_count: 1,
+            local_path: Some("packs/fire-truck".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        idx.mark_played("lion", 50).unwrap();
+        idx.mark_played("lion", 51).unwrap();
+        idx.mark_played("lion", 52).unwrap();
+
+        // MostPlayed puts lion (3 plays) first.
+        let mp = idx
+            .query_library(&PackLibraryQuery {
+                sort: PackSort::MostPlayed,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(mp.matches[0].canonical_id, "lion");
+        assert_eq!(mp.matches[0].play_count, 3);
+
+        // Alpha orders alphabetically by title.
+        let alpha = idx
+            .query_library(&PackLibraryQuery {
+                sort: PackSort::Alpha,
+                ..Default::default()
+            })
+            .unwrap();
+        let titles: Vec<&str> = alpha.matches.iter().map(|m| m.title.as_str()).collect();
+        let mut sorted = titles.clone();
+        sorted.sort_by_key(|t| t.to_lowercase());
+        assert_eq!(titles, sorted);
+
+        // Newest puts fire-truck (created_at_unix=500) first.
+        let newest = idx
+            .query_library(&PackLibraryQuery {
+                sort: PackSort::Newest,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(newest.matches[0].canonical_id, "fire-truck");
+
+        // Source filter Custom returns only generated=true packs.
+        let custom = idx
+            .query_library(&PackLibraryQuery {
+                source: PackSourceFilter::Custom,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(custom.matches.len(), 1);
+        assert_eq!(custom.matches[0].canonical_id, "fire-truck");
+
+        // Category filter "vehicles" returns dump-truck, jet, fire-truck (no duck/lion/hammer).
+        let vehicles = idx
+            .query_library(&PackLibraryQuery {
+                category: Some("vehicles".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let vids: Vec<&str> = vehicles.matches.iter().map(|m| m.canonical_id.as_str()).collect();
+        assert!(vids.contains(&"dump-truck") && vids.contains(&"fire-truck") && vids.contains(&"jet"));
+        assert!(!vids.contains(&"duck") && !vids.contains(&"lion"));
+
+        // Close candidates: "truck" finds BOTH dump-truck and fire-truck, whereas "cat" NEVER matches lion!
+        let truck_cands = idx.find_close_candidates("truck", 12).unwrap();
+        let tids: Vec<&str> = truck_cands.iter().map(|m| m.canonical_id.as_str()).collect();
+        assert!(tids.contains(&"dump-truck") && tids.contains(&"fire-truck"), "{tids:?}");
+        let cat_cands = idx.find_close_candidates("cat", 12).unwrap();
+        assert!(cat_cands.is_empty(), "cat must NEVER match lion via tags: {cat_cands:?}");
+
+        // Legacy v2 SQLite DB migrates cleanly to v3 columns without data loss.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE packs (
+                    canonical_id TEXT PRIMARY KEY, subject TEXT NOT NULL, title TEXT NOT NULL,
+                    aliases_en TEXT NOT NULL DEFAULT '', aliases_he TEXT NOT NULL DEFAULT '',
+                    aliases_ru TEXT NOT NULL DEFAULT '', qualifier TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '', generated INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0,
+                    last_played_at INTEGER NOT NULL DEFAULT 0, local_path TEXT,
+                    archive_uri TEXT, sha256 TEXT NOT NULL DEFAULT '',
+                    visual_format TEXT NOT NULL DEFAULT 'jpeg', audio_format TEXT NOT NULL DEFAULT 'wav'
+                );
+                INSERT INTO packs (canonical_id, subject, title, local_path) VALUES ('legacy-owl', 'owl', 'Owl', 'packs/owl');",
+            )
+            .unwrap();
+        }
+        let migrated = PackIndex::open(&db_path).unwrap();
+        let owl = migrated.get("legacy-owl").unwrap().expect("legacy row preserved");
+        assert_eq!(owl.category, "everyday");
+        assert_eq!(owl.play_count, 0);
     }
 }

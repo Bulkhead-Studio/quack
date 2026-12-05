@@ -785,17 +785,97 @@ component SoundLibraryCard inherits Rectangle {
     }
 }
 
+// Calm rounded filter pill used in QuackSoundsLibrary header and category rail.
+component SoundFilterPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> accent-tint: false;
+    in property <bool> still: false;
+    in property <length> pill-height: 40px;
+    in property <length> label-size: 18px;
+    callback clicked();
+
+    width: inner.preferred-width;
+    height: root.pill-height;
+    border-radius: root.pill-height / 2;
+    transform-scale: pill-touch.pressed ? 0.96 : 1.0;
+    background: root.selected
+        ? (pill-touch.pressed ? Theme.accent.darker(0.12) : Theme.accent)
+        : root.accent-tint
+            ? (pill-touch.pressed ? Theme.accent.with-alpha(0.26) : Theme.accent.with-alpha(0.16))
+            : (pill-touch.pressed ? Theme.surface-2 : Theme.surface);
+    border-width: root.selected ? 0px : 1px;
+    border-color: root.accent-tint ? Theme.accent.with-alpha(0.65) : Theme.line;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    animate transform-scale {
+        duration: root.still ? 0ms : 120ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate background {
+        duration: root.still ? 0ms : 140ms;
+        easing: ease-out;
+    }
+
+    inner := HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: root.label-size;
+            font-weight: (root.selected || root.accent-tint) ? 600 : 500;
+            color: root.selected
+                ? Theme.on-accent
+                : root.accent-tint ? Theme.accent : Theme.text-2;
+            vertical-alignment: center;
+        }
+    }
+
+    pill-touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+}
+
+struct SoundCategoryChip {
+    id: string,
+    label: string,
+}
+
 // Quack Voices Grid Library (pure #000000, NEVER shows character, 320x200 thumbnails only).
 export component QuackSoundsLibrary inherits Rectangle {
     in property <[SoundPackTile]> packs: [];
+    in property <string> active-category: "all";
+    in property <string> sort-label: "Sort: Latest";
+    in property <string> source-label: "All packs";
     in-out property <length> scroll-y: 0px;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
     callback pack-opened(string);
     callback pin-toggled(string);
+    callback category-selected(string);
+    callback sort-cycled();
+    callback source-cycled();
     callback back();
     callback talk-clicked();
     callback apps-clicked();
+
+    property <[SoundCategoryChip]> categories: [
+        { id: "all", label: "All" },
+        { id: "animals", label: "Animals" },
+        { id: "vehicles", label: "Vehicles" },
+        { id: "instruments", label: "Instruments" },
+        { id: "nature", label: "Nature" },
+        { id: "everyday", label: "Everyday" },
+        { id: "fantasy", label: "Fantasy" },
+        { id: "scenes", label: "Scenes" },
+    ];
 
     property <bool> portrait: root.width < root.height;
     property <int> grid-cols: root.portrait ? 2 : 3;
@@ -812,14 +892,93 @@ export component QuackSoundsLibrary inherits Rectangle {
         title: "Sounds";
         still: root.still;
         back => { root.back(); }
+
+        SoundFilterPill {
+            label: root.source-label;
+            accent-tint: root.source-label != "All packs";
+            pill-height: 44px;
+            label-size: 17px;
+            still: root.still;
+            clicked => {
+                root.scroll-y = 0px;
+                root.source-cycled();
+            }
+        }
+
+        SoundFilterPill {
+            label: root.sort-label;
+            accent-tint: false;
+            pill-height: 44px;
+            label-size: 17px;
+            still: root.still;
+            clicked => {
+                root.scroll-y = 0px;
+                root.sort-cycled();
+            }
+        }
     }
 
-    // 3-column (landscape) or 2-column (portrait) 16:10 visual grid (reclaimed full height).
+    // 7-category horizontal chip rail (+ All); fits on one row in Landscape, scrolls in Portrait.
     Flickable {
         x: root.grid-x;
-        y: 102px;
+        y: 86px;
         width: root.grid-w;
-        height: root.height - 126px;
+        height: 44px;
+        content-width: max(self.width, category-row.preferred-width);
+        content-height: 44px;
+
+        category-row := HorizontalLayout {
+            x: 0px;
+            y: 2px;
+            height: 40px;
+            spacing: 10px;
+            alignment: start;
+
+            for cat in root.categories: SoundFilterPill {
+                label: cat.label;
+                selected: root.active-category == cat.id;
+                pill-height: 40px;
+                label-size: 18px;
+                still: root.still;
+                clicked => {
+                    root.scroll-y = 0px;
+                    root.category-selected(cat.id);
+                }
+            }
+        }
+    }
+
+    // Calm empty state when the active origin/category filter yields zero packs.
+    if root.packs.length == 0: VerticalLayout {
+        x: root.grid-x;
+        y: 146px;
+        width: root.grid-w;
+        height: root.height - 174px;
+        alignment: center;
+        spacing: 10px;
+
+        Text {
+            text: "No sounds in this filter";
+            font-size: 26px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: "Tap All or switch origin to browse your full library.";
+            font-size: 18px;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+        }
+    }
+
+    // 3-column (landscape) or 2-column (portrait) 16:10 visual grid (keeps y>=772px dark safe area).
+    if root.packs.length > 0: Flickable {
+        x: root.grid-x;
+        y: 146px;
+        width: root.grid-w;
+        height: root.height - 174px;
         content-height: max(self.height, ceil(root.packs.length / root.grid-cols) * (222px + root.card-gap) - root.card-gap);
         viewport-y <=> root.scroll-y;
 

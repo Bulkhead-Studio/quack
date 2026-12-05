@@ -37,9 +37,11 @@ use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
+pub use crate::state::VALID_PACK_CATEGORIES;
 use crate::state::{
     SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
     normalize_focal_coord, normalize_lang_tag, normalize_portrait_mode, normalize_subject,
+    try_normalize_pack_category as normalize_pack_category,
 };
 use crate::system2::{System2Request, System2Role, System2Router};
 
@@ -56,35 +58,6 @@ pub const THUMB_WIDTH: u32 = 320;
 pub const THUMB_HEIGHT: u32 = 200;
 /// Hard Nest-Hub-grade SFX ceiling (4.8 s tolerance for 4.5 s mastered target + framing).
 pub const MAX_SFX_DURATION_MS: u64 = 4_800;
-/// Valid top-level UI/browse categories (7 clean buckets; kept intentionally small).
-pub const VALID_PACK_CATEGORIES: &[&str] = &[
-    "animals",
-    "vehicles",
-    "instruments",
-    "nature",
-    "everyday",
-    "fantasy",
-    "scenes",
-];
-
-/// Normalize any legacy/freeform category string into one of the 7 clean UI categories.
-pub fn normalize_pack_category(raw: &str) -> Option<&'static str> {
-    let low = raw.trim().to_ascii_lowercase();
-    match low.as_str() {
-        "animals" | "animal" | "pets" | "pet" | "farm" | "safari" | "birds" | "bird"
-        | "ocean" | "forest" | "reptiles_insects" | "dinosaurs" | "dinosaur" | "wildlife" => {
-            Some("animals")
-        }
-        "vehicles" | "vehicle" | "transport" | "transportation" | "emergency" => Some("vehicles"),
-        "instruments" | "instrument" | "music" | "musical" => Some("instruments"),
-        "nature" | "weather" | "ambient" | "environment" => Some("nature"),
-        "everyday" | "household" | "home" | "tools" | "kitchen" | "people" | "fun"
-        | "people_fun" => Some("everyday"),
-        "fantasy" | "mythical" | "scifi" | "sci-fi" | "magic" | "creatures" => Some("fantasy"),
-        "scenes" | "scene" | "world_scenes" | "soundscapes" | "story" => Some("scenes"),
-        _ => None,
-    }
-}
 
 /// Configurable storage budget (defaults to 128 MiB = 16 MiB staging + 112 MiB installed).
 #[derive(Debug, Clone, Copy)]
@@ -1117,7 +1090,10 @@ impl SoundsPipeline {
             );
         }
 
-        if !archive_path.is_dir() || !archive_path.join("manifest.json").is_file() {
+        if !archive_path.is_dir()
+            || (!archive_path.join("pack.toml").is_file()
+                && !archive_path.join("manifest.json").is_file())
+        {
             return Err(format!(
                 "rehydrate_unavailable: archive directory '{}' missing",
                 archive_path.display()
@@ -1154,11 +1130,13 @@ impl SoundsPipeline {
             }
         }
         manifest.last_used_unix = now_unix();
-        let updated_manifest = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| format!("serialize rehydrated manifest: {e}"))?;
-        tokio::fs::write(stage_path.join("manifest.json"), &updated_manifest)
-            .await
-            .map_err(|e| format!("write rehydrated manifest: {e}"))?;
+        if stage_path.join("manifest.json").is_file() {
+            let updated_manifest = serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("serialize rehydrated manifest: {e}"))?;
+            tokio::fs::write(stage_path.join("manifest.json"), &updated_manifest)
+                .await
+                .map_err(|e| format!("write rehydrated manifest: {e}"))?;
+        }
 
         // Enforce 112 MiB installed cap before atomic swap.
         self.evict_for_install(manifest.total_bytes, manifest.pinned, &manifest.id)?;
@@ -1211,6 +1189,7 @@ impl SoundsPipeline {
                 visual_path: vp.clone(),
                 images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
                 takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
+                ..Default::default()
             }
         });
         self.catalog.register_pack(entry);
@@ -1218,11 +1197,24 @@ impl SoundsPipeline {
         Ok(manifest)
     }
 
-    /// Toggle pin status on a Pack in SQLite FTS5, on-disk manifest (if locally installed),
-    /// and live SoundsCatalog so favorites are protected from 112 MiB LRU eviction.
+    /// Toggle pin status on a Pack in SQLite FTS5, on-disk `pack.toml` (and legacy `manifest.json`
+    /// if present), and live SoundsCatalog so favorites are protected from 112 MiB LRU eviction.
     pub fn set_pinned(&self, canonical_id: &str, pinned: bool) -> Result<PackRecord, String> {
         let updated = self.pack_index.set_pinned(canonical_id, pinned)?;
-        let manifest_path = self.installed_dir().join(canonical_id).join("manifest.json");
+        let pack_dir = self.installed_dir().join(canonical_id);
+        let toml_path = pack_dir.join("pack.toml");
+        if toml_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&toml_path)
+            && let Ok(mut parsed) = toml::from_str::<SoundPackTomlManifest>(&raw)
+        {
+            parsed.pinned = pinned;
+            if let Ok(serialized) = toml::to_string_pretty(&parsed) {
+                let tmp = toml_path.with_extension("toml.tmp");
+                let _ = std::fs::write(&tmp, serialized.as_bytes());
+                let _ = std::fs::rename(&tmp, &toml_path);
+            }
+        }
+        let manifest_path = pack_dir.join("manifest.json");
         if manifest_path.is_file()
             && let Ok(raw) = std::fs::read_to_string(&manifest_path)
             && let Ok(mut manifest) = serde_json::from_str::<PackManifest>(&raw)
@@ -1811,6 +1803,7 @@ impl SoundsPipeline {
                 .map(String::from),
             category: resolved_category.clone(),
             thumb: Some(thumb_file.clone()),
+            thumb_sha256: Some(thumb_sha256.clone()),
             tags: pack_tags.clone(),
             generated: visual.generated || audio.generated,
             pinned,
@@ -1823,7 +1816,8 @@ impl SoundsPipeline {
             .await
             .map_err(|e| format!("write staged pack.toml: {e}"))?;
 
-        let mut manifest = PackManifest {
+        let now_ts = now_unix();
+        let manifest = PackManifest {
             schema_version: 1,
             id: pack_id.clone(),
             subject: subject.trim().to_string(),
@@ -1858,22 +1852,14 @@ impl SoundsPipeline {
             duration_ms: audio_info.duration_ms,
             provenance_visual: visual.provenance,
             provenance_audio: audio.provenance,
-            total_bytes: 0,
-            last_used_unix: now_unix(),
+            total_bytes: compact_visual_bytes.len() as u64
+                + thumb_bytes
+                + audio.bytes.len() as u64
+                + toml_text.len() as u64,
+            last_used_unix: now_ts,
         };
-        let manifest_bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-        manifest.total_bytes = compact_visual_bytes.len() as u64
-            + thumb_bytes
-            + audio.bytes.len() as u64
-            + manifest_bytes.len() as u64;
-        let final_manifest_bytes =
-            serde_json::to_vec_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-        tokio::fs::write(stage_path.join("manifest.json"), &final_manifest_bytes)
-            .await
-            .map_err(|e| format!("write staged manifest: {e}"))?;
 
-        // Re-verify manifest + checksums from staging disk before atomic swap.
+        // Re-verify staged `pack.toml` + media integrity from staging disk before atomic swap.
         verify_staged_pack(stage_path)?;
 
         if self.is_cancelled(job_id) {
@@ -1943,6 +1929,36 @@ impl SoundsPipeline {
         {
             tag_parts.push(cat.clone());
         }
+        let category_str = resolved_category
+            .as_deref()
+            .map(crate::state::normalize_pack_category)
+            .unwrap_or("everyday")
+            .to_string();
+        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
+            let vp = dest.join(&manifest.visual_file).display().to_string();
+            let ap = dest.join(&manifest.audio_file).display().to_string();
+            SoundPackEntry {
+                id: manifest.id.clone(),
+                subject: manifest.subject.clone(),
+                title: manifest.title.clone(),
+                titles: titles.clone(),
+                category: Some(category_str.clone()),
+                tags: pack_tags.clone(),
+                qualifier: manifest.qualifier.clone(),
+                generated: manifest.generated,
+                pinned: manifest.pinned,
+                visual_path: vp.clone(),
+                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
+                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
+            }
+        });
+        let variant_labels = entry
+            .images
+            .iter()
+            .filter_map(|i| i.variant_label.as_deref().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
         let tags = tag_parts.join(", ");
         self.pack_index.upsert(&PackRecord {
             canonical_id: manifest.id.clone(),
@@ -1953,6 +1969,11 @@ impl SoundsPipeline {
             aliases_ru,
             qualifier: manifest.qualifier.clone().unwrap_or_default(),
             tags,
+            category: category_str,
+            duration_ms: manifest.duration_ms,
+            play_count: 0,
+            created_at_unix: now_ts,
+            variant_labels,
             generated: manifest.generated,
             pinned: manifest.pinned,
             size_bytes: manifest.total_bytes,
@@ -1967,23 +1988,6 @@ impl SoundsPipeline {
             visual_format: manifest.visual_format.clone(),
             audio_format: manifest.audio_format.clone(),
         })?;
-
-        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
-            let vp = dest.join(&manifest.visual_file).display().to_string();
-            let ap = dest.join(&manifest.audio_file).display().to_string();
-            SoundPackEntry {
-                id: manifest.id.clone(),
-                subject: manifest.subject.clone(),
-                title: manifest.title.clone(),
-                titles: titles.clone(),
-                qualifier: manifest.qualifier.clone(),
-                generated: manifest.generated,
-                pinned: manifest.pinned,
-                visual_path: vp.clone(),
-                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
-                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
-            }
-        });
         self.catalog.register_pack(entry);
 
         // 10. Turn-ID & Presentation-ID fencing for Ready prompt.
@@ -2516,35 +2520,100 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
     })
 }
 
-/// Verify staged Pack manifest, file presence, and SHA-256 checksums on disk.
+/// Verify staged Pack manifest (`pack.toml` primary, legacy `manifest.json` fallback),
+/// file presence, dimensions, audio validity, and SHA-256 checksums on disk.
 pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
-    let raw = std::fs::read_to_string(stage_dir.join("manifest.json"))
-        .map_err(|e| format!("read staged manifest: {e}"))?;
-    let manifest: PackManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("parse staged manifest: {e}"))?;
-    if manifest.schema_version != 1 || manifest.id.is_empty() || manifest.subject.is_empty() {
-        return Err("invalid pack manifest schema".into());
+    let legacy_json = stage_dir.join("manifest.json");
+    if legacy_json.is_file() {
+        let raw = std::fs::read_to_string(&legacy_json)
+            .map_err(|e| format!("read staged manifest: {e}"))?;
+        let manifest: PackManifest =
+            serde_json::from_str(&raw).map_err(|e| format!("parse staged manifest: {e}"))?;
+        if manifest.schema_version != 1 || manifest.id.is_empty() || manifest.subject.is_empty() {
+            return Err("invalid pack manifest schema".into());
+        }
+        let visual_path = resolve_safe_stage_path(stage_dir, &manifest.visual_file)
+            .map_err(|e| format!("read staged visual: {e}"))?;
+        let audio_path = resolve_safe_stage_path(stage_dir, &manifest.audio_file)
+            .map_err(|e| format!("read staged audio: {e}"))?;
+        let visual_bytes =
+            std::fs::read(&visual_path).map_err(|e| format!("read staged visual: {e}"))?;
+        let audio_bytes =
+            std::fs::read(&audio_path).map_err(|e| format!("read staged audio: {e}"))?;
+        if sha256_hex(&visual_bytes) != manifest.visual_sha256 {
+            return Err("visual SHA-256 checksum mismatch".into());
+        }
+        if sha256_hex(&audio_bytes) != manifest.audio_sha256 {
+            return Err("audio SHA-256 checksum mismatch".into());
+        }
+        if let Some(ref tf) = manifest.thumb_file {
+            let thumb_path = resolve_safe_stage_path(stage_dir, tf)
+                .map_err(|e| format!("read staged thumb: {e}"))?;
+            let tb = std::fs::read(&thumb_path).map_err(|e| format!("read staged thumb: {e}"))?;
+            if let Some(ref expected_sha) = manifest.thumb_sha256
+                && sha256_hex(&tb) != *expected_sha
+            {
+                return Err("thumbnail SHA-256 checksum mismatch".into());
+            }
+            check_image_header_bounds(&tb, "staged thumbnail")?;
+            let timg = image::load_from_memory(&tb)
+                .map_err(|e| format!("invalid staged thumbnail: {e}"))?;
+            if timg.width() != THUMB_WIDTH || timg.height() != THUMB_HEIGHT {
+                return Err(format!(
+                    "thumbnail dimensions {}x{} do not match {THUMB_WIDTH}x{THUMB_HEIGHT}",
+                    timg.width(),
+                    timg.height()
+                ));
+            }
+        }
+        let (w, h) = validate_visual_bytes(&visual_bytes)?;
+        if w != manifest.width || h != manifest.height {
+            return Err("manifest dimensions do not match decoded visual".into());
+        }
+        let _ = validate_audio_bytes(&audio_bytes)?;
+        return Ok(manifest);
     }
-    let visual_path = resolve_safe_stage_path(stage_dir, &manifest.visual_file)
+
+    let toml_path = stage_dir.join("pack.toml");
+    let raw = std::fs::read_to_string(&toml_path)
+        .map_err(|e| format!("read staged pack.toml: {e}"))?;
+    let parsed: SoundPackTomlManifest =
+        toml::from_str(&raw).map_err(|e| format!("parse staged pack.toml: {e}"))?;
+    if parsed.id.trim().is_empty() || parsed.subject.trim().is_empty() {
+        return Err("invalid pack.toml schema".into());
+    }
+    let visual_rel = parsed
+        .images
+        .first()
+        .map(|i| i.path.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "pack.toml missing primary visual".to_string())?;
+    let audio_rel = parsed
+        .takes
+        .first()
+        .map(|t| t.path.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "pack.toml missing primary audio".to_string())?;
+    let visual_path = resolve_safe_stage_path(stage_dir, visual_rel)
         .map_err(|e| format!("read staged visual: {e}"))?;
-    let audio_path = resolve_safe_stage_path(stage_dir, &manifest.audio_file)
+    let audio_path = resolve_safe_stage_path(stage_dir, audio_rel)
         .map_err(|e| format!("read staged audio: {e}"))?;
     let visual_bytes =
         std::fs::read(&visual_path).map_err(|e| format!("read staged visual: {e}"))?;
     let audio_bytes =
         std::fs::read(&audio_path).map_err(|e| format!("read staged audio: {e}"))?;
-    if sha256_hex(&visual_bytes) != manifest.visual_sha256 {
-        return Err("visual SHA-256 checksum mismatch".into());
-    }
-    if sha256_hex(&audio_bytes) != manifest.audio_sha256 {
-        return Err("audio SHA-256 checksum mismatch".into());
-    }
-    if let Some(ref tf) = manifest.thumb_file {
+    let (width, height) = validate_visual_bytes(&visual_bytes)?;
+    let audio_info = validate_audio_bytes(&audio_bytes)?;
+
+    let mut thumb_bytes = 0u64;
+    let mut thumb_sha256_actual: Option<String> = None;
+    if let Some(ref tf) = parsed.thumb {
         let thumb_path = resolve_safe_stage_path(stage_dir, tf)
             .map_err(|e| format!("read staged thumb: {e}"))?;
         let tb = std::fs::read(&thumb_path).map_err(|e| format!("read staged thumb: {e}"))?;
-        if let Some(ref expected_sha) = manifest.thumb_sha256
-            && sha256_hex(&tb) != *expected_sha
+        let actual = sha256_hex(&tb);
+        if let Some(ref expected) = parsed.thumb_sha256
+            && actual != *expected
         {
             return Err("thumbnail SHA-256 checksum mismatch".into());
         }
@@ -2558,13 +2627,52 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
                 timg.height()
             ));
         }
+        thumb_bytes = tb.len() as u64;
+        thumb_sha256_actual = Some(actual);
     }
-    let (w, h) = validate_visual_bytes(&visual_bytes)?;
-    if w != manifest.width || h != manifest.height {
-        return Err("manifest dimensions do not match decoded visual".into());
-    }
-    let _ = validate_audio_bytes(&audio_bytes)?;
-    Ok(manifest)
+
+    let visual_format = Path::new(visual_rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let total_bytes =
+        visual_bytes.len() as u64 + audio_bytes.len() as u64 + thumb_bytes + raw.len() as u64;
+    Ok(PackManifest {
+        schema_version: 1,
+        id: parsed.id,
+        subject: parsed.subject,
+        title: parsed.title,
+        qualifier: parsed.qualifier,
+        generated: parsed.generated,
+        pinned: parsed.pinned,
+        visual_file: visual_rel.to_string(),
+        thumb_file: parsed.thumb,
+        audio_file: audio_rel.to_string(),
+        visual_format,
+        audio_format: audio_info.format,
+        visual_sha256: sha256_hex(&visual_bytes),
+        thumb_sha256: thumb_sha256_actual,
+        thumb_bytes,
+        audio_sha256: sha256_hex(&audio_bytes),
+        width,
+        height,
+        sample_rate: audio_info.sample_rate,
+        channels: audio_info.channels,
+        duration_ms: audio_info.duration_ms,
+        provenance_visual: parsed
+            .images
+            .first()
+            .and_then(|i| i.provenance.clone())
+            .unwrap_or_default(),
+        provenance_audio: parsed
+            .takes
+            .first()
+            .and_then(|t| t.provenance.clone())
+            .unwrap_or_default(),
+        total_bytes,
+        last_used_unix: now_unix(),
+    })
 }
 
 /// Encode a solid RGB PNG of arbitrary dimensions.
@@ -3174,6 +3282,7 @@ mod tests {
                 SoundTake::new("dog-take-1", "packs/dog/take_1.ogg"),
                 SoundTake::new("dog-take-2", "packs/dog/take_2.ogg"),
             ],
+            ..Default::default()
         };
         dog_pack.images[0].normalize_framing();
         catalog.register_pack(dog_pack.clone());
@@ -3581,6 +3690,7 @@ mod tests {
                 visual_format: "jpeg".into(),
                 audio_format: "wav".into(),
                 sha256: String::new(),
+                ..Default::default()
             })
             .unwrap();
         let pipeline = SoundsPipeline::new(

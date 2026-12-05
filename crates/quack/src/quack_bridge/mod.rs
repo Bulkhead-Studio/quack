@@ -299,6 +299,7 @@ pub struct QuackApplianceController {
     #[cfg(feature = "qa")]
     qa_home_fixture: Option<Arc<crate::quack_qa::QaDemoHomeAdapter>>,
     qa_silence_seq: Mutex<u64>,
+    sounds_library_query: Mutex<quack_agent::pack_index::PackLibraryQuery>,
     touch_tx: tokio::sync::mpsc::UnboundedSender<TouchCommand>,
     offline_nav_cancel: Arc<tokio::sync::watch::Sender<u64>>,
 }
@@ -645,6 +646,7 @@ impl QuackApplianceController {
             #[cfg(feature = "qa")]
             qa_home_fixture,
             qa_silence_seq: Mutex::new(0),
+            sounds_library_query: Mutex::new(quack_agent::pack_index::PackLibraryQuery::default()),
             tokio_rt,
             runtime,
             model: cfg.quack.model.clone(),

@@ -718,10 +718,14 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_outgoing_pose(&self, i: Image);
     fn set_character_swap_t(&self, t: f32);
     fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]);
+    fn set_sounds_library_filters(&self, category: &str, sort_label: &str, source_label: &str);
     fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize;
     fn sounds_tile_count(&self) -> usize;
     fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static);
     fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static);
+    fn on_sounds_category_selected(&self, f: impl Fn(String) + 'static);
+    fn on_sounds_sort_cycled(&self, f: impl Fn() + 'static);
+    fn on_sounds_source_cycled(&self, f: impl Fn() + 'static);
     fn set_jobs(&self, jobs: &[JobCardView]);
     fn set_jobs_sheet_open(&self, open: bool);
     fn get_jobs_sheet_open(&self) -> bool;
@@ -2442,11 +2446,25 @@ macro_rules! impl_screen {
             fn sounds_tile_count(&self) -> usize {
                 $m::CompanionWindow::get_sounds_library_packs(self).row_count()
             }
+            fn set_sounds_library_filters(&self, category: &str, sort_label: &str, source_label: &str) {
+                $m::CompanionWindow::set_sounds_active_category(self, category.into());
+                $m::CompanionWindow::set_sounds_sort_label(self, sort_label.into());
+                $m::CompanionWindow::set_sounds_source_label(self, source_label.into());
+            }
             fn on_sounds_pack_opened(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_sounds_pack_opened(self, move |s| f(s.into()))
             }
             fn on_sounds_pin_toggled(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_sounds_pin_toggled(self, move |s| f(s.into()))
+            }
+            fn on_sounds_category_selected(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_sounds_category_selected(self, move |s| f(s.into()))
+            }
+            fn on_sounds_sort_cycled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_sort_cycled(self, f)
+            }
+            fn on_sounds_source_cycled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_sounds_source_cycled(self, f)
             }
             fn set_jobs(&self, jobs: &[JobCardView]) {
                 let mut badge_count = 0i32;

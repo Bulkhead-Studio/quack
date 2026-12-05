@@ -37,7 +37,8 @@ pub struct QuackUiDriver {
     pub(super) player: Player,
     pub(super) core_tx: std::sync::mpsc::Sender<CoreEvent>,
     pub(super) sound_thumbs: HashMap<String, Image>,
-    pub(super) sound_library_projection: Option<(u64, LocaleConfig)>,
+    pub(super) sound_library_projection:
+        Option<(u64, Option<u64>, LocaleConfig, quack_agent::pack_index::PackLibraryQuery)>,
     pub(super) sound_assets_revision: Option<u64>,
     pub(super) last_sync: Instant,
     pub(super) sound: super::media::SoundPresentationState,

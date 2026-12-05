@@ -122,6 +122,24 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_sounds_category_selected(move |category| {
+                c.set_sounds_category(&category);
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_sounds_sort_cycled(move || {
+                c.cycle_sounds_sort();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_sounds_source_cycled(move || {
+                c.cycle_sounds_source();
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_sounds_active_pin_toggled(move || {
                 if let Some(sound) = c.runtime.ctx.sounds.active()
                     && let Some(pack) = c.runtime.ctx.sounds.get_pack(&sound.pack_id)

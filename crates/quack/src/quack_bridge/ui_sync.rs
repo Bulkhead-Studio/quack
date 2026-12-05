@@ -11,11 +11,13 @@ impl QuackApplianceController {
     pub fn sync_runtime_to_screen(&self, screen: &impl Screen) {
         self.project_runtime_to_screen(screen, None, false);
         let ctx = &self.runtime.ctx;
+        let query = self.sounds_library_query();
         Self::project_sound_library(
             screen,
             ctx.sounds.list_packs(),
             &HashMap::new(),
             &ctx.locale(),
+            &query,
         );
     }
 

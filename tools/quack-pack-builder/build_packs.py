@@ -1160,7 +1160,14 @@ def write_pcm16_wav(path: Path, samples: list[int], sr: int = 48000) -> None:
 def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
     n = len(pcm) // 2
     if n == 0:
-        return {"samples": 0, "duration_ms": 0, "peak": 0, "first_2ms_peak": 0, "rms_dbfs": -120.0}
+        return {
+            "samples": 0,
+            "duration_ms": 0,
+            "peak": 0,
+            "first_2ms_peak": 0,
+            "rms_dbfs": -120.0,
+            "active_ratio": 0.0,
+        }
     samples = struct.unpack(f"<{n}h", pcm[: n * 2])
     first_2ms_n = min(n, int(sr * 0.002))  # 96 samples @ 48 kHz
     first_2ms_peak = max(abs(s) for s in samples[:first_2ms_n])
@@ -1168,6 +1175,19 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
     sq_sum = sum(s * s for s in samples)
     rms = math.sqrt(sq_sum / n)
     rms_dbfs = 20.0 * math.log10(rms / 32768.0) if rms > 0 else -120.0
+    # Active-energy frame ratio (50 ms frames >= -38 dBFS ≈ 412 counts).
+    hop = max(1, sr // 20)
+    active_frames = 0
+    total_frames = 0
+    for i in range(0, n, hop):
+        chunk = samples[i : i + hop]
+        if len(chunk) < hop // 2:
+            continue
+        total_frames += 1
+        frame_rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
+        if frame_rms >= 412.0:
+            active_frames += 1
+    active_ratio = (active_frames / total_frames) if total_frames > 0 else 0.0
     # Compact 16-bin envelope fingerprint for take deduplication.
     bin_sz = max(1, n // 16)
     env = []
@@ -1185,12 +1205,13 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
         "peak": peak,
         "first_2ms_peak": first_2ms_peak,
         "rms_dbfs": rms_dbfs,
+        "active_ratio": round(active_ratio, 3),
         "envelope": env,
     }
 
 
-def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float = 5.5) -> tuple[int, int]:
-    """Trim leading/trailing silence and locate the most energetic 1.5-5.5 s window (sample indices)."""
+def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float = 4.5) -> tuple[int, int]:
+    """Trim leading/trailing silence using P75-floor gating and select the most energetic <=4.5 s window."""
     n = len(samples)
     if n < sr // 3:
         return 0, n
@@ -1204,17 +1225,21 @@ def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float
     if not energies:
         return 0, n
     peak_e = max(energies)
-    if peak_e < 120.0:
+    if peak_e < 160.0:
         return 0, 0
 
-    thresh = max(peak_e * 0.08, 120.0)
+    # P75-floor gating resists brief ignition clunks / hammer transients that would skew peak_e.
+    sorted_e = sorted(energies)
+    p75 = sorted_e[int(0.75 * (len(sorted_e) - 1))]
+    thresh = max(p75 * 0.15, 160.0)
     first_idx = next((i for i, e in enumerate(energies) if e >= thresh), 0)
     last_idx = len(energies) - 1 - next((i for i, e in enumerate(reversed(energies)) if e >= thresh), 0)
     start_s = max(0.0, first_idx * 0.05 - 0.02)
-    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.08)
+    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.06)
 
-    if end_s - start_s > max_sec:
-        win_frames = int(round(min(max_sec, 4.8) / 0.05))
+    cap_sec = min(max_sec, 4.5)
+    if end_s - start_s > cap_sec:
+        win_frames = max(1, int(round(cap_sec / 0.05)))
         best_i = first_idx
         cur = sum(energies[first_idx : first_idx + win_frames])
         best_sum = cur
@@ -1224,7 +1249,7 @@ def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float
                 best_sum = cur
                 best_i = i
         start_s = best_i * 0.05
-        end_s = min(n / sr, start_s + min(max_sec, 4.8))
+        end_s = min(n / sr, start_s + cap_sec)
     return int(round(start_s * sr)), min(n, int(round(end_s * sr)))
 
 
@@ -1234,8 +1259,9 @@ def master_audio_take(
     audio_format: str,
     tmpdir: Path,
 ) -> tuple[bool, dict[str, Any], str]:
-    """Pure-Python deterministic DSP mastering: trim silence, DC remove, -14 LUFS loudness norm,
-    -2 dBFS true-peak ceiling, 12 ms fade-in / 25 ms fade-out, encode Opus/WAV & verify <300 counts in first 2 ms."""
+    """Nest-grade deterministic DSP mastering: P75 silence trim, 0.65 s active floor, <=4.5 s cap,
+    -16 LUFS active loudness norm, -1.5 dBFS soft-knee limiter, 20 ms attack / 80 ms Hann fade-out,
+    active_ratio >= 0.70, and <300 counts in first 2 ms."""
     raw_path = tmpdir / "raw_input.audio"
     raw_path.write_bytes(raw_bytes)
     try:
@@ -1244,22 +1270,22 @@ def master_audio_take(
         return False, {}, f"ffmpeg decode failed: {e}"
 
     n_raw = len(pcm_raw) // 2
-    if n_raw < 4800:
-        return False, {}, "audio too short"
+    if n_raw < int(0.65 * 48000):
+        return False, {}, "audio too short (<0.65s)"
     sr = 48000
     raw_samples = struct.unpack(f"<{n_raw}h", pcm_raw[: n_raw * 2])
 
-    start_i, end_i = find_active_window(raw_samples, sr=sr, max_sec=5.5)
+    start_i, end_i = find_active_window(raw_samples, sr=sr, max_sec=4.5)
     active_len = end_i - start_i
-    if active_len < int(0.35 * sr):
-        return False, {}, f"audio too short or silent ({active_len / sr:.2f}s)"
+    if active_len < int(0.65 * sr):
+        return False, {}, f"audio active span too short ({active_len / sr:.2f}s < 0.65s)"
 
     seg = list(raw_samples[start_i:end_i])
     # 1. Remove DC offset.
     dc = sum(seg) / len(seg)
     floats = [(s - dc) / 32768.0 for s in seg]
 
-    # 2. Gated active-frame loudness normalization to -14 LUFS (~ -14 dBFS active RMS).
+    # 2. Gated active-frame loudness normalization to -16 LUFS (~ -16 dBFS active RMS).
     frame_sz = sr // 10  # 100 ms blocks
     block_powers = []
     for i in range(0, len(floats), frame_sz):
@@ -1277,11 +1303,11 @@ def master_audio_take(
     if active_rms < 1e-4:
         return False, {}, "active RMS silent"
 
-    target_rms = 10.0 ** (-14.0 / 20.0)  # -14 dBFS
-    ceiling = 10.0 ** (-2.0 / 20.0)      # -2 dBFS (~0.7943 -> ~26027 counts)
+    target_rms = 10.0 ** (-16.0 / 20.0)  # -16 dBFS
+    ceiling = 10.0 ** (-1.5 / 20.0)      # -1.5 dBFS (~0.8414 -> ~27570 counts)
     gain = min(target_rms / active_rms, 12.0)  # cap noise boost at +21.6 dB
 
-    # Apply gain + soft-knee peak limiting at -2 dBFS ceiling.
+    # Apply gain + soft-knee peak limiting at -1.5 dBFS ceiling.
     knee = ceiling * 0.88
     scaled = []
     for x in floats:
@@ -1294,28 +1320,25 @@ def master_audio_take(
             y = math.copysign(min(ay, ceiling), y)
         scaled.append(y)
 
-    # 3. Pad trailing silence if percussive sound < 1.5 s; clamp to <= 5.9 s.
-    min_len = int(1.5 * sr)
-    max_len = int(5.9 * sr)
-    if len(scaled) < min_len:
-        scaled.extend([0.0] * (min_len - len(scaled)))
-    elif len(scaled) > max_len:
+    # 3. Never pad short clips with artificial trailing silence; hard-cap at 4.5 s.
+    max_len = int(4.5 * sr)
+    if len(scaled) > max_len:
         scaled = scaled[:max_len]
 
-    # 4. Apply 12 ms fade-in + 25 ms fade-out (with 3 ms zero guard fallback if Opus codec ringing >= 300).
+    # 4. Apply 20 ms cubic/raised-sine attack + 80 ms Hann fade-out (with 3 ms zero guard retry).
     for attempt in range(2):
         lead_zeros = 0 if attempt == 0 else int(0.003 * sr)
-        fade_in_n = int((0.012 if attempt == 0 else 0.020) * sr)
-        fade_out_n = int(0.025 * sr)
+        fade_in_n = int((0.020 if attempt == 0 else 0.028) * sr)
+        fade_out_n = int(0.080 * sr)
 
         buf = ([0.0] * lead_zeros) + list(scaled)
-        if len(buf) > int(6.0 * sr):
-            buf = buf[: int(6.0 * sr)]
+        if len(buf) > max_len:
+            buf = buf[:max_len]
 
-        # Raised half-sine / squared-sine fade-in keeps the first 2 ms ultra-gentle (<300 counts).
+        # Cubic fade-in keeps the first 2 ms ultra-gentle (<300 counts).
         for i in range(min(fade_in_n, len(buf) - lead_zeros)):
             t = i / max(fade_in_n, 1)
-            env = math.sin(0.5 * math.pi * t) ** 2
+            env = t * t * t
             buf[lead_zeros + i] *= env
         for i in range(min(fade_out_n, len(buf))):
             t = i / max(fade_out_n, 1)
@@ -1366,8 +1389,10 @@ def master_audio_take(
         decoded_pcm = decode_to_pcm16_48k(primary_path)
         stats = analyze_pcm16(decoded_pcm, sr=sr)
 
-        if stats["duration_ms"] < 1400 or stats["duration_ms"] > 6150:
-            return False, {}, f"duration out of range ({stats['duration_ms']} ms)"
+        if stats["duration_ms"] < 650 or stats["duration_ms"] > 4800:
+            return False, {}, f"duration out of Nest-grade range ({stats['duration_ms']} ms)"
+        if stats["active_ratio"] < 0.70:
+            return False, {}, f"clip mostly silent (active_ratio={stats['active_ratio']:.2f} < 0.70)"
         if stats["peak"] < 1800 or stats["rms_dbfs"] < -42.0:
             return False, {}, f"output too quiet (peak={stats['peak']}, rms={stats['rms_dbfs']:.1f} dBFS)"
         if stats["first_2ms_peak"] < 300:
@@ -1421,6 +1446,12 @@ GEN_SCENE_VARIATIONS_BY_CAT: dict[str, tuple[str, ...]] = {
         "on a warm acoustic recital stage with soft golden spotlighting",
         "in an intimate classical music studio with natural afternoon sunlight",
     ),
+    "everyday": (
+        "on a warm sunlit wooden workbench in a real home workshop",
+        "in a cozy warmly lit real home interior with soft natural window light",
+        "on a natural oak table in soft afternoon daylight with blurred room background",
+        "in a clean lived-in sunlit craft room with warm realistic textures",
+    ),
     "household": (
         "on a warm sunlit wooden workbench in a real home workshop",
         "in a cozy warmly lit real home interior with soft natural window light",
@@ -1433,6 +1464,12 @@ GEN_SCENE_VARIATIONS_BY_CAT: dict[str, tuple[str, ...]] = {
         "in crisp daylight in its real working environment with clear open sky",
         "in warm late-afternoon sunlight with clean uncluttered landscape background",
     ),
+    "fantasy": (
+        "in a vibrant sunlit storybook enchanted landscape with rich cinematic lighting",
+        "in a magical golden-hour valley with soft atmospheric depth of field",
+        "in a glowing mystical meadow under crisp cinematic natural light",
+        "in a whimsical awe-inspiring wonderland setting with gentle warm light",
+    ),
 }
 
 GEN_SCENE_VARIATIONS = (
@@ -1441,6 +1478,61 @@ GEN_SCENE_VARIATIONS = (
     "in crisp outdoor daylight in its real natural environment with rich authentic textures",
     "in warm late-afternoon editorial light with clean uncluttered atmospheric background",
 )
+
+GEMINI_SAFETY_SETTINGS = [
+    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_LOW_AND_ABOVE"},
+]
+
+CATEGORY_NORMALIZATION: dict[str, str] = {
+    "animals": "animals",
+    "pets": "animals",
+    "farm": "animals",
+    "safari": "animals",
+    "birds": "animals",
+    "ocean": "animals",
+    "forest": "animals",
+    "reptiles_insects": "animals",
+    "vehicles": "vehicles",
+    "instruments": "instruments",
+    "nature": "nature",
+    "everyday": "everyday",
+    "household": "everyday",
+    "fantasy": "fantasy",
+    "dinosaurs": "fantasy",
+    "mythical": "fantasy",
+    "scenes": "scenes",
+}
+
+
+def normalize_pack_category(raw: str) -> str:
+    return CATEGORY_NORMALIZATION.get(raw.strip().lower(), "everyday")
+
+
+def _audio_candidate_matches_subject(cand: MediaCandidate, pack: dict[str, Any]) -> bool:
+    """Reject blatantly unrelated stock audio candidates whose metadata shares zero tokens with the pack."""
+    category = normalize_pack_category(str(pack.get("category") or "everyday"))
+    hay = f"{cand.title} {cand.source_page}".lower()
+    if category != "instruments" and any(
+        bad in hay for bad in ("hip hop", "dubstep", "remix", "techno", "edm", "type beat", "karaoke", "podcast")
+    ):
+        return False
+    tokens: set[str] = set()
+    for raw in [
+        pack.get("canonical_id", "").replace("_", " ").replace("-", " "),
+        pack.get("titles", {}).get("en", ""),
+        *(pack.get("aliases", {}).get("en") or []),
+        *(pack.get("audio_queries") or []),
+    ]:
+        for tok in re.findall(r"[a-z0-9]+", str(raw).lower()):
+            if len(tok) >= 3 and tok not in {"the", "and", "sound", "sfx", "effect", "audio", "noise", "call", "clip", "with"}:
+                tokens.add(tok)
+    if not tokens:
+        return True
+    return any(tok in hay for tok in tokens)
 
 
 DEFAULT_GEN_IMAGE_MODEL = os.environ.get("QUACK_GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1")
@@ -1453,57 +1545,95 @@ def _generate_gemini_dual_orientation_photo(
     api_key: str,
     cache_dir: Path | None = None,
     model: str = DEFAULT_GEN_IMAGE_MODEL,
+    scene_hint: str = "",
 ) -> bytes:
     import base64
+    import time
 
-    choices = GEN_SCENE_VARIATIONS_BY_CAT.get(category, GEN_SCENE_VARIATIONS)
-    variation = choices[slot_idx % len(choices)]
-    prompt = (
-        f"Single unbroken edge-to-edge full-bleed photorealistic National-Geographic-grade widescreen 16:10 "
-        f"photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines of ONE whole "
-        f"intact {subject_en} ({category}) in its natural upright orientation {variation}. "
+    norm_cat = normalize_pack_category(category)
+    choices = GEN_SCENE_VARIATIONS_BY_CAT.get(norm_cat, GEN_SCENE_VARIATIONS)
+    variation = scene_hint.strip() if scene_hint.strip() else choices[slot_idx % len(choices)]
+    is_fantasy = norm_cat == "fantasy"
+    style = (
+        "Single unbroken edge-to-edge full-bleed cinematic fantasy illustration or hyper-realistic natural render"
+        if is_fantasy
+        else "Single unbroken edge-to-edge full-bleed photorealistic editorial widescreen 16:10 photograph"
+    )
+    primary_prompt = (
+        f"{style} with NO black letterbox bars, NO split panels, and NO vertical seam lines of ONE whole "
+        f"intact {subject_en} ({norm_cat}) in its natural upright orientation {variation}. "
         f"Centered dual-orientation composition: frame the entire intact {subject_en} cleanly in the middle "
         f"of the frame surrounded on both left and right sides by generous continuous seamless natural "
         f"background so both landscape and center-cropped portrait keep the whole subject completely intact "
-        f"without cropping. Kid-recognizable at a single glance, family-safe, NO people/players, "
-        f"NO disassembled parts, NO upside-down instruments, NEVER a drawing, cartoon, black-and-white "
-        f"engraving, labeled diagram, sterile white studio cutout, text, or watermark."
+        f"without cropping. Immediately recognizable at a single glance, warm family-safe tone, NO people/players, "
+        f"NO disassembled parts, NO upside-down instruments, NEVER a black-and-white engraving, labeled diagram, "
+        f"sterile white studio cutout, text, or watermark."
     )
+    gentle_retry_prompt = (
+        f"A warm, friendly, bright full-bleed 16:10 storybook illustration of a cheerful {subject_en} "
+        f"{variation}, centered cleanly with generous seamless scenic background on left and right, "
+        f"completely family-safe, zero text, zero watermarks, zero borders."
+    )
+
     cache_path = None
     if cache_dir is not None:
-        h = hashlib.sha256(f"{model}:{prompt}".encode("utf-8")).hexdigest()
+        h = hashlib.sha256(f"v3:{model}:{primary_prompt}".encode("utf-8")).hexdigest()
         cache_path = cache_dir / "gen-img" / h[:2] / f"{h}.bin"
         if cache_path.is_file() and cache_path.stat().st_size > 1000:
             return cache_path.read_bytes()
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseModalities": ["IMAGE"],
-            "imageConfig": {"aspectRatio": "16:9"},
-        },
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-    for p in parts:
-        inline = p.get("inlineData") or p.get("inline_data")
-        if inline and inline.get("data"):
-            img_bytes = base64.b64decode(inline["data"])
-            if cache_path is not None:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cache_path.with_suffix(".tmp")
-                tmp.write_bytes(img_bytes)
-                tmp.replace(cache_path)
-            return img_bytes
-    raise RuntimeError(f"Gemini image generation returned no image for {subject_en}")
+    last_reason = "no image returned"
+    for prompt_attempt, prompt in enumerate((primary_prompt, gentle_retry_prompt)):
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "safetySettings": GEMINI_SAFETY_SETTINGS,
+            "generationConfig": {
+                "responseModalities": ["IMAGE", "TEXT"],
+                "imageConfig": {"aspectRatio": "16:9"},
+            },
+        }
+        body = json.dumps(payload).encode("utf-8")
+        for net_attempt in range(3):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                cand = (raw.get("candidates") or [{}])[0]
+                finish_reason = str(cand.get("finishReason") or raw.get("promptFeedback", {}).get("blockReason") or "UNKNOWN")
+                parts = (cand.get("content") or {}).get("parts") or []
+                for p in parts:
+                    inline = p.get("inlineData") or p.get("inline_data")
+                    if inline and inline.get("data"):
+                        img_bytes = base64.b64decode(inline["data"])
+                        if cache_path is not None:
+                            cache_path.parent.mkdir(parents=True, exist_ok=True)
+                            tmp = cache_path.with_suffix(".tmp")
+                            tmp.write_bytes(img_bytes)
+                            tmp.replace(cache_path)
+                        return img_bytes
+                last_reason = f"finishReason={finish_reason} (attempt {prompt_attempt + 1})"
+                break  # move to gentle storybook retry if primary returned no image
+            except urllib.error.HTTPError as e:
+                last_reason = f"HTTP {e.code}"
+                if e.code in (429, 500, 502, 503, 504) and net_attempt < 2:
+                    time.sleep(2.0 * (net_attempt + 1))
+                    continue
+                if e.code == 400 and prompt_attempt == 0:
+                    break
+                raise RuntimeError(f"Gemini image generation failed for {subject_en}: {last_reason}") from e
+            except Exception as e:
+                last_reason = str(e)
+                if net_attempt < 2:
+                    time.sleep(1.5 * (net_attempt + 1))
+                    continue
+                raise
+    raise RuntimeError(f"Gemini image generation returned no image for {subject_en} ({last_reason})")
 
 
 def build_single_pack(
@@ -1665,8 +1795,9 @@ def build_single_pack(
 
     # 1. Gather photo candidates according to preferred source order (respecting source priority!).
     new_photo_pool: list[dict[str, Any]] = []
+    sources = list(pack.get("preferred_photo_sources") or ["wikimedia", "openverse"])
+    prefer_gemini = "gemini" in sources
     if need_photos > 0:
-        sources = list(pack.get("preferred_photo_sources") or ["wikimedia", "openverse"])
         photo_candidates: list[MediaCandidate] = []
         for src_idx, src in enumerate(sources):
             src_bonus = (len(sources) - src_idx) * 1.2
@@ -1768,26 +1899,28 @@ def build_single_pack(
                 elif v.get("verdict") == "warn":
                     warned.append(item)
             passed.sort(key=lambda x: (x["qa_best"], x["qa_score"]), reverse=True)
-            warned.sort(key=lambda x: x["qa_score"], reverse=True)
             chosen_new = passed[:need_photos]
-            if not gen_fallback and len(kept_photos) + len(chosen_new) < min_photos and warned:
-                chosen_new.extend(warned[: max(0, min_photos - len(kept_photos) - len(chosen_new))])
             new_photo_pool = chosen_new
         else:
             new_photo_pool = new_photo_pool[:need_photos]
 
-        # Optional photorealistic dual-orientation fallback when open-licensed stock cannot fill slots.
+        # First-class Gemini generation when `preferred_photo_sources` includes `"gemini"`,
+        # OR fallback when `--gen-fallback` is set and stock could not fill slots.
         still_need = max(0, need_photos - len(new_photo_pool))
-        if gen_fallback and qa_api_key and still_need > 0:
+        if (prefer_gemini or gen_fallback) and qa_api_key and still_need > 0:
             gen_pool: list[dict[str, Any]] = []
+            photo_hints = list(pack.get("photo_queries") or [])
             for gi in range(still_need):
                 try:
+                    slot = len(kept_photos) + len(new_photo_pool) + gi
+                    scene_hint = photo_hints[slot % len(photo_hints)] if (prefer_gemini and photo_hints) else ""
                     raw_gen = _generate_gemini_dual_orientation_photo(
                         subject_en=pack["titles"]["en"],
-                        category=pack.get("category", "general"),
-                        slot_idx=len(kept_photos) + len(new_photo_pool) + gi,
+                        category=pack.get("category", "everyday"),
+                        slot_idx=slot,
                         api_key=qa_api_key,
                         cache_dir=cache_dir,
+                        scene_hint=scene_hint,
                     )
                     with Image.open(io.BytesIO(raw_gen)) as gim:
                         gim = ImageOps.exif_transpose(gim).convert("RGB")
@@ -1884,6 +2017,7 @@ def build_single_pack(
         audio_candidates.extend(fetch_freesound_audio_candidates(pack, cache_dir))
         audio_candidates.extend(fetch_openverse_audio_candidates(pack, cache_dir))
         audio_candidates.extend(fetch_wikimedia_audio_candidates(pack, cache_dir))
+        audio_candidates = [c for c in audio_candidates if _audio_candidate_matches_subject(c, pack)]
         audio_candidates.sort(key=lambda c: c.score, reverse=True)
 
         accepted_envs: list[list[float]] = []
@@ -1977,10 +2111,7 @@ def build_single_pack(
                 elif a.get("verdict") == "warn":
                     warned_t.append(item)
             passed_t.sort(key=lambda x: (x["qa_best"], x["qa_distinct"], x["qa_score"]), reverse=True)
-            warned_t.sort(key=lambda x: (x["qa_distinct"], x["qa_score"]), reverse=True)
             chosen_t = passed_t[:need_takes]
-            if len(kept_takes) + len(chosen_t) < min_takes and warned_t:
-                chosen_t.extend(warned_t[: max(0, min_takes - len(kept_takes) - len(chosen_t))])
             new_take_pool = chosen_t
         else:
             new_take_pool = new_take_pool[:need_takes]
@@ -2021,12 +2152,18 @@ def build_single_pack(
             "max_first_2ms": max((t["first_2ms_peak_counts"] for t in accepted_takes), default=-1),
         }
 
-    # 3. Write Sound Pack v2 `pack.toml`.
+    # 3. Write Sound Pack v2/v3 `pack.toml`.
     thumb_bytes = (stage_dir / "thumb.webp").read_bytes()
+    raw_cat = str(pack.get("category") or "everyday")
+    norm_cat = normalize_pack_category(raw_cat)
+    pack_tags = [str(t).strip() for t in (pack.get("tags") or []) if str(t).strip()]
+    if raw_cat.strip().lower() != norm_cat and raw_cat.strip().lower() not in [t.lower() for t in pack_tags]:
+        pack_tags.append(raw_cat.strip().lower())
     lines = [
         "schema_version = 2",
         f'canonical_id = "{toml_escape(cid)}"',
-        f'category = "{toml_escape(pack.get("category", "general"))}"',
+        f'category = "{toml_escape(norm_cat)}"',
+        *([f"tags = {toml_str_list(pack_tags)}"] if pack_tags else []),
         f'pinned = {"true" if pack.get("starter") else "false"}',
         'thumb = "thumb.webp"',
         f'thumb_sha256 = "{hashlib.sha256(thumb_bytes).hexdigest()}"',

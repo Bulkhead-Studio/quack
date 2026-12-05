@@ -44,7 +44,8 @@ allowed_licenses = [
 
 [[packs]]
 canonical_id = "cat"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = true
 scientific_name = "Felis catus"
 wikidata_qid = "Q146"
@@ -56,7 +57,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "dog"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = true
 scientific_name = "Canis lupus familiaris"
 wikidata_qid = "Q144"
@@ -68,7 +70,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "rabbit"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Oryctolagus cuniculus"
 wikidata_qid = "Q9394"
@@ -80,7 +83,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "guinea_pig"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Cavia porcellus"
 wikidata_qid = "Q79803"
@@ -92,7 +96,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hamster"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Mesocricetus auratus"
 wikidata_qid = "Q6573"
@@ -104,7 +109,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "ferret"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Mustela furo"
 wikidata_qid = "Q18339"
@@ -116,7 +122,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cockatiel"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Nymphicus hollandicus"
 wikidata_qid = "Q514802"
@@ -128,7 +135,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "budgie"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Melopsittacus undulatus"
 wikidata_qid = "Q121221"
@@ -140,7 +148,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "canary"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Serinus canaria"
 wikidata_qid = "Q217123"
@@ -152,7 +161,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "chinchilla"
-category = "pets"
+category = "animals"
+tags = ["pets"]
 starter = false
 scientific_name = "Chinchilla lanigera"
 titles = { en = "Chinchilla", he = "צ'ינצ'ילה", ru = "Шиншилла" }
@@ -167,7 +177,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cow"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Bos taurus"
 wikidata_qid = "Q830"
@@ -179,7 +190,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bull"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Bos taurus"
 wikidata_qid = "Q693690"
@@ -191,7 +203,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "pig"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Sus scrofa domesticus"
 wikidata_qid = "Q787"
@@ -203,7 +216,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "sheep"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Ovis aries"
 wikidata_qid = "Q7368"
@@ -215,7 +229,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "ram"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Ovis aries"
 wikidata_qid = "Q2929800"
@@ -227,7 +242,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "goat"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Capra hircus"
 wikidata_qid = "Q2934"
@@ -239,7 +255,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "horse"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Equus caballus"
 wikidata_qid = "Q726"
@@ -251,7 +268,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "donkey"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Equus asinus"
 wikidata_qid = "Q3537778"
@@ -263,7 +281,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "mule"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 wikidata_qid = "Q41692"
 titles = { en = "Mule", he = "פרד", ru = "Мул" }
@@ -274,7 +293,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "chicken"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Gallus gallus domesticus"
 wikidata_qid = "Q780"
@@ -286,7 +306,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "rooster"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Gallus gallus domesticus"
 wikidata_qid = "Q1501417"
@@ -298,7 +319,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "chick"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Gallus gallus domesticus"
 wikidata_qid = "Q780"
@@ -310,7 +332,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "duck"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = true
 scientific_name = "Anas platyrhynchos"
 inat_taxon_id = 6930
@@ -323,7 +346,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "goose"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Anser anser"
 inat_taxon_id = 7020
@@ -336,7 +360,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "turkey"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Meleagris gallopavo"
 inat_taxon_id = 906
@@ -349,7 +374,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "llama"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Lama glama"
 wikidata_qid = "Q41684"
@@ -361,7 +387,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "alpaca"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Vicugna pacos"
 wikidata_qid = "Q43133"
@@ -373,7 +400,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "yak"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Bos grunniens"
 wikidata_qid = "Q12055141"
@@ -385,7 +413,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "water_buffalo"
-category = "farm"
+category = "animals"
+tags = ["farm"]
 starter = false
 scientific_name = "Bubalus bubalis"
 wikidata_qid = "Q42710"
@@ -401,7 +430,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "lion"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = true
 scientific_name = "Panthera leo"
 inat_taxon_id = 41964
@@ -414,7 +444,8 @@ preferred_photo_sources = ["wikimedia", "inat", "openverse"]
 
 [[packs]]
 canonical_id = "tiger"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = true
 scientific_name = "Panthera tigris"
 inat_taxon_id = 41967
@@ -427,7 +458,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "leopard"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Panthera pardus"
 inat_taxon_id = 41963
@@ -440,7 +472,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "snow_leopard"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Panthera uncia"
 wikidata_qid = "Q30197"
@@ -452,7 +485,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cheetah"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Acinonyx jubatus"
 inat_taxon_id = 41955
@@ -465,7 +499,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "jaguar"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Panthera onca"
 inat_taxon_id = 41970
@@ -478,7 +513,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "panther"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 wikidata_qid = "Q207963"
 titles = { en = "Panther", he = "פנתר", ru = "Пантера" }
@@ -489,7 +525,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "puma"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Puma concolor"
 inat_taxon_id = 42007
@@ -502,7 +539,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "elephant"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = true
 scientific_name = "Loxodonta africana"
 inat_taxon_id = 43694
@@ -515,7 +553,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "giraffe"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Giraffa camelopardalis"
 inat_taxon_id = 42159
@@ -528,7 +567,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "zebra"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Equus quagga"
 inat_taxon_id = 43331
@@ -541,7 +581,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hippopotamus"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Hippopotamus amphibius"
 inat_taxon_id = 42152
@@ -554,7 +595,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "rhinoceros"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Ceratotherium simum"
 inat_taxon_id = 43349
@@ -567,7 +609,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hyena"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Crocuta crocuta"
 inat_taxon_id = 41878
@@ -580,7 +623,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "jackal"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Canis aureus"
 wikidata_qid = "Q128098"
@@ -592,7 +636,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "monkey"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = true
 scientific_name = "Macaca mulatta"
 inat_taxon_id = 43464
@@ -605,7 +650,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "chimpanzee"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Pan troglodytes"
 wikidata_qid = "Q80174"
@@ -617,7 +663,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "gorilla"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Gorilla beringei"
 wikidata_qid = "Q36611"
@@ -629,7 +676,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "orangutan"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Pongo pygmaeus"
 wikidata_qid = "Q41050"
@@ -641,7 +689,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "baboon"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Papio anubis"
 inat_taxon_id = 43483
@@ -654,7 +703,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "gibbon"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Hylobates lar"
 wikidata_qid = "Q162049"
@@ -666,7 +716,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "lemur"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Lemur catta"
 inat_taxon_id = 43616
@@ -679,7 +730,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "camel"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Camelus dromedarius"
 wikidata_qid = "Q7375"
@@ -691,7 +743,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "buffalo"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Bison bison"
 inat_taxon_id = 74105
@@ -704,7 +757,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "boar"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Sus scrofa"
 inat_taxon_id = 42134
@@ -717,7 +771,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "panda"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Ailuropoda melanoleuca"
 wikidata_qid = "Q33602"
@@ -729,7 +784,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "polar_bear"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Ursus maritimus"
 inat_taxon_id = 41637
@@ -742,7 +798,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "kangaroo"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Osphranter rufus"
 wikidata_qid = "Q5070208"
@@ -754,7 +811,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "koala"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Phascolarctos cinereus"
 inat_taxon_id = 42983
@@ -767,7 +825,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "sloth"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Bradypus variegatus"
 inat_taxon_id = 47071
@@ -780,7 +839,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "meerkat"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Suricata suricatta"
 inat_taxon_id = 41944
@@ -793,7 +853,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "antelope"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Aepyceros melampus"
 inat_taxon_id = 42317
@@ -806,7 +867,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "anteater"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Myrmecophaga tridactyla"
 titles = { en = "Anteater", he = "דוב נמלים", ru = "Муравьед" }
@@ -817,7 +879,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "armadillo"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Dasypus novemcinctus"
 titles = { en = "Armadillo", he = "ארמדילו", ru = "Броненосец" }
@@ -828,7 +891,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "capybara"
-category = "safari"
+category = "animals"
+tags = ["safari"]
 starter = false
 scientific_name = "Hydrochoerus hydrochaeris"
 titles = { en = "Capybara", he = "קפיברה", ru = "Капибара" }
@@ -843,7 +907,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bird"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Erithacus rubecula"
 inat_taxon_id = 12832
@@ -856,7 +921,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "owl"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = true
 scientific_name = "Bubo virginianus"
 inat_taxon_id = 20044
@@ -869,7 +935,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "eagle"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Aquila chrysaetos"
 inat_taxon_id = 5098
@@ -882,7 +949,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bald_eagle"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Haliaeetus leucocephalus"
 inat_taxon_id = 5305
@@ -895,7 +963,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hawk"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Buteo jamaicensis"
 inat_taxon_id = 5212
@@ -908,7 +977,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "falcon"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Falco peregrinus"
 inat_taxon_id = 4647
@@ -921,7 +991,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "vulture"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Gyps fulvus"
 inat_taxon_id = 5365
@@ -934,7 +1005,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "crow"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Corvus brachyrhynchos"
 inat_taxon_id = 8021
@@ -947,7 +1019,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "raven"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Corvus corax"
 inat_taxon_id = 8005
@@ -960,7 +1033,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "parrot"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Ara macao"
 inat_taxon_id = 19015
@@ -973,7 +1047,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "peacock"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Pavo cristatus"
 inat_taxon_id = 1933
@@ -986,7 +1061,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "flamingo"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Phoenicopterus roseus"
 inat_taxon_id = 4259
@@ -999,7 +1075,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "penguin"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Aptenodytes forsteri"
 inat_taxon_id = 3810
@@ -1012,7 +1089,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "ostrich"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Struthio camelus"
 inat_taxon_id = 20502
@@ -1025,7 +1103,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "seagull"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Larus argentatus"
 inat_taxon_id = 4399
@@ -1038,7 +1117,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "swan"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Cygnus olor"
 inat_taxon_id = 6912
@@ -1051,7 +1131,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "pigeon"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Columba livia"
 inat_taxon_id = 3017
@@ -1064,7 +1145,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "sparrow"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Passer domesticus"
 inat_taxon_id = 13858
@@ -1077,7 +1159,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "woodpecker"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Dendrocopos major"
 inat_taxon_id = 17855
@@ -1090,7 +1173,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cuckoo"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Cuculus canorus"
 inat_taxon_id = 1852
@@ -1103,7 +1187,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "nightingale"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Luscinia megarhynchos"
 inat_taxon_id = 13004
@@ -1116,7 +1201,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "kookaburra"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Dacelo novaeguineae"
 inat_taxon_id = 2317
@@ -1129,7 +1215,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "dove"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Zenaida macroura"
 titles = { en = "Dove", he = "תור", ru = "Горлица" }
@@ -1140,7 +1227,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cardinal"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Cardinalis cardinalis"
 titles = { en = "Cardinal", he = "קרדינל", ru = "Красный кардинал" }
@@ -1151,7 +1239,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "blue_jay"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Cyanocitta cristata"
 titles = { en = "Blue Jay", he = "עורבני כחול", ru = "Голубая сойка" }
@@ -1162,7 +1251,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hummingbird"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Archilochus colubris"
 titles = { en = "Hummingbird", he = "יונק דבש", ru = "Колибри" }
@@ -1173,7 +1263,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "robin"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Turdus migratorius"
 titles = { en = "Robin", he = "אדום חזה", ru = "Малиновка" }
@@ -1184,7 +1275,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "toucan"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Ramphastos toco"
 titles = { en = "Toucan", he = "טוקן", ru = "Тукан" }
@@ -1195,7 +1287,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "pelican"
-category = "birds"
+category = "animals"
+tags = ["birds"]
 starter = false
 scientific_name = "Pelecanus occidentalis"
 titles = { en = "Pelican", he = "שקנאי", ru = "Пеликан" }
@@ -1210,7 +1303,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "whale"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = true
 scientific_name = "Megaptera novaeangliae"
 inat_taxon_id = 41562
@@ -1223,7 +1317,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "humpback_whale"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Megaptera novaeangliae"
 inat_taxon_id = 41562
@@ -1236,7 +1331,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "orca"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Orcinus orca"
 inat_taxon_id = 41521
@@ -1249,7 +1345,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "dolphin"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = true
 scientific_name = "Tursiops truncatus"
 inat_taxon_id = 41482
@@ -1262,7 +1359,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "seal"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Phoca vitulina"
 inat_taxon_id = 41709
@@ -1275,7 +1373,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "sea_lion"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Zalophus californianus"
 inat_taxon_id = 41757
@@ -1288,7 +1387,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "walrus"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Odobenus rosmarus"
 inat_taxon_id = 41761
@@ -1301,7 +1401,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "otter"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Enhydra lutris"
 inat_taxon_id = 41860
@@ -1314,7 +1415,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "beluga_whale"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Delphinapterus leucas"
 wikidata_qid = "Q132064"
@@ -1326,7 +1428,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "shark"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Carcharodon carcharias"
 wikidata_qid = "Q7372"
@@ -1338,7 +1441,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "manatee"
-category = "ocean"
+category = "animals"
+tags = ["ocean"]
 starter = false
 scientific_name = "Trichechus manatus"
 titles = { en = "Manatee", he = "תחש נהרות", ru = "Ламантин" }
@@ -1353,7 +1457,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bear"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = true
 scientific_name = "Ursus arctos"
 inat_taxon_id = 41641
@@ -1366,7 +1471,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "wolf"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = true
 scientific_name = "Canis lupus"
 inat_taxon_id = 42048
@@ -1379,7 +1485,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "coyote"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Canis latrans"
 inat_taxon_id = 42051
@@ -1392,7 +1499,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "fox"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Vulpes vulpes"
 inat_taxon_id = 42069
@@ -1405,7 +1513,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "deer"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Cervus elaphus"
 inat_taxon_id = 42220
@@ -1418,7 +1527,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "elk"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Cervus canadensis"
 inat_taxon_id = 200974
@@ -1431,7 +1541,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "moose"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Alces alces"
 inat_taxon_id = 522195
@@ -1444,7 +1555,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "reindeer"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Rangifer tarandus"
 inat_taxon_id = 42195
@@ -1457,7 +1569,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "raccoon"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Procyon lotor"
 inat_taxon_id = 41663
@@ -1470,7 +1583,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "badger"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Meles meles"
 inat_taxon_id = 41807
@@ -1483,7 +1597,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "beaver"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Castor canadensis"
 inat_taxon_id = 43794
@@ -1496,7 +1611,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "squirrel"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Sciurus vulgaris"
 inat_taxon_id = 46020
@@ -1509,7 +1625,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "chipmunk"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Tamias striatus"
 inat_taxon_id = 46194
@@ -1522,7 +1639,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hedgehog"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Erinaceus europaeus"
 inat_taxon_id = 43055
@@ -1535,7 +1653,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "mouse"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Mus musculus"
 inat_taxon_id = 44705
@@ -1548,7 +1667,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bat"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Pteropus vampyrus"
 wikidata_qid = "Q28425"
@@ -1560,7 +1680,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "skunk"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Mephitis mephitis"
 titles = { en = "Skunk", he = "בואש", ru = "Скунс" }
@@ -1571,7 +1692,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "opossum"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Didelphis virginiana"
 titles = { en = "Opossum", he = "אופוסום", ru = "Опоссум" }
@@ -1582,7 +1704,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "porcupine"
-category = "forest"
+category = "animals"
+tags = ["forest"]
 starter = false
 scientific_name = "Erethizon dorsatum"
 titles = { en = "Porcupine", he = "דרבן", ru = "Дикобраз" }
@@ -1597,7 +1720,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "frog"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = true
 scientific_name = "Hyla arborea"
 inat_taxon_id = 23862
@@ -1610,7 +1734,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bullfrog"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Lithobates catesbeianus"
 inat_taxon_id = 65979
@@ -1623,7 +1748,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "alligator"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Alligator mississippiensis"
 inat_taxon_id = 26159
@@ -1636,7 +1762,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "crocodile"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Crocodylus niloticus"
 inat_taxon_id = 26074
@@ -1649,7 +1776,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "snake"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Python bivittatus"
 wikidata_qid = "Q2102"
@@ -1661,7 +1789,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "rattlesnake"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Crotalus atrox"
 inat_taxon_id = 30754
@@ -1674,7 +1803,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "turtle"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Chelonia mydas"
 inat_taxon_id = 39660
@@ -1687,7 +1817,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bee"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = true
 scientific_name = "Apis mellifera"
 inat_taxon_id = 47219
@@ -1700,7 +1831,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "wasp"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Vespula vulgaris"
 inat_taxon_id = 233560
@@ -1713,7 +1845,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "mosquito"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Culex pipiens"
 wikidata_qid = "Q7367"
@@ -1725,7 +1858,8 @@ preferred_photo_sources = ["wikimedia", "openverse", "inat"]
 
 [[packs]]
 canonical_id = "cricket"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Gryllus campestris"
 inat_taxon_id = 71270
@@ -1738,7 +1872,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cicada"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Magicicada septendecim"
 wikidata_qid = "Q189122"
@@ -1750,7 +1885,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "grasshopper"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Chorthippus biguttulus"
 wikidata_qid = "Q83902"
@@ -1762,7 +1898,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "toad"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Bufo bufo"
 titles = { en = "Toad", he = "קרפדה", ru = "Жаба" }
@@ -1773,7 +1910,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "fly"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Musca domestica"
 titles = { en = "Fly", he = "זבוב", ru = "Муха" }
@@ -1784,7 +1922,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hornet"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Vespa crabro"
 titles = { en = "Hornet", he = "דבור", ru = "Шершень" }
@@ -1795,7 +1934,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "dragonfly"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Anax imperator"
 titles = { en = "Dragonfly", he = "שפירית", ru = "Стрекоза" }
@@ -1806,7 +1946,8 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "beetle"
-category = "reptiles_insects"
+category = "animals"
+tags = ["reptiles_insects"]
 starter = false
 scientific_name = "Cetonia aurata"
 titles = { en = "Beetle", he = "חיפושית", ru = "Жук" }
@@ -1821,69 +1962,75 @@ preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "dinosaur"
-category = "dinosaurs"
+category = "fantasy"
+tags = ["dinosaurs"]
 starter = false
 wikidata_qid = "Q430"
 titles = { en = "Dinosaur", he = "דינוזאור", ru = "Динозавр" }
 aliases = { en = ["dinosaur", "dino"], he = ["דינוזאור", "דינו"], ru = ["динозавр", "динозаврик"] }
-photo_queries = ["dinosaur park model outdoor", "dinosaur exhibit"]
+photo_queries = ["in a lush sunlit prehistoric fern valley with misty mountains in the distance", "walking across a golden-hour Mesozoic meadow with tall conifers and warm sky", "standing in a serene sunlit ancient forest clearing with soft natural bokeh"]
 audio_queries = ["dinosaur roar", "monster reptile roar"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "t_rex"
-category = "dinosaurs"
+category = "fantasy"
+tags = ["dinosaurs"]
 starter = false
 wikidata_qid = "Q14332"
 titles = { en = "T-Rex", he = "טירנוזאורוס רקס", ru = "Тираннозавр" }
 aliases = { en = ["t-rex", "t rex", "trex", "tyrannosaurus", "tyrannosaurus rex"], he = ["טי רקס", "טי-רקס", "טירקס", "טירנוזאורוס", "טירנוזאורוס רקס"], ru = ["тирекс", "ти-рекс", "тираннозавр", "тираннозавр рекс"] }
-photo_queries = ["tyrannosaurus rex dinosaur park", "t rex dinosaur sculpture outdoor"]
+photo_queries = ["striding through a sunlit prehistoric jungle clearing in warm golden-hour light", "standing majestically in an ancient misty fern valley with crisp natural daylight", "roaring playfully on a mossy prehistoric ridge under soft golden afternoon clouds"]
 audio_queries = ["t rex roar", "dinosaur roar deep"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "triceratops"
-category = "dinosaurs"
+category = "fantasy"
+tags = ["dinosaurs"]
 starter = false
 wikidata_qid = "Q14388"
 titles = { en = "Triceratops", he = "טריצרטופס", ru = "Трицератопс" }
 aliases = { en = ["triceratops"], he = ["טריצרטופס"], ru = ["трицератопс"] }
-photo_queries = ["triceratops model park", "triceratops dinosaur outdoor"]
+photo_queries = ["grazing peacefully in a sunlit prehistoric fern meadow with warm golden light", "standing proudly in an ancient conifer valley under clear blue sky", "walking across a misty sunlit prehistoric plain with lush ferns"]
 audio_queries = ["dinosaur bellow", "triceratops sound"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "velociraptor"
-category = "dinosaurs"
+category = "fantasy"
+tags = ["dinosaurs"]
 starter = false
 wikidata_qid = "Q14403"
 titles = { en = "Velociraptor", he = "ולוצירפטור", ru = "Велоцираптор" }
 aliases = { en = ["velociraptor", "raptor"], he = ["ולוצירפטור", "רפטור"], ru = ["велоцираптор", "раптор"] }
-photo_queries = ["velociraptor model outdoor", "raptor dinosaur park"]
+photo_queries = ["perched alertly on a sunlit mossy log in an ancient lush fern forest", "running through a golden-hour prehistoric canyon with warm natural light", "standing gracefully among tall sunlit prehistoric ferns with soft bokeh"]
 audio_queries = ["raptor screech", "dinosaur hiss"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "stegosaurus"
-category = "dinosaurs"
+category = "fantasy"
+tags = ["dinosaurs"]
 starter = false
 wikidata_qid = "Q14385"
 titles = { en = "Stegosaurus", he = "סטגוזאורוס", ru = "Стегозавр" }
 aliases = { en = ["stegosaurus"], he = ["סטגוזאורוס"], ru = ["стегозавр"] }
-photo_queries = ["stegosaurus dinosaur park", "stegosaurus outdoor"]
+photo_queries = ["grazing calmly among giant sunlit prehistoric ferns in warm afternoon light", "walking across a golden prehistoric river valley under a clear sky", "standing in a lush misty Mesozoic clearing with warm dappled sunlight"]
 audio_queries = ["dinosaur groan", "deep reptile sound"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "mammoth"
-category = "dinosaurs"
+category = "fantasy"
+tags = ["dinosaurs"]
 starter = false
 wikidata_qid = "Q36715"
 titles = { en = "Mammoth", he = "ממותה", ru = "Мамонт" }
 aliases = { en = ["mammoth", "woolly mammoth"], he = ["ממותה"], ru = ["мамонт", "мамонтёнок"] }
-photo_queries = ["woolly mammoth replica outdoor", "mammoth park"]
+photo_queries = ["walking across a sunlit snowy Ice Age tundra plain at golden hour", "standing majestically in a crisp sunlit alpine snow valley with soft bokeh", "striding gently through a misty winter prehistoric steppe at sunrise"]
 audio_queries = ["mammoth trumpet", "elephant deep trumpet"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 # =============================================================================
 # 9. VEHICLES & CONSTRUCTION (32)
@@ -1962,7 +2109,7 @@ starter = true
 wikidata_qid = "Q206592"
 titles = { en = "Jet", he = "מטוס סילון", ru = "Реактивный самолёт" }
 aliases = { en = ["jet", "jet plane", "jet airplane", "fighter jet", "sonic boom"], he = ["מטוס סילון", "סילון", "מטוס קרב"], ru = ["реактивный самолёт", "реактивный самолет", "джет", "истребитель"] }
-photo_queries = ["F-16 Fighting Falcon flight", "F-22 Raptor flying", "F-15 Eagle flight"]
+photo_queries = ["F-16 Fighting Falcon jet flying clear blue sky", "fighter jet banking golden hour sky", "F-22 Raptor flying daylight sky"]
 audio_queries = ["fighter jet flyby", "jet aircraft flyover", "jet engine roar takeoff"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
@@ -2837,7 +2984,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "white_noise"
-category = "nature"
+category = "scenes"
+tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "White Noise", he = "רעש לבן", ru = "Белый шум" }
 aliases = { en = ["white noise", "static noise", "sleep white noise"], he = ["רעש לבן", "רעש לשינה"], ru = ["белый шум", "шум для сна"] }
@@ -2847,7 +2995,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "pink_noise"
-category = "nature"
+category = "scenes"
+tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "Pink Noise", he = "רעש ורוד", ru = "Розовый шум" }
 aliases = { en = ["pink noise", "soft sleep noise"], he = ["רעש ורוד"], ru = ["розовый шум"] }
@@ -2857,7 +3006,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "brown_noise"
-category = "nature"
+category = "scenes"
+tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "Brown Noise", he = "רעש חום", ru = "Коричневый шум" }
 aliases = { en = ["brown noise", "brownian noise", "red noise", "deep noise"], he = ["רעש חום", "רעש עמוק"], ru = ["коричневый шум", "броуновский шум"] }
@@ -2867,7 +3017,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "oscillating_fan"
-category = "nature"
+category = "everyday"
+tags = ["household", "sleep"]
 starter = false
 titles = { en = "Oscillating Fan", he = "מאוורר", ru = "Вентилятор" }
 aliases = { en = ["oscillating fan", "fan", "electric fan", "box fan", "desk fan"], he = ["מאוורר", "מאוורר מסתובב", "רעש מאוורר"], ru = ["вентилятор", "шум вентилятора"] }
@@ -2877,7 +3028,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "baby_shusher"
-category = "nature"
+category = "scenes"
+tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "Baby Shusher", he = "מרגיע תינוקות", ru = "Шипение для сна" }
 aliases = { en = ["baby shusher", "shusher", "shushing", "shh"], he = ["מרגיע תינוקות", "ששש"], ru = ["шипение для сна", "тсс", "успокаивающее шипение"] }
@@ -2887,7 +3039,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "lullaby"
-category = "nature"
+category = "scenes"
+tags = ["sleep", "ambient"]
 starter = false
 titles = { en = "Lullaby", he = "שיר ערש", ru = "Колыбельная" }
 aliases = { en = ["lullaby", "music box", "bedtime song", "cradle song"], he = ["שיר ערש", "תיבת נגינה", "מנגינת שינה"], ru = ["колыбельная", "музыкальная шкатулка", "песня перед сном"] }
@@ -2921,18 +3074,20 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "hammer"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = true
 wikidata_qid = "Q25294"
 titles = { en = "Hammer", he = "פטיש", ru = "Молоток" }
 aliases = { en = ["hammer", "hammering", "nail hammering", "pounding nail"], he = ["פטיש", "דפיקת פטיש", "דפיקה בפטיש"], ru = ["молоток", "стук молотка", "забивание гвоздя"] }
-photo_queries = ["claw hammer", "carpenter hammer", "hammer woodworking"]
+photo_queries = ["steel claw hammer wooden handle workbench", "carpenter claw hammer oak wood", "claw hammer nail woodworking"]
 audio_queries = ["hammering nail wood", "hammer hit nail", "carpenter hammer pounding"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "saw"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q52154"
 titles = { en = "Saw", he = "מסור", ru = "Пила" }
@@ -2943,7 +3098,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "drill"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q58964"
 titles = { en = "Drill", he = "מקדחה", ru = "Дрель" }
@@ -2954,7 +3110,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "doorbell"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = true
 wikidata_qid = "Q384459"
 titles = { en = "Doorbell", he = "פעמון דלת", ru = "Дверной звонок" }
@@ -2965,7 +3122,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "alarm_clock"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q212758"
 titles = { en = "Alarm Clock", he = "שעון מעורר", ru = "Будильник" }
@@ -2976,7 +3134,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "ticking_clock"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q376"
 titles = { en = "Ticking Clock", he = "שעון מתקתק", ru = "Тиканье часов" }
@@ -2987,7 +3146,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "telephone"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q11035"
 titles = { en = "Telephone", he = "טלפון", ru = "Телефон" }
@@ -2998,7 +3158,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "vacuum_cleaner"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q101674"
 titles = { en = "Vacuum Cleaner", he = "שואב אבק", ru = "Пылесос" }
@@ -3009,7 +3170,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "blender"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q501862"
 titles = { en = "Blender", he = "בלנדר", ru = "Блендер" }
@@ -3020,7 +3182,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "microwave"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q127956"
 titles = { en = "Microwave", he = "מיקרוגל", ru = "Микроволновка" }
@@ -3031,7 +3194,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "camera_shutter"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q15328"
 titles = { en = "Camera Shutter", he = "מצלמה", ru = "Затвор камеры" }
@@ -3042,7 +3206,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "whistle"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q204917"
 titles = { en = "Whistle", he = "משרוקית", ru = "Свисток" }
@@ -3053,7 +3218,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bell"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q101401"
 titles = { en = "Bell", he = "פעמון", ru = "Колокол" }
@@ -3064,7 +3230,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "fireworks"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q127933"
 titles = { en = "Fireworks", he = "זיקוקים", ru = "Фейерверк" }
@@ -3075,7 +3242,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "applause"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q176554"
 titles = { en = "Applause", he = "מחיאות כפיים", ru = "Аплодисменты" }
@@ -3086,7 +3254,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "laughter"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q170585"
 titles = { en = "Laughter", he = "צחוק", ru = "Смех" }
@@ -3097,7 +3266,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "sneeze"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q35830"
 titles = { en = "Sneeze", he = "עיטוש", ru = "Чихание" }
@@ -3108,7 +3278,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "yawn"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q182180"
 titles = { en = "Yawn", he = "פיהוק", ru = "Зевок" }
@@ -3119,7 +3290,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "snoring"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 wikidata_qid = "Q191779"
 titles = { en = "Snoring", he = "נחירות", ru = "Храп" }
@@ -3130,7 +3302,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "chainsaw"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Chainsaw", he = "מסור חשמלי", ru = "Бензопила" }
 aliases = { en = ["chainsaw", "chain saw", "power saw"], he = ["מסור חשמלי", "מסור שרשרת"], ru = ["бензопила", "цепная пила"] }
@@ -3140,7 +3313,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "lawnmower"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Lawnmower", he = "מכסחת דשא", ru = "Газонокосилка" }
 aliases = { en = ["lawnmower", "lawn mower", "grass mower", "mower"], he = ["מכסחת דשא", "מכסחה"], ru = ["газонокосилка", "косилка"] }
@@ -3150,7 +3324,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "washing_machine"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Washing Machine", he = "מכונת כביסה", ru = "Стиральная машина" }
 aliases = { en = ["washing machine", "washer", "laundry machine", "spin cycle"], he = ["מכונת כביסה"], ru = ["стиральная машина", "стиралка"] }
@@ -3160,7 +3335,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "kettle"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Kettle", he = "קומקום", ru = "Чайник" }
 aliases = { en = ["kettle", "tea kettle", "whistling kettle", "boiling kettle"], he = ["קומקום", "קומקום שורק"], ru = ["чайник", "свистящий чайник", "кипящий чайник"] }
@@ -3170,7 +3346,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "coffee_maker"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Coffee Maker", he = "מכונת קפה", ru = "Кофеварка" }
 aliases = { en = ["coffee maker", "espresso machine", "coffee machine", "percolator"], he = ["מכונת קפה", "מכונת אספרסו", "פרקולטור"], ru = ["кофеварка", "кофемашина", "эспрессо-машина"] }
@@ -3180,7 +3357,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "typewriter"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Typewriter", he = "מכונת כתיבה", ru = "Печатная машинка" }
 aliases = { en = ["typewriter", "manual typewriter", "typing machine"], he = ["מכונת כתיבה"], ru = ["печатная машинка", "пишущая машинка"] }
@@ -3190,7 +3368,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "church_bell"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Church Bell", he = "פעמון כנסייה", ru = "Церковный колокол" }
 aliases = { en = ["church bell", "cathedral bell", "bell tower", "church bells"], he = ["פעמון כנסייה", "פעמוני כנסייה"], ru = ["церковный колокол", "колокольный звон", "церковные колокола"] }
@@ -3200,7 +3379,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "sleigh_bells"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Sleigh Bells", he = "פעמוני מזחלת", ru = "Бубенцы" }
 aliases = { en = ["sleigh bells", "jingle bells", "sleigh bell", "jingle bell"], he = ["פעמוני מזחלת", "פעמוני ג'ינגל"], ru = ["бубенцы", "колокольчики саней", "бубенчики"] }
@@ -3210,7 +3390,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "party_horn"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Party Horn", he = "צופר מסיבה", ru = "Дудка для праздника" }
 aliases = { en = ["party horn", "party blower", "noisemaker", "party whistle"], he = ["צופר מסיבה", "חצוצרת מסיבה", "משרוקית מסיבה"], ru = ["дудка для праздника", "праздничный гудок", "язычок-гудок"] }
@@ -3220,7 +3401,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "bubble_pop"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Bubble Pop", he = "פיצוץ בועות", ru = "Лопающиеся пузыри" }
 aliases = { en = ["bubble pop", "soap bubbles", "bubbles popping", "popping bubbles"], he = ["פיצוץ בועות", "בועות סבון", "פופ בועות"], ru = ["лопающиеся пузыри", "мыльные пузыри", "пузырьки"] }
@@ -3230,7 +3412,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "heartbeat"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Heartbeat", he = "דפיקות לב", ru = "Сердцебиение" }
 aliases = { en = ["heartbeat", "heart beat", "pulse", "heartthrob"], he = ["דפיקות לב", "פעימות לב", "דופק"], ru = ["сердцебиение", "стук сердца", "пульс"] }
@@ -3240,7 +3423,8 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "cuckoo_clock"
-category = "household"
+category = "everyday"
+tags = ["household"]
 starter = false
 titles = { en = "Cuckoo Clock", he = "שעון קוקייה", ru = "Часы с кукушкой" }
 aliases = { en = ["cuckoo clock", "wooden cuckoo clock"], he = ["שעון קוקייה", "שעון קוקיה"], ru = ["часы с кукушкой"] }
@@ -3254,70 +3438,77 @@ preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
 canonical_id = "yeti"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Yeti", he = "יטי", ru = "Йети" }
 aliases = { en = ["yeti", "abominable snowman", "bigfoot", "sasquatch"], he = ["יטי", "איש השלג", "ביגפוט"], ru = ["йети", "снежный человек", "бигфут"] }
-photo_queries = ["snowy himalayan mountain peak", "snow covered alpine forest winter", "himalayan glacier snow ridge", "deep winter snow pine trail"]
+photo_queries = ["friendly fluffy white snow yeti smiling gently in a sunlit snowy alpine valley", "gentle giant snowy yeti waving playfully in a bright winter pine forest", "cheerful fluffy mountain yeti standing in warm golden sunset snow"]
 audio_queries = ["yeti monster snow roar", "abominable snowman growl", "deep creature howl winter"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "ghost"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Ghost", he = "רוח רפאים", ru = "Привидение" }
 aliases = { en = ["ghost", "spooky ghost", "phantom", "specter"], he = ["רוח רפאים", "שדון רפאים", "פנטום"], ru = ["привидение", "призрак"] }
-photo_queries = ["misty haunted forest fog", "spooky fog abandoned castle", "eerie mist graveyard night", "foggy autumn woodland twilight"]
+photo_queries = ["friendly glowing translucent storybook ghost floating gently in a moonlit starry garden", "cheerful luminous white storybook ghost hovering above warm glowing autumn lanterns", "whimsical smiling glowing ghost drifting softly in a cozy moonlit forest clearing"]
 audio_queries = ["spooky ghost wail boo", "eerie ghost wind moan", "halloween ghost sound"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "alien"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Alien", he = "חייזר", ru = "Инопланетянин" }
 aliases = { en = ["alien", "extraterrestrial", "space alien", "martian"], he = ["חייזר", "חיזר"], ru = ["инопланетянин", "пришелец", "марсианин"] }
-photo_queries = ["radio telescope array night stars", "nebula deep space cosmos", "observatory dome milky way", "mars red desert landscape"]
+photo_queries = ["friendly cute green storybook space alien waving beside a glowing silver saucer in a starry meadow", "cheerful curious little alien with big bright eyes exploring a colorful sunlit alien garden", "friendly cosmic alien standing happily under pastel northern lights and twinkling stars"]
 audio_queries = ["sci fi alien voice chatter", "extraterrestrial transmission beep", "space alien synthesizer"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "dragon"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Dragon", he = "דרקון", ru = "Дракон" }
 aliases = { en = ["dragon", "fire dragon"], he = ["דרקון"], ru = ["дракон", "дракончик"] }
-photo_queries = ["komodo dragon reptile wild", "medieval stone castle mountain", "bearded dragon lizard branch", "volcanic fire sparks night"]
+photo_queries = ["majestic friendly emerald dragon with shimmering scales perched on a sunlit mountain overlook at golden hour", "colorful storybook dragon gliding gracefully above sunlit misty mountain peaks", "magnificent friendly red-and-gold dragon resting peacefully in a warm sunlit enchanted valley"]
 audio_queries = ["dragon roar fire breath", "fantasy dragon wing flap", "giant dragon growl"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "unicorn"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Unicorn", he = "חד קרן", ru = "Единорог" }
 aliases = { en = ["unicorn", "magic unicorn"], he = ["חד קרן", "חד-קרן"], ru = ["единорог"] }
-photo_queries = ["white horse sunlit meadow", "rainbow sky misty forest", "white arabian horse gallop", "magical sunlit forest mist"]
+photo_queries = ["radiant white unicorn with a spiraling pearlescent horn standing in a sunlit wildflower meadow with a soft rainbow", "majestic white unicorn with flowing mane trotting gracefully across a golden-hour enchanted forest clearing", "magical snow-white unicorn beside a sparkling sunlit woodland brook with soft bokeh"]
 audio_queries = ["magical sparkle chime harp", "fantasy fairy twinkle sound", "unicorn chime shimmer"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "robot"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Robot", he = "רובוט", ru = "Робот" }
 aliases = { en = ["robot", "android", "bot", "mechanical robot"], he = ["רובוט"], ru = ["робот", "андроид"] }
-photo_queries = ["humanoid robot laboratory", "mechanical robot arm gears", "electronic robot electronics", "autonomous rover robot"]
+photo_queries = ["friendly sleek retro-futuristic robot with glowing warm eyes standing in a sunlit cozy workshop", "cheerful silver-and-amber helper robot waving gently in a bright warm living room", "charming polished companion robot standing on a sunlit wooden workbench with soft bokeh"]
 audio_queries = ["robot beep boop sound", "robotic servo motor whirr", "sci fi robot voice"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
 
 [[packs]]
 canonical_id = "monster"
-category = "mythical"
+category = "fantasy"
+tags = ["mythical"]
 starter = false
 titles = { en = "Monster", he = "מפלצת", ru = "Монстр" }
 aliases = { en = ["monster", "scary monster", "bogeyman", "beast"], he = ["מפלצת"], ru = ["монстр", "чудовище"] }
-photo_queries = ["dark cave entrance shadows", "foggy swamp gnarled trees", "stormy dark forest night", "deep cave stalactites"]
+photo_queries = ["friendly fluffy colorful storybook monster smiling happily in a sunlit enchanted forest clearing", "cheerful fuzzy blue-and-purple gentle monster waving playfully in a bright storybook meadow", "lovable big fluffy storybook monster sitting peacefully under warm golden afternoon trees"]
 audio_queries = ["monster growl roar", "playful monster grumble", "creature roar deep"]
-preferred_photo_sources = ["wikimedia", "openverse"]
+preferred_photo_sources = ["gemini"]
