@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio::{Player, Stream, StreamFormat};
-use quack_agent::youtube::{ResolvedYouTubeStreams, YouTubeService, YouTubeStatus};
+use quack_agent::youtube::{
+    EosAutoplayAdvance, ResolvedYouTubeStreams, YouTubeService, YouTubeStatus,
+};
 use serde_json::{json, Value};
 
 use crate::airplay::apply_safe_subprocess_env;
@@ -953,6 +955,11 @@ impl YouTubePlayer {
                         return;
                     }
                     let cur = this.0.youtube.playback_state();
+                    if let Some(expected) = vid.as_deref()
+                        && cur.video_id.as_deref() != Some(expected)
+                    {
+                        return;
+                    }
                     if !cur.autoplay_next || cur.eos_countdown_secs.is_none() {
                         this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
                         drop(st);
@@ -969,27 +976,25 @@ impl YouTubePlayer {
                 if this.0.generation.load(Ordering::Acquire) != generation {
                     return;
                 }
-                let cur = this.0.youtube.playback_state();
-                if !cur.autoplay_next || cur.eos_countdown_secs.is_none() {
-                    this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
-                    None
-                } else {
-                    this.0.youtube.set_eos_countdown(None);
-                    match this.0.youtube.control("next", None) {
-                        Ok(next_pb) => {
-                            if let Some(next_vid) = next_pb.video_id {
-                                let next_gen = this.commit_play_locked(&mut st, &next_vid, audio_only);
-                                Some((next_gen, next_vid))
-                            } else {
-                                this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
-                                None
-                            }
-                        }
-                        Err(_) => {
+                match this
+                    .0
+                    .youtube
+                    .advance_eos_autoplay_if_active(vid.as_deref())
+                {
+                    EosAutoplayAdvance::Advanced(next_pb) => {
+                        if let Some(next_vid) = next_pb.video_id {
+                            let next_gen = this.commit_play_locked(&mut st, &next_vid, audio_only);
+                            Some((next_gen, next_vid))
+                        } else {
                             this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
                             None
                         }
                     }
+                    EosAutoplayAdvance::FinishWithoutAutoplay => {
+                        this.finish_eos_without_autoplay_locked(&mut st, vid.as_deref());
+                        None
+                    }
+                    EosAutoplayAdvance::Superseded => return,
                 }
             };
             (this.0.ui_wake)();
@@ -1921,6 +1926,82 @@ mod tests {
             yt.playback_state().video_id.as_deref(),
             Some("qkPasta0003"),
             "lost EOS countdown must never call youtube.control(\"next\") over replacement"
+        );
+        assert_eq!(yt.launch_revision(), rev_after_replacement);
+
+        player.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eos_countdown_lost_race_to_service_replacement_without_player_play_never_clobbers() {
+        use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeVideo, YouTubeViewerBackend};
+
+        let _guard = NATIVE_YT_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "quack-yt-eos-service-race-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(format!("http://127.0.0.1:{closed_port}"))
+            .unwrap(),
+        );
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.set_up_next(vec![YouTubeVideo {
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet Night".into(),
+            duration_secs: 180,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+
+        let player = YouTubePlayer::new(
+            dir.clone(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.35,
+            Arc::new(|| {}),
+        );
+
+        let gen1 = player.0.generation.load(Ordering::Acquire);
+        NATIVE_YT_ACTIVE.store(true, Ordering::Release);
+        player.handle_eos_with_step(
+            gen1,
+            Some("qkDuckSng01".into()),
+            false,
+            Duration::from_millis(20),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Replace playback strictly at the YouTubeService level WITHOUT touching `player`
+        // so `player.0.generation` stays `gen1`.
+        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        let rev_after_replacement = yt.launch_revision();
+
+        // Wait well past the 5 * 20ms countdown so the still-matching `gen1` EOS reaches completion.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            is_active(),
+            "superseded EOS with unchanged player generation must not clear NATIVE_YT_ACTIVE"
+        );
+        assert_eq!(
+            yt.playback_state().video_id.as_deref(),
+            Some("qkPasta0003"),
+            "service-replaced playback must not be overwritten by stale EOS"
         );
         assert_eq!(yt.launch_revision(), rev_after_replacement);
 

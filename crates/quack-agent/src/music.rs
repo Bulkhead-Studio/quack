@@ -2816,6 +2816,8 @@ pub struct MusicService {
     play_before_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     control_before_apply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    control_before_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     default_provider: Mutex<Option<String>>,
     default_account: Mutex<Option<String>>,
     idle_revert_minutes: u32,
@@ -2834,6 +2836,9 @@ pub struct MusicService {
     /// Monotonic local native-audio decoder ownership epoch: advances ONLY when a `native_audio`
     /// `play*()` commits under `now_playing` (never on external AirPlay/receiver updates).
     local_playback_epoch: AtomicU64,
+    /// Monotonic sequence advancing under `now_playing` whenever `play*()` commits or a local
+    /// transport / stop transition mutates playback state, ordering `now_playing` vs `local_hook_mu`.
+    local_transport_seq: AtomicU64,
     /// Monotonic fence bumped on every global stop (`stop_local()` / `stop_local_if_epoch()`),
     /// superseding any concurrent async `play*()` awaiting provider discovery or dispatch.
     stop_fence_epoch: AtomicU64,
@@ -2883,6 +2888,8 @@ impl MusicService {
             play_before_hook: Mutex::new(None),
             #[cfg(test)]
             control_before_apply: Mutex::new(None),
+            #[cfg(test)]
+            control_before_hook: Mutex::new(None),
             default_provider: Mutex::new(config.default_provider.clone()),
             default_account: Mutex::new(config.default_account.clone()),
             idle_revert_minutes: config.idle_revert_minutes,
@@ -2896,6 +2903,7 @@ impl MusicService {
             state_revision: AtomicU64::new(0),
             playback_session_epoch: AtomicU64::new(0),
             local_playback_epoch: AtomicU64::new(0),
+            local_transport_seq: AtomicU64::new(0),
             stop_fence_epoch: AtomicU64::new(0),
         })
     }
@@ -2923,6 +2931,8 @@ impl MusicService {
             play_before_hook: Mutex::new(None),
             #[cfg(test)]
             control_before_apply: Mutex::new(None),
+            #[cfg(test)]
+            control_before_hook: Mutex::new(None),
             default_provider: Mutex::new(default_provider),
             default_account: Mutex::new(default_account),
             idle_revert_minutes: 45,
@@ -2936,6 +2946,7 @@ impl MusicService {
             state_revision: AtomicU64::new(0),
             playback_session_epoch: AtomicU64::new(0),
             local_playback_epoch: AtomicU64::new(0),
+            local_transport_seq: AtomicU64::new(0),
             stop_fence_epoch: AtomicU64::new(0),
         }
     }
@@ -3628,6 +3639,8 @@ impl MusicService {
                 } else {
                     self.local_playback_epoch.load(Ordering::Acquire)
                 };
+                let my_transport_seq =
+                    self.local_transport_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 state.active_provider_id = Some(provider.id().to_string());
                 state.provider_kind = Some(provider.kind());
                 state.source_label = provider.display_name().to_string();
@@ -3649,7 +3662,7 @@ impl MusicService {
                 *self.clock.lock().unwrap() =
                     PlaybackClock::anchored(0, true, 100, state.clock_confidence);
                 self.state_revision.fetch_add(1, Ordering::AcqRel);
-                (Some((my_epoch, my_local_epoch)), state.clone())
+                (Some((my_epoch, my_local_epoch, my_transport_seq)), state.clone())
             } else {
                 (
                     None,
@@ -3674,7 +3687,7 @@ impl MusicService {
             }
         };
         let mut final_np = np;
-        if let Some((my_epoch, my_local_epoch)) = my_epochs {
+        if let Some((my_epoch, my_local_epoch, my_transport_seq)) = my_epochs {
             #[cfg(test)]
             {
                 let hook = self.play_before_hook.lock().unwrap().take();
@@ -3687,7 +3700,18 @@ impl MusicService {
                 if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
                     || self.playback_session_epoch.load(Ordering::Acquire) != my_epoch
                     || self.local_playback_epoch.load(Ordering::Acquire) != my_local_epoch
+                    || self.local_transport_seq.load(Ordering::Acquire) != my_transport_seq
                 {
+                    if self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch
+                        && self.local_transport_seq.load(Ordering::Acquire) == my_transport_seq
+                    {
+                        // Superseded after advancing `local_playback_epoch` by a non-native update
+                        // without another native decoder takeover or Stop; stop the old decoder.
+                        self.fire_local_control_hook_locked(
+                            &hook_guard,
+                            MusicTransportAction::Stop,
+                        );
+                    }
                     drop(hook_guard);
                     dispatch.started = false;
                     final_np = self.now_playing();
@@ -3715,6 +3739,7 @@ impl MusicService {
                         final_np = self.now_playing();
                     } else if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
                         || self.playback_session_epoch.load(Ordering::Acquire) != my_epoch
+                        || self.local_transport_seq.load(Ordering::Acquire) != my_transport_seq
                     {
                         self.fire_local_control_hook_locked(
                             &hook_guard,
@@ -3731,7 +3756,9 @@ impl MusicService {
                 }
             } else {
                 let hook_guard = self.local_hook_mu.lock().unwrap();
-                if self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch {
+                if self.local_playback_epoch.load(Ordering::Acquire) == my_local_epoch
+                    && self.local_transport_seq.load(Ordering::Acquire) == my_transport_seq
+                {
                     self.fire_local_control_hook_locked(&hook_guard, MusicTransportAction::Stop);
                 }
                 drop(hook_guard);
@@ -3759,13 +3786,20 @@ impl MusicService {
         action: MusicTransportAction,
         explicit_provider: Option<&str>,
     ) -> Result<NowPlayingState, MusicError> {
-        let (local_active, observed_active_id, observed_session_epoch, observed_local_epoch) = {
+        let (
+            local_active,
+            observed_active_id,
+            observed_session_epoch,
+            observed_local_epoch,
+            observed_transport_seq,
+        ) = {
             let state = self.now_playing.lock().unwrap();
             (
                 state.playing || state.paused,
                 state.active_provider_id.clone(),
                 self.playback_session_epoch.load(Ordering::Acquire),
                 self.local_playback_epoch.load(Ordering::Acquire),
+                self.local_transport_seq.load(Ordering::Acquire),
             )
         };
         if !local_active {
@@ -3822,7 +3856,9 @@ impl MusicService {
         if !local_active && explicit_provider.is_none() {
             if action == MusicTransportAction::Stop {
                 let hook_guard = self.local_hook_mu.lock().unwrap();
-                if self.local_playback_epoch.load(Ordering::Acquire) == observed_local_epoch {
+                if self.local_playback_epoch.load(Ordering::Acquire) == observed_local_epoch
+                    && self.local_transport_seq.load(Ordering::Acquire) == observed_transport_seq
+                {
                     self.fire_local_control_hook_locked(&hook_guard, MusicTransportAction::Stop);
                 }
                 drop(hook_guard);
@@ -3850,6 +3886,7 @@ impl MusicService {
             if !(state.playing || state.paused)
                 || self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
                 || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch
+                || self.local_transport_seq.load(Ordering::Acquire) != observed_transport_seq
             {
                 drop(state);
                 return Ok(self.now_playing());
@@ -3858,11 +3895,21 @@ impl MusicService {
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
             }
             self.apply_transport(&mut state, action);
+            let my_transport_seq = self.local_transport_seq.fetch_add(1, Ordering::AcqRel) + 1;
             self.state_revision.fetch_add(1, Ordering::AcqRel);
             let snap = state.clone();
             drop(state);
+            #[cfg(test)]
+            {
+                let hook = self.control_before_hook.lock().unwrap().take();
+                if let Some(cb) = hook {
+                    cb();
+                }
+            }
             let hook_guard = self.local_hook_mu.lock().unwrap();
-            let local_ok = self.local_playback_epoch.load(Ordering::Acquire) == observed_local_epoch;
+            let local_ok = self.local_playback_epoch.load(Ordering::Acquire)
+                == observed_local_epoch
+                && self.local_transport_seq.load(Ordering::Acquire) == my_transport_seq;
             let session_ok =
                 self.playback_session_epoch.load(Ordering::Acquire) == observed_session_epoch;
             let allow_hook = match action {
@@ -3873,14 +3920,17 @@ impl MusicService {
                 self.fire_local_control_hook_locked(&hook_guard, action);
             }
             drop(hook_guard);
-            Some(snap)
+            Some((snap, my_transport_seq))
         } else {
             None
         };
 
-        if local_active
-            && (self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
-                || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch)
+        let expected_transport_seq = updated_local
+            .as_ref()
+            .map_or(observed_transport_seq, |(_, seq)| *seq);
+        if self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
+            || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch
+            || self.local_transport_seq.load(Ordering::Acquire) != expected_transport_seq
         {
             return Ok(self.now_playing());
         }
@@ -3892,26 +3942,27 @@ impl MusicService {
                 .ensure_fresh_account(provider.as_ref(), account)
                 .await
                 .unwrap_or(None);
-            if local_active
-                && (self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
-                    || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch)
+            if self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
+                || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch
+                || self.local_transport_seq.load(Ordering::Acquire) != expected_transport_seq
             {
                 return Ok(self.now_playing());
             }
             let _ = provider.control(action, fresh_acc.as_ref()).await;
         }
-        if let Some(state) = updated_local {
+        if let Some((state, _)) = updated_local {
             return Ok(state);
         }
         let mut state = self.now_playing.lock().unwrap();
-        if local_active
-            && (self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
-                || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch)
+        if self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
+            || self.local_playback_epoch.load(Ordering::Acquire) != observed_local_epoch
+            || self.local_transport_seq.load(Ordering::Acquire) != expected_transport_seq
         {
             drop(state);
             return Ok(self.now_playing());
         }
         self.apply_transport(&mut state, action);
+        self.local_transport_seq.fetch_add(1, Ordering::AcqRel);
         self.state_revision.fetch_add(1, Ordering::AcqRel);
         Ok(state.clone())
     }
@@ -4029,6 +4080,11 @@ impl MusicService {
         self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
         let stop_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
         let was_playing = state.playing || state.paused;
+        let stop_transport_seq = if was_playing {
+            self.local_transport_seq.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.local_transport_seq.load(Ordering::Acquire)
+        };
         state.playing = false;
         state.paused = false;
         state.position_ms = 0;
@@ -4057,7 +4113,9 @@ impl MusicService {
                 }
             }
             let hook_guard = self.local_hook_mu.lock().unwrap();
-            if self.local_playback_epoch.load(Ordering::Acquire) == stop_local_epoch {
+            if self.local_playback_epoch.load(Ordering::Acquire) == stop_local_epoch
+                && self.local_transport_seq.load(Ordering::Acquire) == stop_transport_seq
+            {
                 self.fire_local_control_hook_locked(&hook_guard, MusicTransportAction::Stop);
             }
         }
@@ -4092,6 +4150,11 @@ impl MusicService {
         }
         let stop_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
         let was_playing = state.playing || state.paused;
+        let stop_transport_seq = if was_playing {
+            self.local_transport_seq.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.local_transport_seq.load(Ordering::Acquire)
+        };
         state.playing = false;
         state.paused = false;
         state.position_ms = 0;
@@ -4099,7 +4162,9 @@ impl MusicService {
         drop(state);
         if was_playing {
             let hook_guard = self.local_hook_mu.lock().unwrap();
-            if self.local_playback_epoch.load(Ordering::Acquire) == stop_local_epoch {
+            if self.local_playback_epoch.load(Ordering::Acquire) == stop_local_epoch
+                && self.local_transport_seq.load(Ordering::Acquire) == stop_transport_seq
+            {
                 self.fire_local_control_hook_locked(&hook_guard, MusicTransportAction::Stop);
             }
         }
@@ -6171,5 +6236,198 @@ mod tests {
         let cur = svc.now_playing();
         assert_eq!(cur.active_provider_id.as_deref(), Some("apple_music"));
         assert!(cur.playing);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_control_pause_after_concurrent_play_does_not_pause_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(GateableMockMusicProvider {
+                id: "mock_music",
+                gate: None,
+            })],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let pause_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let play_ctrl_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let pause_hook_calls = Arc::clone(&pause_hook_calls);
+            let play_ctrl_hook_calls = Arc::clone(&play_ctrl_hook_calls);
+            svc.attach_local_control_hook(Arc::new(move |action| match action {
+                MusicTransportAction::Pause => {
+                    pause_hook_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                MusicTransportAction::Play => {
+                    play_ctrl_hook_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }));
+        }
+
+        let (_, d_a, np_a) = svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(d_a.started && np_a.playing);
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.control_before_hook.lock().unwrap() = Some(Box::new(move || {
+            reached_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+
+        let svc_pause = Arc::clone(&svc);
+        let pause_task = tokio::spawn(async move {
+            svc_pause.control(MusicTransportAction::Pause, None).await
+        });
+        reached_rx.recv().unwrap();
+
+        let np_resumed = svc.control(MusicTransportAction::Play, None).await.unwrap();
+        assert!(np_resumed.playing);
+        assert_eq!(play_ctrl_hook_calls.load(Ordering::SeqCst), 1);
+
+        release_tx.send(()).unwrap();
+        let _ = pause_task.await.unwrap().unwrap();
+        assert_eq!(
+            pause_hook_calls.load(Ordering::SeqCst),
+            0,
+            "delayed Pause arriving before local_hook_mu after concurrent Play must not pause decoder"
+        );
+        assert!(svc.now_playing().playing);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_explicit_provider_control_does_not_mutate_replacement_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![
+                Arc::new(GateableMockMusicProvider {
+                    id: "mock_music",
+                    gate: None,
+                }),
+                Arc::new(GateableMockMusicProvider {
+                    id: "mock_fast",
+                    gate: None,
+                }),
+            ],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.control_before_apply.lock().unwrap() = Some(Box::new(move || {
+            reached_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+
+        let svc_ctrl = Arc::clone(&svc);
+        let ctrl_task = tokio::spawn(async move {
+            svc_ctrl
+                .control(MusicTransportAction::Pause, Some("mock_music"))
+                .await
+        });
+        reached_rx.recv().unwrap();
+
+        let (_, disp_b, np_b) = svc.play("B", Some("mock_fast"), None).await.unwrap();
+        assert!(disp_b.started && np_b.playing);
+
+        release_tx.send(()).unwrap();
+        let _ = ctrl_task.await.unwrap().unwrap();
+        let cur = svc.now_playing();
+        assert_eq!(
+            cur.title, "Title B",
+            "idle explicit-provider control must not overwrite replacement session B"
+        );
+        assert!(cur.playing, "replacement session B must stay playing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_play_superseded_by_receiver_update_still_stops_old_local_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
+        let svc = Arc::new(MusicService::with_providers(
+            vec![
+                Arc::new(GateableMockMusicProvider {
+                    id: "mock_music",
+                    gate: None,
+                }),
+                Arc::new(GateableMockMusicProvider {
+                    id: "mock_fast",
+                    gate: None,
+                }),
+            ],
+            accounts,
+            Some("mock_music".into()),
+            None,
+        ));
+        let stop_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let stop_hook_calls = Arc::clone(&stop_hook_calls);
+            svc.attach_local_control_hook(Arc::new(move |action| {
+                if action == MusicTransportAction::Stop {
+                    stop_hook_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        let (_, d_a, np_a) = svc.play("A", Some("mock_music"), None).await.unwrap();
+        assert!(d_a.started && np_a.playing);
+        let ep_a = svc.playback_session_epoch();
+
+        let (stop_reached_tx, stop_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (stop_release_tx, stop_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.stop_if_epoch_before_hook.lock().unwrap() = Some(Box::new(move || {
+            stop_reached_tx.send(()).unwrap();
+            stop_release_rx.recv().unwrap();
+        }));
+
+        let svc_stop = Arc::clone(&svc);
+        let stop_thread = std::thread::spawn(move || svc_stop.stop_local_if_epoch(ep_a));
+        stop_reached_rx.recv().unwrap();
+
+        let (play_reached_tx, play_reached_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (play_release_tx, play_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
+            play_reached_tx.send(()).unwrap();
+            play_release_rx.recv().unwrap();
+        }));
+
+        let svc_b = Arc::clone(&svc);
+        let play_b = tokio::spawn(async move { svc_b.play("B", Some("mock_fast"), None).await });
+        play_reached_rx.recv().unwrap();
+
+        // A receiver update supersedes pending local play B before B runs its play hook.
+        svc.ingest_receiver_state(
+            "spotify",
+            MusicProviderKind::Spotify,
+            "Spotify",
+            "Remote Track",
+            "Artist",
+            None,
+            None,
+            true,
+            0,
+            Some(180_000),
+            100,
+            ClockConfidence::Exact,
+            None,
+        );
+
+        play_release_tx.send(()).unwrap();
+        let (_track_b, disp_b, _) = play_b.await.unwrap().unwrap();
+        assert!(!disp_b.started, "superseded play B must report started=false");
+        stop_release_tx.send(()).unwrap();
+        let _ = stop_thread.join().unwrap();
+
+        assert_eq!(
+            stop_hook_calls.load(Ordering::SeqCst),
+            1,
+            "old local decoder must be stopped once even when receiver update supersedes pending play B"
+        );
+        assert_eq!(svc.now_playing().active_provider_id.as_deref(), Some("spotify"));
     }
 }

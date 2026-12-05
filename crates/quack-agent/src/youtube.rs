@@ -1135,6 +1135,13 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
+pub enum EosAutoplayAdvance {
+    Advanced(YouTubePlaybackState),
+    FinishWithoutAutoplay,
+    Superseded,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YouTubePlaybackState {
     pub status: YouTubeStatus,
@@ -1730,6 +1737,17 @@ impl YouTubeService {
         position_secs: u64,
         push_outgoing_to_history: bool,
     ) -> YouTubePlaybackState {
+        let mut pb = self.playback.lock().unwrap();
+        self.commit_video_playback_locked(&mut pb, video, position_secs, push_outgoing_to_history)
+    }
+
+    fn commit_video_playback_locked(
+        &self,
+        pb: &mut YouTubePlaybackState,
+        video: YouTubeVideo,
+        position_secs: u64,
+        push_outgoing_to_history: bool,
+    ) -> YouTubePlaybackState {
         let video_id = video.video_id.trim().to_string();
         let thumb_url = sanitize_youtube_thumb_url(&video.thumb_url)
             .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -1748,9 +1766,8 @@ impl YouTubeService {
             position_secs
         };
 
-        let mut pb = self.playback.lock().unwrap();
         if push_outgoing_to_history
-            && let Some(prev) = playback_state_to_video(&pb)
+            && let Some(prev) = playback_state_to_video(pb)
             && prev.video_id != video_id
         {
             let mut hist = self.history.lock().unwrap();
@@ -1822,6 +1839,43 @@ impl YouTubeService {
 
     pub fn set_eos_countdown(&self, secs: Option<u8>) {
         self.playback.lock().unwrap().eos_countdown_secs = secs;
+    }
+
+    /// Atomically verify expected playback ownership, active autoplay countdown, and advance to the
+    /// next video under `self.playback` lock so concurrent cancellation or service replacement
+    /// cannot race with `control("next")`.
+    pub fn advance_eos_autoplay_if_active(
+        &self,
+        expected_video_id: Option<&str>,
+    ) -> EosAutoplayAdvance {
+        let mut pb = self.playback.lock().unwrap();
+        if let Some(expected) = expected_video_id
+            && pb.video_id.as_deref() != Some(expected)
+        {
+            return EosAutoplayAdvance::Superseded;
+        }
+        if !pb.autoplay_next || pb.eos_countdown_secs.is_none() {
+            return EosAutoplayAdvance::FinishWithoutAutoplay;
+        }
+        pb.eos_countdown_secs = None;
+        let next_video = if !pb.up_next.is_empty() {
+            Some(pb.up_next.remove(0))
+        } else {
+            let current = pb.video_id.as_deref();
+            let recent = self.recent_ids.lock().unwrap();
+            let results = self.last_results.lock().unwrap();
+            results
+                .iter()
+                .find(|v| {
+                    Some(v.video_id.as_str()) != current
+                        && !recent.iter().any(|r| r == &v.video_id)
+                })
+                .cloned()
+        };
+        let Some(next_video) = next_video else {
+            return EosAutoplayAdvance::FinishWithoutAutoplay;
+        };
+        EosAutoplayAdvance::Advanced(self.commit_video_playback_locked(&mut pb, next_video, 0, true))
     }
 
     /// Deterministically seed browse results and optional active playback state for headless QA
@@ -4480,5 +4534,35 @@ mod tests {
         assert!(muxed_only.video_url.is_none());
         assert!(muxed_only.audio_url.is_none());
         assert_eq!(muxed_only.muxed_url.as_deref(), Some(format!("{base_url}/cdn-ok-m18").as_str()));
+    }
+
+    #[tokio::test]
+    async fn advance_eos_autoplay_if_active_rejects_cancelled_and_service_replaced_sessions() {
+        let yt = YouTubeService::with_fixture();
+        let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
+        yt.set_up_next(vec![YouTubeVideo {
+            video_id: "qkLullaby02".into(),
+            title: "Lullaby".into(),
+            channel: "Quiet Night".into(),
+            duration_secs: 180,
+            thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
+        }]);
+        yt.set_eos_countdown(Some(1));
+        yt.control("cancel_autoplay", None).unwrap();
+        assert!(matches!(
+            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01")),
+            EosAutoplayAdvance::FinishWithoutAutoplay
+        ));
+        assert_eq!(yt.playback_state().up_next.len(), 1);
+
+        // Re-arm countdown, then replace playback at service level without touching player.
+        yt.set_eos_countdown(Some(1));
+        let _ = yt.play(Some("qkPasta0003"), None).await.unwrap();
+        assert!(matches!(
+            yt.advance_eos_autoplay_if_active(Some("qkDuckSng01")),
+            EosAutoplayAdvance::Superseded
+        ));
+        assert_eq!(yt.playback_state().video_id.as_deref(), Some("qkPasta0003"));
+        assert_eq!(yt.playback_state().up_next[0].video_id, "qkLullaby02");
     }
 }
