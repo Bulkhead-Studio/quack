@@ -1339,11 +1339,15 @@ def _count_nested_skipped(subchecks: Any) -> int:
     if not isinstance(subchecks, list):
         return 0
     total = 0
-    for sc in subchecks:
+    stack: list[Any] = list(subchecks)
+    while stack:
+        sc = stack.pop()
         if isinstance(sc, dict):
             if sc.get("status") == "skip":
                 total += 1
-            total += _count_nested_skipped(sc.get("subchecks"))
+            nested = sc.get("subchecks")
+            if isinstance(nested, list):
+                stack.extend(nested)
     return total
 
 
@@ -1353,35 +1357,63 @@ def _validate_c1_gates(
     if not isinstance(raw_gates, list) or not raw_gates:
         raise ValueError("expected non-empty 'gates' list in scorecard")
 
-    def _walk(nodes: list[Any], top_level: bool) -> tuple[int, int, int, int, int]:
-        t_pass = t_skip = t_fail = all_skip = all_fail = 0
-        for node in nodes:
-            if not isinstance(node, dict):
-                raise ValueError("expected JSON object entry in 'gates'/'subchecks'")
-            status = node.get("status")
-            if status not in ("pass", "skip", "fail"):
-                raise ValueError(f"invalid gate status {status!r}")
-            if status == "pass" and top_level:
-                t_pass += 1
-            elif status == "skip":
-                if top_level:
-                    t_skip += 1
-                all_skip += 1
-            elif status == "fail":
-                if top_level:
-                    t_fail += 1
-                all_fail += 1
-            sub = node.get("subchecks")
-            if sub is not None:
-                if not isinstance(sub, list):
-                    raise ValueError("expected 'subchecks' list in gate")
-                _, _, _, sub_skip, sub_fail = _walk(sub, False)
-                all_skip += sub_skip
-                all_fail += sub_fail
-        return t_pass, t_skip, t_fail, all_skip, all_fail
-
-    t_pass, t_skip, t_fail, all_skip, all_fail = _walk(raw_gates, True)
+    t_pass = t_skip = t_fail = all_skip = all_fail = 0
+    stack: list[tuple[Any, bool]] = [(node, True) for node in reversed(raw_gates)]
+    while stack:
+        node, top_level = stack.pop()
+        if not isinstance(node, dict):
+            raise ValueError("expected JSON object entry in 'gates'/'subchecks'")
+        status = node.get("status")
+        if status not in ("pass", "skip", "fail"):
+            raise ValueError(f"invalid gate status {status!r}")
+        if status == "pass" and top_level:
+            t_pass += 1
+        elif status == "skip":
+            if top_level:
+                t_skip += 1
+            all_skip += 1
+        elif status == "fail":
+            if top_level:
+                t_fail += 1
+            all_fail += 1
+        if "subchecks" in node:
+            sub = node["subchecks"]
+            if not isinstance(sub, list):
+                raise ValueError("expected 'subchecks' list in gate")
+            for child in reversed(sub):
+                stack.append((child, False))
     return raw_gates, t_pass, t_skip, t_fail, all_skip, all_fail
+
+
+def _extract_validated_c1_scorecard(
+    payload_text: str,
+) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
+    scorecard = json.loads(payload_text)
+    if not isinstance(scorecard, dict):
+        raise ValueError("expected JSON object scorecard")
+    if "gates" not in scorecard:
+        raise ValueError("missing 'gates' in scorecard")
+    subchecks, top_passed, top_skipped, top_failed, all_skipped, all_failed = _validate_c1_gates(
+        scorecard.get("gates")
+    )
+    c1_passed = (
+        _strict_nonneg_int(scorecard["passed"], "passed")
+        if "passed" in scorecard
+        else top_passed
+    )
+    c1_skipped = (
+        _strict_nonneg_int(scorecard["skipped"], "skipped")
+        if "skipped" in scorecard
+        else top_skipped
+    )
+    c1_failed = (
+        _strict_nonneg_int(scorecard["failed"], "failed")
+        if "failed" in scorecard
+        else top_failed
+    )
+    if (c1_passed, c1_skipped, c1_failed) != (top_passed, top_skipped, top_failed):
+        raise ValueError("scorecard counts do not match 'gates' entries")
+    return subchecks, c1_passed, c1_skipped, c1_failed, all_skipped, all_failed
 
 
 def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult]:
@@ -1588,45 +1620,40 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
     c1_scores_path = out_dir / "c1-scores.json"
     c1_artifacts = [str(p) for p in (c1_scores_path, turns_path) if p.is_file()]
     try:
-        c1_payload = (
-            c1_res.stdout
-            if (c1_res.stdout or "").strip()
-            else (
-                c1_scores_path.read_text(encoding="utf-8")
-                if c1_scores_path.is_file()
-                else ""
-            )
-        )
-        c1_scorecard = json.loads(c1_payload)
-        if not isinstance(c1_scorecard, dict):
-            raise ValueError("expected JSON object scorecard")
-        if "gates" not in c1_scorecard:
-            raise ValueError("missing 'gates' in scorecard")
+        if not c1_scores_path.is_file():
+            raise ValueError("missing c1-scores.json report")
         (
-            c1_subchecks,
-            top_passed,
-            top_skipped,
-            top_failed,
-            c1_all_skipped,
-            c1_all_failed,
-        ) = _validate_c1_gates(c1_scorecard.get("gates"))
-        c1_passed = (
-            _strict_nonneg_int(c1_scorecard["passed"], "passed")
-            if "passed" in c1_scorecard
-            else top_passed
-        )
-        c1_skipped = (
-            _strict_nonneg_int(c1_scorecard["skipped"], "skipped")
-            if "skipped" in c1_scorecard
-            else top_skipped
-        )
-        c1_failed = (
-            _strict_nonneg_int(c1_scorecard["failed"], "failed")
-            if "failed" in c1_scorecard
-            else top_failed
-        )
-        if (c1_passed, c1_skipped, c1_failed) != (top_passed, top_skipped, top_failed):
-            raise ValueError("scorecard counts do not match 'gates' entries")
+            rep_subchecks,
+            rep_passed,
+            rep_skipped,
+            rep_failed,
+            rep_all_skipped,
+            rep_all_failed,
+        ) = _extract_validated_c1_scorecard(c1_scores_path.read_text(encoding="utf-8"))
+        if (c1_res.stdout or "").strip():
+            (
+                c1_subchecks,
+                c1_passed,
+                c1_skipped,
+                c1_failed,
+                c1_all_skipped,
+                c1_all_failed,
+            ) = _extract_validated_c1_scorecard(c1_res.stdout)
+            if (c1_passed, c1_skipped, c1_failed, c1_all_skipped, c1_all_failed) != (
+                rep_passed,
+                rep_skipped,
+                rep_failed,
+                rep_all_skipped,
+                rep_all_failed,
+            ):
+                raise ValueError("stdout scorecard does not match c1-scores.json")
+        else:
+            c1_subchecks = rep_subchecks
+            c1_passed = rep_passed
+            c1_skipped = rep_skipped
+            c1_failed = rep_failed
+            c1_all_skipped = rep_all_skipped
+            c1_all_failed = rep_all_failed
         c1_ok = (
             c1_res.returncode == 0
             and c1_failed == 0
@@ -1634,8 +1661,6 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             and c1_skipped == 0
             and c1_all_skipped == 0
             and c1_passed > 0
-            and top_passed > 0
-            and c1_scores_path.is_file()
         )
         c1_details = f"{c1_passed} passed, {c1_skipped} skipped, {c1_failed} failed"
         if c1_all_skipped > c1_skipped or c1_all_failed > c1_failed:
@@ -1649,7 +1674,7 @@ def run_voice_live_gates(out_dir_override: str | None = None) -> list[GateResult
             artifacts=c1_artifacts,
             subchecks=c1_subchecks,
         )
-    except (OSError, json.JSONDecodeError, TypeError, ValueError, OverflowError) as exc:
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         err_detail = _redact_secret(_tail_line(c1_res.stderr or c1_res.stdout, str(exc)), api_key)
         c1_gate = GateResult(
             id="voice-live-c1-score",
