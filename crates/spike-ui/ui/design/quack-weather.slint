@@ -5,7 +5,10 @@
 // 800x1280 Portrait): dynamic atmospheric sky gradients with 0 fps when inactive or in Sleep
 // focus, Apple Weather-style hourly & 7-day temperature range cards, and 2x2 / 4-col metrics.
 
+import { Theme, Grid, Motion } from "tokens.slint";
+import { AppHeader } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
+import { QuackBentoCard } from "quack-primitives.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 
@@ -33,10 +36,19 @@ export struct QuackWeatherDay {
     current_frac: float,
 }
 
-component WeatherGlyph inherits Icon {
+component WeatherGlyph inherits Rectangle {
     in property <string> kind;
     in property <bool> night: false;
-    color: #ffffff;
+    in property <color> ink: Theme.ink-white;
+    private property <string> glyph: root.kind == "sunny" && !root.night
+        ? "M12 7a5 5 0 1 0 .01 0z M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"
+        : root.kind == "partlycloudy" && !root.night
+        ? "M3 9a4 4 0 0 1 7-3 M5 1v2M1 4l1 1m8-3-1 2 M5 20a4.5 4.5 0 0 1 0-9 5.6 5.6 0 0 1 10-2 5.5 5.5 0 1 1 2 11Z"
+        : root.kind == "cloudy" ? "M6 18a5 5 0 0 1 0-10 6 6 0 0 1 11-1 5 5 0 1 1 1 11Z" : "";
+    if root.glyph != "": Path { width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        commands: root.glyph; fill: transparent; stroke: root.ink; stroke-width: self.width * 0.075; }
+    if root.glyph == "": Icon {
+        width: parent.width; height: parent.height; color: root.ink;
     source: root.kind == "sunny" ? (root.night ? Icons.weather-night-32 : Icons.weather-sunny-32)
         : root.kind == "clear-night" ? Icons.weather-night-32
         : root.kind == "partlycloudy" ? (root.night ? Icons.weather-night-partly-cloudy-32 : Icons.weather-partly-cloudy-32)
@@ -52,17 +64,18 @@ component WeatherGlyph inherits Icon {
         : root.kind == "windy" ? Icons.weather-windy-32
         : root.kind == "windy-variant" ? Icons.weather-windy-variant-32
         : Icons.weather-cloudy-32;
+    }
 }
 
 component ForecastButton inherits Rectangle {
     in property <string> label;
     callback clicked();
     horizontal-stretch: 1;
-    border-radius: 10px;
-    background: touch.pressed ? #ffffff40 : #ffffff1c;
+    border-radius: Grid.control-radius;
+    background: touch.pressed ? Theme.panel-alt : Theme.raised-bg;
     Text {
         text: root.label;
-        color: white;
+        color: Theme.ink-white;
         font-size: 18px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -74,476 +87,80 @@ component ForecastButton inherits Rectangle {
     }
 }
 
-component WeatherDetailCard inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <bool> compact: false;
-
-    background: #0a101d5c;
-    border-radius: 14px;
-
-    Text {
-        x: 16px;
-        y: 12px;
-        width: parent.width - 32px;
-        text: root.label;
-        font-size: 13px;
-        font-weight: 600;
-        letter-spacing: 0.8px;
-        color: #ffffff99;
-        overflow: elide;
-    }
-
-    Text {
-        x: 16px;
-        y: 36px;
-        width: parent.width - 32px;
-        height: parent.height - 44px;
-        text: root.value;
-        font-family: "DM Sans Tnum";
-        font-size: root.compact ? 21px : 24px;
-        font-weight: 500;
-        color: #ffffff;
-        vertical-alignment: center;
-        overflow: elide;
-    }
+// Date-specific readings are optional. Never substitute the current conditions for a future day.
+export struct WeatherDayReadings {
+    date: string, hours: [QuackWeatherHour], sunlight: string,
+    wind: string, uv: string, feels: string, cue: string,
 }
 
-component HourlyForecastCard inherits Rectangle {
-    callback selected(int);
-    in property <[QuackWeatherHour]> hourly: [];
-    in property <bool> is-day: true;
-    in property <bool> portrait: false;
-
-    property <int> max-items: root.portrait ? 7 : 8;
-    property <int> shown-count: min(root.hourly.length, root.max-items);
-
-    background: #0a101d5c;
-    border-radius: 16px;
-
-    Text {
-        x: 20px;
-        y: 14px;
-        width: parent.width - 40px;
-        text: "HOURLY FORECAST";
-        font-size: 14px;
-        font-weight: 600;
-        letter-spacing: 1px;
-        color: #ffffff99;
-    }
-
-    Rectangle {
-        x: 20px;
-        y: 38px;
-        width: parent.width - 40px;
-        height: 1px;
-        background: #ffffff18;
-    }
-
-    if root.shown-count > 0: HorizontalLayout {
-        x: 12px;
-        y: 44px;
-        width: parent.width - 24px;
-        height: parent.height - 54px;
-
-        for i in root.shown-count: h-col := Rectangle {
-            property <QuackWeatherHour> h: root.hourly[i];
-            horizontal-stretch: 1;
-            height: parent.height;
-
-            Text {
-                x: 0;
-                y: 2px;
-                width: parent.width;
-                text: h-col.h.time;
-                font-family: "DM Sans Tnum";
-                font-size: 15px;
-                font-weight: 500;
-                color: i == 0 ? #ffffff : #ffffffcc;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-
-            TouchArea {
-                accessible-role: button;
-                accessible-label: "Hourly forecast, " + h-col.h.time;
-                clicked => { root.selected(i); }
-            }
-
-            WeatherGlyph {
-                x: (parent.width - self.width) / 2;
-                y: 30px;
-                width: 28px;
-                height: 28px;
-                kind: h-col.h.kind;
-                night: !root.is-day && i == 0;
-            }
-
-            if h-col.h.precip != "": Text {
-                x: 0;
-                y: 62px;
-                width: parent.width;
-                text: h-col.h.precip;
-                font-family: "DM Sans Tnum";
-                font-size: 13px;
-                font-weight: 600;
-                color: #84b8e8;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-
-            Text {
-                x: 0;
-                y: parent.height - 28px;
-                width: parent.width;
-                text: h-col.h.temp;
-                font-family: "DM Sans Tnum";
-                font-size: 20px;
-                font-weight: 500;
-                color: #ffffff;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-        }
-    }
+component ForecastSectionLabel inherits Text {
+    font-size: 24px; font-weight: 700; color: Theme.ink-white;
+    vertical-alignment: center;
 }
 
-component DailyForecastCard inherits Rectangle {
-    callback selected(int);
-    in property <[QuackWeatherDay]> daily: [];
-    in property <bool> is-day: true;
-
-    property <int> shown-count: min(root.daily.length, 7);
-
-    background: #0a101d5c;
-    border-radius: 16px;
-
-    Text {
-        x: 20px;
-        y: 14px;
-        width: parent.width - 40px;
-        text: "7-DAY FORECAST";
-        font-size: 14px;
-        font-weight: 600;
-        letter-spacing: 1px;
-        color: #ffffff99;
-    }
-
-    if root.shown-count > 0: VerticalLayout {
-        x: 20px;
-        y: 44px;
-        width: parent.width - 40px;
-        height: parent.height - 54px;
-
-        for i in root.shown-count: day-row := Rectangle {
-            property <QuackWeatherDay> d: root.daily[i];
-            vertical-stretch: 1;
-
-            Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 1px;
-                background: #ffffff18;
-            }
-
-            TouchArea {
-                accessible-role: button;
-                accessible-label: "Daily forecast, " + day-row.d.day;
-                clicked => { root.selected(i); }
-            }
-
-            HorizontalLayout {
-                x: 0;
-                y: 1px;
-                width: parent.width;
-                height: parent.height - 1px;
-                spacing: 10px;
-
-                Text {
-                    width: 110px;
-                    height: parent.height;
-                    text: day-row.d.day;
-                    font-size: 20px;
-                    font-weight: i == 0 ? 600 : 500;
-                    color: #ffffff;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-
-                Rectangle {
-                    width: 28px;
-                    height: parent.height;
-                    WeatherGlyph {
-                        x: 1px;
-                        y: (parent.height - self.height) / 2;
-                        width: 26px;
-                        height: 26px;
-                        kind: day-row.d.kind;
-                        night: !root.is-day && i == 0;
-                    }
-                }
-
-                Text {
-                    width: 48px;
-                    height: parent.height;
-                    text: day-row.d.precip;
-                    font-family: "DM Sans Tnum";
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: #84b8e8;
-                    horizontal-alignment: left;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-
-                Text {
-                    width: 48px;
-                    height: parent.height;
-                    text: day-row.d.low;
-                    font-family: "DM Sans Tnum";
-                    font-size: 20px;
-                    font-weight: 400;
-                    color: #ffffff99;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: parent.height;
-
-                    track := Rectangle {
-                        property <float> lo: clamp(day-row.d.low_frac, 0.0, 1.0);
-                        property <float> hi: clamp(day-row.d.high_frac, self.lo, 1.0);
-                        x: 6px;
-                        y: (parent.height - 6px) / 2;
-                        width: max(24px, parent.width - 12px);
-                        height: 6px;
-                        border-radius: 3px;
-                        background: #ffffff24;
-
-                        Rectangle {
-                            x: min(max(0px, parent.width - 8px), parent.width * track.lo);
-                            y: 0;
-                            width: max(8px, min(max(0px, parent.width - self.x), parent.width * (track.hi - track.lo)));
-                            height: 6px;
-                            border-radius: 3px;
-                            background: @linear-gradient(90deg, #6ec4e8 0%, #f2c15a 60%, #ee8358 100%);
-                        }
-
-                        if day-row.d.show_current_dot: Rectangle {
-                            x: clamp(parent.width * clamp(day-row.d.current_frac, 0.0, 1.0) - 5px, 0px, max(0px, parent.width - 10px));
-                            y: -2px;
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: #ffffff;
-                            border-width: 2px;
-                            border-color: #0e1624cc;
-                        }
-                    }
-                }
-
-                Text {
-                    width: 48px;
-                    height: parent.height;
-                    text: day-row.d.high;
-                    font-family: "DM Sans Tnum";
-                    font-size: 20px;
-                    font-weight: 500;
-                    color: #ffffff;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                }
-            }
-        }
-    }
-}
-
-component DailyForecastPage inherits Rectangle {
+component ForecastSlots inherits Flickable {
+    in property <[QuackWeatherHour]> hours;
     in property <[QuackWeatherDay]> days;
-    in property <int> index;
-    in property <bool> portrait;
-    in property <bool> sleep-mode;
-    in property <string> location;
-    callback select(int);
-    callback back();
-    private property <QuackWeatherDay> chosen: root.days[clamp(root.index, 0, max(0, root.days.length - 1))];
-    private property <length> gutter: root.portrait ? 40px : 54px;
-
-    accessible-role: groupbox;
-    accessible-label: "Daily forecast details";
-    background: root.sleep-mode ? #05080d : @linear-gradient(180deg, #224967 0%, #142e49 52%, #101d30 100%);
-
-    // Sleek borderless top bar (y: 0..84px) cleanly above the left-edge swipe zone (y >= 88px).
-    Rectangle {
-        x: 20px;
-        y: 10px;
-        width: 64px;
-        height: 64px;
-        border-radius: 32px;
-        background: back-touch.pressed ? #ffffff28 : transparent;
-        Icon {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: 24px;
-            height: 24px;
-            source: QuackIcons.arrow-left;
-            color: back-touch.pressed ? #ffffff : #ffffffdc;
-        }
-        back-touch := TouchArea {
-            accessible-role: button;
-            accessible-label: "Back to Weather";
-            clicked => { Feedback.back(); root.back(); }
-        }
-    }
-    Text {
-        x: 96px;
-        y: 10px;
-        height: 64px;
-        width: parent.width - 96px - root.gutter;
-        text: root.location;
-        font-size: 22px;
-        font-weight: 500;
-        color: #ffffffcc;
-        vertical-alignment: center;
-        horizontal-alignment: right;
-        overflow: elide;
-    }
-
-    hero := VerticalLayout {
-        x: root.gutter;
-        y: root.portrait ? 116px : (parent.height - self.height) / 2 + 24px;
-        width: root.portrait ? parent.width - 2 * root.gutter : parent.width * 0.35;
-        height: self.preferred-height;
-        spacing: 9px;
-        Text { text: root.chosen.date; color: #c6d8e6; font-size: 22px; overflow: elide; }
-        Text { text: root.chosen.day; color: white; font-size: 62px; font-weight: 600; overflow: elide; }
-        HorizontalLayout {
-            height: 92px; spacing: 18px;
-            WeatherGlyph { width: 76px; height: 76px; kind: root.chosen.kind; }
-            Text {
-                text: root.chosen.condition; font-size: 29px; color: white;
-                vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
+    in property <bool> daily;
+    in property <bool> strip;
+    in property <bool> still;
+    callback selected(int);
+    private property <int> count: root.daily ? root.days.length : root.hours.length;
+    private property <length> gap: root.strip ? 0px : 14px;
+    private property <length> slot-width: (root.width - 4 * root.gap) / 5;
+    content-width: max(self.width, root.count * (root.slot-width + root.gap) - root.gap);
+    content-height: self.height;
+    for i in root.count: slot := QuackBentoCard {
+        x: i * (root.slot-width + root.gap); width: root.slot-width; height: root.height;
+        radius: root.strip ? 0px : 24px; interactive: true; still: root.still;
+        clicked => { root.selected(i); }
+        role: root.daily ? (i == 0 ? "sky" : "lime") : !root.strip && i == 0 ? "butter" : "cream";
+        accessible-name: root.daily ? root.days[i].day : root.hours[i].time;
+        if root.strip: VerticalLayout {
+            alignment: center; spacing: 4px;
+            Text { text: root.hours[i].time; font-size: 19px; font-weight: 700; color: slot.surface-ink; horizontal-alignment: center; }
+            HorizontalLayout {
+                height: 42px; alignment: center; spacing: 6px;
+                WeatherGlyph { width: 34px; height: 34px; kind: root.hours[i].kind; ink: slot.surface-ink; }
+                Text { text: root.hours[i].temp; font-family: "DM Sans Tnum"; font-size: 26px; font-weight: 700; color: slot.surface-ink; vertical-alignment: center; }
             }
+            Text { text: root.hours[i].precip; font-size: 18px; color: slot.surface-ink; horizontal-alignment: center; }
         }
-        Text { text: "High " + root.chosen.high + "   Low " + root.chosen.low; font-family: "DM Sans Tnum"; font-size: 32px; color: white; }
-        if root.chosen.rain != "": Text {
-            text: root.chosen.rain; font-size: 22px; color: #c6d8e6; wrap: word-wrap;
+        if root.strip && i > 0: Rectangle { x: 0px; y: 14px; width: 1px; height: parent.height - 28px; background: slot.surface-ink.with-alpha(0.22); }
+        if !root.strip: VerticalLayout {
+            padding-left: min(20px,parent.width * 0.10); padding-right: 6px;
+            spacing: 4px; alignment: center;
+            Text { text: root.daily ? root.days[i].day : root.hours[i].time; font-size: 20px; font-weight: 700; color: slot.surface-ink; overflow: elide; }
+            WeatherGlyph { width: 32px; height: 32px; kind: root.daily ? root.days[i].kind : root.hours[i].kind; ink: slot.surface-ink; }
+            Text { text: root.daily ? root.days[i].high + " / " + root.days[i].low : root.hours[i].temp;
+                font-family: "DM Sans Tnum"; font-size: 21px; font-weight: 600; color: slot.surface-ink; overflow: elide; }
         }
     }
+}
+struct MetricReading { label: string, value: string, note: string, tone: string }
 
-    if root.chosen.sunlight != "": Text {
-        x: root.gutter;
-        y: hero.y + hero.height + 16px;
-        width: hero.width;
-        text: root.chosen.sunlight;
-        font-size: 18px;
-        color: #c6d8e6;
-        wrap: word-wrap;
-    }
-
-    chart := Rectangle {
-        x: root.portrait ? root.gutter : root.gutter + hero.width + 36px;
-        y: root.portrait ? hero.y + hero.height + (root.chosen.sunlight == "" ? 40px : 76px) : 124px;
-        width: parent.width - self.x - root.gutter;
-        height: parent.height - self.y - root.gutter;
-        border-radius: 22px;
-        background: #09182892;
-        Text {
-            x: 24px; y: 20px;
-            text: "Daily highs and lows"; color: white; font-size: 24px; font-weight: 600;
-        }
+component Metric inherits QuackBentoCard {
+    in property <string> label;
+    in property <string> reading;
+    in property <string> note;
+    in property <int> kind;
+    private property <[string]> glyphs: [
+        "M12 2s-7 8-7 13a7 7 0 0 0 14 0c0-5-7-13-7-13z",
+        "M3 17h18M7 15a5 5 0 0 1 10 0m-5-12v4M3 8l3 2m15-2-3 2",
+        "M2 9h12a3 3 0 1 0-3-3M3 13h16a3 3 0 1 0-2-5M5 17h7a3 3 0 1 1-3 3",
+        "M12 7a5 5 0 1 0 .01 0z M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"
+    ];
+    radius: 22px;
+    VerticalLayout {
+        padding: 17px; spacing: 5px; alignment: center;
         HorizontalLayout {
-            x: 12px; y: 74px; width: parent.width - 24px; height: parent.height - 90px;
-            spacing: 4px;
-            for day[i] in root.days: column := Rectangle {
-                preferred-width: 0px;
-                min-width: 0px;
-                horizontal-stretch: 1;
-                border-radius: 16px;
-                background: i == root.index ? #ffffff18 : #00000000;
-                rail := Rectangle {
-                    property <float> hi: clamp(day.high-frac, 0.0, 1.0);
-                    property <float> lo: clamp(min(day.low-frac, self.hi), 0.0, 1.0);
-                    x: 0px;
-                    y: 46px;
-                    width: parent.width;
-                    height: max(48px, parent.height - 166px);
-                    // Full-height subtle baseline track keeps all 7 bars visually anchored.
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: 0px;
-                        width: 14px;
-                        height: parent.height;
-                        border-radius: 7px;
-                        background: #ffffff12;
-                    }
-                    range := Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        width: 14px;
-                        height: max(14px, (rail.hi - rail.lo) * parent.height);
-                        y: clamp((1.0 - rail.hi) * parent.height, 0px, parent.height - self.height);
-                        border-radius: 7px;
-                        background: @linear-gradient(180deg, #f4bd75 0%, #8acbe0 100%);
-                    }
-                    Text {
-                        x: 2px;
-                        y: range.y - 34px;
-                        width: parent.width - 4px;
-                        height: 28px;
-                        text: day.high;
-                        font-family: "DM Sans Tnum";
-                        font-size: 20px;
-                        font-weight: 600;
-                        color: white;
-                        horizontal-alignment: center;
-                        vertical-alignment: bottom;
-                        overflow: elide;
-                    }
-                    Text {
-                        x: 2px;
-                        y: range.y + range.height + 6px;
-                        width: parent.width - 4px;
-                        height: 28px;
-                        text: day.low;
-                        font-family: "DM Sans Tnum";
-                        font-size: 19px;
-                        font-weight: 400;
-                        color: #c6d8e6;
-                        horizontal-alignment: center;
-                        vertical-alignment: top;
-                        overflow: elide;
-                    }
-                }
-                WeatherGlyph {
-                    x: (parent.width - self.width) / 2;
-                    y: parent.height - 72px;
-                    width: 26px;
-                    height: 26px;
-                    kind: day.kind;
-                }
-                Text {
-                    x: 4px;
-                    y: parent.height - 38px;
-                    width: parent.width - 8px;
-                    height: 28px;
-                    text: day.day;
-                    font-size: 16px;
-                    font-weight: i == root.index ? 600 : 400;
-                    color: i == root.index ? #ffffff : #ffffffcc;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                TouchArea {
-                    accessible-role: button;
-                    accessible-label: "View " + day.day;
-                    clicked => { Feedback.tap(); root.select(i); }
-                }
-            }
+            height: 27px; spacing: 6px; alignment: start;
+            Path { width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
+                commands: root.glyphs[root.kind]; stroke: root.surface-ink; stroke-width: 1.8px; fill: transparent; }
+            Text { text: root.label; font-size: 18px; font-weight: 700; color: root.surface-ink; vertical-alignment: center; }
         }
+        Text { text: root.reading; font-family: "DM Sans Tnum"; font-size: 29px; font-weight: 700; color: root.surface-ink; wrap: word-wrap; }
+        if root.note != "": Text { text: root.note; font-size: 18px; color: root.surface-ink; wrap: word-wrap; }
     }
 }
 
@@ -551,6 +168,10 @@ export component QuackWeatherApp inherits Rectangle {
     in property <bool> active: false;
     in property <bool> portrait: false;
     in property <bool> sleep-mode: false;
+    // The host opts into weather motion when it can supply the renderer's still bit.
+    in property <bool> still: true;
+    in property <string> language: daily.length > 0 && daily[0].day == "היום" ? "he"
+        : daily.length > 0 && daily[0].day == "Сегодня" ? "ru" : "en";
     in property <bool> ambient-moment: false;
     in property <string> clock: "07:30";
     in property <string> location: "Home";
@@ -571,631 +192,178 @@ export component QuackWeatherApp inherits Rectangle {
     callback edit-location();
     in-out property <string> detail-kind;
     private property <int> detail-index;
-    function open-detail(kind: string, index: int) {
+    private property <string> selected-date;
+    private property <int> date-index: root.selected-date == "" ? -1
+        : root.matches-date(0) ? 0 : root.matches-date(1) ? 1 : root.matches-date(2) ? 2
+        : root.matches-date(3) ? 3 : root.matches-date(4) ? 4 : root.matches-date(5) ? 5
+        : root.matches-date(6) ? 6 : -1;
+    pure function matches-date(index: int) -> bool {
+        return index < root.daily.length && root.daily[index].date == root.selected-date;
+    }
+    changed date-index => {
+        if (root.detail-kind == "daily" && root.date-index < 0) {
+            root.detail-kind = "";
+        }
+    }
+    changed detail-kind => {
+        if (root.detail-kind != "daily") {
+            root.selected-date = "";
+        }
+    }
+    public function open-detail(kind: string, index: int) {
         if root.ambient-moment { root.engaged(); }
         root.detail-index = index;
+        if (kind == "daily" && index >= 0 && index < root.daily.length) {
+            root.selected-date = root.daily[index].date;
+        }
         root.detail-kind = kind;
         Feedback.tap();
     }
     callback back();
     callback engaged();
 
-    // 0 fps when inactive or in Sleep mode: animation-tick() is not sampled.
-    property <float> anim-phase: root.active && !root.sleep-mode && root.detail-kind != "daily" ? mod(animation-tick() / 1s, 60.0) : 0.0;
-
-    // Sky classification helpers.
-    property <bool> is-rainy: root.condition-kind == "rainy"
-        || root.condition-kind == "pouring"
-        || root.condition-kind == "lightning"
-        || root.condition-kind == "lightning-rainy"
-        || root.condition-kind == "hail";
-    property <bool> is-lightning: root.condition-kind == "lightning" || root.condition-kind == "lightning-rainy";
-    property <bool> is-snowy: root.condition-kind == "snowy" || root.condition-kind == "snowy-rainy";
-    property <bool> is-clear-night: root.condition-kind == "clear-night"
-        || (!root.is-day && (root.condition-kind == "sunny" || root.condition-kind == "partlycloudy" || root.condition-kind == "windy" || root.condition-kind == "windy-variant"));
-    property <bool> is-overcast: root.condition-kind == "cloudy" || root.condition-kind == "fog";
-    property <bool> is-sunny-day: root.condition-kind == "sunny" && root.is-day;
-    property <bool> is-partly-day: (root.condition-kind == "partlycloudy" || root.condition-kind == "windy" || root.condition-kind == "windy-variant") && root.is-day;
-    property <bool> show-ambient-pill: root.ambient-moment && root.ambient-hint != "";
-    property <float> flash-cycle: root.is-lightning && root.active && !root.sleep-mode ? mod(root.anim-phase, 7.5) : 7.0;
-
-    width: 100%;
-    height: 100%;
-    background: #000000;
-    clip: true;
-
-    // ---- Living Atmospheric Sky Backdrop ----------------------------------------------------
-    if !root.sleep-mode: Rectangle {
-        width: 100%;
-        height: 100%;
-        background: root.is-clear-night
-            ? @linear-gradient(180deg, #060b1a 0%, #1a2b4d 100%)
-            : root.is-rainy
-                ? @linear-gradient(180deg, #16202e 0%, #304359 100%)
-                : root.is-snowy
-                    ? @linear-gradient(180deg, #263c54 0%, #68849e 100%)
-                    : root.is-overcast
-                        ? (root.is-day
-                            ? @linear-gradient(180deg, #2b3646 0%, #59687a 100%)
-                            : @linear-gradient(180deg, #141a24 0%, #222b38 100%))
-                        : root.is-sunny-day
-                            ? @linear-gradient(180deg, #1a5296 0%, #68a6d8 100%)
-                            : @linear-gradient(180deg, #1f4b7a 0%, #5c8bb3 100%);
+    pure function more-extreme(a: int, b: int, high: bool) -> int {
+        if b >= root.daily.length { return a; }
+        if a >= root.daily.length { return b; }
+        let left = root.daily[a];
+        let right = root.daily[b];
+        return (high ? right.high-frac > left.high-frac : right.low-frac < left.low-frac) ? b : a;
+    }
+    pure function endpoint(high: bool) -> string {
+        if root.daily.length == 0 { return ""; }
+        let first = root.more-extreme(root.more-extreme(0, 1, high), root.more-extreme(2, 3, high), high);
+        let last = root.more-extreme(root.more-extreme(4, 5, high), 6, high);
+        let day = root.daily[root.more-extreme(first, last, high)];
+        return high ? day.high : day.low;
+    }
+    in property <[WeatherDayReadings]> day-readings: [];
+    private property <bool> detail: root.detail-kind == "daily" && root.date-index >= 0;
+    private property <QuackWeatherDay> day: root.daily[max(0,root.date-index)];
+    private property <WeatherDayReadings> empty-readings;
+    private property <WeatherDayReadings> readings: root.detail && root.date-index < root.day-readings.length
+        && root.day-readings[root.date-index].date == root.day.date ? root.day-readings[root.date-index] : root.empty-readings;
+    private property <bool> have-readings: root.readings.date != "";
+    private property <[QuackWeatherHour]> shown-hours: root.detail ? root.readings.hours : root.hourly;
+    private property <bool> motion-off: root.still || root.sleep-mode || Theme.is-night;
+    private property <length> body-width: root.width - 48px;
+    private property <length> body-top: 80px;
+    private property <length> body-height: root.height - root.body-top - 24px;
+    private property <bool> rtl: root.language == "he";
+    pure function tr3(en:string,he:string,ru:string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
     }
 
-    // Sunny (or partly cloudy day) solar bloom in top-right.
-    if root.active && !root.sleep-mode && (root.is-sunny-day || root.is-partly-day): Rectangle {
-        width: 100%;
-        height: 100%;
+    private property <[MetricReading]> metrics: [
+        {tone:"ice", label:root.tr3("Rain","גשם","Осадки"), value:root.day.precip, note:root.day.rain},
+        {tone:"butter", label:root.have-readings ? root.tr3("Sunlight","שעות אור","Солнце") : root.tr3("Day details","פרטי היום","Подробности"),
+            value:root.have-readings ? root.readings.sunlight : root.day.sunlight, note:""},
+        {tone:"cream", label:root.tr3("Wind","רוח","Ветер"), value:root.readings.wind, note:""},
+        {tone:"lime", label:root.tr3("UV & Feels","קרינה ותחושה","УФ и ощущение"),
+            value:root.readings.uv == "" ? "" : root.tr3("UV","קרינה","УФ") + " " + root.readings.uv,
+            note:root.readings.feels == "" ? "" : root.tr3("Feels","מרגיש כמו","Ощущается") + " " + root.readings.feels}
+    ];
+    pure function has-metric(i:int) -> bool { return root.metrics[i].value != "" || root.metrics[i].note != ""; }
+    private property <int> metric-count: (root.has-metric(0) ? 1 : 0) + (root.has-metric(1) ? 1 : 0) + (root.has-metric(2) ? 1 : 0) + (root.has-metric(3) ? 1 : 0);
 
-        Rectangle {
-            x: parent.width - 260px;
-            y: -120px;
-            width: 440px;
-            height: 440px;
-            border-radius: 220px;
-            background: #ffd98a.with-alpha(
-                (root.is-sunny-day ? 0.07 : 0.04) + 0.02 * sin(root.anim-phase * 0.4rad)
-            );
-        }
-
-        Rectangle {
-            x: parent.width - 170px;
-            y: -60px;
-            width: 260px;
-            height: 260px;
-            border-radius: 130px;
-            background: #ffd98a.with-alpha(
-                (root.is-sunny-day ? 0.14 : 0.08) + 0.03 * sin(root.anim-phase * 0.4rad + 0.5rad)
-            );
-        }
+    background: Theme.screen-bg; clip: true;
+    AppHeader {
+        title: root.tr3("Weather","מזג אוויר","Погода"); rtl: root.rtl;
+        clock: root.detail ? "" : root.clock;
+        back => { if root.detail { root.detail-kind = ""; } else { root.back(); } }
     }
-
-    // Clear night: moon halo + 14 twinkling ivory stars.
-    if root.active && !root.sleep-mode && root.is-clear-night: Rectangle {
-        width: 100%;
-        height: 100%;
-
-        Rectangle {
-            x: parent.width - 220px;
-            y: -70px;
-            width: 320px;
-            height: 320px;
-            border-radius: 160px;
-            background: #dce8ff.with-alpha(0.06 + 0.015 * sin(root.anim-phase * 0.35rad));
-        }
-
-        Rectangle {
-            x: parent.width - 135px;
-            y: 22px;
-            width: 110px;
-            height: 110px;
-            border-radius: 55px;
-            background: #eef4ff.with-alpha(0.10);
-        }
-
-        for star in [
-            { x: 0.07, y: 0.09, s: 2px, ph: 0.0, sp: 0.9 },
-            { x: 0.15, y: 0.21, s: 3px, ph: 1.2, sp: 0.7 },
-            { x: 0.23, y: 0.11, s: 2px, ph: 2.4, sp: 1.1 },
-            { x: 0.31, y: 0.32, s: 2px, ph: 0.7, sp: 0.8 },
-            { x: 0.39, y: 0.16, s: 3px, ph: 3.1, sp: 0.6 },
-            { x: 0.46, y: 0.08, s: 2px, ph: 1.8, sp: 1.0 },
-            { x: 0.54, y: 0.27, s: 2px, ph: 4.0, sp: 0.75 },
-            { x: 0.61, y: 0.12, s: 3px, ph: 2.2, sp: 0.85 },
-            { x: 0.68, y: 0.37, s: 2px, ph: 0.5, sp: 1.15 },
-            { x: 0.74, y: 0.19, s: 2px, ph: 3.6, sp: 0.7 },
-            { x: 0.81, y: 0.07, s: 3px, ph: 1.4, sp: 0.95 },
-            { x: 0.87, y: 0.29, s: 2px, ph: 2.9, sp: 0.8 },
-            { x: 0.93, y: 0.15, s: 2px, ph: 4.7, sp: 1.05 },
-            { x: 0.11, y: 0.41, s: 2px, ph: 5.2, sp: 0.65 },
-        ]: Rectangle {
-            x: parent.width * star.x;
-            y: parent.height * star.y;
-            width: star.s;
-            height: star.s;
-            border-radius: star.s / 2;
-            background: #efe9df;
-            opacity: 0.30 + 0.58 * (0.5 + 0.5 * sin(root.anim-phase * star.sp * 1rad + star.ph * 1rad));
-        }
-    }
-
-    // Cloudy / Partly Cloudy / Fog: 3 soft drifting translucent pill cloud/mist bands.
-    if root.active && !root.sleep-mode && (root.is-overcast || root.is-partly-day): Rectangle {
-        width: 100%;
-        height: 100%;
-
-        for band in [
-            { y: 52px, w: 460px, h: 72px, off: 0.08, sp: 0.018, a: 0.07 },
-            { y: 136px, w: 540px, h: 86px, off: 0.46, sp: 0.012, a: 0.055 },
-            { y: 218px, w: 380px, h: 64px, off: 0.78, sp: 0.022, a: 0.06 },
-        ]: Rectangle {
-            property <float> p: mod(root.anim-phase * band.sp + band.off, 1.0);
-            x: (parent.width + band.w) * self.p - band.w;
-            y: band.y;
-            width: band.w;
-            height: band.h;
-            border-radius: band.h / 2;
-            background: (root.condition-kind == "fog" ? #dbe4ee : #ffffff).with-alpha(
-                root.is-day ? band.a : band.a * 0.65
-            );
-        }
-    }
-
-    // Rainy / Pouring / Lightning / Hail / Snowy-rainy: 14 raindrop streaks.
-    if root.active && !root.sleep-mode && (root.is-rainy || root.condition-kind == "snowy-rainy"): Rectangle {
-        width: 100%;
-        height: 100%;
-
-        for drop in [
-            { x: 0.06, off: 0.05, sp: 0.76 },
-            { x: 0.13, off: 0.42, sp: 0.88 },
-            { x: 0.20, off: 0.78, sp: 0.72 },
-            { x: 0.27, off: 0.21, sp: 0.94 },
-            { x: 0.34, off: 0.63, sp: 0.81 },
-            { x: 0.41, off: 0.11, sp: 0.85 },
-            { x: 0.48, off: 0.54, sp: 0.74 },
-            { x: 0.55, off: 0.89, sp: 0.91 },
-            { x: 0.62, off: 0.31, sp: 0.79 },
-            { x: 0.69, off: 0.71, sp: 0.86 },
-            { x: 0.76, off: 0.16, sp: 0.93 },
-            { x: 0.83, off: 0.49, sp: 0.75 },
-            { x: 0.90, off: 0.84, sp: 0.89 },
-            { x: 0.96, off: 0.28, sp: 0.82 },
-        ]: Rectangle {
-            property <float> p: mod(root.anim-phase * drop.sp * (root.condition-kind == "pouring" ? 1.25 : 1.0) + drop.off, 1.0);
-            x: parent.width * drop.x - self.p * 24px;
-            y: (parent.height + 40px) * self.p - 30px;
-            width: 2px;
-            height: root.condition-kind == "pouring" ? 28px : 22px;
-            border-radius: 1px;
-            background: #c8e2ff.with-alpha(
-                root.condition-kind == "snowy-rainy" ? 0.18 : (root.condition-kind == "pouring" ? 0.34 : 0.28)
-            );
-        }
-
-        if root.is-lightning: Rectangle {
-            width: 100%;
-            height: 100%;
-            background: #e6f0ff.with-alpha(
-                (root.flash-cycle < 0.14) ? 0.14 : (root.flash-cycle > 0.22 && root.flash-cycle < 0.32) ? 0.08 : 0.0
-            );
-        }
-    }
-
-    // Snowy / Snowy-rainy: 12 soft snow circles with gentle sway.
-    if root.active && !root.sleep-mode && root.is-snowy: Rectangle {
-        width: 100%;
-        height: 100%;
-
-        for flake in [
-            { x: 0.07, off: 0.10, sp: 0.12, sz: 6px, sway: 18px },
-            { x: 0.15, off: 0.58, sp: 0.15, sz: 5px, sway: 14px },
-            { x: 0.23, off: 0.29, sp: 0.11, sz: 7px, sway: 20px },
-            { x: 0.32, off: 0.81, sp: 0.14, sz: 5px, sway: 16px },
-            { x: 0.40, off: 0.44, sp: 0.13, sz: 6px, sway: 18px },
-            { x: 0.49, off: 0.04, sp: 0.16, sz: 7px, sway: 15px },
-            { x: 0.57, off: 0.69, sp: 0.12, sz: 5px, sway: 20px },
-            { x: 0.66, off: 0.22, sp: 0.14, sz: 6px, sway: 16px },
-            { x: 0.74, off: 0.91, sp: 0.11, sz: 7px, sway: 19px },
-            { x: 0.82, off: 0.37, sp: 0.15, sz: 5px, sway: 14px },
-            { x: 0.89, off: 0.74, sp: 0.13, sz: 6px, sway: 18px },
-            { x: 0.95, off: 0.51, sp: 0.12, sz: 6px, sway: 15px },
-        ]: Rectangle {
-            property <float> p: mod(root.anim-phase * flake.sp + flake.off, 1.0);
-            x: parent.width * flake.x + sin((root.anim-phase * 0.9 + flake.off * 6.28) * 1rad) * flake.sway;
-            y: (parent.height + 24px) * self.p - 12px;
-            width: flake.sz;
-            height: flake.sz;
-            border-radius: flake.sz / 2;
-            background: #eef5ff.with-alpha(0.45);
-        }
-    }
-
-    // Subtle readability scrim so typography always retains crisp contrast.
-    if !root.sleep-mode: Rectangle {
-        width: 100%;
-        height: 100%;
-        background: @linear-gradient(180deg, #00000008 0%, #00000048 100%);
-    }
-
-    // Background TouchArea for Ambient Moment promotion (underneath the Back button).
-    if root.ambient-moment: TouchArea {
-        width: 100%;
-        height: 100%;
-        clicked => {
-            Feedback.tap();
-            root.engaged();
-        }
-    }
-
-    // Ambient Moment top accent line.
-    if root.ambient-moment: Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: 3px;
-        background: #efe9df80;
-    }
-
-    // ---- Top Bar (height: 84px, centered at y=44px below the 36px top tray strip) -----------
-    if root.detail-kind != "daily": Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: 84px;
-
-        Rectangle {
-            x: 20px;
-            y: 20px;
-            width: 48px;
-            height: 48px;
-            border-radius: 24px;
-            background: back-touch.pressed ? #ffffff28 : transparent;
-
-            Icon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 24px;
-                height: 24px;
-                source: QuackIcons.arrow-left;
-                color: back-touch.pressed ? #ffffff : #ffffffdc;
+    if root.detail: Flickable {
+        x: root.rtl ? 24px : parent.width - self.width - 24px;
+        y: 8px; width: min(root.body-width - 188px,800px); height: 52px;
+        content-width: max(self.width, tabs.preferred-width); content-height: self.height;
+        tabs := HorizontalLayout {
+            width: max(parent.width,self.preferred-width); height: 52px; spacing: 6px; alignment: root.rtl ? start : end;
+            for d[i] in root.daily: QuackBentoCard {
+                width: max(80px, day-label.preferred-width + 24px); radius: Grid.key-radius;
+                role: root.date-index == i ? "butter" : "raised"; interactive: true; still: root.motion-off;
+                accessible-name: d.day; clicked => { root.open-detail("daily",i); }
+                day-label := Text { text: d.day; color: parent.surface-ink; font-size: 19px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center; }
             }
-
-            back-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Back";
-                clicked => {
-                    Feedback.back();
-                    root.back();
+        }
+    }
+    body := VerticalLayout {
+        x: 24px; y: root.body-top; width: root.body-width; height: root.body-height; spacing: 12px;
+        hero := QuackBentoCard {
+            role: "sky"; radius: 28px; still: root.motion-off; vertical-stretch: 2;
+            min-height: root.detail ? 210px : 180px;
+            interactive: !root.detail; accessible-name: root.location;
+            clicked => { root.open-detail("location",0); }
+            VerticalLayout {
+                x: 34px; y: root.detail && root.portrait ? 26px : 12px; height: root.detail && root.portrait ? 226px : parent.height - (root.detail ? 70px : 24px);
+                width: parent.width * (root.detail ? (root.portrait ? 0.80 : 0.50) : 0.36); alignment: center; spacing: 4px;
+                Text { text: root.detail ? root.day.date : root.condition-label; font-size: root.detail ? 34px : 38px; font-weight: 700; color: Theme.sky-ink; wrap: word-wrap; }
+                if root.detail: Text {text: root.day.condition; font-size: 22px; color: Theme.sky-ink; }
+                HorizontalLayout {
+                    height: root.detail && root.portrait ? 122px : 112px; alignment: start; spacing: 10px;
+                    Text { text: root.detail ? root.day.high : root.temperature; font-family: "DM Sans Tnum";
+                        font-size: root.detail && root.portrait ? 116px : 104px; font-weight: 500; color: Theme.sky-ink; vertical-alignment: center; }
+                    if root.detail: Text { text: root.tr3("High","גבוה","Макс."); font-size: 19px; color: Theme.sky-ink; vertical-alignment: bottom; }
+                    if root.detail: Text { text: root.day.low; font-size: 48px; font-weight: 600; color: Theme.sky-ink; vertical-alignment: bottom; }
+                    if root.detail: Text { text: root.tr3("Low","נמוך","Мин."); font-size: 19px; color: Theme.sky-ink; vertical-alignment: bottom; }
                 }
             }
-        }
-
-        Text {
-            x: 96px;
-            y: 22px;
-            width: parent.width - 192px;
-            height: 44px;
-            text: root.location + "  ⌄";
-            font-size: 24px;
-            font-weight: 600;
-            color: #ffffff;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-
-        TouchArea {
-            x: 160px;
-            y: 22px;
-            width: parent.width - 320px;
-            height: 44px;
-            accessible-role: button;
-            accessible-label: "Forecast location, " + root.location;
-            clicked => { root.open-detail("location", 0); }
-        }
-
-        Text {
-            x: parent.width - 160px;
-            y: 22px;
-            width: 136px;
-            height: 44px;
-            text: root.clock;
-            font-family: "DM Sans Tnum";
-            font-size: 22px;
-            font-weight: 400;
-            color: #ffffffcc;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-        }
-    }
-
-    // ---- Landscape Layout (1280x800) --------------------------------------------------------
-    if !root.portrait && root.detail-kind != "daily": Rectangle {
-        property <length> col-h: parent.height - (root.show-ambient-pill ? 132px : 116px);
-
-        x: 0;
-        y: 84px;
-        width: parent.width;
-        height: self.col-h;
-
-        // Left Column: Hero & 2x2 Metrics.
-        Rectangle {
-            x: 32px;
-            y: 0;
-            width: 440px;
-            height: parent.height;
-
+            WeatherGlyph {
+                x: root.detail ? parent.width - self.width - 28px : (parent.width - self.width) / 2;
+                y: root.detail ? 20px : (parent.height - self.height) / 2;
+                width: root.detail ? 78px : 106px; height: self.width;
+                kind: root.detail ? root.day.kind : root.condition-kind; night: !root.detail && !root.is-day; ink: Theme.sky-ink;
+            }
             Text {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                text: root.temperature;
-                font-family: "DM Sans Tnum";
-                font-size: 112px;
-                font-weight: 300;
-                color: #ffffff;
+                x: root.detail ? (root.portrait ? 34px : parent.width * 0.5) : parent.width * 0.64;
+                y: root.detail ? (root.portrait ? max(258px,parent.height * 0.59) : 100px) : 0px; width: parent.width - self.x - 26px;
+                height: root.detail ? max(58px,parent.height - self.y - 55px) : parent.height;
+                text: root.detail ? root.readings.cue : root.daily.length > 0 && root.daily[0].high != "" && root.daily[0].low != ""
+                    ? root.tr3("High","גבוה","Макс.") + " " + root.daily[0].high + "\n" + root.tr3("Low","נמוך","Мин.") + " " + root.daily[0].low
+                    : root.high-low;
+                font-size: root.detail ? 23px : 25px; font-weight: 600; color: Theme.sky-ink;
+                horizontal-alignment: root.detail && root.portrait ? left : right; vertical-alignment: center; wrap: word-wrap;
             }
-
-            cond-label := Text {
-                x: 2px;
-                y: 126px;
-                width: parent.width - 4px;
-                text: root.condition-label;
-                font-size: 28px;
-                font-weight: 500;
-                color: #ffffffea;
-                overflow: elide;
-            }
-
-            hl-label := Text {
-                x: 2px;
-                y: cond-label.y + 38px;
-                width: parent.width - 4px;
-                text: root.high-low;
-                font-family: "DM Sans Tnum";
-                font-size: 22px;
-                font-weight: 400;
-                color: #ffffffcc;
-                overflow: elide;
-            }
-
-            Text {
-                x: 2px;
-                y: hl-label.y + 36px;
-                width: parent.width - 4px;
-                height: parent.height - 196px - (hl-label.y + 36px);
-                text: root.summary;
-                font-size: 19px;
-                font-weight: 400;
-                color: #ffffffb8;
-                wrap: word-wrap;
-                overflow: elide;
-            }
-
-            // 2x2 translucent glass detail cards anchored cleanly to column bottom.
-            Rectangle {
-                x: 0;
-                y: parent.height - 184px;
-                width: parent.width;
-                height: 184px;
-
-                WeatherDetailCard {
-                    x: 0;
-                    y: 0;
-                    width: (parent.width - 12px) / 2;
-                    height: 86px;
-                    label: "FEELS LIKE";
-                    value: root.feels-like;
+            if root.detail: HorizontalLayout {
+                x: 30px; y: parent.height - 48px; width: parent.width - 60px; height: 36px; spacing: 12px;
+                for label in [root.tr3("WEEK","שבוע","Неделя"),root.endpoint(false)]: Text {
+                    text: label; font-size: 18px; font-weight: 700; color: Theme.sky-ink; vertical-alignment: center;
                 }
-
-                WeatherDetailCard {
-                    x: (parent.width - 12px) / 2 + 12px;
-                    y: 0;
-                    width: (parent.width - 12px) / 2;
-                    height: 86px;
-                    label: "HUMIDITY";
-                    value: root.humidity;
+                Rectangle {
+                    horizontal-stretch: 1; Rectangle {
+                        y: (parent.height - 7px) / 2; height: 7px; width: parent.width; background: Theme.sky-ink.with-alpha(0.24);
+                        Rectangle { x: parent.width * root.day.low-frac; width: max(3px,parent.width * (root.day.high-frac - root.day.low-frac)); height: parent.height; background: Theme.sky-ink; }
+                    }
                 }
-
-                WeatherDetailCard {
-                    x: 0;
-                    y: 98px;
-                    width: (parent.width - 12px) / 2;
-                    height: 86px;
-                    label: "WIND";
-                    value: root.wind;
-                }
-
-                WeatherDetailCard {
-                    x: (parent.width - 12px) / 2 + 12px;
-                    y: 98px;
-                    width: (parent.width - 12px) / 2;
-                    height: 86px;
-                    label: "UV & SUN";
-                    value: root.uv-sun;
-                }
+                Text { text: root.endpoint(true); font-size: 18px; font-weight: 700; color: Theme.sky-ink; vertical-alignment: center; }
             }
         }
-
-        // Right Column: Hourly + 7-Day Forecast.
-        Rectangle {
-            x: 496px;
-            y: 0;
-            width: parent.width - 528px;
-            height: parent.height;
-
-            HourlyForecastCard {
-                selected(index) => { root.open-detail("hourly", index); }
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 168px;
-                hourly: root.hourly;
-                is-day: root.is-day;
-                portrait: false;
-            }
-
-            DailyForecastCard {
-                selected(index) => { root.open-detail("daily", index); }
-                x: 0;
-                y: 184px;
-                width: parent.width;
-                height: parent.height - 184px;
-                daily: root.daily;
-                is-day: root.is-day;
+        if root.shown-hours.length > 0: ForecastSectionLabel { height: 34px; text: root.tr3("Hourly","לפי שעה","По часам"); }
+        if root.shown-hours.length > 0: Rectangle {
+            vertical-stretch: 1; min-height: 108px; border-radius: root.detail ? 22px : 0px; clip: true;
+            ForecastSlots { hours: root.shown-hours; strip: root.detail; still: root.motion-off;
+                selected(i) => { if !root.detail { root.open-detail("hourly",i); } } }
+        }
+        if !root.detail && root.daily.length > 0: ForecastSectionLabel {
+            height: 34px; text: root.tr3("5-day forecast","תחזית ל־5 ימים","Прогноз на 5 дней");
+        }
+        if !root.detail && root.daily.length > 0: ForecastSlots {
+            min-height: 110px; vertical-stretch: 1; daily: true; days: root.daily; still: root.motion-off;
+            selected(i) => { root.open-detail("daily",i); }
+        }
+        if root.detail && root.metric-count > 0: Rectangle {
+            property <int> cols: root.portrait ? min(2,root.metric-count) : root.metric-count;
+            height: root.portrait && root.metric-count > 2 ? 286px : 152px;
+            for m[i] in root.metrics: Metric {
+                property <int> slot: i - (i > 0 && !root.has-metric(0) ? 1 : 0)
+                    - (i > 1 && !root.has-metric(1) ? 1 : 0) - (i > 2 && !root.has-metric(2) ? 1 : 0);
+                visible: root.has-metric(i);
+                width: (parent.width - 12px * (parent.cols - 1)) / parent.cols;
+                height: (parent.height - 12px * (ceil(root.metric-count / parent.cols) - 1)) / ceil(root.metric-count / parent.cols);
+                x: mod(slot,parent.cols) * (self.width + 12px); y: floor(slot / parent.cols) * (self.height + 12px);
+                role: m.tone; kind: i; label: m.label; reading: m.value; note: m.note; still: root.motion-off;
             }
         }
-    }
-
-    // ---- Portrait Layout (800x1280) ---------------------------------------------------------
-    if root.portrait && root.detail-kind != "daily": Rectangle {
-        property <length> body-h: parent.height - (root.show-ambient-pill ? 124px : 100px);
-
-        x: 24px;
-        y: 76px;
-        width: parent.width - 48px;
-        height: self.body-h;
-
-        // Centered Hero block.
-        Rectangle {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: 252px;
-
-            Text {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                text: root.temperature;
-                font-family: "DM Sans Tnum";
-                font-size: 116px;
-                font-weight: 300;
-                color: #ffffff;
-                horizontal-alignment: center;
-            }
-
-            Text {
-                x: 0;
-                y: 130px;
-                width: parent.width;
-                text: root.condition-label;
-                font-size: 28px;
-                font-weight: 500;
-                color: #ffffffea;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-
-            Text {
-                x: 0;
-                y: 166px;
-                width: parent.width;
-                text: root.high-low;
-                font-family: "DM Sans Tnum";
-                font-size: 22px;
-                font-weight: 400;
-                color: #ffffffcc;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-
-            Text {
-                x: 24px;
-                y: 198px;
-                width: parent.width - 48px;
-                height: 54px;
-                text: root.summary;
-                font-size: 19px;
-                font-weight: 400;
-                color: #ffffffb8;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-                overflow: elide;
-            }
-        }
-
-        HourlyForecastCard {
-            selected(index) => { root.open-detail("hourly", index); }
-            x: 0;
-            y: 266px;
-            width: parent.width;
-            height: 172px;
-            hourly: root.hourly;
-            is-day: root.is-day;
-            portrait: true;
-        }
-
-        DailyForecastCard {
-            selected(index) => { root.open-detail("daily", index); }
-            x: 0;
-            y: 454px;
-            width: parent.width;
-            height: parent.height - 454px - 104px;
-            daily: root.daily;
-            is-day: root.is-day;
-        }
-
-        // 4-column Detail Strip anchored to bottom.
-        HorizontalLayout {
-            x: 0;
-            y: parent.height - 88px;
-            width: parent.width;
-            height: 88px;
-            spacing: 12px;
-
-            WeatherDetailCard {
-                horizontal-stretch: 1;
-                height: 88px;
-                compact: true;
-                label: "FEELS LIKE";
-                value: root.feels-like;
-            }
-
-            WeatherDetailCard {
-                horizontal-stretch: 1;
-                height: 88px;
-                compact: true;
-                label: "HUMIDITY";
-                value: root.humidity;
-            }
-
-            WeatherDetailCard {
-                horizontal-stretch: 1;
-                height: 88px;
-                compact: true;
-                label: "WIND";
-                value: root.wind;
-            }
-
-            WeatherDetailCard {
-                horizontal-stretch: 1;
-                height: 88px;
-                compact: true;
-                label: "UV & SUN";
-                value: root.uv-sun;
-            }
-        }
-    }
-
-    // Quiet bottom pill for Ambient Moment (disappears once engaged).
-    if root.show-ambient-pill: Rectangle {
-        property <length> pill-w: min(parent.width - 48px, max(240px, hint-txt.preferred-width + 36px));
-        x: (parent.width - self.pill-w) / 2;
-        y: parent.height - 38px;
-        width: self.pill-w;
-        height: 28px;
-        border-radius: 14px;
-        background: #0a101da8;
-        border-width: 1px;
-        border-color: #efe9df30;
-
-        hint-txt := Text {
-            x: 18px;
-            y: 0;
-            width: parent.width - 36px;
-            height: parent.height;
-            text: root.ambient-hint;
-            font-size: 14px;
-            font-weight: 500;
-            color: #efe9df;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-    }
-    if root.detail-kind == "daily": DailyForecastPage {
-        width: parent.width;
-        height: parent.height;
-        days: root.daily;
-        index: root.detail-index;
-        portrait: root.portrait;
-        sleep-mode: root.sleep-mode;
-        location: root.location;
-        select(i) => { root.detail-index = i; }
-        back => { root.detail-kind = ""; }
+        if root.ambient-moment && root.ambient-hint != "": ForecastButton { height: 44px; label: root.ambient-hint; clicked => { root.engaged(); } }
     }
     if root.detail-kind == "hourly" || root.detail-kind == "location": Rectangle {
         background: #00000088;
@@ -1209,7 +377,7 @@ export component QuackWeatherApp inherits Rectangle {
             height: 254px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            background: #182332;
+            background: Theme.panel;
             border-radius: 20px;
             TouchArea {}
             VerticalLayout {
@@ -1218,19 +386,19 @@ export component QuackWeatherApp inherits Rectangle {
                 Text {
                     text: panel.location-detail ? "Forecast location" : root.location;
                     font-size: 17px;
-                    color: #bfc8d2;
+                    color: Theme.idle-ink;
                 }
                 Text {
                     text: panel.location-detail ? root.location : panel.hour.time + "   " + panel.hour.temp;
                     font-size: 32px;
                     font-weight: 600;
-                    color: white;
+                    color: Theme.ink-white;
                     overflow: elide;
                 }
                 Text {
                     text: panel.location-detail ? "Ask about another city, or set your home city on your phone." : panel.hour.detail;
                     font-size: 18px;
-                    color: #efe9df;
+                    color: Theme.ink-white;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {

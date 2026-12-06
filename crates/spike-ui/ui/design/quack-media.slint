@@ -5,10 +5,12 @@
 // Project Quack YouTube browse/playback shell and AirPlay / Music Now Playing app.
 
 import { Theme, Grid } from "tokens.slint";
+import { QuackBentoCard, QuackPhotoCard, QuackSegmentedTrack } from "quack-primitives.slint";
+import { AppHeader, AppPhotoCorners } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackCornerButton, QuackPageHeader, GlassActionButton, YouTubeBadge } from "quack-components.slint";
+import { GlassActionButton } from "quack-components.slint";
 
 // ---- 2. YouTube App (lean browse grid + playback shell paired with on-device native player) ----
 
@@ -20,128 +22,61 @@ export struct YouTubeVideoRow {
     thumb: image,
 }
 
+export struct VideoCategory { id: string, label: string }
+
 component YouTubeCard inherits Rectangle {
     in property <YouTubeVideoRow> video;
-    in property <bool> still: false;
-    callback clicked(string);
-
-    width: 356px;
-    height: 200px;
-    border-radius: 20px;
-    transform-scale: yt-touch.pressed ? 0.96 : 1.0;
-    background: Theme.surface;
-
-    animate transform-scale {
-        duration: root.still ? 0ms : 140ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-
-    Rectangle {
-        x: 1px;
-        y: 1px;
-        width: parent.width - 2px;
-        height: parent.height - 2px;
-        border-radius: 19px;
-        background: @linear-gradient(135deg, #181b24 0%, #101116 58%, #0b0c10 100%);
-        clip: true;
-
-        if root.video.thumb.width == 0: Icon {
-            x: (parent.width - 42px) / 2;
-            y: (parent.height - 64px) / 2;
-            width: 42px;
-            height: 42px;
-            source: QuackIcons.youtube-play;
-            color: #efe9df24;
+    in property <string> category;
+    in property <bool> rtl;
+    in property <bool> still;
+    callback opened(string);
+    border-radius: 24px; background: Theme.raised-bg; clip: true;
+    thumb := QuackPhotoCard {
+        x: 0px; y: 0px; width: parent.width; height: parent.height - 92px;
+        radius: 0px; source: root.video.thumb; show-scrim: false; still: root.still;
+        if root.category != "": Rectangle {
+            x: root.rtl ? parent.width - self.width - 14px : 14px; y: 14px;
+            width: cat.preferred-width + 24px; height: 32px;
+            border-radius: Grid.stamp-radius; background: Theme.sky;
+            cat := Text { text: root.category.to-uppercase(); font-size: 16px; font-weight: 800; color: Theme.sky-ink;
+                horizontal-alignment: center; vertical-alignment: center; }
         }
-
-        if root.video.thumb.width > 0: Image {
-            width: parent.width;
-            height: parent.height;
-            source: root.video.thumb;
-            image-fit: cover;
-        }
-
-        // Subtle dark lower scrim for title + channel contrast.
-        Rectangle {
-            x: 0;
-            y: parent.height - 96px;
-            width: parent.width;
-            height: 96px;
-            background: @linear-gradient(180deg, #00000000 0%, #00000088 45%, #000000eb 100%);
-        }
-
-        // Top-right dark duration pill.
         if root.video.duration != "": Rectangle {
-            x: parent.width - 12px - self.width;
-            y: 12px;
-            width: dur-txt.preferred-width + 18px;
-            height: 28px;
-            border-radius: 14px;
-            background: #03050dcc;
-            border-width: 1px;
-            border-color: #efe9df2e;
-
-            dur-txt := Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.video.duration;
-                font-family: "DM Sans Tnum";
-                font-size: 14px;
-                font-weight: 500;
-                color: #ffffff;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        // Lower-left title & channel.
-        Text {
-            x: 16px;
-            y: parent.height - 56px;
-            width: parent.width - 32px;
-            text: root.video.title;
-            font-size: 20px;
-            font-weight: 500;
-            color: #ffffff;
-            overflow: elide;
-        }
-        Text {
-            x: 16px;
-            y: parent.height - 28px;
-            width: parent.width - 32px;
-            text: root.video.channel;
-            font-size: 15px;
-            color: #efe9dfbb;
-            overflow: elide;
-        }
-
-        yt-touch := TouchArea {
-            accessible-role: button;
-            accessible-label: root.video.title;
-            clicked => {
-                Feedback.tap();
-                root.clicked(root.video.id);
-            }
+            x: root.rtl ? 14px : parent.width - self.width - 14px; y: parent.height - 46px;
+            width: duration-text.preferred-width + 24px; height: 32px;
+            border-radius: Grid.stamp-radius; background: #151311ec;
+            duration-text := Text { text: root.video.duration; font-family: "DM Sans Tnum"; font-size: 19px; font-weight: 700;
+                color: white; vertical-alignment: center; horizontal-alignment: center; }
         }
     }
-
-    // Anti-aliased 356x200 rounded corner mask (zero corner bleed in software & GPU renderers).
-    Icon {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
-        source: QuackIcons.card-mask-yt;
-        color: #000000;
+    VerticalLayout {
+        x: root.rtl ? 88px : 20px; y: thumb.height; width: parent.width - 108px; height: 92px;
+        alignment: center; spacing: 3px;
+        Text { text: root.video.title; font-size: 24px; font-weight: 700; color: Theme.ink-white; overflow: elide; }
+        Text { text: root.video.channel; font-size: 19px; color: Theme.idle-ink; overflow: elide; }
     }
-
     Rectangle {
-        width: parent.width;
-        height: parent.height;
-        border-radius: 20px;
-        border-width: 1px;
-        border-color: Theme.line;
+        x: root.rtl ? 20px : parent.width - 72px; y: thumb.height + 20px;
+        width: 52px; height: 52px; border-radius: Grid.control-radius; background: Theme.sky;
+        Icon { x: 14px; y: 14px; width: 24px; height: 24px; source: Icons.play-44; color: Theme.sky-ink; }
     }
+    AppPhotoCorners { radius: 24px; }
+    TouchArea {
+        accessible-role: button; accessible-label: root.video.title;
+        accessible-action-default => { root.opened(root.video.id); }
+        clicked => { Feedback.tap(); root.opened(root.video.id); }
+    }
+}
+
+// The theater keeps dark, legible affordances over arbitrary video frames.
+component YouTubeCorner inherits GlassActionButton {
+    in property <length> circle-size: 52px;
+    width: root.circle-size;
+    height: root.circle-size;
+    diameter: root.circle-size;
+    fill-color: #0e0d0cd1;
+    ring-color: #ffffff44;
+    icon-color: white;
 }
 
 component YouTubeScrubber inherits Rectangle {
@@ -178,7 +113,7 @@ component YouTubeScrubber inherits Rectangle {
             width: max(8px, parent.width * root.shown-ratio);
             height: 8px;
             border-radius: 4px;
-            background: #e62117;
+            background: Theme.orange;
         }
     }
 
@@ -189,9 +124,7 @@ component YouTubeScrubber inherits Rectangle {
         width: 20px;
         height: 20px;
         border-radius: 10px;
-        background: #ffffff;
-        border-width: 2px;
-        border-color: #e62117;
+        background: Theme.orange;
     }
 
     // Live drag timestamp preview chip.
@@ -260,6 +193,11 @@ component YouTubeHudPress inherits TouchArea {
 }
 
 component YouTubeTransportButton inherits GlassActionButton {
+    in property <string> caption;
+    if root.caption != "": Text {
+        text: root.caption; font-family: "DM Sans Tnum"; font-size: 19px; font-weight: 700;
+        color: root.icon-color; horizontal-alignment: center; vertical-alignment: center;
+    }
     in property <bool> interactive: true;
     callback hold(bool);
     enabled-touch: false;
@@ -293,7 +231,7 @@ component YouTubeTransportRow inherits Rectangle {
         diameter: 56px;
         icon-size: 26px;
         icon: Icons.skip-previous-36;
-        still: root.still;
+        still: root.still || Theme.is-night;
         accessible-role: button;
         accessible-label: "Previous video";
         clicked => {
@@ -308,8 +246,8 @@ component YouTubeTransportRow inherits Rectangle {
         y: 6px;
         diameter: 64px;
         icon-size: 30px;
-        icon: QuackIcons.seek-back-10;
-        still: root.still;
+        caption: "−10s";
+        still: root.still || Theme.is-night;
         accessible-role: button;
         accessible-label: "Back 10 seconds";
         clicked => {
@@ -325,11 +263,11 @@ component YouTubeTransportRow inherits Rectangle {
         diameter: 76px;
         icon-size: 34px;
         icon: root.paused ? Icons.play-44 : Icons.pause-44;
-        fill-color: Theme.accent;
-        ring-color: Theme.accent;
+        fill-color: Theme.butter;
+        ring-color: Theme.butter;
         ring-width: 0px;
-        icon-color: Theme.on-accent;
-        still: root.still;
+        icon-color: Theme.butter-ink;
+        still: root.still || Theme.is-night;
         accessible-role: button;
         accessible-label: root.paused ? "Play" : "Pause";
         clicked => {
@@ -344,8 +282,8 @@ component YouTubeTransportRow inherits Rectangle {
         y: 6px;
         diameter: 64px;
         icon-size: 30px;
-        icon: QuackIcons.seek-fwd-10;
-        still: root.still;
+        caption: "+10s";
+        still: root.still || Theme.is-night;
         accessible-role: button;
         accessible-label: "Forward 10 seconds";
         clicked => {
@@ -361,7 +299,7 @@ component YouTubeTransportRow inherits Rectangle {
         diameter: 56px;
         icon-size: 26px;
         icon: Icons.skip-next-36;
-        still: root.still;
+        still: root.still || Theme.is-night;
         accessible-role: button;
         accessible-label: "Next video";
         clicked => {
@@ -371,7 +309,7 @@ component YouTubeTransportRow inherits Rectangle {
     }
 }
 
-component YouTubeAutoplayPill inherits Rectangle {
+component YouTubeAutoplayKey inherits Rectangle {
     in property <bool> enabled-touch: true;
     callback hold(bool);
     in-out property <bool> autoplay-next: true;
@@ -380,14 +318,14 @@ component YouTubeAutoplayPill inherits Rectangle {
 
     width: ap-row.preferred-width;
     height: 44px;
-    border-radius: 22px;
+    border-radius: Grid.control-radius;
     transform-scale: ap-touch.pressed ? 0.96 : 1.0;
-    background: root.autoplay-next ? Theme.surface-2 : #0a0c11a8;
+    background: root.autoplay-next ? Theme.orange : #0e0d0cd1;
     border-width: 1px;
-    border-color: root.autoplay-next ? Theme.accent : Theme.line;
+    border-color: root.autoplay-next ? Theme.orange-ink : Theme.line;
 
     animate transform-scale {
-        duration: root.still ? 0ms : 120ms;
+        duration: (root.still || Theme.is-night) ? 0ms : 120ms;
         easing: ease-out;
     }
 
@@ -403,7 +341,7 @@ component YouTubeAutoplayPill inherits Rectangle {
                 width: 8px;
                 height: 8px;
                 border-radius: 4px;
-                background: root.autoplay-next ? Theme.accent : Theme.text-3;
+                background: root.autoplay-next ? Theme.orange-ink : Theme.text-3;
             }
         }
 
@@ -411,7 +349,7 @@ component YouTubeAutoplayPill inherits Rectangle {
             text: "Autoplay";
             font-size: 14px;
             font-weight: 500;
-            color: root.autoplay-next ? Theme.text : Theme.text-2;
+            color: root.autoplay-next ? Theme.orange-ink : white;
             vertical-alignment: center;
         }
     }
@@ -442,7 +380,7 @@ component YouTubeUpNextRow inherits Rectangle {
     border-color: Theme.line;
 
     animate transform-scale {
-        duration: root.still ? 0ms : 120ms;
+        duration: (root.still || Theme.is-night) ? 0ms : 120ms;
         easing: ease-out;
     }
 
@@ -550,6 +488,7 @@ export component QuackYouTubeApp inherits Rectangle {
     in-out property <length> browse-scroll-y: 0px;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
+    in property <bool> rtl: false;
     out property <bool> qa-hud-shown: root.hud-shown;
     out property <int> qa-seek-flash: root.seek-flash;
     callback video-clicked(string);
@@ -570,11 +509,18 @@ export component QuackYouTubeApp inherits Rectangle {
     callback apps-clicked();
 
     property <bool> portrait: root.width < root.height;
-    property <int> grid-cols: root.portrait ? 2 : 3;
-    property <length> grid-x: root.portrait ? 34px : 82px;
-    property <length> grid-w: root.width - root.grid-x * 2;
-    property <length> card-gap: root.portrait ? 20px : 24px;
-    property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
+    in property <string> clock;
+    in property <[VideoCategory]> video-categories: [];
+    private property <bool> queue-open: false;
+    private property <int> grid-cols: 2;
+    private property <length> grid-x: 24px;
+    private property <length> grid-w: root.width - 48px;
+    private property <length> card-gap: 16px;
+    private property <length> card-w: (root.grid-w - root.card-gap) / 2;
+    private property <length> browse-y: root.portrait ? 212px : 144px;
+    private property <length> browse-height: max(0px, root.height - root.browse-y - 24px);
+    private property <length> card-h: (root.browse-height - root.card-gap) / 2;
+    private property <length> row-step: root.card-h + root.card-gap;
 
     // Playback HUD, scrubbing, double-tap seek, and EOS countdown state.
     property <bool> hud-visible: true;
@@ -593,12 +539,13 @@ export component QuackYouTubeApp inherits Rectangle {
     property <bool> eos-card-shown: root.eos-countdown > 0 && root.up-next.length > 0 && root.autoplay-next && !root.eos-dismissed;
     property <bool> hud-shown: root.hud-visible || root.paused || root.scrubbing || root.eos-card-shown;
     property <float> controls-reveal: root.hud-shown ? 1.0 : 0.0;
+    private property <bool> cast-help: false;
     property <bool> tap-pending: false;
     property <int> tap-zone: 0;
     property <int> seek-flash: 0;
 
     animate controls-reveal {
-        duration: root.still ? 0ms : 220ms;
+        duration: (root.still || Theme.is-night) ? 0ms : 220ms;
         easing: ease-out;
     }
 
@@ -645,6 +592,8 @@ export component QuackYouTubeApp inherits Rectangle {
     }
 
     changed playing => {
+        root.queue-open = false;
+        root.cast-help = false;
         root.control-held = false;
         root.pending-seek = false;
         root.tap-pending = false;
@@ -702,60 +651,34 @@ export component QuackYouTubeApp inherits Rectangle {
 
     width: 100%;
     height: 100%;
-    background: #000000;
+    background: Theme.screen-bg;
 
     // ---- Browse mode ----
     if !root.playing && !root.loading: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #000000;
+        background: Theme.screen-bg;
 
-        QuackPageHeader {
-            title: "YouTube";
-            badge: QuackIcons.youtube-badge;
-            still: root.still;
-            back => { root.back(); }
-
-            if root.discoverable: Rectangle {
-                width: min(root.portrait ? 340px : 440px, cast-lbl.preferred-width + 28px);
-                height: 36px;
-                border-radius: 18px;
-                background: Theme.surface;
-                border-width: 1px;
-                border-color: Theme.line;
-
-                cast-lbl := Text {
-                    x: 14px;
-                    y: 0;
-                    width: parent.width - 28px;
-                    height: parent.height;
-                    text: "Cast from YouTube app · " + root.dial-name;
-                    font-size: 14px;
-                    font-weight: 500;
-                    color: Theme.text-2;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            if root.receiver-active: GlassActionButton {
-                diameter: 52px;
-                icon: QuackIcons.stop-square;
-                accessible-role: button;
-                accessible-label: "Stop YouTube";
-                clicked => { root.stop(); }
-            }
+        AppHeader { title: "YouTube"; clock: root.clock; rtl: root.rtl; back => { root.back(); } }
+        if root.discoverable || root.receiver-active: QuackBentoCard {
+            x: root.portrait ? root.grid-x : root.width - self.width - root.grid-x;
+            y: root.portrait ? 143px : 78px; height: 48px;
+            width: min(root.grid-w, cast-name.preferred-width + 64px); radius: Grid.control-radius;
+            role: "raised"; background: Theme.track-bg; interactive: true; still: root.still;
+            accessible-name: cast-name.text;
+            clicked => { if root.receiver-active { root.stop(); } else { root.cast-help = !root.cast-help; } }
+            Icon { x: 12px; y: 11px; width: 26px; height: 26px; source: root.receiver-active ? QuackIcons.stop-square : QuackIcons.airplay; color: Theme.panel-accent; }
+            cast-name := Text { x: 49px; height: parent.height; text: root.receiver-active ? @tr("Stop casting") : @tr("Cast from YouTube app") + " · " + root.dial-name;
+                font-size: 20px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center; }
         }
 
-        if root.videos.length == 0: Rectangle {
+        if root.videos.length == 0: QuackBentoCard {
             x: (parent.width - self.width) / 2;
             y: 152px + (parent.height - 152px - self.height) / 2;
             width: min(760px, parent.width - 64px);
             height: 280px;
-            background: Theme.surface;
-            border-width: 0px;
-            border-radius: 20px;
+            role: "panel";
+            still: root.still || Theme.is-night;
 
             VerticalLayout {
                 padding-left: 32px;
@@ -784,6 +707,7 @@ export component QuackYouTubeApp inherits Rectangle {
                     padding-top: 8px;
                     GlassActionButton {
                         icon: QuackIcons.stop-square;
+                        still: root.still || Theme.is-night;
                         diameter: 48px;
                         accessible-role: button;
                         accessible-label: "Stop YouTube";
@@ -793,110 +717,81 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        // Underlined category tabs inside a horizontal Flickable (always accessible to populate videos).
-        Flickable {
+        category-track := QuackSegmentedTrack {
             x: root.grid-x;
-            y: 94px;
-            width: root.grid-w;
-            height: 44px;
-            content-width: max(self.width, yt-tabs-row.preferred-width);
-            content-height: 44px;
-            interactive: self.content-width > self.width;
-
-            yt-tabs-row := HorizontalLayout {
-                x: 0;
-                y: 0;
-                height: 44px;
-                spacing: root.portrait ? 16px : 28px;
-                alignment: start;
-
-                for cat in ["All", "Kids", "Music", "Nature"]: Rectangle {
-                    property <bool> is-active: root.category == cat;
-                    width: max(48px, tab-txt.preferred-width + 16px);
-                    height: 44px;
-                    background: tab-touch.pressed ? Theme.surface : transparent;
-                    border-radius: 8px;
-
-                    tab-txt := Text {
-                        width: parent.width;
-                        height: 38px;
-                        text: cat;
-                        font-size: 20px;
-                        font-weight: is-active ? 600 : 400;
-                        color: is-active ? Theme.text : Theme.text-2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    if is-active: Rectangle {
-                        x: 4px;
-                        y: parent.height - 3px;
-                        width: parent.width - 8px;
-                        height: 3px;
-                        border-radius: 1.5px;
-                        background: Theme.accent;
-                    }
-
-                    tab-touch := TouchArea {
-                        accessible-role: button;
-                        accessible-label: cat;
-                        clicked => {
-                            Feedback.tap();
-                            root.browse-scroll-y = 0px;
-                            root.category = cat;
-                            root.category-changed(cat);
-                        }
-                    }
-                }
+            y: 76px;
+            width: min(430px, root.grid-w);
+            tone: "sky";
+            still: root.still || Theme.is-night;
+            options: [
+                { id: "All", label: "All" },
+                { id: "Kids", label: "Kids" },
+                { id: "Music", label: "Music" },
+                { id: "Nature", label: "Nature" },
+            ];
+            selected-id <=> root.category;
+            selected(cat) => {
+                root.browse-scroll-y = 0px;
+                root.category-changed(cat);
             }
         }
 
-        // 3x2 (landscape) or 2-col (portrait) crisp 16:9 thumbnail grid (reclaimed full height).
-        if root.videos.length > 0: browse-flick := Flickable {
+        if root.videos.length > 0: Flickable {
             x: root.grid-x;
-            y: 152px;
+            y: root.browse-y;
             width: root.grid-w;
-            height: max(0px, parent.height - self.y - 56px);
-            content-height: max(self.height, ceil(root.videos.length / root.grid-cols) * 220px - 20px);
+            height: root.browse-height;
+            content-height: max(self.height, ceil(root.videos.length / root.grid-cols) * root.row-step - root.card-gap);
             content-y <=> root.browse-scroll-y;
-
             for v[i] in root.videos: YouTubeCard {
                 width: root.card-w;
-                x: mod(i, root.grid-cols) * (root.card-w + root.card-gap);
-                y: floor(i / root.grid-cols) * (200px + 20px);
+                height: root.card-h;
+                x: (root.rtl ? root.grid-cols - 1 - mod(i, root.grid-cols) : mod(i, root.grid-cols)) * (root.card-w + root.card-gap);
+                y: floor(i / root.grid-cols) * root.row-step;
                 video: v;
-                still: root.still;
-                clicked(id) => { root.video-clicked(id); }
+                category: i < root.video-categories.length && root.video-categories[i].id == v.id && root.video-categories[i].label != ""
+                    ? root.video-categories[i].label : root.category == "All" ? @tr("Video") : root.category;
+                rtl: root.rtl;
+                still: root.still || Theme.is-night;
+                opened(id) => { root.video-clicked(id); }
             }
         }
-
-        // Soft bottom fade scrim when additional rows sit below the scrollable Browse fold.
-        if root.videos.length > 0
-            && (ceil(root.videos.length / root.grid-cols) * 220px - 20px + root.browse-scroll-y
-                > max(0px, parent.height - 152px - 56px) + 4px): Rectangle {
-            x: root.grid-x;
-            height: root.portrait ? 40px : 60px;
-            y: parent.height - 56px - self.height;
-            width: root.grid-w;
-            background: @linear-gradient(180deg, #00000000 0%, #000000c8 62%, #000000 100%);
+        if root.cast-help && root.discoverable: TouchArea {
+            clicked => { root.cast-help = false; }
         }
-
+        if root.cast-help && root.discoverable: QuackBentoCard {
+            x: root.rtl ? 28px : parent.width - self.width - 28px;
+            y: 78px;
+            width: min(420px, parent.width - 56px);
+            height: 104px;
+            role: "raised";
+            still: root.still || Theme.is-night;
+            TouchArea {}
+            Text {
+                x: 18px; width: parent.width - 36px;
+                text: "Tap Cast in the YouTube app on your phone, then choose " + root.dial-name + ".";
+                font-size: 19px;
+                font-weight: 500;
+                color: Theme.ink-white;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
     }
 
-    // ---- Loading stage (immediate feedback while yt-dlp / libmpv2 buffers first frame) ----
+    // Buffering the first frame.
     if !root.playing && root.loading: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #000000;
+        background: Theme.screen-bg;
 
-        QuackCornerButton {
+        YouTubeCorner {
             x: root.portrait ? 16px : 22px;
             y: root.portrait ? 14px : 18px;
             circle-size: root.portrait ? 48px : 52px;
             icon-size: root.portrait ? 22px : 24px;
             icon: QuackIcons.arrow-left;
-            glass: true;
-            still: root.still;
+            still: root.still || Theme.is-night;
             accessible-role: button;
             accessible-label: "Back";
             clicked => {
@@ -905,14 +800,13 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        QuackCornerButton {
+        YouTubeCorner {
             x: root.portrait ? (parent.width - 80px) : (parent.width - 86px);
             y: root.portrait ? 14px : 18px;
             circle-size: root.portrait ? 48px : 52px;
             icon-size: root.portrait ? 20px : 22px;
             icon: QuackIcons.stop-square;
-            glass: true;
-            still: root.still;
+            still: root.still || Theme.is-night;
             accessible-role: button;
             accessible-label: "Stop YouTube";
             clicked => {
@@ -946,20 +840,15 @@ export component QuackYouTubeApp inherits Rectangle {
     }
 
     // ---- Playback stage: Landscape (16:9 full-bleed + auto-hiding 4s HUD + double-tap seek) ----
-    if root.playing && !root.portrait: Rectangle {
+    if root.playing: Rectangle {
         width: parent.width;
         height: parent.height;
         background: #000000;
         clip: true;
 
-        // 16:9 video frame centered on #000000 (keeps 40px dark top/bottom letterbox margins).
-        Image {
-            x: 0;
-            width: parent.width;
-            height: min(parent.height - 80px, parent.width * 9 / 16);
-            y: (parent.height - self.height) / 2;
-            source: root.frame;
-            image-fit: cover;
+        QuackPhotoCard {
+            source: root.frame; radius: 0px; still: root.still;
+            focal-y: 0.32; cinema-vignette: true; show-scrim: root.hud-shown;
         }
 
         // Video stage single-tap (center toggles HUD immediately) & double-tap (left/right 35% seek +/-10s).
@@ -991,13 +880,13 @@ export component QuackYouTubeApp inherits Rectangle {
             }
         }
 
-        // Double-tap -10s / +10s feedback chips.
+        // Double-tap seek feedback.
         if root.seek-flash == -10: Rectangle {
             x: parent.width * 0.14 - self.width / 2;
             y: (parent.height - 56px) / 2;
             width: 112px;
             height: 56px;
-            border-radius: 28px;
+            border-radius: Grid.control-radius;
             background: #0c0e14cc;
             border-width: 1px;
             border-color: #efe9df33;
@@ -1018,7 +907,7 @@ export component QuackYouTubeApp inherits Rectangle {
             y: (parent.height - 56px) / 2;
             width: 112px;
             height: 56px;
-            border-radius: 28px;
+            border-radius: Grid.control-radius;
             background: #0c0e14cc;
             border-width: 1px;
             border-color: #efe9df33;
@@ -1044,14 +933,6 @@ export component QuackYouTubeApp inherits Rectangle {
             opacity: root.controls-reveal;
             visible: root.controls-reveal > 0.001;
 
-            Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 148px;
-                background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
-            }
-
             TouchArea {
                 enabled: root.controls-reveal > 0.5;
                 pointer-event(ev) => {
@@ -1061,7 +942,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 }
             }
 
-            QuackCornerButton {
+            YouTubeCorner {
                 enabled-touch: false;
                 YouTubeHudPress {
                     enabled: root.controls-reveal > 0.5;
@@ -1073,8 +954,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 circle-size: 52px;
                 icon-size: 24px;
                 icon: QuackIcons.arrow-left;
-                glass: true;
-                still: root.still;
+                still: root.still || Theme.is-night;
                 accessible-role: button;
                 accessible-label: "Back";
                 clicked => {
@@ -1083,7 +963,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 }
             }
 
-            QuackCornerButton {
+            YouTubeCorner {
                 enabled-touch: false;
                 YouTubeHudPress {
                     enabled: root.controls-reveal > 0.5;
@@ -1095,8 +975,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 circle-size: 52px;
                 icon-size: 22px;
                 icon: QuackIcons.stop-square;
-                glass: true;
-                still: root.still;
+                still: root.still || Theme.is-night;
                 accessible-role: button;
                 accessible-label: "Stop YouTube";
                 clicked => {
@@ -1104,20 +983,29 @@ export component QuackYouTubeApp inherits Rectangle {
                 }
             }
 
+            if root.discoverable: YouTubeCorner {
+                x: parent.width - 150px; y: 18px;
+                icon: QuackIcons.airplay; still: root.still || Theme.is-night;
+                accessible-role: button; accessible-label: @tr("Cast"); clicked => { root.cast-help = !root.cast-help; root.bump-hud(); }
+            }
+            if root.cast-help && root.discoverable: Text {
+                x: parent.width - self.width - 24px; y: 82px; text: @tr("Cast from YouTube app") + " · " + root.dial-name;
+                color: white; font-weight: 700; font-size: 20px;
+            }
             Text {
                 x: 102px;
-                y: 44px;
-                width: parent.width - 208px;
+                y: 24px;
+                width: parent.width - 276px;
                 text: root.current-title;
-                font-size: 26px;
-                font-weight: 500;
+                font-size: 34px;
+                font-weight: 700;
                 color: #ffffff;
                 overflow: elide;
             }
             Text {
                 x: 102px;
-                y: 80px;
-                width: parent.width - 208px;
+                y: 66px;
+                width: parent.width - 276px;
                 text: root.current-channel;
                 font-size: 18px;
                 color: #efe9dfcc;
@@ -1128,19 +1016,11 @@ export component QuackYouTubeApp inherits Rectangle {
         // Bottom HUD (slides cleanly via controls-reveal y offset + opacity; clears 52px bottom swipe bar).
         Rectangle {
             x: 0;
-            y: parent.height - 248px + 120px * (1.0 - root.controls-reveal);
+            y: parent.height - (root.portrait ? 280px : 198px) + 120px * (1.0 - root.controls-reveal);
             width: parent.width;
             height: 248px;
             opacity: root.controls-reveal;
             visible: root.controls-reveal > 0.001;
-
-            Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 248px;
-                background: @linear-gradient(180deg, #00000000 0%, #00000099 42%, #000000eb 100%);
-            }
 
             TouchArea {
                 enabled: root.controls-reveal > 0.5;
@@ -1154,9 +1034,9 @@ export component QuackYouTubeApp inherits Rectangle {
             // Interactive 44px scrubber.
             YouTubeScrubber {
                 enabled-touch: root.controls-reveal > 0.5;
-                x: 64px;
+                x: 26px;
                 y: 26px;
-                width: parent.width - 128px;
+                width: parent.width - 52px;
                 progress: root.progress;
                 duration-secs: root.duration-secs;
                 pending-seek <=> root.pending-seek;
@@ -1167,7 +1047,7 @@ export component QuackYouTubeApp inherits Rectangle {
             }
 
             Text {
-                x: 64px;
+                x: 26px;
                 y: 68px;
                 text: root.display-pos-text;
                 font-family: "DM Sans Tnum";
@@ -1175,7 +1055,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 color: #efe9dfcc;
             }
             Text {
-                x: parent.width - 64px - self.preferred-width;
+                x: parent.width - 26px - self.preferred-width;
                 y: 68px;
                 width: self.preferred-width;
                 text: root.duration;
@@ -1191,7 +1071,7 @@ export component QuackYouTubeApp inherits Rectangle {
                 x: (parent.width - 400px) / 2;
                 y: 100px;
                 paused: root.paused;
-                still: root.still;
+                still: root.still || Theme.is-night;
                 previous-video => { root.previous-video(); }
                 seek(d) => { root.relative-seek(d); }
                 toggle-play => { root.toggle-play(); }
@@ -1199,13 +1079,17 @@ export component QuackYouTubeApp inherits Rectangle {
                 user-interacted => { root.bump-hud(); }
             }
 
-            YouTubeAutoplayPill {
+            if root.up-next.length > 0: YouTubeCorner {
+                x: 24px; y: 114px; icon: QuackIcons.view-switch; accessible-role: button; accessible-label: @tr("Up next");
+                still: root.still || Theme.is-night; clicked => { root.queue-open = true; }
+            }
+            YouTubeAutoplayKey {
                 enabled-touch: root.controls-reveal > 0.5;
                 hold(pressed) => { root.hold-hud(pressed); }
-                x: parent.width - 64px - self.width;
-                y: 116px;
+                x: root.portrait ? (parent.width - self.width) / 2 : parent.width - 34px - self.width;
+                y: root.portrait ? 201px : 116px;
                 autoplay-next <=> root.autoplay-next;
-                still: root.still;
+                still: root.still || Theme.is-night;
                 toggled => {
                     root.bump-hud();
                     root.toggle-autoplay();
@@ -1264,8 +1148,8 @@ export component QuackYouTubeApp inherits Rectangle {
 
             Text {
                 x: 184px;
-                y: 58px;
-                width: parent.width - 208px;
+                y: 66px;
+                width: parent.width - 276px;
                 text: root.up-next[0].title;
                 font-size: 20px;
                 font-weight: 500;
@@ -1278,7 +1162,7 @@ export component QuackYouTubeApp inherits Rectangle {
             Text {
                 x: 184px;
                 y: 114px;
-                width: parent.width - 208px;
+                width: parent.width - 276px;
                 text: root.up-next[0].channel;
                 font-size: 15px;
                 color: #efe9dfbb;
@@ -1340,408 +1224,18 @@ export component QuackYouTubeApp inherits Rectangle {
         }
     }
 
-    // ---- Playback stage: Portrait (800x1280) stacked 16:9 video + persistent controls + Up Next ----
-    if root.playing && root.portrait: Rectangle {
-        property <length> video-h: parent.width * 9 / 16;
-        property <length> ctrl-h: 248px;
-        width: parent.width;
-        height: parent.height;
-        background: #000000;
-        clip: true;
-
-        // Top 16:9 video stage (zero controls permanently covering frames).
+    if root.playing && root.queue-open: Rectangle {
+        background: Theme.scrim;
+        TouchArea { clicked => { root.queue-open = false; } }
         Rectangle {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: video-h;
-            background: #000000;
-            clip: true;
-
-            Image {
-                width: parent.width;
-                height: parent.height;
-                source: root.frame;
-                image-fit: cover;
-            }
-
-            p-stage-touch := TouchArea {
-                width: parent.width;
-                height: parent.height;
-                clicked => {
-                    let zone = self.mouse-x < self.width * 0.35 ? -1 : (self.mouse-x > self.width * 0.65 ? 1 : 0);
-                    if (zone == 0) {
-                        root.tap-pending = false;
-                        root.hud-visible = !root.hud-visible;
-                        if (root.hud-visible) {
-                            hud-timer.restart();
-                        }
-                    } else if (root.tap-pending && root.tap-zone == zone) {
-                        root.tap-pending = false;
-                        Feedback.tap();
-                        root.relative-seek(zone * 10);
-                        root.seek-flash = zone * 10;
-                        seek-flash-timer.restart();
-                        root.bump-hud();
-                    } else {
-                        root.tap-zone = zone;
-                        root.tap-pending = true;
-                        tap-window-timer.restart();
-                    }
+            x: 20px; y: 95px; width: min(560px, parent.width - 40px); height: min(parent.height - 190px, root.up-next.length * 120px);
+            background: Theme.panel; border-radius: 16px; clip: true;
+            Flickable {
+                content-height: root.up-next.length * 120px;
+                for v[i] in root.up-next: YouTubeUpNextRow {
+                    y: i * 120px; width: parent.width; video: v; still: root.still;
+                    clicked(id) => { root.queue-open = false; root.video-clicked(id); }
                 }
-            }
-
-            if root.seek-flash == -10: Rectangle {
-                x: parent.width * 0.16 - self.width / 2;
-                y: (parent.height - 48px) / 2;
-                width: 96px;
-                height: 48px;
-                border-radius: 24px;
-                background: #0c0e14cc;
-                border-width: 1px;
-                border-color: #efe9df33;
-                Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "-10s";
-                    font-family: "DM Sans Tnum";
-                    font-size: 19px;
-                    font-weight: 600;
-                    color: #ffffff;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-            if root.seek-flash == 10: Rectangle {
-                x: parent.width * 0.84 - self.width / 2;
-                y: (parent.height - 48px) / 2;
-                width: 96px;
-                height: 48px;
-                border-radius: 24px;
-                background: #0c0e14cc;
-                border-width: 1px;
-                border-color: #efe9df33;
-                Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "+10s";
-                    font-family: "DM Sans Tnum";
-                    font-size: 19px;
-                    font-weight: 600;
-                    color: #ffffff;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-
-            // Minimal auto-hiding top scrim with Back & Stop buttons.
-            Rectangle {
-                x: 0;
-                y: -96px * (1.0 - root.controls-reveal);
-                width: parent.width;
-                height: 96px;
-                opacity: root.controls-reveal;
-                visible: root.controls-reveal > 0.001;
-
-                Rectangle {
-                    width: parent.width;
-                    height: parent.height;
-                    background: @linear-gradient(180deg, #000000c8 0%, #00000000 100%);
-                }
-
-                TouchArea {
-                    enabled: root.controls-reveal > 0.1;
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
-                            root.bump-hud();
-                        }
-                    }
-                }
-
-                QuackCornerButton {
-                    x: 16px;
-                    y: 14px;
-                    circle-size: 48px;
-                    icon-size: 22px;
-                    icon: QuackIcons.arrow-left;
-                    glass: true;
-                    still: root.still;
-                    accessible-role: button;
-                    accessible-label: "Back";
-                    clicked => {
-                        Feedback.back();
-                        root.back-to-browse();
-                    }
-                }
-
-                QuackCornerButton {
-                    x: parent.width - 80px;
-                    y: 14px;
-                    circle-size: 48px;
-                    icon-size: 20px;
-                    icon: QuackIcons.stop-square;
-                    glass: true;
-                    still: root.still;
-                    accessible-role: button;
-                    accessible-label: "Stop YouTube";
-                    clicked => {
-                        root.stop();
-                    }
-                }
-            }
-
-            // 5-Second EOS Countdown Card centered over portrait video stage.
-            if root.eos-card-shown: Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: min(500px, parent.width - 48px);
-                height: 216px;
-                border-radius: 18px;
-                background: #0c0e14eb;
-                border-width: 1px;
-                border-color: #efe9df33;
-
-                TouchArea { }
-
-                Text {
-                    x: 20px;
-                    y: 16px;
-                    width: parent.width - 40px;
-                    text: "Up next in " + root.eos-countdown + "s";
-                    font-family: "DM Sans Tnum";
-                    font-size: 16px;
-                    font-weight: 600;
-                    color: Theme.accent;
-                }
-
-                Rectangle {
-                    x: 20px;
-                    y: 48px;
-                    width: 132px;
-                    height: 74px;
-                    border-radius: 10px;
-                    background: Theme.surface;
-                    clip: true;
-
-                    if root.up-next[0].thumb.width > 0: Image {
-                        width: parent.width;
-                        height: parent.height;
-                        source: root.up-next[0].thumb;
-                        image-fit: cover;
-                    }
-                    if root.up-next[0].thumb.width == 0: Icon {
-                        x: (parent.width - 24px) / 2;
-                        y: (parent.height - 24px) / 2;
-                        width: 24px;
-                        height: 24px;
-                        source: QuackIcons.youtube-play;
-                        color: #efe9df24;
-                    }
-                }
-
-                Text {
-                    x: 166px;
-                    y: 48px;
-                    width: parent.width - 186px;
-                    text: root.up-next[0].title;
-                    font-size: 18px;
-                    font-weight: 500;
-                    color: #ffffff;
-                    wrap: word-wrap;
-                    overflow: elide;
-                    height: 46px;
-                }
-
-                Text {
-                    x: 166px;
-                    y: 98px;
-                    width: parent.width - 186px;
-                    text: root.up-next[0].channel;
-                    font-size: 14px;
-                    color: #efe9dfbb;
-                    overflow: elide;
-                }
-
-                Rectangle {
-                    x: 20px;
-                    y: parent.height - 58px;
-                    width: (parent.width - 52px) / 2;
-                    height: 44px;
-                    border-radius: 12px;
-                    background: p-eos-cancel.pressed ? Theme.surface-3 : Theme.surface-2;
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Cancel";
-                        font-size: 16px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    p-eos-cancel := TouchArea {
-                        clicked => {
-                            Feedback.tap();
-                            root.eos-dismissed = true;
-                            root.cancel-autoplay();
-                        }
-                    }
-                }
-
-                Rectangle {
-                    x: 32px + (parent.width - 52px) / 2;
-                    y: parent.height - 58px;
-                    width: (parent.width - 52px) / 2;
-                    height: 44px;
-                    border-radius: 12px;
-                    background: p-eos-play.pressed ? Theme.accent.darker(0.15) : Theme.accent;
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Play Now";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Theme.on-accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    p-eos-play := TouchArea {
-                        clicked => {
-                            Feedback.tap();
-                            root.play-up-next();
-                        }
-                    }
-                }
-            }
-        }
-
-        // Middle persistent sleek control strip directly beneath video.
-        Rectangle {
-            x: 0;
-            y: video-h;
-            width: parent.width;
-            height: ctrl-h;
-            background: #08090d;
-
-            Text {
-                x: 28px;
-                y: 16px;
-                width: parent.width - 56px;
-                text: root.current-title;
-                font-size: 24px;
-                font-weight: 600;
-                color: Theme.text;
-                overflow: elide;
-            }
-            Text {
-                x: 28px;
-                y: 48px;
-                width: parent.width - 56px;
-                text: root.current-channel;
-                font-size: 16px;
-                color: Theme.text-2;
-                overflow: elide;
-            }
-
-            YouTubeScrubber {
-                x: 42px;
-                y: 78px;
-                width: parent.width - 84px;
-                progress: root.progress;
-                duration-secs: root.duration-secs;
-                pending-seek <=> root.pending-seek;
-                scrubbing <=> root.scrubbing;
-                scrub-ratio <=> root.scrub-ratio;
-                seek-to(secs) => { root.finish-scrub(secs); }
-                user-interacted => { root.bump-hud(); }
-            }
-
-            Text {
-                x: 42px;
-                y: 120px;
-                text: root.display-pos-text;
-                font-family: "DM Sans Tnum";
-                font-size: 15px;
-                color: Theme.text-2;
-            }
-            Text {
-                x: parent.width - 42px - self.preferred-width;
-                y: 120px;
-                width: self.preferred-width;
-                text: root.duration;
-                font-family: "DM Sans Tnum";
-                font-size: 15px;
-                color: Theme.text-2;
-            }
-
-            YouTubeTransportRow {
-                hold(pressed) => { root.hold-hud(pressed); }
-                x: 28px;
-                y: 152px;
-                paused: root.paused;
-                still: root.still;
-                previous-video => { root.previous-video(); }
-                seek(d) => { root.relative-seek(d); }
-                toggle-play => { root.toggle-play(); }
-                next-video => { root.next-video(); }
-                user-interacted => { root.bump-hud(); }
-            }
-
-            YouTubeAutoplayPill {
-                hold(pressed) => { root.hold-hud(pressed); }
-                x: parent.width - 28px - self.width;
-                y: 168px;
-                autoplay-next <=> root.autoplay-next;
-                still: root.still;
-                toggled => {
-                    root.bump-hud();
-                    root.toggle-autoplay();
-                }
-            }
-
-            Rectangle {
-                x: 0;
-                y: parent.height - 1px;
-                width: parent.width;
-                height: 1px;
-                background: Theme.line;
-            }
-        }
-
-        // Bottom Up Next header + scrollable Flickable queue.
-        Text {
-            x: 28px;
-            y: video-h + ctrl-h + 16px;
-            width: parent.width - 56px;
-            text: "Up Next";
-            font-size: 20px;
-            font-weight: 600;
-            color: Theme.text;
-        }
-
-        if root.up-next.length == 0: Text {
-            x: 28px;
-            y: video-h + ctrl-h + 64px;
-            width: parent.width - 56px;
-            text: "No more videos in queue";
-            font-size: 17px;
-            color: Theme.text-3;
-        }
-
-        if root.up-next.length > 0: Flickable {
-            x: 28px;
-            y: video-h + ctrl-h + 52px;
-            width: parent.width - 56px;
-            height: max(0px, parent.height - self.y - 56px);
-            content-height: max(self.height, root.up-next.length * 120px - 12px);
-
-            for v[i] in root.up-next: YouTubeUpNextRow {
-                x: 0;
-                y: i * 120px;
-                width: parent.width;
-                video: v;
-                still: root.still;
-                clicked(id) => { root.video-clicked(id); }
             }
         }
     }
@@ -1765,6 +1259,9 @@ export component QuackAirPlayApp inherits Rectangle {
     in property <string> lyric-next: "";
     in property <string> lyric-next2: "";
     in property <bool> still: false;
+    in property <bool> volume-hud-open: false;
+    in property <int> volume-percent: -1;
+    callback toggle-volume-hud();
     in property <string> talk-label: "Talk";
     in property <int> progress-ms: 0;
     in property <int> duration-ms: 0;
@@ -1789,62 +1286,94 @@ export component QuackAirPlayApp inherits Rectangle {
     property <string> prog-label: floor(root.prog-s / 60) + ":" + (mod(root.prog-s, 60) < 10 ? "0" : "") + mod(root.prog-s, 60);
     property <string> dur-label: floor(root.dur-s / 60) + ":" + (mod(root.dur-s, 60) < 10 ? "0" : "") + mod(root.dur-s, 60);
     property <float> prog-ratio: root.duration-ms > 0 ? clamp(root.progress-ms / root.duration-ms, 0.0, 1.0) : 0.0;
-    property <length> cover-size: root.portrait ? (root.lyrics-open ? 216px : 360px)
-        : (root.lyrics-open ? (root.compact-h ? 240px : 280px) : (root.compact-h ? 300px : 360px));
-    property <length> cover-radius: root.lyrics-open ? 24px : 32px;
+    in property <string> clock;
+    private property <length> body-top: 144px;
+    private property <length> body-bottom: root.height - (root.portrait ? 195px : 130px)
+        - (root.duration-ms > 0 ? 44px : 0px) - (root.transfer-rooms.length > 0 ? 48px : 0px);
+    private property <length> music-card-w: !root.portrait && root.lyrics-open ? (root.width - 64px) * 0.47 : root.width - 48px;
+    private property <length> music-card-h: (root.body-bottom - root.body-top) * (root.lyrics-open && root.portrait ? 0.47 : 1.0);
+    private property <length> cover-size: min(270px, max(65px, root.music-card-h - 110px));
+    private property <bool> center-art: root.portrait || !root.lyrics-open;
+    private property <bool> lyric-easing: false;
+    private property <duration> lyric-start;
+    private property <bool> motion-off: root.still || Theme.is-night;
+    private property <float> lyric-remaining: root.lyric-easing && !root.motion-off
+        ? 1.0 - clamp((animation-tick() - root.lyric-start) / 240ms, 0.0, 1.0) : 0.0;
+    private property <length> lyric-lift: 14px * root.lyric-remaining * root.lyric-remaining * root.lyric-remaining;
+    changed lyric-current => {
+        if (!root.motion-off && root.lyrics-open) {
+            root.lyric-start = animation-tick();
+            root.lyric-easing = true;
+            lyric-timer.restart();
+        }
+    }
+    changed motion-off => { if (root.motion-off) { root.lyric-easing = false; } }
+    lyric-timer := Timer {
+        interval: 240ms;
+        running: root.lyric-easing && !root.motion-off;
+        triggered => { root.lyric-easing = false; }
+    }
     property <string> source-caption: root.source != "" ? root.source : "Music · AirPlay";
 
     width: 100%;
     height: 100%;
-    background: #000000;
-
-    // Unified header when idle.
-    if !root.playing: QuackPageHeader {
-        title: "AirPlay";
-        still: root.still;
-        back => { root.back(); }
+    background: Theme.screen-bg;
+    AppHeader { title: @tr("Music"); clock: root.clock; back => { root.back(); } }
+    if root.playing: HorizontalLayout {
+        x: 24px; y: 77px; width: self.preferred-width; height: 48px; spacing: 10px;
+        Icon { width: 30px; height: 30px; y: 9px; source: QuackIcons.airplay; color: Theme.ink-white; }
+        Text { text: "AirPlay"; font-size: 26px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center; }
     }
+    mode-track := QuackSegmentedTrack {
+        visible: root.playing;
+        x: parent.width - self.width - 86px - (root.volume-hud-open || root.volume-percent < 0 ? 68px : 118px);
+        y: 76px;
+        width: 222px;
+        tone: "orange";
+        still: root.still || Theme.is-night;
+        options: [{ id: "lyrics", label: "Lyrics" }, { id: "cover", label: "Cover" }];
+        selected-id: root.lyrics-open ? "lyrics" : "cover";
+        selected(id) => { root.lyrics-open = id == "lyrics"; }
+    }
+    changed lyrics-open => { mode-track.selected-id = root.lyrics-open ? "lyrics" : "cover"; }
 
-    // Top-left Back button when actively playing.
-    if root.playing: QuackCornerButton {
-        x: 22px;
-        y: 18px;
-        icon: QuackIcons.arrow-left;
-        still: root.still;
-        accessible-role: button;
-        accessible-label: "Back";
-        clicked => {
-            Feedback.back();
-            root.back();
+    if root.playing: Rectangle {
+        x: parent.width - self.width - 76px;
+        y: 76px;
+        height: 52px;
+        width: root.volume-hud-open || root.volume-percent < 0 ? 58px : 108px;
+        border-radius: Grid.control-radius;
+        background: root.volume-hud-open ? Theme.butter : Theme.raised-bg;
+        border-width: 1px;
+        border-color: root.volume-hud-open ? Theme.butter : Theme.tile-outline;
+        Icon {
+            x: 15px; y: 13px; width: 26px; height: 26px;
+            source: root.volume-percent == 0 ? Icons.volume-off-28 : Icons.volume-high-28;
+            color: root.volume-hud-open ? Theme.butter-ink : Theme.ink-white;
+        }
+        if !root.volume-hud-open && root.volume-percent >= 0: Text {
+            x: 46px; width: parent.width - 48px; height: parent.height;
+            text: root.volume-percent + "%";
+            font-family: "DM Sans Tnum";
+            font-size: 18px; color: Theme.ink-white;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        TouchArea {
+            accessible-role: button;
+            accessible-label: "Volume";
+            accessible-checkable: true;
+            accessible-checked: root.volume-hud-open;
+            accessible-action-default => { root.toggle-volume-hud(); }
+            clicked => { Feedback.tap(); root.toggle-volume-hud(); }
         }
     }
 
-    // Top-right calm controls: synced lyrics toggle + understated Stop/Disconnect
-    // (always accessible even when remote-controls == false; zero runaway gold/red chrome).
-    if root.playing: QuackCornerButton {
-        x: parent.width - 158px;
-        y: 18px;
-        icon: QuackIcons.lyrics;
-        active: root.lyrics-open;
-        still: root.still;
-        accessible-role: button;
-        accessible-label: root.lyrics-open ? "Hide lyrics" : "Show lyrics";
-        clicked => {
-            root.lyrics-open = !root.lyrics-open;
-        }
-    }
-
-    if root.playing: QuackCornerButton {
-        x: parent.width - 86px;
-        y: 18px;
-        icon: QuackIcons.stop-square;
-        icon-size: 22px;
-        still: root.still;
-        accessible-role: button;
-        accessible-label: "Stop playback";
-        clicked => {
-            root.stop();
-        }
+    if root.playing: QuackBentoCard {
+        x: parent.width - 68px; y: 76px; width: 48px; height: 52px; radius: Grid.control-radius;
+        role: "raised"; interactive: true; still: root.still; accessible-name: @tr("Stop playback");
+        clicked => { root.stop(); }
+        Icon { x: 13px; y: 15px; width: 22px; height: 22px; source: QuackIcons.stop-square; color: Theme.ink-white; }
     }
 
     // ---- Active Playing Stage (hero centered cover <-> 60 fps split/vertical cover + synced lyrics) ----
@@ -1852,146 +1381,56 @@ export component QuackAirPlayApp inherits Rectangle {
         width: parent.width;
         height: parent.height;
 
-        // Animated Album Cover Art.
-        cover-box := Rectangle {
-            x: root.portrait ? (parent.width - root.cover-size) / 2
-                : (root.lyrics-open ? 108px : (parent.width - root.cover-size) / 2);
-            y: root.portrait ? (root.lyrics-open ? 96px : 180px)
-                : (root.lyrics-open ? (root.compact-h ? 92px : 124px) : (root.compact-h ? 76px : 88px));
-            width: root.cover-size;
-            height: root.cover-size;
-            border-radius: root.cover-radius;
-            background: Theme.surface;
-            clip: true;
+        QuackBentoCard {
+            x: 24px;
+            y: root.body-top;
+            width: root.music-card-w;
+            height: root.music-card-h; radius: 30px;
+            role: "butter";
+            still: root.still || Theme.is-night;
 
-            animate x {
-                duration: root.still ? 0ms : 320ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            animate y {
-                duration: root.still ? 0ms : 320ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            animate width {
-                duration: root.still ? 0ms : 320ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            animate height {
-                duration: root.still ? 0ms : 320ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-
-            if root.cover.width > 0: Image {
-                width: parent.width;
-                height: parent.height;
+            QuackPhotoCard {
+                x: root.center-art ? (parent.width - self.width) / 2 : 26px;
+                y: (parent.height - root.cover-size - 94px) / 2;
+                width: root.cover-size;
+                height: root.cover-size;
                 source: root.cover;
-                image-fit: ImageFit.cover;
-            }
-            if root.cover.width == 0: Icon {
-                x: (parent.width - 84px) / 2;
-                y: (parent.height - 84px) / 2;
-                width: 84px;
-                height: 84px;
-                source: QuackIcons.airplay;
-                color: Theme.text-3;
-            }
-
-            // Tap cover art to toggle synced lyrics cleanly.
-            TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    root.lyrics-open = !root.lyrics-open;
+                focal-y: 0.5;
+                radius: 24px;
+                show-scrim: false;
+                still: root.still || Theme.is-night;
+                interactive: true;
+                accessible-name: "Show or hide lyrics";
+                clicked => { root.lyrics-open = !root.lyrics-open; }
+                AppPhotoCorners { radius: 24px; surround: Theme.butter; }
+                if root.cover.width == 0: Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 84px; height: 84px;
+                    source: QuackIcons.airplay;
+                    color: Theme.idle-ink;
                 }
             }
 
-            // Anti-aliased outer corner mask colorized pure #000000 (zero corner bleed).
-            Icon {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: parent.height;
-                source: QuackIcons.card-mask-cover;
-                color: #000000;
-            }
-
-            Rectangle {
-                width: parent.width;
-                height: parent.height;
-                border-radius: root.cover-radius;
-                border-width: 1px;
-                border-color: Theme.line;
-            }
-        }
-
-        // Track title + artist + source (centered below cover; zero overlap with portrait lyrics).
-        Rectangle {
-            x: root.portrait ? 48px : 140px;
-            y: root.portrait ? (root.lyrics-open ? 324px : 560px) : (root.compact-h ? 390px : 460px);
-            width: root.portrait ? parent.width - 96px : 1000px;
-            height: 92px;
-            opacity: root.portrait || !root.lyrics-open ? 1.0 : 0.0;
-            visible: self.opacity > 0.01;
-            animate opacity { duration: root.still ? 0ms : 220ms; easing: ease-out; }
-
             Text {
-                x: 0;
-                y: 0;
-                width: parent.width;
+                x: 26px;
+                y: (parent.height + root.cover-size - 94px) / 2 + 14px;
+                width: parent.width - 52px;
                 text: root.title != "" ? root.title : "Now Playing";
-                font-size: root.portrait && root.lyrics-open ? 28px : 34px;
-                font-weight: 500;
-                color: Theme.text;
-                horizontal-alignment: center;
+                font-size: 30px;
+                font-weight: 700;
+                color: Theme.butter-ink;
+                horizontal-alignment: root.center-art ? center : left;
                 overflow: elide;
             }
             Text {
-                x: 0;
-                y: root.portrait && root.lyrics-open ? 38px : 46px;
-                width: parent.width;
-                text: root.artist != "" ? (root.artist + " · " + root.source-caption) : root.source-caption;
-                font-size: root.portrait && root.lyrics-open ? 19px : 21px;
-                color: Theme.text-2;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-        }
-
-        // Stacked left metadata beneath 280px cover when lyrics are open (landscape only).
-        Rectangle {
-            x: 108px;
-            y: root.compact-h ? 348px : 422px;
-            width: 316px;
-            height: 120px;
-            opacity: !root.portrait && root.lyrics-open ? 1.0 : 0.0;
-            visible: self.opacity > 0.01;
-            animate opacity { duration: root.still ? 0ms : 260ms; easing: ease-out; }
-
-            Text {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                text: root.title != "" ? root.title : "Now Playing";
-                font-size: 25px;
-                font-weight: 500;
-                color: Theme.text;
-                overflow: elide;
-            }
-            Text {
-                x: 0;
-                y: 36px;
-                width: parent.width;
-                text: root.artist;
+                x: 26px;
+                y: (parent.height + root.cover-size - 94px) / 2 + 14px + 43px;
+                width: parent.width - 52px;
+                text: root.artist != "" ? root.artist + " · " + root.source-caption : root.source-caption;
                 font-size: 19px;
-                color: Theme.text-2;
-                overflow: elide;
-            }
-            Text {
-                x: 0;
-                y: 68px;
-                width: parent.width;
-                text: root.active-account != "" ? (root.source-caption + " · " + root.active-account) : root.source-caption;
-                font-size: 16px;
-                color: Theme.text-3;
+                color: Theme.butter-ink;
+                horizontal-alignment: root.center-art ? center : left;
                 overflow: elide;
             }
         }
@@ -1999,11 +1438,11 @@ export component QuackAirPlayApp inherits Rectangle {
         // Matched-account badge anchored calmly in the top header when present.
         if root.active-account != "": Rectangle {
             x: (parent.width - min(280px, acct-lbl.preferred-width + 28px)) / 2;
-            y: 28px;
+            y: 15px;
             width: min(280px, acct-lbl.preferred-width + 28px);
             height: 32px;
-            border-radius: 16px;
-            background: Theme.surface;
+            border-radius: Grid.control-radius;
+            background: Theme.raised-bg;
             border-width: 1px;
             border-color: Theme.line;
 
@@ -2023,20 +1462,24 @@ export component QuackAirPlayApp inherits Rectangle {
         }
 
         // Apple Music-inspired synced lyrics stage (right half in landscape, centered vertical stack in portrait).
-        Rectangle {
-            x: root.portrait ? 56px : (root.lyrics-open ? 464px : 504px);
-            y: root.portrait ? 436px : (root.compact-h ? 88px : 112px);
-            width: root.portrait ? parent.width - 112px : 720px;
-            height: root.portrait ? parent.height - 688px : max(120px, parent.height - self.y - 228px);
-            clip: true;
+        QuackBentoCard {
+            x: root.portrait ? 24px : root.music-card-w + 40px;
+            y: root.portrait ? root.body-top + root.music-card-h + 16px : root.body-top;
+            width: parent.width - self.x - 24px;
+            height: root.body-bottom - self.y;
+            role: "panel"; radius: 30px;
+            outline-color: Theme.tile-outline;
+            still: root.still || Theme.is-night;
             visible: root.lyrics-open;
             animate x {
-                duration: root.still ? 0ms : 240ms;
+                duration: (root.still || Theme.is-night) ? 0ms : 240ms;
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
 
             VerticalLayout {
-                width: parent.width;
+                x: 24px;
+                y: root.lyric-lift;
+                width: parent.width - 48px;
                 height: parent.height;
                 spacing: 24px;
                 alignment: center;
@@ -2046,11 +1489,11 @@ export component QuackAirPlayApp inherits Rectangle {
                     text: root.lyric-prev;
                     font-size: 27px;
                     font-weight: 500;
-                    color: Theme.text-3;
+                    color: Theme.idle-ink;
                     wrap: word-wrap;
                 }
 
-                // Active synced line: large crisp ivory with quiet accent vertical bar.
+                // Mark the current line with the butter rule.
                 if root.lyric-current != "": Rectangle {
                     width: parent.width;
                     height: cur-lyric.preferred-height;
@@ -2061,16 +1504,16 @@ export component QuackAirPlayApp inherits Rectangle {
                         width: 3px;
                         height: parent.height - 12px;
                         border-radius: 1.5px;
-                        background: Theme.accent;
+                        background: Theme.butter;
                     }
                     cur-lyric := Text {
                         x: 20px;
                         y: 0;
                         width: parent.width - 20px;
                         text: root.lyric-current;
-                        font-size: 38px;
+                        font-size: root.portrait ? 44px : 38px;
                         font-weight: 600;
-                        color: Theme.text;
+                        color: Theme.panel-accent;
                         wrap: word-wrap;
                     }
                 }
@@ -2080,7 +1523,7 @@ export component QuackAirPlayApp inherits Rectangle {
                     text: root.lyric-next;
                     font-size: 27px;
                     font-weight: 500;
-                    color: Theme.text-2;
+                    color: Theme.idle-ink;
                     wrap: word-wrap;
                 }
 
@@ -2089,7 +1532,7 @@ export component QuackAirPlayApp inherits Rectangle {
                     text: root.lyric-next2;
                     font-size: 25px;
                     font-weight: 400;
-                    color: Theme.text-3.with-alpha(0.72);
+                    color: Theme.idle-ink;
                     wrap: word-wrap;
                 }
 
@@ -2097,18 +1540,19 @@ export component QuackAirPlayApp inherits Rectangle {
                     width: parent.width;
                     text: "Synced lyrics unavailable for this track";
                     font-size: 26px;
-                    color: Theme.text-3;
+                    color: Theme.idle-ink;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
             }
         }
 
+        Rectangle { x: 24px; y: root.body-bottom + 10px; width: parent.width - 48px; height: 1px; background: Theme.rule-bottom; }
         // Track Scrub Bar + Elapsed / Remaining durations (above transport; never overlaps lyrics).
         if root.duration-ms > 0: Rectangle {
             property <length> bar-w: min(580px, parent.width - 112px);
             x: (parent.width - self.bar-w) / 2;
-            y: root.portrait ? (root.lyrics-open ? parent.height - 256px : 668px) : (parent.height - 216px);
+            y: root.body-bottom + 3px;
             width: self.bar-w;
             height: 30px;
 
@@ -2173,58 +1617,27 @@ export component QuackAirPlayApp inherits Rectangle {
             }
         }
 
-        // Sleep Timer selector + SameHome Room Transfer pills centered calmly above Transport.
-        Rectangle {
-            y: root.portrait ? (root.lyrics-open ? parent.height - 214px : 716px) : (parent.height - 178px);
-            x: 32px;
-            width: parent.width - 64px;
-            height: 40px;
-
-            HorizontalLayout {
-                alignment: center;
-                spacing: 8px;
-
-                Text {
-                    text: "Sleep";
-                    font-size: 14px;
-                    font-weight: 500;
-                    color: root.sleep-timer-mins > 0 ? Theme.accent : Theme.text-3;
-                    vertical-alignment: center;
-                }
-
-                for mins in [0, 15, 30, 60]: Rectangle {
-                    property <bool> selected: root.sleep-timer-mins == mins || (mins == 0 && root.sleep-timer-mins <= 0);
-                    width: mins == 0 ? 52px : 56px;
-                    height: 40px;
-                    border-radius: 20px;
-                    background: self.selected ? Theme.accent : Theme.surface;
-                    border-width: 1px;
-                    border-color: self.selected ? Theme.accent : Theme.line;
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: mins == 0 ? "Off" : (mins + "m");
-                        font-size: 14px;
-                        font-weight: 500;
-                        color: parent.selected ? Theme.on-accent : Theme.text-2;
-                        vertical-alignment: center;
-                        horizontal-alignment: center;
-                    }
-                    TouchArea {
-                        accessible-role: button;
-                        accessible-label: mins == 0 ? "Sleep timer off" : ("Sleep timer " + mins + " minutes");
-                        clicked => {
-                            Feedback.tap();
-                            root.sleep-timer-selected(mins);
-                        }
-                    }
-                }
-
+        HorizontalLayout {
+            x: root.portrait ? (parent.width - self.width) / 2 : 24px;
+            y: parent.height - (root.portrait ? 176px : 95px); height: 54px;
+            width: self.preferred-width; spacing: 14px;
+            Text { text: @tr("SLEEP"); font-size: 19px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center; }
+            QuackSegmentedTrack {
+                width: 330px; tone: "butter"; still: root.still;
+                options: [{id:"0",label:@tr("Off")},{id:"15",label:"15m"},{id:"30",label:"30m"},{id:"60",label:"60m"}];
+                selected-id: "" + root.sleep-timer-mins;
+                selected(id) => { root.sleep-timer-selected(id.to-float()); }
+            }
+        }
+        if root.transfer-rooms.length > 0: Flickable {
+            x: 24px; y: root.body-bottom + (root.duration-ms > 0 ? 44px : 4px);
+            width: parent.width - 48px; height: 44px;
+            content-width: max(self.width, room-row.preferred-width);
+            room-row := HorizontalLayout { width: self.preferred-width; spacing: 8px;
                 for room in root.transfer-rooms: Rectangle {
                     width: min(168px, room-lbl.preferred-width + 24px);
                     height: 40px;
-                    border-radius: 20px;
+                    border-radius: Grid.control-radius;
                     background: Theme.surface-2;
                     border-width: 1px;
                     border-color: Theme.line;
@@ -2257,21 +1670,21 @@ export component QuackAirPlayApp inherits Rectangle {
         // Apple Music-style centered 3-button transport row (Prev · Play/Pause · Next).
         // Stop/Disconnect sits calmly in the top-right header so Play/Pause stays optically centered.
         if root.remote-controls: Rectangle {
-            x: (parent.width - 260px) / 2;
-            y: root.portrait ? parent.height - 160px : parent.height - 128px;
-            width: 260px;
-            height: 76px;
+            x: root.portrait ? (parent.width - self.width) / 2 : parent.width - self.width - 24px;
+            y: parent.height - 112px;
+            width: 280px;
+            height: 96px;
 
             GlassActionButton {
                 x: 0;
-                y: 6px;
+                y: 15px;
                 diameter: 64px;
                 icon-size: 28px;
                 icon: Icons.skip-previous-36;
-                fill-color: Theme.surface;
+                fill-color: Theme.track-bg;
                 ring-color: Theme.line;
-                icon-color: Theme.text;
-                still: root.still;
+                icon-color: Theme.ink-white;
+                still: root.still || Theme.is-night;
                 accessible-role: button;
                 accessible-label: "Previous track";
                 clicked => { root.previous(); }
@@ -2279,28 +1692,28 @@ export component QuackAirPlayApp inherits Rectangle {
             GlassActionButton {
                 x: 92px;
                 y: 0;
-                diameter: 76px;
+                diameter: 94px;
                 icon-size: 34px;
                 icon: root.paused ? Icons.play-44 : Icons.pause-44;
-                fill-color: Theme.accent;
-                ring-color: Theme.accent;
+                fill-color: Theme.butter;
+                ring-color: Theme.butter;
                 ring-width: 0px;
-                icon-color: Theme.on-accent;
-                still: root.still;
+                icon-color: Theme.butter-ink;
+                still: root.still || Theme.is-night;
                 accessible-role: button;
                 accessible-label: root.paused ? "Play" : "Pause";
                 clicked => { root.toggle(); }
             }
             GlassActionButton {
-                x: 196px;
-                y: 6px;
+                x: 216px;
+                y: 15px;
                 diameter: 64px;
                 icon-size: 28px;
                 icon: Icons.skip-next-36;
-                fill-color: Theme.surface;
+                fill-color: Theme.track-bg;
                 ring-color: Theme.line;
-                icon-color: Theme.text;
-                still: root.still;
+                icon-color: Theme.ink-white;
+                still: root.still || Theme.is-night;
                 accessible-role: button;
                 accessible-label: "Next track";
                 clicked => { root.next(); }
@@ -2309,15 +1722,15 @@ export component QuackAirPlayApp inherits Rectangle {
     }
 
     // ---- Idle Ready Card (reclaimed full height, no bottom dock) ----
-    if !root.playing: Rectangle {
+    if !root.playing: QuackBentoCard {
         property <length> card-w: min(680px, parent.width - 80px);
         x: (parent.width - self.card-w) / 2;
         y: 96px + (parent.height - 96px - self.height) / 2;
         width: self.card-w;
         height: 244px;
         border-radius: 20px;
-        background: Theme.surface;
-        border-width: 0px;
+        role: "panel";
+        still: root.still || Theme.is-night;
 
         Rectangle {
             x: (parent.width - 64px) / 2;
