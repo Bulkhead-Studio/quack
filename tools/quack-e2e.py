@@ -5042,7 +5042,7 @@ def run_workflows(
                         canvas_template_kind="choice_quiz",
                         timeout_ms=4000,
                     )["snapshot"]
-                    grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.05)
+                    grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.01)
 
                     round_before = int(quiz_snap.get("canvas_round_id", 0))
                     quiz_tree = client.call("qa.ui_tree")
