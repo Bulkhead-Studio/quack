@@ -2073,6 +2073,8 @@ export component CompanionWindow inherits Window {
         property <length> card-y: self.grid-y + (root.portrait ? self.clock-h + self.gap : 0px);
         property <length> card-h: self.grid-y + self.grid-h - self.card-y;
         property <length> card-w: root.portrait ? (self.usable - self.gap) / 2 : self.unit-col;
+        property <bool> tray-settled-opaque: control.y == 0px && root.control-open && !root.control-dragging && root.orient-settle == 1.0 && root.covered == 0.0 && root.top-push-inset == 0px;
+        property <length> tray-opaque-bottom: control.height - control.bottom-radius;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         y: root.startup-t >= 1.14 && root.startup-t < 1.64 && !root.quiet-motion ? 32px * (1.0 - clamp((root.startup-t - 1.14) / 0.50, 0, 1)) : 0px;
@@ -2111,7 +2113,7 @@ export component CompanionWindow inherits Window {
                 TouchArea { accessible-role: button; accessible-label: "Control Tray"; clicked => { root.show-tray(); } }
             }
         }
-        if !home-view.standby: Rectangle { x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; background: Theme.rule-top; }
+        if !home-view.standby: Rectangle { visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; background: Theme.rule-top; }
         face := Rectangle {
             x: home-view.pad; y: home-view.grid-y;
             width: home-view.standby ? home-view.usable : home-view.clock-w;
@@ -2125,9 +2127,9 @@ export component CompanionWindow inherits Window {
                 plate-radius: home-view.standby ? 36px : 23px;
                 digit-size: home-view.standby ? min((self.stacked ? self.width : (self.width - self.slot-gap) / 2) * 0.66, (self.stacked ? (self.height - self.slot-gap) / 2 : self.height) * 0.89) : 0px; gpu-transforms: root.gpu-renderer;
                 debug-flip-t: root.flip-debug-t; debug-prev-minutes: root.flip-debug-prev-minutes;
-                opaque-cover: control.y == 0px && root.control-open && !root.control-dragging && root.orient-settle == 1.0 && root.covered == 0.0
-                    ? {left: control.x - face.x, top: -face.y, right: control.x + control.width - face.x,
-                       bottom: control.height - control.bottom-radius - face.y - root.top-push-inset}
+                opaque-cover: home-view.tray-settled-opaque
+                    ? {left: control.x + 14px - face.x, top: 12px - face.y, right: control.x + control.width - 14px - face.x,
+                       bottom: home-view.tray-opaque-bottom - face.y}
                     : {left: 0px, top: 0px, right: 0px, bottom: 0px};
             }
             if home-view.standby && root.clock-face == "minimal": QuackMinimalClock {
@@ -2147,6 +2149,7 @@ export component CompanionWindow inherits Window {
             }
         }
         if !home-view.standby: timer-card := Rectangle {
+            visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             property <bool> compact: self.height < 360px;
             x: root.portrait ? home-view.pad : face.x + face.width + home-view.gap;
             y: home-view.card-y; width: home-view.card-w; height: home-view.card-h;
@@ -2198,6 +2201,7 @@ export component CompanionWindow inherits Window {
             }
         }
         if !home-view.standby: Rectangle {
+            visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             x: parent.width - home-view.pad - home-view.card-w; y: home-view.card-y;
             width: home-view.card-w; height: home-view.card-h;
             light := Rectangle {
@@ -2229,6 +2233,7 @@ export component CompanionWindow inherits Window {
             }
         }
         if !home-view.standby: ShellVoiceBar {
+            visible: !(home-view.tray-settled-opaque && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             x: home-view.pad; y: home-view.grid-y + home-view.grid-h + home-view.gap;
             width: home-view.usable; height: home-view.voice-h;
             title: root.home-voice-title; detail: root.home-voice-detail;
@@ -5256,10 +5261,7 @@ export component CompanionWindow inherits Window {
                 border-radius: Grid.track-radius; border-width: 1px; border-color: Theme.rule-top;
                 background: self.active ? Theme.butter : Theme.panel-alt;
                 VerticalLayout { alignment: center; spacing: 4px;
-                    Rectangle { height: 30px;
-                        if i == 1: Path { x: (parent.width - self.width) / 2; y: 2px; width: 26px; height: 26px; viewbox-width: 24; viewbox-height: 24; commands: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"; fill: transparent; stroke: key.ink; stroke-width: 2.1px; }
-                        if i != 1: Icon { x: (parent.width - self.width) / 2; width: 30px; height: 30px; color: key.ink; source: i == 0 ? Icons.microphone-32 : i == 2 ? Icons.weather-sunny-32 : QuackIcons.sliders; }
-                    }
+                    Rectangle { height: 30px; Icon { x: (parent.width - self.width) / 2; y: i == 1 ? 2px : 0px; width: i == 1 ? 26px : 30px; height: i == 1 ? 26px : 30px; color: key.ink; source: i == 0 ? Icons.microphone-32 : i == 1 ? QuackIcons.focus-moon : i == 2 ? Icons.weather-sunny-32 : QuackIcons.sliders; } }
                     Text { text: item; color: key.ink; horizontal-alignment: center; font-size: 19px; font-weight: 700; }
                     if i < 3: Text { text: i == 0 ? (!root.mic-off ? root.localized("On","Вкл.","פעיל") : root.localized("Muted","Без звука","מושתק")) : i == 1 ? (root.quack-focus-mode == "off" ? root.localized("Off","Выкл.","כבוי") : root.quack-focus-mode == "sleep" ? root.localized("Sleep","Сон","שינה") : "DND") : root.brightness-auto ? root.localized("Auto","Авто","אוטומטי") : root.localized("Manual","Вручную","ידני"); color: key.ink; font-size: 18px; horizontal-alignment: center; }
                 }

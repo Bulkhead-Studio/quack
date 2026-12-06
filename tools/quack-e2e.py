@@ -2607,7 +2607,7 @@ def run_workflows(
             tray_smooth = audit_drag_smoothness(film_tray.get("frames_png_base64") or [])
             check("01-control-tray-smoothness", tray_smooth["ok"], f"smooth={tray_smooth}")
             if client.call("qa.snapshot")["control_open"]:
-                client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=750, settle_ms=240)
             client.call("qa.wait_for", page="home", control_open=False, settled=True, timeout_ms=3000)
 
         # 3. Real Home App check (read-only HA tiles or hidden when unconfigured)
@@ -2678,7 +2678,7 @@ def run_workflows(
             client.call("display.orientation_set", mode="landscape")
             client.call("qa.wait_for", portrait=False, timeout_ms=4000)
             if client.call("qa.snapshot").get("control_open"):
-                client.call("qa.act", action="tap", dispatch=dispatch, x=100, y=250, settle_ms=240)
+                client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=750, settle_ms=240)
             client.call("qa.wait_for", portrait=False, control_open=False, settled=True, timeout_ms=3000)
 
         # 7. Real WPE Canvas / quack-web IPC check (if present on unit01)
