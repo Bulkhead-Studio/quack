@@ -893,7 +893,8 @@ mod slint_gpu_parity {
     struct MesaSurfacelessContext {
         api: Arc<DynEgl>,
         dpy: *mut c_void,
-        surf: *mut c_void,
+        cfg: *mut c_void,
+        surf: Cell<*mut c_void>,
         ctx: *mut c_void,
     }
 
@@ -980,7 +981,13 @@ mod slint_gpu_parity {
 
                 REAL_GL_GET_ERROR = Some(api.gl_get_error);
 
-                Self { api, dpy, surf, ctx }
+                Self {
+                    api,
+                    dpy,
+                    cfg,
+                    surf: Cell::new(surf),
+                    ctx,
+                }
             }
         }
     }
@@ -994,7 +1001,7 @@ mod slint_gpu_parity {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 );
-                (self.api.egl_destroy_surface)(self.dpy, self.surf);
+                (self.api.egl_destroy_surface)(self.dpy, self.surf.get());
                 (self.api.egl_destroy_context)(self.dpy, self.ctx);
                 (self.api.egl_terminate)(self.dpy);
             }
@@ -1003,7 +1010,8 @@ mod slint_gpu_parity {
 
     unsafe impl OpenGLInterface for MesaSurfacelessContext {
         fn ensure_current(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let ok = unsafe { (self.api.egl_make_current)(self.dpy, self.surf, self.surf, self.ctx) };
+            let surf = self.surf.get();
+            let ok = unsafe { (self.api.egl_make_current)(self.dpy, surf, surf, self.ctx) };
             if ok != EGL_TRUE {
                 return Err("eglMakeCurrent failed".into());
             }
@@ -1016,9 +1024,31 @@ mod slint_gpu_parity {
 
         fn resize(
             &self,
-            _width: NonZeroU32,
-            _height: NonZeroU32,
+            width: NonZeroU32,
+            height: NonZeroU32,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unsafe {
+                let pbuf_attribs = [
+                    EGL_WIDTH,
+                    width.get() as c_int,
+                    EGL_HEIGHT,
+                    height.get() as c_int,
+                    EGL_NONE,
+                ];
+                let new_surf =
+                    (self.api.egl_create_pbuffer_surface)(self.dpy, self.cfg, pbuf_attribs.as_ptr());
+                if new_surf.is_null() {
+                    return Err("eglCreatePbufferSurface failed on resize".into());
+                }
+                let ok =
+                    (self.api.egl_make_current)(self.dpy, new_surf, new_surf, self.ctx);
+                if ok != EGL_TRUE {
+                    (self.api.egl_destroy_surface)(self.dpy, new_surf);
+                    return Err("eglMakeCurrent failed on resize".into());
+                }
+                let old_surf = self.surf.replace(new_surf);
+                (self.api.egl_destroy_surface)(self.dpy, old_surf);
+            }
             Ok(())
         }
 
@@ -1034,6 +1064,7 @@ mod slint_gpu_parity {
     struct MesaWindowAdapter {
         window: slint::Window,
         renderer: FemtoVGRenderer,
+        size: Cell<PhysicalSize>,
         redraw_requested: Cell<bool>,
     }
 
@@ -1043,7 +1074,16 @@ mod slint_gpu_parity {
         }
 
         fn size(&self) -> PhysicalSize {
-            PhysicalSize::new(WIDTH, HEIGHT)
+            self.size.get()
+        }
+
+        fn set_size(&self, size: slint::WindowSize) {
+            let phys = size.to_physical(1.0);
+            self.size.set(phys);
+            self.window
+                .dispatch_event(slint::platform::WindowEvent::Resized {
+                    size: phys.to_logical(1.0),
+                });
         }
 
         fn renderer(&self) -> &dyn Renderer {
@@ -1077,6 +1117,7 @@ mod slint_gpu_parity {
             let adapter = Rc::<MesaWindowAdapter>::new_cyclic(|weak| MesaWindowAdapter {
                 window: slint::Window::new(weak.clone()),
                 renderer,
+                size: Cell::new(PhysicalSize::new(WIDTH, HEIGHT)),
                 redraw_requested: Cell::new(true),
             });
             *self.adapter.borrow_mut() = Some(Rc::clone(&adapter));
@@ -1149,6 +1190,111 @@ mod slint_gpu_parity {
             snap.width(),
             snap.height(),
             non_black
+        );
+
+        // Live GPU asymmetric corner marker rotation physics verification across 270° -> 0° and 0° -> 270°
+        // (exercises real FemtoVGRenderer `transform-rotation`, `transform-scale`, and `cache-rendering-hint: true`).
+        use quack::ui::orientation::signed_rotation_delta_deg;
+        use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+
+        fn corner_marker_image(w: u32, h: u32, rx: u32, ry: u32, size: u32) -> Image {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            let px = buf.make_mut_slice();
+            px.fill(Rgba8Pixel::new(0, 0, 0, 255));
+            for y in ry..(ry + size).min(h) {
+                for x in rx..(rx + size).min(w) {
+                    px[(y * w + x) as usize] = Rgba8Pixel::new(255, 24, 24, 255);
+                }
+            }
+            Image::from_rgba8(buf)
+        }
+
+        fn red_marker_centroid(buf: &SharedPixelBuffer<Rgba8Pixel>) -> (f64, f64, usize) {
+            let w = buf.width() as usize;
+            let h = buf.height() as usize;
+            let slice = buf.as_slice();
+            let mut sx = 0.0_f64;
+            let mut sy = 0.0_f64;
+            let mut n = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let p = slice[y * w + x];
+                    if p.r >= 20 && p.r > p.g.saturating_add(14) && p.r > p.b.saturating_add(14) {
+                        sx += x as f64;
+                        sy += y as f64;
+                        n += 1;
+                    }
+                }
+            }
+            assert!(n > 500, "expected visible GPU red corner marker pixels, got {n}");
+            (sx / n as f64, sy / n as f64, n)
+        }
+
+        Screen::set_still(&screen, false);
+        Screen::set_night(&screen, false, "", false);
+        Screen::set_page(&screen, "home");
+        Screen::set_state(&screen, "home");
+        Screen::set_sounds_controls_visible(&screen, false);
+
+        // 1. 270° -> 0° (landscape -> portrait): delta = +90 -> orient-tilt = -9.9° (CCW).
+        // Marker at (80..200, 80..200) -> unrotated scaled centroid (166, 190); CCW moves LEFT + DOWN.
+        let delta_l2p = signed_rotation_delta_deg(270, 0);
+        assert_eq!(delta_l2p, 90);
+        Screen::set_sounds_fullbleed(
+            &screen,
+            "Marker",
+            "",
+            corner_marker_image(800, 1280, 80, 80, 120),
+            false,
+            "",
+        );
+        Screen::set_orient_delta_deg(&screen, delta_l2p);
+        screen.window().set_size(PhysicalSize::new(800, 1280));
+        let snap_l2p = screen
+            .window()
+            .take_snapshot()
+            .expect("GPU 270->0 rotated snapshot");
+        assert_eq!((snap_l2p.width(), snap_l2p.height()), (800, 1280));
+        let (cx_l2p, cy_l2p, _) = red_marker_centroid(&snap_l2p);
+        assert!(
+            cx_l2p < 130.0 && cy_l2p > 215.0,
+            "GPU 270°->0° corner marker must rotate CCW (left+down of 166,190), got ({cx_l2p:.1}, {cy_l2p:.1})"
+        );
+
+        // 2. 0° -> 270° (portrait -> landscape): delta = -90 -> orient-tilt = +9.9° (CW).
+        // Marker at (140..260, 80..200) -> unrotated scaled centroid (244, 166); CW moves RIGHT + UP.
+        let delta_p2l = signed_rotation_delta_deg(0, 270);
+        assert_eq!(delta_p2l, -90);
+        Screen::set_sounds_fullbleed(
+            &screen,
+            "Marker",
+            "",
+            corner_marker_image(1280, 800, 140, 80, 120),
+            false,
+            "",
+        );
+        Screen::set_orient_delta_deg(&screen, delta_p2l);
+        screen.window().set_size(PhysicalSize::new(1280, 800));
+        let snap_p2l = screen
+            .window()
+            .take_snapshot()
+            .expect("GPU 0->270 rotated snapshot");
+        assert_eq!((snap_p2l.width(), snap_p2l.height()), (1280, 800));
+        let (cx_p2l, cy_p2l, _) = red_marker_centroid(&snap_p2l);
+        assert!(
+            cx_p2l > 268.0 && cy_p2l < 135.0,
+            "GPU 0°->270° corner marker must rotate CW (right+up of 244,166), got ({cx_p2l:.1}, {cy_p2l:.1})"
+        );
+
+        let direct_err2 = unsafe { (api.gl_get_error)() };
+        let intercepted_err2 = SLINT_GL_ERR.swap(0, Ordering::SeqCst);
+        assert_eq!(direct_err2, 0, "post-rotation glGetError() non-zero: 0x{direct_err2:04x}");
+        assert_eq!(
+            intercepted_err2, 0,
+            "post-rotation femtovg glGetError() non-zero: 0x{intercepted_err2:04x}"
+        );
+        println!(
+            "GPU orientation asymmetric corner marker OK: 270->0=({cx_l2p:.1},{cy_l2p:.1}) CCW, 0->270=({cx_p2l:.1},{cy_p2l:.1}) CW"
         );
     }
 }

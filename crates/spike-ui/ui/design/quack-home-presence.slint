@@ -534,7 +534,7 @@ component MintDeviceTile inherits Rectangle {
             : root.is-lock ? (root.effective-on ? "Locked" : "Unlocked")
             : root.dimmable && root.effective-on ? root.shown-level + "%"
             : (root.effective-on ? "On" : "Off");
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 19px;
         font-weight: 500;
         color: !root.tile.available ? Theme.text-3
@@ -1141,7 +1141,7 @@ component MintDeviceSheet inherits Rectangle {
                 width: parent.width - 24px;
                 height: parent.height;
                 text: root.status-pill-text;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 16px;
                 font-weight: 500;
                 color: root.sheet-lit ? root.sheet-tint : Theme.text-2;
@@ -1226,7 +1226,7 @@ component MintDeviceSheet inherits Rectangle {
                         width: parent.width;
                         height: 68px;
                         text: root.active-hvac == "off" ? "Off" : root.temp-text;
-                        font-family: "Inter Tnum";
+                        font-family: "DM Sans Tnum";
                         font-size: 58px;
                         font-weight: 500;
                         color: root.sheet-lit ? Theme.text : Theme.text-3;
@@ -1323,7 +1323,7 @@ component MintDeviceSheet inherits Rectangle {
                     y: root.portrait ? 28px : 40px;
                     width: parent.width - 48px;
                     text: root.sheet-lit ? (root.shown-level + "%") : "Off";
-                    font-family: "Inter Tnum";
+                    font-family: "DM Sans Tnum";
                     font-size: 56px;
                     font-weight: 500;
                     color: root.sheet-lit ? Theme.text : Theme.text-3;
@@ -1417,7 +1417,7 @@ component MintDeviceSheet inherits Rectangle {
                     y: root.portrait ? 48px : 84px;
                     width: parent.width - 48px;
                     text: root.sheet-lit ? (root.shown-level + "%") : "Off";
-                    font-family: "Inter Tnum";
+                    font-family: "DM Sans Tnum";
                     font-size: 58px;
                     font-weight: 500;
                     color: root.sheet-lit ? Theme.text : Theme.text-3;
@@ -1476,7 +1476,7 @@ component MintDeviceSheet inherits Rectangle {
                     y: root.portrait ? 38px : 72px;
                     width: parent.width - 48px;
                     text: root.sheet.supports-position ? (root.shown-level + "%") : (root.sheet.on ? "Open" : "Closed");
-                    font-family: "Inter Tnum";
+                    font-family: "DM Sans Tnum";
                     font-size: 58px;
                     font-weight: 500;
                     color: root.sheet-lit ? Theme.text : Theme.text-3;
@@ -2145,7 +2145,7 @@ export component QuackMintHomeApp inherits Rectangle {
             width: 64px;
             height: 44px;
             text: (root.clamped-page + 1) + " / " + root.total-pages;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: 17px;
             font-weight: 500;
             color: Theme.text-2;

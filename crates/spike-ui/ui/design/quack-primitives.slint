@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Canonical Quack OS v3 taste primitives: role-typed Bento surfaces, full-bleed
+// focal-cropped photo cards with built-in smooth 68% bottom gradient scrims,
+// Zero-Pill recessed segmented tracks, and reusable push-down top bands.
+// Zero 999px capsule pills; every animation strictly gates to 0ms in Night/Sleep/still.
+
+import { Theme, Grid, Motion } from "tokens.slint";
+import { Feedback } from "components.slint";
+
+export struct QuackSegmentOption {
+    id: string,
+    label: string,
+}
+
+// Role-typed Bento surface card: cream / butter / sky / orange / lime / ice / panel /
+// panel-alt / raised / dark with v3 corner radii, borders, and tactile press micro-motion
+// strictly gated to 0ms in Night/Sleep/still.
+export component QuackBentoCard inherits Rectangle {
+    in property <string> role: "panel";
+    in property <length> radius: Grid.card-radius;
+    in property <bool> bordered: root.role == "panel"
+        || root.role == "panel-alt"
+        || root.role == "raised"
+        || root.role == "dark";
+    in property <color> outline-color: root.role == "dark" ? Theme.rule-bottom : Theme.tile-outline;
+    in property <bool> interactive: false;
+    in property <bool> still: false;
+    in property <string> accessible-name: "";
+    callback clicked();
+
+    out property <color> surface-bg: root.role == "cream" ? Theme.cream
+        : root.role == "butter" ? Theme.butter
+        : root.role == "sky" ? Theme.sky
+        : root.role == "orange" ? Theme.orange
+        : root.role == "lime" ? Theme.lime-cream
+        : root.role == "ice" ? Theme.ice-blue
+        : root.role == "raised" ? Theme.raised-bg
+        : root.role == "panel-alt" ? Theme.panel-alt
+        : root.role == "dark" ? Theme.mic-bg
+        : Theme.panel;
+
+    out property <color> surface-ink: root.role == "cream" ? Theme.cream-ink
+        : root.role == "butter" ? Theme.butter-ink
+        : root.role == "sky" ? Theme.sky-ink
+        : root.role == "orange" ? Theme.orange-ink
+        : root.role == "lime" ? Theme.lime-ink
+        : root.role == "ice" ? Theme.ice-ink
+        : root.role == "dark" ? Theme.cream
+        : Theme.ink-white;
+
+    out property <bool> pressed: root.interactive && card-touch.pressed;
+
+    border-radius: root.radius;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: root.outline-color;
+    background: root.surface-bg;
+    clip: true;
+    transform-scale: (root.interactive && card-touch.pressed) ? 0.975 : 1.0;
+
+    animate transform-scale {
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
+    }
+    animate background {
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.palette-morph-ms;
+        easing: ease;
+    }
+    animate border-color {
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.palette-morph-ms;
+        easing: ease;
+    }
+
+    card-touch := TouchArea {
+        enabled: root.interactive;
+        accessible-role: button;
+        accessible-enabled: root.interactive;
+        accessible-label: root.accessible-name;
+        accessible-action-default => {
+            if (root.interactive) {
+                Feedback.tap();
+                root.clicked();
+            }
+        }
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+
+    @children
+}
+
+// Full-bleed photo card with exact `focal-x` / `focal-y` source-clip cover crop and a built-in
+// smooth 68% bottom gradient scrim (preventing opaque per-line text highlight boxes by construction).
+export component QuackPhotoCard inherits Rectangle {
+    in property <image> source;
+    // Defaults to upper-center bias (y = 0.25) so animals/people keep headroom in both orientations.
+    in property <float> focal-x: 0.5;
+    in property <float> focal-y: 0.25;
+    in property <length> radius: Grid.card-radius;
+    in property <bool> show-scrim: true;
+    in property <bool> cinema-vignette: false;
+    in property <bool> interactive: false;
+    in property <bool> still: false;
+    in property <float> image-opacity: Theme.is-night ? 0.42 : 1.0;
+    in property <string> accessible-name: "";
+    callback clicked();
+
+    out property <bool> pressed: root.interactive && photo-touch.pressed;
+
+    private property <int> src-w: root.source.width;
+    private property <int> src-h: root.source.height;
+    private property <bool> has-image: root.src-w > 0 && root.src-h > 0;
+    private property <float> view-aspect: max(0.05, (root.width / 1px) / max(1.0, root.height / 1px));
+    private property <float> img-aspect: root.has-image
+        ? ((root.src-w * 1.0) / max(1.0, root.src-h * 1.0))
+        : root.view-aspect;
+    private property <bool> crop-horizontal: root.img-aspect > root.view-aspect;
+    private property <int> clip-w: !root.has-image ? 1
+        : root.crop-horizontal ? clamp(round(root.src-h * root.view-aspect), 1, root.src-w) : root.src-w;
+    private property <int> clip-h: !root.has-image ? 1
+        : root.crop-horizontal ? root.src-h : clamp(round(root.src-w / root.view-aspect), 1, root.src-h);
+    private property <int> clip-x: (!root.has-image || !root.crop-horizontal) ? 0
+        : clamp(
+            round(root.src-w * clamp(root.focal-x, 0.0, 1.0) - root.clip-w / 2.0),
+            0,
+            max(0, root.src-w - root.clip-w)
+        );
+    private property <int> clip-y: (!root.has-image || root.crop-horizontal) ? 0
+        : clamp(
+            round(root.src-h * clamp(root.focal-y, 0.0, 1.0) - root.clip-h / 2.0),
+            0,
+            max(0, root.src-h - root.clip-h)
+        );
+
+    border-radius: root.radius;
+    background: Theme.panel;
+    clip: true;
+    transform-scale: (root.interactive && photo-touch.pressed) ? 0.975 : 1.0;
+
+    animate transform-scale {
+        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
+    }
+
+    if root.has-image: Image {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        source: root.source;
+        source-clip-x: root.clip-x;
+        source-clip-y: root.clip-y;
+        source-clip-width: root.clip-w;
+        source-clip-height: root.clip-h;
+        image-fit: fill;
+        opacity: root.image-opacity;
+    }
+
+    // Built-in 68% smooth bottom gradient scrim (brand/tokens.json scrims.photo_bottom).
+    if root.show-scrim && !root.cinema-vignette: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(
+            180deg,
+            Theme.photo-scrim-clear 0%,
+            Theme.photo-scrim-clear 32%,
+            Theme.photo-scrim-18 42%,
+            Theme.photo-scrim-62 56%,
+            Theme.photo-scrim-84 74%,
+            Theme.photo-scrim-92 100%
+        );
+    }
+
+    // Optional light-center top/bottom cinema vignette (brand/tokens.json scrims.cinema_vignette).
+    if root.show-scrim && root.cinema-vignette: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(
+            180deg,
+            Theme.cinema-scrim-top 0%,
+            Theme.cinema-scrim-top-mid 18%,
+            Theme.photo-scrim-clear 36%,
+            Theme.photo-scrim-clear 60%,
+            Theme.photo-scrim-84 84%,
+            Theme.cinema-scrim-bottom 100%
+        );
+    }
+
+    photo-touch := TouchArea {
+        enabled: root.interactive;
+        accessible-role: button;
+        accessible-enabled: root.interactive;
+        accessible-label: root.accessible-name;
+        accessible-action-default => {
+            if (root.interactive) {
+                Feedback.tap();
+                root.clicked();
+            }
+        }
+        clicked => {
+            Feedback.tap();
+            root.clicked();
+        }
+    }
+
+    @children
+}
+
+// Zero-Pill recessed segmented track: #1a1816 recessed surface (theme-aware), 1px border,
+// 8px radius, 3px inset, 2px gap, 5px keys, selectable sky/butter/orange/cream fill + matching ink.
+export component QuackSegmentedTrack inherits Rectangle {
+    in property <[QuackSegmentOption]> options: [];
+    in-out property <string> selected-id: "";
+    // "sky" (YouTube, Climate Mode, Clock Face), "butter" (Sounds source/sort, Fan, Swing, Sleep),
+    // "orange" (Scenes, Lyrics/Cover, Focus), or "cream".
+    in property <string> tone: "butter";
+    in property <bool> equal-width: true;
+    in property <length> key-height: 44px;
+    in property <length> key-pad-x: 12px;
+    in property <length> font-size: 18px;
+    in property <bool> still: false;
+    callback selected(string);
+
+    private property <color> active-fill: root.tone == "sky" ? Theme.sky
+        : root.tone == "orange" ? Theme.orange
+        : root.tone == "cream" ? Theme.cream
+        : Theme.butter;
+    private property <color> active-ink: root.tone == "sky" ? Theme.sky-ink
+        : root.tone == "orange" ? Theme.orange-ink
+        : root.tone == "cream" ? Theme.cream-ink
+        : Theme.butter-ink;
+
+    height: root.key-height + 8px;
+    border-radius: Grid.track-radius;
+    border-width: 1px;
+    border-color: Theme.track-border;
+    background: Theme.track-bg;
+    clip: true;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+
+        for opt in root.options: Rectangle {
+            property <bool> is-active: opt.id == root.selected-id;
+            horizontal-stretch: root.equal-width ? 1 : 0;
+            min-width: root.equal-width ? 0px : (lbl.preferred-width + root.key-pad-x * 2);
+            height: root.key-height;
+            border-radius: Grid.key-radius;
+            background: self.is-active ? root.active-fill : transparent;
+            transform-scale: seg-touch.pressed ? 0.97 : 1.0;
+
+            animate background {
+                duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+                easing: ease;
+            }
+            animate transform-scale {
+                duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+                easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
+            }
+
+            lbl := Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: parent.height;
+                text: opt.label;
+                font-size: root.font-size;
+                font-weight: 700;
+                letter-spacing: -0.01 * root.font-size;
+                color: parent.is-active ? root.active-ink : Theme.idle-ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+
+                animate color {
+                    duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+                    easing: ease;
+                }
+            }
+
+            seg-touch := TouchArea {
+                accessible-role: button;
+                accessible-label: opt.label;
+                accessible-checkable: true;
+                accessible-checked: parent.is-active;
+                accessible-action-default => {
+                    Feedback.tap();
+                    root.selected-id = opt.id;
+                    root.selected(opt.id);
+                }
+                clicked => {
+                    Feedback.tap();
+                    root.selected-id = opt.id;
+                    root.selected(opt.id);
+                }
+            }
+        }
+    }
+}
+
+// Reusable Nest-Hub-style push-down top band exposing its animated `inset-height` and keeping
+// children mounted across its 130ms exit transition (`visible: self.y > self.stack-offset - self.height`,
+// which reduces to `visible: y > -height` when `stack-offset == 0px`).
+export component QuackTopPushBar inherits Rectangle {
+    in property <bool> shown: false;
+    in property <length> bar-height: 70px;
+    in property <length> stack-offset: 0px;
+    in property <bool> still: false;
+    in property <color> bar-bg: Theme.panel;
+    in property <color> bottom-rule-color: Theme.rule-top;
+
+    // Dimensionless reveal (0.0 = hidden, 1.0 = shown) prevents phantom slides if `bar-height`
+    // changes while the band is hidden, and reverses cleanly on mid-exit rescue.
+    private property <float> reveal: root.shown ? 1.0 : 0.0;
+    animate reveal {
+        duration: (root.still || Theme.is-night) ? 0ms
+            : root.shown ? Motion.top-bar-enter-ms : Motion.top-bar-exit-ms;
+        easing: root.shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in;
+    }
+
+    out property <length> slide-offset-y: -(1.0 - root.reveal) * root.bar-height;
+    // Continuous animated inset contributed to the unified root `top-push-inset`.
+    out property <length> inset-height: max(0px, root.bar-height + root.slide-offset-y);
+
+    x: 0px;
+    y: root.stack-offset + root.slide-offset-y;
+    height: root.bar-height;
+    visible: root.shown || self.y > root.stack-offset - self.height;
+    background: root.bar-bg;
+    clip: true;
+
+    @children
+
+    // Bottom 1px structural hairline.
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: root.bottom-rule-color;
+    }
+}

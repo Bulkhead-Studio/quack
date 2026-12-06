@@ -2,21 +2,29 @@
 /* SPDX-FileCopyrightText: 2026 Guy Dahan */
 
 :root {
-  --bg: #000000;
-  --surface: #101116;
-  --surface-hi: #191b22;
-  --hairline: #1f222b;
-  --fg: #efe9df;
-  --muted: #9e9a92;
-  --accent: #efe9df;
-  --on-accent: #0b0c0f;
+  --bg: #24211e;
+  --surface: #25211e;
+  --surface-hi: #2d2925;
+  --track: #1a1816;
+  --hairline: #454545;
+  --fg: #ffffff;
+  --muted: #a69f96;
+  --accent: #64d6ef;
+  --on-accent: #263337;
+  --cream: #fff9dc;
+  --cream-ink: #4c4940;
+  --butter: #ffda87;
+  --butter-ink: #484437;
+  --orange: #ff8100;
+  --orange-ink: #49301c;
   --coral: #e07a5f;
   --coral-deep: #2b1510;
   --sage: #6ec49c;
   --sage-deep: #13241c;
-  --radius: 14px;
+  --radius: 18px;
   --radius-lg: 16px;
-  --font-sans: 'Inter', 'Noto Sans', 'Noto Sans Hebrew', 'Noto Sans Cyrillic', system-ui, -apple-system, sans-serif;
+  --radius-control: 6px;
+  --font-sans: 'DM Sans', 'Heebo', 'Noto Sans Cyrillic', system-ui, -apple-system, sans-serif;
 }
 
 *, *::before, *::after {

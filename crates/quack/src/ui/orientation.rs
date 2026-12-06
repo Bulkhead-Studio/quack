@@ -171,6 +171,13 @@ pub fn normalize_rotation(deg: u16) -> u16 {
     }
 }
 
+/// Shortest signed clockwise render rotation delta in `[-180, +180)` degrees.
+/// Returns `+90` for `270° -> 0°` (ThinkSmart View landscape -> portrait), `-90` for `0° -> 270°`,
+/// `0` when unchanged, and `-180` for ambiguous half-turns.
+pub fn signed_rotation_delta_deg(from_deg: u16, to_deg: u16) -> i32 {
+    (i32::from(to_deg) - i32::from(from_deg) + 540).rem_euclid(360) - 180
+}
+
 /// Logical `(width, height)` for a physical panel rotated clockwise by `rotation_deg`.
 pub fn logical_size_for(panel_w: u32, panel_h: u32, rotation_deg: u16) -> (u32, u32) {
     if normalize_rotation(rotation_deg) % 180 == 90 {
@@ -563,5 +570,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "landscape\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_rotation_delta_matches_gravity_direction() {
+        assert_eq!(signed_rotation_delta_deg(270, 0), 90);
+        assert_eq!(signed_rotation_delta_deg(0, 270), -90);
+        assert_eq!(signed_rotation_delta_deg(0, 90), 90);
+        assert_eq!(signed_rotation_delta_deg(90, 0), -90);
+        assert_eq!(signed_rotation_delta_deg(90, 180), 90);
+        assert_eq!(signed_rotation_delta_deg(180, 90), -90);
+        assert_eq!(signed_rotation_delta_deg(0, 180), -180);
+        assert_eq!(signed_rotation_delta_deg(180, 0), -180);
+        assert_eq!(signed_rotation_delta_deg(270, 90), -180);
+        assert_eq!(signed_rotation_delta_deg(270, 270), 0);
     }
 }

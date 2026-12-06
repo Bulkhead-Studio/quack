@@ -783,76 +783,154 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
                     errs.append(f"{p.relative_to(root)}: board-specific path `{hw_path}` forbidden in quack-agent")
 
     tokens_path = root / "brand" / "tokens.json"
-    if not tokens_path.is_file():
-        return errs
-    tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
-    colors: dict[str, str] = tokens.get("colors", {})
-    presets: dict[str, dict[str, str]] = tokens.get("accent_presets", {})
-    radii: dict[str, Any] = tokens.get("radii", {})
+    if tokens_path.is_file():
+        tokens = json.loads(tokens_path.read_text(encoding="utf-8"))
+        version = tokens.get("version", 1)
+        if version < 2:
+            errs.append(f"brand/tokens.json: expected version >= 2 for Quack OS v3 tokens, got {version}")
+        colors: dict[str, str] = tokens.get("colors", {})
+        palettes: dict[str, dict[str, str]] = tokens.get("palettes", {})
+        radii: dict[str, Any] = tokens.get("radii", {})
+        typography: dict[str, Any] = tokens.get("typography", {})
+        motion: dict[str, Any] = tokens.get("motion", {})
 
-    # 3. Slint tokens.slint parity with brand/tokens.json.
-    slint_path = root / "crates" / "spike-ui" / "ui" / "design" / "tokens.slint"
-    if slint_path.is_file():
-        slint = slint_path.read_text(encoding="utf-8", errors="replace")
-        slint_color_map = {
-            "bg": "stage",
-            "surface": "surface",
-            "surface-2": "surface_elevated",
-            "surface-3": "surface_pressed",
-            "line": "hairline",
-            "text": "ivory",
-            "text-2": "muted",
-            "text-3": "dim",
-            "lamp": "lamp",
-            "cool": "cool",
-            "heat": "heat",
-            "ok": "ok",
-            "warn": "warn",
-            "night": "night",
-        }
-        for prop, tok_key in slint_color_map.items():
-            expected = colors.get(tok_key, "").lower()
-            if not expected:
-                continue
-            m = re.search(rf"property\s*<color>\s*{re.escape(prop)}\s*:\s*(#[0-9a-fA-F]{{6,8}})", slint)
-            if not m:
-                errs.append(f"tokens.slint: missing color property `{prop}`")
-            elif m.group(1).lower() != expected:
-                errs.append(f"tokens.slint: `{prop}` is {m.group(1)} != brand/tokens.json `{tok_key}` ({expected})")
-        for preset_name, pvals in presets.items():
-            for hex_val in pvals.values():
-                if hex_val.lower() not in slint.lower():
-                    errs.append(f"tokens.slint: missing preset `{preset_name}` color {hex_val} from brand/tokens.json")
-        for sprop, rkey in (("card-radius", "card"), ("tile-radius", "tile")):
-            expected_px = f"{radii.get(rkey)}px"
-            m = re.search(rf"property\s*<length>\s*{re.escape(sprop)}\s*:\s*(\d+px)", slint)
-            if not m or m.group(1) != expected_px:
-                errs.append(f"tokens.slint: `{sprop}` does not match brand/tokens.json radii.{rkey} ({expected_px})")
+        # 3a. Zero-Pill & Night/Sleep stillness gates in brand/tokens.json.
+        if "pill" in radii:
+            errs.append("brand/tokens.json: retired capsule pill radius (`radii.pill`) forbidden in Zero-Pill v2 tokens")
+        for rkey, rval in radii.items():
+            if isinstance(rval, (int, float)) and rval >= 999:
+                errs.append(f"brand/tokens.json: retired capsule pill radius `radii.{rkey}: {rval}` (>= 999) forbidden")
+        if motion.get("night_sleep_still") is False or motion.get("sleep_still") is False:
+            errs.append("brand/tokens.json: Night/Sleep stillness (`motion.night_sleep_still` / `sleep_still`) must be true")
+        if palettes:
+            for req_pal in ("citrus", "alabaster", "lagoon", "night"):
+                if req_pal not in palettes or not isinstance(palettes[req_pal], dict) or not palettes[req_pal]:
+                    errs.append(f"brand/tokens.json: missing required v3 palette `{req_pal}`")
 
-    # 4. WPE Canvas quack-base.css parity with brand/tokens.json.
-    css_path = root / "crates" / "quack-agent" / "assets" / "canvas" / "quack-base.css"
-    if css_path.is_file():
-        css = css_path.read_text(encoding="utf-8", errors="replace")
-        css_map = {
-            "--bg": colors.get("obsidian", ""),
-            "--surface": colors.get("surface", ""),
-            "--surface-hi": colors.get("surface_elevated", ""),
-            "--hairline": colors.get("hairline", ""),
-            "--fg": colors.get("ivory", ""),
-            "--muted": colors.get("muted", ""),
-            "--accent": colors.get("accent_default", ""),
-            "--coral": colors.get("coral", ""),
-            "--sage": colors.get("ok", ""),
-            "--radius": f"{radii.get('card')}px",
-            "--radius-lg": f"{radii.get('tile')}px",
-        }
-        for var, expected in css_map.items():
-            if not expected:
-                continue
-            m = re.search(rf"{re.escape(var)}\s*:\s*([^;\n]+);", css)
-            if not m or m.group(1).strip().lower() != expected.lower():
-                found = m.group(1).strip() if m else "<missing>"
-                errs.append(f"quack-base.css: `{var}` is {found} != brand/tokens.json ({expected})")
+        # 3b. Slint tokens.slint parity with brand/tokens.json v2.
+        slint_path = root / "crates" / "spike-ui" / "ui" / "design" / "tokens.slint"
+        if slint_path.is_file():
+            slint = slint_path.read_text(encoding="utf-8", errors="replace")
+            slint_color_map = {
+                "bg": "stage",
+                "surface": "surface",
+                "surface-2": "surface_elevated",
+                "surface-3": "surface_pressed",
+                "line": "hairline",
+                "text": "ivory",
+                "text-2": "muted",
+                "text-3": "dim",
+                "lamp": "lamp",
+                "cool": "cool",
+                "heat": "heat",
+                "danger": "danger",
+                "ok": "ok",
+                "warn": "warn",
+                "night": "night",
+            }
+            for prop, tok_key in slint_color_map.items():
+                expected = colors.get(tok_key, "").lower()
+                if not expected:
+                    continue
+                m = re.search(rf"property\s*<color>\s*{re.escape(prop)}\s*:\s*(#[0-9a-fA-F]{{6,8}})", slint)
+                if not m:
+                    errs.append(f"tokens.slint: missing color property `{prop}`")
+                elif m.group(1).lower() != expected:
+                    errs.append(f"tokens.slint: `{prop}` is {m.group(1)} != brand/tokens.json `{tok_key}` ({expected})")
+
+            # Every palette token in citrus / alabaster / lagoon / night must match its Slint property expression.
+            for pal_name, pvals in palettes.items():
+                if not isinstance(pvals, dict):
+                    continue
+                for pkey, hex_val in pvals.items():
+                    sprop = pkey.replace("_", "-")
+                    m = re.search(rf"property\s*<color>\s*{re.escape(sprop)}\s*:([^;]+);", slint, re.DOTALL)
+                    if not m:
+                        errs.append(f"tokens.slint: missing v3 palette property `{sprop}` (from palette `{pal_name}`)")
+                    elif hex_val.lower() not in m.group(1).lower():
+                        errs.append(
+                            f"tokens.slint: `{sprop}` missing `{pal_name}` color {hex_val} from brand/tokens.json"
+                        )
+
+            for rkey in ("bezel", "screen", "card", "tile", "plate", "track", "control", "key", "stamp", "thumb"):
+                if rkey not in radii:
+                    continue
+                sprop = f"{rkey}-radius"
+                expected_px = f"{radii[rkey]}px"
+                m = re.search(rf"property\s*<length>\s*{re.escape(sprop)}\s*:\s*(\d+px)", slint)
+                if not m or m.group(1) != expected_px:
+                    errs.append(f"tokens.slint: `{sprop}` does not match brand/tokens.json radii.{rkey} ({expected_px})")
+
+            for mkey in ("orient_ms", "top_bar_enter_ms", "top_bar_exit_ms", "press_ms", "palette_morph_ms"):
+                if mkey not in motion:
+                    continue
+                sprop = mkey.replace("_", "-")
+                expected_ms = f"{motion[mkey]}ms"
+                m = re.search(rf"property\s*<duration>\s*{re.escape(sprop)}\s*:\s*(\d+ms)", slint)
+                if not m or m.group(1) != expected_ms:
+                    errs.append(f"tokens.slint: `{sprop}` does not match brand/tokens.json motion.{mkey} ({expected_ms})")
+
+        # 4. WPE Canvas quack-base.css parity with brand/tokens.json v2 (Citrus default + semantic reality).
+        css_path = root / "crates" / "quack-agent" / "assets" / "canvas" / "quack-base.css"
+        if css_path.is_file():
+            css = css_path.read_text(encoding="utf-8", errors="replace")
+            citrus = palettes.get("citrus", {})
+            css_map = {
+                "--bg": citrus.get("screen_bg", colors.get("obsidian", "")),
+                "--surface": citrus.get("panel", colors.get("surface", "")),
+                "--surface-hi": citrus.get("raised_bg", colors.get("surface_elevated", "")),
+                "--track": citrus.get("track_bg", ""),
+                "--hairline": citrus.get("rule_top", colors.get("hairline", "")),
+                "--fg": citrus.get("ink_white", colors.get("ivory", "")),
+                "--muted": citrus.get("idle_ink", colors.get("muted", "")),
+                "--accent": citrus.get("panel_accent", colors.get("accent_default", "")),
+                "--on-accent": citrus.get("sky_ink", ""),
+                "--coral": colors.get("coral", ""),
+                "--sage": colors.get("ok", ""),
+                "--radius": f"{radii['card']}px" if "card" in radii else "",
+                "--radius-lg": f"{radii['tile']}px" if "tile" in radii else "",
+                "--radius-control": f"{radii['control']}px" if "control" in radii else "",
+            }
+            for var, expected in css_map.items():
+                if not expected:
+                    continue
+                m = re.search(rf"{re.escape(var)}\s*:\s*([^;\n]+);", css)
+                if not m or m.group(1).strip().lower() != expected.lower():
+                    found = m.group(1).strip() if m else "<missing>"
+                    errs.append(f"quack-base.css: `{var}` is {found} != brand/tokens.json ({expected})")
+            sans_font = typography.get("sans", "")
+            hebrew_font = typography.get("hebrew_fallback", "")
+            m_font = re.search(r"--font-sans\s*:\s*([^;\n]+);", css)
+            if sans_font and (not m_font or sans_font.lower() not in m_font.group(1).lower()):
+                errs.append(f"quack-base.css: `--font-sans` missing brand/tokens.json typography.sans ({sans_font})")
+            if hebrew_font and (not m_font or hebrew_font.lower() not in m_font.group(1).lower()):
+                errs.append(
+                    f"quack-base.css: `--font-sans` missing brand/tokens.json typography.hebrew_fallback ({hebrew_font})"
+                )
+
+    # 5. Zero-Pill & Night/Sleep 0ms motion enforcement on canonical v3 primitives.
+    primitives_path = root / "crates" / "spike-ui" / "ui" / "design" / "quack-primitives.slint"
+    if primitives_path.is_file():
+        prim = primitives_path.read_text(encoding="utf-8", errors="replace")
+        for idx, line in enumerate(prim.splitlines(), start=1):
+            code = line.split("//", 1)[0]
+            m_rad = re.search(r"border-radius\s*:\s*(\d+)px", code)
+            if m_rad and int(m_rad.group(1)) >= 999:
+                errs.append(
+                    f"crates/spike-ui/ui/design/quack-primitives.slint:{idx}: zero-pill violation "
+                    f"(capsule `border-radius: {m_rad.group(1)}px` forbidden)"
+                )
+        for m_anim in re.finditer(r"animate\s+([a-zA-Z0-9_-]+)\s*\{([^}]*)\}", prim, re.DOTALL):
+            prop_name = m_anim.group(1)
+            body = m_anim.group(2)
+            has_zero_ms = bool(re.search(r"\b0ms\b", body))
+            has_night_or_still = bool(re.search(r"\b(?:is-night|still)\b", body))
+            if not (has_zero_ms and has_night_or_still):
+                line_no = _line_of(prim, m_anim.start())
+                errs.append(
+                    f"crates/spike-ui/ui/design/quack-primitives.slint:{line_no}: `animate {prop_name}` "
+                    "must gate duration to 0ms in Night/Sleep/still"
+                )
 
     return errs
 
@@ -1077,15 +1155,21 @@ def run_self_test() -> int:
                     r / "brand/tokens.json",
                     json.dumps(
                         {
+                            "version": 2,
+                            "palettes": {
+                                "citrus": {"screen_bg": "#24211e"},
+                                "alabaster": {"screen_bg": "#ebe7dc"},
+                                "lagoon": {"screen_bg": "#151e29"},
+                                "night": {"screen_bg": "#000000"},
+                            },
                             "colors": {"stage": "#03050d", "surface": "#101116"},
-                            "accent_presets": {},
-                            "radii": {"card": 14, "tile": 16},
+                            "radii": {"card": 18, "tile": 16},
                         }
                     ),
                 ),
                 _write_file(
                     r / "crates/spike-ui/ui/design/tokens.slint",
-                    "property <color> bg: #ffffff;\n",
+                    "property <color> bg: #ffffff;\nproperty <color> screen-bg: #123456;\n",
                 ),
             ),
             "tokens.slint:",
@@ -1098,9 +1182,16 @@ def run_self_test() -> int:
                     r / "brand/tokens.json",
                     json.dumps(
                         {
-                            "colors": {"obsidian": "#000000", "surface": "#101116"},
-                            "accent_presets": {},
-                            "radii": {"card": 14, "tile": 16},
+                            "version": 2,
+                            "palettes": {
+                                "citrus": {"screen_bg": "#24211e", "panel": "#25211e"},
+                                "alabaster": {"screen_bg": "#ebe7dc"},
+                                "lagoon": {"screen_bg": "#151e29"},
+                                "night": {"screen_bg": "#000000"},
+                            },
+                            "colors": {"coral": "#e07a5f", "ok": "#6ec49c"},
+                            "radii": {"card": 18, "tile": 16, "control": 6},
+                            "typography": {"sans": "DM Sans", "hebrew_fallback": "Heebo"},
                         }
                     ),
                 ),
@@ -1110,6 +1201,65 @@ def run_self_test() -> int:
                 ),
             ),
             "quack-base.css:",
+        ),
+        (
+            "brand_tokens_v2_banned_pill_999",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: _write_file(
+                r / "brand/tokens.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "palettes": {
+                            "citrus": {"screen_bg": "#24211e"},
+                            "alabaster": {"screen_bg": "#ebe7dc"},
+                            "lagoon": {"screen_bg": "#151e29"},
+                            "night": {"screen_bg": "#000000"},
+                        },
+                        "radii": {"card": 18, "tile": 16, "pill": 999},
+                    }
+                ),
+            ),
+            "retired capsule pill radius",
+        ),
+        (
+            "brand_tokens_v2_night_motion_disabled",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: _write_file(
+                r / "brand/tokens.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "palettes": {
+                            "citrus": {"screen_bg": "#24211e"},
+                            "alabaster": {"screen_bg": "#ebe7dc"},
+                            "lagoon": {"screen_bg": "#151e29"},
+                            "night": {"screen_bg": "#000000"},
+                        },
+                        "radii": {"card": 18, "tile": 16},
+                        "motion": {"night_sleep_still": False},
+                    }
+                ),
+            ),
+            "Night/Sleep stillness",
+        ),
+        (
+            "primitives_banned_pill_999",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: _write_file(
+                r / "crates/spike-ui/ui/design/quack-primitives.slint",
+                "export component BadPill inherits Rectangle {\n    border-radius: 999px;\n}\n",
+            ),
+            "zero-pill violation",
+        ),
+        (
+            "primitives_unguarded_night_motion",
+            check_brand_token_parity_and_pure_mark,
+            lambda r: _write_file(
+                r / "crates/spike-ui/ui/design/quack-primitives.slint",
+                "export component BadMotion inherits Rectangle {\n    animate background { duration: 150ms; easing: ease; }\n}\n",
+            ),
+            "must gate duration to 0ms in Night/Sleep/still",
         ),
         (
             "quack_agent_no_board_hw_path",

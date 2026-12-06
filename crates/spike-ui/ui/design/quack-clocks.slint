@@ -140,7 +140,7 @@ export component QuackFlipTile inherits Rectangle {
             width: root.width;
             height: root.height;
             text: root.shown-digits;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
             font-weight: 300;
             letter-spacing: -3px;
@@ -177,7 +177,7 @@ export component QuackFlipTile inherits Rectangle {
                 width: root.width;
                 height: root.height;
                 text: root.to-digits;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -217,7 +217,7 @@ export component QuackFlipTile inherits Rectangle {
                 width: root.width;
                 height: root.height;
                 text: root.from-digits;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -259,7 +259,7 @@ export component QuackFlipTile inherits Rectangle {
                 width: root.width;
                 height: root.height;
                 text: root.from-digits;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -308,7 +308,7 @@ export component QuackFlipTile inherits Rectangle {
                 width: root.width;
                 height: root.height;
                 text: root.from-digits;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -358,7 +358,7 @@ export component QuackFlipTile inherits Rectangle {
                 width: root.width;
                 height: root.height;
                 text: root.to-digits;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -400,7 +400,7 @@ export component QuackFlipTile inherits Rectangle {
                 width: root.width;
                 height: root.height;
                 text: root.to-digits;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: root.big ? min(root.height * 0.86, root.width * 0.71) : root.compact-stage ? 126px : 152px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -684,7 +684,7 @@ export component QuackMinimalClock inherits Rectangle {
 
         Text {
             text: root.hours;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: root.digit-size;
             font-weight: 300;
             letter-spacing: -5px;
@@ -717,7 +717,7 @@ export component QuackMinimalClock inherits Rectangle {
 
         Text {
             text: root.minutes;
-            font-family: "Inter Tnum";
+            font-family: "DM Sans Tnum";
             font-size: root.digit-size;
             font-weight: 300;
             letter-spacing: -5px;
@@ -732,7 +732,7 @@ export component QuackMinimalClock inherits Rectangle {
         width: parent.width;
         height: root.stacked-size;
         text: root.hours;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: root.stacked-size;
         font-weight: 300;
         letter-spacing: -4px;
@@ -756,7 +756,7 @@ export component QuackMinimalClock inherits Rectangle {
         width: parent.width;
         height: root.stacked-size;
         text: root.minutes;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: root.stacked-size;
         font-weight: 300;
         letter-spacing: -4px;
@@ -1000,7 +1000,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 y: 88px;
                 width: parent.width;
                 text: root.disp-clock;
-                font-family: "Inter Tnum";
+                font-family: "DM Sans Tnum";
                 font-size: 136px;
                 font-weight: 300;
                 letter-spacing: -3px;
@@ -1037,7 +1037,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
                 x: 24px;
                 y: parent.height - 42px;
                 width: parent.width - 48px;
-                text: face-idx == 0 ? "Quiet Inter light numerals"
+                text: face-idx == 0 ? "Clean DM Sans tabular numerals"
                     : face-idx == 1 ? "Obsidian split-flap tiles"
                     : face-idx == 2 ? "Precision analog dial"
                     : "Dim and still for bedtime";

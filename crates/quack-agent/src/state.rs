@@ -47,11 +47,17 @@ impl ClockFace {
     }
 }
 
-/// Curated hardware UI accent presets.
+/// Curated Quack OS v3 color palettes (`citrus` default, `alabaster`, `lagoon`)
+/// plus legacy v1 accent presets preserved so existing persisted device state
+/// and backups deserialize cleanly without migration breakage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccentPreset {
     #[default]
+    Citrus,
+    Alabaster,
+    Lagoon,
+    // Legacy v1 presets retained for persisted JSON and backup compatibility.
     Ivory,
     Sage,
     Glacier,
@@ -62,6 +68,9 @@ pub enum AccentPreset {
 impl AccentPreset {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Citrus => "citrus",
+            Self::Alabaster => "alabaster",
+            Self::Lagoon => "lagoon",
             Self::Ivory => "ivory",
             Self::Sage => "sage",
             Self::Glacier => "glacier",
@@ -70,8 +79,23 @@ impl AccentPreset {
         }
     }
 
+    /// Resolve any v3 palette or legacy persisted preset into its canonical Quack OS v3
+    /// palette identifier (`"citrus"`, `"alabaster"`, or `"lagoon"`).
+    /// Dark-background legacy presets stay on dark v3 palettes so existing appliances
+    /// never unexpectedly flip to light-mode `alabaster` on upgrade.
+    pub fn palette_id(&self) -> &'static str {
+        match self {
+            Self::Alabaster => "alabaster",
+            Self::Lagoon | Self::Sage | Self::Glacier => "lagoon",
+            Self::Citrus | Self::Ivory | Self::Amber | Self::Terracotta => "citrus",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "citrus" => Some(Self::Citrus),
+            "alabaster" => Some(Self::Alabaster),
+            "lagoon" => Some(Self::Lagoon),
             "ivory" => Some(Self::Ivory),
             "sage" => Some(Self::Sage),
             "glacier" => Some(Self::Glacier),
@@ -4379,36 +4403,67 @@ mod tests {
 
     #[test]
     fn accent_preset_default_compat_patch_and_undo() {
-        assert_eq!(AccentPreset::default(), AccentPreset::Ivory);
+        assert_eq!(AccentPreset::default(), AccentPreset::Citrus);
+        assert_eq!(AccentPreset::parse("  CITRUS "), Some(AccentPreset::Citrus));
+        assert_eq!(AccentPreset::parse("alabaster"), Some(AccentPreset::Alabaster));
+        assert_eq!(AccentPreset::parse("Lagoon"), Some(AccentPreset::Lagoon));
+        assert_eq!(AccentPreset::parse("ivory"), Some(AccentPreset::Ivory));
         assert_eq!(AccentPreset::parse("  SAGE "), Some(AccentPreset::Sage));
         assert_eq!(AccentPreset::parse("glacier"), Some(AccentPreset::Glacier));
         assert_eq!(AccentPreset::parse("amber"), Some(AccentPreset::Amber));
         assert_eq!(AccentPreset::parse("terracotta"), Some(AccentPreset::Terracotta));
         assert_eq!(AccentPreset::parse("neon"), None);
+        assert_eq!(AccentPreset::Citrus.as_str(), "citrus");
+        assert_eq!(AccentPreset::Alabaster.as_str(), "alabaster");
+        assert_eq!(AccentPreset::Lagoon.as_str(), "lagoon");
         assert_eq!(AccentPreset::Terracotta.as_str(), "terracotta");
 
-        // Existing persisted JSON without an `accent` field defaults to Ivory.
+        // Canonical Quack OS v3 palette resolution preserves dark-on-dark for legacy presets.
+        assert_eq!(AccentPreset::Citrus.palette_id(), "citrus");
+        assert_eq!(AccentPreset::Alabaster.palette_id(), "alabaster");
+        assert_eq!(AccentPreset::Lagoon.palette_id(), "lagoon");
+        assert_eq!(AccentPreset::Ivory.palette_id(), "citrus");
+        assert_eq!(AccentPreset::Amber.palette_id(), "citrus");
+        assert_eq!(AccentPreset::Terracotta.palette_id(), "citrus");
+        assert_eq!(AccentPreset::Sage.palette_id(), "lagoon");
+        assert_eq!(AccentPreset::Glacier.palette_id(), "lagoon");
+
+        // Existing persisted JSON without an `accent` field defaults to Citrus.
         let mut raw = serde_json::to_value(DeviceSettings::default()).unwrap();
         raw.as_object_mut().unwrap().remove("accent");
         let compat: DeviceSettings = serde_json::from_value(raw).unwrap();
-        assert_eq!(compat.accent, AccentPreset::Ivory);
+        assert_eq!(compat.accent, AccentPreset::Citrus);
+
+        // Legacy persisted JSON values still deserialize cleanly without error.
+        for (raw_name, expected) in [
+            ("ivory", AccentPreset::Ivory),
+            ("sage", AccentPreset::Sage),
+            ("glacier", AccentPreset::Glacier),
+            ("amber", AccentPreset::Amber),
+            ("terracotta", AccentPreset::Terracotta),
+        ] {
+            let mut val = serde_json::to_value(DeviceSettings::default()).unwrap();
+            val["accent"] = serde_json::json!(raw_name);
+            let loaded: DeviceSettings = serde_json::from_value(val).unwrap();
+            assert_eq!(loaded.accent, expected);
+        }
 
         let dir = tempdir().unwrap();
         let store = SettingsStore::open(dir.path()).unwrap();
-        assert_eq!(store.get().accent, AccentPreset::Ivory);
+        assert_eq!(store.get().accent, AccentPreset::Citrus);
 
         let updated = store
             .patch(SettingsPatch {
-                accent: Some(AccentPreset::Sage),
+                accent: Some(AccentPreset::Alabaster),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(updated.accent, AccentPreset::Sage);
+        assert_eq!(updated.accent, AccentPreset::Alabaster);
 
         let reopened = SettingsStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.get().accent, AccentPreset::Sage);
+        assert_eq!(reopened.get().accent, AccentPreset::Alabaster);
         let undone = reopened.undo().unwrap();
-        assert_eq!(undone.accent, AccentPreset::Ivory);
+        assert_eq!(undone.accent, AccentPreset::Citrus);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 // Icons are SVG images (drawn at their exact size), never vector paths.
 // Every touch target is at least 64 x 64.
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 
 // An icon: an SVG from icons.slint drawn at exactly its size (the size is in its name), tinted.
@@ -438,7 +438,7 @@ export component TimerCard inherits Card {
         width: self.preferred-width;
         height: parent.height;
         text: root.left;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 40px;
         color: root.paused ? Theme.text-2 : Theme.text;
         vertical-alignment: center;
@@ -587,7 +587,7 @@ export component PageHeader inherits Rectangle {
         width: self.preferred-width;
         height: 64px;
         text: root.clock;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 28px;
         color: Theme.text-2;
         vertical-alignment: center;
@@ -715,7 +715,7 @@ export component CornerClock inherits Rectangle {
         width: self.preferred-width;
         height: 64px;
         text: root.clock;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 28px;
         color: Theme.text-2;
         vertical-alignment: center;
@@ -910,7 +910,7 @@ export component Stepper inherits Rectangle {
         width: root.value-width;
         height: parent.height;
         text: root.value;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: root.font-size;
         color: Theme.text;
         horizontal-alignment: center;
@@ -1005,7 +1005,7 @@ export component TimerLine inherits Rectangle {
         width: self.preferred-width;
         height: parent.height;
         text: root.left;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 40px;
         color: root.paused ? Theme.text-2 : Theme.text;
         vertical-alignment: center;
@@ -1055,7 +1055,7 @@ export component AlarmLine inherits Rectangle {
         x: 72px;
         height: parent.height;
         text: root.time;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 40px;
         color: root.on ? Theme.text : Theme.text-2;
         vertical-alignment: center;
@@ -1486,60 +1486,174 @@ export component Dialog inherits Rectangle {
     }
 }
 
-// Slide only the top band. Keeping it mounted lets a second key press reverse an exit.
+// Push-down Volume HUD (Zero-Pill anatomy, mounted 165ms enter / 130ms exit, and pointer-drag
+// rescue: pressing/holding cancels any in-flight exit and suspends the 2.4s auto-hide timer).
 export component VolumeHud inherits Rectangle {
     in property <int> level;
     in property <bool> muted;
     in property <bool> shown;
-    in property <bool> still;
-    private property <bool> is-muted: root.muted || root.level <= 0;
-    private property <int> stop: root.is-muted ? 0 : clamp(ceil(root.level / 10.0), 1, 10);
-    private property <float> target: root.is-muted ? 0 : clamp(root.level, 0, 100) / 10.0;
-    private property <float> fill: root.target;
-    animate fill { duration: root.still || !root.shown ? 0ms : 130ms; easing: ease-out; }
+    in property <bool> stacked: false;
+    in property <bool> still: false;
+    callback volume-changed(int);
+    callback mute-toggled();
+    callback drag-state-changed(bool);
 
-    height: 88px;
-    y: root.shown ? 0px : -self.height;
-    animate y { duration: root.still ? 0ms : root.shown ? 145ms : 115ms; easing: ease-out; }
-    visible: root.shown || self.y > -self.height;
-    background: Theme.surface;
-    Icon {
-        x: 28px;
-        y: (parent.height - self.height) / 2;
-        width: 28px;
-        height: 28px;
-        source: root.is-muted ? Icons.volume-off-28
-            : root.stop >= 7 ? Icons.volume-high-28
-            : root.stop >= 4 ? Icons.volume-medium-28 : Icons.volume-low-28;
+    out property <bool> dragging: false;
+    private property <int> drag-level: clamp(root.level, 0, 100);
+    private property <int> clamped-level: root.dragging ? clamp(root.drag-level, 0, 100) : clamp(root.level, 0, 100);
+    private property <bool> is-muted: (root.muted && !root.dragging) || root.clamped-level <= 0;
+    private property <int> stop: root.is-muted ? 0 : clamp(ceil(root.clamped-level / 10.0), 1, 10);
+    private property <float> target: root.is-muted ? 0.0 : root.clamped-level / 100.0;
+    private property <float> fill: root.target;
+    animate fill {
+        duration: (root.still || Theme.is-night || root.dragging || !root.effectively-shown) ? 0ms : 130ms;
+        easing: ease-out;
     }
-    Rectangle {
-        x: 76px;
+
+    private property <bool> effectively-shown: root.shown || root.dragging;
+    private property <float> reveal: root.effectively-shown ? 1.0 : 0.0;
+    animate reveal {
+        duration: (root.still || Theme.is-night) ? 0ms
+            : root.effectively-shown ? Motion.top-bar-enter-ms : Motion.top-bar-exit-ms;
+        easing: root.effectively-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in;
+    }
+
+    height: root.stacked ? 64px : 70px;
+    y: -(1.0 - root.reveal) * self.height;
+    visible: root.effectively-shown || self.y > -self.height;
+    out property <length> inset-height: max(0px, self.height + self.y);
+    background: Theme.panel;
+    clip: true;
+
+    // Eat stray taps on the HUD bar so they never leak through to the stage beneath.
+    TouchArea { }
+
+    // Left mute/unmute squared key (0% <-> last_nonzero_volume).
+    mute-key := Rectangle {
+        x: 24px;
         y: (parent.height - self.height) / 2;
-        width: readout.x - self.x - 20px;
-        height: 6px;
-        border-radius: 3px;
-        background: Theme.surface-3;
-        Rectangle {
-            x: 0px;
-            width: parent.width * root.fill / 10;
-            height: parent.height;
-            border-radius: parent.border-radius;
-            background: Theme.text;
+        width: root.stacked ? 44px : 48px;
+        height: root.stacked ? 44px : 48px;
+        border-radius: Grid.control-radius;
+        border-width: 1px;
+        border-color: root.is-muted ? Theme.orange : Theme.rule-top;
+        background: mute-touch.pressed
+            ? (root.is-muted ? Theme.orange.darker(0.12) : Theme.panel-alt)
+            : (root.is-muted ? Theme.orange : Theme.raised-bg);
+        transform-scale: mute-touch.pressed ? 0.96 : 1.0;
+        animate transform-scale {
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+            easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
+        }
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 26px;
+            height: 26px;
+            source: root.is-muted ? Icons.volume-off-28
+                : root.stop >= 7 ? Icons.volume-high-28
+                : root.stop >= 4 ? Icons.volume-medium-28 : Icons.volume-low-28;
+            color: root.is-muted ? Theme.orange-ink : Theme.ink-white;
+        }
+        mute-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: root.is-muted ? "Unmute" : "Mute";
+            accessible-checkable: true;
+            accessible-checked: root.is-muted;
+            clicked => {
+                Feedback.tap();
+                root.mute-toggled();
+            }
         }
     }
-    readout := Text {
-        width: root.is-muted ? 84px : 70px;
-        x: parent.width - 28px - self.width;
-        // A short directional nudge settles with the fill while the new value is readable immediately.
-        y: clamp(root.target - root.fill, -1, 1) * 4px;
+
+    // Center Zero-Pill linear volume track with pointer-drag capture & mid-exit rescue.
+    track-area := Rectangle {
+        x: mute-key.x + mute-key.width + 16px;
+        y: 0px;
+        width: max(48px, readout.x - self.x - 16px);
         height: parent.height;
-        text: root.is-muted ? "Muted" : root.stop;
-        font-family: "Inter Tnum";
-        font-size: root.is-muted ? 22px : 39px;
-        font-weight: 600;
-        color: Theme.text;
+
+        rail := Rectangle {
+            x: 0px;
+            y: (parent.height - self.height) / 2;
+            width: parent.width;
+            height: 6px;
+            border-radius: 0px;
+            background: Theme.rule-bottom;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width * root.fill;
+                height: parent.height;
+                border-radius: 0px;
+                background: Theme.panel-accent;
+            }
+        }
+
+        // Squared industrial thumb (11x16 design units -> 12x20 native, 3px corner radius).
+        Rectangle {
+            width: 12px;
+            height: 20px;
+            x: clamp(parent.width * root.fill - self.width / 2, 0px, max(0px, parent.width - self.width));
+            y: (parent.height - self.height) / 2;
+            border-radius: Grid.thumb-radius;
+            border-width: 1px;
+            border-color: Theme.panel;
+            background: root.is-muted ? Theme.idle-ink : Theme.ink-white;
+        }
+
+        slider-touch := TouchArea {
+            accessible-role: slider;
+            accessible-label: "Volume";
+            accessible-value: root.is-muted ? "Muted" : root.clamped-level + "%";
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 100;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.dragging = true;
+                    root.drag-state-changed(true);
+                    let pct = round(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0) * 100);
+                    root.drag-level = pct;
+                    root.volume-changed(pct);
+                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                    root.dragging = false;
+                    root.drag-state-changed(false);
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    let pct = round(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0) * 100);
+                    root.drag-level = pct;
+                    root.volume-changed(pct);
+                }
+            }
+        }
+    }
+
+    // Right fixed-width tabular readout ("55%" or "Muted" at 0%).
+    readout := Text {
+        width: 96px;
+        x: parent.width - 24px - self.width;
+        y: 0px;
+        height: parent.height;
+        text: root.is-muted ? "Muted" : root.clamped-level + "%";
+        font-family: "DM Sans Tnum";
+        font-size: 24px;
+        font-weight: 700;
+        color: Theme.ink-white;
         horizontal-alignment: right;
         vertical-alignment: center;
+    }
+
+    // Structural 1px bottom border.
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.rule-top;
     }
 }
 
@@ -1670,7 +1784,7 @@ export component LevelBar inherits Rectangle {
         width: 120px;
         height: parent.height;
         text: root.value;
-        font-family: "Inter Tnum";
+        font-family: "DM Sans Tnum";
         font-size: 24px;
         color: root.dim ? Theme.text-3
             : (root.fill-w >= parent.width - 104px ? Theme.on-accent : Theme.text);

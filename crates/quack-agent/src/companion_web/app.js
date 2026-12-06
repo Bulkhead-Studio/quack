@@ -63,6 +63,9 @@
   };
 
   const ACCENT_PRESETS = {
+    citrus: { accent: "#64d6ef", onAccent: "#263337", dim: "rgba(100, 214, 239, 0.14)" },
+    alabaster: { accent: "#ffd859", onAccent: "#2b2410", dim: "rgba(255, 216, 89, 0.16)" },
+    lagoon: { accent: "#ff9a76", onAccent: "#29100b", dim: "rgba(255, 154, 118, 0.16)" },
     ivory: { accent: "#efe9df", onAccent: "#0b0c0f", dim: "rgba(239, 233, 223, 0.12)" },
     sage: { accent: "#7cc4a0", onAccent: "#0b0c0f", dim: "rgba(124, 196, 160, 0.14)" },
     glacier: { accent: "#84b8e8", onAccent: "#0b0c0f", dim: "rgba(132, 184, 232, 0.14)" },
@@ -73,8 +76,8 @@
   const $ = (id) => document.getElementById(id);
 
   function applyAccentPreset(rawPreset) {
-    const key = String(rawPreset || "ivory").trim().toLowerCase();
-    const presetKey = Object.prototype.hasOwnProperty.call(ACCENT_PRESETS, key) ? key : "ivory";
+    const key = String(rawPreset || "citrus").trim().toLowerCase();
+    const presetKey = Object.prototype.hasOwnProperty.call(ACCENT_PRESETS, key) ? key : "citrus";
     const tokens = ACCENT_PRESETS[presetKey];
     const rootStyle = document.documentElement.style;
     rootStyle.setProperty("--accent", tokens.accent);
@@ -496,7 +499,7 @@
     document.querySelectorAll("[data-clock]").forEach((b) => {
       b.classList.toggle("active", b.dataset.clock === clockFace);
     });
-    applyAccentPreset(settings.accent || "ivory");
+    applyAccentPreset(settings.accent || "citrus");
 
     renderTimers((data.timers && data.timers.timers) || []);
     renderPhotosTab(data.screensaver || {});

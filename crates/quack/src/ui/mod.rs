@@ -620,6 +620,15 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// Reveal or dismiss the volume HUD.
     fn set_volume_shown(&self, shown: bool);
     fn set_volume_hud(&self, percent: u8, muted: bool);
+    fn on_volume_hud_changed(&self, f: impl Fn(i32) + 'static);
+    fn on_volume_hud_mute_toggled(&self, f: impl Fn() + 'static);
+    fn on_volume_hud_drag_changed(&self, f: impl Fn(bool) + 'static);
+    fn set_orient_delta_deg(&self, delta_deg: i32);
+    fn get_orient_tilt_deg(&self) -> f32;
+    fn get_orient_active_angle_deg(&self) -> f32;
+    fn get_qa_top_push_inset(&self) -> f32;
+    fn get_qa_volume_hud_inset(&self) -> f32;
+    fn get_qa_volume_hud_dragging(&self) -> bool;
     fn get_character_cx(&self) -> f32;
     fn get_character_top(&self) -> f32;
     fn get_character_height(&self) -> f32;
@@ -739,6 +748,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
     fn set_accent_preset(&self, preset: &str);
+    fn set_palette(&self, palette: &str);
     fn set_apps_layout(&self, layout: &str);
     fn get_apps_layout(&self) -> String;
     fn on_apps_layout_changed(&self, f: impl Fn(String) + 'static);
@@ -2144,6 +2154,33 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_volume_hud_percent(self, i32::from(percent));
                 $m::CompanionWindow::set_volume_hud_muted(self, muted);
             }
+            fn on_volume_hud_changed(&self, f: impl Fn(i32) + 'static) {
+                $m::CompanionWindow::on_volume_hud_changed(self, f)
+            }
+            fn on_volume_hud_mute_toggled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_volume_hud_mute_toggled(self, f)
+            }
+            fn on_volume_hud_drag_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_volume_hud_drag_changed(self, f)
+            }
+            fn set_orient_delta_deg(&self, delta_deg: i32) {
+                $m::CompanionWindow::set_orient_delta_deg(self, delta_deg);
+            }
+            fn get_orient_tilt_deg(&self) -> f32 {
+                $m::CompanionWindow::get_orient_tilt_deg(self)
+            }
+            fn get_orient_active_angle_deg(&self) -> f32 {
+                $m::CompanionWindow::get_orient_active_angle_deg(self)
+            }
+            fn get_qa_top_push_inset(&self) -> f32 {
+                $m::CompanionWindow::get_qa_top_push_inset(self)
+            }
+            fn get_qa_volume_hud_inset(&self) -> f32 {
+                $m::CompanionWindow::get_qa_volume_hud_inset(self)
+            }
+            fn get_qa_volume_hud_dragging(&self) -> bool {
+                $m::CompanionWindow::get_qa_volume_hud_dragging(self)
+            }
             fn get_character_cx(&self) -> f32 {
                 $m::CompanionWindow::get_character_cx(self)
             }
@@ -2545,6 +2582,9 @@ macro_rules! impl_screen {
             }
             fn set_accent_preset(&self, preset: &str) {
                 $m::CompanionWindow::set_accent_preset(self, preset.into())
+            }
+            fn set_palette(&self, palette: &str) {
+                $m::CompanionWindow::set_palette(self, palette.into())
             }
             fn set_apps_layout(&self, layout: &str) {
                 $m::CompanionWindow::set_apps_layout(self, layout.into())

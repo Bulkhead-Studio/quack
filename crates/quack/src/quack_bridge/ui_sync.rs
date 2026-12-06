@@ -40,6 +40,7 @@ impl QuackApplianceController {
         screen.set_ha_configured(ha_configured);
         screen.set_clock_face(ui_clock_face);
         screen.set_accent_preset(settings.accent.as_str());
+        screen.set_palette(settings.accent.palette_id());
         screen.set_apps_layout(ui_launcher);
         if !live_driver {
             screen.set_night(focus.is_sleep(), "", false);

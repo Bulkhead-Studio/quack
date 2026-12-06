@@ -275,6 +275,32 @@ impl<S: Screen> Ui<S> {
             let _ = tx.send(CoreEvent::Volume(r));
         });
         let tx = self.core.clone();
+        let ui = Rc::downgrade(self);
+        self.screen.on_volume_hud_changed(move |v| {
+            let pct = v.clamp(0, 100) as u8;
+            let _ = tx.send(CoreEvent::Volume(crate::volume::VolumeRequest::Set(pct)));
+            if let Some(ui) = ui.upgrade() {
+                ui.volume_hud_level.set(pct);
+                ui.volume_hud_muted.set(pct == 0);
+                if pct > 0 {
+                    ui.last_nonzero_volume.set(pct);
+                }
+                ui.show_volume();
+            }
+        });
+        let ui = Rc::downgrade(self);
+        self.screen.on_volume_hud_mute_toggled(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.toggle_volume_hud_mute();
+            }
+        });
+        let ui = Rc::downgrade(self);
+        self.screen.on_volume_hud_drag_changed(move |dragging| {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_volume_hud_dragging(dragging);
+            }
+        });
+        let tx = self.core.clone();
         self.screen.on_control_alarm_volume(move |v| {
             let _ = tx.send(CoreEvent::Ui(UiEvent::ControlAlarmVolume(v.clamp(30, 100) as u8)));
         });

@@ -2449,6 +2449,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "active_app": s.active_app,
                         "clock_face": s.clock_face.as_str(),
                         "accent": s.accent.as_str(),
+                        "palette": s.accent.palette_id(),
                         "launcher": s.launcher.as_str(),
                         "volume": s.volume,
                         "brightness": s.brightness,
@@ -2747,10 +2748,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             ),
                             None => None,
                         },
-                        accent: match args.get("accent").and_then(Value::as_str) {
+                        accent: match args
+                            .get("palette")
+                            .or_else(|| args.get("accent"))
+                            .and_then(Value::as_str)
+                        {
                             Some(s) => Some(
                                 AccentPreset::parse(s)
-                                    .ok_or_else(|| tool_err(format!("invalid accent '{s}'")))?,
+                                    .ok_or_else(|| tool_err(format!("invalid accent/palette '{s}'")))?,
                             ),
                             None => None,
                         },
@@ -2958,7 +2963,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "focus_mode": { "type": "string", "enum": ["off", "do_not_disturb", "sleep"] },
                     "speech_pace": { "type": "number", "description": "Speech rate 0.5..2.0." },
                     "clock_face": { "type": "string", "enum": ["flip", "mint_light", "analog", "night"] },
-                    "accent": { "type": "string", "enum": ["ivory", "sage", "glacier", "amber", "terracotta"], "description": "Curated hardware UI accent preset." },
+                    "accent": { "type": "string", "enum": ["citrus", "alabaster", "lagoon", "ivory", "sage", "glacier", "amber", "terracotta"], "description": "Quack OS v3 color palette (citrus, alabaster, lagoon) or legacy accent preset." },
+                    "palette": { "type": "string", "enum": ["citrus", "alabaster", "lagoon"], "description": "Quack OS v3 color palette alias for accent." },
                     "launcher": { "type": "string", "enum": ["carousel", "watch", "grid"] },
                     "muted": { "type": "boolean", "description": "Software mute state." },
                     "clock_scale": { "type": "number", "description": "Clock scale factor 0.75..1.5." },
@@ -3129,6 +3135,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 Ok(json!({
                     "display": { "width": 1280, "height": 800 },
                     "clock_faces": ["flip", "mint_light", "analog", "night"],
+                    "palettes": ["citrus", "alabaster", "lagoon"],
                     "launchers": ["carousel", "watch", "grid"],
                     "backgrounds": {
                         "default": "#000000"
@@ -11226,7 +11233,24 @@ mod tests {
             .invoke(CallerPrincipal::TouchUi, "settings.get", json!({}))
             .await;
         assert!(initial.ok, "{:?}", initial.output);
-        assert_eq!(initial.output["settings"]["accent"], "ivory");
+        assert_eq!(initial.output["settings"]["accent"], "citrus");
+
+        let patched_palette = rt
+            .invoke(
+                CallerPrincipal::TouchUi,
+                "settings.patch",
+                json!({ "palette": "alabaster" }),
+            )
+            .await;
+        assert!(patched_palette.ok, "{:?}", patched_palette.output);
+        assert_eq!(patched_palette.output["settings"]["accent"], "alabaster");
+
+        let status_pal = rt
+            .invoke(CallerPrincipal::TouchUi, "device.status", json!({}))
+            .await;
+        assert!(status_pal.ok, "{:?}", status_pal.output);
+        assert_eq!(status_pal.output["accent"], "alabaster");
+        assert_eq!(status_pal.output["palette"], "alabaster");
 
         let patched = rt
             .invoke(
@@ -11243,6 +11267,7 @@ mod tests {
             .await;
         assert!(status.ok, "{:?}", status.output);
         assert_eq!(status.output["accent"], "glacier");
+        assert_eq!(status.output["palette"], "lagoon");
 
         let bad = rt
             .invoke(
@@ -11253,11 +11278,17 @@ mod tests {
             .await;
         assert!(!bad.ok);
 
+        let undone_once = rt
+            .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
+            .await;
+        assert!(undone_once.ok, "{:?}", undone_once.output);
+        assert_eq!(undone_once.output["settings"]["accent"], "alabaster");
+
         let undone = rt
             .invoke(CallerPrincipal::TouchUi, "settings.undo", json!({}))
             .await;
         assert!(undone.ok, "{:?}", undone.output);
-        assert_eq!(undone.output["settings"]["accent"], "ivory");
+        assert_eq!(undone.output["settings"]["accent"], "citrus");
     }
 
     #[tokio::test]
