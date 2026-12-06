@@ -16,17 +16,48 @@ from PIL import Image
 def gradient_spikes(path: Path) -> list[int]:
     with Image.open(path) as image:
         gray = np.asarray(image.convert("L"), dtype=np.int16)
-    # A doubled scanline is darker than BOTH neighbors across most of the photo.
+    # A doubled scanline is darker than BOTH neighbors across a full photo row or a 300px tile.
+    h, w = gray.shape
+    win = min(300, max(120, int(w * 0.35)))
     drop = np.minimum(gray[:-2], gray[2:]) - gray[1:-1]
+    drop_hit = drop > 5
+    full_cand = drop_hit.mean(axis=1) > 0.25
+    if w >= win:
+        drop_cs = np.concatenate(
+            [np.zeros((drop_hit.shape[0], 1), dtype=np.int32), np.cumsum(drop_hit, axis=1)],
+            axis=1,
+        )
+        win_cand = ((drop_cs[:, win:] - drop_cs[:, :-win]).max(axis=1) / win) > 0.72
+        candidates = np.flatnonzero(full_cand | win_cand) + 1
+    else:
+        candidates = np.flatnonzero(full_cand) + 1
     spikes = []
-    for y in np.flatnonzero((drop > 5).mean(axis=1) > 0.55) + 1:
-        above = gray[max(0, y - 16):y]
-        below = gray[y + 1:y + 17]
-        # Solid borders and horizontal dividers have flat paint on at least one side.
-        varying = (np.ptp(above, axis=0) > 0) & (np.ptp(below, axis=0) > 0)
-        neighbors_match = abs(above[-1] - below[0]) < np.maximum(3, drop[y - 1])
-        if (varying & neighbors_match & (drop[y - 1] > 5)).mean() > 0.48:
+    for y in candidates:
+        neighbors_match = np.abs(gray[y - 1] - gray[y + 1]) <= np.maximum(3, drop[y - 1] // 2)
+        base = neighbors_match & drop_hit[y - 1]
+        above = gray[max(0, y - 4):y]
+        below = gray[y + 1:min(h, y + 5)]
+        vert_varying = (np.ptp(above, axis=0) > 0) & (np.ptp(below, axis=0) > 0)
+        if (base & vert_varying).mean() > 0.48:
             spikes.append(int(y))
+            continue
+        if w >= win:
+            cs = np.concatenate(([0], np.cumsum(base)))
+            win_means = (cs[win:] - cs[:-win]) / win
+            best_x = int(np.argmax(win_means))
+            if win_means[best_x] > 0.72:
+                sl = slice(best_x, best_x + win)
+                m = base[sl]
+                # Opaque solid UI line (e.g. split-flap hinge) flattens dropped pixels on row y to <=2 levels over textured neighbors.
+                opaque_rule = len(np.unique(gray[y, sl][m])) <= 2 and len(np.unique(gray[y - 1, sl][m])) >= 5
+                horiz_photo = (
+                    (np.abs(np.diff(gray[y - 1, sl])) > 0).mean() > 0.08
+                    and (np.abs(np.diff(gray[y + 1, sl])) > 0).mean() > 0.08
+                    and len(np.unique(gray[y, sl][m])) >= 3
+                )
+                vert_grad = vert_varying[sl].mean() > 0.35
+                if not opaque_rule and (horiz_photo or vert_grad):
+                    spikes.append(int(y))
     return spikes
 
 

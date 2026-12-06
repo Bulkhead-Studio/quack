@@ -913,7 +913,7 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
     for path in sorted(ui_dir.rglob("*.slint")):
         src = _strip_rust_comments(path.read_text(encoding="utf-8"))
         src = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: _blank_preserving_newlines(m[0]), src)
-        radius = r"\bborder-(?:(?:top|bottom)-(?:left|right)-)?radius\s*:\s*\(?\s*(\d+(?:\.\d+)?)px\b"
+        radius = r"\bborder-(?:(?:top|bottom)-(?:left|right)-)?radius\s*:\s*(?:\(\s*)*(\d+(?:\.\d+)?)px\b"
         for match in re.finditer(radius, src):
             if float(match[1]) >= 999.0:
                 errs.append(
@@ -1281,6 +1281,7 @@ def run_self_test() -> int:
         ("decimal", "border-radius: 999.0px"),
         ("parenthesized", "border-radius: (999px)"),
         ("corner", "border-top-left-radius: 999px"),
+        ("nested_parens_corner", "border-top-left-radius: ((1000.0px));"),
     ]:
         cases.append((
             f"zero_pill_{name}", check_brand_token_parity_and_pure_mark,

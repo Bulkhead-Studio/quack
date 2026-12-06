@@ -2068,9 +2068,16 @@ fn assert_music_transport(frame: &SharedPixelBuffer<Rgba8Pixel>) {
         assert!(px.r < 120 && px.g < 120);
     }
     assert_rgb(frame, left+139, h-65, [255,218,135]);
-    for y in h-16..h {
+    for y in h-18..h {
         for x in 0..frame.width() as usize {
             assert_rgb(frame, x, y, [36, 33, 30]);
+        }
+    }
+    for y in h-20..h-18 {
+        for x in 0..frame.width() as usize {
+            if x < left + 96 || x > left + 180 {
+                assert_rgb(frame, x, y, [36, 33, 30]);
+            }
         }
     }
 }

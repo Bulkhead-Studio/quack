@@ -54,6 +54,7 @@ impl SlideKey {
 
 pub struct DecodedSlide {
     pub key: SlideKey,
+    pub manual: bool,
     pub presentation: SlidePresentation,
     pub primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub secondary: Option<SharedPixelBuffer<Rgba8Pixel>>,
@@ -292,7 +293,7 @@ impl ScreensaverUiState {
             match msg {
                 ScreensaverWorkerMsg::SlideReady(decoded) => {
                     self.decode_in_flight = false;
-                    if self.active && screen.screensaver_night() && !self.manual_scrub_flag.load(Ordering::Acquire) {
+                    if self.active && screen.screensaver_night() && !decoded.manual {
                         continue;
                     }
                     let still_suppressed = settings.focus_mode == FocusMode::Sleep
@@ -332,7 +333,7 @@ impl ScreensaverUiState {
                     screen.set_screensaver_slot(target_slot, &slot_view);
                     self.active_slot = target_slot;
                     self.slide_gen = self.slide_gen.wrapping_add(1);
-                    if self.manual_scrub_flag.swap(false, Ordering::AcqRel) {
+                    if decoded.manual {
                         screen.set_screensaver_transition_ms(320);
                     }
                     screen.set_screensaver_active_slot(self.active_slot);
@@ -629,17 +630,25 @@ impl ScreensaverUiState {
             }
             if let Some(pres) = current_slide {
                 let key = SlideKey::from_presentation(&pres);
-                let frozen = self.active && screen.screensaver_night() && !self.manual_scrub_flag.load(Ordering::Acquire);
+                let manual_pending = self.manual_scrub_flag.load(Ordering::Acquire);
+                let frozen = self.active && screen.screensaver_night() && !manual_pending;
                 if !frozen && Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
+                    let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel);
                     self.decode_in_flight = true;
                     self.last_requested_slide_key = Some(key);
                     let svc = Arc::clone(&controller.runtime().ctx.screensaver);
                     let tx = self.tx.clone();
                     let dirty = controller.ui_dirty_flag();
                     controller.tokio_handle().spawn(async move {
-                        let msg =
-                            hydrate_and_decode_slide(svc, pres, portrait, effective_style, false)
-                                .await;
+                        let msg = hydrate_and_decode_slide(
+                            svc,
+                            pres,
+                            portrait,
+                            effective_style,
+                            false,
+                            manual,
+                        )
+                        .await;
                         let _ = tx.send(msg);
                         dirty.store(true, Ordering::Release);
                     });
@@ -688,7 +697,7 @@ impl ScreensaverUiState {
             .await;
             let msg = match start_res {
                 Ok(Ok(Some(pres))) => {
-                    hydrate_and_decode_slide(svc, pres, portrait, style, true).await
+                    hydrate_and_decode_slide(svc, pres, portrait, style, true, false).await
                 }
                 Ok(Ok(None)) => ScreensaverWorkerMsg::SlideEmpty { activate: true },
                 Ok(Err(err)) => {
@@ -727,7 +736,7 @@ impl ScreensaverUiState {
             .await;
             let msg = match next_res {
                 Ok(Some(pres)) => {
-                    hydrate_and_decode_slide(svc, pres, portrait, default_style, false).await
+                    hydrate_and_decode_slide(svc, pres, portrait, default_style, false, false).await
                 }
                 Ok(None) | Err(_) => ScreensaverWorkerMsg::SlideEmpty { activate: false },
             };
@@ -743,6 +752,7 @@ async fn hydrate_and_decode_slide(
     portrait: bool,
     style: String,
     activate_on_empty: bool,
+    manual: bool,
 ) -> ScreensaverWorkerMsg {
     let Some(hydrated) = svc.hydrate_slide(pres, portrait, &style).await else {
         return ScreensaverWorkerMsg::SlideEmpty {
@@ -758,6 +768,7 @@ async fn hydrate_and_decode_slide(
     {
         Ok((presentation, primary, secondary)) => ScreensaverWorkerMsg::SlideReady(DecodedSlide {
             key,
+            manual,
             presentation,
             primary,
             secondary,
@@ -1175,18 +1186,31 @@ mod tests {
         Screen::set_screensaver_active(screen, true);
         Screen::set_night(screen, true, "", false);
         saver.active = true;
-        for manual in [false, true] {
-            saver.decode_in_flight = true;
-            saver.manual_scrub_flag.store(manual, Ordering::Release);
-            saver.tx.send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
-                key: SlideKey::from_presentation(&presentation), presentation: presentation.clone(),
-                primary: None, secondary: None,
-            })).unwrap();
-            saver.poll(&controller, screen, Phase::Home, false, true);
-            assert!(!saver.decode_in_flight);
-            assert_eq!(screen.get_quack_screensaver_active_slot(), i32::from(manual));
-            assert_eq!(screen.get_quack_screensaver_slide_gen(), i32::from(manual));
-        }
+        saver.last_requested_slide_key = Some(SlideKey::from_presentation(&presentation));
+        // In-flight automatic Day decode must be dropped in Night WITHOUT clearing manual_scrub_flag.
+        saver.decode_in_flight = true;
+        saver.manual_scrub_flag.store(true, Ordering::Release);
+        saver.tx.send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
+            key: SlideKey::from_presentation(&presentation), manual: false,
+            presentation: presentation.clone(), primary: None, secondary: None,
+        })).unwrap();
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(!saver.decode_in_flight);
+        assert!(saver.manual_scrub_flag.load(Ordering::Acquire), "auto SlideReady must preserve pending Night swipe flag");
+        assert_eq!(screen.get_quack_screensaver_active_slot(), 0);
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), 0);
+
+        // Explicit manual decode then publishes cleanly in Night.
+        saver.manual_scrub_flag.store(false, Ordering::Release);
+        saver.decode_in_flight = true;
+        saver.tx.send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
+            key: SlideKey::from_presentation(&presentation), manual: true,
+            presentation: presentation.clone(), primary: None, secondary: None,
+        })).unwrap();
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(!saver.decode_in_flight);
+        assert_eq!(screen.get_quack_screensaver_active_slot(), 1);
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), 1);
     }
 
     #[test]

@@ -255,7 +255,7 @@ export component CasaScreen inherits Rectangle {
             viewbox-width: 108;
             viewbox-height: 108;
             fill: transparent;
-            property <angle> a: CasaBridge.sync-turn * 1deg;
+            property <angle> a: root.motion-off ? 0deg : CasaBridge.sync-turn * 1deg;
             stroke: CasaBridge.sync == "offline" ? Theme.warn.with-alpha(0.55) : Theme.accent;
             stroke-width: CasaBridge.sync == "offline" ? 2px : 4px;
             commands: CasaBridge.sync == "offline"
@@ -317,7 +317,7 @@ export component CasaScreen inherits Rectangle {
                             height: 9.6px;
                             source: Icons.sync-12;
                             color: Theme.accent-deep;
-                            transform-rotation: CasaBridge.sync-turn * 1deg;
+                            transform-rotation: root.motion-off ? 0deg : CasaBridge.sync-turn * 1deg;
                         }
                     }
                     Text {
