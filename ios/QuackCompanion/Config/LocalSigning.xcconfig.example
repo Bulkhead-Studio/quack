@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+//
+// Copy this file to `LocalSigning.xcconfig` (gitignored) and fill in your
+// Apple Developer Organization Team ID and reverse-DNS bundle ID prefix.
+// Never commit `LocalSigning.xcconfig` or App Store Connect API keys.
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+QUACK_BUNDLE_ID_PREFIX = com.example.quack
+CODE_SIGN_STYLE = Automatic

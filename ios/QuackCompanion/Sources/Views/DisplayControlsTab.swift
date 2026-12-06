@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import QuackKit
+import SwiftUI
+
+struct DisplayControlsTab: View {
+    @Environment(\.quackPalette) private var palette
+    @Bindable var coordinator: FlockCoordinator
+    let unit: SavedUnit
+
+    @State private var brightness: Double = 80
+    @State private var volume: Double = 65
+    @State private var showWeatherSheet = false
+    @State private var showRoomSheet = false
+
+    private var settings: DeviceSettingsSnapshot {
+        coordinator.state(for: unit.id)?.settings.settings ?? DeviceSettingsSnapshot()
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                // 1. Clock Face — Cream Bento Hero (matches crates/spike-ui/ui/design/quack-settings.slint)
+                QuackBentoCard(role: .cream, padding: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("CLOCK FACE")
+                                .font(QuackFont.eyebrow())
+                                .tracking(0.9)
+                                .foregroundStyle(palette.creamInk.color.opacity(0.78))
+                            Spacer()
+                            Text(settings.resolvedClockFace.displayName)
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.creamInk.color.opacity(0.72))
+                        }
+
+                        QuackSegmentedTrack(
+                            items: QuackClockFace.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
+                            selection: settings.resolvedClockFace,
+                            tone: .sky,
+                            keyHeight: 40
+                        ) { face in
+                            Task {
+                                await coordinator.patchSettings(unit: unit, args: ["clock_face": .string(face.rawValue)])
+                            }
+                        }
+                    }
+                }
+
+                // 2. Color Palette & Focus Mode
+                QuackBentoCard(role: .panel, padding: 16) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            QuackSectionEyebrow(title: "Color Palette")
+                            QuackSegmentedTrack(
+                                items: [
+                                    QuackSegmentItem(id: QuackPaletteID.citrus, label: "Citrus", swatch: QuackTokens.citrus.butter.color),
+                                    QuackSegmentItem(id: QuackPaletteID.alabaster, label: "Alabaster", swatch: QuackTokens.alabaster.screenBg.color),
+                                    QuackSegmentItem(id: QuackPaletteID.lagoon, label: "Lagoon", swatch: QuackTokens.lagoon.sky.color)
+                                ],
+                                selection: settings.resolvedDayPalette,
+                                tone: .butter,
+                                keyHeight: 40
+                            ) { pal in
+                                Task {
+                                    await coordinator.patchSettings(unit: unit, args: ["palette": .string(pal.rawValue)])
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            QuackSectionEyebrow(title: "Focus Mode")
+                            QuackSegmentedTrack(
+                                items: QuackFocusMode.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
+                                selection: settings.resolvedFocus,
+                                tone: .orange,
+                                keyHeight: 40
+                            ) { mode in
+                                Task {
+                                    await coordinator.setFocus(unit: unit, mode: mode)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Brightness & Volume
+                QuackBentoCard(role: .panel, padding: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        QuackSliderRow(
+                            label: "BRIGHTNESS",
+                            systemImage: "sun.max.fill",
+                            value: $brightness,
+                            range: 5...100,
+                            tint: palette.butter.color
+                        ) { committed in
+                            Task {
+                                await coordinator.patchSettings(unit: unit, args: ["brightness": .int(committed)])
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(palette.ruleTop.color)
+                            .frame(height: 1)
+
+                        HStack(alignment: .center, spacing: 12) {
+                            QuackSliderRow(
+                                label: settings.muted ? "VOLUME · MUTED" : "VOLUME",
+                                systemImage: settings.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                value: $volume,
+                                range: 0...100,
+                                tint: palette.sky.color
+                            ) { committed in
+                                Task {
+                                    await coordinator.patchSettings(unit: unit, args: ["volume": .int(committed)])
+                                }
+                            }
+
+                            QuackActionButton(
+                                title: settings.muted ? "Unmute" : "Mute",
+                                tone: settings.muted ? .butter : .panel,
+                                compact: true
+                            ) {
+                                Task {
+                                    await coordinator.patchSettings(unit: unit, args: ["muted": .bool(!settings.muted)])
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Compact Room, Weather & Voice Row
+                QuackBentoCard(role: .panel, padding: 14) {
+                    VStack(spacing: 0) {
+                        compactRow(
+                            title: "Weather Location",
+                            value: settings.weatherLocationName ?? "Automatic",
+                            icon: "cloud.sun.fill"
+                        ) {
+                            showWeatherSheet = true
+                        }
+
+                        Divider().overlay(palette.ruleTop.color).padding(.vertical, 10)
+
+                        compactRow(
+                            title: "Languages, Wake & Presence",
+                            value: settings.locale.spokenLanguages.map { $0.uppercased() }.joined(separator: " · "),
+                            icon: "waveform"
+                        ) {
+                            showRoomSheet = true
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+        }
+        .refreshable {
+            await coordinator.refreshUnit(unit, includeSecondary: true)
+        }
+        .onAppear { syncSliders() }
+        .onChange(of: settings.brightness) { _, newValue in brightness = Double(newValue) }
+        .onChange(of: settings.volume) { _, newValue in volume = Double(newValue) }
+        .sheet(isPresented: $showWeatherSheet) {
+            WeatherCitySheet(
+                currentCity: settings.weatherLocationName ?? "",
+                onSave: { city in
+                    showWeatherSheet = false
+                    Task { await coordinator.setWeatherLocation(unit: unit, location: city) }
+                },
+                onResetAuto: {
+                    showWeatherSheet = false
+                    Task { await coordinator.setWeatherLocation(unit: unit, location: "auto") }
+                },
+                onCancel: { showWeatherSheet = false }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(isPresented: $showRoomSheet) {
+            RoomVoiceSettingsSheet(coordinator: coordinator, unit: unit) {
+                showRoomSheet = false
+            }
+            .environment(\.quackPalette, palette)
+        }
+    }
+
+    private func compactRow(title: String, value: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.panelAccent.color)
+                    .frame(width: 24)
+                Text(title)
+                    .font(QuackFont.body())
+                    .foregroundStyle(palette.inkWhite.color)
+                Spacer()
+                Text(value)
+                    .font(QuackFont.caption())
+                    .foregroundStyle(palette.idleInk.color)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.idleInk.color)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func syncSliders() {
+        brightness = Double(settings.brightness)
+        volume = Double(settings.volume)
+    }
+}
+
+// MARK: - Weather City Sheet
+
+private struct WeatherCitySheet: View {
+    @Environment(\.quackPalette) private var palette
+    @State var city: String
+    let onSave: (String) -> Void
+    let onResetAuto: () -> Void
+    let onCancel: () -> Void
+
+    init(currentCity: String, onSave: @escaping (String) -> Void, onResetAuto: @escaping () -> Void, onCancel: @escaping () -> Void) {
+        _city = State(initialValue: currentCity)
+        self.onSave = onSave
+        self.onResetAuto = onResetAuto
+        self.onCancel = onCancel
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 14) {
+                    QuackBentoCard(role: .panel) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            QuackSectionEyebrow(title: "Home City")
+                            TextField("Enter city (e.g. Tel Aviv, Zurich)", text: $city)
+                                .textFieldStyle(.plain)
+                                .font(QuackFont.body())
+                                .padding(12)
+                                .background(
+                                    palette.trackBg.color,
+                                    in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                        .strokeBorder(palette.trackBorder.color, lineWidth: 1)
+                                )
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        QuackActionButton(title: "Use Automatic", tone: .panel, fullWidth: true, action: onResetAuto)
+                        QuackActionButton(
+                            title: "Save City",
+                            tone: .butter,
+                            fullWidth: true,
+                            isDisabled: city.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            onSave(city)
+                        }
+                    }
+
+                    Spacer()
+                }
+                .padding(18)
+            }
+            .navigationTitle("Weather Location")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel) }
+            }
+        }
+        .presentationDetents([.height(280)])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+// MARK: - Room, Languages, Wake Words & Presence Sheet
+
+private struct RoomVoiceSettingsSheet: View {
+    @Environment(\.quackPalette) private var palette
+    @Bindable var coordinator: FlockCoordinator
+    let unit: SavedUnit
+    let onDismiss: () -> Void
+
+    private let supportedLanguages: [(code: String, label: String)] = [
+        ("en", "English"),
+        ("he", "Hebrew"),
+        ("ru", "Russian"),
+        ("it", "Italian")
+    ]
+
+    private var state: CompanionStateResponse? {
+        coordinator.state(for: unit.id)
+    }
+
+    private var settings: DeviceSettingsSnapshot {
+        state?.settings.settings ?? DeviceSettingsSnapshot()
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.screenBg.color.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        // Spoken languages
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                QuackSectionEyebrow(title: "Spoken Languages")
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                    ForEach(supportedLanguages, id: \.code) { lang in
+                                        let active = settings.locale.spokenLanguages.contains(lang.code)
+                                        QuackActionButton(
+                                            title: lang.label,
+                                            systemImage: active ? "checkmark" : nil,
+                                            tone: active ? .sky : .panel,
+                                            fullWidth: true,
+                                            compact: true
+                                        ) {
+                                            Task {
+                                                await coordinator.toggleSpokenLanguage(unit: unit, code: lang.code, enabled: !active)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Wake words & sensitivity
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                QuackSectionEyebrow(title: "Wake Sensitivity")
+                                QuackSegmentedTrack(
+                                    items: [
+                                        QuackSegmentItem(id: "less", label: "Less"),
+                                        QuackSegmentItem(id: "normal", label: "Normal"),
+                                        QuackSegmentItem(id: "more", label: "More")
+                                    ],
+                                    selection: settings.wakeSensitivity,
+                                    tone: .butter,
+                                    keyHeight: 36
+                                ) { sens in
+                                    Task {
+                                        await coordinator.patchSettings(unit: unit, args: ["wake_sensitivity": .string(sens)])
+                                    }
+                                }
+
+                                if let models = state?.wake.models, !models.isEmpty {
+                                    let activeCount = models.filter(\.active).count
+                                    Divider().overlay(palette.ruleTop.color)
+                                    ForEach(models) { model in
+                                        Toggle(isOn: Binding(
+                                            get: { model.active },
+                                            set: { enabled in
+                                                Task { await coordinator.toggleWakeWord(unit: unit, modelId: model.id, enabled: enabled) }
+                                            }
+                                        )) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(model.phrase).font(QuackFont.body())
+                                                Text(model.engine.uppercased())
+                                                    .font(QuackFont.caption())
+                                                    .foregroundStyle(palette.idleInk.color)
+                                            }
+                                        }
+                                        .tint(palette.butter.color)
+                                        .disabled(model.active && activeCount <= 1)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Presence & Orientation
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                QuackSectionEyebrow(title: "Presence & Ambient")
+                                Toggle("Auto Wake on Approach", isOn: binding(\.presenceAutoWake, key: "presence_auto_wake"))
+                                Toggle("Soft Sleep in Dark Room", isOn: binding(\.presenceDarkSleep, key: "presence_dark_sleep"))
+                                Toggle("Wave Gestures", isOn: binding(\.presenceWaveGestures, key: "presence_wave_gestures"))
+                                Toggle("First-Sight Morning Weather", isOn: binding(\.morningWeatherEnabled, key: "morning_weather_enabled"))
+                            }
+                            .font(QuackFont.body())
+                            .tint(palette.butter.color)
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("Room & Voice")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", action: onDismiss)
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+
+    private func binding(_ keyPath: KeyPath<DeviceSettingsSnapshot, Bool>, key: String) -> Binding<Bool> {
+        Binding(
+            get: { settings[keyPath: keyPath] },
+            set: { newVal in
+                Task { await coordinator.patchSettings(unit: unit, args: [key: .bool(newVal)]) }
+            }
+        )
+    }
+}

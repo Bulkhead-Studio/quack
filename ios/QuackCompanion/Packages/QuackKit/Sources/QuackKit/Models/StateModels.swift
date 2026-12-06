@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import Foundation
+
+// MARK: - Public /api/info
+
+public struct UnitCapabilities: Codable, Hashable, Sendable {
+    public let photos: Bool
+    public let oauth: Bool
+    public let tools: Bool
+    public let backup: Bool
+    public let family: Bool
+    public let linkedUnits: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case photos, oauth, tools, backup, family
+        case linkedUnits = "linked_units"
+    }
+
+    public init(
+        photos: Bool = true,
+        oauth: Bool = true,
+        tools: Bool = true,
+        backup: Bool = true,
+        family: Bool = true,
+        linkedUnits: Bool = true
+    ) {
+        self.photos = photos
+        self.oauth = oauth
+        self.tools = tools
+        self.backup = backup
+        self.family = family
+        self.linkedUnits = linkedUnits
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        photos = try c.decodeIfPresent(Bool.self, forKey: .photos) ?? false
+        oauth = try c.decodeIfPresent(Bool.self, forKey: .oauth) ?? false
+        tools = try c.decodeIfPresent(Bool.self, forKey: .tools) ?? false
+        backup = try c.decodeIfPresent(Bool.self, forKey: .backup) ?? false
+        family = try c.decodeIfPresent(Bool.self, forKey: .family) ?? false
+        linkedUnits = try c.decodeIfPresent(Bool.self, forKey: .linkedUnits) ?? false
+    }
+}
+
+public enum DeviceRole: String, Codable, Hashable, Sendable {
+    case owner
+    case member
+}
+
+public struct UnitInfoResponse: Codable, Hashable, Sendable {
+    public let name: String
+    public let unitId: String?
+    public let friendlyUrl: String?
+    public let version: String
+    public let paired: Bool
+    public let role: DeviceRole?
+    public let capabilities: UnitCapabilities
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case unitId = "unit_id"
+        case friendlyUrl = "friendly_url"
+        case version
+        case paired
+        case role
+        case capabilities
+    }
+
+    public init(
+        name: String,
+        unitId: String?,
+        friendlyUrl: String?,
+        version: String,
+        paired: Bool,
+        role: DeviceRole?,
+        capabilities: UnitCapabilities = UnitCapabilities()
+    ) {
+        self.name = name
+        self.unitId = unitId
+        self.friendlyUrl = friendlyUrl
+        self.version = version
+        self.paired = paired
+        self.role = role
+        self.capabilities = capabilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Quack"
+        unitId = try c.decodeIfPresent(String.self, forKey: .unitId)
+        friendlyUrl = try c.decodeIfPresent(String.self, forKey: .friendlyUrl)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "0.1.0"
+        paired = try c.decodeIfPresent(Bool.self, forKey: .paired) ?? false
+        role = try c.decodeIfPresent(DeviceRole.self, forKey: .role)
+        capabilities = try c.decodeIfPresent(UnitCapabilities.self, forKey: .capabilities) ?? UnitCapabilities()
+    }
+}
+
+// MARK: - Authenticated /api/state
+
+public struct CompanionUnitIdentity: Codable, Hashable, Sendable {
+    public let name: String
+    public let unitId: String
+    public let friendlyUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case unitId = "unit_id"
+        case friendlyUrl = "friendly_url"
+    }
+
+    public init(name: String, unitId: String, friendlyUrl: String) {
+        self.name = name
+        self.unitId = unitId
+        self.friendlyUrl = friendlyUrl
+    }
+}
+
+public struct CurrentDeviceIdentity: Codable, Hashable, Sendable {
+    public let id: String
+    public let deviceName: String
+    public let role: DeviceRole
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case deviceName = "device_name"
+        case role
+    }
+
+    public init(id: String, deviceName: String, role: DeviceRole) {
+        self.id = id
+        self.deviceName = deviceName
+        self.role = role
+    }
+}
+
+public struct PairedDeviceSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let deviceName: String
+    public let clientKind: String
+    public let role: DeviceRole
+    public let pairedAt: UInt64
+    public let lastSeenAt: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case deviceName = "device_name"
+        case clientKind = "client_kind"
+        case role
+        case pairedAt = "paired_at"
+        case lastSeenAt = "last_seen_at"
+    }
+
+    public init(
+        id: String,
+        deviceName: String,
+        clientKind: String,
+        role: DeviceRole,
+        pairedAt: UInt64,
+        lastSeenAt: UInt64
+    ) {
+        self.id = id
+        self.deviceName = deviceName
+        self.clientKind = clientKind
+        self.role = role
+        self.pairedAt = pairedAt
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
+public struct LocaleSettings: Codable, Hashable, Sendable {
+    public var uiLanguage: String
+    public var spokenLanguages: [String]
+    public var followSpokenLanguage: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case uiLanguage = "ui_language"
+        case spokenLanguages = "spoken_languages"
+        case followSpokenLanguage = "follow_spoken_language"
+    }
+
+    public init(uiLanguage: String = "en", spokenLanguages: [String] = ["en"], followSpokenLanguage: Bool = true) {
+        self.uiLanguage = uiLanguage
+        self.spokenLanguages = spokenLanguages
+        self.followSpokenLanguage = followSpokenLanguage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uiLanguage = try c.decodeIfPresent(String.self, forKey: .uiLanguage) ?? "en"
+        spokenLanguages = try c.decodeIfPresent([String].self, forKey: .spokenLanguages) ?? ["en"]
+        followSpokenLanguage = try c.decodeIfPresent(Bool.self, forKey: .followSpokenLanguage) ?? true
+    }
+}
+
+public enum QuackClockFace: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case flip
+    case minimal = "mint_light"
+    case analog
+    case night
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .flip: "Flip"
+        case .minimal: "Minimal"
+        case .analog: "Analog"
+        case .night: "Night"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> QuackClockFace {
+        switch (raw ?? "").lowercased() {
+        case "flip": .flip
+        case "mint_light", "mint", "minimal": .minimal
+        case "analog": .analog
+        case "night": .night
+        default: .flip
+        }
+    }
+}
+
+public enum QuackFocusMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case off
+    case doNotDisturb = "do_not_disturb"
+    case sleep
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: "Off"
+        case .doNotDisturb: "DND"
+        case .sleep: "Sleep"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> QuackFocusMode {
+        switch (raw ?? "").lowercased() {
+        case "do_not_disturb", "dnd": .doNotDisturb
+        case "sleep", "night": .sleep
+        default: .off
+        }
+    }
+}
+
+public enum ScreensaverStyle: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case memories
+    case diptych
+    case classic
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .memories: "Memories"
+        case .diptych: "Diptych"
+        case .classic: "Classic"
+        }
+    }
+}
+
+public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
+    public var revision: UInt64
+    public var volume: Int
+    public var brightness: Int
+    public var nightMode: Bool
+    public var focusMode: String
+    public var clockFace: String
+    public var accent: String
+    public var muted: Bool
+    public var activeApp: String
+    public var orientationMode: String
+    public var locale: LocaleSettings
+    public var wakeSensitivity: String
+    public var activeWakeWords: [String]
+    public var screensaverEnabled: Bool
+    public var screensaverIdleSeconds: Int
+    public var screensaverSlideSeconds: Int
+    public var screensaverStyle: String
+    public var screensaverAlbumMix: String
+    public var screensaverShowClock: Bool
+    public var screensaverShowCaption: Bool
+    public var screensaverOnThisDay: Bool
+    public var presenceAutoWake: Bool
+    public var presenceDarkSleep: Bool
+    public var presenceWaveGestures: Bool
+    public var morningWeatherEnabled: Bool
+    public var weatherLocationName: String?
+    public var weatherFahrenheit: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case revision, volume, brightness, accent, muted, locale
+        case nightMode = "night_mode"
+        case focusMode = "focus_mode"
+        case clockFace = "clock_face"
+        case activeApp = "active_app"
+        case orientationMode = "orientation_mode"
+        case wakeSensitivity = "wake_sensitivity"
+        case activeWakeWords = "active_wake_words"
+        case screensaverEnabled = "screensaver_enabled"
+        case screensaverIdleSeconds = "screensaver_idle_seconds"
+        case screensaverSlideSeconds = "screensaver_slide_seconds"
+        case screensaverStyle = "screensaver_style"
+        case screensaverAlbumMix = "screensaver_album_mix"
+        case screensaverShowClock = "screensaver_show_clock"
+        case screensaverShowCaption = "screensaver_show_caption"
+        case screensaverOnThisDay = "screensaver_on_this_day"
+        case presenceAutoWake = "presence_auto_wake"
+        case presenceDarkSleep = "presence_dark_sleep"
+        case presenceWaveGestures = "presence_wave_gestures"
+        case morningWeatherEnabled = "morning_weather_enabled"
+        case weatherLocationName = "weather_location_name"
+        case weatherFahrenheit = "weather_fahrenheit"
+    }
+
+    public init(
+        revision: UInt64 = 1,
+        volume: Int = 65,
+        brightness: Int = 80,
+        nightMode: Bool = false,
+        focusMode: String = "off",
+        clockFace: String = "flip",
+        accent: String = "citrus",
+        muted: Bool = false,
+        activeApp: String = "clock",
+        orientationMode: String = "auto",
+        locale: LocaleSettings = LocaleSettings(),
+        wakeSensitivity: String = "normal",
+        activeWakeWords: [String] = ["hey_quack"],
+        screensaverEnabled: Bool = true,
+        screensaverIdleSeconds: Int = 60,
+        screensaverSlideSeconds: Int = 18,
+        screensaverStyle: String = "memories",
+        screensaverAlbumMix: String = "alternate",
+        screensaverShowClock: Bool = true,
+        screensaverShowCaption: Bool = true,
+        screensaverOnThisDay: Bool = true,
+        presenceAutoWake: Bool = true,
+        presenceDarkSleep: Bool = false,
+        presenceWaveGestures: Bool = true,
+        morningWeatherEnabled: Bool = true,
+        weatherLocationName: String? = nil,
+        weatherFahrenheit: Bool? = nil
+    ) {
+        self.revision = revision
+        self.volume = volume
+        self.brightness = brightness
+        self.nightMode = nightMode
+        self.focusMode = focusMode
+        self.clockFace = clockFace
+        self.accent = accent
+        self.muted = muted
+        self.activeApp = activeApp
+        self.orientationMode = orientationMode
+        self.locale = locale
+        self.wakeSensitivity = wakeSensitivity
+        self.activeWakeWords = activeWakeWords
+        self.screensaverEnabled = screensaverEnabled
+        self.screensaverIdleSeconds = screensaverIdleSeconds
+        self.screensaverSlideSeconds = screensaverSlideSeconds
+        self.screensaverStyle = screensaverStyle
+        self.screensaverAlbumMix = screensaverAlbumMix
+        self.screensaverShowClock = screensaverShowClock
+        self.screensaverShowCaption = screensaverShowCaption
+        self.screensaverOnThisDay = screensaverOnThisDay
+        self.presenceAutoWake = presenceAutoWake
+        self.presenceDarkSleep = presenceDarkSleep
+        self.presenceWaveGestures = presenceWaveGestures
+        self.morningWeatherEnabled = morningWeatherEnabled
+        self.weatherLocationName = weatherLocationName
+        self.weatherFahrenheit = weatherFahrenheit
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 1
+        volume = try c.decodeIfPresent(Int.self, forKey: .volume) ?? 65
+        brightness = try c.decodeIfPresent(Int.self, forKey: .brightness) ?? 80
+        nightMode = try c.decodeIfPresent(Bool.self, forKey: .nightMode) ?? false
+        focusMode = try c.decodeIfPresent(String.self, forKey: .focusMode) ?? (nightMode ? "sleep" : "off")
+        clockFace = try c.decodeIfPresent(String.self, forKey: .clockFace) ?? "flip"
+        accent = try c.decodeIfPresent(String.self, forKey: .accent) ?? "citrus"
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        activeApp = try c.decodeIfPresent(String.self, forKey: .activeApp) ?? "clock"
+        orientationMode = try c.decodeIfPresent(String.self, forKey: .orientationMode) ?? "auto"
+        locale = try c.decodeIfPresent(LocaleSettings.self, forKey: .locale) ?? LocaleSettings()
+        wakeSensitivity = try c.decodeIfPresent(String.self, forKey: .wakeSensitivity) ?? "normal"
+        activeWakeWords = try c.decodeIfPresent([String].self, forKey: .activeWakeWords) ?? []
+        screensaverEnabled = try c.decodeIfPresent(Bool.self, forKey: .screensaverEnabled) ?? false
+        screensaverIdleSeconds = try c.decodeIfPresent(Int.self, forKey: .screensaverIdleSeconds) ?? 60
+        screensaverSlideSeconds = try c.decodeIfPresent(Int.self, forKey: .screensaverSlideSeconds) ?? 18
+        screensaverStyle = try c.decodeIfPresent(String.self, forKey: .screensaverStyle) ?? "memories"
+        screensaverAlbumMix = try c.decodeIfPresent(String.self, forKey: .screensaverAlbumMix) ?? "alternate"
+        screensaverShowClock = try c.decodeIfPresent(Bool.self, forKey: .screensaverShowClock) ?? true
+        screensaverShowCaption = try c.decodeIfPresent(Bool.self, forKey: .screensaverShowCaption) ?? true
+        screensaverOnThisDay = try c.decodeIfPresent(Bool.self, forKey: .screensaverOnThisDay) ?? true
+        presenceAutoWake = try c.decodeIfPresent(Bool.self, forKey: .presenceAutoWake) ?? true
+        presenceDarkSleep = try c.decodeIfPresent(Bool.self, forKey: .presenceDarkSleep) ?? false
+        presenceWaveGestures = try c.decodeIfPresent(Bool.self, forKey: .presenceWaveGestures) ?? true
+        morningWeatherEnabled = try c.decodeIfPresent(Bool.self, forKey: .morningWeatherEnabled) ?? true
+        weatherLocationName = try c.decodeIfPresent(String.self, forKey: .weatherLocationName)
+        weatherFahrenheit = try c.decodeIfPresent(Bool.self, forKey: .weatherFahrenheit)
+    }
+
+    public var resolvedPalette: QuackPaletteID {
+        let isSleep = QuackFocusMode.parse(focusMode) == .sleep || nightMode
+        return QuackPaletteID.resolve(fromBackend: accent, isNight: isSleep)
+    }
+
+    public var resolvedDayPalette: QuackPaletteID {
+        QuackPaletteID.resolve(fromBackend: accent, isNight: false)
+    }
+
+    public var resolvedFocus: QuackFocusMode {
+        QuackFocusMode.parse(focusMode)
+    }
+
+    public var resolvedClockFace: QuackClockFace {
+        QuackClockFace.parse(clockFace)
+    }
+}
+
+public struct SettingsWrapperResponse: Codable, Hashable, Sendable {
+    public var settings: DeviceSettingsSnapshot
+    public var undoDepth: Int
+
+    enum CodingKeys: String, CodingKey {
+        case settings
+        case undoDepth = "undo_depth"
+    }
+
+    public init(settings: DeviceSettingsSnapshot = DeviceSettingsSnapshot(), undoDepth: Int = 0) {
+        self.settings = settings
+        self.undoDepth = undoDepth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        settings = try c.decodeIfPresent(DeviceSettingsSnapshot.self, forKey: .settings) ?? DeviceSettingsSnapshot()
+        undoDepth = try c.decodeIfPresent(Int.self, forKey: .undoDepth) ?? 0
+    }
+}
+
+public struct DeviceStatusSnapshot: Codable, Hashable, Sendable {
+    public var activeApp: String
+    public var clockFace: String
+    public var accent: String
+    public var palette: String?
+    public var volume: Int
+    public var brightness: Int
+    public var nightMode: Bool
+    public var focusMode: String
+    public var muted: Bool
+    public var revision: UInt64
+    public var activeTimers: Int
+    public var homeConfigured: Bool
+    public var linkedUnitsCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case accent, palette, volume, brightness, muted, revision
+        case activeApp = "active_app"
+        case clockFace = "clock_face"
+        case nightMode = "night_mode"
+        case focusMode = "focus_mode"
+        case activeTimers = "active_timers"
+        case homeConfigured = "home_configured"
+        case linkedUnitsCount = "linked_units_count"
+    }
+
+    public init(
+        activeApp: String = "clock",
+        clockFace: String = "flip",
+        accent: String = "citrus",
+        palette: String? = "citrus",
+        volume: Int = 65,
+        brightness: Int = 80,
+        nightMode: Bool = false,
+        focusMode: String = "off",
+        muted: Bool = false,
+        revision: UInt64 = 1,
+        activeTimers: Int = 0,
+        homeConfigured: Bool = false,
+        linkedUnitsCount: Int = 0
+    ) {
+        self.activeApp = activeApp
+        self.clockFace = clockFace
+        self.accent = accent
+        self.palette = palette
+        self.volume = volume
+        self.brightness = brightness
+        self.nightMode = nightMode
+        self.focusMode = focusMode
+        self.muted = muted
+        self.revision = revision
+        self.activeTimers = activeTimers
+        self.homeConfigured = homeConfigured
+        self.linkedUnitsCount = linkedUnitsCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        activeApp = try c.decodeIfPresent(String.self, forKey: .activeApp) ?? "clock"
+        clockFace = try c.decodeIfPresent(String.self, forKey: .clockFace) ?? "flip"
+        accent = try c.decodeIfPresent(String.self, forKey: .accent) ?? "citrus"
+        palette = try c.decodeIfPresent(String.self, forKey: .palette)
+        volume = try c.decodeIfPresent(Int.self, forKey: .volume) ?? 65
+        brightness = try c.decodeIfPresent(Int.self, forKey: .brightness) ?? 80
+        nightMode = try c.decodeIfPresent(Bool.self, forKey: .nightMode) ?? false
+        focusMode = try c.decodeIfPresent(String.self, forKey: .focusMode) ?? "off"
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 1
+        activeTimers = try c.decodeIfPresent(Int.self, forKey: .activeTimers) ?? 0
+        homeConfigured = try c.decodeIfPresent(Bool.self, forKey: .homeConfigured) ?? false
+        linkedUnitsCount = try c.decodeIfPresent(Int.self, forKey: .linkedUnitsCount) ?? 0
+    }
+}
+
+// MARK: - Screensaver & Albums
+
+public struct AlbumSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let kind: String
+    public let enabled: Bool
+    public let priority: Int
+    public let photoCount: Int
+    public let cachedCount: Int
+    public let lastSyncEpoch: Int64?
+    public let lastError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, kind, enabled, priority
+        case photoCount = "photo_count"
+        case cachedCount = "cached_count"
+        case lastSyncEpoch = "last_sync_epoch"
+        case lastError = "last_error"
+    }
+
+    public init(
+        id: String,
+        label: String,
+        kind: String,
+        enabled: Bool = true,
+        priority: Int = 10,
+        photoCount: Int = 0,
+        cachedCount: Int = 0,
+        lastSyncEpoch: Int64? = nil,
+        lastError: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+        self.enabled = enabled
+        self.priority = priority
+        self.photoCount = photoCount
+        self.cachedCount = cachedCount
+        self.lastSyncEpoch = lastSyncEpoch
+        self.lastError = lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "local_folder"
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 20
+        photoCount = try c.decodeIfPresent(Int.self, forKey: .photoCount) ?? 0
+        cachedCount = try c.decodeIfPresent(Int.self, forKey: .cachedCount) ?? 0
+        lastSyncEpoch = try c.decodeIfPresent(Int64.self, forKey: .lastSyncEpoch)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+
+    public var isCompanionUploaded: Bool {
+        id.hasPrefix("companion_")
+    }
+
+    public var companionSlug: String? {
+        guard id.hasPrefix("companion_") else { return nil }
+        return String(id.dropFirst("companion_".count))
+    }
+
+    public var sourceBadge: String {
+        if isCompanionUploaded { return "iPhone" }
+        switch kind {
+        case "icloud_shared_album": return "iCloud"
+        case "google_photos_shared_album": return "Google Photos"
+        case "local_folder": return "Local"
+        case "http_plugin": return "Plugin"
+        default: return kind
+        }
+    }
+}
+
+public struct SlidePhotoSummary: Codable, Hashable, Sendable {
+    public let albumId: String?
+    public let albumLabel: String?
+    public let caption: String?
+    public let locationLabel: String?
+    public let yearsAgo: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case albumId = "album_id"
+        case albumLabel = "album_label"
+        case caption
+        case locationLabel = "location_label"
+        case yearsAgo = "years_ago"
+    }
+
+    public init(
+        albumId: String? = nil,
+        albumLabel: String? = nil,
+        caption: String? = nil,
+        locationLabel: String? = nil,
+        yearsAgo: Int? = nil
+    ) {
+        self.albumId = albumId
+        self.albumLabel = albumLabel
+        self.caption = caption
+        self.locationLabel = locationLabel
+        self.yearsAgo = yearsAgo
+    }
+}
+
+public struct CurrentSlideSummary: Codable, Hashable, Sendable {
+    public let layout: String?
+    public let primary: SlidePhotoSummary?
+
+    public init(layout: String? = nil, primary: SlidePhotoSummary? = nil) {
+        self.layout = layout
+        self.primary = primary
+    }
+}
+
+public struct ScreensaverStatusSnapshot: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var active: Bool
+    public var paused: Bool
+    public var style: String
+    public var slideSeconds: Int
+    public var idleSeconds: Int
+    public var albumMix: String
+    public var showClock: Bool
+    public var showCaption: Bool
+    public var onThisDayPriority: Bool
+    public var onThisDayCount: Int
+    public var selectedAlbums: [String]
+    public var albums: [AlbumSummary]
+    public var currentSlide: CurrentSlideSummary?
+    public var photoCount: Int
+    public var hiddenCount: Int
+    public var hiddenPeople: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, active, paused, style, albums
+        case slideSeconds = "slide_seconds"
+        case idleSeconds = "idle_seconds"
+        case albumMix = "album_mix"
+        case showClock = "show_clock"
+        case showCaption = "show_caption"
+        case onThisDayPriority = "on_this_day_priority"
+        case onThisDayCount = "on_this_day_count"
+        case selectedAlbums = "selected_albums"
+        case currentSlide = "current_slide"
+        case photoCount = "photo_count"
+        case hiddenCount = "hidden_count"
+        case hiddenPeople = "hidden_people"
+    }
+
+    public init(
+        enabled: Bool = false,
+        active: Bool = false,
+        paused: Bool = false,
+        style: String = "memories",
+        slideSeconds: Int = 18,
+        idleSeconds: Int = 60,
+        albumMix: String = "alternate",
+        showClock: Bool = true,
+        showCaption: Bool = true,
+        onThisDayPriority: Bool = true,
+        onThisDayCount: Int = 0,
+        selectedAlbums: [String] = [],
+        albums: [AlbumSummary] = [],
+        currentSlide: CurrentSlideSummary? = nil,
+        photoCount: Int = 0,
+        hiddenCount: Int = 0,
+        hiddenPeople: [String] = []
+    ) {
+        self.enabled = enabled
+        self.active = active
+        self.paused = paused
+        self.style = style
+        self.slideSeconds = slideSeconds
+        self.idleSeconds = idleSeconds
+        self.albumMix = albumMix
+        self.showClock = showClock
+        self.showCaption = showCaption
+        self.onThisDayPriority = onThisDayPriority
+        self.onThisDayCount = onThisDayCount
+        self.selectedAlbums = selectedAlbums
+        self.albums = albums
+        self.currentSlide = currentSlide
+        self.photoCount = photoCount
+        self.hiddenCount = hiddenCount
+        self.hiddenPeople = hiddenPeople
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        style = try c.decodeIfPresent(String.self, forKey: .style) ?? "memories"
+        slideSeconds = try c.decodeIfPresent(Int.self, forKey: .slideSeconds) ?? 18
+        idleSeconds = try c.decodeIfPresent(Int.self, forKey: .idleSeconds) ?? 60
+        albumMix = try c.decodeIfPresent(String.self, forKey: .albumMix) ?? "alternate"
+        showClock = try c.decodeIfPresent(Bool.self, forKey: .showClock) ?? true
+        showCaption = try c.decodeIfPresent(Bool.self, forKey: .showCaption) ?? true
+        onThisDayPriority = try c.decodeIfPresent(Bool.self, forKey: .onThisDayPriority) ?? true
+        onThisDayCount = try c.decodeIfPresent(Int.self, forKey: .onThisDayCount) ?? 0
+        selectedAlbums = try c.decodeIfPresent([String].self, forKey: .selectedAlbums) ?? []
+        albums = try c.decodeIfPresent([AlbumSummary].self, forKey: .albums) ?? []
+        currentSlide = try c.decodeIfPresent(CurrentSlideSummary.self, forKey: .currentSlide)
+        photoCount = try c.decodeIfPresent(Int.self, forKey: .photoCount) ?? 0
+        hiddenCount = try c.decodeIfPresent(Int.self, forKey: .hiddenCount) ?? 0
+        hiddenPeople = try c.decodeIfPresent([String].self, forKey: .hiddenPeople) ?? []
+    }
+}
+
+// MARK: - Accounts, Music, Wake, Voice Memory, Family, Backup
+
+public struct AIProviderStatus: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let configured: Bool
+    public let source: String?
+    public let hint: String?
+    public let updatedAt: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, configured, source, hint
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        id: String,
+        label: String,
+        configured: Bool,
+        source: String? = nil,
+        hint: String? = nil,
+        updatedAt: UInt64? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.configured = configured
+        self.source = source
+        self.hint = hint
+        self.updatedAt = updatedAt
+    }
+
+    public var supportsOAuth: Bool {
+        id == "openai" || id == "openrouter"
+    }
+}
+
+public struct AIAuthStatusSnapshot: Codable, Hashable, Sendable {
+    public let providers: [AIProviderStatus]
+
+    public init(providers: [AIProviderStatus] = []) {
+        self.providers = providers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providers = try c.decodeIfPresent([AIProviderStatus].self, forKey: .providers) ?? []
+    }
+}
+
+public struct MusicAccountPublic: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let providerId: String
+    public let displayName: String
+    public let handle: String?
+    public let active: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id = "account_id"
+        case legacyId = "id"
+        case handle, active
+        case providerId = "provider_id"
+        case displayName = "display_name"
+    }
+
+    public init(id: String, providerId: String, displayName: String, handle: String? = nil, active: Bool = false) {
+        self.id = id
+        self.providerId = providerId
+        self.displayName = displayName
+        self.handle = handle
+        self.active = active
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providerId = try c.decodeIfPresent(String.self, forKey: .providerId) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? "Account"
+        handle = try c.decodeIfPresent(String.self, forKey: .handle)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        let accountId = try c.decodeIfPresent(String.self, forKey: .id)
+        let fallbackId = try c.decodeIfPresent(String.self, forKey: .legacyId)
+        id = (accountId?.isEmpty == false ? accountId : nil)
+            ?? (fallbackId?.isEmpty == false ? fallbackId : nil)
+            ?? "\(providerId):\(displayName)"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(providerId, forKey: .providerId)
+        try c.encode(displayName, forKey: .displayName)
+        try c.encodeIfPresent(handle, forKey: .handle)
+        try c.encode(active, forKey: .active)
+    }
+}
+
+public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let isDefault: Bool
+    public let accounts: [MusicAccountPublic]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, accounts
+        case isDefault = "is_default"
+    }
+
+    public init(id: String, name: String, isDefault: Bool = false, accounts: [MusicAccountPublic] = []) {
+        self.id = id
+        self.name = name
+        self.isDefault = isDefault
+        self.accounts = accounts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        accounts = try c.decodeIfPresent([MusicAccountPublic].self, forKey: .accounts) ?? []
+    }
+}
+
+public struct MusicLinkChallenge: Codable, Hashable, Sendable {
+    public let challengeId: String?
+    public let providerId: String
+    public let qrUrl: String?
+    public let userCode: String?
+    public let expiresInSecs: UInt64?
+    public let instructions: String
+
+    enum CodingKeys: String, CodingKey {
+        case challengeId = "challenge_id"
+        case providerId = "provider_id"
+        case qrUrl = "qr_url"
+        case userCode = "user_code"
+        case expiresInSecs = "expires_in_secs"
+        case instructions
+    }
+
+    public init(
+        challengeId: String? = nil,
+        providerId: String,
+        qrUrl: String? = nil,
+        userCode: String? = nil,
+        expiresInSecs: UInt64? = nil,
+        instructions: String = ""
+    ) {
+        self.challengeId = challengeId
+        self.providerId = providerId
+        self.qrUrl = qrUrl
+        self.userCode = userCode
+        self.expiresInSecs = expiresInSecs
+        self.instructions = instructions
+    }
+}
+
+public struct MusicStatusSnapshot: Codable, Hashable, Sendable {
+    public let defaultProvider: String?
+    public let defaultAccount: String?
+    public let activeChallenge: MusicLinkChallenge?
+    public let providers: [MusicProviderSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case defaultProvider = "default_provider"
+        case defaultAccount = "default_account"
+        case activeChallenge = "active_challenge"
+        case providers
+    }
+
+    public init(
+        defaultProvider: String? = nil,
+        defaultAccount: String? = nil,
+        activeChallenge: MusicLinkChallenge? = nil,
+        providers: [MusicProviderSummary] = []
+    ) {
+        self.defaultProvider = defaultProvider
+        self.defaultAccount = defaultAccount
+        self.activeChallenge = activeChallenge
+        self.providers = providers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultProvider = try c.decodeIfPresent(String.self, forKey: .defaultProvider)
+        defaultAccount = try c.decodeIfPresent(String.self, forKey: .defaultAccount)
+        activeChallenge = try c.decodeIfPresent(MusicLinkChallenge.self, forKey: .activeChallenge)
+        providers = try c.decodeIfPresent([MusicProviderSummary].self, forKey: .providers) ?? []
+    }
+}
+
+public struct WakeModelSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let phrase: String
+    public let engine: String
+    public let languageHint: String?
+    public let active: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, phrase, engine, active
+        case languageHint = "language_hint"
+    }
+
+    public init(id: String, phrase: String, engine: String = "mww", languageHint: String? = nil, active: Bool = false) {
+        self.id = id
+        self.phrase = phrase
+        self.engine = engine
+        self.languageHint = languageHint
+        self.active = active
+    }
+}
+
+public struct WakeStatusSnapshot: Codable, Hashable, Sendable {
+    public let models: [WakeModelSummary]
+    public let active: [String]
+    public let sensitivity: String
+
+    public init(models: [WakeModelSummary] = [], active: [String] = [], sensitivity: String = "normal") {
+        self.models = models
+        self.active = active
+        self.sensitivity = sensitivity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        models = try c.decodeIfPresent([WakeModelSummary].self, forKey: .models) ?? []
+        active = try c.decodeIfPresent([String].self, forKey: .active) ?? []
+        sensitivity = try c.decodeIfPresent(String.self, forKey: .sensitivity) ?? "normal"
+    }
+}
+
+public struct VoiceMemoryStatus: Codable, Hashable, Sendable {
+    public let enabled: Bool
+    public let roomListening: Bool
+    public let available: Bool
+    public let consent: String
+    public let privateRequest: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, available, consent
+        case roomListening = "room_listening"
+        case privateRequest = "private_request"
+    }
+
+    public init(
+        enabled: Bool = false,
+        roomListening: Bool = false,
+        available: Bool = false,
+        consent: String = "idle",
+        privateRequest: String? = nil
+    ) {
+        self.enabled = enabled
+        self.roomListening = roomListening
+        self.available = available
+        self.consent = consent
+        self.privateRequest = privateRequest
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        roomListening = try c.decodeIfPresent(Bool.self, forKey: .roomListening) ?? false
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        consent = try c.decodeIfPresent(String.self, forKey: .consent) ?? "idle"
+        privateRequest = try c.decodeIfPresent(String.self, forKey: .privateRequest)
+    }
+}
+
+public struct PeerCapabilities: Codable, Hashable, Sendable {
+    public var shareEvents: Bool
+    public var sharePhotos: Bool
+    public var shareNotes: Bool
+    public var syncFocus: Bool
+    public var syncSounds: Bool
+    public var syncMedia: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case shareEvents = "share_events"
+        case sharePhotos = "share_photos"
+        case shareNotes = "share_notes"
+        case syncFocus = "sync_focus"
+        case syncSounds = "sync_sounds"
+        case syncMedia = "sync_media"
+    }
+
+    public init(
+        shareEvents: Bool = true,
+        sharePhotos: Bool = true,
+        shareNotes: Bool = true,
+        syncFocus: Bool = true,
+        syncSounds: Bool = true,
+        syncMedia: Bool = true
+    ) {
+        self.shareEvents = shareEvents
+        self.sharePhotos = sharePhotos
+        self.shareNotes = shareNotes
+        self.syncFocus = syncFocus
+        self.syncSounds = syncSounds
+        self.syncMedia = syncMedia
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        shareEvents = try c.decodeIfPresent(Bool.self, forKey: .shareEvents) ?? true
+        sharePhotos = try c.decodeIfPresent(Bool.self, forKey: .sharePhotos) ?? true
+        shareNotes = try c.decodeIfPresent(Bool.self, forKey: .shareNotes) ?? true
+        syncFocus = try c.decodeIfPresent(Bool.self, forKey: .syncFocus) ?? false
+        syncSounds = try c.decodeIfPresent(Bool.self, forKey: .syncSounds) ?? false
+        syncMedia = try c.decodeIfPresent(Bool.self, forKey: .syncMedia) ?? false
+    }
+}
+
+public struct LinkedPeerSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let unitId: String
+    public let name: String
+    public let scope: String
+    public let peerUrl: String?
+    public let capabilities: PeerCapabilities
+    public let linkedAtUnix: UInt64
+    public let lastSyncedAtUnix: UInt64?
+    public let lastSyncError: String?
+    public let syncedEventCount: Int
+    public let syncedPhotoCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, scope, capabilities
+        case unitId = "unit_id"
+        case peerUrl = "peer_url"
+        case linkedAtUnix = "linked_at_unix"
+        case lastSyncedAtUnix = "last_synced_at_unix"
+        case lastSyncError = "last_sync_error"
+        case syncedEventCount = "synced_event_count"
+        case syncedPhotoCount = "synced_photo_count"
+    }
+
+    public init(
+        id: String,
+        unitId: String,
+        name: String,
+        scope: String,
+        peerUrl: String? = nil,
+        capabilities: PeerCapabilities = PeerCapabilities(),
+        linkedAtUnix: UInt64 = 0,
+        lastSyncedAtUnix: UInt64? = nil,
+        lastSyncError: String? = nil,
+        syncedEventCount: Int = 0,
+        syncedPhotoCount: Int = 0
+    ) {
+        self.id = id
+        self.unitId = unitId
+        self.name = name
+        self.scope = scope
+        self.peerUrl = peerUrl
+        self.capabilities = capabilities
+        self.linkedAtUnix = linkedAtUnix
+        self.lastSyncedAtUnix = lastSyncedAtUnix
+        self.lastSyncError = lastSyncError
+        self.syncedEventCount = syncedEventCount
+        self.syncedPhotoCount = syncedPhotoCount
+    }
+}
+
+public struct FamilyEventSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let kind: String
+    public let month: Int
+    public let day: Int
+    public let year: Int?
+    public let person: String?
+    public let shareWithLinked: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, kind, month, day, year, person
+        case shareWithLinked = "share_with_linked"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        kind: String,
+        month: Int,
+        day: Int,
+        year: Int? = nil,
+        person: String? = nil,
+        shareWithLinked: Bool = true
+    ) {
+        self.id = id
+        self.title = title
+        self.kind = kind
+        self.month = month
+        self.day = day
+        self.year = year
+        self.person = person
+        self.shareWithLinked = shareWithLinked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "event"
+        month = try c.decodeIfPresent(Int.self, forKey: .month) ?? 1
+        day = try c.decodeIfPresent(Int.self, forKey: .day) ?? 1
+        year = try c.decodeIfPresent(Int.self, forKey: .year)
+        person = try c.decodeIfPresent(String.self, forKey: .person)
+        shareWithLinked = try c.decodeIfPresent(Bool.self, forKey: .shareWithLinked) ?? true
+    }
+}
+
+public struct FamilyNoteSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let fromName: String
+    public let text: String
+    public let receivedAtUnix: UInt64
+    public let expiresAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id, text
+        case fromName = "from_name"
+        case receivedAtUnix = "received_at_unix"
+        case expiresAtUnix = "expires_at_unix"
+    }
+
+    public init(id: String, fromName: String, text: String, receivedAtUnix: UInt64 = 0, expiresAtUnix: UInt64 = 0) {
+        self.id = id
+        self.fromName = fromName
+        self.text = text
+        self.receivedAtUnix = receivedAtUnix
+        self.expiresAtUnix = expiresAtUnix
+    }
+}
+
+public struct FamilySnapshot: Codable, Hashable, Sendable {
+    public let unitId: String
+    public let unitName: String
+    public let events: [FamilyEventSummary]
+    public let notes: [FamilyNoteSummary]
+    public let peers: [LinkedPeerSummary]
+    public let sharedPhotoAlbums: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case events, notes, peers
+        case unitId = "unit_id"
+        case unitName = "unit_name"
+        case sharedPhotoAlbums = "shared_photo_albums"
+    }
+
+    public init(
+        unitId: String = "",
+        unitName: String = "",
+        events: [FamilyEventSummary] = [],
+        notes: [FamilyNoteSummary] = [],
+        peers: [LinkedPeerSummary] = [],
+        sharedPhotoAlbums: [String] = []
+    ) {
+        self.unitId = unitId
+        self.unitName = unitName
+        self.events = events
+        self.notes = notes
+        self.peers = peers
+        self.sharedPhotoAlbums = sharedPhotoAlbums
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        unitId = try c.decodeIfPresent(String.self, forKey: .unitId) ?? ""
+        unitName = try c.decodeIfPresent(String.self, forKey: .unitName) ?? ""
+        events = try c.decodeIfPresent([FamilyEventSummary].self, forKey: .events) ?? []
+        notes = try c.decodeIfPresent([FamilyNoteSummary].self, forKey: .notes) ?? []
+        peers = try c.decodeIfPresent([LinkedPeerSummary].self, forKey: .peers) ?? []
+        sharedPhotoAlbums = try c.decodeIfPresent([String].self, forKey: .sharedPhotoAlbums) ?? []
+    }
+}
+
+public struct BackupStatusSnapshot: Codable, Hashable, Sendable {
+    public let recoveryKeyInitialized: Bool
+    public let recoveryKeyRevealed: Bool
+    public let recoveryKeyLocked: Bool
+    public let pullTokenConfigured: Bool
+    public let contentEtag: String
+    public let lastBackupAtUnix: UInt64?
+    public let trackedFiles: Int
+    public let estimatedBytes: UInt64
+    public let pullUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case recoveryKeyInitialized = "recovery_key_initialized"
+        case recoveryKeyRevealed = "recovery_key_revealed"
+        case recoveryKeyLocked = "recovery_key_locked"
+        case pullTokenConfigured = "pull_token_configured"
+        case contentEtag = "content_etag"
+        case lastBackupAtUnix = "last_backup_at_unix"
+        case trackedFiles = "tracked_files"
+        case estimatedBytes = "estimated_bytes"
+        case pullUrl = "pull_url"
+    }
+
+    public init(
+        recoveryKeyInitialized: Bool = false,
+        recoveryKeyRevealed: Bool = false,
+        recoveryKeyLocked: Bool = false,
+        pullTokenConfigured: Bool = false,
+        contentEtag: String = "",
+        lastBackupAtUnix: UInt64? = nil,
+        trackedFiles: Int = 0,
+        estimatedBytes: UInt64 = 0,
+        pullUrl: String? = nil
+    ) {
+        self.recoveryKeyInitialized = recoveryKeyInitialized
+        self.recoveryKeyRevealed = recoveryKeyRevealed
+        self.recoveryKeyLocked = recoveryKeyLocked
+        self.pullTokenConfigured = pullTokenConfigured
+        self.contentEtag = contentEtag
+        self.lastBackupAtUnix = lastBackupAtUnix
+        self.trackedFiles = trackedFiles
+        self.estimatedBytes = estimatedBytes
+        self.pullUrl = pullUrl
+    }
+}
+
+public struct CompanionStateResponse: Codable, Hashable, Sendable {
+    public var unit: CompanionUnitIdentity
+    public var device: DeviceStatusSnapshot
+    public var settings: SettingsWrapperResponse
+    public var screensaver: ScreensaverStatusSnapshot
+    public var music: MusicStatusSnapshot
+    public var wake: WakeStatusSnapshot
+    public var auth: AIAuthStatusSnapshot
+    public var currentDevice: CurrentDeviceIdentity
+    public var pairedDevices: [PairedDeviceSummary]
+    public var voiceMemory: VoiceMemoryStatus
+    public var family: FamilySnapshot
+
+    enum CodingKeys: String, CodingKey {
+        case unit, device, settings, screensaver, music, wake, auth, family
+        case currentDevice = "current_device"
+        case pairedDevices = "paired_devices"
+        case voiceMemory = "voice_memory"
+    }
+
+    public init(
+        unit: CompanionUnitIdentity,
+        device: DeviceStatusSnapshot,
+        settings: SettingsWrapperResponse,
+        screensaver: ScreensaverStatusSnapshot,
+        music: MusicStatusSnapshot,
+        wake: WakeStatusSnapshot,
+        auth: AIAuthStatusSnapshot,
+        currentDevice: CurrentDeviceIdentity,
+        pairedDevices: [PairedDeviceSummary],
+        voiceMemory: VoiceMemoryStatus,
+        family: FamilySnapshot
+    ) {
+        self.unit = unit
+        self.device = device
+        self.settings = settings
+        self.screensaver = screensaver
+        self.music = music
+        self.wake = wake
+        self.auth = auth
+        self.currentDevice = currentDevice
+        self.pairedDevices = pairedDevices
+        self.voiceMemory = voiceMemory
+        self.family = family
+    }
+
+    public var isOwner: Bool {
+        currentDevice.role == .owner
+    }
+}
+
+public struct LinkInviteResponse: Codable, Hashable, Sendable {
+    public let code: String
+    public let scope: String
+    public let unitId: String
+    public let unitName: String
+    public let expiresAtUnix: UInt64
+    public let inviteUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case code, scope
+        case unitId = "unit_id"
+        case unitName = "unit_name"
+        case expiresAtUnix = "expires_at_unix"
+        case inviteUrl = "invite_url"
+    }
+}
+
+public struct OAuthStartResponse: Codable, Hashable, Sendable {
+    public let provider: String
+    public let authorizeUrl: String
+    public let state: String
+    public let expiresAt: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case provider, state
+        case authorizeUrl = "authorize_url"
+        case expiresAt = "expires_at"
+    }
+}
+
+public struct PhotoManifestEntry: Codable, Hashable, Sendable {
+    public let assetId: String
+    public let filename: String
+    public let sha256: String
+    public let uploadedAt: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case filename, sha256
+        case assetId = "asset_id"
+        case uploadedAt = "uploaded_at"
+    }
+}
+
+public struct SyncedAssetsManifest: Codable, Hashable, Sendable {
+    public let albumId: String?
+    public let slug: String?
+    public let assets: [PhotoManifestEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case slug, assets
+        case albumId = "album_id"
+    }
+
+    public init(albumId: String? = nil, slug: String? = nil, assets: [PhotoManifestEntry] = []) {
+        self.albumId = albumId
+        self.slug = slug
+        self.assets = assets
+    }
+}

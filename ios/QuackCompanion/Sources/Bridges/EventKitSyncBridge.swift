@@ -1,20 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 import BackgroundTasks
 import EventKit
 import Foundation
+import os
+import QuackKit
+import UIKit
 
-enum CalendarSyncError: Error, LocalizedError, Sendable {
+public enum CalendarSyncError: Error, LocalizedError, Sendable {
     case calendarAccessDenied
+    case noCalendarsSelected
+    case unauthorized
     case invalidEndpoint
     case invalidResponse
     case serverError(statusCode: Int, message: String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .calendarAccessDenied:
             return "Full calendar access is required to sync family calendars and birthdays."
+        case .noCalendarsSelected:
+            return "Choose at least one iPhone calendar before syncing."
+        case .unauthorized:
+            return "This phone is no longer paired with the display. Pair again to sync calendars."
         case .invalidEndpoint:
             return "Unable to reach the Quack display URL."
         case .invalidResponse:
@@ -25,7 +35,7 @@ enum CalendarSyncError: Error, LocalizedError, Sendable {
     }
 }
 
-private struct UncheckedSendableBGTask: @unchecked Sendable {
+private struct UncheckedSendableCalendarBGTask: @unchecked Sendable {
     let task: BGProcessingTask
 }
 
@@ -63,6 +73,16 @@ private struct EventSyncItem: Encodable, Sendable {
     }
 }
 
+private struct EventSyncServerResponse: Decodable, Sendable {
+    let syncedCount: Int
+    let replacedCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case syncedCount = "synced_count"
+        case replacedCount = "replaced_count"
+    }
+}
+
 private struct EventDedupKey: Hashable, Sendable {
     let title: String
     let month: Int
@@ -70,17 +90,23 @@ private struct EventDedupKey: Hashable, Sendable {
     let kind: String
 }
 
-actor EventKitSyncBridge {
-    static let shared = EventKitSyncBridge()
-    static let backgroundTaskIdentifier = "org.projectquack.companion.calendarsync"
+public actor EventKitSyncBridge {
+    public static let shared = EventKitSyncBridge()
+
+    private static let logger = Logger(subsystem: "org.projectquack.companion", category: "EventKitSync")
+
+    public nonisolated static var backgroundTaskIdentifier: String {
+        "\(Bundle.main.bundleIdentifier ?? "org.projectquack.companion").calendar-sync"
+    }
 
     private static let maxSyncedEvents = 400
     private static let maxTitleLength = 96
+    private static let deviceNamespaceDefaultsKey = "org.projectquack.companion.calendarSourceTag"
 
     private let eventStore = EKEventStore()
     private let session: URLSession
 
-    init() {
+    public init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 30
@@ -88,14 +114,34 @@ actor EventKitSyncBridge {
         self.session = URLSession(configuration: config)
     }
 
+    /// Stable, device-scoped source label so two paired phones in the same household
+    /// never overwrite each other's synced calendar events on the display.
+    public nonisolated static func deviceScopedSourceLabel(pairedDeviceId: String?) -> String {
+        if let pairedDeviceId {
+            let clean = pairedDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                let suffix = String(clean.prefix(12))
+                return "iPhone (\(suffix))"
+            }
+        }
+        let defaults = UserDefaults.standard
+        if let existing = defaults.string(forKey: deviceNamespaceDefaultsKey), !existing.isEmpty {
+            return "iPhone (\(existing))"
+        }
+        let generated = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+        defaults.set(generated, forKey: deviceNamespaceDefaultsKey)
+        return "iPhone (\(generated))"
+    }
+
     // MARK: - Background Sync Registration & Scheduling
 
-    nonisolated static func hasFullAccess() -> Bool {
+    public nonisolated static func hasFullAccess() -> Bool {
         EKEventStore.authorizationStatus(for: .event) == .fullAccess
     }
 
-    nonisolated static func registerBackgroundSync() {
-        BGTaskScheduler.shared.register(
+    @discardableResult
+    public nonisolated static func registerBackgroundSync() -> Bool {
+        let registered = BGTaskScheduler.shared.register(
             forTaskWithIdentifier: backgroundTaskIdentifier,
             using: nil
         ) { task in
@@ -105,35 +151,62 @@ actor EventKitSyncBridge {
             }
             handleBackgroundSyncTask(processingTask)
         }
+        if !registered {
+            logger.error("Failed to register BGProcessingTask '\(backgroundTaskIdentifier, privacy: .public)'")
+        }
+        return registered
     }
 
-    nonisolated static func scheduleBackgroundSync() {
+    @discardableResult
+    public nonisolated static func scheduleBackgroundSync() -> Bool {
         let request = BGProcessingTaskRequest(identifier: backgroundTaskIdentifier)
         request.requiresNetworkConnectivity = true
         request.requiresExternalPower = false
         request.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 60 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            return true
+        } catch {
+            logger.error("Failed to schedule calendar background sync '\(backgroundTaskIdentifier, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     private nonisolated static func handleBackgroundSyncTask(_ task: BGProcessingTask) {
-        scheduleBackgroundSync()
+        _ = scheduleBackgroundSync()
+        let wrappedTask = UncheckedSendableCalendarBGTask(task: task)
 
-        let wrappedTask = UncheckedSendableBGTask(task: task)
         let syncTask = Task {
             guard hasFullAccess() else {
                 wrappedTask.task.setTaskCompleted(success: true)
                 return
             }
 
-            let jobs: [(unit: SavedUnit, baseURL: URL, token: String)] = await MainActor.run {
+            let jobs: [(unit: SavedUnit, baseURL: URL, token: String, sourceLabel: String)] = await MainActor.run {
                 let store = UnitStore()
                 return store.savedUnits.compactMap { unit in
                     guard unit.calendarSyncEnabled,
+                          !unit.syncedCalendarIds.isEmpty,
                           let token = store.token(for: unit.id),
-                          let url = unit.lastKnownEndpointURL ?? unit.remoteURL else {
+                          let url = unit.remoteURL ?? unit.lastKnownEndpointURL else {
                         return nil
                     }
-                    return (unit, url, token)
+                    let label: String
+                    if let persistedLabel = unit.calendarSourceLabel, !persistedLabel.isEmpty {
+                        label = persistedLabel
+                    } else {
+                        // Migrate pre-label records once so future foreground & background syncs
+                        // always share the exact same persisted per-unit namespace.
+                        label = deviceScopedSourceLabel(pairedDeviceId: nil)
+                        store.updateCalendarSync(
+                            unitId: unit.id,
+                            enabled: unit.calendarSyncEnabled,
+                            calendarIds: unit.syncedCalendarIds,
+                            shareWithLinked: unit.shareCalendarWithLinked,
+                            sourceLabel: label
+                        )
+                    }
+                    return (unit, url, token, label)
                 }
             }
 
@@ -149,12 +222,12 @@ actor EventKitSyncBridge {
                     break
                 }
                 do {
-                    let ids = job.unit.syncedCalendarIds.isEmpty ? nil : job.unit.syncedCalendarIds
                     _ = try await EventKitSyncBridge.shared.syncEvents(
                         to: job.baseURL,
                         bearerToken: job.token,
-                        calendarIds: ids,
-                        includeBirthdays: true
+                        calendarIds: job.unit.syncedCalendarIds,
+                        shareWithLinked: job.unit.shareCalendarWithLinked,
+                        sourceLabel: job.sourceLabel
                     )
                 } catch {
                     allSucceeded = false
@@ -169,16 +242,16 @@ actor EventKitSyncBridge {
         }
     }
 
-    // MARK: - EventKit Access & Discovery
+    // MARK: - EventKit Discovery & Sync
 
-    func requestAccess() async throws -> Bool {
+    public func requestAccess() async throws -> Bool {
         if EKEventStore.authorizationStatus(for: .event) == .fullAccess {
             return true
         }
         return try await eventStore.requestFullAccessToEvents()
     }
 
-    func availableCalendars() async throws -> [CalendarSourceInfo] {
+    public func availableCalendars() async throws -> [CalendarSourceInfo] {
         guard try await requestAccess() else {
             throw CalendarSyncError.calendarAccessDenied
         }
@@ -207,52 +280,51 @@ actor EventKitSyncBridge {
             }
     }
 
-    // MARK: - Calendar Event Sync
-
-    func syncEvents(
+    public func syncEvents(
         to endpointBase: URL,
         bearerToken: String,
-        calendarIds: [String]? = nil,
-        includeBirthdays: Bool = true
+        calendarIds: [String],
+        shareWithLinked: Bool = false,
+        sourceLabel: String
     ) async throws -> CalendarSyncSummary {
+        let explicitIds = Set(calendarIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard !explicitIds.isEmpty else {
+            throw CalendarSyncError.noCalendarsSelected
+        }
+
         guard try await requestAccess() else {
             throw CalendarSyncError.calendarAccessDenied
         }
 
         let allCalendars = eventStore.calendars(for: .event)
-        let selectedCalendars = Self.selectCalendars(
-            from: allCalendars,
-            requestedIds: calendarIds,
-            includeBirthdays: includeBirthdays
-        )
-
-        let mappedEvents: [EventSyncItem]
-        if selectedCalendars.isEmpty {
-            mappedEvents = []
-        } else {
-            let now = Date()
-            let cal = Calendar.current
-            let startDate = cal.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
-            let endDate = cal.date(byAdding: .day, value: 366, to: now) ?? now.addingTimeInterval(366 * 86_400)
-
-            let predicate = eventStore.predicateForEvents(
-                withStart: startDate,
-                end: endDate,
-                calendars: selectedCalendars
-            )
-            let rawEvents = eventStore.events(matching: predicate)
-                .sorted { lhs, rhs in
-                    (lhs.startDate ?? .distantFuture) < (rhs.startDate ?? .distantFuture)
-                }
-
-            mappedEvents = Self.mapAndDeduplicate(events: rawEvents, calendar: cal)
+        let selectedCalendars = allCalendars.filter { explicitIds.contains($0.calendarIdentifier) }
+        guard !selectedCalendars.isEmpty else {
+            throw CalendarSyncError.noCalendarsSelected
         }
 
-        let payload = EventSyncPayload(
-            sourceLabel: "iPhone Calendars",
-            events: mappedEvents
+        let now = Date()
+        let cal = Calendar.current
+        let startDate = cal.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+        let endDate = cal.date(byAdding: .day, value: 366, to: now) ?? now.addingTimeInterval(366 * 86_400)
+
+        let predicate = eventStore.predicateForEvents(
+            withStart: startDate,
+            end: endDate,
+            calendars: selectedCalendars
+        )
+        let rawEvents = eventStore.events(matching: predicate)
+            .sorted { ($0.startDate ?? .distantFuture) < ($1.startDate ?? .distantFuture) }
+
+        let mappedEvents = Self.mapAndDeduplicate(
+            events: rawEvents,
+            calendar: cal,
+            shareWithLinked: shareWithLinked
         )
 
+        let cleanSource = sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSource = cleanSource.isEmpty ? Self.deviceScopedSourceLabel(pairedDeviceId: nil) : cleanSource
+
+        let payload = EventSyncPayload(sourceLabel: effectiveSource, events: mappedEvents)
         let url = endpointBase.appendingPathComponent("api/events/sync")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -266,134 +338,70 @@ actor EventKitSyncBridge {
         guard let http = response as? HTTPURLResponse else {
             throw CalendarSyncError.invalidResponse
         }
+        if http.statusCode == 401 {
+            throw CalendarSyncError.unauthorized
+        }
         guard (200..<300).contains(http.statusCode) else {
             let msg = String(data: data, encoding: .utf8) ?? ""
             throw CalendarSyncError.serverError(statusCode: http.statusCode, message: msg)
         }
 
+        let serverDecoded = try? JSONDecoder().decode(EventSyncServerResponse.self, from: data)
         let birthdayCount = mappedEvents.reduce(into: 0) { count, item in
-            if item.kind == "birthday" {
-                count += 1
-            }
+            if item.kind == "birthday" { count += 1 }
         }
-
         return CalendarSyncSummary(
-            syncedCount: mappedEvents.count,
+            syncedCount: serverDecoded?.syncedCount ?? mappedEvents.count,
             birthdayCount: birthdayCount,
             calendarCount: selectedCalendars.count
         )
     }
 
-    // MARK: - Selection & Mapping Helpers
+    // MARK: - Helpers
 
     private nonisolated static func isBirthdayCalendar(_ cal: EKCalendar) -> Bool {
         cal.type == .birthday || cal.source?.sourceType == .birthdays
     }
 
-    private nonisolated static func isSubscribedCalendar(_ cal: EKCalendar) -> Bool {
-        cal.type == .subscription || cal.source?.sourceType == .subscribed
-    }
-
-    private nonisolated static func isSharedOrFamilyCalendar(_ cal: EKCalendar) -> Bool {
-        guard !isSubscribedCalendar(cal) && !isBirthdayCalendar(cal) else {
-            return false
-        }
-        let title = cal.title.lowercased()
-        let sourceTitle = (cal.source?.title ?? "").lowercased()
-        if title.contains("family") || title.contains("shared") || sourceTitle.contains("family") {
-            return true
-        }
-        return cal.isImmutable && cal.type == .calDAV
-    }
-
-    private nonisolated static func selectCalendars(
-        from allCalendars: [EKCalendar],
-        requestedIds: [String]?,
-        includeBirthdays: Bool
-    ) -> [EKCalendar] {
-        if let requestedIds, !requestedIds.isEmpty {
-            let idSet = Set(requestedIds)
-            return allCalendars.filter { cal in
-                idSet.contains(cal.calendarIdentifier) && (includeBirthdays || !isBirthdayCalendar(cal))
-            }
-        }
-
-        let birthdayCalendars = includeBirthdays ? allCalendars.filter { isBirthdayCalendar($0) } : []
-        if !birthdayCalendars.isEmpty {
-            let familyShared = allCalendars.filter { isSharedOrFamilyCalendar($0) }
-            var seen = Set<String>()
-            var combined: [EKCalendar] = []
-            for cal in birthdayCalendars + familyShared {
-                if seen.insert(cal.calendarIdentifier).inserted {
-                    combined.append(cal)
-                }
-            }
-            return combined
-        }
-
-        return allCalendars.filter { cal in
-            !isSubscribedCalendar(cal) && (includeBirthdays || !isBirthdayCalendar(cal))
-        }
-    }
-
     private nonisolated static func mapAndDeduplicate(
         events: [EKEvent],
-        calendar: Calendar
+        calendar: Calendar,
+        shareWithLinked: Bool
     ) -> [EventSyncItem] {
         var seenKeys = Set<EventDedupKey>()
         var result: [EventSyncItem] = []
         result.reserveCapacity(min(events.count, maxSyncedEvents))
 
         for ev in events {
-            if result.count >= maxSyncedEvents {
-                break
-            }
-
-            guard let startDate = ev.startDate else {
-                continue
-            }
-
+            if result.count >= maxSyncedEvents { break }
+            guard let startDate = ev.startDate else { continue }
             let rawTitle = (ev.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawTitle.isEmpty else {
-                continue
-            }
+            guard !rawTitle.isEmpty else { continue }
 
             let cleanTitle = String(rawTitle.prefix(maxTitleLength))
             let month = calendar.component(.month, from: startDate)
             let day = calendar.component(.day, from: startDate)
             let eventYear = calendar.component(.year, from: startDate)
-
             let isBirthdayCal = ev.calendar.map { isBirthdayCalendar($0) } ?? false
             let kind = inferKind(title: cleanTitle, isBirthdayCalendar: isBirthdayCal)
 
-            let dedupKey = EventDedupKey(
-                title: cleanTitle.lowercased(),
-                month: month,
-                day: day,
-                kind: kind
-            )
-            guard seenKeys.insert(dedupKey).inserted else {
-                continue
-            }
+            let dedupKey = EventDedupKey(title: cleanTitle.lowercased(), month: month, day: day, kind: kind)
+            guard seenKeys.insert(dedupKey).inserted else { continue }
 
             let person = (kind == "birthday") ? extractPersonName(from: cleanTitle) : nil
             let year: Int?
             let recurringYearly: Bool
-            let shareWithLinked: Bool
+            let allowLinkedShare: Bool
 
             switch kind {
-            case "birthday":
+            case "birthday", "anniversary":
                 year = extractBirthYear(from: cleanTitle, notes: ev.notes, eventYear: eventYear)
                 recurringYearly = true
-                shareWithLinked = true
-            case "anniversary":
-                year = extractBirthYear(from: cleanTitle, notes: ev.notes, eventYear: eventYear)
-                recurringYearly = true
-                shareWithLinked = true
+                allowLinkedShare = shareWithLinked
             default:
                 year = eventYear
                 recurringYearly = ev.hasRecurrenceRules
-                shareWithLinked = false
+                allowLinkedShare = false
             }
 
             let rawId = (ev.eventIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -411,71 +419,35 @@ actor EventKitSyncBridge {
                     year: year,
                     recurringYearly: recurringYearly,
                     person: person,
-                    shareWithLinked: shareWithLinked
+                    shareWithLinked: allowLinkedShare
                 )
             )
         }
-
         return result
     }
 
     private nonisolated static func inferKind(title: String, isBirthdayCalendar: Bool) -> String {
-        if isBirthdayCalendar {
-            return "birthday"
-        }
+        if isBirthdayCalendar { return "birthday" }
         let lower = title.lowercased()
-        if lower.contains("birthday") || lower.contains("b-day") || lower.contains("bday") || lower.contains("compleanno") {
-            return "birthday"
-        }
-        if lower.contains("anniversary") || lower.contains("anniversario") {
-            return "anniversary"
-        }
+        if lower.contains("birthday") || lower.contains("b-day") || lower.contains("bday") { return "birthday" }
+        if lower.contains("anniversary") { return "anniversary" }
         return "event"
     }
 
     private nonisolated static func extractPersonName(from title: String) -> String? {
         var cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffixes = [
-            "'s birthday",
-            "\u{2019}s birthday",
-            "'s bday",
-            "\u{2019}s bday",
-            " birthday",
-            " bday"
-        ]
+        let suffixes = ["'s birthday", "\u{2019}s birthday", "'s bday", "\u{2019}s bday", " birthday", " bday"]
         let lower = cleaned.lowercased()
-        for suffix in suffixes {
-            if lower.hasSuffix(suffix) {
-                let endIdx = cleaned.index(cleaned.endIndex, offsetBy: -suffix.count)
-                cleaned = String(cleaned[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-                break
-            }
+        for suffix in suffixes where lower.hasSuffix(suffix) {
+            let endIdx = cleaned.index(cleaned.endIndex, offsetBy: -suffix.count)
+            cleaned = String(cleaned[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
         }
-
-        let prefixes = [
-            "birthday:",
-            "birthday of ",
-            "compleanno di ",
-            "compleanno:"
-        ]
-        let lowerAfterSuffix = cleaned.lowercased()
-        for prefix in prefixes {
-            if lowerAfterSuffix.hasPrefix(prefix) {
-                let startIdx = cleaned.index(cleaned.startIndex, offsetBy: prefix.count)
-                cleaned = String(cleaned[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                break
-            }
-        }
-
-        if cleaned.isEmpty {
-            return nil
-        }
-        return String(cleaned.prefix(64))
+        return cleaned.isEmpty ? nil : String(cleaned.prefix(64))
     }
 
     private nonisolated static func extractBirthYear(from title: String, notes: String?, eventYear: Int) -> Int? {
-        let candidates = [title, notes ?? ""]
-        for text in candidates where !text.isEmpty {
+        for text in [title, notes ?? ""] where !text.isEmpty {
             let tokens = text.components(separatedBy: CharacterSet.decimalDigits.inverted)
             for token in tokens where token.count == 4 {
                 if let parsed = Int(token), parsed >= 1900, parsed < eventYear {

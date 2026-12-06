@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+//
+// Shared Xcode build configuration. Create a gitignored `LocalSigning.xcconfig`
+// alongside this file (copy `LocalSigning.xcconfig.example`) to inject your
+// Apple Developer Org Team ID and custom bundle ID prefix for TestFlight.
+
+QUACK_BUNDLE_ID_PREFIX = org.projectquack
+
+#include? "LocalSigning.xcconfig"

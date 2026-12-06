@@ -4,8 +4,8 @@
 <dict>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>org.projectquack.companion.photosync</string>
-		<string>org.projectquack.companion.calendarsync</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).photo-sync</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).calendar-sync</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
@@ -29,7 +29,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleURLName</key>
-			<string>org.projectquack.companion</string>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>quack</string>
@@ -38,8 +38,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>LSRequiresIPhoneOS</key>
-	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
@@ -50,25 +50,44 @@
 		<string>_quack._tcp</string>
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Quack Companion syncs your chosen family calendars and contact birthdays to your Quack display without storing your Apple Account on the display.</string>
-	<key>NSCalendarsUsageDescription</key>
-	<string>Quack Companion syncs your chosen family calendars and contact birthdays to your Quack display without storing your Apple Account on the display.</string>
+	<string>Quack reads upcoming events and birthdays from your chosen iPhone calendars to display them on your home screen.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Quack Companion uses your camera to scan the pairing QR code shown on your Quack display.</string>
+	<string>Quack optionally uses the camera if you choose QR pairing instead of automatic Wi-Fi discovery.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Quack Companion finds Project Quack displays on your home Wi-Fi so you can control them and sync photos.</string>
+	<string>Quack discovers your home displays on Wi-Fi automatically for zero-QR pairing and local control.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Quack Companion syncs photos from albums you choose to your Quack display's screen saver.</string>
-	<key>UIApplicationSceneManifest</key>
-	<dict>
-		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
-	</dict>
+	<string>Quack syncs selected iPhone photo albums to your display’s Photo Frame over local Wi-Fi with location tags stripped.</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>DMSans-Regular-subset.ttf</string>
+		<string>DMSans-Medium-subset.ttf</string>
+		<string>DMSans-Bold-subset.ttf</string>
+		<string>DMSans-Medium-tnum-subset.ttf</string>
+		<string>DMSans-Bold-tnum-subset.ttf</string>
+		<string>Heebo-Regular.ttf</string>
+		<string>Heebo-Bold.ttf</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>

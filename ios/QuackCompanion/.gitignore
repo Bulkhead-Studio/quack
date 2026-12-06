@@ -1,0 +1,10 @@
+# Generated Xcode / SwiftPM artifacts
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+# Local Apple Developer Org signing config (never commit Team IDs or secrets)
+Config/LocalSigning.xcconfig
+Config/*.p8

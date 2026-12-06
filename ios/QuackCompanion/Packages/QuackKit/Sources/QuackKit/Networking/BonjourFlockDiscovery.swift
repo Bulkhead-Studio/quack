@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 import Darwin
 import Foundation
 import Network
+import Observation
 
+/// Zero-config Bonjour (`_quack._tcp`) flock detector using Apple's `Network.framework`.
+/// Automatically resolves IPv4/IPv6 LAN addresses and probes public `GET /api/info`
+/// so newly powered-on Quack displays appear immediately with name and firmware version.
 @MainActor
-final class BonjourDiscovery: ObservableObject {
-    @Published private(set) var discoveredUnits: [DiscoveredUnit] = []
-    @Published private(set) var isScanning: Bool = false
-    @Published private(set) var lastError: String?
+@Observable
+public final class BonjourFlockDiscovery {
+    public private(set) var discoveredUnits: [DiscoveredUnit] = []
+    public private(set) var isScanning: Bool = false
+    public private(set) var lastError: String?
 
+    private let apiClient: any QuackAPIClientProtocol
     private let browserQueue = DispatchQueue(label: "org.projectquack.companion.bonjour")
     private var browser: NWBrowser?
     private var rawResultsById: [String: RawDiscoveryItem] = [:]
     private var resolvedUnitsById: [String: DiscoveredUnit] = [:]
     private var activeResolutions: [String: EndpointResolver] = [:]
+    private var resolutionGenerations: [String: UInt64] = [:]
+    private var nextResolutionGeneration: UInt64 = 0
+    private var activeProbes: [String: Task<Void, Never>] = [:]
+    private var probeGenerations: [String: UInt64] = [:]
+    private var nextProbeGeneration: UInt64 = 0
+    private var browserGeneration: UInt64 = 0
 
     private struct RawDiscoveryItem {
         let id: String
@@ -24,7 +37,18 @@ final class BonjourDiscovery: ObservableObject {
         let txtValues: [String: String]
     }
 
-    func start() {
+    public init(apiClient: any QuackAPIClientProtocol = QuackAPIClient.shared) {
+        self.apiClient = apiClient
+    }
+
+    public func injectDemoUnits(_ units: [DiscoveredUnit]) {
+        stop()
+        resolvedUnitsById = Dictionary(uniqueKeysWithValues: units.map { ($0.id, $0) })
+        publishSortedUnits()
+        isScanning = true
+    }
+
+    public func start() {
         guard browser == nil else { return }
 
         let parameters = NWParameters.tcp
@@ -36,10 +60,13 @@ final class BonjourDiscovery: ObservableObject {
             domain: nil
         )
         let newBrowser = NWBrowser(for: descriptor, using: parameters)
+        browserGeneration &+= 1
+        let myBrowserGen = browserGeneration
 
         newBrowser.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
-                self?.handleBrowserState(state)
+                guard let self, self.browserGeneration == myBrowserGen else { return }
+                self.handleBrowserState(state)
             }
         }
 
@@ -60,7 +87,8 @@ final class BonjourDiscovery: ObservableObject {
                 )
             }
             Task { @MainActor [weak self] in
-                self?.applyBrowseSnapshots(snapshots)
+                guard let self, self.browserGeneration == myBrowserGen else { return }
+                self.applyBrowseSnapshots(snapshots)
             }
         }
 
@@ -70,18 +98,25 @@ final class BonjourDiscovery: ObservableObject {
         newBrowser.start(queue: browserQueue)
     }
 
-    func stop() {
+    public func stop() {
+        browserGeneration &+= 1
         browser?.cancel()
         browser = nil
         for resolver in activeResolutions.values {
             resolver.cancel()
         }
         activeResolutions.removeAll()
+        resolutionGenerations.removeAll()
+        for probe in activeProbes.values {
+            probe.cancel()
+        }
+        activeProbes.removeAll()
+        probeGenerations.removeAll()
         rawResultsById.removeAll()
         isScanning = false
     }
 
-    func refresh() {
+    public func refresh() {
         stop()
         resolvedUnitsById.removeAll()
         discoveredUnits = []
@@ -112,6 +147,9 @@ final class BonjourDiscovery: ObservableObject {
             rawResultsById.removeValue(forKey: staleId)
             resolvedUnitsById.removeValue(forKey: staleId)
             activeResolutions.removeValue(forKey: staleId)?.cancel()
+            resolutionGenerations.removeValue(forKey: staleId)
+            activeProbes.removeValue(forKey: staleId)?.cancel()
+            probeGenerations.removeValue(forKey: staleId)
         }
 
         for snapshot in snapshots {
@@ -142,24 +180,38 @@ final class BonjourDiscovery: ObservableObject {
                 port: existing.port,
                 basePath: updatedPath,
                 protocolVersion: updatedVersion,
-                txtHost: updatedTxtHost
+                txtHost: updatedTxtHost,
+                probedInfo: existing.probedInfo
             )
+            if existing.probedInfo == nil {
+                probeInfoIfNeeded(for: resolvedUnitsById[item.id]!)
+            }
             return
         }
 
         guard activeResolutions[item.id] == nil else { return }
 
         let resolver = EndpointResolver(endpoint: item.endpoint, queue: browserQueue)
+        nextResolutionGeneration &+= 1
+        let myResGen = nextResolutionGeneration
+        let myBrowserGen = browserGeneration
         activeResolutions[item.id] = resolver
+        resolutionGenerations[item.id] = myResGen
         resolver.resolve { [weak self] outcome in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.browserGeneration == myBrowserGen,
+                      self.resolutionGenerations[item.id] == myResGen else {
+                    return
+                }
                 self.activeResolutions.removeValue(forKey: item.id)
+                self.resolutionGenerations.removeValue(forKey: item.id)
                 guard let latestItem = self.rawResultsById[item.id] else { return }
 
+                let resolvedUnit: DiscoveredUnit?
                 switch outcome {
                 case .success(let resolved):
-                    let unit = DiscoveredUnit(
+                    resolvedUnit = DiscoveredUnit(
                         id: latestItem.id,
                         serviceName: latestItem.serviceName,
                         friendlyName: Self.friendlyName(from: latestItem.txtValues, fallback: latestItem.serviceName),
@@ -169,12 +221,10 @@ final class BonjourDiscovery: ObservableObject {
                         protocolVersion: latestItem.txtValues["v"] ?? "1",
                         txtHost: latestItem.txtValues["host"]
                     )
-                    self.resolvedUnitsById[latestItem.id] = unit
-                    self.publishSortedUnits()
                 case .failure:
                     if let txtHost = latestItem.txtValues["host"], !txtHost.isEmpty {
                         let port = UInt16(latestItem.txtValues["port"] ?? "") ?? 8080
-                        let unit = DiscoveredUnit(
+                        resolvedUnit = DiscoveredUnit(
                             id: latestItem.id,
                             serviceName: latestItem.serviceName,
                             friendlyName: Self.friendlyName(from: latestItem.txtValues, fallback: latestItem.serviceName),
@@ -184,17 +234,57 @@ final class BonjourDiscovery: ObservableObject {
                             protocolVersion: latestItem.txtValues["v"] ?? "1",
                             txtHost: txtHost
                         )
-                        self.resolvedUnitsById[latestItem.id] = unit
-                        self.publishSortedUnits()
+                    } else {
+                        resolvedUnit = nil
                     }
                 }
+
+                if let resolvedUnit {
+                    self.resolvedUnitsById[latestItem.id] = resolvedUnit
+                    self.publishSortedUnits()
+                    self.probeInfoIfNeeded(for: resolvedUnit)
+                }
+            }
+        }
+    }
+
+    private func probeInfoIfNeeded(for unit: DiscoveredUnit) {
+        guard activeProbes[unit.id] == nil, let baseURL = unit.baseURL else { return }
+        let client = apiClient
+        let unitKey = unit.id
+        nextProbeGeneration &+= 1
+        let myGen = nextProbeGeneration
+        probeGenerations[unitKey] = myGen
+
+        activeProbes[unitKey] = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    guard let self, self.probeGenerations[unitKey] == myGen else { return }
+                    self.activeProbes.removeValue(forKey: unitKey)
+                }
+            }
+            guard !Task.isCancelled,
+                  let info = try? await client.fetchInfo(baseURL: baseURL, bearerToken: nil),
+                  !Task.isCancelled else {
+                return
+            }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.probeGenerations[unitKey] == myGen,
+                      var current = self.resolvedUnitsById[unitKey],
+                      current.baseURL == baseURL else {
+                    return
+                }
+                current.probedInfo = info
+                self.resolvedUnitsById[unitKey] = current
+                self.publishSortedUnits()
             }
         }
     }
 
     private func publishSortedUnits() {
         discoveredUnits = resolvedUnitsById.values.sorted {
-            $0.friendlyName.localizedCaseInsensitiveCompare($1.friendlyName) == .orderedAscending
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
     }
 
@@ -262,9 +352,7 @@ private final class EndpointResolver: @unchecked Sendable {
                 } else {
                     self.finish(with: .failure(EndpointResolutionError.missingEndpoint))
                 }
-            case .failed:
-                self.finish(with: .failure(EndpointResolutionError.failed))
-            case .cancelled:
+            case .failed, .cancelled:
                 self.finish(with: .failure(EndpointResolutionError.failed))
             default:
                 break
@@ -310,7 +398,8 @@ private final class EndpointResolver: @unchecked Sendable {
                 guard inet_ntop(AF_INET6, baseAddress, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
                     return nil
                 }
-                return String(cString: buffer)
+                let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                return String(decoding: utf8Bytes, as: UTF8.self)
             }
             guard let formatted else { return nil }
             if let interface = address.interface, formatted.hasPrefix("fe80:") {

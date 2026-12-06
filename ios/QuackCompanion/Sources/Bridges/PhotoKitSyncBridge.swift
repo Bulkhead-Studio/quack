@@ -1,27 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 import BackgroundTasks
-import CoreLocation
 import Foundation
 import ImageIO
+import os
 import Photos
 import PhotosUI
+import QuackKit
 import UniformTypeIdentifiers
 
-enum PhotoSyncError: Error, LocalizedError {
+public enum PhotoSyncError: Error, LocalizedError, Sendable {
     case photoLibraryDenied
+    case albumUnavailable(String)
+    case unauthorized
     case missingConnectionInfo
     case invalidEndpoint
     case invalidResponse
     case serverError(statusCode: Int, message: String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .photoLibraryDenied:
-            return "Photo library permission is required to link an album."
+            return "Photo library permission is required to link an Apple Photos album."
+        case .albumUnavailable(let label):
+            return "Album \"\(label)\" is not accessible on this iPhone right now. Skipped sync to protect display photos."
+        case .unauthorized:
+            return "This phone is no longer paired with the display. Pair again to sync photos."
         case .missingConnectionInfo:
-            return "This display needs to be paired before syncing photos."
+            return "Pair this display before syncing photos."
         case .invalidEndpoint:
             return "Unable to reach the Quack display URL."
         case .invalidResponse:
@@ -32,68 +40,50 @@ enum PhotoSyncError: Error, LocalizedError {
     }
 }
 
-struct PickPhotosResult: Codable, Sendable {
-    let uploaded: Int
-    let failed: Int
-    let total: Int
-    let album: String
-    let albumLabel: String
+public struct PickerResultsBox: @unchecked Sendable {
+    public let items: [PHPickerResult]
+    public init(_ items: [PHPickerResult]) {
+        self.items = items
+    }
+}
+
+public struct PickPhotosResult: Codable, Hashable, Sendable {
+    public let uploaded: Int
+    public let failed: Int
+    public let total: Int
+    public let album: String
+    public let albumLabel: String
 }
 
 private struct PhotoAssetMetadata: Sendable {
     let localIdentifier: String
     let creationDate: Date?
-    let latitude: Double?
-    let longitude: Double?
 }
 
-private struct CoarseLocation: Sendable {
-    let city: String?
-    let country: String?
+private enum CollectionScanResult: Sendable {
+    case accessible(assets: [PhotoAssetMetadata], allowDeletions: Bool)
+    case unavailable(reason: String)
 }
 
-private actor GeocodeCache {
-    private var cache: [String: CoarseLocation] = [:]
+private struct UncheckedSendableBGTask: @unchecked Sendable {
+    let task: BGProcessingTask
+}
 
-    func lookup(latitude: Double, longitude: Double) async -> CoarseLocation {
-        // ~5 km grid key so we never leak exact coordinates or hammer CLGeocoder.
-        let latBucket = Int((latitude / 0.05).rounded())
-        let lonBucket = Int((longitude / 0.05).rounded())
-        let key = "\(latBucket):\(lonBucket)"
+public actor PhotoKitSyncBridge {
+    public static let shared = PhotoKitSyncBridge()
 
-        if let cached = cache[key] {
-            return cached
-        }
+    private static let logger = Logger(subsystem: "org.projectquack.companion", category: "PhotoKitSync")
 
-        let location = CLLocation(latitude: latitude, longitude: longitude)
-        do {
-            let placemarks = try await CLGeocoder().reverseGeocodeLocation(location)
-            let first = placemarks.first
-            let coarse = CoarseLocation(
-                city: first?.locality ?? first?.subAdministrativeArea ?? first?.administrativeArea,
-                country: first?.country
-            )
-            cache[key] = coarse
-            return coarse
-        } catch {
-            let empty = CoarseLocation(city: nil, country: nil)
-            cache[key] = empty
-            return empty
-        }
+    public nonisolated static var backgroundTaskIdentifier: String {
+        "\(Bundle.main.bundleIdentifier ?? "org.projectquack.companion").photo-sync"
     }
-}
-
-actor PhotoKitSyncBridge {
-    static let shared = PhotoKitSyncBridge()
-    static let backgroundTaskIdentifier = "org.projectquack.companion.photosync"
 
     private static let maxLongEdgePixels = 1600
     private static let jpegQuality: CGFloat = 0.85
 
-    private let geocodeCache = GeocodeCache()
     private let session: URLSession
 
-    init() {
+    public init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 120
@@ -103,8 +93,9 @@ actor PhotoKitSyncBridge {
 
     // MARK: - Background Sync Registration & Scheduling
 
-    nonisolated static func registerBackgroundSync() {
-        BGTaskScheduler.shared.register(
+    @discardableResult
+    public nonisolated static func registerBackgroundSync() -> Bool {
+        let registered = BGTaskScheduler.shared.register(
             forTaskWithIdentifier: backgroundTaskIdentifier,
             using: nil
         ) { task in
@@ -114,18 +105,30 @@ actor PhotoKitSyncBridge {
             }
             handleBackgroundSyncTask(processingTask)
         }
+        if !registered {
+            logger.error("Failed to register BGProcessingTask '\(backgroundTaskIdentifier, privacy: .public)'")
+        }
+        return registered
     }
 
-    nonisolated static func scheduleBackgroundSync() {
+    @discardableResult
+    public nonisolated static func scheduleBackgroundSync() -> Bool {
         let request = BGProcessingTaskRequest(identifier: backgroundTaskIdentifier)
         request.requiresNetworkConnectivity = true
         request.requiresExternalPower = true
         request.earliestBeginDate = Date(timeIntervalSinceNow: 4 * 60 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            return true
+        } catch {
+            logger.error("Failed to schedule photo background sync '\(backgroundTaskIdentifier, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     private nonisolated static func handleBackgroundSyncTask(_ task: BGProcessingTask) {
-        scheduleBackgroundSync()
+        _ = scheduleBackgroundSync()
+        let wrappedTask = UncheckedSendableBGTask(task: task)
 
         let syncTask = Task {
             let jobs: [(unit: SavedUnit, baseURL: URL, token: String)] = await MainActor.run {
@@ -133,7 +136,7 @@ actor PhotoKitSyncBridge {
                 return store.savedUnits.compactMap { unit in
                     guard !unit.linkedAlbums.isEmpty,
                           let token = store.token(for: unit.id),
-                          let url = unit.lastKnownEndpointURL ?? unit.remoteURL else {
+                          let url = unit.remoteURL ?? unit.lastKnownEndpointURL else {
                         return nil
                     }
                     return (unit, url, token)
@@ -141,7 +144,7 @@ actor PhotoKitSyncBridge {
             }
 
             guard !jobs.isEmpty else {
-                task.setTaskCompleted(success: true)
+                wrappedTask.task.setTaskCompleted(success: true)
                 return
             }
 
@@ -163,13 +166,17 @@ actor PhotoKitSyncBridge {
                             bearerToken: job.token,
                             progressHandler: { _ in }
                         )
-                        await MainActor.run {
-                            let store = UnitStore()
-                            store.updateAlbumSyncStats(
-                                unitId: job.unit.id,
-                                albumId: album.id,
-                                syncedCount: summary.totalInAlbum
-                            )
+                        if summary.failed == 0 {
+                            await MainActor.run {
+                                let store = UnitStore()
+                                store.updateAlbumSyncStats(
+                                    unitId: job.unit.id,
+                                    albumId: album.id,
+                                    syncedCount: summary.totalInAlbum
+                                )
+                            }
+                        } else {
+                            allSucceeded = false
                         }
                     } catch {
                         allSucceeded = false
@@ -177,7 +184,7 @@ actor PhotoKitSyncBridge {
                 }
             }
 
-            task.setTaskCompleted(success: allSucceeded && !Task.isCancelled)
+            wrappedTask.task.setTaskCompleted(success: allSucceeded && !Task.isCancelled)
         }
 
         task.expirationHandler = {
@@ -187,7 +194,7 @@ actor PhotoKitSyncBridge {
 
     // MARK: - Album Discovery (PHPhotoLibrary)
 
-    func requestAuthorizationAndListAlbums() async throws -> [PhotoAlbumInfo] {
+    public func requestAuthorizationAndListAlbums() async throws -> [PhotoAlbumInfo] {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
             throw PhotoSyncError.photoLibraryDenied
@@ -273,13 +280,14 @@ actor PhotoKitSyncBridge {
 
     // MARK: - PHPicker Direct Upload
 
-    func uploadPickedPhotos(
-        _ results: [PHPickerResult],
+    public func uploadPickedPhotos(
+        _ box: PickerResultsBox,
         albumLabel: String,
         baseURL: URL,
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> PickPhotosResult {
+        let results = box.items
         let cleanLabel = albumLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveLabel = cleanLabel.isEmpty ? "Shared from iPhone" : cleanLabel
         let slug = LinkedAlbum.makeSlug(label: effectiveLabel, identifier: "manual-picker")
@@ -290,7 +298,6 @@ actor PhotoKitSyncBridge {
 
         for (index, result) in results.enumerated() {
             if Task.isCancelled { break }
-
             progressHandler(
                 SyncProgress(
                     albumSlug: slug,
@@ -301,23 +308,25 @@ actor PhotoKitSyncBridge {
                     uploaded: uploaded,
                     deleted: 0,
                     failed: failed,
-                    message: "Preparing photo \(index + 1) of \(total)..."
+                    message: "Uploading photo \(index + 1) of \(total)…"
                 )
             )
-
             do {
                 let prepared = try await prepareJPEGFromPickerResult(result)
                 try await uploadJPEG(
                     prepared.jpegData,
                     assetId: prepared.assetId,
                     takenAt: prepared.takenAt,
-                    coarseLocation: prepared.location,
                     albumSlug: slug,
                     albumLabel: effectiveLabel,
                     baseURL: baseURL,
                     bearerToken: bearerToken
                 )
                 uploaded += 1
+            } catch PhotoSyncError.unauthorized {
+                throw PhotoSyncError.unauthorized
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failed += 1
             }
@@ -333,7 +342,9 @@ actor PhotoKitSyncBridge {
                 uploaded: uploaded,
                 deleted: 0,
                 failed: failed,
-                message: "Uploaded \(uploaded) of \(total) photos."
+                message: failed > 0
+                    ? "Uploaded \(uploaded) of \(total) photos (\(failed) failed)."
+                    : "Uploaded \(uploaded) of \(total) photos."
             )
         )
 
@@ -348,7 +359,7 @@ actor PhotoKitSyncBridge {
 
     // MARK: - Incremental Delta & Revocation Sync
 
-    func syncAlbum(
+    public func syncAlbum(
         _ album: LinkedAlbum,
         baseURL: URL,
         bearerToken: String,
@@ -364,12 +375,22 @@ actor PhotoKitSyncBridge {
                 uploaded: 0,
                 deleted: 0,
                 failed: 0,
-                message: "Checking \(album.label)..."
+                message: "Checking \(album.label)…"
             )
         )
 
-        let localAssets = fetchImageMetadata(inCollectionId: album.id)
-        let localIdSet = Set(localAssets.map(\.localIdentifier))
+        let scanResult = scanCollection(id: album.id)
+        let localAssets: [PhotoAssetMetadata]
+        let allowDeletions: Bool
+        switch scanResult {
+        case .accessible(let assets, let canDelete):
+            localAssets = assets
+            allowDeletions = canDelete
+        case .unavailable:
+            throw PhotoSyncError.albumUnavailable(album.label)
+        }
+
+        let localById = Dictionary(uniqueKeysWithValues: localAssets.map { ($0.localIdentifier, $0) })
 
         let remoteAssetIds = try await fetchSyncedAssetIds(
             albumSlug: album.slug,
@@ -377,17 +398,21 @@ actor PhotoKitSyncBridge {
             bearerToken: bearerToken
         )
 
-        let toUpload = localAssets.filter { !remoteAssetIds.contains($0.localIdentifier) }
-        let toDelete = remoteAssetIds.filter { !localIdSet.contains($0) }.sorted()
+        let plan = PhotoDeltaPlan.compute(
+            localAssetIds: localAssets.map(\.localIdentifier),
+            remoteAssetIds: remoteAssetIds,
+            allowDeletions: allowDeletions
+        )
 
-        let totalWork = toUpload.count + toDelete.count
+        let totalWork = plan.totalOperations
         var processed = 0
         var uploadedCount = 0
         var deletedCount = 0
         var failedCount = 0
 
-        for asset in toUpload {
+        for assetId in plan.assetIdsToUpload {
             if Task.isCancelled { break }
+            guard let asset = localById[assetId] else { continue }
             processed += 1
             progressHandler(
                 SyncProgress(
@@ -399,36 +424,31 @@ actor PhotoKitSyncBridge {
                     uploaded: uploadedCount,
                     deleted: deletedCount,
                     failed: failedCount,
-                    message: "Syncing \(album.label) (\(processed)/\(max(totalWork, 1)))..."
+                    message: "Syncing \(album.label) (\(processed)/\(max(totalWork, 1)))…"
                 )
             )
-
             do {
                 let jpegData = try await loadDownscaledJPEG(forAssetId: asset.localIdentifier)
-                let coarse: CoarseLocation?
-                if let lat = asset.latitude, let lon = asset.longitude {
-                    coarse = await geocodeCache.lookup(latitude: lat, longitude: lon)
-                } else {
-                    coarse = nil
-                }
-
                 try await uploadJPEG(
                     jpegData,
                     assetId: asset.localIdentifier,
                     takenAt: asset.creationDate,
-                    coarseLocation: coarse,
                     albumSlug: album.slug,
                     albumLabel: album.label,
                     baseURL: baseURL,
                     bearerToken: bearerToken
                 )
                 uploadedCount += 1
+            } catch PhotoSyncError.unauthorized {
+                throw PhotoSyncError.unauthorized
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failedCount += 1
             }
         }
 
-        for staleId in toDelete {
+        for staleId in plan.assetIdsToDelete {
             if Task.isCancelled { break }
             processed += 1
             progressHandler(
@@ -441,10 +461,9 @@ actor PhotoKitSyncBridge {
                     uploaded: uploadedCount,
                     deleted: deletedCount,
                     failed: failedCount,
-                    message: "Removing deleted photos from \(album.label)..."
+                    message: "Removing deleted photos from \(album.label)…"
                 )
             )
-
             do {
                 try await deleteRemoteAsset(
                     assetId: staleId,
@@ -453,6 +472,10 @@ actor PhotoKitSyncBridge {
                     bearerToken: bearerToken
                 )
                 deletedCount += 1
+            } catch PhotoSyncError.unauthorized {
+                throw PhotoSyncError.unauthorized
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failedCount += 1
             }
@@ -468,7 +491,9 @@ actor PhotoKitSyncBridge {
                 uploaded: uploadedCount,
                 deleted: deletedCount,
                 failed: failedCount,
-                message: "\(album.label) up to date."
+                message: failedCount > 0
+                    ? "\(album.label): \(uploadedCount) synced, \(failedCount) failed."
+                    : "\(album.label) up to date."
             )
         )
 
@@ -489,46 +514,22 @@ actor PhotoKitSyncBridge {
         baseURL: URL,
         bearerToken: String
     ) async throws -> Set<String> {
-        guard var components = URLComponents(
-            url: baseURL.appendingPathComponent("api/photos/synced"),
-            resolvingAgainstBaseURL: false
-        ) else {
-            throw PhotoSyncError.invalidEndpoint
+        do {
+            let manifest = try await QuackAPIClient.shared.fetchSyncedManifest(
+                baseURL: baseURL,
+                bearerToken: bearerToken,
+                albumSlug: albumSlug
+            )
+            return Set(manifest.assets.map(\.assetId))
+        } catch QuackAPIError.unauthorized {
+            throw PhotoSyncError.unauthorized
         }
-        components.queryItems = [URLQueryItem(name: "album", value: albumSlug)]
-        guard let url = components.url else {
-            throw PhotoSyncError.invalidEndpoint
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("ios-native", forHTTPHeaderField: "X-Quack-Client")
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw PhotoSyncError.invalidResponse
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let msg = String(data: data, encoding: .utf8) ?? ""
-            throw PhotoSyncError.serverError(statusCode: http.statusCode, message: msg)
-        }
-
-        let decoder = JSONDecoder()
-        if let decoded = try? decoder.decode(SyncedAssetsResponse.self, from: data) {
-            return Set(decoded.resolvedAssetIds)
-        }
-        if let rawList = try? decoder.decode([String].self, from: data) {
-            return Set(rawList)
-        }
-        return []
     }
 
     private func uploadJPEG(
         _ jpegData: Data,
         assetId: String,
         takenAt: Date?,
-        coarseLocation: CoarseLocation?,
         albumSlug: String,
         albumLabel: String,
         baseURL: URL,
@@ -544,22 +545,21 @@ actor PhotoKitSyncBridge {
         request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
         request.setValue(sanitizeHeader(albumSlug), forHTTPHeaderField: "X-Quack-Album")
         request.setValue(sanitizeHeader(albumLabel), forHTTPHeaderField: "X-Quack-Album-Label")
+        if let encodedLabel = albumLabel.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            request.setValue(encodedLabel, forHTTPHeaderField: "X-Quack-Album-Label-Utf8")
+        }
         request.setValue(sanitizeHeader(assetId), forHTTPHeaderField: "X-Quack-Asset-Id")
 
         if let takenAt {
-            let epoch = Int(takenAt.timeIntervalSince1970)
-            request.setValue(String(epoch), forHTTPHeaderField: "X-Quack-Taken-At")
-        }
-        if let city = coarseLocation?.city, !city.isEmpty {
-            request.setValue(sanitizeHeader(city), forHTTPHeaderField: "X-Quack-City")
-        }
-        if let country = coarseLocation?.country, !country.isEmpty {
-            request.setValue(sanitizeHeader(country), forHTTPHeaderField: "X-Quack-Country")
+            request.setValue(String(Int(takenAt.timeIntervalSince1970)), forHTTPHeaderField: "X-Quack-Taken-At")
         }
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw PhotoSyncError.invalidResponse
+        }
+        if http.statusCode == 401 {
+            throw PhotoSyncError.unauthorized
         }
         guard (200..<300).contains(http.statusCode) else {
             let msg = String(data: data, encoding: .utf8) ?? ""
@@ -596,21 +596,29 @@ actor PhotoKitSyncBridge {
         guard let http = response as? HTTPURLResponse else {
             throw PhotoSyncError.invalidResponse
         }
+        if http.statusCode == 401 {
+            throw PhotoSyncError.unauthorized
+        }
         guard (200..<300).contains(http.statusCode) || http.statusCode == 404 else {
             let msg = String(data: data, encoding: .utf8) ?? ""
             throw PhotoSyncError.serverError(statusCode: http.statusCode, message: msg)
         }
     }
 
-    // MARK: - Memory-Safe ImageIO Downscaling
+    // MARK: - Memory-Safe ImageIO Downscaling (Strict Zero-GPS / Zero-Network-Geocode)
 
-    private func fetchImageMetadata(inCollectionId collectionId: String) -> [PhotoAssetMetadata] {
+    private func scanCollection(id collectionId: String) -> CollectionScanResult {
+        let authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard authStatus == .authorized || authStatus == .limited else {
+            return .unavailable(reason: "Photo library permission revoked")
+        }
+
         let collectionResult = PHAssetCollection.fetchAssetCollections(
             withLocalIdentifiers: [collectionId],
             options: nil
         )
         guard let collection = collectionResult.firstObject else {
-            return []
+            return .unavailable(reason: "Album not found or inaccessible")
         }
 
         let options = PHFetchOptions()
@@ -621,17 +629,16 @@ actor PhotoKitSyncBridge {
         var list: [PhotoAssetMetadata] = []
         list.reserveCapacity(assets.count)
         assets.enumerateObjects { asset, _, _ in
-            let coord = asset.location?.coordinate
             list.append(
                 PhotoAssetMetadata(
                     localIdentifier: asset.localIdentifier,
-                    creationDate: asset.creationDate,
-                    latitude: coord?.latitude,
-                    longitude: coord?.longitude
+                    creationDate: asset.creationDate
                 )
             )
         }
-        return list
+        // Only perform remote deletions when the app has full Photo Library authorization;
+        // `.limited` partial access must never delete unselected photos from the display.
+        return .accessible(assets: list, allowDeletions: authStatus == .authorized)
     }
 
     private func loadDownscaledJPEG(forAssetId assetId: String) async throws -> Data {
@@ -646,29 +653,20 @@ actor PhotoKitSyncBridge {
 
         let imageData: Data = try await withCheckedThrowingContinuation { continuation in
             let once = OnceFlag()
-
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
                 if let error = info?[PHImageErrorKey] as? Error {
-                    if once.tryTrigger() {
-                        continuation.resume(throwing: error)
-                    }
+                    if once.tryTrigger() { continuation.resume(throwing: error) }
                     return
                 }
                 if let cancelled = info?[PHImageCancelledKey] as? Bool, cancelled {
-                    if once.tryTrigger() {
-                        continuation.resume(throwing: CancellationError())
-                    }
+                    if once.tryTrigger() { continuation.resume(throwing: CancellationError()) }
                     return
                 }
                 guard let data else {
-                    if once.tryTrigger() {
-                        continuation.resume(throwing: PhotoSyncError.invalidResponse)
-                    }
+                    if once.tryTrigger() { continuation.resume(throwing: PhotoSyncError.invalidResponse) }
                     return
                 }
-                if once.tryTrigger() {
-                    continuation.resume(returning: data)
-                }
+                if once.tryTrigger() { continuation.resume(returning: data) }
             }
         }
 
@@ -683,7 +681,6 @@ actor PhotoKitSyncBridge {
         let assetId: String
         let jpegData: Data
         let takenAt: Date?
-        let location: CoarseLocation?
     }
 
     private func prepareJPEGFromPickerResult(_ result: PHPickerResult) async throws -> PreparedPickerUpload {
@@ -691,12 +688,9 @@ actor PhotoKitSyncBridge {
         var assetMetadata: PhotoAssetMetadata?
         if let assetIdentifier,
            let phAsset = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil).firstObject {
-            let coord = phAsset.location?.coordinate
             assetMetadata = PhotoAssetMetadata(
                 localIdentifier: phAsset.localIdentifier,
-                creationDate: phAsset.creationDate,
-                latitude: coord?.latitude,
-                longitude: coord?.longitude
+                creationDate: phAsset.creationDate
             )
         }
 
@@ -705,34 +699,20 @@ actor PhotoKitSyncBridge {
 
         let downscaled: (data: Data, exifDate: Date?) = try await withCheckedThrowingContinuation { continuation in
             let once = OnceFlag()
-
             _ = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
                 if let error {
-                    if once.tryTrigger() {
-                        continuation.resume(throwing: error)
-                    }
+                    if once.tryTrigger() { continuation.resume(throwing: error) }
                     return
                 }
                 guard let url,
                       let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                       let jpeg = Self.downscaleImageSourceToJPEG(source) else {
-                    if once.tryTrigger() {
-                        continuation.resume(throwing: PhotoSyncError.invalidResponse)
-                    }
+                    if once.tryTrigger() { continuation.resume(throwing: PhotoSyncError.invalidResponse) }
                     return
                 }
                 let exifDate = Self.extractExifDate(from: source)
-                if once.tryTrigger() {
-                    continuation.resume(returning: (jpeg, exifDate))
-                }
+                if once.tryTrigger() { continuation.resume(returning: (jpeg, exifDate)) }
             }
-        }
-
-        let coarseLocation: CoarseLocation?
-        if let lat = assetMetadata?.latitude, let lon = assetMetadata?.longitude {
-            coarseLocation = await geocodeCache.lookup(latitude: lat, longitude: lon)
-        } else {
-            coarseLocation = nil
         }
 
         let stableId = assetMetadata?.localIdentifier ?? "picker-\(UUID().uuidString.lowercased())"
@@ -741,8 +721,7 @@ actor PhotoKitSyncBridge {
         return PreparedPickerUpload(
             assetId: stableId,
             jpegData: downscaled.data,
-            takenAt: takenAt,
-            location: coarseLocation
+            takenAt: takenAt
         )
     }
 
@@ -753,7 +732,6 @@ actor PhotoKitSyncBridge {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true
         ]
-
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
             return nil
         }
@@ -768,7 +746,7 @@ actor PhotoKitSyncBridge {
             return nil
         }
 
-        // Write only pixel image + JPEG quality so sensitive EXIF/GPS tags are stripped.
+        // Write only pixels + JPEG quality so EXIF/GPS tags are stripped completely on iPhone.
         let destinationOptions: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: jpegQuality
         ]
@@ -797,53 +775,5 @@ actor PhotoKitSyncBridge {
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\0", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
-private struct SyncedAssetsResponse: Decodable {
-    let assets: [AssetEntry]?
-    let ids: [String]?
-
-    enum AssetEntry: Decodable {
-        case string(String)
-        case object(AssetObject)
-
-        struct AssetObject: Decodable {
-            let assetId: String?
-            let id: String?
-
-            enum CodingKeys: String, CodingKey {
-                case assetId = "asset_id"
-                case id
-            }
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            if let s = try? container.decode(String.self) {
-                self = .string(s)
-                return
-            }
-            let obj = try container.decode(AssetObject.self)
-            self = .object(obj)
-        }
-
-        var identifier: String? {
-            switch self {
-            case .string(let s):
-                return s.isEmpty ? nil : s
-            case .object(let obj):
-                if let assetId = obj.assetId, !assetId.isEmpty { return assetId }
-                if let id = obj.id, !id.isEmpty { return id }
-                return nil
-            }
-        }
-    }
-
-    var resolvedAssetIds: [String] {
-        if let assets {
-            return assets.compactMap(\.identifier)
-        }
-        return ids ?? []
     }
 }

@@ -1,0 +1,1022 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import Foundation
+
+/// Structured errors from the local Quack Companion REST API.
+public enum QuackAPIError: Error, LocalizedError, Equatable, Sendable {
+    case invalidEndpoint
+    case unauthorized
+    case oauthStateInvalid(String)
+    case invalidPairingCode(String)
+    case ownerRequired
+    case recoveryKeyAlreadyRevealed(locked: Bool, message: String)
+    case conflict(String)
+    case expired
+    case denied
+    case rateLimited(String)
+    case httpError(statusCode: Int, message: String)
+    case decodingFailed(String)
+    case transport(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidEndpoint:
+            return "Unable to reach this Quack display address."
+        case .unauthorized:
+            return "This phone is not paired with the display. Pair again to reconnect."
+        case .oauthStateInvalid(let message):
+            return message.isEmpty ? "OAuth sign-in session expired. Start sign-in again." : message
+        case .invalidPairingCode(let message):
+            return message.isEmpty ? "The pairing code was invalid or already used." : message
+        case .ownerRequired:
+            return "An Owner device is required for this setting."
+        case .recoveryKeyAlreadyRevealed(_, let message):
+            return message.isEmpty ? "Recovery key was already shown once. Provide your current key to rotate." : message
+        case .conflict(let message):
+            return message.isEmpty ? "The display state changed; refresh and try again." : message
+        case .expired:
+            return "The pairing request expired. Start pairing again."
+        case .denied:
+            return "Pairing was declined on the display."
+        case .rateLimited(let message):
+            return message.isEmpty ? "Too many attempts. Wait a moment and try again." : message
+        case .httpError(let code, let message):
+            return message.isEmpty ? "Display returned HTTP \(code)." : message
+        case .decodingFailed(let detail):
+            return "Unexpected response from display (\(detail))."
+        case .transport(let detail):
+            return detail
+        }
+    }
+}
+
+/// Arbitrary JSON value wrapper for type-safe `POST /api/tool` arguments without losing `Sendable`.
+public enum JSONValue: Codable, Hashable, Sendable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    case null
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([JSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: JSONValue].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try container.encode(v)
+        case .int(let v): try container.encode(v)
+        case .double(let v): try container.encode(v)
+        case .bool(let v): try container.encode(v)
+        case .array(let v): try container.encode(v)
+        case .object(let v): try container.encode(v)
+        case .null: try container.encodeNil()
+        }
+    }
+}
+
+public struct ToolInvokeResponse<ResultType: Decodable & Sendable>: Decodable, Sendable {
+    public let ok: Bool
+    public let tool: String?
+    public let durationMs: UInt64?
+    public let result: ResultType?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, tool, result, error
+        case durationMs = "duration_ms"
+    }
+}
+
+public struct PeerSyncReport: Codable, Hashable, Sendable {
+    public let peerId: String
+    public let peerName: String
+    public let ok: Bool
+    public let eventsSynced: Int
+    public let photosDownloaded: Int
+    public let photosRemoved: Int
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error
+        case peerId = "peer_id"
+        case peerName = "peer_name"
+        case eventsSynced = "events_synced"
+        case photosDownloaded = "photos_downloaded"
+        case photosRemoved = "photos_removed"
+    }
+
+    public init(
+        peerId: String,
+        peerName: String,
+        ok: Bool,
+        eventsSynced: Int = 0,
+        photosDownloaded: Int = 0,
+        photosRemoved: Int = 0,
+        error: String? = nil
+    ) {
+        self.peerId = peerId
+        self.peerName = peerName
+        self.ok = ok
+        self.eventsSynced = eventsSynced
+        self.photosDownloaded = photosDownloaded
+        self.photosRemoved = photosRemoved
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        peerId = try c.decodeIfPresent(String.self, forKey: .peerId) ?? ""
+        peerName = try c.decodeIfPresent(String.self, forKey: .peerName) ?? "Peer"
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        eventsSynced = try c.decodeIfPresent(Int.self, forKey: .eventsSynced) ?? 0
+        photosDownloaded = try c.decodeIfPresent(Int.self, forKey: .photosDownloaded) ?? 0
+        photosRemoved = try c.decodeIfPresent(Int.self, forKey: .photosRemoved) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct LinkSyncResponse: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let reports: [PeerSyncReport]
+
+    public init(ok: Bool = true, reports: [PeerSyncReport] = []) {
+        self.ok = ok
+        self.reports = reports
+    }
+
+    public var failedReports: [PeerSyncReport] {
+        reports.filter { !$0.ok }
+    }
+}
+
+public struct BackupRestoreResponse: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let error: String?
+
+    public init(ok: Bool = true, error: String? = nil) {
+        self.ok = ok
+        self.error = error
+    }
+}
+
+public struct RecoveryKeyRevealResponse: Codable, Hashable, Sendable {
+    public let revealed: Bool?
+    public let oneTimeReveal: Bool?
+    public let rotated: Bool?
+    public let locked: Bool?
+    public let recoveryKey: String?
+    public let key: String?
+    public let message: String?
+
+    enum CodingKeys: String, CodingKey {
+        case revealed, rotated, locked, key, message
+        case oneTimeReveal = "one_time_reveal"
+        case recoveryKey = "recovery_key"
+    }
+
+    public init(
+        revealed: Bool? = nil,
+        oneTimeReveal: Bool? = nil,
+        rotated: Bool? = nil,
+        locked: Bool? = nil,
+        recoveryKey: String? = nil,
+        key: String? = nil,
+        message: String? = nil
+    ) {
+        self.revealed = revealed
+        self.oneTimeReveal = oneTimeReveal
+        self.rotated = rotated
+        self.locked = locked
+        self.recoveryKey = recoveryKey
+        self.key = key
+        self.message = message
+    }
+
+    public var resolvedKey: String? {
+        if let recoveryKey, !recoveryKey.isEmpty { return recoveryKey }
+        if let key, !key.isEmpty { return key }
+        return nil
+    }
+}
+
+public struct PullTokenResponse: Codable, Hashable, Sendable {
+    public let token: String?
+    public let pullToken: String?
+    public let pullUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case token
+        case pullToken = "pull_token"
+        case pullUrl = "pull_url"
+    }
+
+    public var resolvedToken: String? {
+        if let pullToken, !pullToken.isEmpty { return pullToken }
+        if let token, !token.isEmpty { return token }
+        return nil
+    }
+}
+
+public protocol QuackAPIClientProtocol: Sendable {
+    func fetchInfo(baseURL: URL, bearerToken: String?) async throws -> UnitInfoResponse
+    func requestTapPairing(
+        baseURL: URL,
+        deviceName: String,
+        preferredLanguages: [String],
+        timeZone: String
+    ) async throws -> PairRequestResponse
+    func pollTapPairing(
+        baseURL: URL,
+        requestId: String,
+        pollToken: String
+    ) async throws -> PairStatusResponse
+    func claimQRPairing(
+        baseURL: URL,
+        code: String,
+        deviceName: String,
+        preferredLanguages: [String],
+        timeZone: String
+    ) async throws -> PairClaimResponse
+    func fetchState(baseURL: URL, bearerToken: String) async throws -> CompanionStateResponse
+    func invokeTool(
+        baseURL: URL,
+        bearerToken: String,
+        tool: String,
+        args: [String: JSONValue]
+    ) async throws -> Data
+    func fetchRecentEvents(baseURL: URL, bearerToken: String) async throws -> EventBusSnapshot
+    func fetchPhotoThumb(baseURL: URL, bearerToken: String, albumSlug: String, filename: String) async throws -> Data
+    func fetchSyncedManifest(baseURL: URL, bearerToken: String, albumSlug: String) async throws -> SyncedAssetsManifest
+    func saveAIProviderKey(baseURL: URL, bearerToken: String, provider: String, apiKey: String) async throws -> AIAuthStatusSnapshot
+    func disconnectAIProvider(baseURL: URL, bearerToken: String, provider: String) async throws -> AIAuthStatusSnapshot
+    func startOAuth(baseURL: URL, bearerToken: String, provider: String, redirectURI: String) async throws -> OAuthStartResponse
+    func exchangeOAuth(baseURL: URL, bearerToken: String, provider: String, state: String, code: String) async throws
+    func updateVoiceMemory(baseURL: URL, bearerToken: String, action: String, requestId: String?) async throws -> VoiceMemoryStatus
+    func setDeviceRole(baseURL: URL, bearerToken: String, deviceId: String, role: DeviceRole) async throws
+    func revokeDevice(baseURL: URL, bearerToken: String, deviceId: String) async throws
+    func createLinkInvite(baseURL: URL, bearerToken: String, scope: String) async throws -> LinkInviteResponse
+    func joinLinkPeer(baseURL: URL, bearerToken: String, peerURL: String, inviteCode: String, peerName: String?, scope: String) async throws
+    func updateLinkPeer(baseURL: URL, bearerToken: String, peerId: String, capabilities: PeerCapabilities) async throws
+    func syncLinkedPeers(baseURL: URL, bearerToken: String, peerId: String?) async throws -> LinkSyncResponse
+    func unlinkPeer(baseURL: URL, bearerToken: String, peerId: String) async throws
+    func setSharedPhotoAlbums(baseURL: URL, bearerToken: String, albumSlugs: [String]) async throws -> [String]
+    func addFamilyEvent(baseURL: URL, bearerToken: String, title: String, kind: String, month: Int, day: Int, year: Int?, shareWithLinked: Bool) async throws
+    func deleteFamilyEvent(baseURL: URL, bearerToken: String, id: String) async throws
+    func sendFamilyNote(baseURL: URL, bearerToken: String, peerId: String, text: String, fromName: String?) async throws
+    func dismissFamilyNote(baseURL: URL, bearerToken: String, id: String) async throws
+    func fetchBackupStatus(baseURL: URL, bearerToken: String) async throws -> BackupStatusSnapshot
+    func revealRecoveryKey(baseURL: URL, bearerToken: String) async throws -> RecoveryKeyRevealResponse
+    func rotateRecoveryKey(baseURL: URL, bearerToken: String, currentRecoveryKey: String) async throws -> RecoveryKeyRevealResponse
+    func generateBackupPullToken(baseURL: URL, bearerToken: String) async throws -> PullTokenResponse
+    func downloadLatestBackup(baseURL: URL, bearerToken: String, includePacks: Bool) async throws -> Data
+    func restoreBackup(baseURL: URL, bearerToken: String, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse
+}
+
+public actor QuackAPIClient: QuackAPIClientProtocol {
+    public static let shared = QuackAPIClient()
+
+    private let session: URLSession
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    public init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 12
+            config.timeoutIntervalForResource = 30
+            config.waitsForConnectivity = false
+            config.httpCookieAcceptPolicy = .never
+            config.httpShouldSetCookies = false
+            self.session = URLSession(configuration: config)
+        }
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
+    }
+
+    // MARK: - Public Discovery & Pairing
+
+    public func fetchInfo(baseURL: URL, bearerToken: String? = nil) async throws -> UnitInfoResponse {
+        try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/info"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none,
+            timeout: 5
+        )
+    }
+
+    public func requestTapPairing(
+        baseURL: URL,
+        deviceName: String,
+        preferredLanguages: [String],
+        timeZone: String
+    ) async throws -> PairRequestResponse {
+        struct Payload: Encodable {
+            let device_name: String
+            let client_kind: String
+            let preferred_languages: [String]
+            let time_zone: String
+        }
+        let body = Payload(
+            device_name: deviceName,
+            client_kind: "ios",
+            preferred_languages: preferredLanguages,
+            time_zone: timeZone
+        )
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/pair/request"),
+            bearerToken: nil,
+            body: body
+        )
+    }
+
+    public func pollTapPairing(
+        baseURL: URL,
+        requestId: String,
+        pollToken: String
+    ) async throws -> PairStatusResponse {
+        let url = try endpoint(
+            baseURL,
+            path: "api/pair/status",
+            query: [
+                URLQueryItem(name: "id", value: requestId),
+                URLQueryItem(name: "poll", value: pollToken)
+            ]
+        )
+        return try await sendJSON(
+            method: "GET",
+            url: url,
+            bearerToken: nil,
+            body: Optional<EmptyPayload>.none,
+            timeout: 8
+        )
+    }
+
+    public func claimQRPairing(
+        baseURL: URL,
+        code: String,
+        deviceName: String,
+        preferredLanguages: [String],
+        timeZone: String
+    ) async throws -> PairClaimResponse {
+        struct Payload: Encodable {
+            let code: String
+            let device_name: String
+            let client_kind: String
+            let platform: String
+            let preferred_languages: [String]
+            let time_zone: String
+        }
+        let body = Payload(
+            code: code,
+            device_name: deviceName,
+            client_kind: "ios",
+            platform: "ios",
+            preferred_languages: preferredLanguages,
+            time_zone: timeZone
+        )
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/pair/claim"),
+            bearerToken: nil,
+            body: body
+        )
+    }
+
+    // MARK: - Live State & Tools
+
+    public func fetchState(baseURL: URL, bearerToken: String) async throws -> CompanionStateResponse {
+        try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/state"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none
+        )
+    }
+
+    public func invokeTool(
+        baseURL: URL,
+        bearerToken: String,
+        tool: String,
+        args: [String: JSONValue] = [:]
+    ) async throws -> Data {
+        struct Payload: Encodable {
+            let tool: String
+            let args: [String: JSONValue]
+        }
+        return try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/tool"),
+            bearerToken: bearerToken,
+            body: Payload(tool: tool, args: args)
+        )
+    }
+
+    public func fetchRecentEvents(baseURL: URL, bearerToken: String) async throws -> EventBusSnapshot {
+        let data = try await invokeTool(baseURL: baseURL, bearerToken: bearerToken, tool: "events.recent", args: [:])
+        let wrapped = try decode(ToolInvokeResponse<EventBusSnapshot>.self, from: data)
+        if let result = wrapped.result {
+            return result
+        }
+        return EventBusSnapshot()
+    }
+
+    // MARK: - Photos & Thumbs
+
+    public func fetchPhotoThumb(
+        baseURL: URL,
+        bearerToken: String,
+        albumSlug: String,
+        filename: String
+    ) async throws -> Data {
+        let url = try endpoint(
+            baseURL,
+            path: "api/photos/thumb",
+            query: [
+                URLQueryItem(name: "album", value: albumSlug),
+                URLQueryItem(name: "file", value: filename)
+            ]
+        )
+        return try await sendRaw(method: "GET", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    public func fetchSyncedManifest(
+        baseURL: URL,
+        bearerToken: String,
+        albumSlug: String
+    ) async throws -> SyncedAssetsManifest {
+        let url = try endpoint(
+            baseURL,
+            path: "api/photos/synced",
+            query: [URLQueryItem(name: "album", value: albumSlug)]
+        )
+        return try await sendJSON(method: "GET", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    // MARK: - AI Auth & OAuth
+
+    public func saveAIProviderKey(
+        baseURL: URL,
+        bearerToken: String,
+        provider: String,
+        apiKey: String
+    ) async throws -> AIAuthStatusSnapshot {
+        struct Payload: Encodable {
+            let provider: String
+            let api_key: String
+        }
+        struct Wrapper: Decodable {
+            let status: AIAuthStatusSnapshot
+        }
+        let resp: Wrapper = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/auth/provider"),
+            bearerToken: bearerToken,
+            body: Payload(provider: provider, api_key: apiKey)
+        )
+        return resp.status
+    }
+
+    public func disconnectAIProvider(
+        baseURL: URL,
+        bearerToken: String,
+        provider: String
+    ) async throws -> AIAuthStatusSnapshot {
+        struct Payload: Encodable {
+            let provider: String
+            let disconnect: Bool
+        }
+        struct Wrapper: Decodable {
+            let status: AIAuthStatusSnapshot
+        }
+        let resp: Wrapper = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/auth/provider"),
+            bearerToken: bearerToken,
+            body: Payload(provider: provider, disconnect: true)
+        )
+        return resp.status
+    }
+
+    public func startOAuth(
+        baseURL: URL,
+        bearerToken: String,
+        provider: String,
+        redirectURI: String = "quack://oauth/callback"
+    ) async throws -> OAuthStartResponse {
+        struct Payload: Encodable {
+            let provider: String
+            let redirect_uri: String
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/auth/oauth/start"),
+            bearerToken: bearerToken,
+            body: Payload(provider: provider, redirect_uri: redirectURI)
+        )
+    }
+
+    public func exchangeOAuth(
+        baseURL: URL,
+        bearerToken: String,
+        provider: String,
+        state: String,
+        code: String
+    ) async throws {
+        struct Payload: Encodable {
+            let provider: String
+            let state: String
+            let code: String
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/auth/oauth/exchange"),
+            bearerToken: bearerToken,
+            body: Payload(provider: provider, state: state, code: code)
+        )
+    }
+
+    // MARK: - Voice Memory & Paired Devices
+
+    public func updateVoiceMemory(
+        baseURL: URL,
+        bearerToken: String,
+        action: String,
+        requestId: String? = nil
+    ) async throws -> VoiceMemoryStatus {
+        struct Payload: Encodable {
+            let action: String
+            let request: String?
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/voice-memory"),
+            bearerToken: bearerToken,
+            body: Payload(action: action, request: requestId)
+        )
+    }
+
+    public func setDeviceRole(
+        baseURL: URL,
+        bearerToken: String,
+        deviceId: String,
+        role: DeviceRole
+    ) async throws {
+        struct Payload: Encodable {
+            let id: String
+            let role: DeviceRole
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/pair/devices/role"),
+            bearerToken: bearerToken,
+            body: Payload(id: deviceId, role: role)
+        )
+    }
+
+    public func revokeDevice(baseURL: URL, bearerToken: String, deviceId: String) async throws {
+        let url = try endpoint(
+            baseURL,
+            path: "api/pair/devices",
+            query: [URLQueryItem(name: "id", value: deviceId)]
+        )
+        _ = try await sendRaw(method: "DELETE", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    // MARK: - Flock / Family Link
+
+    public func createLinkInvite(
+        baseURL: URL,
+        bearerToken: String,
+        scope: String
+    ) async throws -> LinkInviteResponse {
+        struct Payload: Encodable {
+            let scope: String
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/link/invite"),
+            bearerToken: bearerToken,
+            body: Payload(scope: scope)
+        )
+    }
+
+    public func joinLinkPeer(
+        baseURL: URL,
+        bearerToken: String,
+        peerURL: String,
+        inviteCode: String,
+        peerName: String?,
+        scope: String
+    ) async throws {
+        struct Payload: Encodable {
+            let peer_url: String
+            let invite_code: String
+            let peer_name: String?
+            let scope: String
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/link/join"),
+            bearerToken: bearerToken,
+            body: Payload(peer_url: peerURL, invite_code: inviteCode, peer_name: peerName, scope: scope)
+        )
+    }
+
+    public func updateLinkPeer(
+        baseURL: URL,
+        bearerToken: String,
+        peerId: String,
+        capabilities: PeerCapabilities
+    ) async throws {
+        struct Payload: Encodable {
+            let peer_id: String
+            let share_events: Bool
+            let share_photos: Bool
+            let share_notes: Bool
+            let sync_focus: Bool
+            let sync_media: Bool
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/link/update"),
+            bearerToken: bearerToken,
+            body: Payload(
+                peer_id: peerId,
+                share_events: capabilities.shareEvents,
+                share_photos: capabilities.sharePhotos,
+                share_notes: capabilities.shareNotes,
+                sync_focus: capabilities.syncFocus,
+                sync_media: capabilities.syncMedia
+            )
+        )
+    }
+
+    public func syncLinkedPeers(baseURL: URL, bearerToken: String, peerId: String? = nil) async throws -> LinkSyncResponse {
+        struct Payload: Encodable {
+            let peer_id: String?
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/link/sync"),
+            bearerToken: bearerToken,
+            body: Payload(peer_id: peerId),
+            timeout: 30
+        )
+    }
+
+    public func unlinkPeer(baseURL: URL, bearerToken: String, peerId: String) async throws {
+        let url = try endpoint(
+            baseURL,
+            path: "api/link/peer",
+            query: [URLQueryItem(name: "id", value: peerId)]
+        )
+        _ = try await sendRaw(method: "DELETE", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    public func setSharedPhotoAlbums(
+        baseURL: URL,
+        bearerToken: String,
+        albumSlugs: [String]
+    ) async throws -> [String] {
+        struct Payload: Encodable {
+            let albums: [String]
+        }
+        struct Wrapper: Decodable {
+            let shared_photo_albums: [String]
+        }
+        let resp: Wrapper = try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/link/shared-albums"),
+            bearerToken: bearerToken,
+            body: Payload(albums: albumSlugs)
+        )
+        return resp.shared_photo_albums
+    }
+
+    // MARK: - Family Events & Notes
+
+    public func addFamilyEvent(
+        baseURL: URL,
+        bearerToken: String,
+        title: String,
+        kind: String,
+        month: Int,
+        day: Int,
+        year: Int?,
+        shareWithLinked: Bool
+    ) async throws {
+        struct Payload: Encodable {
+            let title: String
+            let kind: String
+            let month: Int
+            let day: Int
+            let year: Int?
+            let share_with_linked: Bool
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/family/events"),
+            bearerToken: bearerToken,
+            body: Payload(
+                title: title,
+                kind: kind,
+                month: month,
+                day: day,
+                year: year,
+                share_with_linked: shareWithLinked
+            )
+        )
+    }
+
+    public func deleteFamilyEvent(baseURL: URL, bearerToken: String, id: String) async throws {
+        let url = try endpoint(
+            baseURL,
+            path: "api/family/events",
+            query: [URLQueryItem(name: "id", value: id)]
+        )
+        _ = try await sendRaw(method: "DELETE", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    public func sendFamilyNote(
+        baseURL: URL,
+        bearerToken: String,
+        peerId: String,
+        text: String,
+        fromName: String?
+    ) async throws {
+        struct Payload: Encodable {
+            let peer_id: String
+            let text: String
+            let from_name: String?
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/family/notes/send"),
+            bearerToken: bearerToken,
+            body: Payload(peer_id: peerId, text: text, from_name: fromName)
+        )
+    }
+
+    public func dismissFamilyNote(baseURL: URL, bearerToken: String, id: String) async throws {
+        struct Payload: Encodable {
+            let id: String
+        }
+        _ = try await sendRaw(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/family/notes/dismiss"),
+            bearerToken: bearerToken,
+            body: Payload(id: id)
+        )
+    }
+
+    // MARK: - Encrypted Backup
+
+    public func fetchBackupStatus(baseURL: URL, bearerToken: String) async throws -> BackupStatusSnapshot {
+        try await sendJSON(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/backup/status"),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none
+        )
+    }
+
+    public func revealRecoveryKey(baseURL: URL, bearerToken: String) async throws -> RecoveryKeyRevealResponse {
+        try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/backup/recovery-key"),
+            bearerToken: bearerToken,
+            body: EmptyPayload()
+        )
+    }
+
+    public func rotateRecoveryKey(
+        baseURL: URL,
+        bearerToken: String,
+        currentRecoveryKey: String
+    ) async throws -> RecoveryKeyRevealResponse {
+        struct Payload: Encodable {
+            let rotate: Bool
+            let current_recovery_key: String
+        }
+        return try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/backup/recovery-key"),
+            bearerToken: bearerToken,
+            body: Payload(rotate: true, current_recovery_key: currentRecoveryKey)
+        )
+    }
+
+    public func generateBackupPullToken(baseURL: URL, bearerToken: String) async throws -> PullTokenResponse {
+        try await sendJSON(
+            method: "POST",
+            url: try endpoint(baseURL, path: "api/backup/pull-token"),
+            bearerToken: bearerToken,
+            body: EmptyPayload()
+        )
+    }
+
+    public func downloadLatestBackup(
+        baseURL: URL,
+        bearerToken: String,
+        includePacks: Bool = false
+    ) async throws -> Data {
+        let query = includePacks ? [URLQueryItem(name: "include_packs", value: "1")] : []
+        return try await sendRaw(
+            method: "GET",
+            url: try endpoint(baseURL, path: "api/backup/latest", query: query),
+            bearerToken: bearerToken,
+            body: Optional<EmptyPayload>.none,
+            accept: "application/octet-stream",
+            timeout: 60
+        )
+    }
+
+    public func restoreBackup(
+        baseURL: URL,
+        bearerToken: String,
+        archiveData: Data,
+        recoveryKey: String
+    ) async throws -> BackupRestoreResponse {
+        let url = try endpoint(baseURL, path: "api/backup/restore")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("ios-native", forHTTPHeaderField: "X-Quack-Client")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "X-Quack-Recovery-Key")
+        request.httpBody = archiveData
+
+        let (data, http) = try await executeRequest(request)
+        if (200..<300).contains(http.statusCode) {
+            return try decode(BackupRestoreResponse.self, from: data)
+        }
+        throw mapHTTPError(statusCode: http.statusCode, data: data, url: url)
+    }
+
+    // MARK: - Internal Transport
+
+    private struct EmptyPayload: Encodable {}
+
+    private struct APIErrorEnvelope: Decodable {
+        let error: String?
+        let status: String?
+        let alreadyRevealed: Bool?
+        let locked: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case error, status, locked
+            case alreadyRevealed = "already_revealed"
+        }
+    }
+
+    private func endpoint(_ baseURL: URL, path: String, query: [URLQueryItem] = []) throws -> URL {
+        let target = baseURL.appendingPathComponent(path)
+        guard var components = URLComponents(url: target, resolvingAgainstBaseURL: false) else {
+            throw QuackAPIError.invalidEndpoint
+        }
+        if !query.isEmpty {
+            components.queryItems = query
+        }
+        guard let url = components.url else {
+            throw QuackAPIError.invalidEndpoint
+        }
+        return url
+    }
+
+    private func sendJSON<Body: Encodable, Response: Decodable>(
+        method: String,
+        url: URL,
+        bearerToken: String?,
+        body: Body?,
+        timeout: TimeInterval = 12
+    ) async throws -> Response {
+        let data = try await sendRaw(
+            method: method,
+            url: url,
+            bearerToken: bearerToken,
+            body: body,
+            timeout: timeout
+        )
+        return try decode(Response.self, from: data)
+    }
+
+    private func sendRaw<Body: Encodable>(
+        method: String,
+        url: URL,
+        bearerToken: String?,
+        body: Body?,
+        accept: String = "application/json",
+        timeout: TimeInterval = 12
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        request.setValue("ios-native", forHTTPHeaderField: "X-Quack-Client")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try encoder.encode(body)
+        }
+
+        let (data, http) = try await executeRequest(request)
+        if (200..<300).contains(http.statusCode) {
+            return data
+        }
+        throw mapHTTPError(statusCode: http.statusCode, data: data, url: url)
+    }
+
+    private func executeRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw QuackAPIError.transport(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw QuackAPIError.transport("Invalid HTTP response from display.")
+        }
+        return (data, http)
+    }
+
+    private func mapHTTPError(statusCode: Int, data: Data, url: URL) -> QuackAPIError {
+        let envelope = try? decoder.decode(APIErrorEnvelope.self, from: data)
+        let message = envelope?.error ?? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerPath = url.path.lowercased()
+        let lowerMsg = message.lowercased()
+
+        switch statusCode {
+        case 401:
+            if lowerPath.hasSuffix("/api/auth/oauth/exchange") || lowerMsg.contains("oauth state") {
+                return .oauthStateInvalid(message)
+            }
+            if lowerPath.hasSuffix("/api/pair/claim") || lowerMsg.contains("pairing code") {
+                return .invalidPairingCode(message)
+            }
+            return .unauthorized
+        case 403:
+            if envelope?.status == "denied" || lowerMsg.contains("denied") {
+                return .denied
+            }
+            if lowerMsg.contains("owner") {
+                return .ownerRequired
+            }
+            return .httpError(statusCode: 403, message: message)
+        case 409:
+            if envelope?.alreadyRevealed == true || lowerPath.hasSuffix("/api/backup/recovery-key") && (envelope?.locked != nil || lowerMsg.contains("already")) {
+                return .recoveryKeyAlreadyRevealed(locked: envelope?.locked ?? false, message: message)
+            }
+            return .conflict(message)
+        case 410:
+            return .expired
+        case 429:
+            return .rateLimited(message)
+        default:
+            return .httpError(statusCode: statusCode, message: message)
+        }
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            throw QuackAPIError.decodingFailed(error.localizedDescription)
+        }
+    }
+}
