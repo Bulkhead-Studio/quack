@@ -1,0 +1,2 @@
+# Upstream unified diffs must preserve upstream context and deleted-line whitespace for strict `git apply`.
+tools/airplay/*.patch -whitespace
