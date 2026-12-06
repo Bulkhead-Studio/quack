@@ -1234,6 +1234,11 @@ macro_rules! set_yt_video_rows {
 
 macro_rules! impl_screen {
     ($m:ident) => {
+        fn sync_night_palette(screen: &$m::CompanionWindow) {
+            use slint::Global as _;
+            $m::Theme::get(screen).set_is_night(screen.get_night_palette());
+        }
+
         impl Screen for $m::CompanionWindow {
             fn create() -> Result<Self, slint::PlatformError> {
                 $m::CompanionWindow::new()
@@ -1264,7 +1269,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::get_state(self).into()
             }
             fn set_page(&self, s: &str) {
-                $m::CompanionWindow::set_page(self, s.into())
+                $m::CompanionWindow::set_page(self, s.into());
+                sync_night_palette(self);
             }
             #[cfg(feature = "qa")]
             fn qa_open_control(&self) {
@@ -1756,6 +1762,7 @@ macro_rules! impl_screen {
             }
             fn set_night(&self, on: bool, line: &str, alarm: bool) {
                 $m::CompanionWindow::set_night(self, on);
+                sync_night_palette(self);
                 $m::CompanionWindow::set_night_line(self, line.into());
                 $m::CompanionWindow::set_night_alarm(self, alarm);
             }
@@ -2664,7 +2671,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::invoke_reveal_clock_controls_from_presence(self);
             }
             fn set_clock_face(&self, face: &str) {
-                $m::CompanionWindow::set_clock_face(self, face.into())
+                $m::CompanionWindow::set_clock_face(self, face.into());
+                sync_night_palette(self);
             }
             fn get_clock_face(&self) -> String {
                 $m::CompanionWindow::get_clock_face(self).into()
@@ -3149,6 +3157,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_volume(self, v.volume.clamp(0, 100));
                 $m::CompanionWindow::set_quack_brightness(self, v.brightness.clamp(0, 100));
                 $m::CompanionWindow::set_quack_focus_mode(self, v.focus_mode.as_str().into());
+                sync_night_palette(self);
                 $m::CompanionWindow::set_quack_focus_subtitle(self, v.focus_subtitle.as_str().into());
                 $m::CompanionWindow::set_quack_wake_word_label(self, v.wake_word_label.as_str().into());
                 $m::CompanionWindow::set_quack_wake_word_subtitle(self, v.wake_word_subtitle.as_str().into());
@@ -3299,7 +3308,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::get_mirror_source(self).into()
             }
             fn set_screensaver_active(&self, active: bool) {
-                $m::CompanionWindow::set_quack_screensaver_active(self, active)
+                $m::CompanionWindow::set_quack_screensaver_active(self, active);
+                sync_night_palette(self);
             }
             fn get_quack_screensaver_active(&self) -> bool {
                 $m::CompanionWindow::get_quack_screensaver_active(self)

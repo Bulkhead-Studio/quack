@@ -40,7 +40,7 @@ use crate::session::SessionManager;
 pub use crate::state::VALID_PACK_CATEGORIES;
 use crate::state::{
     DEFAULT_SOUND_FOCAL, SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
-    normalize_focal_coord, normalize_lang_tag, normalize_portrait_mode, normalize_subject,
+    normalize_lang_tag, normalize_portrait_mode, normalize_sound_focal, normalize_subject,
     try_normalize_pack_category as normalize_pack_category,
 };
 use crate::system2::{System2Request, System2Role, System2Router};
@@ -2165,6 +2165,7 @@ impl SoundsPipeline {
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(subject.trim()))
             .map(String::from);
         let new_img_id = format!("{pack_id}-img-{new_img_idx}");
+        let [focal_x, focal_y] = normalize_sound_focal(Some([focal_x, focal_y]));
         toml_images.push(SoundImage {
             id: new_img_id.clone(),
             path: staged_visual_name.clone(),
@@ -2173,8 +2174,8 @@ impl SoundsPipeline {
             variant_label,
             generated: visual.generated,
             provenance: Some(visual.provenance.clone()),
-            focal_x: normalize_focal_coord(focal_x),
-            focal_y: normalize_focal_coord(focal_y),
+            focal_x,
+            focal_y,
             portrait_mode,
         });
         toml_takes.push(SoundTake {
@@ -2250,21 +2251,14 @@ impl SoundsPipeline {
             images: toml_images,
             takes: toml_takes,
         };
-        let [pack_fx, pack_fy] = pack_meta
-            .focal
-            .filter(|focal| focal.iter().all(|v| v.is_finite()))
-            .unwrap_or_else(|| {
-                toml_manifest
-                    .images
-                    .first()
-                    .map_or(DEFAULT_SOUND_FOCAL, |img| [img.focal_x, img.focal_y])
-            });
+        let [pack_fx, pack_fy] = normalize_sound_focal(pack_meta.focal.or_else(|| {
+            toml_manifest.images.first().map(|img| [img.focal_x, img.focal_y])
+        }));
         let manifest_text =
             toml::to_string_pretty(&toml_manifest).map_err(|e| format!("serialize pack.toml: {e}"))?;
         let toml_text = format!(
             "focal = [{:.3}, {:.3}]\n{manifest_text}",
-            pack_fx.clamp(0.0, 1.0),
-            pack_fy.clamp(0.0, 1.0)
+            pack_fx, pack_fy
         );
         tokio::fs::write(stage_path.join("pack.toml"), toml_text.as_bytes())
             .await
@@ -2801,8 +2795,7 @@ impl SoundPackMeta {
     }
 
     pub(crate) fn apply_installed(&self, pack: &mut SoundPackEntry) {
-        pack.focal = self.focal.filter(|f| f.iter().all(|n| n.is_finite()))
-            .map(|f| f.map(|n| n.clamp(0.0, 1.0)));
+        pack.focal = self.focal.map(|coords| normalize_sound_focal(Some(coords)));
         let mut frames = BTreeMap::new();
         for (slot, frame) in self.images.iter().enumerate() {
             let id = if frame.id.trim().is_empty() {
@@ -2818,16 +2811,12 @@ impl SoundPackMeta {
     }
 
     fn apply_framing(&self, image: &mut SoundImage, frame: Option<&SoundPhotoFraming>) {
-        let [x, y] = self.focal.unwrap_or(DEFAULT_SOUND_FOCAL);
-        let coordinate = |explicit: Option<f32>, pack: f32, default: f32| {
-            explicit
-                .filter(|v| v.is_finite())
-                .or_else(|| pack.is_finite().then_some(pack))
-                .unwrap_or(default)
-                .clamp(0.0, 1.0)
+        let [x, y] = normalize_sound_focal(self.focal);
+        let coordinate = |explicit: Option<f32>, fallback| {
+            explicit.filter(|v| v.is_finite()).map_or(fallback, |v| v.clamp(0.0, 1.0))
         };
-        image.focal_x = coordinate(frame.and_then(|f| f.focal_x), x, DEFAULT_SOUND_FOCAL[0]);
-        image.focal_y = coordinate(frame.and_then(|f| f.focal_y), y, DEFAULT_SOUND_FOCAL[1]);
+        image.focal_x = coordinate(frame.and_then(|f| f.focal_x), x);
+        image.focal_y = coordinate(frame.and_then(|f| f.focal_y), y);
     }
 }
 
@@ -3675,6 +3664,13 @@ mod tests {
         assert_eq!([photo.focal_x, photo.focal_y], [0.7, 0.5]);
         meta.apply_framing(&mut photo, None);
         assert_eq!([photo.focal_x, photo.focal_y], [0.7, 0.35]);
+
+        let nonfinite = SoundPackMeta::from_toml("focal = [0.8, nan]");
+        let mut pack = SoundPackEntry { images: vec![photo.clone()], ..Default::default() };
+        nonfinite.apply_installed(&mut pack);
+        let stage = [pack.images[0].focal_x, pack.images[0].focal_y];
+        assert_eq!(stage, [0.8, 0.25]);
+        assert_eq!(pack.focal, Some(stage));
 
         let invalid = SoundPackMeta::from_toml("focal = [0.7]\n[[images]]\nfocal_x = 0.9");
         invalid.apply_framing(&mut photo, invalid.images.first());

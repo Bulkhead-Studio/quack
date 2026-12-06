@@ -55,7 +55,7 @@ export component QuackFlipTile inherits Rectangle {
     property <length> glyph-size: root.custom-font-size > 0px
         ? root.custom-font-size
         : root.big
-            ? min(root.height * 0.99, root.width * 0.79)
+            ? min(root.height * 0.99, root.width * 0.66)
             : min(root.height * 0.88, root.width * 0.74);
     property <int> glyph-weight: 500;
     property <length> glyph-track: -0.05 * self.glyph-size;

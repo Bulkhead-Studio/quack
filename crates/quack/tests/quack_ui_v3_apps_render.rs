@@ -278,6 +278,15 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
     tap(w.window(), 48.0, 36.0);
     tap(w.window(), size.0 as f32 * 0.69, size.1 as f32 * 0.89);
     let populated = capture(w, "weather-day-shell", size);
+    let (top, bottom) = if size.0 == 800 { (683, 957) } else { (452, 611) };
+    for x in [24, size.0-25] {
+        for y in [top, bottom] {
+            let p = populated.as_slice()[(y*size.0+x) as usize];
+            assert_eq!([p.r,p.g,p.b], [36,33,30], "hourly strip corner ({x},{y})");
+        }
+    }
+    let edge = populated.as_slice()[(top*size.0+50) as usize];
+    assert_eq!([edge.r,edge.g,edge.b], [255,249,220]);
     let has_uv_card = |pixels: &SharedPixelBuffer<Rgba8Pixel>| pixels.as_slice().iter()
         .any(|p| [p.r, p.g, p.b] == [250, 255, 219]);
     assert!(has_uv_card(&populated) && !has_uv_card(&detail), "UV belongs to the selected day");
@@ -402,7 +411,18 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     let opened = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let event = opened.clone();
     w.on_sounds_pack_opened(move |id| *event.borrow_mut() = id);
-    capture(w, "sounds-shell-he", size);
+    let library = capture(w, "sounds-shell-he", size);
+    let w_px = size.0 as usize;
+    let lit = |x: usize, y: usize| library.as_slice()[y*w_px+x].r > 140;
+    // Just above the shaft, only the right half contains the arrowhead.
+    assert!((w_px-35..w_px-26).any(|x| lit(x, 29usize)));
+    assert!((w_px-45..w_px-37).all(|x| !lit(x, 29usize)));
+    let y = if size.0 == 800 { 888 } else { 764 };
+    let butter = |x: usize| {
+        let p = library.as_slice()[y*w_px+x];
+        [p.r, p.g, p.b] == [255,218,135]
+    };
+    assert!(butter(w_px/2-60) && !butter(64), "RTL progress starts at the right edge");
     tap(w.window(), size.0 as f32 * 0.72, size.1 as f32 * 0.38);
     assert_eq!(*opened.borrow(), packs[0].id, "Hebrew puts the first photo on the right");
     w.set_ui_language("en");
@@ -537,6 +557,10 @@ fn native_app_gallery() {
 // Exercise the app components in isolation alongside the shell integration gallery.
 // The fixture contains data and bindings only. Production Slint draws every pixel.
 slint::slint! {
+    import { CasaScreen, CasaBridge } from "../../spike-ui/ui/casa.slint";
+    import { MirrorHomeButton } from "../../spike-ui/ui/design/companion-types.slint";
+    import { Theme } from "../../spike-ui/ui/design/tokens.slint";
+    import { TrayNotice } from "../../spike-ui/ui/design/quack-components.slint";
     import { QuackWeatherApp, QuackWeatherDay, QuackWeatherHour, WeatherDayReadings } from "../../spike-ui/ui/design/quack-weather.slint";
     import { QuackAirPlayApp, QuackYouTubeApp, YouTubeVideoRow } from "../../spike-ui/ui/design/quack-media.slint";
     import { QuackMintHomeApp, MintDevice } from "../../spike-ui/ui/design/quack-home-presence.slint";
@@ -556,14 +580,27 @@ slint::slint! {
         in property <[MintDevice]> devices;
         in property <[SoundPackTile]> packs;
         in property <[SoundPackFraming]> framing;
-        out property <string> undone;
-        changed page => { root.undone = ""; }
+        in property <string> receipt;
+        in property <bool> still;
+        out property <float> home-scale: mirror.transform-scale;
+        callback motion-mode(bool);
+        motion-mode(night) => { Theme.is-night = night; CasaBridge.visible = true; }
+        callback slide(float);
+        slide(y) => { CasaBridge.slide-animated = true; CasaBridge.slide = y * 1px; }
+        if root.page == "casa": CasaScreen { still: root.still; }
+        mirror := MirrorHomeButton { x: 0px; y: 0px; visible: root.page == "mirror-button"; still: root.still; }
+        if root.page == "notice": TrayNotice {
+            x: 0px; y: 0px; width: 400px; rtl: true; action: "Play";
+            removed => { root.undone = "dismiss"; }
+            acted => { root.undone = "play"; }
+        }
+        in-out property <string> undone;
         if root.page == "sounds-framed": QuackSoundsLibrary { packs: root.packs; pack-framing: root.framing; still: true; }
         if root.page == "launcher": QuackAppsLauncher { clock: "07:24"; ha-configured: true; cameras-available: true; still: true; }
         if root.page == "smart-home-scene": QuackMintHomeApp {
             clock: "07:24"; connection: "ready"; still: true; devices: root.devices;
             scenes: [{id:"dinner",name:"Dinner",active:true},{id:"movie",name:"Movie"},{id:"night",name:"Goodnight"},{id:"off",name:"All off"}];
-            scene-undo-receipt: "scene-test-receipt";
+            scene-undo-receipt: root.receipt;
             undo-scene(receipt) => { root.undone = receipt; }
         }
         in property <[QuackWeatherDay]> days;
@@ -589,6 +626,43 @@ slint::slint! {
             rtl: true; title: "ברווז ברכיה"; subtitle: "Mallard Duck · Утка-кряква";
             pinned: true; still: true; image: root.photo; focal-x: 0.52; focal-y: 0.25;
         }
+    }
+}
+
+#[test]
+fn night_and_reduced_motion_freeze_casa_and_mirror() {
+    use slint::ComponentHandle;
+    use slint::platform::{WindowEvent, PointerEventButton};
+
+    let display = quack::ui::platform_fb::install().unwrap();
+    display.set_size(slint::PhysicalSize::new(800, 1280));
+    let fixture = AppInputFixture::new().unwrap();
+    for night in [false, true] {
+        fixture.set_still(!night);
+        fixture.invoke_motion_mode(night);
+        fixture.set_page("mirror-button".into());
+        fixture.window().take_snapshot().unwrap();
+        let position = slint::LogicalPosition::new(28.0, 28.0);
+        let button = PointerEventButton::Left;
+        fixture.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        assert!((fixture.get_home_scale() - 0.94).abs() < 0.001);
+        fixture.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(fixture.get_home_scale(), 1.0);
+
+        fixture.set_page("casa".into());
+        fixture.invoke_slide(0.0);
+        let first = fixture.window().take_snapshot().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        slint::platform::update_timers_and_animations();
+        let later = fixture.window().take_snapshot().unwrap();
+        assert!(first.as_bytes() == later.as_bytes(), "Casa loader moved during stillness");
+        fixture.invoke_slide(100.0);
+        let shifted = fixture.window().take_snapshot().unwrap();
+        assert!(shifted.as_bytes() != first.as_bytes(), "Casa must move on frame one (night={night})");
+        std::thread::sleep(std::time::Duration::from_millis(420));
+        slint::platform::update_timers_and_animations();
+        let settled = fixture.window().take_snapshot().unwrap();
+        assert!(shifted.as_bytes() == settled.as_bytes(), "Casa must finish on frame one (night={night})");
     }
 }
 
@@ -738,6 +812,12 @@ fn native_app_bound_inputs() {
     fixture.set_videos(ModelRc::from(&videos[..]));
     for (orientation, width, height) in [("landscape", 1280, 800), ("portrait", 800, 1280)] {
         display.set_size(slint::PhysicalSize::new(width, height));
+        fixture.set_page("notice".into());
+        fixture.window().take_snapshot().unwrap();
+        tap(fixture.window(), 36.0, 39.0);
+        assert_eq!(fixture.get_undone().as_str(), "dismiss");
+        tap(fixture.window(), 100.0, 39.0);
+        assert_eq!(fixture.get_undone().as_str(), "play");
         for name in [
             "launcher",
             "sounds-framed",
@@ -766,8 +846,11 @@ fn native_app_bound_inputs() {
             )
             .unwrap();
             if name == "smart-home-scene" {
+                let receipt = format!("scene-{orientation}");
+                fixture.set_receipt(receipt.as_str().into());
+                fixture.set_undone("".into());
                 tap(fixture.window(), width as f32 - 75.0, 102.0);
-                assert_eq!(fixture.get_undone().as_str(), "scene-test-receipt");
+                assert_eq!(fixture.get_undone().as_str(), receipt);
             }
             if name == "weather-day" {
                 for rgb in [

@@ -14,50 +14,16 @@ pub(super) enum SceneCommand {
     Undo(String),
 }
 
-/// Only a successful HA readback can become the active scene or an undo target.
-#[derive(Clone, Default, PartialEq)]
-pub(super) struct SceneSelection {
-    active: String,
-    previous: Option<String>,
-    revision: u64,
-}
-
-impl SceneSelection {
-    fn receipt(&self) -> String {
-        self.previous.as_ref().map(|_| self.revision.to_string()).unwrap_or_default()
-    }
-
-    fn target(&self, command: &SceneCommand) -> Option<String> {
-        match command {
-            SceneCommand::Activate(id) => Some(id.clone()),
-            SceneCommand::Undo(receipt) if !receipt.is_empty() && *receipt == self.receipt() => self.previous.clone(),
-            SceneCommand::Undo(_) => None,
+pub(super) async fn apply_scene_command(runtime: &QuackRuntime, command: SceneCommand) {
+    let args = match command {
+        SceneCommand::Activate(target) => json!({"scene_id": target}),
+        SceneCommand::Undo(receipt) => {
+            let selection = runtime.ctx.scene_selection();
+            let Some(target) = selection.undo_target(&receipt) else { return };
+            json!({"scene_id": target, "undo_receipt": receipt})
         }
-    }
-
-    fn acknowledge(&mut self, command: &SceneCommand, id: String) {
-        self.revision += 1;
-        if matches!(command, SceneCommand::Undo(_)) {
-            self.previous = None;
-        } else if !self.active.is_empty() && self.active != id {
-            self.previous = Some(self.active.clone());
-        }
-        self.active = id;
-    }
-}
-
-pub(super) async fn apply_scene_command(
-    runtime: &QuackRuntime,
-    selection: &Mutex<SceneSelection>,
-    command: SceneCommand,
-) {
-    let Some(target) = selection.lock().unwrap().target(&command) else { return };
-    let result = runtime.invoke(CallerPrincipal::TouchUi, "home.scene", json!({"scene_id": target})).await;
-    if result.ok && result.output["status"] == "activated"
-        && result.output["observed"]["entity_id"].as_str() == Some(target.as_str())
-    {
-        selection.lock().unwrap().acknowledge(&command, target);
-    }
+    };
+    let _ = runtime.invoke(CallerPrincipal::TouchUi, "home.scene", args).await;
 }
 
 pub(super) struct HomeProjectionData {
@@ -77,7 +43,7 @@ impl QuackApplianceController {
         let entities = ctx.cached_home_entities();
         let mut tiles = Vec::new();
         let mut scenes = Vec::new();
-        let selection = self.scene_selection.lock().unwrap().clone();
+        let selection = ctx.scene_selection();
         let mut rooms = std::collections::BTreeSet::new();
         let mut active_sheet_view: Option<HomeControlSheetView> = None;
         let now = Instant::now();
@@ -267,7 +233,7 @@ impl QuackApplianceController {
         let ctx = &self.runtime.ctx;
         let ha_configured = self.runtime.home_configured();
         if ha_configured {
-            let selected_room = screen.home_room();
+            let selected_room = if screen.get_page() == "home" { String::new() } else { screen.home_room() };
             let projected = self.build_home_projection(&selected_room);
             screen.set_home_guest_available(projected.guest_available);
             screen.set_home_rooms(&projected.rooms);
@@ -298,15 +264,19 @@ impl QuackApplianceController {
 
 impl QuackUiDriver {
     pub(super) fn project_home_if_changed(&mut self, screen: &impl Screen) {
-        if screen.get_page() != "home-app" {
+        let page = screen.get_page();
+        let in_app = page == "home-app";
+        if !in_app {
             let mut active = self.controller.active_home_sheet.lock().unwrap();
             if active.is_some() {
                 *active = None;
                 drop(active);
                 screen.set_home_control_sheet(&HomeControlSheetView::default());
             }
-            self.home_projection = None;
-            return;
+            if page != "home" {
+                self.home_projection = None;
+                return;
+            }
         }
         let ctx = &self.controller.runtime.ctx;
         let now = Instant::now();
@@ -322,16 +292,23 @@ impl QuackUiDriver {
         }
         let projection = HomeProjection {
             version: ctx.home_projection_version(),
-            scene_revision: self.controller.scene_selection.lock().unwrap().revision,
+            scene_revision: ctx.scene_selection().revision,
             error_version: self.controller.home_error_version.load(Ordering::Acquire),
             failure: ctx.home_refresh_failed(),
             configured: ctx.home_configured(),
-            filter: screen.home_room(),
+            in_app,
+            filter: if in_app { screen.home_room() } else { String::new() },
             roster: self.controller.roster.lock().unwrap().clone(),
             active_sheet: self.controller.active_home_sheet.lock().unwrap().clone(),
         };
         if self.home_projection.as_ref() != Some(&projection) {
-            self.controller.project_home(screen);
+            if in_app {
+                self.controller.project_home(screen);
+            } else if projection.configured {
+                screen.set_home_tiles(&self.controller.build_home_projection("").tiles);
+            } else {
+                screen.set_home_tiles(&[]);
+            }
             self.home_projection = Some(projection);
         }
     }
@@ -339,6 +316,7 @@ impl QuackUiDriver {
 
 #[derive(PartialEq)]
 pub(super) struct HomeProjection {
+    in_app: bool,
     scene_revision: u64,
     pub(super) version: (Option<Instant>, u64),
     pub(super) error_version: u64,
@@ -748,7 +726,7 @@ mod tests {
         use quack_agent::state::{HomeEntity, MockHomeAdapter};
         use slint::Model as _;
 
-        let home = MockHomeAdapter::with_entities(["dinner", "movie"].map(|id| HomeEntity {
+        let home = MockHomeAdapter::with_entities(["dinner", "movie", "reading"].map(|id| HomeEntity {
             entity_id: format!("scene.{id}"),
             friendly_name: id.into(),
             domain: "scene".into(),
@@ -783,6 +761,60 @@ mod tests {
         screen.invoke_home_scene_clicked("scene.movie".into());
         screen.invoke_home_scene_undo(receipt);
         assert_eq!(selected(), ["scene.movie"]);
+        let movie_receipt = screen.get_home_scene_undo_receipt();
+        assert!(!movie_receipt.is_empty());
+        let result = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice, "home_control", json!({"action":"scene", "scene":"scene.reading"}),
+        );
+        assert!(result.ok, "{}", result.output);
+        screen.invoke_home_scene_undo(movie_receipt);
+        assert_eq!(selected(), ["scene.reading"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn home_projects_favorite_light_before_and_after_room_filter() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::state::{HomeEntity, MockHomeAdapter};
+        use slint::Model as _;
+
+        let light = HomeEntity {
+            entity_id: "light.kitchen".into(), friendly_name: "Kitchen".into(), domain: "light".into(),
+            device_class: String::new(), state: "off".into(), attributes: json!({"room":"Kitchen"}),
+        };
+        let (controller, dir) = make_test_controller(
+            "home-favorite", Arc::new(MockHomeAdapter::with_entities([light])),
+        );
+        let mut cfg = Config::default();
+        cfg.audio.backend = "null".into();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let mut driver = QuackUiDriver::new(controller.clone(), audio.player(), std::sync::mpsc::channel().0);
+        let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &display.screen;
+        let check_light = |on| {
+            let index = screen.get_kitchen_light_index();
+            assert!(index >= 0, "Home must project its light without opening Smart Home");
+            let tile = screen.get_home_tiles().row_data(index as usize).unwrap();
+            assert_eq!(tile.id.as_str(), "light.kitchen");
+            assert_eq!(tile.on, on);
+        };
+        Screen::set_page(screen, "home");
+        driver.project_home_if_changed(screen);
+        check_light(false);
+        controller.invoke_touch("home.set", json!({"entity_id":"light.kitchen","action":"on"}));
+        controller.flush_touch_queue();
+        driver.project_home_if_changed(screen);
+        check_light(true);
+        Screen::set_page(screen, "home-app");
+        screen.set_home_room("Office".into());
+        driver.project_home_if_changed(screen);
+        assert_eq!(screen.get_kitchen_light_index(), -1);
+        Screen::set_page(screen, "home");
+        driver.project_home_if_changed(screen);
+        check_light(true);
+        Screen::set_page(screen, "home-app");
+        driver.project_home_if_changed(screen);
+        assert_eq!(screen.get_kitchen_light_index(), -1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

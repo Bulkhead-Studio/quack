@@ -115,6 +115,7 @@ component ForecastSlots inherits Flickable {
         radius: root.strip ? 0px : 24px; interactive: true; still: root.still;
         clicked => { root.selected(i); }
         role: root.daily ? (i == 0 ? "sky" : "lime") : !root.strip && i == 0 ? "butter" : "cream";
+        background: root.strip ? transparent : self.surface-bg;
         accessible-name: root.daily ? root.days[i].day : root.hours[i].time;
         if root.strip: VerticalLayout {
             alignment: center; spacing: 4px;
@@ -338,8 +339,9 @@ export component QuackWeatherApp inherits Rectangle {
             }
         }
         if root.shown-hours.length > 0: ForecastSectionLabel { height: 34px; text: root.tr3("Hourly","לפי שעה","По часам"); }
-        if root.shown-hours.length > 0: Rectangle {
-            vertical-stretch: 1; min-height: 108px; border-radius: root.detail ? 22px : 0px; clip: true;
+        if root.shown-hours.length > 0: QuackBentoCard {
+            vertical-stretch: 1; min-height: 108px; role: "cream"; radius: root.detail ? 22px : 0px;
+            background: root.detail ? Theme.cream : transparent; still: root.motion-off;
             ForecastSlots { hours: root.shown-hours; strip: root.detail; still: root.motion-off;
                 selected(i) => { if !root.detail { root.open-detail("hourly",i); } } }
         }

@@ -261,7 +261,6 @@ pub struct QuackApplianceController {
     spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
     camera_touch: Mutex<HashMap<String, bool>>,
     active_home_sheet: Mutex<Option<String>>,
-    scene_selection: Arc<Mutex<home::SceneSelection>>,
     home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>>,
     home_error_version: Arc<AtomicU64>,
     home_recent_order: Mutex<Vec<String>>,
@@ -380,8 +379,6 @@ impl QuackApplianceController {
         let home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let home_error_version = Arc::new(AtomicU64::new(0));
-        let scene_selection = Arc::new(Mutex::new(home::SceneSelection::default()));
-        let touch_scene_selection = Arc::clone(&scene_selection);
         let touch_home_errors = Arc::clone(&home_tile_errors);
         let touch_home_error_version = Arc::clone(&home_error_version);
         let touch_home_error_seq = Arc::new(AtomicU64::new(0));
@@ -399,7 +396,7 @@ impl QuackApplianceController {
             let scene_notify = Arc::clone(&in_flight_notify);
             tokio::spawn(async move {
                 while let Some(command) = scene_rx.recv().await {
-                    home::apply_scene_command(&scene_runtime, &touch_scene_selection, command).await;
+                    home::apply_scene_command(&scene_runtime, command).await;
                     scene_dirty.mark();
                     if scene_count.fetch_sub(1, Ordering::AcqRel) == 1 {
                         scene_notify.notify_one();
@@ -739,7 +736,6 @@ impl QuackApplianceController {
             spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
             active_home_sheet: Mutex::new(None),
-            scene_selection,
             home_tile_errors,
             home_error_version,
             home_recent_order: Mutex::new(Vec::new()),

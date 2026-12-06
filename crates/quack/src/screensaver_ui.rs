@@ -292,6 +292,9 @@ impl ScreensaverUiState {
             match msg {
                 ScreensaverWorkerMsg::SlideReady(decoded) => {
                     self.decode_in_flight = false;
+                    if self.active && screen.screensaver_night() && !self.manual_scrub_flag.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let still_suppressed = settings.focus_mode == FocusMode::Sleep
                         || matches!(phase, Phase::Ringing | Phase::Offline)
                         || screen.get_quack_screensaver_setup_open()
@@ -626,7 +629,8 @@ impl ScreensaverUiState {
             }
             if let Some(pres) = current_slide {
                 let key = SlideKey::from_presentation(&pres);
-                if Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
+                let frozen = self.active && screen.screensaver_night() && !self.manual_scrub_flag.load(Ordering::Acquire);
+                if !frozen && Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
                     self.decode_in_flight = true;
                     self.last_requested_slide_key = Some(key);
                     let svc = Arc::clone(&controller.runtime().ctx.screensaver);
@@ -1147,6 +1151,43 @@ fn decode_photo_path(path: &Path, max_edge: u32) -> Option<SharedPixelBuffer<Rgb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn night_discards_pending_day_slide_but_accepts_a_manual_scrub() {
+        use crate::config::Config;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::QuackRuntimeConfig;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.state_dir = temp.path().display().to_string();
+        config.audio.backend = "null".into();
+        let mut runtime = QuackRuntimeConfig::new(temp.path());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.path().join("photos"));
+        let controller = QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &display.screen;
+        let mut saver = ScreensaverUiState::new();
+        let svc = &controller.runtime().ctx.screensaver;
+        let presentation = svc.start(None, None, false, "memories", "shuffle").unwrap().unwrap();
+        Screen::set_screensaver_active(screen, true);
+        Screen::set_night(screen, true, "", false);
+        saver.active = true;
+        for manual in [false, true] {
+            saver.decode_in_flight = true;
+            saver.manual_scrub_flag.store(manual, Ordering::Release);
+            saver.tx.send(ScreensaverWorkerMsg::SlideReady(DecodedSlide {
+                key: SlideKey::from_presentation(&presentation), presentation: presentation.clone(),
+                primary: None, secondary: None,
+            })).unwrap();
+            saver.poll(&controller, screen, Phase::Home, false, true);
+            assert!(!saver.decode_in_flight);
+            assert_eq!(screen.get_quack_screensaver_active_slot(), i32::from(manual));
+            assert_eq!(screen.get_quack_screensaver_slide_gen(), i32::from(manual));
+        }
+    }
 
     #[test]
     fn qr_bitmap_is_220x220_white_bordered_and_contains_black_modules() {

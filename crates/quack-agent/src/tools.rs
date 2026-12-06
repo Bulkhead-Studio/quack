@@ -150,12 +150,45 @@ pub struct RuntimeContext {
     /// Last successful Home entity listing (fetched at, entities).
     home_cache: Mutex<Option<(Instant, Vec<HomeEntity>)>>,
     home_action_version: AtomicU64,
+    scene_command: Mutex<()>,
+    scene_selection: Mutex<SceneSelection>,
     home_recent: Mutex<std::collections::VecDeque<String>>,
     /// Live runtime display orientation telemetry updated by the UI/board layer.
     orientation_status: std::sync::RwLock<DisplayOrientationSnapshot>,
 }
 
+#[derive(Clone, Default)]
+pub struct SceneSelection {
+    pub active: String,
+    pub revision: u64,
+    previous: Option<String>,
+}
+
+impl SceneSelection {
+    pub fn receipt(&self) -> String {
+        self.previous.as_ref().map(|_| self.revision.to_string()).unwrap_or_default()
+    }
+
+    pub fn undo_target(&self, receipt: &str) -> Option<&str> {
+        self.previous.as_deref().filter(|_| receipt == self.revision.to_string())
+    }
+
+    fn acknowledge(&mut self, id: String, undo: bool) {
+        self.revision += 1;
+        if undo {
+            self.previous = None;
+        } else if !self.active.is_empty() && self.active != id {
+            self.previous = Some(self.active.clone());
+        }
+        self.active = id;
+    }
+}
+
 impl RuntimeContext {
+    pub fn scene_selection(&self) -> SceneSelection {
+        self.scene_selection.lock().unwrap().clone()
+    }
+
     /// Register the appliance queue sender. The handler enqueues synchronously and the core
     /// replies after reading the applied state. Closed reply channels indicate cancellation.
     pub fn set_speaker_volume_handler(
@@ -1342,6 +1375,8 @@ impl QuackRuntime {
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(None),
             home_action_version: AtomicU64::new(0),
+            scene_command: Mutex::new(()),
+            scene_selection: Mutex::default(),
             home_recent: Mutex::new(std::collections::VecDeque::new()),
             orientation_status: std::sync::RwLock::new(DisplayOrientationSnapshot::default()),
         });
@@ -8775,12 +8810,25 @@ fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     if let Some(ask) = enforce_home_gate(&c, gate, principal, confirmed, &scene_id)? {
                         return Ok(ask);
                     }
-                    let observed =
-                        tokio::task::spawn_blocking(move || home.activate_scene(&scene_id))
-                            .await
-                            .map_err(|e| tool_err(format!("home.scene join error: {e}")))?
-                            .map_err(tool_err)?;
-                    c.update_cached_home_entity(&observed);
+                    let undo = args.get("undo_receipt").and_then(Value::as_str).map(str::to_owned);
+                    let observed = tokio::task::spawn_blocking(move || {
+                        // Serialize readback with Undo validation across every principal. UI snapshots
+                        // take only the short-lived selection lock, never the HA network lock.
+                        let _command = c.scene_command.lock().unwrap();
+                        if let Some(receipt) = &undo
+                            && c.scene_selection().undo_target(receipt) != Some(scene_id.as_str())
+                        {
+                            return Err("Scene Undo receipt has expired".to_string());
+                        }
+                        let observed = home.activate_scene(&scene_id)?;
+                        if observed.entity_id != scene_id {
+                            return Err("Scene readback did not match the requested scene".to_string());
+                        }
+                        c.scene_selection.lock().unwrap().acknowledge(scene_id, undo.is_some());
+                        c.update_cached_home_entity(&observed);
+                        Ok(observed)
+                    }).await.map_err(|e| tool_err(format!("home.scene join error: {e}")))?
+                        .map_err(tool_err)?;
                     Ok(json!({
                         "status": "activated",
                         "observed": observed,

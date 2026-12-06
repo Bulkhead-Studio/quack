@@ -80,7 +80,7 @@ import { ScrollFade, MusicBar, CornerClock,
 import { CasaScreen, CasaBridge } from "casa.slint";
 export { CasaBridge, CasaMenuRow } from "casa.slint";
 export { Feedback, Status } from "design/components.slint";
-export { Grid } from "design/tokens.slint";
+export { Grid, Theme } from "design/tokens.slint";
 
 import {
     ControlRow, CardRow, TimerRow, AlarmRow, ChatRow, HaRow, Words,
@@ -303,7 +303,7 @@ export component CompanionWindow inherits Window {
     preferred-height: 800px;
     title: "Quack";
     default-font-family: "DM Sans";
-    background: Theme.screen-bg;
+    background: root.night-palette ? #000000 : Theme.screen-bg;
     animate background {
         duration: (root.quiet-motion) ? 0ms : 320ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
@@ -526,9 +526,8 @@ export component CompanionWindow inherits Window {
         Theme.palette = root.palette;
     }
     in property <string> quack-focus-mode: "off";
-    changed quack-focus-mode => {
-        Theme.is-night = root.is-night || root.quack-focus-mode == "sleep";
-    }
+    out property <bool> night-palette: root.is-night || root.quack-focus-mode == "sleep";
+    changed night-palette => { Theme.is-night = root.night-palette; }
     in property <string> quack-focus-subtitle: "";
     in property <string> quack-wake-word-label: "No wake word";
     in property <string> quack-wake-word-subtitle: "Tap to record";
@@ -1236,9 +1235,10 @@ export component CompanionWindow inherits Window {
     }
     out property <bool> is-night: root.night || (root.clock-face == "night" && (root.norm-page == "home" || root.quack-screensaver-active));
     in property <string> ui-lang: "en";
+    private property <bool> ui-rtl: root.ui-lang == "he";
     in property <int> kitchen-light-index: -1;
     in-out property <bool> standby: false;
-    property <bool> quiet-motion: root.is-night || root.still || root.quack-focus-mode == "sleep";
+    property <bool> quiet-motion: root.night-palette || root.still;
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
     property <bool> integrated-voice: root.norm-page == "home" && !root.standby && !root.quack-screensaver-active && !root.quack-canvas-active;
     property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && (root.voice-tool-text != "" || (root.state == "speaking" && root.voice-preview != ""));
@@ -1781,7 +1781,7 @@ export component CompanionWindow inherits Window {
         Feedback.reduced-motion = root.still;
         Theme.accent-preset = root.accent-preset;
         Theme.palette = root.palette;
-        Theme.is-night = root.is-night || root.quack-focus-mode == "sleep";
+        Theme.is-night = root.night-palette;
         keys.focus();
     }
 
@@ -1864,7 +1864,6 @@ export component CompanionWindow inherits Window {
         }
     }
     changed is-night => {
-        Theme.is-night = root.is-night || root.quack-focus-mode == "sleep";
         root.clock-controls-seconds = 0;
         if (root.is-night) {
             root.dismiss-transient-overlays();
@@ -1995,6 +1994,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Night: the clock alone, dim, still, zero bright chrome, zero animations.
     if root.night-home: Rectangle {
+        background: #000000;
         if !root.portrait: Text {
             x: root.desk-x;
             y: root.portrait ? 112px : (root.night-line != "" ? 248px : 292px);
@@ -2235,8 +2235,8 @@ export component CompanionWindow inherits Window {
         if !home-view.standby: Rectangle {
             x: home-view.pad; y: parent.height - home-view.dock-h - 24px; width: home-view.usable; height: home-view.dock-h;
             Rectangle { y: -9px; width: parent.width; height: 2px; background: Theme.rule-bottom; }
-            for item[i] in [root.localized("Sounds","Звуки","צלילים"), "YouTube", root.t.music, root.localized("Apps","Приложения","יישומים")]: dock-card := Rectangle {
-                width: (parent.width - 3 * home-view.gap) / 4; x: i * (self.width + home-view.gap); height: parent.height;
+            for item[i] in [root.localized("Sounds","Звуки","צלילים"), "YouTube", root.localized("Music","Музыка","מוזיקה"), root.localized("Apps","Приложения","יישומים")]: dock-card := Rectangle {
+                width: (parent.width - 3 * home-view.gap) / 4; x: (root.ui-rtl ? 3 - i : i) * (self.width + home-view.gap); height: parent.height;
                 border-radius: Grid.tile-radius; border-width: 1px; border-color: Theme.tile-outline;
                 background: i == 0 ? Theme.butter : i == 1 ? Theme.sky : i == 2 ? Theme.cream : Theme.orange;
                 property <color> ink: i == 0 ? Theme.butter-ink : i == 1 ? Theme.sky-ink : i == 2 ? Theme.cream-ink : Theme.orange-ink;
@@ -2313,7 +2313,7 @@ export component CompanionWindow inherits Window {
 
     if root.desk && root.norm-page == "cameras": QuackCamerasApp {
         clock: root.display-clock;
-        rtl: root.ui-lang == "he";
+        rtl: root.ui-rtl;
         width: parent.width;
         height: parent.height;
         layout: root.camera-wall-layout;
@@ -2449,7 +2449,7 @@ export component CompanionWindow inherits Window {
 
         youtube-app := QuackYouTubeApp {
             clock: root.display-clock;
-            rtl: root.ui-lang == "he";
+            rtl: root.ui-rtl;
             video-categories: root.youtube-video-categories;
             dial-name: root.youtube-dial-name;
             videos: root.youtube-videos;
@@ -4529,6 +4529,7 @@ export component CompanionWindow inherits Window {
             // Home, top left (the same button as over a sideways video), drawn last: nothing
             // of the band ever covers it.
             MirrorHomeButton {
+                still: root.quiet-motion;
                 x: 24px;
                 y: 24px;
                 clicked => {
@@ -4638,6 +4639,7 @@ export component CompanionWindow inherits Window {
             animate opacity { duration: root.quiet-motion ? 0ms : 180ms; }
             background: self.fits ? transparent : Theme.bg.with-alpha(0.55);
             MirrorHomeButton {
+                still: root.quiet-motion;
                 x: 24px;
                 y: max(16px, (parent.height - self.height) / 2);
                 enabled-touch: mirror-top.opacity > 0.5;
@@ -4727,6 +4729,7 @@ export component CompanionWindow inherits Window {
 
 
     CasaScreen {
+        still: root.quiet-motion;
         width: root.width;
         height: root.height;
         // Swipe in from the home button's edge, as over Home Assistant's view (the same edge,
@@ -4923,7 +4926,7 @@ export component CompanionWindow inherits Window {
     }
 
     if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: QuackSoundsOverlay {
-        rtl: root.ui-lang == "he";
+        rtl: root.ui-rtl;
         x: 0px;
         y: root.top-push-inset;
         width: root.width;
@@ -5180,7 +5183,7 @@ export component CompanionWindow inherits Window {
     control := Rectangle {
         property <length> bottom-radius: 18px;
         property <bool> has-player: root.music-playing || root.mirror-active || root.youtube-receiver-active || root.sounds-title != "";
-        property <bool> rtl: root.ui-lang == "he";
+        property <bool> rtl: root.ui-rtl;
         property <float> open-t: root.control-dragging
             ? clamp((self.height + root.control-drag-y) / max(1px, self.height), 0.0, 1.0)
             : (root.control-open ? 1.0 : 0.0);
@@ -5543,8 +5546,8 @@ export component CompanionWindow inherits Window {
     if root.jobs-badge-count > 0 && root.norm-page != "home" && !root.is-night && !root.starting && !root.control-open
         && root.sounds-title == "" && !CasaBridge.visible && root.mirror-t < 0.001
         && !(root.norm-page == "youtube" && root.youtube-playing)
-        && (root.conversation || (root.desk && (root.norm-page == "sounds-library"
-            || root.norm-page == "airplay"))): QuackJobCornerArc {
+        && root.norm-page != "sounds-library" && root.norm-page != "airplay"
+        && (root.conversation || (root.desk && root.norm-page == "play")): QuackJobCornerArc {
         x: parent.width - 154px;
         y: root.top-push-inset + 18px;
         running: root.jobs-any-running;
