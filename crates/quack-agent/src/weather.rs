@@ -10,6 +10,7 @@
 //! - Pluggable `WeatherProvider` trait with `OpenMeteoWeatherProvider` and `HttpPluginWeatherProvider`
 //! - Priority-ordered `WeatherService` with fallback and in-memory snapshot caching
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -77,6 +78,10 @@ pub struct DailyForecast {
     pub sunrise: Option<String>,
     pub sunset: Option<String>,
     pub uv_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparent_range: Option<[f64; 2]>,
 }
 
 /// Normalized weather snapshot displayed on the Clock/Weather surfaces and read by tools.
@@ -283,6 +288,8 @@ impl WeatherSnapshot {
                 sunrise: Some(format!("06:{:02}", 42 - d)),
                 sunset: Some(format!("19:{:02}", 18 + d)),
                 uv_max: Some(uv_index),
+                wind_max: None,
+                apparent_range: None,
             });
         }
 
@@ -547,6 +554,45 @@ fn hourly_start_index(times: &[Value], current_time: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct DayMetrics {
+    wind_max: Option<f64>,
+    uv_max: Option<f64>,
+    apparent_range: Option<[f64; 2]>,
+}
+
+fn daily_hourly_metrics(raw: &Value) -> BTreeMap<chrono::NaiveDate, DayMetrics> {
+    let hourly = &raw["hourly"];
+    let mut days = BTreeMap::new();
+    if let Some(times) = hourly["time"].as_array() {
+        for (i, time) in times.iter().enumerate() {
+            let Some(date) = time.as_str().and_then(provider_date) else {
+                continue;
+            };
+            let value = |key: &str| hourly.get(key)?.get(i)?.as_f64();
+            let day: &mut DayMetrics = days.entry(date).or_default();
+            if let Some(wind) = value("wind_speed_10m").filter(|v| *v >= 0.0) {
+                day.wind_max = Some(day.wind_max.map_or(wind, |max| wind.max(max)));
+            }
+            if let Some(uv) = value("uv_index").filter(|v| *v >= 0.0) {
+                day.uv_max = Some(day.uv_max.map_or(uv, |max| uv.max(max)));
+            }
+            if let Some(apparent) = value("apparent_temperature") {
+                let [min, max] = day.apparent_range.unwrap_or([apparent, apparent]);
+                day.apparent_range = Some([apparent.min(min), apparent.max(max)]);
+            }
+        }
+    }
+    days
+}
+
+fn provider_date(value: &str) -> Option<chrono::NaiveDate> {
+    // Open-Meteo returns civil timestamps in the queried location's timezone.
+    // Retain that date even when the device is viewing a forecast in another timezone.
+    let date = value.split_once('T').map_or(value, |(date, _)| date);
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+}
+
 /// Pure parser turning an Open-Meteo `/v1/forecast` JSON response into a [`WeatherSnapshot`].
 pub fn parse_open_meteo_json(
     raw: &Value,
@@ -637,6 +683,7 @@ pub fn parse_open_meteo_json(
     let daily_value = |key: &str, idx: usize| raw.get("daily")?.get(key)?.get(idx);
     let sun_time = |key: &str, idx| daily_value(key, idx)?.as_str().and_then(extract_hh_mm);
     let mut daily = Vec::new();
+    let metrics_by_day = daily_hourly_metrics(raw);
 
     if let Some(daily_obj) = raw.get("daily").and_then(Value::as_object) {
         if let Some(dates) = daily_obj.get("time").and_then(Value::as_array) {
@@ -676,6 +723,7 @@ pub fn parse_open_meteo_json(
                     .and_then(json_u8_percent);
                 let d_mm = sums.and_then(|arr| arr.get(idx)).and_then(Value::as_f64);
 
+                let metrics = provider_date(date).and_then(|date| metrics_by_day.get(&date));
                 daily.push(DailyForecast {
                     date: sanitize_text(date, 32),
                     condition: wmo_code_to_condition(d_code, true).to_string(),
@@ -685,7 +733,12 @@ pub fn parse_open_meteo_json(
                     precipitation_mm: d_mm,
                     sunrise: sun_time("sunrise", idx),
                     sunset: sun_time("sunset", idx),
-                    uv_max: daily_value("uv_index_max", idx).and_then(Value::as_f64),
+                    uv_max: daily_value("uv_index_max", idx)
+                        .and_then(Value::as_f64)
+                        .filter(|uv| *uv >= 0.0)
+                        .or_else(|| metrics.and_then(|m| m.uv_max)),
+                    wind_max: metrics.and_then(|m| m.wind_max),
+                    apparent_range: metrics.and_then(|m| m.apparent_range),
                 });
             }
         }
@@ -810,7 +863,7 @@ impl WeatherProvider for OpenMeteoWeatherProvider {
             ),
             (
                 "hourly",
-                "temperature_2m,precipitation_probability,weather_code,is_day".to_string(),
+                "temperature_2m,precipitation_probability,weather_code,is_day,wind_speed_10m,uv_index,apparent_temperature".to_string(),
             ),
             (
                 "daily",
@@ -1571,6 +1624,34 @@ mod tests {
         assert_eq!(wmo_code_to_condition(96, true), "lightning-rainy");
         assert_eq!(wmo_code_to_condition(99, false), "lightning-rainy");
         assert_eq!(wmo_code_to_condition(123, true), "cloudy");
+    }
+
+    #[test]
+    fn forecast_metrics_follow_provider_local_dates_and_omit_gaps() {
+        let payload = json!({
+            "current": {"time": "2026-04-01T23:00", "temperature_2m": 20,
+                "apparent_temperature": 999, "wind_speed_10m": 999, "uv_index": 999},
+            "hourly": {
+                "time": ["2026-04-01T23:00", "2026-04-02T00:00", "2026-04-02T13:00", "2026-04-03T12:00"],
+                "temperature_2m": [20, 17, 24, 22],
+                "wind_speed_10m": [8, null, 15, null],
+                "apparent_temperature": [19, 16, 25, null],
+                "uv_index": [0, 0, 6.5, null]
+            },
+            "daily": {
+                "time": ["2026-04-01", "2026-04-02", "2026-04-03"],
+                "temperature_2m_max": [21, 24, 22],
+                "temperature_2m_min": [18, 17, 18]
+            }
+        });
+        let snap = parse_open_meteo_json(&payload, "Home", false, 0).unwrap();
+        assert_eq!(snap.daily[0].wind_max, Some(8.0));
+        assert_eq!(snap.daily[1].wind_max, Some(15.0));
+        assert_eq!(snap.daily[1].apparent_range, Some([16.0, 25.0]));
+        assert_eq!(snap.daily[1].uv_max, Some(6.5));
+        assert_eq!(snap.daily[2].wind_max, None);
+        assert_eq!(snap.daily[2].apparent_range, None);
+        assert_eq!(snap.daily[2].uv_max, None);
     }
 
     #[test]

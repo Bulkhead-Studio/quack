@@ -12,7 +12,11 @@ impl QuackUiDriver {
         let view_snap = self.controller.runtime.ctx.weather.active_view_snapshot();
         let active_moment = self.controller.runtime.ctx.events.active_moment();
         let view = match view_snap.as_ref() {
-            Some(snap) => build_quack_weather_view(snap, active_moment.as_ref()),
+            Some(snap) => build_quack_weather_view(
+                snap,
+                active_moment.as_ref(),
+                &self.controller.runtime.ctx.locale().ui_language,
+            ),
             None => QuackWeatherView::default(),
         };
         if self.weather_last_view.as_ref() != Some(&view) {
@@ -113,9 +117,57 @@ fn precipitation_detail(probability: Option<u8>, amount: Option<f64>) -> String 
     }
 }
 
+// The existing detail line is the display boundary for optional day facts.
+fn forecast_day_details(
+    day: &quack_agent::DailyForecast,
+    wind_unit: &str,
+    temperature_unit: &str,
+    language: &str,
+    uv_label: &str,
+) -> String {
+    let (sunrise, sunset, wind, apparent, umbrella, sun_protection, windy) = match language {
+        "he" => ("זריחה", "שקיעה", "רוח עד", "מרגיש כמו", "כדאי לקחת מטרייה", "כדאי להתגונן מהשמש", "צפויה רוח חזקה"),
+        "ru" => ("Восход", "Закат", "Ветер до", "Ощущается как", "Возьмите зонт", "Защищайтесь от солнца", "Ожидается сильный ветер"),
+        _ => ("Sunrise", "Sunset", "Wind up to", "Feels like", "Take an umbrella", "Use sun protection", "Expect strong winds"),
+    };
+    let wind_threshold = if wind_unit == "mph" { 25.0 } else { 40.0 };
+    let cue = if day.precipitation_probability.is_some_and(|p| p >= 50) {
+        Some(umbrella)
+    } else if day.uv_max.is_some_and(|uv| uv >= 6.0) {
+        Some(sun_protection)
+    } else if day.wind_max.is_some_and(|speed| speed >= wind_threshold) {
+        Some(windy)
+    } else {
+        None
+    };
+    let facts = [
+        day.sunrise.as_ref().map(|t| format!("{sunrise} {t}")),
+        day.sunset.as_ref().map(|t| format!("{sunset} {t}")),
+        day.uv_max.map(|uv| format!("{uv_label} {uv:.0}")),
+        day.wind_max.map(|speed| format!("{wind} {speed:.0} {wind_unit}")),
+        day.apparent_range.map(|[lo, hi]| {
+            if lo.round() == hi.round() {
+                format!("{apparent} {lo:.0}{temperature_unit}")
+            } else {
+                format!("{apparent} {lo:.0}–{hi:.0}{temperature_unit}")
+            }
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ·  ");
+    match cue {
+        Some(cue) if facts.is_empty() => cue.to_owned(),
+        Some(cue) => format!("{facts}\n{cue}"),
+        None => facts,
+    }
+}
+
 pub(super) fn build_quack_weather_view(
     snap: &quack_agent::WeatherSnapshot,
     active_moment: Option<&quack_agent::AmbientMoment>,
+    language: &str,
 ) -> QuackWeatherView {
     let ambient_moment = active_moment.is_some_and(|m| m.app == "weather" && !m.engaged);
     let condition_label = weather_condition_label(&snap.condition).to_string();
@@ -148,9 +200,14 @@ pub(super) fn build_quack_weather_view(
     } else {
         snap.sunrise.as_deref().or(snap.sunset.as_deref())
     };
+    let uv_label = match language {
+        "he" => "קרינה",
+        "ru" => "УФ",
+        _ => "UV",
+    };
     let uv_sun = match (snap.uv_index, sun_time) {
-        (Some(uv), Some(t)) => format!("UV {} · {t}", uv.round() as i64),
-        (Some(uv), None) => format!("UV {}", uv.round() as i64),
+        (Some(uv), Some(t)) => format!("{uv_label} {} · {t}", uv.round() as i64),
+        (Some(uv), None) => format!("{uv_label} {}", uv.round() as i64),
         (None, Some(t)) => t.to_string(),
         (None, None) => "—".to_string(),
     };
@@ -221,19 +278,19 @@ pub(super) fn build_quack_weather_view(
             QuackWeatherDayView {
                 condition: weather_condition_label(&d.condition).to_owned(),
                 date,
-                sunlight: [
-                    d.sunrise.as_ref().map(|time| format!("Sunrise  {time}")),
-                    d.sunset.as_ref().map(|time| format!("Sunset  {time}")),
-                    d.uv_max.map(|uv| format!("Peak UV  {uv:.0}")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("    ·    "),
+                sunlight: forecast_day_details(d, &snap.wind_unit, &snap.unit, language, uv_label),
                 rain: precipitation_detail(d.precipitation_probability, d.precipitation_mm),
                 day: match idx {
-                    0 => "Today",
-                    1 => "Tomorrow",
+                    0 => match language {
+                        "he" => "היום",
+                        "ru" => "Сегодня",
+                        _ => "Today",
+                    },
+                    1 => match language {
+                        "he" => "מחר",
+                        "ru" => "Завтра",
+                        _ => "Tomorrow",
+                    },
                     _ => weekday,
                 }
                 .to_owned(),
@@ -281,11 +338,28 @@ mod daily_page_tests {
         let mut snap = quack_agent::WeatherSnapshot::demo();
         snap.daily[1].sunrise = None;
         snap.daily[1].uv_max = Some(3.0);
-        let view = build_quack_weather_view(&snap, None);
+        snap.daily[1].wind_max = Some(17.0);
+        snap.daily[1].apparent_range = Some([12.0, 21.0]);
+        snap.daily[1].precipitation_probability = None;
+        snap.daily[2].sunrise = None;
+        snap.daily[2].sunset = None;
+        snap.daily[2].uv_max = None;
+        snap.daily[2].precipitation_probability = None;
+        snap.wind_speed = Some(99.0);
+        snap.uv_index = Some(99.0);
+        snap.feels_like = Some(99.0);
+        let view = build_quack_weather_view(&snap, None, "en");
         assert_eq!(view.daily[1].day, "Tomorrow");
         assert_eq!(view.daily[1].date, "Apr 2");
-        assert_eq!(view.daily[1].sunlight, "Sunset  19:19    ·    Peak UV  3");
+        assert_eq!(
+            view.daily[1].sunlight,
+            "Sunset 19:19  ·  UV 3  ·  Wind up to 17 km/h  ·  Feels like 12–21°C"
+        );
         assert_eq!(view.daily[2].day, "Fri");
+        assert!(view.daily[2].sunlight.is_empty());
+        let rtl = build_quack_weather_view(&snap, None, "he");
+        assert!(rtl.daily[1].sunlight.contains("קרינה 3"));
+        assert!(rtl.uv_sun.starts_with("קרינה"));
         assert!(forecast_date("unknown").is_none());
     }
 }

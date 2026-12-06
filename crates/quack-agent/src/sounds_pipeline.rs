@@ -1183,7 +1183,7 @@ impl SoundsPipeline {
             manifest.total_bytes,
             manifest.last_used_unix,
         )?;
-        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
+        let entry = load_sound_pack(&dest).unwrap_or_else(|_| {
             let vp = dest.join(&manifest.visual_file).display().to_string();
             let ap = dest.join(&manifest.audio_file).display().to_string();
             let mut titles = BTreeMap::new();
@@ -2011,6 +2011,7 @@ impl SoundsPipeline {
         let mut toml_takes: Vec<SoundTake> = Vec::new();
         let mut titles: BTreeMap<String, String> = BTreeMap::new();
         let mut aliases_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut pack_meta = SoundPackMeta::default();
 
         // When adding a new take to an existing pack on disk, carry over existing files (including
         // `photos/remix_*.jpg`) & manifest lists; fail closed if any copy/symlink check fails.
@@ -2022,8 +2023,12 @@ impl SoundsPipeline {
                 titles = prev.titles;
                 aliases_map = prev.aliases;
                 toml_images = prev.images;
+                pack_meta = SoundPackMeta::from_toml(&prev_toml_raw);
+                for (index, image) in toml_images.iter_mut().enumerate() {
+                    pack_meta.apply_framing(image, pack_meta.images.get(index));
+                }
                 toml_takes = prev.takes;
-            } else if let Ok(prev_entry) = SoundPackEntry::from_pack_dir(&existing_dest) {
+            } else if let Ok(prev_entry) = load_sound_pack(&existing_dest) {
                 titles = prev_entry.titles;
                 for img in prev_entry.images {
                     let rel = Path::new(&img.path)
@@ -2245,8 +2250,22 @@ impl SoundsPipeline {
             images: toml_images,
             takes: toml_takes,
         };
-        let toml_text =
+        let [pack_fx, pack_fy] = pack_meta
+            .focal
+            .filter(|focal| focal.iter().all(|v| v.is_finite()))
+            .unwrap_or_else(|| {
+                toml_manifest
+                    .images
+                    .first()
+                    .map_or(DEFAULT_SOUND_FOCAL, |img| [img.focal_x, img.focal_y])
+            });
+        let manifest_text =
             toml::to_string_pretty(&toml_manifest).map_err(|e| format!("serialize pack.toml: {e}"))?;
+        let toml_text = format!(
+            "focal = [{:.3}, {:.3}]\n{manifest_text}",
+            pack_fx.clamp(0.0, 1.0),
+            pack_fy.clamp(0.0, 1.0)
+        );
         tokio::fs::write(stage_path.join("pack.toml"), toml_text.as_bytes())
             .await
             .map_err(|e| format!("write staged pack.toml: {e}"))?;
@@ -2369,7 +2388,7 @@ impl SoundsPipeline {
             .map(crate::state::normalize_pack_category)
             .unwrap_or("everyday")
             .to_string();
-        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
+        let entry = load_sound_pack(&dest).unwrap_or_else(|_| {
             let vp = dest.join(&manifest.visual_file).display().to_string();
             let ap = dest.join(&manifest.audio_file).display().to_string();
             SoundPackEntry {
@@ -2751,13 +2770,82 @@ pub fn validate_and_compact_visual_with_thumb(
     }
 }
 
+const DEFAULT_SOUND_FOCAL: [f32; 2] = [0.5, 0.25];
+
+#[derive(Default, Deserialize)]
+pub(crate) struct SoundPackMeta {
+    #[serde(default, deserialize_with = "deserialize_sound_focal")]
+    focal: Option<[f32; 2]>,
+    #[serde(default, alias = "photos")]
+    images: Vec<SoundPhotoFraming>,
+}
+
+#[derive(Deserialize)]
+struct SoundPhotoFraming {
+    #[serde(default)]
+    id: String,
+    focal_x: Option<f32>,
+    focal_y: Option<f32>,
+}
+
+fn deserialize_sound_focal<'de, D>(deserializer: D) -> Result<Option<[f32; 2]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(toml::Value::deserialize(deserializer)?.try_into().ok())
+}
+
+impl SoundPackMeta {
+    pub(crate) fn from_toml(raw: &str) -> Self {
+        // A malformed optional framing value must not make a previously playable pack disappear.
+        toml::from_str(raw).unwrap_or_default()
+    }
+
+    pub(crate) fn apply_installed(&self, pack: &mut SoundPackEntry) {
+        let mut frames = BTreeMap::new();
+        for (slot, frame) in self.images.iter().enumerate() {
+            let id = if frame.id.trim().is_empty() {
+                format!("{}-img-{}", pack.id, slot + 1)
+            } else {
+                frame.id.clone()
+            };
+            frames.entry(id).or_insert(frame);
+        }
+        for image in &mut pack.images {
+            self.apply_framing(image, frames.get(&image.id).copied());
+        }
+    }
+
+    fn apply_framing(&self, image: &mut SoundImage, frame: Option<&SoundPhotoFraming>) {
+        let [x, y] = self.focal.unwrap_or(DEFAULT_SOUND_FOCAL);
+        let coordinate = |explicit: Option<f32>, pack: f32, default: f32| {
+            explicit
+                .filter(|v| v.is_finite())
+                .or_else(|| pack.is_finite().then_some(pack))
+                .unwrap_or(default)
+                .clamp(0.0, 1.0)
+        };
+        image.focal_x = coordinate(frame.and_then(|f| f.focal_x), x, DEFAULT_SOUND_FOCAL[0]);
+        image.focal_y = coordinate(frame.and_then(|f| f.focal_y), y, DEFAULT_SOUND_FOCAL[1]);
+    }
+}
+
+fn load_sound_pack(dir: &Path) -> Result<SoundPackEntry, String> {
+    let mut pack = SoundPackEntry::from_pack_dir(dir)?;
+    let meta = std::fs::read_to_string(dir.join("pack.toml"))
+        .ok()
+        .map_or_else(SoundPackMeta::default, |raw| SoundPackMeta::from_toml(&raw));
+    meta.apply_installed(&mut pack);
+    Ok(pack)
+}
+
 /// Fast deterministic edge-saliency focal point estimator (`0.0..=1.0`) for portrait framing.
 pub fn estimate_focal_point_from_bytes(bytes: &[u8]) -> (f32, f32) {
     if check_image_header_bounds(bytes, "focal point").is_err() {
-        return (0.5, 0.5);
+        return (DEFAULT_SOUND_FOCAL[0], DEFAULT_SOUND_FOCAL[1]);
     }
     let Ok(img) = image::load_from_memory(bytes) else {
-        return (0.5, 0.5);
+        return (DEFAULT_SOUND_FOCAL[0], DEFAULT_SOUND_FOCAL[1]);
     };
     let gray = img.resize_exact(64, 40, FilterType::Triangle).to_luma8();
     let (w, h) = gray.dimensions();
@@ -2767,7 +2855,7 @@ pub fn estimate_focal_point_from_bytes(bytes: &[u8]) -> (f32, f32) {
     for y in 1..(h - 1) {
         let ny = y as f64 / (h - 1) as f64;
         // Mild upper-center prior so faces/eyes stay framed naturally.
-        let y_prior = 1.0 + 0.25 * (-((ny - 0.44).powi(2)) / 0.14).exp();
+        let y_prior = 1.0 + 0.25 * (-((ny - 0.25).powi(2)) / 0.14).exp();
         for x in 1..(w - 1) {
             let nx = x as f64 / (w - 1) as f64;
             let gx = (gray.get_pixel(x + 1, y)[0] as i32 - gray.get_pixel(x - 1, y)[0] as i32).abs();
@@ -2781,7 +2869,7 @@ pub fn estimate_focal_point_from_bytes(bytes: &[u8]) -> (f32, f32) {
         }
     }
     if sum_w <= 1e-6 {
-        return (0.5, 0.5);
+        return (DEFAULT_SOUND_FOCAL[0], DEFAULT_SOUND_FOCAL[1]);
     }
     let fx = (sum_x / sum_w).clamp(0.15, 0.85) as f32;
     let fy = (sum_y / sum_w).clamp(0.15, 0.85) as f32;
@@ -3582,6 +3670,26 @@ mod tests {
     }
 
     #[test]
+    fn sound_pack_framing_prefers_photo_then_pack_then_upper_center() {
+        let mut photo = SoundImage::new("photo", "photo.jpg");
+        let meta = SoundPackMeta::default();
+        meta.apply_framing(&mut photo, None);
+        assert_eq!([photo.focal_x, photo.focal_y], [0.5, 0.25]);
+
+        let meta = SoundPackMeta::from_toml(
+            "focal = [0.7, 0.35]\n[[photos]]\nfocal_y = 0.5\n",
+        );
+        meta.apply_framing(&mut photo, meta.images.first());
+        assert_eq!([photo.focal_x, photo.focal_y], [0.7, 0.5]);
+        meta.apply_framing(&mut photo, None);
+        assert_eq!([photo.focal_x, photo.focal_y], [0.7, 0.35]);
+
+        let invalid = SoundPackMeta::from_toml("focal = [0.7]\n[[images]]\nfocal_x = 0.9");
+        invalid.apply_framing(&mut photo, invalid.images.first());
+        assert_eq!([photo.focal_x, photo.focal_y], [0.9, 0.25]);
+    }
+
+    #[test]
     fn verify_staged_pack_rejects_traversal_and_absolute_paths() {
         let dir = tempdir().unwrap();
         let stage = dir.path().join("stage");
@@ -4085,7 +4193,7 @@ mod tests {
     async fn archive_rehydrate_symlink_focal_bomb_and_bounded_http_guards() {
         let dir = tempdir().unwrap();
         let bomb = encode_png_header_only(20_000, 20_000);
-        assert_eq!(estimate_focal_point_from_bytes(&bomb), (0.5, 0.5));
+        assert_eq!(estimate_focal_point_from_bytes(&bomb), (0.5, 0.25));
 
         #[cfg(unix)]
         {

@@ -438,8 +438,6 @@ def judge_pack_photos(
 
     # Enforce deterministic strictness rules on top of model ratings.
     for item in res.get("photos", []):
-        item["focal_x"] = max(0.05, min(0.95, float(item.get("focal_x", 0.5))))
-        item["focal_y"] = max(0.05, min(0.95, float(item.get("focal_y", 0.5))))
         item["subject_width_fraction"] = max(
             0.05, min(1.0, float(item.get("subject_width_fraction", 0.5)))
         )
@@ -504,6 +502,19 @@ def judge_pack_audio(
     return res
 
 
+def focal_coordinates(value: Any, fallback: tuple[float, float]) -> tuple[float, float]:
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return fallback
+    x, y = value
+
+    def coordinate(point: Any, default: float) -> float:
+        if type(point) in (float, int) and math.isfinite(float(point)):
+            return max(0.0, min(1.0, float(point)))
+        return default
+
+    return coordinate(x, fallback[0]), coordinate(y, fallback[1])
+
+
 def audit_pack_dir(
     pack_dir: Path,
     api_key: str | None = None,
@@ -519,6 +530,7 @@ def audit_pack_dir(
     titles = manifest.get("titles") or {}
     subject_en = str(titles.get("en") or manifest.get("title") or cid.replace("_", " "))
 
+    pack_focal = focal_coordinates(manifest.get("focal"), (0.5, 0.25))
     raw_photos = manifest.get("photos") or manifest.get("images") or []
     photo_paths: list[Path] = []
     photo_det: list[dict[str, Any]] = []
@@ -547,6 +559,7 @@ def audit_pack_dir(
                 "height": h,
                 "bytes": p.stat().st_size,
                 "det_issues": det_issues,
+                "focal": focal_coordinates((ph.get("focal_x"), ph.get("focal_y")), pack_focal),
             }
         )
 
@@ -593,6 +606,7 @@ def audit_pack_dir(
         verdict = v.get("verdict", "pass" if not det["det_issues"] else "reject")
         if det["det_issues"] and verdict == "pass":
             verdict = "warn"
+        fx, fy = focal_coordinates((v.get("focal_x"), v.get("focal_y")), det["focal"])
         merged_photos.append(
             {
                 "index": idx,
@@ -601,8 +615,9 @@ def audit_pack_dir(
                 "subject_match": v.get("subject_match"),
                 "cleanliness": v.get("cleanliness"),
                 "aesthetic_quality": v.get("aesthetic_quality"),
-                "focal_x": v.get("focal_x", 0.5),
-                "focal_y": v.get("focal_y", 0.5),
+                "focal": [fx, fy],
+                "focal_x": fx,
+                "focal_y": fy,
                 "subject_width_fraction": v.get("subject_width_fraction", 0.5),
                 "portrait_mode": v.get("portrait_mode", "cover"),
                 "variant_label": str(v.get("variant_label", "")).strip(),
@@ -636,6 +651,7 @@ def audit_pack_dir(
         "subject_en": subject_en,
         "category": category,
         "pack_dir": str(pack_dir),
+        "focal": merged_photos[0]["focal"] if merged_photos else pack_focal,
         "best_photo_index": vision_res.get("best_photo_index", 1),
         "best_take_index": audio_res.get("best_take_index", 1),
         "photos": merged_photos,
@@ -697,7 +713,7 @@ def build_flagged_contact_sheet(
                 sheet.paste(port, (ox + 292, oy + 36))
 
                 fx = int(round(ox + 10 + float(ph.get("focal_x", 0.5)) * 272))
-                fy = int(round(oy + 36 + float(ph.get("focal_y", 0.5)) * 170))
+                fy = int(round(oy + 36 + float(ph.get("focal_y", 0.25)) * 170))
                 draw.ellipse((fx - 6, fy - 6, fx + 6, fy + 6), outline=(74, 222, 128), width=2)
         except Exception:
             pass

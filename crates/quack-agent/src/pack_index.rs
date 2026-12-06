@@ -1001,12 +1001,17 @@ impl PackIndex {
 
         let mut loaded = 0usize;
         for dir in dirs_to_scan {
-            let Ok(entry) = crate::state::SoundPackEntry::from_pack_dir(&dir) else {
+            let Ok(mut entry) = crate::state::SoundPackEntry::from_pack_dir(&dir) else {
                 continue;
             };
-            let toml_meta = std::fs::read_to_string(dir.join("pack.toml"))
-                .ok()
-                .and_then(|raw| toml::from_str::<crate::state::SoundPackTomlManifest>(&raw).ok());
+            let raw_toml = std::fs::read_to_string(dir.join("pack.toml")).ok();
+            raw_toml.as_deref()
+                .map(crate::sounds_pipeline::SoundPackMeta::from_toml)
+                .unwrap_or_default()
+                .apply_installed(&mut entry);
+            let toml_meta = raw_toml
+                .as_deref()
+                .and_then(|raw| toml::from_str::<crate::state::SoundPackTomlManifest>(raw).ok());
 
             let aliases_for = |lang: &str| -> String {
                 let mut terms: Vec<String> = toml_meta
@@ -1844,6 +1849,7 @@ schema_version = 2
 canonical_id = "garbage_truck"
 category = "vehicles"
 pinned = true
+focal = [0.7, 0.2]
 thumb = "thumb.webp"
 
 [titles]
@@ -1892,6 +1898,7 @@ duration_ms = 4200
             Some("garbage_truck".to_string())
         );
         let entry = sounds.list_packs().into_iter().find(|p| p.id == "garbage_truck").unwrap();
+        assert_eq!([entry.images[0].focal_x, entry.images[0].focal_y], [0.7, 0.2]);
         assert_eq!(entry.title_for_lang("he"), "משאית זבל");
         assert_eq!(entry.title_for_lang("ru"), "Мусоровоз");
         assert!(entry.images[0].thumb_path.as_deref().unwrap().ends_with("thumb.webp"));
