@@ -1447,9 +1447,7 @@ impl Music {
                     *lock(&self.0.child) = Some(c);
                     if let Some(err) = err {
                         std::thread::spawn(move || {
-                            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                                log_uxplay(&line);
-                            }
+                            for_each_lossy_line(BufReader::new(err), |line| log_uxplay(&line));
                         });
                     }
                     let reader = match self.start_pcm_reader(pcm) {
@@ -1462,9 +1460,9 @@ impl Music {
                     if reader.is_some()
                         && let Some(out) = out
                     {
-                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                        for_each_lossy_line(BufReader::new(out), |line| {
                             self.on_line(&line, &transport_key);
-                        }
+                        });
                     }
                     reader
                 }
@@ -2332,6 +2330,25 @@ fn debug_log_line(line: &str) {
         let text = format!("{t:.3} {line}\n");
         if f.write_all(text.as_bytes()).is_ok() {
             d.size += text.len() as u64;
+        }
+    }
+}
+
+/// Reads `\n`-delimited lines, replacing invalid UTF-8 sequences instead of aborting on decode errors.
+fn for_each_lossy_line<R: std::io::BufRead>(mut reader: R, mut on_line: impl FnMut(String)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                on_line(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 }
@@ -4653,5 +4670,20 @@ mod tests {
             "incoming MirrorAspect must survive direct handoff without mirror-size reset, got {last_aspect}"
         );
         assert_eq!(crate::ui::mirror_video::visible(560, 800, Some(last_aspect)), (556, 800));
+    }
+
+    #[test]
+    fn lossy_line_reader_survives_invalid_utf8() {
+        let input: &[u8] = b"@hc title valid\n@hc title \xE4\xB8\n@hc mirror start\r\n";
+        let mut lines = Vec::new();
+        for_each_lossy_line(std::io::Cursor::new(input), |line| lines.push(line));
+        assert_eq!(
+            lines,
+            vec![
+                "@hc title valid".to_string(),
+                "@hc title \u{FFFD}".to_string(),
+                "@hc mirror start".to_string(),
+            ]
+        );
     }
 }
