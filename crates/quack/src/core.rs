@@ -25,6 +25,8 @@ use crate::volume::{Volume, VolumeRequest};
 enum VoiceTrigger {
     Wake,
     Talk,
+    #[cfg(feature = "qa")]
+    ScriptedQa,
 }
 
 impl VoiceTrigger {
@@ -32,6 +34,8 @@ impl VoiceTrigger {
         match self {
             Self::Wake => "wake",
             Self::Talk => "talk",
+            #[cfg(feature = "qa")]
+            Self::ScriptedQa => "scripted-qa",
         }
     }
 }
@@ -170,6 +174,13 @@ pub enum CoreEvent {
         mute: bool,
         tap_frames: usize,
         seq: u64,
+    },
+    /// Start a silent QA transport on the core thread that owns conversation state.
+    #[cfg(feature = "qa")]
+    QaVoiceStart {
+        session: Arc<crate::quack_qa::ScriptedVoice>,
+        clear_tap: bool,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// QA loopback AirPlay mirror injection.
     #[cfg(feature = "qa")]
@@ -1397,6 +1408,16 @@ impl Core {
                 drop(latest);
             }
             #[cfg(feature = "qa")]
+            CoreEvent::QaVoiceStart { session, clear_tap, reply } => {
+                if !reply.is_closed() {
+                    let result = self.start_scripted_qa_voice(session, clear_tap);
+                    let started = result.is_ok();
+                    if reply.send(result).is_err() && started {
+                        self.on_stop();
+                    }
+                }
+            }
+            #[cfg(feature = "qa")]
             CoreEvent::QaMirror(m) => match m {
                 Some((source, path)) => {
                     let mirror_seq =
@@ -1740,7 +1761,38 @@ impl Core {
         match trigger {
             VoiceTrigger::Talk => true,
             VoiceTrigger::Wake => self.cfg.wake_chime,
+            #[cfg(feature = "qa")]
+            VoiceTrigger::ScriptedQa => false,
         }
+    }
+
+    #[cfg(feature = "qa")]
+    fn start_scripted_qa_voice(
+        &mut self,
+        session: Arc<crate::quack_qa::ScriptedVoice>,
+        clear_tap: bool,
+    ) -> Result<(), String> {
+        if !self.d.player.is_silent_tap() {
+            return Err("scripted voice requires silent audio output".into());
+        }
+        if self.phase.in_conversation() || self.quack_voice.is_some() || self.quack.is_voice_speaking() {
+            return Err("voice session already active".into());
+        }
+        if self.phase == Phase::Ringing {
+            self.stop_bell();
+        }
+        if clear_tap {
+            self.d.player.clear_tap();
+        }
+
+        // Admit the scripted transport and start its turn in one core event. The physical
+        // microphone stays subject to set_mic_stream's hardware switch guard.
+        self.quack.inject_qa_voice(session);
+        self.start_conversation(VoiceTrigger::ScriptedQa, None);
+        self.quack_voice
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| "could not start scripted voice".into())
     }
 
     /// A cue by its name, recorded in the summary.

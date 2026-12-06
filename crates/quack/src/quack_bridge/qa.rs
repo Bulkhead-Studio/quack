@@ -6,6 +6,12 @@
 
 use super::*;
 
+#[cfg(feature = "qa")]
+use crate::quack_qa::ScriptedVoice;
+
+#[cfg(feature = "qa")]
+type QaVoiceStartAck = tokio::sync::oneshot::Receiver<Result<(), String>>;
+
 impl QuackUiDriver {
     #[cfg(feature = "qa")]
     pub fn qa_snapshot(&self, screen: &impl Screen) -> Value {
@@ -960,7 +966,7 @@ impl QuackUiDriver {
             }
             "qa.voice" => {
                 self.ensure_silent_qa_lease(120);
-                let _ = reply.send(self.qa_voice_step(args["step"].as_str()));
+                self.handle_qa_voice_step(args["step"].as_str(), reply);
             }
             "qa.voice_turn" => {
                 self.ensure_silent_qa_lease(120);
@@ -1726,18 +1732,43 @@ impl QuackUiDriver {
     }
 
     #[cfg(feature = "qa")]
+    fn queue_qa_voice_start(
+        &mut self,
+        clear_tap: bool,
+    ) -> Result<(Arc<ScriptedVoice>, QaVoiceStartAck), String> {
+        if self.controller.is_voice_speaking()
+            || self.qa.voice.as_ref().is_some_and(|voice| !voice.closed())
+        {
+            return Err("voice session already active".into());
+        }
+        let session = Arc::new(ScriptedVoice::default());
+        session.push(VoiceEvent::SessionReady);
+        let (reply, started) = tokio::sync::oneshot::channel();
+        self.core_tx
+            .send(CoreEvent::QaVoiceStart {
+                session: session.clone(),
+                clear_tap,
+                reply,
+            })
+            .map_err(|_| "core stopped before starting scripted voice".to_string())?;
+        self.qa.voice = Some(session.clone());
+        Ok((session, started))
+    }
+
+    #[cfg(feature = "qa")]
     pub(super) fn handle_qa_voice_turn(
         &mut self,
         args: Value,
-        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+        mut reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
     ) {
-        if self.controller.is_voice_speaking() {
-            let _ = reply.send(Err("voice session already active".into()));
-            return;
-        }
-        if args["clear_tap"].as_bool().unwrap_or(true) {
-            self.player.clear_tap();
-        }
+        let (session, started) =
+            match self.queue_qa_voice_start(args["clear_tap"].as_bool().unwrap_or(true)) {
+                Ok(startup) => startup,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
         let utterance = args["utterance"]
             .as_str()
             .unwrap_or("What time is it?")
@@ -1751,22 +1782,17 @@ impl QuackUiDriver {
         let barge_in_stop = args["barge_in_stop"].as_bool().unwrap_or(false);
         let tool_call = args.get("tool_call").cloned();
 
-        let session = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        session.push(VoiceEvent::SessionReady);
-        self.controller.inject_qa_voice(session.clone());
-        self.qa.voice = Some(session.clone());
         self.qa.timeline.push(
             "voice_turn",
             json!({ "utterance": utterance, "barge_in_stop": barge_in_stop }),
         );
-        if let Err(err) = self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)) {
-            let _ = reply.send(Err(err.to_string()));
-            return;
-        }
-
         let core_tx = self.core_tx.clone();
         let player = self.player.clone();
         self.controller.tokio_rt.spawn(async move {
+            if let Err(err) = wait_for_qa_voice_start(&session, started, &mut reply).await {
+                let _ = reply.send(Err(err));
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(120)).await;
             session.push(VoiceEvent::InputTranscriptComplete(Some(utterance.clone())));
             if let Some(tc) = tool_call
@@ -1814,18 +1840,30 @@ impl QuackUiDriver {
     }
 
     #[cfg(feature = "qa")]
-    pub(super) fn qa_voice_step(&mut self, step: Option<&str>) -> Result<Value, String> {
+    fn handle_qa_voice_step(
+        &mut self,
+        step: Option<&str>,
+        mut reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    ) {
         if step == Some("start") {
-            if self.controller.is_voice_speaking() {
-                return Err("voice session already active".into());
+            match self.queue_qa_voice_start(false) {
+                Ok((session, started)) => {
+                    self.controller.tokio_rt.spawn(async move {
+                        let result = wait_for_qa_voice_start(&session, started, &mut reply).await;
+                        let _ = reply.send(result.map(|()| json!({})));
+                    });
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                }
             }
-            let session = Arc::new(crate::quack_qa::ScriptedVoice::default());
-            session.push(VoiceEvent::SessionReady);
-            self.controller.inject_qa_voice(session.clone());
-            self.qa.voice = Some(session);
-            self.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).map_err(|err| err.to_string())?;
-            return Ok(json!({}));
+        } else {
+            let _ = reply.send(self.qa_voice_step(step));
         }
+    }
+
+    #[cfg(feature = "qa")]
+    fn qa_voice_step(&mut self, step: Option<&str>) -> Result<Value, String> {
         let voice = self.qa.voice.as_ref().ok_or("start the scripted session first")?;
         if voice.closed() {
             return Err("scripted voice session already closed".into());
@@ -2351,6 +2389,22 @@ impl QuackUiDriver {
 }
 
 #[cfg(feature = "qa")]
+async fn wait_for_qa_voice_start(
+    session: &ScriptedVoice,
+    started: QaVoiceStartAck,
+    reply: &mut tokio::sync::oneshot::Sender<Result<Value, String>>,
+) -> Result<(), String> {
+    let result = tokio::select! {
+        result = started => result.unwrap_or_else(|_| Err("core stopped before confirming scripted voice".into())),
+        _ = reply.closed() => Err("scripted voice request cancelled".into()),
+    };
+    if result.is_err() {
+        let _ = session.close().await;
+    }
+    result
+}
+
+#[cfg(feature = "qa")]
 pub(super) fn qa_wait_duration(args: &Value) -> Duration {
     Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(3_500).clamp(50, 12_000))
 }
@@ -2427,7 +2481,7 @@ impl QaTimeline {
 #[cfg(feature = "qa")]
 #[derive(Default)]
 pub(super) struct QaDriverState {
-    pub(super) voice: Option<Arc<crate::quack_qa::ScriptedVoice>>,
+    pub(super) voice: Option<Arc<ScriptedVoice>>,
     pub(super) lease: Option<QaLeaseState>,
     pub(super) refs: HashMap<String, [f32; 4]>,
     pub(super) elements: Vec<Value>,
@@ -2906,5 +2960,108 @@ mod qa_label_tests {
         // Non-predicate literal object equality fallback
         assert!(make_waiter(json!({ "meta": { "nested": 1 } })).matches(&snap, true));
         assert!(!make_waiter(json!({ "meta": { "nested": 2 } })).matches(&snap, true));
+    }
+}
+
+#[cfg(all(test, feature = "qa", feature = "fbdev"))]
+mod hardware_voice_portrait_tests {
+    use super::*;
+    use crate::core::{Core, CoreConfig, Deps, MicControl, MicMode};
+    use crate::ui::renderer::{Kind, prepare_fb};
+
+    fn portrait_tray_swipe(window: &slint::Window) {
+        crate::quack_qa::touch(window, &[[400.0, 18.0], [400.0, 310.0]]).unwrap();
+    }
+
+    #[test]
+    fn hardware_canary_scripted_voice_and_portrait_swipe_with_mic_switch_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = temp.path().display().to_string();
+        config.quack.api_key_env = "QUACK_TEST_HARDWARE_CANARY_MISSING_VOICE_KEY".into();
+        let controller = QuackApplianceController::from_config(&config).unwrap();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        screen.set_still(true);
+        Screen::set_page(screen, "home");
+        Screen::set_state(screen, "home");
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let player = Player::headless(48_000);
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui: ui_tx,
+                mic: mic.clone(),
+                audio: None,
+                timers: crate::timers::Timers::in_memory(),
+                alarms: crate::alarms::Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            controller.clone(),
+            core_tx.clone(),
+        );
+        let mut driver = QuackUiDriver::new(controller, player.clone(), core_tx);
+        core.handle(CoreEvent::MicSwitch { on: false, initial: true });
+        assert_eq!(mic.mode(), MicMode::Off);
+        assert!(!ui_rx.try_iter().any(|command| command == UiCommand::MicSwitch(false)));
+
+        let (reply, mut response) = tokio::sync::oneshot::channel();
+        driver.handle_qa_request(screen, crate::quack_qa::Request {
+            name: "qa.voice_turn".into(),
+            args: json!({"speech_ms": 520, "end_conversation": true}),
+            reply,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            while let Ok(event) = core_rx.try_recv() {
+                core.handle(event);
+            }
+            let (pcm, events) = player.render_frames_with_events(960, 2);
+            assert!(pcm.iter().all(|sample| *sample == 0), "silent QA leaked PCM");
+            assert_eq!(mic.mode(), MicMode::Off);
+            for event in events {
+                core.handle(CoreEvent::Audio(event));
+            }
+            match response.try_recv() {
+                Ok(result) => break result.unwrap(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "the scripted turn did not reply");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("scripted turn response: {err}"),
+            }
+        };
+
+        // The renderer applies the same MicSwitch command via its timed HUD.
+        let showed_mic_hud = ui_rx.try_iter().any(|command| command == UiCommand::MicSwitch(false));
+        Screen::set_mic_hud(screen, showed_mic_hud, false, "Microphone off");
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(800, 1280));
+        assert!(driver.qa_snapshot(screen)["portrait"] == true);
+        portrait_tray_swipe(screen.window());
+        let opened_after_voice = driver.qa_snapshot(screen)["control_open"] == true;
+        let frames = result["audio_tap"]["nonzero_frames"].as_u64().unwrap();
+        assert_eq!(
+            (result["closed"].as_bool(), frames > 2000, showed_mic_hud, opened_after_voice),
+            (Some(true), true, false, true),
+            "scripted voice had {frames} nonzero frames"
+        );
+
+        // Negative control: a real Talk press must still show the hardware mute HUD,
+        // and that full-screen dialog takes the very same swipe.
+        screen.set_control_open(false);
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert_eq!(mic.mode(), MicMode::Off);
+        assert!(ui_rx.try_iter().any(|command| command == UiCommand::MicSwitch(false)));
+        Screen::set_mic_hud(screen, true, false, "Microphone off");
+        portrait_tray_swipe(screen.window());
+        assert!(driver.qa_snapshot(screen)["control_open"] == false);
     }
 }
