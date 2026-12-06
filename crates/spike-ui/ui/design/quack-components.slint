@@ -1011,7 +1011,7 @@ export component TrayLevel inherits Rectangle {
     }
     Text {
         x: 16px; y: 7px; width: parent.width - 32px;
-        text: root.value + "%"; font-size: 20px;
+        text: root.value + "%"; font-family: "DM Sans Tnum"; font-size: 20px;
         horizontal-alignment: root.rtl ? left : right; color: Theme.idle-ink;
     }
     rail := Rectangle {
