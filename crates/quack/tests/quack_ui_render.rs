@@ -376,8 +376,7 @@ fn render_all<S: Screen>(w: &S) {
     w.set_apps_layout("grid");
     w.set_page("apps");
     let grid = render_and_save(w, &out_dir, "13-apps-grid.png");
-    let bg = pixel_at(&grid, 16, 200);
-    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0));
+    assert_rgb(&grid, 2, 2, [36, 33, 30]);
     assert!(count_bright_pixels(&grid, 160, 140, 1120, 660, 100) > 2000);
 
     set_legacy_cast(w);
@@ -537,50 +536,15 @@ fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
         right_px
     );
 
-    // 3. Portrait "matte" with active creation toast -> full-width hero shows left, center & right
-    //    without horizontal chopping, top ambient matte stays dimly veiled, and toast pill is visible.
+    // Persisted matte-mode packs use the Bento full-bleed photo and lower-edge scrim.
     w.set_sounds_framing(0.5, 0.5, "matte");
-    w.set_sounds_fullbleed(
-        "Grand Piano",
-        "פסנתר · Пианино",
-        wide_img,
-        false,
-        "Creating Tuba…",
-    );
-    let matte = render_and_save_at_size(
-        w,
-        out_dir,
-        "sounds-portrait-matte-toast.png",
-        (800, 1280),
-    );
-    let hero_left = pixel_at(&matte, 100, 620);
-    let hero_mid = pixel_at(&matte, 400, 620);
-    let hero_right = pixel_at(&matte, 700, 620);
-    assert!(
-        hero_left.r > 180 && hero_left.b < 110,
-        "matte hero must preserve left edge of wide subject, got {:?}",
-        hero_left
-    );
-    assert!(
-        hero_mid.r > 170 && hero_mid.g > 150 && hero_mid.b < 130,
-        "matte hero must preserve center of wide subject, got {:?}",
-        hero_mid
-    );
-    assert!(
-        hero_right.b > 170 && hero_right.r < 110,
-        "matte hero must preserve right edge of wide subject, got {:?}",
-        hero_right
-    );
-    let ambient_top = pixel_at(&matte, 100, 180);
-    assert!(
-        ambient_top.r < 95 && ambient_top.g < 95 && ambient_top.b < 95,
-        "ambient matte above hero must stay dimly veiled, got {:?}",
-        ambient_top
-    );
-    assert!(
-        count_bright_pixels(&matte, 44, 1200, 320, 1248, 150) > 120,
-        "lower-left Creating toast pill must render visibly in portrait matte mode"
-    );
+    w.set_sounds_fullbleed("Grand Piano", "פסנתר · Пианино", wide_img, false, "Creating Tuba…");
+    let matte = render_and_save_at_size(w, out_dir, "sounds-portrait-matte-toast.png", (800, 1280));
+    assert_rgb(&matte, 400, 420, [220, 190, 95]);
+    let upper = pixel_at(&matte, 400, 730);
+    let lower = pixel_at(&matte, 400, 1000);
+    assert!(lower.r < upper.r && upper.r < 220, "continuous photo scrim");
+    assert!(count_bright_pixels(&matte, 44, 1200, 320, 1248, 150) > 120, "creation toast");
     w.clear_sounds_fullbleed();
 }
 
@@ -689,15 +653,10 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
     w.set_page("sounds-library");
 
     let s15 = render_and_save(w, &out_dir, "15-sounds-library-grid.png");
-    let bg15 = pixel_at(&s15, 16, 200);
-    assert_eq!(
-        (bg15.r, bg15.g, bg15.b),
-        (0, 0, 0),
-        "Sounds Library must use pure #000000 and never show character"
-    );
+    assert_rgb(&s15, 2, 2, [36, 33, 30]);
     assert!(
         count_bright_pixels(&s15, 82, 102, 1198, 590, 120) > 25_000,
-        "3x2 Sounds Library thumbnail grid must render rich visual tiles"
+        "Two-column Sounds Library grid must render rich visual tiles"
     );
     assert_eq!(
         count_bright_pixels(&s15, 300, 772, 980, 798, 40),
@@ -769,8 +728,7 @@ fn render_sounds_library_portrait<S: Screen>(w: &S, root: &Path, out_dir: &Path)
     w.set_page("sounds-library");
 
     let img = render_and_save_at_size(w, out_dir, "15b-sounds-library-grid-portrait.png", (800, 1280));
-    let bg = pixel_at(&img, 12, 240);
-    assert_eq!((bg.r, bg.g, bg.b), (0, 0, 0), "Portrait Sounds Library must keep #000000 canvas");
+    assert_rgb(&img, 2, 2, [36, 33, 30]);
     assert!(
         count_bright_pixels(&img, 64, 146, 736, 620, 120) > 15_000,
         "Portrait 2-col Sounds Library must render rich visual tiles below filter rail"
@@ -861,6 +819,7 @@ fn render_canvas_wpe_mode_a<S: Screen>(w: &S, out_dir: &Path, filename: &str, si
     w.set_canvas_stage(&stage);
 
     let img = render_and_save_at_size(w, out_dir, filename, size);
+    assert_rgb(&img, (size.0 - 52) as usize, 42, [255, 218, 135]);
     let center = pixel_at(&img, (size.0 / 2) as usize, (size.1 / 2) as usize);
     assert!(
         center.r > 200 && center.g > 150,
@@ -915,7 +874,7 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
         error: "Network timeout".into(),
     };
 
-    // 18. 18-clock-jobs-progress.png (Pure #000000 Flip Clock with Running + Ready job cards)
+    // 18. 18-clock-jobs-progress.png (Bento Flip Clock with Running and Ready job cards)
     w.clear_sounds_fullbleed();
     w.set_still(true);
     w.set_night(false, "", false);
@@ -945,8 +904,7 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
     w.set_ha_configured(true);
     w.set_page("sounds-library");
     let s19 = render_and_save(w, &out_dir, "19-jobs-offhome-arc.png");
-    let bg19 = pixel_at(&s19, 16, 200);
-    assert_eq!((bg19.r, bg19.g, bg19.b), (0, 0, 0));
+    assert_rgb(&s19, 2, 2, [36, 33, 30]);
     assert!(
         count_bright_pixels(&s19, 1134, 26, 1184, 76, 140) > 50,
         "Quiet warm-gold corner progress arc must appear just left of top-right corner icon"
@@ -966,6 +924,8 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
     // Verify in-place reactive upserts for queued Sound Packs.
     let initial_sound_count = w.sounds_tile_count();
     let sound_gen_idx = w.upsert_sounds_tile(SoundPackTileView {
+        focal: [0.5, 0.25],
+        category: "nature".into(),
         id: "cave-echo-duck".into(),
         title: "Duck in a cave".into(),
         subtitle: String::new(),
@@ -982,6 +942,8 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
 
     let cave_thumb = load_thumb_320x200(&thumbs_dir.join("duck-cave.png"));
     let sound_settled_idx = w.upsert_sounds_tile(SoundPackTileView {
+        focal: [0.5, 0.25],
+        category: "nature".into(),
         id: "cave-echo-duck".into(),
         title: "Duck in a cave".into(),
         subtitle: format!("{} · Утка в пещере", wrap_rtl_isolate("ברווז במערה")),
@@ -1036,12 +998,12 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_character_visible(true); // verify drawer apps keep character stage OFF
     w.set_state("home");
 
-    // 22. 22-home-app-tiles.png (Pure #000000 Home App favorite tiles + scenes)
+    // 22. 22-home-app-tiles.png (Home favorite tiles and scene keys on Citrus)
     let home_scenes = vec![
-        HomeSceneView { id: "dinner".into(), name: "Dinner".into(), icon_kind: "sparkle".into() },
-        HomeSceneView { id: "movie".into(), name: "Movie".into(), icon_kind: "tv".into() },
-        HomeSceneView { id: "goodnight".into(), name: "Goodnight".into(), icon_kind: "moon".into() },
-        HomeSceneView { id: "all_off".into(), name: "All off".into(), icon_kind: "plug".into() },
+        HomeSceneView { id: "dinner".into(), name: "Dinner".into(), icon_kind: "sparkle".into(), active: true },
+        HomeSceneView { id: "movie".into(), name: "Movie".into(), icon_kind: "tv".into(), active: false },
+        HomeSceneView { id: "goodnight".into(), name: "Goodnight".into(), icon_kind: "moon".into(), active: false },
+        HomeSceneView { id: "all_off".into(), name: "All off".into(), icon_kind: "plug".into(), active: false },
     ];
     let home_tiles = vec![
         HomeTileView {
@@ -1124,8 +1086,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_home_tiles(&home_tiles);
     w.set_page("home-app");
     let s22 = render_and_save(w, &out_dir, "22-home-app-tiles.png");
-    let bg22 = pixel_at(&s22, 16, 200);
-    assert_eq!((bg22.r, bg22.g, bg22.b), (0, 0, 0), "Home app bg must be #000000");
+    assert_rgb(&s22, 2, 2, [36, 33, 30]);
     assert!(count_bright_pixels(&s22, 82, 104, 1198, 176, 120) > 250, "scene strip is visible");
     assert!(count_bright_pixels(&s22, 82, 664, 1198, 760, 85) > 250, "presence strip is visible");
     assert_eq!(count_bright_pixels(&s22, 300, 772, 980, 798, 40), 0);
@@ -1180,13 +1141,14 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     let s28_climate = render_and_save(w, &out_dir, "28-home-climate-sheet.png");
     assert!(
         count_bright_pixels(&s28_climate, 260, 150, 1020, 650, 120) > 2_000,
-        "Climate control sheet modal must render bright dial and mode pills"
+        "Climate control sheet must render the dial and mode keys"
     );
     w.set_home_control_sheet(&HomeControlSheetView::default());
 
-    // 23. 23-youtube-browse.png (3x2 16:9 YouTube browse grid + category chips)
+    // 23. 23-youtube-browse.png (two-column YouTube grid with category badges)
     let yt_videos = vec![
         YouTubeVideoView {
+            category: "Nature".into(),
             id: "pond-morning".into(),
             title: "Morning Mallards by the Pond".into(),
             channel: "Nature Calm".into(),
@@ -1194,6 +1156,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             thumb: load_rgba_png(&yt_dir.join("pond-morning.png")),
         },
         YouTubeVideoView {
+            category: "Kids".into(),
             id: "big-trucks".into(),
             title: "Dump Trucks at Work".into(),
             channel: "Little Machines".into(),
@@ -1201,6 +1164,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             thumb: load_rgba_png(&yt_dir.join("big-trucks.png")),
         },
         YouTubeVideoView {
+            category: "Nature".into(),
             id: "deep-ocean".into(),
             title: "Glowing Reefs · Deep Ocean".into(),
             channel: "Blue Planet".into(),
@@ -1208,6 +1172,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             thumb: load_rgba_png(&yt_dir.join("deep-ocean.png")),
         },
         YouTubeVideoView {
+            category: "Music".into(),
             id: "rainy-lullaby".into(),
             title: "Soft Rain Piano Lullaby".into(),
             channel: "Evening Notes".into(),
@@ -1215,6 +1180,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             thumb: load_rgba_png(&yt_dir.join("rainy-lullaby.png")),
         },
         YouTubeVideoView {
+            category: "Travel".into(),
             id: "clouds-flight".into(),
             title: "Above the Golden Clouds".into(),
             channel: "Skyline Films".into(),
@@ -1222,6 +1188,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
             thumb: load_rgba_png(&yt_dir.join("clouds-flight.png")),
         },
         YouTubeVideoView {
+            category: "Craft".into(),
             id: "woodshop-craft".into(),
             title: "Hand-Carving a Wooden Spoon".into(),
             channel: "Quiet Craft".into(),
@@ -1234,19 +1201,14 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
     w.set_page("youtube");
     let s23 = render_and_save(w, &out_dir, "23-youtube-browse.png");
-    let bg23 = pixel_at(&s23, 16, 200);
-    assert_eq!((bg23.r, bg23.g, bg23.b), (0, 0, 0), "YouTube browse bg must be #000000");
+    assert_rgb(&s23, 2, 2, [36, 33, 30]);
     assert!(
         count_bright_pixels(&s23, 82, 148, 1198, 620, 100) > 10_000,
         "YouTube browse grid must render video thumbnails"
     );
-    // Verify clean anti-aliased rounded corners (no corner bleed at top-left of card 0: x=82, y=148)
-    let yt_corner = pixel_at(&s23, 82, 148);
-    assert!(
-        yt_corner.r < 12 && yt_corner.g < 12 && yt_corner.b < 12,
-        "YouTube thumbnail card outer corner must stay pure #000000 (got {yt_corner:?})"
-    );
-    assert_eq!(count_bright_pixels(&s23, 300, 772, 980, 798, 40), 0);
+    // The photo mask must reveal the shell at the first card's rounded corner.
+    assert_rgb(&s23, 24, 144, [36, 33, 30]);
+    assert_rgb(&s23, 2, 798, [36, 33, 30]);
 
     // 24. 24-youtube-playing.png (16:9 dark video stage + warm-gold scrubber + glass transport)
     let yt_frame = load_fullbleed_png(&sounds_dir.join("dump-truck.png"));
@@ -1261,15 +1223,11 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         false,
     );
     let s24 = render_and_save(w, &out_dir, "24-youtube-playing.png");
-    let top_letterbox = pixel_at(&s24, 640, 12);
-    assert!(
-        top_letterbox.r < 20 && top_letterbox.g < 20 && top_letterbox.b < 20,
-        "16:9 video stage top letterbox must stay dark"
-    );
-    assert!(
-        count_bright_pixels(&s24, 460, 668, 820, 760, 110) > 400,
-        "YouTube playback circular glass transport controls must render crisply"
-    );
+    // Full-bleed footage stays visible behind the cinematic vignette and bottom transport.
+    let top = pixel_at(&s24, 640, 12);
+    let frame = pixel_at(&s24, 640, 140);
+    assert!(frame.r > top.r && frame.g > top.g && top.r > 0);
+    assert_rgb(&s24, 624, 728, [255, 218, 135]);
     w.set_youtube_playback(false, Image::default(), "", "", "00:00", "00:00", 0.0, false);
 
     // 25. 25-airplay-app.png (Large 360x360 centered hero cover art + controls)
@@ -1292,29 +1250,18 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_music_lyrics_open(false);
     w.set_page("airplay");
     let s25 = render_and_save(w, &out_dir, "25-airplay-app.png");
-    let bg25 = pixel_at(&s25, 16, 200);
-    assert_eq!((bg25.r, bg25.g, bg25.b), (0, 0, 0), "AirPlay app bg must be #000000");
-    // Anti-aliased hero cover corner at (460, 88) must stay pure #000000 (zero corner bleed).
-    let cov_corner = pixel_at(&s25, 460, 88);
-    assert!(
-        cov_corner.r < 12 && cov_corner.g < 12 && cov_corner.b < 12,
-        "Hero album cover outer corner must stay pure #000000 (got {cov_corner:?})"
-    );
-    assert!(
-        count_bright_pixels(&s25, 460, 668, 820, 756, 110) > 400,
-        "Music transport controls must render cleanly above safe-area margin"
-    );
-    assert_eq!(count_bright_pixels(&s25, 300, 772, 980, 798, 40), 0);
+    assert_rgb(&s25, 2, 2, [36, 33, 30]);
+    assert_rgb(&s25, 80, 200, [255, 218, 135]);
+    assert_rgb(&s25, 2, 798, [36, 33, 30]);
 
     w.set_music_lyrics_open(true);
     let s25b = render_and_save(w, &out_dir, "25b-music-lyrics.png");
-    let bg25b = pixel_at(&s25b, 16, 200);
-    assert_eq!((bg25b.r, bg25b.g, bg25b.b), (0, 0, 0), "Lyrics mode bg must be #000000");
+    assert_rgb(&s25b, 2, 2, [36, 33, 30]);
     assert!(
         count_bright_pixels(&s25b, 464, 140, 1180, 560, 140) > 1500,
         "Synced lyrics must render crisply on the right half in Lyrics mode"
     );
-    assert_eq!(count_bright_pixels(&s25b, 300, 772, 980, 798, 40), 0);
+    assert_rgb(&s25b, 2, 798, [36, 33, 30]);
 
     w.set_music_lyrics_open(false);
     w.set_music(None);
@@ -2085,28 +2032,14 @@ fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &
     w.set_page("airplay");
 
     let land_closed = render_and_save(w, out_dir, "lane-a-airplay-landscape.png");
-    assert_eq!(pixel_at(&land_closed, 16, 200), Rgba8Pixel::new(0, 0, 0, 255));
-    // Centered Play/Pause button must sit dead-center at x=640, y=710 (Warm Ivory fill).
-    let center_play = pixel_at(&land_closed, 640, 710);
-    assert!(
-        center_play.r > 180 && center_play.g > 170 && center_play.b > 160,
-        "Play/Pause must be centered Warm Ivory at (640, 710), got {center_play:?}"
-    );
-    // No extra 4th stop button crammed to the right of Next (x=780..850, y=672..748 must be pure obsidian).
-    assert_eq!(
-        count_bright_pixels(&land_closed, 780, 672, 850, 748, 30),
-        0,
-        "No stray 4th Stop button beside Next in AirPlay transport"
-    );
-    // Top-right Lyrics (x=1122..1186) and Stop (x=1194..1258) corner buttons must both render.
-    assert!(
-        count_bright_pixels(&land_closed, 1122, 18, 1186, 82, 30) > 100,
-        "Top-right Lyrics button must render"
-    );
-    assert!(
-        count_bright_pixels(&land_closed, 1194, 18, 1258, 82, 30) > 100,
-        "Top-right calm Stop button must render"
-    );
+    assert_rgb(&land_closed, 2, 2, [36, 33, 30]);
+    assert_rgb(&land_closed, 80, 220, [255, 218, 135]);
+    assert_rgb(&land_closed, 1100, 710, [255, 218, 135]);
+    let toggles = std::rc::Rc::new(std::cell::Cell::new(0));
+    let events = toggles.clone();
+    w.on_volume_hud_toggled(move || events.set(events.get() + 1));
+    lane_b_dispatch_tap(w.window(), 1160.0, 100.0);
+    assert_eq!(toggles.get(), 1, "music volume key reaches the shared HUD callback");
 
     w.set_music_lyrics_open(true);
     let land_lyrics = render_and_save(w, out_dir, "lane-a-airplay-landscape-lyrics.png");
@@ -2120,30 +2053,15 @@ fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &
     w.set_music_lyrics_open(false);
     w.set_page("music");
     let land_music_alias = render_and_save(w, out_dir, "lane-a-music-alias-landscape.png");
-    let alias_play = pixel_at(&land_music_alias, 640, 710);
-    assert!(
-        alias_play.r > 180 && alias_play.g > 170 && alias_play.b > 160,
-        "page=\"music\" must render centered QuackAirPlayApp Play/Pause at (640, 710), got {alias_play:?}"
-    );
-    assert!(
-        count_bright_pixels(&land_music_alias, 460, 120, 620, 420, 40) > 1000,
-        "page=\"music\" cover art must span the centered left half (x=460..620), not sit shifted right"
-    );
+    assert!(land_music_alias.as_bytes() == land_closed.as_bytes(), "Music opens the same AirPlay surface");
 
     // Even when remote-controls == false, top-right Stop remains visible and accessible.
     w.set_page("airplay");
     w.set_music_lyrics_open(false);
     w.set_music_control_target("");
     let land_no_remote = render_and_save(w, out_dir, "lane-a-airplay-landscape-noremote.png");
-    assert!(
-        count_bright_pixels(&land_no_remote, 1194, 18, 1258, 82, 30) > 100,
-        "Top-right Stop must remain visible when remote-controls is false"
-    );
-    assert_eq!(
-        count_bright_pixels(&land_no_remote, 500, 672, 780, 748, 40),
-        0,
-        "Bottom transport row hides when remote-controls is false"
-    );
+    assert_rgb(&land_no_remote, 1100, 710, [36, 33, 30]);
+    assert!(count_bright_pixels(&land_no_remote, 1212, 76, 1260, 128, 150) > 20, "Stop remains available");
 
     // 2. MirrorTransport HLS controls with redesigned -10 / +10 icons in Landscape (1280x800).
     w.set_music(None);
@@ -2184,17 +2102,9 @@ fn render_airplay_portrait(w: &impl Screen, out_dir: &Path, cover: &Image) {
 
     let port_closed =
         render_and_save_at_size(w, out_dir, "lane-a-airplay-portrait.png", (800, 1280));
-    assert_eq!(pixel_at(&port_closed, 16, 200), Rgba8Pixel::new(0, 0, 0, 255));
-    // Centered Play/Pause at x=400, y=1158 (1280 - 160 + 38 = 1158).
-    let port_play = pixel_at(&port_closed, 400, 1158);
-    assert!(
-        port_play.r > 180 && port_play.g > 170 && port_play.b > 160,
-        "Portrait Play/Pause must be centered Warm Ivory at (400, 1158), got {port_play:?}"
-    );
-    assert!(
-        count_bright_pixels(&port_closed, 714, 18, 778, 82, 30) > 100,
-        "Portrait top-right Stop button must render"
-    );
+    assert_rgb(&port_closed, 2, 2, [36, 33, 30]);
+    assert_rgb(&port_closed, 378, 1190, [255, 218, 135]);
+    assert!(count_bright_pixels(&port_closed, 732, 76, 780, 128, 150) > 20, "Stop remains available");
 
     w.set_music_lyrics_open(true);
     let port_lyrics = render_and_save_at_size(
@@ -2437,6 +2347,7 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
     Screen::set_state(w, "home");
 
     let weather = QuackWeatherView {
+        day_readings: Vec::new(),
         ready: true,
         ambient_moment: false,
         location: "Coastal Town".into(),
@@ -2630,8 +2541,8 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
     };
 
     for (width, height, orient, day_tap_x, day_tap_y) in [
-        (1280u32, 800u32, "landscape", 720.0f32, 340.0f32),
-        (800, 1280, "portrait", 400.0, 600.0),
+        (1280u32, 800u32, "landscape", 150.0f32, 708.0f32),
+        (800, 1280, "portrait", 100.0, 1140.0),
     ] {
         if let Some(fb_win) = prepared.fb_window() {
             fb_win.set_size(slint::PhysicalSize::new(width, height));
@@ -2799,12 +2710,13 @@ fn lane_b_conversations_states_both_orientations() {
         w.set_chat_open_session_id("".into());
         Screen::set_chat(w, &[]);
         let off_snap = w.window().take_snapshot().expect("chat off snap");
+        assert_rgb(&off_snap, 2, 2, [36, 33, 30]);
         save_png(w, &out_dir.join(format!("lane-b-chat-off-{orient}.png")))
             .expect("save chat off png");
         assert!(
             count_bright_pixels(&off_snap, 48, 140, width as usize - 48, height as usize - 160, 80)
                 > 1_000,
-            "{orient}: chat off state must render calm empty prompt + turn-on pill"
+            "{orient}: chat off state must render empty prompt and enable-history action"
         );
 
         // 2. History ON — Session list view (3 distinct session cards).
@@ -2860,8 +2772,8 @@ fn lane_b_conversations_states_both_orientations() {
 
 #[test]
 fn render_sounds_overlay_presence_reveal_and_control_tray_jobs() {
-    let out_dir = PathBuf::from("/tmp/quack-lane-c-visuals");
-    std::fs::create_dir_all(&out_dir).expect("create /tmp/quack-lane-c-visuals");
+    let out_dir = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out_dir).expect("create capture directory");
 
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
     for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800u32, 1280u32)] {
@@ -2909,7 +2821,7 @@ fn check_sounds_overlay_and_tray(
     let mut near_presence = quack::ui::QuackAutoPresenceView::default();
     near_presence.near = true;
 
-    // 1. Sounds Overlay — IDLE / FAR (pure photo + EN/HE/RU multilingual title, ZERO buttons!)
+    // Back and Pin remain available at a distance. Proximity reveals the replay actions.
     w.set_control_open(false);
     w.set_quack_auto_presence(&far_presence);
     w.set_sounds_controls_visible(false);
@@ -2920,20 +2832,10 @@ fn check_sounds_overlay_and_tray(
         &format!("sounds-overlay-idle-far-{label}.png"),
         (width, height),
     );
-    // No bogus top-right sliders button when far:
     let tr_x0 = (width - 96) as usize;
     let tr_x1 = (width - 12) as usize;
-    assert_eq!(
-        count_bright_pixels(&far_snap, tr_x0, 12, tr_x1, 84, 140),
-        0,
-        "{label}: bogus top-right sliders button must be completely removed"
-    );
-    // No top-left Back button when far:
-    assert_eq!(
-        count_bright_pixels(&far_snap, 16, 12, 88, 84, 140),
-        0,
-        "{label}: top-left Back button must be hidden when idle/far"
-    );
+    assert!(count_bright_pixels(&far_snap, tr_x0, 12, tr_x1, 84, 140) > 40, "{label}: Pin");
+    assert!(count_bright_pixels(&far_snap, 16, 12, 88, 84, 140) > 40, "{label}: Back");
     // No bottom-right action buttons when far:
     let br_x0 = (width - 290) as usize;
     let br_y0 = (height - 120) as usize;
@@ -2970,12 +2872,7 @@ fn check_sounds_overlay_and_tray(
         &format!("sounds-overlay-near-{label}.png"),
         (width, height),
     );
-    // Top-right STILL has zero bogus sliders button:
-    assert_eq!(
-        count_bright_pixels(&near_snap, tr_x0, 12, tr_x1, 84, 140),
-        0,
-        "{label}: top-right sliders button must stay gone even when near"
-    );
+    assert!(count_bright_pixels(&near_snap, tr_x0, 12, tr_x1, 84, 140) > 40, "{label}: Pin");
     // Bottom-right controls ARE revealed on presence-near:
     assert!(
         count_bright_pixels(
@@ -3042,14 +2939,10 @@ fn check_sounds_overlay_and_tray(
         &format!("apps-grid-no-job-arc-{label}.png"),
         (width, height),
     );
-    // Corner arc lived at x = width - 154..width - 90, y = 18..82:
-    let arc_x0 = (width - 154) as usize;
-    let arc_x1 = (width - 90) as usize;
-    assert_eq!(
-        count_bright_pixels(&apps_snap, arc_x0, 18, arc_x1, 82, 120),
-        0,
-        "{label}: Apps grid must not render floating QuackJobCornerArc"
-    );
+    w.set_jobs(&[]);
+    let no_jobs = w.window().take_snapshot().unwrap();
+    assert!(apps_snap.as_bytes() == no_jobs.as_bytes(), "{label}: jobs changed the launcher");
+
 }
 
 #[test]
@@ -3552,7 +3445,7 @@ fn render_setup_qr_portrait_800x1280() {
 
     let img = render_and_save_at_size(w, &out_dir, "29-setup-qr-portrait.png", (800, 1280));
     // Centered white QR plate sits at x=240..560, y=168..488 -> top border at y=170 must be pure white.
-    let plate_corner = pixel_at(&img, 246, 174);
+    let plate_corner = pixel_at(&img, 400, 176);
     assert!(
         plate_corner.r > 240 && plate_corner.g > 240 && plate_corner.b > 240,
         "Portrait setup QR card must have crisp white plate around QR ({plate_corner:?})"
@@ -3658,10 +3551,10 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
     let observed = absolute_seek.clone();
     w.on_youtube_seek_to(move |secs| observed.set(Some(secs)));
     // Deliberately withhold the player's acknowledgement after releasing at the midpoint.
-    lane_b_dispatch_swipe(w.window(), 120.0, 550.0, 400.0, 550.0, 8);
+    lane_b_dispatch_swipe(w.window(), 120.0, 1048.0, 400.0, 1048.0, 8);
     assert_eq!(absolute_seek.get(), Some(90));
     assert_eq!(w.get_qa_youtube_display_position().as_str(), "01:30");
-    tap(slint::LogicalPosition::new(324.0, 640.0));
+    tap(slint::LogicalPosition::new(496.0, 1138.0));
     assert_eq!(*seek_deltas.borrow(), vec![10, 10, 10]);
     assert_eq!(w.get_qa_youtube_display_position().as_str(), "00:20",
         "a relative seek supersedes the pending absolute seek");
@@ -3775,11 +3668,12 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
     std::thread::sleep(Duration::from_millis(35));
     slint::platform::update_timers_and_animations();
     assert!(!w.get_qa_transitions_settled(), "exit fade must be in progress");
-    tap(center);
+    let youtube_tile = slint::LogicalPosition::new(480.0, 248.0);
+    tap(youtube_tile);
     assert_eq!(Screen::get_page(w), "apps", "exit tap passed through to YouTube tile");
     std::thread::sleep(Duration::from_millis(240));
     slint::platform::update_timers_and_animations();
-    tap(center);
+    tap(youtube_tile);
     assert_eq!(Screen::get_page(w), "youtube", "tile must accept the same tap after the fade");
     w.set_still(true);
 }
@@ -3961,22 +3855,24 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
     Screen::set_page(w, "weather");
     w.window().set_size(slint::PhysicalSize::new(1280, 800));
     let wx_land = render_and_save_at_size(w, &out_dir, "ux-weather-fallback-landscape.png", (1280, 800));
+    assert_rgb(&wx_land, 2, 2, [36, 33, 30]);
     assert!(
-        count_bright_pixels(&wx_land, 16, 14, 96, 84, 30) > 40,
+        count_bright_pixels(&wx_land, 16, 14, 96, 84, 115) > 40,
         "Weather fallback must render top-left Back button in landscape"
     );
     assert!(
-        count_bright_pixels(&wx_land, 360, 260, 920, 560, 30) > 1500,
+        count_bright_pixels(&wx_land, 360, 260, 920, 560, 115) > 1500,
         "Weather fallback must render centered recovery card in landscape"
     );
     w.window().set_size(slint::PhysicalSize::new(800, 1280));
     let wx_port = render_and_save_at_size(w, &out_dir, "ux-weather-fallback-portrait.png", (800, 1280));
+    assert_rgb(&wx_port, 2, 2, [36, 33, 30]);
     assert!(
-        count_bright_pixels(&wx_port, 16, 14, 96, 84, 30) > 40,
+        count_bright_pixels(&wx_port, 16, 14, 96, 84, 115) > 40,
         "Weather fallback must render top-left Back button in portrait"
     );
     assert!(
-        count_bright_pixels(&wx_port, 120, 480, 680, 820, 30) > 1500,
+        count_bright_pixels(&wx_port, 120, 480, 680, 820, 115) > 1500,
         "Weather fallback must render centered recovery card in portrait"
     );
 
@@ -3986,13 +3882,13 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
     w.window().set_size(slint::PhysicalSize::new(1280, 800));
     let ha_land = render_and_save_at_size(w, &out_dir, "ux-ha-landscape.png", (1280, 800));
     assert!(
-        count_bright_pixels(&ha_land, 220, 20, 420, 110, 30) > 80,
+        count_bright_pixels(&ha_land, 220, 20, 420, 110, 115) > 80,
         "HA page header must span centered left side (x=220..420), not sit shifted right to x=424"
     );
     w.window().set_size(slint::PhysicalSize::new(800, 1280));
     let ha_port = render_and_save_at_size(w, &out_dir, "ux-ha-portrait.png", (800, 1280));
     assert!(
-        count_bright_pixels(&ha_port, 520, 1120, 720, 1270, 30) > 120,
+        count_bright_pixels(&ha_port, 520, 1120, 720, 1270, 115) > 120,
         "HA Unlink button must stay visible inside 800px portrait viewport"
     );
 
@@ -4001,8 +3897,8 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
     Screen::set_page(w, "timers");
     Screen::set_undo(w, "Timer removed");
     let undo_land = render_and_save_at_size(w, &out_dir, "ux-timer-undo-landscape.png", (1280, 800));
-    let undo_left = count_bright_pixels(&undo_land, 420, 560, 640, 630, 30);
-    let undo_right = count_bright_pixels(&undo_land, 640, 560, 860, 630, 30);
+    let undo_left = count_bright_pixels(&undo_land, 420, 560, 640, 630, 115);
+    let undo_right = count_bright_pixels(&undo_land, 640, 560, 860, 630, 115);
     assert!(
         undo_left > 100 && undo_right > 100,
         "Undo toast must straddle landscape center x=640 (left={undo_left}, right={undo_right})"
@@ -4011,7 +3907,7 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
     Screen::set_dialog(w, "new-timer");
     let dlg_land = render_and_save_at_size(w, &out_dir, "ux-new-timer-dialog-landscape.png", (1280, 800));
     assert!(
-        count_bright_pixels(&dlg_land, 304, 180, 480, 620, 25) > 500,
+        count_bright_pixels(&dlg_land, 304, 180, 480, 620, 115) > 500,
         "New Timer dialog must start near x=304 (centered), not x=492"
     );
     Screen::set_dialog(w, "");
@@ -4024,7 +3920,7 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
     Screen::set_done_popup(w, false, -1.0);
     let done_port = render_and_save_at_size(w, &out_dir, "ux-done-card-portrait.png", (800, 1280));
     assert!(
-        count_bright_pixels(&done_port, 590, 90, 770, 200, 30) > 150,
+        count_bright_pixels(&done_port, 590, 90, 770, 200, 115) > 150,
         "Portrait DoneCard Undo button must stay inside 0..800 viewport"
     );
     Screen::set_done(w, false, "", false);

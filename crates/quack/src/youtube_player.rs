@@ -2647,6 +2647,7 @@ mod tests {
 
         let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),
@@ -2682,6 +2683,7 @@ mod tests {
         let _ = yt.search("duck", 3).await.unwrap();
         let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkPasta0003".into(),
             title: "Pasta".into(),
             channel: "Kitchen".into(),
@@ -2742,6 +2744,7 @@ mod tests {
         let _ = yt.search("duck", 3).await.unwrap();
         let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
@@ -3026,6 +3029,7 @@ mod tests {
         );
         let _ = yt.play(Some("qkDuckSng01"), None).await.unwrap();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
@@ -3106,6 +3110,7 @@ mod tests {
         let rev_first = yt.launch_revision();
         let stop_first = yt.stop_revision();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
@@ -3255,6 +3260,7 @@ mod tests {
         let rev_a = yt.launch_revision();
         let stop_a = yt.stop_revision();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
@@ -3297,6 +3303,7 @@ mod tests {
         let rev_b = yt.launch_revision();
         let stop_b = yt.stop_revision();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
@@ -4091,6 +4098,7 @@ mod tests {
             .unwrap(),
         );
         yt.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
+            category: String::new(),
             video_id: "qkDuckSng01".into(),
             title: "Next".into(),
             channel: "Quack".into(),
@@ -4321,6 +4329,7 @@ mod tests {
         // Restore live playback + up_next + player revisions before exercising EOS countdown.
         let _ = yt.play(Some("qkLullaby02"), None).await.unwrap();
         yt.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
+            category: String::new(),
             video_id: "qkDuckSng01".into(),
             title: "Next".into(),
             channel: "Quack".into(),

@@ -46,6 +46,6 @@ Creates a timer, verifies the Clock glance pill and Timers view across both `128
 
 ## Pedantic Critic Rubric
 
-- Clock face fills both `1280x800` and `800x1280` cleanly with tabular digits (`Inter Tnum`), active timer glance pill clearly legible, and zero overlap with muted-mic or date strings.
-- Timers view in Portrait `800x1280` renders both English (`QA Tea Timer`) and BiDi-isolated Hebrew (`טיימר תה`) timer labels crisply alongside tabular countdown digits (`02:58`, `03:59`) with zero clipping or tofu boxes (UI chrome stays English `en.toml` by design).
-- Orientation and locale restoration returns cleanly to English Landscape Clock with zero visual ghosting.
+- Inspect both 1280×800 and 800×1280. DM Sans Tnum Clock digits, the timer card, the muted-mic indicator and date occupy distinct regions of the Bento layout. Squared controls and unified top-push bands retain contrast in Citrus (`#24211e`), Alabaster, Lagoon and Night.
+- On portrait Timers, inspect “QA Tea Timer” in DM Sans and “טיימר תה” in Heebo alongside 02:58 and 03:59. The English controls, isolated Hebrew label and tabular countdowns fit without clipping.
+- Restore English landscape Clock. The tilt follows the physical rotation, and the previous orientation leaves no duplicate digits or lingering chrome.

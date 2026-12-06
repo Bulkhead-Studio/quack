@@ -39,7 +39,7 @@ use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use crate::session::SessionManager;
 pub use crate::state::VALID_PACK_CATEGORIES;
 use crate::state::{
-    SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
+    DEFAULT_SOUND_FOCAL, SoundImage, SoundPackEntry, SoundPackTomlManifest, SoundTake, SoundsCatalog,
     normalize_focal_coord, normalize_lang_tag, normalize_portrait_mode, normalize_subject,
     try_normalize_pack_category as normalize_pack_category,
 };
@@ -1183,7 +1183,7 @@ impl SoundsPipeline {
             manifest.total_bytes,
             manifest.last_used_unix,
         )?;
-        let entry = load_sound_pack(&dest).unwrap_or_else(|_| {
+        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
             let vp = dest.join(&manifest.visual_file).display().to_string();
             let ap = dest.join(&manifest.audio_file).display().to_string();
             let mut titles = BTreeMap::new();
@@ -2028,7 +2028,7 @@ impl SoundsPipeline {
                     pack_meta.apply_framing(image, pack_meta.images.get(index));
                 }
                 toml_takes = prev.takes;
-            } else if let Ok(prev_entry) = load_sound_pack(&existing_dest) {
+            } else if let Ok(prev_entry) = SoundPackEntry::from_pack_dir(&existing_dest) {
                 titles = prev_entry.titles;
                 for img in prev_entry.images {
                     let rel = Path::new(&img.path)
@@ -2388,10 +2388,11 @@ impl SoundsPipeline {
             .map(crate::state::normalize_pack_category)
             .unwrap_or("everyday")
             .to_string();
-        let entry = load_sound_pack(&dest).unwrap_or_else(|_| {
+        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
             let vp = dest.join(&manifest.visual_file).display().to_string();
             let ap = dest.join(&manifest.audio_file).display().to_string();
             SoundPackEntry {
+                focal: None,
                 id: manifest.id.clone(),
                 subject: manifest.subject.clone(),
                 title: manifest.title.clone(),
@@ -2770,8 +2771,6 @@ pub fn validate_and_compact_visual_with_thumb(
     }
 }
 
-const DEFAULT_SOUND_FOCAL: [f32; 2] = [0.5, 0.25];
-
 #[derive(Default, Deserialize)]
 pub(crate) struct SoundPackMeta {
     #[serde(default, deserialize_with = "deserialize_sound_focal")]
@@ -2802,6 +2801,8 @@ impl SoundPackMeta {
     }
 
     pub(crate) fn apply_installed(&self, pack: &mut SoundPackEntry) {
+        pack.focal = self.focal.filter(|f| f.iter().all(|n| n.is_finite()))
+            .map(|f| f.map(|n| n.clamp(0.0, 1.0)));
         let mut frames = BTreeMap::new();
         for (slot, frame) in self.images.iter().enumerate() {
             let id = if frame.id.trim().is_empty() {
@@ -2828,15 +2829,6 @@ impl SoundPackMeta {
         image.focal_x = coordinate(frame.and_then(|f| f.focal_x), x, DEFAULT_SOUND_FOCAL[0]);
         image.focal_y = coordinate(frame.and_then(|f| f.focal_y), y, DEFAULT_SOUND_FOCAL[1]);
     }
-}
-
-fn load_sound_pack(dir: &Path) -> Result<SoundPackEntry, String> {
-    let mut pack = SoundPackEntry::from_pack_dir(dir)?;
-    let meta = std::fs::read_to_string(dir.join("pack.toml"))
-        .ok()
-        .map_or_else(SoundPackMeta::default, |raw| SoundPackMeta::from_toml(&raw));
-    meta.apply_installed(&mut pack);
-    Ok(pack)
 }
 
 /// Fast deterministic edge-saliency focal point estimator (`0.0..=1.0`) for portrait framing.

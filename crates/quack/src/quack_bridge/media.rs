@@ -455,6 +455,8 @@ impl QuackApplianceController {
                     p.qualifier.as_deref().unwrap_or(""),
                 );
                 SoundPackTileView {
+                    focal: p.focal.unwrap_or(quack_agent::state::DEFAULT_SOUND_FOCAL),
+                    category: p.category.unwrap_or_default(),
                     id: p.id,
                     title,
                     subtitle,
@@ -1473,6 +1475,7 @@ fn project_yt_rows(
         .map(|v| {
             let thumb = cache.get_image(&v.video_id);
             YouTubeVideoView {
+                category: v.category,
                 id: v.video_id,
                 title: v.title,
                 channel: v.channel,
@@ -1553,7 +1556,7 @@ struct NativeYouTubeUiSync {
     video: Option<crate::youtube_player::UiYouTubeVideo>,
     controls: NativeYouTubeControls,
     thumbs: Arc<Mutex<YouTubeThumbCache>>,
-    last_browse_sig: Option<(String, Vec<String>, u64)>,
+    last_browse_sig: Option<(String, Vec<quack_agent::youtube::YouTubeVideo>, u64)>,
     last_up_next_sig: Option<(Vec<String>, u64)>,
     last_ext_sig: Option<(i32, i32, bool, i32)>,
     last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
@@ -1720,7 +1723,7 @@ impl QuackUiDriver {
 
             let browse_sig = (
                 category.clone(),
-                results.iter().map(|v| v.video_id.clone()).collect::<Vec<_>>(),
+                results.clone(),
                 thumb_rev,
             );
             let browse_rows = if st.last_browse_sig.as_ref() != Some(&browse_sig) {

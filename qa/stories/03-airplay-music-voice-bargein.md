@@ -40,6 +40,6 @@ Simulates active AirPlay/music playback (`qa.music_sim` with synced lyrics), tri
 
 ## Pedantic Critic Rubric
 
-- Full music player displays artwork, track metadata, and synced lyrics cleanly without overlapping top-bar voice chrome (`y = 76` push-down respected when Voice bar appears).
-- Entering Voice listening state while music plays produces zero visual flashes, zero clipped text, and clean `AudioTap` signal levels (`0 dB` physical silence).
-- Stopping music and finishing voice leaves zero orphaned Now Playing controls on the idle Clock.
+- Artwork and metadata share the butter Bento card. In Lyrics mode check the current line, split layout in landscape and stacked layout in portrait. The squared volume key shows the percentage until the shared HUD opens.
+- While music plays, the voice and volume bands push the player down together. Check DM Sans labels and tabular readouts for clipping, jumps or overlap. AudioTap records the interaction with the physical speaker silent.
+- Stop playback and finish the voice turn. Clock returns in its selected Citrus, Alabaster, Lagoon or Night palette with the player controls dismissed.

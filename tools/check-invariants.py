@@ -908,18 +908,21 @@ def check_brand_token_parity_and_pure_mark(root: pathlib.Path) -> list[str]:
                     f"quack-base.css: `--font-sans` missing brand/tokens.json typography.hebrew_fallback ({hebrew_font})"
                 )
 
-    # 5. Zero-Pill & Night/Sleep 0ms motion enforcement on canonical v3 primitives.
-    primitives_path = root / "crates" / "spike-ui" / "ui" / "design" / "quack-primitives.slint"
+    # 5. Zero-Pill throughout the shell, and Night/Sleep stillness on the primitives.
+    ui_dir = root / "crates/spike-ui/ui"
+    for path in sorted(ui_dir.rglob("*.slint")):
+        src = _strip_rust_comments(path.read_text(encoding="utf-8"))
+        for match in re.finditer(r"\bborder-radius\s*:\s*(\d+)px\b", src):
+            if int(match[1]) >= 999:
+                errs.append(
+                    f"{path.relative_to(root)}:{_line_of(src, match.start())}: zero-pill violation "
+                    f"({match[1]}px). Use Theme.control-radius, Theme.key-radius, Theme.track-radius "
+                    "or self.width / 2 for a circle."
+                )
+
+    primitives_path = ui_dir / "design/quack-primitives.slint"
     if primitives_path.is_file():
         prim = primitives_path.read_text(encoding="utf-8", errors="replace")
-        for idx, line in enumerate(prim.splitlines(), start=1):
-            code = line.split("//", 1)[0]
-            m_rad = re.search(r"border-radius\s*:\s*(\d+)px", code)
-            if m_rad and int(m_rad.group(1)) >= 999:
-                errs.append(
-                    f"crates/spike-ui/ui/design/quack-primitives.slint:{idx}: zero-pill violation "
-                    f"(capsule `border-radius: {m_rad.group(1)}px` forbidden)"
-                )
         for m_anim in re.finditer(r"animate\s+([a-zA-Z0-9_-]+)\s*\{([^}]*)\}", prim, re.DOTALL):
             prop_name = m_anim.group(1)
             body = m_anim.group(2)
@@ -1244,10 +1247,10 @@ def run_self_test() -> int:
             "Night/Sleep stillness",
         ),
         (
-            "primitives_banned_pill_999",
+            "arbitrary_design_component_banned_pill_999",
             check_brand_token_parity_and_pure_mark,
             lambda r: _write_file(
-                r / "crates/spike-ui/ui/design/quack-primitives.slint",
+                r / "crates/spike-ui/ui/design/custom-panel.slint",
                 "export component BadPill inherits Rectangle {\n    border-radius: 999px;\n}\n",
             ),
             "zero-pill violation",

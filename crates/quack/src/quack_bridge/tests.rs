@@ -194,6 +194,7 @@ mod tests {
                 title: title.into(),
                 titles: [("en".into(), title.into())].into(),
                 category: Some(cat.into()),
+                focal: (id == "zebra").then_some([0.5, 0.7]),
                 generated,
                 pinned,
                 ..Default::default()
@@ -224,6 +225,20 @@ mod tests {
         assert_eq!(screen.get_page(), "sounds-library");
 
         let ids = || -> Vec<String> {
+            let frames = screen.get_sounds_pack_framing();
+            let tiles = screen.get_sounds_library_packs();
+            assert_eq!(frames.row_count(), tiles.row_count());
+            for (framing, tile) in frames.iter().zip(tiles.iter()) {
+                assert_eq!(framing.id, tile.id);
+                let (category, y) = match tile.id.as_str() {
+                    "zebra" => ("animals", 0.7),
+                    "dump-truck" => ("vehicles", 0.25),
+                    "fire-dragon" => ("fantasy", 0.25),
+                    other => panic!("unexpected pack {other}"),
+                };
+                assert_eq!(framing.category.as_str(), category);
+                assert_eq!([framing.focal_x, framing.focal_y], [0.5, y]);
+            }
             screen
                 .get_sounds_library_packs()
                 .iter()
@@ -4202,6 +4217,7 @@ mod wave2_bridge_tests {
                 let permit = self.release.acquire().await.unwrap();
                 permit.forget();
                 Ok(Some(YouTubeVideo {
+                    category: String::new(),
                     video_id: video_id.to_string(),
                     title: "Gated Duck".into(),
                     channel: "Quack".into(),
@@ -4269,7 +4285,7 @@ mod wave2_bridge_tests {
         use slint::Model;
 
         let screen = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap().screen;
-        let mut first = YouTubeVideoView { id: "qkDuckSng01".into(), ..Default::default() };
+        let mut first = YouTubeVideoView { category: "Kids".into(), id: "qkDuckSng01".into(), ..Default::default() };
         Screen::set_youtube_browse(&screen, std::slice::from_ref(&first), "All");
         Screen::set_youtube_up_next(&screen, std::slice::from_ref(&first));
         let browse = screen.get_youtube_videos();
@@ -4281,6 +4297,9 @@ mod wave2_bridge_tests {
         assert_eq!(browse, screen.get_youtube_videos());
         assert_eq!(upcoming, screen.get_youtube_up_next());
         assert_eq!(browse.row_count(), 2);
+        let categories: Vec<_> = screen.get_youtube_video_categories().iter()
+            .map(|c| (c.id.to_string(), c.label.to_string())).collect();
+        assert_eq!(categories, [("qkDuckSng01".into(), "Kids".into()), ("qkLullaby02".into(), String::new())]);
         assert_eq!(upcoming.row_data(0).unwrap().thumb.size().width, 2);
         Screen::set_youtube_up_next(&screen, &rows[..1]);
         assert_eq!(upcoming.row_count(), 1);

@@ -64,7 +64,7 @@ use crate::ui::sounds_bench::DecodedRgba;
 use crate::ui::{
     CardView, HomeControlSheetView, HomeSceneView, HomeTileView, JobCardView,
     MusicView, QuackAutoPresenceView, QuackSettingsView, QuackWeatherDayView,
-    QuackWeatherHourView, QuackWeatherView, Screen, SoundPackTileView, TimerLineView,
+    QuackWeatherDayReadingsView, QuackWeatherHourView, QuackWeatherView, Screen, SoundPackTileView, TimerLineView,
     WakeEnrollView, WakePresetItemView, WakeWordItemView, WakeWordsPageView, YouTubeVideoView,
 };
 use crate::wake_enroll::WakeEnrollController;
@@ -192,6 +192,7 @@ pub(crate) struct VoiceToolPillState {
 }
 
 enum TouchCommand {
+    Scene(home::SceneCommand),
     Invoke(&'static str, Value),
     YoutubeNav {
         tool: &'static str,
@@ -260,6 +261,7 @@ pub struct QuackApplianceController {
     spotify: Mutex<Option<crate::music::SpotifyConnectSupervisor>>,
     camera_touch: Mutex<HashMap<String, bool>>,
     active_home_sheet: Mutex<Option<String>>,
+    scene_selection: Arc<Mutex<home::SceneSelection>>,
     home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>>,
     home_error_version: Arc<AtomicU64>,
     home_recent_order: Mutex<Vec<String>>,
@@ -378,6 +380,8 @@ impl QuackApplianceController {
         let home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let home_error_version = Arc::new(AtomicU64::new(0));
+        let scene_selection = Arc::new(Mutex::new(home::SceneSelection::default()));
+        let touch_scene_selection = Arc::clone(&scene_selection);
         let touch_home_errors = Arc::clone(&home_tile_errors);
         let touch_home_error_version = Arc::clone(&home_error_version);
         let touch_home_error_seq = Arc::new(AtomicU64::new(0));
@@ -387,6 +391,21 @@ impl QuackApplianceController {
                 Arc::new(Mutex::new(HashMap::new()));
             let in_flight_async = Arc::new(AtomicU64::new(0));
             let in_flight_notify = Arc::new(tokio::sync::Notify::new());
+            // Scenes share one acknowledgement history, even when their entity IDs differ.
+            let (scene_tx, mut scene_rx) = tokio::sync::mpsc::unbounded_channel();
+            let scene_runtime = Arc::clone(&touch_runtime);
+            let scene_dirty = touch_dirty.clone();
+            let scene_count = Arc::clone(&in_flight_async);
+            let scene_notify = Arc::clone(&in_flight_notify);
+            tokio::spawn(async move {
+                while let Some(command) = scene_rx.recv().await {
+                    home::apply_scene_command(&scene_runtime, &touch_scene_selection, command).await;
+                    scene_dirty.mark();
+                    if scene_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        scene_notify.notify_one();
+                    }
+                }
+            });
             // One FIFO worker preserves tap order across catalog calls. Offline stops cancel
             // queued/in-flight navigation from enqueue time, while superseding FIFO taps cancel
             // only earlier navigation already handed off to the nav worker.
@@ -447,6 +466,13 @@ impl QuackApplianceController {
                     },
                 };
                 let (tool, mut args) = match first {
+                    TouchCommand::Scene(command) => {
+                        in_flight_async.fetch_add(1, Ordering::AcqRel);
+                        if scene_tx.send(command).is_err() {
+                            in_flight_async.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        continue;
+                    }
                     TouchCommand::Fence(reply) => {
                         while in_flight_async.load(Ordering::Acquire) > 0 {
                             in_flight_notify.notified().await;
@@ -516,10 +542,9 @@ impl QuackApplianceController {
                 // Execute Home commands concurrently across distinct entities (while keeping
                 // same-entity taps strictly serialized) so a slow Zigbee/cloud entity never
                 // queues unrelated tile taps past their optimistic window.
-                if matches!(tool, "home.set" | "home.scene") {
+                if tool == "home.set" {
                     let entity_key = args
                         .get("entity_id")
-                        .or_else(|| args.get("scene_id"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim()
@@ -714,6 +739,7 @@ impl QuackApplianceController {
             spotify: Mutex::new(None),
             camera_touch: Mutex::new(HashMap::new()),
             active_home_sheet: Mutex::new(None),
+            scene_selection,
             home_tile_errors,
             home_error_version,
             home_recent_order: Mutex::new(Vec::new()),
@@ -1584,7 +1610,10 @@ impl QuackApplianceController {
     }
 
     fn invoke_touch(&self, tool: &'static str, args: Value) {
-        let cmd = if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
+        let cmd = if tool == "home.scene" {
+            let Some(id) = args["scene_id"].as_str() else { return };
+            TouchCommand::Scene(home::SceneCommand::Activate(id.into()))
+        } else if matches!(tool, "youtube.open" | "youtube.search" | "youtube.play") {
             TouchCommand::YoutubeNav {
                 tool,
                 args,

@@ -59,6 +59,9 @@ where
 /// One hourly forecast slot in [`WeatherSnapshot::hourly`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HourlyForecast {
+    /// Civil date at the forecast location, retained before formatting the hour.
+    #[serde(default)]
+    pub date: String,
     pub time_label: String,
     pub condition: String,
     pub is_day: bool,
@@ -223,6 +226,7 @@ impl WeatherSnapshot {
             };
 
             hourly.push(HourlyForecast {
+                date: format!("2026-04-{:02}", 1 + (start_hour + i) / 24),
                 time_label,
                 condition: h_cond.to_string(),
                 is_day: h_is_day,
@@ -671,6 +675,7 @@ pub fn parse_open_meteo_json(
             };
 
             hourly.push(HourlyForecast {
+                date: times[idx].as_str().and_then(provider_date).map(|d| d.to_string()).unwrap_or_default(),
                 time_label,
                 condition: wmo_code_to_condition(h_code, h_is_day).to_string(),
                 is_day: h_is_day,
@@ -1727,6 +1732,8 @@ mod tests {
         assert_eq!(snap.hourly.len(), 24);
         assert_eq!(snap.hourly[0].time_label, "Now");
         assert_eq!(snap.hourly[1].time_label, "15:00");
+        assert_eq!(snap.hourly[0].date, snap.daily[0].date);
+        assert_eq!(snap.hourly[10].date, snap.daily[1].date);
         assert_eq!(snap.hourly[3].time_label, "17:00");
         assert_eq!(snap.hourly[3].condition, "rainy");
         assert_eq!(snap.hourly[3].precipitation_probability, Some(75));

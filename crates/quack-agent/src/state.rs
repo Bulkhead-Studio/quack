@@ -1985,6 +1985,12 @@ impl TimerStore {
     }
 }
 
+pub const DEFAULT_SOUND_FOCAL: [f32; 2] = [0.5, 0.25];
+
+fn default_sound_focal_y() -> f32 {
+    DEFAULT_SOUND_FOCAL[1]
+}
+
 /// Default normalized focal coordinate (`0.5` = center).
 pub fn default_focal_coord() -> f32 {
     0.5
@@ -2034,7 +2040,7 @@ pub struct SoundImage {
     pub provenance: Option<String>,
     #[serde(default = "default_focal_coord")]
     pub focal_x: f32,
-    #[serde(default = "default_focal_coord")]
+    #[serde(default = "default_sound_focal_y")]
     pub focal_y: f32,
     #[serde(default = "default_portrait_mode")]
     pub portrait_mode: String,
@@ -2051,7 +2057,7 @@ impl SoundImage {
             generated: false,
             provenance: None,
             focal_x: 0.5,
-            focal_y: 0.5,
+            focal_y: default_sound_focal_y(),
             portrait_mode: default_portrait_mode(),
         }
     }
@@ -2192,6 +2198,9 @@ pub fn normalize_pack_category(raw: &str) -> &'static str {
 /// An installed Sound Pack entry in the local catalog.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SoundPackEntry {
+    /// Default framing for the pack thumbnail and photos without an override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focal: Option<[f32; 2]>,
     pub id: String,
     pub subject: String,
     pub title: String,
@@ -2420,7 +2429,8 @@ impl SoundPackEntry {
             {
                 tags.push(raw_cat_trimmed);
             }
-            return Ok(Self {
+            let mut entry = Self {
+                focal: None,
                 id,
                 subject,
                 title,
@@ -2433,7 +2443,9 @@ impl SoundPackEntry {
                 visual_path,
                 images,
                 takes,
-            });
+            };
+            crate::sounds_pipeline::SoundPackMeta::from_toml(&raw).apply_installed(&mut entry);
+            return Ok(entry);
         }
 
         // 2. Fallback to `manifest.json` or legacy `pack.json`.
@@ -2557,6 +2569,7 @@ impl SoundPackEntry {
             }
         }
         Ok(Self {
+            focal: None,
             id,
             subject,
             title,
@@ -2767,7 +2780,7 @@ pub struct ActiveSoundPresentation {
     pub image_provenance: Option<String>,
     #[serde(default = "default_focal_coord")]
     pub focal_x: f32,
-    #[serde(default = "default_focal_coord")]
+    #[serde(default = "default_sound_focal_y")]
     pub focal_y: f32,
     #[serde(default = "default_portrait_mode")]
     pub portrait_mode: String,
@@ -3029,6 +3042,7 @@ impl SoundsCatalog {
             packs.insert(
                 id.to_string(),
                 SoundPackEntry {
+                    focal: None,
                     id: id.to_string(),
                     subject: subject.to_string(),
                     title: title.to_string(),
@@ -3420,7 +3434,10 @@ impl SoundsCatalog {
                         .map(String::from),
                 )
             })
-            .unwrap_or_else(|| (0.5, 0.5, default_portrait_mode(), None, None));
+            .unwrap_or_else(|| {
+                let [x, y] = pack.focal.unwrap_or(DEFAULT_SOUND_FOCAL);
+                (x, y, default_portrait_mode(), None, None)
+            });
 
         let mut ram = self.decoded_ram.lock().unwrap();
         let mut active = self.active.lock().unwrap();

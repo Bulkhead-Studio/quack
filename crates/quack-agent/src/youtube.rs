@@ -211,6 +211,8 @@ pub struct ResolvedYouTubeStreams {
 /// One searchable/playable YouTube video with 16:9 thumbnail metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct YouTubeVideo {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
     pub video_id: String,
     pub title: String,
     pub channel: String,
@@ -264,6 +266,7 @@ impl FixtureYouTubeProvider {
     pub fn default_videos() -> Vec<YouTubeVideo> {
         vec![
             YouTubeVideo {
+                category: "Music".into(),
                 video_id: "dQw4w9WgXcQ".into(),
                 title: "Cozy Kitchen Jazz & Rain Ambience".into(),
                 channel: "Quack Lounge".into(),
@@ -271,6 +274,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Kids".into(),
                 video_id: "qkDuckSng01".into(),
                 title: "Five Little Ducks — Kids Sing-Along".into(),
                 channel: "Little Pond Music".into(),
@@ -278,6 +282,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkDuckSng01/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Nature".into(),
                 video_id: "qkLullaby02".into(),
                 title: "Gentle Piano Lullaby for Bedtime".into(),
                 channel: "Quiet Night Studio".into(),
@@ -285,6 +290,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Cooking".into(),
                 video_id: "qkPasta0003".into(),
                 title: "10-Minute Weeknight Tomato Pasta".into(),
                 channel: "Everyday Kitchen".into(),
@@ -292,6 +298,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkPasta0003/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Kids".into(),
                 video_id: "qkHeKids004".into(),
                 title: "שירי ילדים שמחים — ברווזונים".into(),
                 channel: "מוזיקה למשפחה".into(),
@@ -299,6 +306,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkHeKids004/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Music".into(),
                 video_id: "qkRuLull005".into(),
                 title: "Спокойная колыбельная для малышей".into(),
                 channel: "Тихий вечер".into(),
@@ -306,6 +314,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkRuLull005/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Kids".into(),
                 video_id: "qkKidsA0006".into(),
                 title: "Blippi Explores the Fire Truck — Kids Adventure".into(),
                 channel: "Kids Workshop".into(),
@@ -313,6 +322,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkKidsA0006/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Kids".into(),
                 video_id: "qkKidsB0007".into(),
                 title: "Wheels on the Bus — Happy Kids Sing-Along".into(),
                 channel: "Sunny Kids Band".into(),
@@ -320,6 +330,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkKidsB0007/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Nature".into(),
                 video_id: "qkNature008".into(),
                 title: "Morning Forest Birds & Brook — 4K Nature".into(),
                 channel: "Quiet Nature Cinema".into(),
@@ -327,6 +338,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkNature008/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Nature".into(),
                 video_id: "qkNature009".into(),
                 title: "Alpine Rain & Cedar Leaves — Nature Ambience".into(),
                 channel: "Wilderness Soundscape".into(),
@@ -334,6 +346,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkNature009/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Music".into(),
                 video_id: "qkMusic0010".into(),
                 title: "Acoustic Morning Coffee — Warm Guitar Music".into(),
                 channel: "Countertop Records".into(),
@@ -341,6 +354,7 @@ impl FixtureYouTubeProvider {
                 thumb_url: "https://i.ytimg.com/vi/qkMusic0010/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: "Cooking".into(),
                 video_id: "qkCook00011".into(),
                 title: "Crispy Roast Potatoes & Herb Oil — Kitchen Guide".into(),
                 channel: "Hearth & Pan".into(),
@@ -500,6 +514,7 @@ fn parse_invidious_video(item: &Value) -> Option<YouTubeVideo> {
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
 
     Some(YouTubeVideo {
+        category: sanitize_text(item.get("genre").and_then(Value::as_str).unwrap_or(""), 48),
         video_id,
         title,
         channel,
@@ -753,6 +768,7 @@ impl YouTubeCatalogProvider for HttpYouTubeInnertubeProvider {
             .and_then(sanitize_youtube_thumb_url)
             .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{clean}/hqdefault.jpg"));
         Ok(Some(YouTubeVideo {
+            category: String::new(),
             video_id: clean.to_string(),
             title,
             channel,
@@ -923,6 +939,7 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     let thumb_url = pick_innertube_thumbnail(obj)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
     Some(YouTubeVideo {
+        category: String::new(),
         video_id,
         title,
         channel,
@@ -1000,6 +1017,7 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
         .and_then(|arr| pick_innertube_thumbnail_from_array(arr))
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
     Some(YouTubeVideo {
+        category: String::new(),
         video_id,
         title,
         channel,
@@ -2135,6 +2153,7 @@ impl YouTubeService {
             v
         } else {
             YouTubeVideo {
+                category: String::new(),
                 video_id: vid.to_string(),
                 title: "YouTube Video".to_string(),
                 channel: "YouTube Cast".to_string(),
@@ -3871,6 +3890,7 @@ fn playback_state_to_video(pb: &YouTubePlaybackState) -> Option<YouTubeVideo> {
         return None;
     }
     Some(YouTubeVideo {
+        category: String::new(),
         video_id: vid.to_string(),
         title: pb
             .title
@@ -5187,6 +5207,7 @@ mod tests {
         let rev_before = yt.launch_revision();
         yt.set_up_next(vec![
             YouTubeVideo {
+                category: String::new(),
                 video_id: "qkLullaby02".into(),
                 title: "Lullaby".into(),
                 channel: "Quiet".into(),
@@ -5194,6 +5215,7 @@ mod tests {
                 thumb_url: "https://i.ytimg.com/vi/qkLullaby02/hqdefault.jpg".into(),
             },
             YouTubeVideo {
+                category: String::new(),
                 video_id: "qkPasta0003".into(),
                 title: "Pasta".into(),
                 channel: "Kitchen".into(),
@@ -5323,6 +5345,7 @@ mod tests {
             async fn search(&self, _query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
                 Ok((0..limit.min(15))
                     .map(|i| YouTubeVideo {
+                        category: String::new(),
                         video_id: format!("duckVid{i:04}"),
                         title: format!("Duck Video {i}"),
                         channel: "Duck Channel".into(),
@@ -5468,6 +5491,7 @@ mod tests {
         let rev1 = yt.launch_revision();
         let stop0 = yt.stop_revision();
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet Night".into(),
@@ -5568,6 +5592,7 @@ mod tests {
                 self.entered.notify_one();
                 self.release.notified().await;
                 Ok(Some(YouTubeVideo {
+                    category: String::new(),
                     video_id: video_id.to_string(),
                     title: "Slow Cast".into(),
                     channel: "Cast".into(),
@@ -5644,6 +5669,7 @@ mod tests {
 
         // 3. control_with_revisions next/previous run atomically with monotonic launch revisions.
         yt.set_up_next(vec![YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),

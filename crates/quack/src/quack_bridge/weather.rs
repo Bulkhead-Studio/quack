@@ -117,51 +117,22 @@ fn precipitation_detail(probability: Option<u8>, amount: Option<f64>) -> String 
     }
 }
 
-// The existing detail line is the display boundary for optional day facts.
-fn forecast_day_details(
-    day: &quack_agent::DailyForecast,
-    wind_unit: &str,
-    temperature_unit: &str,
-    language: &str,
-    uv_label: &str,
-) -> String {
-    let (sunrise, sunset, wind, apparent, umbrella, sun_protection, windy) = match language {
-        "he" => ("זריחה", "שקיעה", "רוח עד", "מרגיש כמו", "כדאי לקחת מטרייה", "כדאי להתגונן מהשמש", "צפויה רוח חזקה"),
-        "ru" => ("Восход", "Закат", "Ветер до", "Ощущается как", "Возьмите зонт", "Защищайтесь от солнца", "Ожидается сильный ветер"),
-        _ => ("Sunrise", "Sunset", "Wind up to", "Feels like", "Take an umbrella", "Use sun protection", "Expect strong winds"),
+fn weather_cue(day: &quack_agent::DailyForecast, wind_unit: &str, language: &str) -> String {
+    let (umbrella, sun_protection, windy) = match language {
+        "he" => ("כדאי לקחת מטרייה", "כדאי להתגונן מהשמש", "צפויה רוח חזקה"),
+        "ru" => ("Возьмите зонт", "Защищайтесь от солнца", "Ожидается сильный ветер"),
+        _ => ("Take an umbrella", "Use sun protection", "Expect strong winds"),
     };
     let wind_threshold = if wind_unit == "mph" { 25.0 } else { 40.0 };
-    let cue = if day.precipitation_probability.is_some_and(|p| p >= 50) {
-        Some(umbrella)
+    if day.precipitation_probability.is_some_and(|p| p >= 50) {
+        umbrella
     } else if day.uv_max.is_some_and(|uv| uv >= 6.0) {
-        Some(sun_protection)
+        sun_protection
     } else if day.wind_max.is_some_and(|speed| speed >= wind_threshold) {
-        Some(windy)
+        windy
     } else {
-        None
-    };
-    let facts = [
-        day.sunrise.as_ref().map(|t| format!("{sunrise} {t}")),
-        day.sunset.as_ref().map(|t| format!("{sunset} {t}")),
-        day.uv_max.map(|uv| format!("{uv_label} {uv:.0}")),
-        day.wind_max.map(|speed| format!("{wind} {speed:.0} {wind_unit}")),
-        day.apparent_range.map(|[lo, hi]| {
-            if lo.round() == hi.round() {
-                format!("{apparent} {lo:.0}{temperature_unit}")
-            } else {
-                format!("{apparent} {lo:.0}–{hi:.0}{temperature_unit}")
-            }
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("  ·  ");
-    match cue {
-        Some(cue) if facts.is_empty() => cue.to_owned(),
-        Some(cue) => format!("{facts}\n{cue}"),
-        None => facts,
-    }
+        ""
+    }.into()
 }
 
 pub(super) fn build_quack_weather_view(
@@ -217,27 +188,23 @@ pub(super) fn build_quack_weather_view(
         String::new()
     };
 
-    let hourly = snap
-        .hourly
-        .iter()
-        .take(12)
-        .map(|h| QuackWeatherHourView {
-            detail: match h.precipitation_probability {
-                Some(p) => format!(
-                    "{} · {p}% chance of precipitation",
-                    weather_condition_label(&h.condition),
-                ),
-                None => weather_condition_label(&h.condition).to_owned(),
-            },
-            time: h.time_label.clone(),
-            kind: h.condition.clone(),
-            temp: format!("{}°", h.temperature.round() as i64),
-            precip: h
-                .precipitation_probability
-                .filter(|&p| p >= 20)
-                .map_or_else(String::new, |p| format!("{p}%")),
-        })
-        .collect();
+    let hour_view = |h: &quack_agent::HourlyForecast| QuackWeatherHourView {
+        detail: match h.precipitation_probability {
+            Some(p) => format!(
+                "{} · {p}% chance of precipitation",
+                weather_condition_label(&h.condition),
+            ),
+            None => weather_condition_label(&h.condition).to_owned(),
+        },
+        time: h.time_label.clone(),
+        kind: h.condition.clone(),
+        temp: format!("{}°", h.temperature.round() as i64),
+        precip: h
+            .precipitation_probability
+            .filter(|&p| p >= 20)
+            .map_or_else(String::new, |p| format!("{p}%")),
+    };
+    let hourly = snap.hourly.iter().take(12).map(hour_view).collect();
 
     let daily_slice: Vec<&quack_agent::DailyForecast> = snap.daily.iter().take(7).collect();
     let week_min = daily_slice
@@ -253,7 +220,7 @@ pub(super) fn build_quack_weather_view(
     } else {
         1.0
     };
-    let daily = daily_slice
+    let (daily, day_readings) = daily_slice
         .iter()
         .enumerate()
         .map(|(idx, d)| {
@@ -275,10 +242,33 @@ pub(super) fn build_quack_weather_view(
             };
             let (date, weekday) =
                 forecast_date(&d.date).unwrap_or_else(|| (d.date.clone(), d.date.as_str()));
-            QuackWeatherDayView {
+            let sunlight = match (&d.sunrise, &d.sunset) {
+                (Some(rise), Some(set)) => format!("{rise} – {set}"),
+                (Some(time), None) | (None, Some(time)) => time.clone(),
+                _ => String::new(),
+            };
+            let readings = QuackWeatherDayReadingsView {
+                date: date.clone(),
+                hours: snap.hourly.iter()
+                    .filter(|h| !h.date.is_empty() && h.date == d.date)
+                    .map(hour_view)
+                    .collect(),
+                sunlight: sunlight.clone(),
+                wind: d.wind_max.map(|w| format!("{w:.0} {}", snap.wind_unit)).unwrap_or_default(),
+                uv: d.uv_max.map(|uv| format!("{uv:.0}")).unwrap_or_default(),
+                feels: d.apparent_range.map(|[lo, hi]| {
+                    if lo.round() == hi.round() {
+                        format!("{lo:.0}{}", snap.unit)
+                    } else {
+                        format!("{lo:.0}–{hi:.0}{}", snap.unit)
+                    }
+                }).unwrap_or_default(),
+                cue: weather_cue(d, &snap.wind_unit, language),
+            };
+            let day = QuackWeatherDayView {
                 condition: weather_condition_label(&d.condition).to_owned(),
                 date,
-                sunlight: forecast_day_details(d, &snap.wind_unit, &snap.unit, language, uv_label),
+                sunlight,
                 rain: precipitation_detail(d.precipitation_probability, d.precipitation_mm),
                 day: match idx {
                     0 => match language {
@@ -305,9 +295,10 @@ pub(super) fn build_quack_weather_view(
                 high_frac,
                 show_current_dot,
                 current_frac,
-            }
+            };
+            (day, readings)
         })
-        .collect();
+        .unzip();
 
     QuackWeatherView {
         ready: true,
@@ -326,6 +317,7 @@ pub(super) fn build_quack_weather_view(
         ambient_hint,
         hourly,
         daily,
+        day_readings,
     }
 }
 
@@ -351,14 +343,21 @@ mod daily_page_tests {
         let view = build_quack_weather_view(&snap, None, "en");
         assert_eq!(view.daily[1].day, "Tomorrow");
         assert_eq!(view.daily[1].date, "Apr 2");
-        assert_eq!(
-            view.daily[1].sunlight,
-            "Sunset 19:19  ·  UV 3  ·  Wind up to 17 km/h  ·  Feels like 12–21°C"
-        );
+        let tomorrow = &view.day_readings[1];
+        assert_eq!(tomorrow.date, view.daily[1].date);
+        assert_eq!(tomorrow.sunlight, "19:19");
+        assert_eq!(tomorrow.uv, "3");
+        assert_eq!(tomorrow.wind, "17 km/h");
+        assert_eq!(tomorrow.feels, "12–21°C");
+        assert_eq!(tomorrow.hours[0].time, "00:00");
+        assert!(view.day_readings[0].hours.iter().all(|h| h.time != "00:00"));
+        assert!(view.day_readings[2].hours.is_empty());
+        assert!(view.day_readings[2].uv.is_empty());
         assert_eq!(view.daily[2].day, "Fri");
         assert!(view.daily[2].sunlight.is_empty());
+        snap.daily[1].precipitation_probability = Some(70);
         let rtl = build_quack_weather_view(&snap, None, "he");
-        assert!(rtl.daily[1].sunlight.contains("קרינה 3"));
+        assert_eq!(rtl.day_readings[1].cue, "כדאי לקחת מטרייה");
         assert!(rtl.uv_sun.starts_with("קרינה"));
         assert!(forecast_date("unknown").is_none());
     }
