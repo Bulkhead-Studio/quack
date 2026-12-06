@@ -684,10 +684,16 @@ impl QuackUiDriver {
 
         let settings = self.controller.runtime().ctx.settings.get();
         let app_open_seq = self.controller.runtime().ctx.settings.app_open_seq();
-        let app_changed =
-            app_open_seq != self.last_app_open_seq || settings.active_app != self.last_active_app;
+        let seq_changed = app_open_seq != self.last_app_open_seq;
+        // Stopping an ambient screensaver restores the active app synchronously on `settings`,
+        // without incrementing `app_open_seq`; avoid hijacking non-home views back to `home`.
+        let passive_photos_exit =
+            !seq_changed && self.last_active_app == "photos" && settings.active_app == "clock";
+        let app_changed = seq_changed || settings.active_app != self.last_active_app;
         if app_changed {
-            if let Some(page) = quack_app_to_slint_page(&settings.active_app) {
+            if !passive_photos_exit
+                && let Some(page) = quack_app_to_slint_page(&settings.active_app)
+            {
                 if is_sound_library_page(page) {
                     // Populate the library before publishing its visible route.
                     self.project_sound_library_if_changed(screen);

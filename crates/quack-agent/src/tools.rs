@@ -6777,10 +6777,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 async move {
                     c.screensaver.stop();
                     let mut s = c.settings.get();
-                    if s.active_app == "photos"
-                        && let Ok(updated) = c.settings.set_active_app("clock")
-                    {
-                        s = updated;
+                    if s.active_app == "photos" {
+                        c.settings.sync_observed_active_app("clock");
+                        s = c.settings.get();
                     }
                     Ok(json!({
                         "stopped": true,

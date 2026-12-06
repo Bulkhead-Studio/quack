@@ -116,7 +116,7 @@ component ForecastSlots inherits Flickable {
         clicked => { root.selected(i); }
         role: root.daily ? (i == 0 ? "sky" : "lime") : !root.strip && i == 0 ? "butter" : "cream";
         background: root.strip ? transparent : self.surface-bg;
-        accessible-name: root.daily ? root.days[i].day : root.hours[i].time;
+        accessible-name: root.daily ? "Daily forecast, " + root.days[i].day : "Hourly forecast, " + root.hours[i].time;
         if root.strip: VerticalLayout {
             alignment: center; spacing: 4px;
             Text { text: root.hours[i].time; font-size: 19px; font-weight: 700; color: slot.surface-ink; horizontal-alignment: center; }
@@ -267,9 +267,15 @@ export component QuackWeatherApp inherits Rectangle {
     private property <int> metric-count: (root.has-metric(0) ? 1 : 0) + (root.has-metric(1) ? 1 : 0) + (root.has-metric(2) ? 1 : 0) + (root.has-metric(3) ? 1 : 0);
 
     background: Theme.screen-bg; clip: true;
+    if root.detail: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        accessible-role: text;
+        accessible-label: "Daily forecast details";
+    }
     AppHeader {
         title: root.tr3("Weather","מזג אוויר","Погода"); rtl: root.rtl;
         clock: root.detail ? "" : root.clock;
+        back-label: root.detail ? "Back to Weather" : @tr("Back");
         back => { if root.detail { root.detail-kind = ""; } else { root.back(); } }
     }
     if root.detail: Flickable {
@@ -281,7 +287,7 @@ export component QuackWeatherApp inherits Rectangle {
             for d[i] in root.daily: QuackBentoCard {
                 width: max(80px, day-label.preferred-width + 24px); radius: Grid.key-radius;
                 role: root.date-index == i ? "butter" : "raised"; interactive: true; still: root.motion-off;
-                accessible-name: d.day; clicked => { root.open-detail("daily",i); }
+                accessible-name: "View " + d.day; clicked => { root.open-detail("daily",i); }
                 day-label := Text { text: d.day; color: parent.surface-ink; font-size: 19px; font-weight: 700;
                     horizontal-alignment: center; vertical-alignment: center; }
             }
@@ -292,13 +298,13 @@ export component QuackWeatherApp inherits Rectangle {
         hero := QuackBentoCard {
             role: "sky"; radius: 28px; still: root.motion-off; vertical-stretch: 2;
             min-height: root.detail ? 210px : 180px;
-            interactive: !root.detail; accessible-name: root.location;
+            interactive: !root.detail; accessible-name: "Forecast location, " + root.location;
             clicked => { root.open-detail("location",0); }
             VerticalLayout {
                 x: 34px; y: root.detail && root.portrait ? 26px : 12px; height: root.detail && root.portrait ? 226px : parent.height - (root.detail ? 70px : 24px);
                 width: parent.width * (root.detail ? (root.portrait ? 0.80 : 0.50) : 0.36); alignment: center; spacing: 4px;
-                Text { text: root.detail ? root.day.date : root.condition-label; font-size: root.detail ? 34px : 38px; font-weight: 700; color: Theme.sky-ink; wrap: word-wrap; }
-                if root.detail: Text {text: root.day.condition; font-size: 22px; color: Theme.sky-ink; }
+                Text { height: root.detail ? 50px : self.preferred-height; text: root.detail ? root.day.day : root.condition-label; font-size: root.detail ? 34px : 38px; font-weight: 700; color: Theme.sky-ink; vertical-alignment: center; wrap: word-wrap; }
+                if root.detail: Text { text: root.day.date + " · " + root.day.condition; font-size: 21px; color: Theme.sky-ink; overflow: elide; }
                 HorizontalLayout {
                     height: root.detail && root.portrait ? 122px : 112px; alignment: start; spacing: 10px;
                     Text { text: root.detail ? root.day.high : root.temperature; font-family: "DM Sans Tnum";

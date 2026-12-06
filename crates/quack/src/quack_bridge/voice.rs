@@ -1818,7 +1818,7 @@ impl QuackApplianceController {
                             } else {
                                 Duration::from_secs(6)
                             };
-                            if !preserve_resume_on_end && !is_inactive_canvas_misfire {
+                            if !preserve_resume_on_end && !is_inactive_canvas_misfire && !pill_text.is_empty() {
                                 pill_bridge.set_committed(pill_text, pill_ok, undo_action, pill_ttl);
                             }
                             if silent_ack {
@@ -4257,6 +4257,9 @@ fn build_committed_tool_pill(
     runtime: &QuackRuntime,
 ) -> (String, bool, Option<VoiceToolUndoAction>) {
     let tool = res.tool.as_str();
+    if matches!(tool, "conversation.end" | "conversation_end") {
+        return (String::new(), false, None);
+    }
     let needs_confirmation =
         crate::duplex::receipt_needs_confirmation(&res.output);
 
@@ -4407,7 +4410,17 @@ fn build_committed_tool_pill(
             } else {
                 "Settings · Updated".to_string()
             };
-            let undo = (runtime.ctx.settings.undo_depth() > 0)
+            // Scalar level adjustments (brightness/volume/mute) already have immediate sliders and
+            // HUD feedback, so omit noisy Undo buttons on the docked voice pill.
+            let has_undoable_field = canonical_args.as_object().is_some_and(|obj| {
+                obj.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "brightness" | "auto_brightness" | "volume" | "muted" | "alarm_volume"
+                    )
+                })
+            });
+            let undo = (has_undoable_field && runtime.ctx.settings.undo_depth() > 0)
                 .then_some(VoiceToolUndoAction::SettingsUndo);
             (clamp_pill_text(&label, 42), true, undo)
         }
@@ -4424,9 +4437,7 @@ fn build_committed_tool_pill(
                 let pct = res.output.get("percent").and_then(Value::as_u64).unwrap_or(0);
                 format!("Volume · {pct}%")
             };
-            let undo = (runtime.ctx.settings.undo_depth() > 0)
-                .then_some(VoiceToolUndoAction::SettingsUndo);
-            (label, true, undo)
+            (label, true, None)
         }
         "focus.set" => {
             let mode = canonical_args
@@ -5439,7 +5450,7 @@ mod capture_tests {
         );
         handle2.cancel(&controller);
 
-        // 3. settings.patch -> committed pill + SettingsUndo restores brightness.
+        // 3. settings.patch (brightness) -> committed pill without noisy Undo button.
         let before_brightness = controller.runtime().ctx.settings.get().brightness;
         let (core_tx3, _core_rx3) = std::sync::mpsc::channel();
         let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
@@ -5452,24 +5463,65 @@ mod capture_tests {
         });
         controller.inject_qa_voice(session3);
         let handle3 = controller
-            .start_live_voice_turn(player, core_tx3, ui_tx3, None)
+            .start_live_voice_turn(player.clone(), core_tx3, ui_tx3, None)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             let snap = controller.voice_tool_pill_snapshot();
-            if snap.1 && snap.2 && snap.0.contains("42%") {
+            if snap.1 && snap.0.contains("42%") {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(controller.runtime().ctx.settings.get().brightness, 42);
+        assert_eq!(
+            controller.voice_tool_pill_snapshot(),
+            ("Brightness · 42%".to_string(), true, false)
+        );
+        handle3.cancel(&controller);
+        let _ = controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                brightness: Some(before_brightness),
+                ..Default::default()
+            });
+
+        // 4. focus.set -> committed pill + SettingsUndo restores focus mode.
+        let before_focus = controller.runtime().ctx.settings.get().focus_mode;
+        let (core_tx4, _core_rx4) = std::sync::mpsc::channel();
+        let (ui_tx4, _ui_rx4) = std::sync::mpsc::channel();
+        let session4 = Arc::new(ScriptedResultVoiceSession::new());
+        session4.push_ok(VoiceEvent::SessionReady);
+        session4.push_ok(VoiceEvent::ToolCall {
+            call_id: "pill-focus-1".into(),
+            name: "device_control".into(),
+            arguments: json!({ "action": "focus", "mode": "do_not_disturb" }),
+        });
+        controller.inject_qa_voice(session4);
+        let handle4 = controller
+            .start_live_voice_turn(player, core_tx4, ui_tx4, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = controller.voice_tool_pill_snapshot();
+            if snap.1 && snap.2 && snap.0.contains("Do Not Disturb") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            controller.runtime().ctx.settings.get().focus_mode,
+            quack_agent::state::FocusMode::DoNotDisturb
+        );
         controller.trigger_voice_tool_undo();
         controller.flush_touch_queue();
         assert_eq!(
-            controller.runtime().ctx.settings.get().brightness,
-            before_brightness
+            controller.runtime().ctx.settings.get().focus_mode,
+            before_focus
         );
-        handle3.cancel(&controller);
+        handle4.cancel(&controller);
     }
 
     #[cfg(feature = "qa")]

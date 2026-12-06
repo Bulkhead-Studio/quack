@@ -85,7 +85,7 @@ fn render_projected_screen_matrix() {
         "03-control-tray-open",
         &[("control_open", json!(true)), ("control_y", json!(0.0))],
     );
-    app.gesture(&[[100.0, 250.0]]);
+    app.gesture(&[[640.0, 750.0]]);
     app.app("settings");
     capture(
         &mut app,

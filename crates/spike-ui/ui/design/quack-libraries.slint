@@ -16,6 +16,7 @@ export component AppHeader inherits Rectangle {
     in property <string> title;
     in property <string> clock;
     in property <bool> rtl;
+    in property <string> back-label: @tr("Back");
     callback back();
     x: 0px; y: 0px; width: 100%; height: 64px;
     Rectangle {
@@ -38,7 +39,7 @@ export component AppHeader inherits Rectangle {
             color: Theme.ink-white; vertical-alignment: center;
         }
         TouchArea {
-            accessible-role: button; accessible-label: @tr("Back");
+            accessible-role: button; accessible-label: root.back-label;
             accessible-action-default => { root.back(); }
             clicked => { Feedback.back(); root.back(); }
         }

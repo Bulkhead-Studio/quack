@@ -1642,6 +1642,13 @@ impl QuackUiDriver {
             });
             return;
         }
+        if action == "standby" {
+            let standby = args["standby"].as_bool().unwrap_or(true);
+            screen.set_clock_standby(standby);
+            let snap = self.qa_snapshot(screen);
+            let _ = reply.send(Ok(json!({ "ok": true, "standby": standby, "snapshot": snap })));
+            return;
+        }
 
         let points = match self.resolve_qa_target(screen, &args) {
             Ok(p) => p,
@@ -1822,7 +1829,7 @@ impl QuackUiDriver {
                     session.push(VoiceEvent::ToolCall {
                         call_id: "qa-voice-end".into(),
                         name: "conversation_end".into(),
-                        arguments: json!({}),
+                        arguments: json!({ "reason": "done" }),
                     });
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }

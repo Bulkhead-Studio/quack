@@ -438,7 +438,7 @@ export component QuackSettingsPage inherits Rectangle {
                 x: 18px;
                 y: parent.height / 2 - 8px;
                 width: parent.width - 36px;
-                tone: "orange";
+                tone: root.focus-mode == "off" ? "cream" : "orange";
                 key-height: 48px;
                 font-size: 17px;
                 still: root.is-still;
@@ -496,9 +496,9 @@ export component QuackSettingsPage inherits Rectangle {
                     spacing: 2px;
 
                     for pal in [
-                        { id: "citrus", label: root.lbl-citrus, s0: #ffda87, s1: #63d7ef, s2: #ff8100 },
-                        { id: "alabaster", label: root.lbl-alabaster, s0: #ffd859, s1: #7fd4f5, s2: #c93e18 },
-                        { id: "lagoon", label: root.lbl-lagoon, s0: #8de4c4, s1: #89d6ff, s2: #ff7a5c },
+                        { id: "citrus", label: root.lbl-citrus, s0: #fff9dc, s1: #63d7ef, s2: #ff8100 },
+                        { id: "alabaster", label: root.lbl-alabaster, s0: #f5efe6, s1: #6b91c4, s2: #d95d39 },
+                        { id: "lagoon", label: root.lbl-lagoon, s0: #8de4c4, s1: #72c8f8, s2: #ff7a5c },
                     ]: pal-seg := Rectangle {
                         property <bool> is-picked: root.palette == pal.id
                             || (pal.id == "citrus" && root.palette != "alabaster" && root.palette != "lagoon");
@@ -593,9 +593,11 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 4. Screen Saver / Photos (Lime Bento card; displays "Paused in Sleep" during Sleep focus)
+        // 4. Screen Saver / Photos (Unified obsidian panel card with lime icon badge)
         screensaver-card-touch := QuackBentoCard {
-            role: "lime";
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             interactive: true;
             still: root.is-still;
@@ -608,17 +610,26 @@ export component QuackSettingsPage inherits Rectangle {
                 root.open-screensaver-setup();
             }
 
+            Rectangle {
+                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
+                y: (parent.height - self.height) / 2;
+                width: 44px; height: 44px; border-radius: 12px; background: Theme.lime-cream;
+                Icon { x: 10px; y: 10px; width: 24px; height: 24px; source: QuackIcons.photos-frame; color: Theme.lime-ink; }
+            }
+
             VerticalLayout {
-                padding: 20px;
-                spacing: 8px;
+                x: root.is-rtl ? 44px : 78px;
+                width: parent.width - 122px;
+                height: parent.height;
+                spacing: 4px;
                 alignment: center;
 
                 Text {
                     text: root.lbl-saver;
-                    font-size: 24px;
+                    font-size: 22px;
                     font-weight: 700;
                     letter-spacing: -0.3px;
-                    color: Theme.lime-ink;
+                    color: Theme.ink-white;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
@@ -629,18 +640,30 @@ export component QuackSettingsPage inherits Rectangle {
                         : root.screensaver-summary == "On" ? root.lbl-on
                         : root.screensaver-summary == "Off" ? root.lbl-off
                         : root.screensaver-summary != "" ? root.screensaver-summary : root.screensaver-enabled ? root.lbl-on : root.lbl-off;
-                    font-size: 19px;
+                    font-size: 18px;
                     font-weight: 500;
-                    color: Theme.lime-ink.with-alpha(0.78);
+                    color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
             }
+
+            if !root.is-rtl: Icon {
+                x: parent.width - 36px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
+            }
+            if root.is-rtl: Path {
+                x: 16px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
+                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            }
         }
 
-        // 5. Wake Words (Sky Bento card — portrait 2x2 top-left)
+        // 5. Wake Words (Unified obsidian panel card with sky icon badge)
         wake-card := QuackBentoCard {
-            role: "sky";
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             interactive: true;
             still: root.is-still;
@@ -653,17 +676,26 @@ export component QuackSettingsPage inherits Rectangle {
                 root.open-wake-words();
             }
 
+            Rectangle {
+                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
+                y: (parent.height - self.height) / 2;
+                width: 44px; height: 44px; border-radius: 12px; background: Theme.sky;
+                Icon { x: 10px; y: 10px; width: 24px; height: 24px; source: Icons.microphone-32; color: Theme.sky-ink; }
+            }
+
             VerticalLayout {
-                padding: 20px;
-                spacing: 8px;
+                x: root.is-rtl ? 44px : 78px;
+                width: parent.width - 122px;
+                height: parent.height;
+                spacing: 4px;
                 alignment: center;
 
                 Text {
                     text: root.lbl-wake;
-                    font-size: 24px;
+                    font-size: 22px;
                     font-weight: 700;
                     letter-spacing: -0.3px;
-                    color: Theme.sky-ink;
+                    color: Theme.ink-white;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
@@ -674,18 +706,30 @@ export component QuackSettingsPage inherits Rectangle {
                             + (root.wake-word-subtitle == "" ? "" : " · " + (root.wake-word-subtitle == "Tap to record" ? root.lbl-record : root.wake-word-subtitle))
                         : root.ui-lang == "he" ? "הגדרת קול דרך הטלפון"
                         : root.ui-lang == "ru" ? "Настройте голос с телефона" : "Set up Voice in Phone Companion";
-                    font-size: 19px;
+                    font-size: 18px;
                     font-weight: 500;
-                    color: Theme.sky-ink.with-alpha(0.8);
+                    color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
             }
+
+            if !root.is-rtl: Icon {
+                x: parent.width - 36px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
+            }
+            if root.is-rtl: Path {
+                x: 16px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
+                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            }
         }
 
-        // 6. Conversations (Cream Bento card — portrait 2x2 top-right)
+        // 6. Conversations (Unified obsidian panel card with cream icon badge)
         conversations-card := QuackBentoCard {
-            role: "cream";
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             interactive: true;
             still: root.is-still;
@@ -698,35 +742,56 @@ export component QuackSettingsPage inherits Rectangle {
                 root.open-conversations();
             }
 
+            Rectangle {
+                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
+                y: (parent.height - self.height) / 2;
+                width: 44px; height: 44px; border-radius: 12px; background: Theme.cream;
+                Icon { x: 10px; y: 10px; width: 24px; height: 24px; source: Icons.forum-32; color: Theme.cream-ink; }
+            }
+
             VerticalLayout {
-                padding: 20px;
-                spacing: 8px;
+                x: root.is-rtl ? 44px : 78px;
+                width: parent.width - 122px;
+                height: parent.height;
+                spacing: 4px;
                 alignment: center;
 
                 Text {
                     text: root.lbl-conversations;
-                    font-size: 24px;
+                    font-size: 22px;
                     font-weight: 700;
                     letter-spacing: -0.3px;
-                    color: Theme.cream-ink;
+                    color: Theme.ink-white;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
 
                 Text {
                     text: root.lbl-conv-sub;
-                    font-size: 19px;
+                    font-size: 18px;
                     font-weight: 500;
-                    color: Theme.cream-ink.with-alpha(0.78);
+                    color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
             }
+
+            if !root.is-rtl: Icon {
+                x: parent.width - 36px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
+            }
+            if root.is-rtl: Path {
+                x: 16px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
+                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            }
         }
 
-        // 7. Presence (Ice Bento card — portrait 2x2 bottom-left)
+        // 7. Presence (Unified obsidian panel card with ice icon badge)
         presence-card := QuackBentoCard {
-            role: "ice";
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             interactive: true;
             still: root.is-still;
@@ -741,35 +806,56 @@ export component QuackSettingsPage inherits Rectangle {
                 root.open-presence-setup();
             }
 
+            Rectangle {
+                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
+                y: (parent.height - self.height) / 2;
+                width: 44px; height: 44px; border-radius: 12px; background: Theme.ice-blue;
+                Icon { x: 10px; y: 10px; width: 24px; height: 24px; source: QuackIcons.person; color: Theme.ice-ink; }
+            }
+
             VerticalLayout {
-                padding: 20px;
-                spacing: 8px;
+                x: root.is-rtl ? 44px : 78px;
+                width: parent.width - 122px;
+                height: parent.height;
+                spacing: 4px;
                 alignment: center;
 
                 Text {
                     text: root.lbl-presence;
-                    font-size: 24px;
+                    font-size: 22px;
                     font-weight: 700;
                     letter-spacing: -0.3px;
-                    color: Theme.ice-ink;
+                    color: Theme.ink-white;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
 
                 Text {
                     text: root.lbl-presence-sub;
-                    font-size: 19px;
+                    font-size: 18px;
                     font-weight: 500;
-                    color: Theme.ice-ink.with-alpha(0.78);
+                    color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
             }
+
+            if !root.is-rtl: Icon {
+                x: parent.width - 36px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
+            }
+            if root.is-rtl: Path {
+                x: 16px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
+                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            }
         }
 
-        // 8. Companion QR (Butter Bento card — portrait 2x2 bottom-right)
+        // 8. Companion QR (Unified obsidian panel card with butter icon badge)
         companion-card := QuackBentoCard {
-            role: "butter";
+            role: "panel";
+            bordered: true;
+            outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             interactive: true;
             still: root.is-still;
@@ -784,9 +870,18 @@ export component QuackSettingsPage inherits Rectangle {
                 root.open-companion();
             }
 
+            Rectangle {
+                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
+                y: (parent.height - self.height) / 2;
+                width: 44px; height: 44px; border-radius: 12px; background: Theme.butter;
+                Icon { x: 10px; y: 10px; width: 24px; height: 24px; source: Icons.qrcode-28; color: Theme.butter-ink; }
+            }
+
             VerticalLayout {
-                padding: 20px;
-                spacing: 8px;
+                x: root.is-rtl ? 44px : 78px;
+                width: parent.width - 122px;
+                height: parent.height;
+                spacing: 4px;
                 alignment: center;
 
                 HorizontalLayout {
@@ -795,10 +890,10 @@ export component QuackSettingsPage inherits Rectangle {
 
                     Text {
                         text: root.lbl-companion;
-                        font-size: 24px;
+                        font-size: 22px;
                         font-weight: 700;
                         letter-spacing: -0.3px;
-                        color: Theme.butter-ink;
+                        color: Theme.ink-white;
                         overflow: elide;
                     }
 
@@ -819,12 +914,22 @@ export component QuackSettingsPage inherits Rectangle {
                         : root.companion-paired-count > 0
                             ? (root.companion-paired-count == 1 ? "1 phone paired" : root.companion-paired-count + " phones paired")
                             : root.lbl-pair-phone;
-                    font-size: 19px;
+                    font-size: 18px;
                     font-weight: 500;
-                    color: Theme.butter-ink.with-alpha(0.8);
+                    color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left;
                     overflow: elide;
                 }
+            }
+
+            if !root.is-rtl: Icon {
+                x: parent.width - 36px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
+            }
+            if root.is-rtl: Path {
+                x: 16px; y: (parent.height - 20px) / 2;
+                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
+                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
             }
         }
 

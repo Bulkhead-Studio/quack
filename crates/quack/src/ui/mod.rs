@@ -798,6 +798,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_job_dismiss_clicked(&self, f: impl Fn(String) + 'static);
     fn reveal_clock_controls(&self);
     fn reveal_clock_controls_from_presence(&self);
+    fn set_clock_standby(&self, _standby: bool) {}
     fn set_clock_face(&self, face: &str);
     fn get_clock_face(&self) -> String;
     fn set_accent_preset(&self, preset: &str);
@@ -1428,6 +1429,7 @@ macro_rules! impl_screen {
                     obj.insert("screensaver_subtitle".into(), serde_json::json!(active_slot_obj.album_label.as_str()));
                     obj.insert("presence_zone".into(), serde_json::json!(self.get_quack_presence_zone().as_str()));
                     obj.insert("presence_near".into(), serde_json::json!(self.get_quack_presence_near()));
+                    obj.insert("standby".into(), serde_json::json!(self.get_standby()));
                     obj.insert("presence_setup_open".into(), serde_json::json!(self.get_quack_presence_setup_open()));
                     obj.insert("presence_auto_wake".into(), serde_json::json!(self.get_quack_presence_auto_wake()));
                     obj.insert("presence_dark_sleep".into(), serde_json::json!(self.get_quack_presence_dark_sleep()));
@@ -2669,6 +2671,12 @@ macro_rules! impl_screen {
             }
             fn reveal_clock_controls_from_presence(&self) {
                 $m::CompanionWindow::invoke_reveal_clock_controls_from_presence(self);
+            }
+            fn set_clock_standby(&self, standby: bool) {
+                $m::CompanionWindow::set_standby(self, standby);
+                if standby {
+                    $m::CompanionWindow::set_clock_controls_hide_cooldown(self, 0);
+                }
             }
             fn set_clock_face(&self, face: &str) {
                 $m::CompanionWindow::set_clock_face(self, face.into());

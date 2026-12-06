@@ -493,8 +493,8 @@ component MintDeviceTile inherits QuackBentoCard {
     Text {
         accessible-role: text;
         accessible-label: root.tile.name;
-        x: 24px; y: 16px; width: parent.width - 100px; height: 45px;
-        text: root.tile.name; font-size: 25px; font-weight: 700; color: root.surface-ink; overflow: elide;
+        x: 24px; y: 16px; width: parent.width - 100px; height: 58px;
+        text: root.tile.name; font-size: 22px; font-weight: 700; color: root.surface-ink; wrap: word-wrap; overflow: elide;
     }
 
     // Inline dimmer track: thickens 4px -> 8px while dragging; restricted to bottom 44px so › stays tappable.
@@ -1718,7 +1718,7 @@ component MintDeviceSheet inherits Rectangle {
     // never causes self-moving TouchArea coordinate oscillation during swipe-down-to-close).
     if root.portrait: TouchArea {
         x: card.x;
-        y: parent.height - card.height - 24px;
+        y: root.is-climate ? (parent.height - card.height) / 2 : parent.height - card.height - 24px;
         width: card.width - 84px;
         height: 84px;
         pointer-event(ev) => {

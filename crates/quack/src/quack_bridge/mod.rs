@@ -815,12 +815,8 @@ impl QuackApplianceController {
                         fahrenheit: saved_settings.weather_fahrenheit.unwrap_or(false),
                     }));
             }
-            if !controller.runtime.ctx.weather.has_configured_sources() {
-                let (ha_url, ha_token) = if production {
-                    discover_ha_weather_credentials(cfg)
-                } else {
-                    (None, None)
-                };
+            if production && !controller.runtime.ctx.weather.has_configured_sources() {
+                let (ha_url, ha_token) = discover_ha_weather_credentials(cfg);
                 controller
                     .runtime
                     .ctx

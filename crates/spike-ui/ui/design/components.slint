@@ -178,6 +178,8 @@ export component PillButton inherits Rectangle {
     }
     touch := TouchArea {
         enabled: root.enabled-touch;
+        accessible-role: button;
+        accessible-label: root.label;
         clicked => {
             Feedback.tap();
             root.clicked();

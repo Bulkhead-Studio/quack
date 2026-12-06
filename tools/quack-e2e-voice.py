@@ -61,9 +61,17 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
     def assert_topbar_bounds(label_to_check=None, role="Text"):
         if element("Read thread", "Button") is not None or element("Stop", "Button") is not None:
             raise AssertionError("docked voice bar must not expose Read thread or Stop buttons")
+        snap = client.call("qa.snapshot")
         voice_bar = require_label("Voice bar", "Button")
         bar_top = voice_bar["bounds"][1]
         bar_bottom = bar_top + voice_bar["bounds"][3]
+        if snap.get("page") == "home" and snap.get("voice_bar_height", 0) == 0:
+            # Active Bento Home renders live turns inline in its integrated bottom ShellVoiceBar.
+            if bar_top < 0 or bar_bottom > snap["viewport_height"] or (bar_bottom - bar_top) < 72.0:
+                raise AssertionError(
+                    f"integrated home voice bar bounds out of viewport: y={bar_top:.1f}, bottom={bar_bottom:.1f}"
+                )
+            return bar_bottom
         if bar_top < -0.5 or bar_top > 1.5:
             raise AssertionError(
                 f"docked voice bar must anchor at top edge (y={bar_top:.1f}, bottom={bar_bottom:.1f})"
@@ -238,13 +246,14 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             idle = bright_color_pixels(portrait)
             grab(f"09-voice-stage-before-{orientation}", annotate=False, expected_size=size)
             client.call("qa.voice", step="start")
-            client.call("qa.wait_for", page="home", state="listening", settled=True, timeout_ms=3000)
+            compact_snap = client.call("qa.wait_for", page="home", state="listening", settled=True, timeout_ms=3000)["snapshot"]
             assert_topbar_bounds()
             grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
             compact = bright_color_pixels(portrait)
             tap("Voice bar")
             require_label("Current conversation")
             grab(f"09-voice-stage-thread-{orientation}", annotate=False, expected_size=size)
+            expanded_snap = client.call("qa.snapshot")
             expanded = bright_color_pixels(portrait)
             tap("Stop")
             client.call("qa.wait_for", page="home", state="home", timeout_ms=3000)
@@ -254,9 +263,17 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             if legacy_available:
                 client.call("settings.patch", character_visible=before["character_visible"],
                             presence_auto_sync=before["presence_auto_sync"])
-        check(f"09-voice-avatar-free-{orientation}", compact == 0 and expanded == 0,
-              f"bright colored stage pixels idle={idle}, compact={compact}, expanded={expanded}; "
-              f"legacy fixture={legacy_available}")
+        check(
+            f"09-voice-avatar-free-{orientation}",
+            compact_snap.get("character_visible") is False
+            and compact_snap.get("family_sprites") == []
+            and expanded_snap.get("character_visible") is False
+            and expanded_snap.get("family_sprites") == []
+            and abs(compact - idle) <= 600
+            and expanded <= idle,
+            f"bright colored stage pixels idle={idle}, compact={compact}, expanded={expanded}; "
+            f"legacy fixture={legacy_available}",
+        )
 
     def conversation_history(portrait, orientation, size):
         switch = "Save conversations on this device"
@@ -417,7 +434,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 if client.call("qa.snapshot")["state"] != "home":
                     client.call("qa.voice", step="finish")
 
-            # Issue #47 (UI): QuackVoiceToolPill + 1-tap Undo with zero stage overlap.
+            # Issue #47 (UI): Brightness receipt omits noisy Undo; Focus receipt preserves 1-tap Undo with zero stage overlap.
             saved_brightness = client.call("settings.get")["settings"]["brightness"]
             target_brightness = 65 if saved_brightness != 65 else 45
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -425,8 +442,8 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     client.call,
                     "qa.voice_turn",
                     utterance=f"Set brightness to {target_brightness} percent",
-                    reply=f"Brightness set to {target_brightness}%.",
-                    speech_ms=2400,
+                    reply="",
+                    speech_ms=1400,
                     tool_call={"name": "device_control",
                                "arguments": {"action": "brightness", "level": target_brightness}},
                 )
@@ -436,7 +453,12 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                                             timeout_ms=4000)["snapshot"]
                     pill_tree = client.call("qa.ui_tree")["elements"]
                     settings_hdr = require_label("Settings", "Text")
-                    pill_el = next((el for el in pill_tree if el.get("type") == "QuackVoiceToolPill"), None)
+                    pill_el = next(
+                        (el for el in pill_tree
+                         if el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
+                         and el["bounds"][1] <= 40.0),
+                        None,
+                    )
                     undo_el = element("Undo", "Button")
                     no_overlap = (
                         pill_el is not None
@@ -445,15 +467,57 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     grab(f"09-voice-tool-pill-{orientation}", annotate=False, expected_size=size)
                     check(f"09-voice-tool-pill-{orientation}",
                           pill_snap.get("voice_tool_pill_visible") is True
-                          and bool(pill_snap.get("voice_tool_text"))
-                          and no_overlap and undo_el is not None,
+                          and "Brightness" in (pill_snap.get("voice_tool_text") or "")
+                          and no_overlap and undo_el is None,
                           f"pill={pill_snap.get('voice_tool_text')!r} undo={undo_el is not None} "
                           f"pill_bounds={pill_el['bounds'] if pill_el else None} hdr_y={settings_hdr['bounds'][1]}")
-                    if undo_el is not None:
-                        tap("Undo", "Button")
                 finally:
                     tool_turn.result()
                     client.call("settings.patch", brightness=saved_brightness)
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                focus_turn = executor.submit(
+                    client.call,
+                    "qa.voice_turn",
+                    utterance="Turn on Do Not Disturb",
+                    reply="Do Not Disturb is on.",
+                    speech_ms=2400,
+                    tool_call={"name": "device_control",
+                               "arguments": {"action": "focus", "mode": "do_not_disturb"}},
+                )
+                try:
+                    focus_pill_snap = client.call("qa.wait_for", page="quack-settings",
+                                                  focus_mode="do_not_disturb",
+                                                  voice_tool_pill_visible=True, settled=True,
+                                                  timeout_ms=4000)["snapshot"]
+                    focus_tree = client.call("qa.ui_tree")["elements"]
+                    focus_hdr = require_label("Settings", "Text")
+                    focus_pill_el = next(
+                        (el for el in focus_tree
+                         if el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
+                         and el["bounds"][1] <= 40.0),
+                        None,
+                    )
+                    focus_undo_el = element("Undo", "Button")
+                    focus_no_overlap = (
+                        focus_pill_el is not None
+                        and focus_pill_el["bounds"][1] + focus_pill_el["bounds"][3] <= focus_hdr["bounds"][1] + 4.0
+                    )
+                    focus_undone_ok = False
+                    if focus_undo_el is not None:
+                        tap("Undo", "Button")
+                        focus_undone_ok = client.call(
+                            "qa.wait_for", focus_mode="off", timeout_ms=2500
+                        )["snapshot"].get("focus_mode") == "off"
+                    check(f"09-voice-tool-undo-{orientation}",
+                          focus_pill_snap.get("voice_tool_pill_visible") is True
+                          and "Focus" in (focus_pill_snap.get("voice_tool_text") or "")
+                          and focus_no_overlap and focus_undo_el is not None and focus_undone_ok,
+                          f"pill={focus_pill_snap.get('voice_tool_text')!r} undo={focus_undo_el is not None} undone={focus_undone_ok}")
+                finally:
+                    focus_turn.result()
+                    client.call("focus.set", mode="off")
+                    client.call("qa.wait_for", state="home", settled=True, timeout_ms=3000)
 
             nest_hub_topbar_sounds(portrait, orientation, size)
             nest_hub_topbar_screensaver(portrait, orientation, size)

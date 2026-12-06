@@ -546,6 +546,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
                         font-weight: 700;
                         color: #ffffff;
                         vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: self.text;
                     }
 
                     // Fixed-width tabular countdown (zero horizontal oscillation).
@@ -567,6 +569,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
                         font-weight: 800;
                         color: root.whisper-accent;
                         vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: self.text;
                     }
                 }
             }

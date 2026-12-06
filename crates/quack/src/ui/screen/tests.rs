@@ -986,13 +986,16 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
         assert!(find_el(&tree_speaking, "Read thread", "Button").is_none());
         assert!(find_el(&tree_speaking, "Stop", "Button").is_none());
 
-        // Expanded second sub-row (tool pill) pushes Settings further to >= 118px.
+        // Expanded two-line top bar (tool pill + calm spoken reply) grows to 94px and pushes Settings below the bar.
         w.set_voice_tool_text("Kitchen light · On".into());
         let (tree_tool, _) = w.qa_ui_tree();
+        let voice_bar_2 = find_el(&tree_tool, "Voice bar", "Button").expect("Expanded Voice bar visible");
+        let bar_bottom_2 = voice_bar_2["bounds"][1].as_f64().unwrap() + voice_bar_2["bounds"][3].as_f64().unwrap();
         let settings_pushed = find_el(&tree_tool, "Settings", "Text").expect("Settings header visible");
+        let pushed_y = settings_pushed["bounds"][1].as_f64().unwrap();
         assert!(
-            settings_pushed["bounds"][1].as_f64().unwrap() >= 118.0,
-            "expanded 118px bar must push Settings header below 118px"
+            bar_bottom_2 >= 93.5 && pushed_y >= bar_bottom_2,
+            "expanded {bar_bottom_2}px bar must push Settings header (y={pushed_y}) cleanly below the bar"
         );
 
         // Swipe up on Voice bar dismisses the docked bar cleanly.

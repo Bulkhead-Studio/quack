@@ -76,6 +76,10 @@ class TouchJourney:
         self.trace.append({"orientation": orientation})
 
     def open_sheet(self, room, name, entity):
+        elements = self.elements()
+        if not any(e.get("role") == "Button" and e.get("label") == room for e in elements):
+            if any(e.get("role") == "Button" and e.get("label") == "Rooms" for e in elements):
+                self.tap("Rooms", label="Rooms")
         self.tap(room, label=room)
         self.wait(home_room=room)
         self.tap(f"{name} tile body", label=name, offset=(0.75, 0.55))
@@ -176,7 +180,7 @@ class TouchJourney:
         self.trace.append({"swipe": "open Control Tray", "points": points})
         self.call("qa.act", action="swipe", dispatch="slint", points=points, duration_ms=260, settle_ms=260)
         self.wait(control_open=True, silent_lease_active=True)
-        close = (x, snap["viewport_height"] - 100) if snap["portrait"] else (12, 400)
+        close = (x, snap["viewport_height"] - 50)
         self.tap("dismiss Control Tray", point=close)
         self.wait(control_open=False)
 
