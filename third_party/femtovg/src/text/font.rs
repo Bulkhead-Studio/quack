@@ -364,6 +364,7 @@ pub struct Font {
     face_index: u32,
     units_per_em: u16,
     metrics: FontMetrics,
+    ascii_digit_glyph_ids: [u16; 10],
     glyphs: RefCell<FnvHashMap<GlyphCacheKey, Glyph>>,
     #[cfg(all(feature = "swash", not(feature = "textlayout")))]
     swash_scale_context: Rc<RefCell<swash::scale::ScaleContext>>,
@@ -457,11 +458,18 @@ impl Font {
             weight: ttf_font.weight().to_number(),
         };
 
+        let ascii_digit_glyph_ids = std::array::from_fn(|i| {
+            ttf_font
+                .glyph_index(char::from(b'0' + i as u8))
+                .map_or(0, |id| id.0)
+        });
+
         Ok(Self {
             data: Box::new(data),
             face_index,
             units_per_em,
             metrics,
+            ascii_digit_glyph_ids,
             glyphs: RefCell::default(),
         })
     }
@@ -566,11 +574,15 @@ impl Font {
             width,
         };
 
+        let charmap = font_ref.charmap();
+        let ascii_digit_glyph_ids = std::array::from_fn(|i| charmap.map(char::from(b'0' + i as u8)));
+
         Ok(Self {
             data: Box::new(data),
             face_index,
             units_per_em,
             metrics,
+            ascii_digit_glyph_ids,
             glyphs: RefCell::default(),
             swash_scale_context: text_context.swash_scale_context(),
         })
@@ -593,6 +605,10 @@ impl Font {
     #[allow(dead_code)]
     pub fn face_index(&self) -> u32 {
         self.face_index
+    }
+
+    pub(crate) fn ascii_digit_glyph_ids(&self) -> &[u16; 10] {
+        &self.ascii_digit_glyph_ids
     }
 
     #[cfg(feature = "textlayout")]

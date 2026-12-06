@@ -35,8 +35,21 @@ const GLYPH_PADDING: u32 = 1;
 const GLYPH_MARGIN: u32 = 1;
 
 const TEXTURE_SIZE: usize = 512;
+const PREWARM_ASCII_DIGIT_MAX_FONT_SIZE: f32 = 48.0;
 #[cfg(feature = "textlayout")]
 const DEFAULT_LRU_CACHE_CAPACITY: usize = 1000;
+
+fn should_prewarm_ascii_digits(
+    mode: RenderMode,
+    font_size: f32,
+    glyph_id: u16,
+    digit_glyph_ids: &[u16; 10],
+) -> bool {
+    mode == RenderMode::Fill
+        && font_size <= PREWARM_ASCII_DIGIT_MAX_FONT_SIZE
+        && glyph_id != 0
+        && digit_glyph_ids.contains(&glyph_id)
+}
 
 /// A font handle.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -501,31 +514,69 @@ impl GlyphAtlas {
                 normalized_coords,
             );
 
-            let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
-            let glyph_cache_entry = rendered_glyphs.entry(id);
-            let glyph_cache_entry = match glyph_cache_entry {
-                std::collections::hash_map::Entry::Occupied(occupied_entry) => occupied_entry,
-                std::collections::hash_map::Entry::Vacant(_) => {
+            let (rendered_glyph, was_vacant) = {
+                let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
+                match rendered_glyphs.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(occupied_entry) => (*occupied_entry.get(), false),
+                    std::collections::hash_map::Entry::Vacant(vacant_entry) => {
+                        #[cfg(feature = "quack-qa-render-detail")]
+                        let _cpu = crate::quack_qa_render::Measure::new(crate::quack_qa_render::Span::GlyphMiss);
+                        #[cfg(feature = "quack-qa-render-detail")]
+                        crate::quack_qa_render::increment(crate::quack_qa_render::Counter::GlyphMisses);
+                        let result = self.render_glyph(
+                            canvas,
+                            font_size,
+                            line_width,
+                            mode,
+                            font,
+                            font_face,
+                            glyph.glyph_id,
+                            subpixel_location / 10.0,
+                            normalized_coords,
+                        )?;
+                        vacant_entry.insert(result);
+                        (result, true)
+                    }
+                }
+            };
+
+            if was_vacant
+                && should_prewarm_ascii_digits(mode, font_size, glyph.glyph_id, font.ascii_digit_glyph_ids())
+            {
+                for &digit_glyph_id in font.ascii_digit_glyph_ids() {
+                    if digit_glyph_id == 0 || digit_glyph_id == glyph.glyph_id {
+                        continue;
+                    }
+                    let sibling_id = RenderedGlyphId::new(
+                        digit_glyph_id,
+                        font_id,
+                        font_size,
+                        line_width,
+                        mode,
+                        subpixel_location as u8,
+                        normalized_coords,
+                    );
+                    if self.rendered_glyphs.borrow().contains_key(&sibling_id) {
+                        continue;
+                    }
                     #[cfg(feature = "quack-qa-render-detail")]
                     let _cpu = crate::quack_qa_render::Measure::new(crate::quack_qa_render::Span::GlyphMiss);
-                    #[cfg(feature = "quack-qa-render-detail")]
-                    crate::quack_qa_render::increment(crate::quack_qa_render::Counter::GlyphMisses);
-                    let result = self.render_glyph(
+                    let sibling = self.render_glyph(
                         canvas,
                         font_size,
                         line_width,
                         mode,
                         font,
                         font_face,
-                        glyph.glyph_id,
+                        digit_glyph_id,
                         subpixel_location / 10.0,
                         normalized_coords,
                     )?;
-                    glyph_cache_entry.insert_entry(result)
+                    self.rendered_glyphs.borrow_mut().insert(sibling_id, sibling);
                 }
-            };
+            }
 
-            let Some(rendered) = glyph_cache_entry.get() else {
+            let Some(rendered) = rendered_glyph else {
                 continue;
             };
 
@@ -1023,4 +1074,25 @@ pub fn render_direct<T: Renderer>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_digit_prewarm_predicate_respects_mode_size_and_glyph_id() {
+        let digits = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+        assert!(should_prewarm_ascii_digits(RenderMode::Fill, 20.0, 10, &digits));
+        assert!(should_prewarm_ascii_digits(
+            RenderMode::Fill,
+            PREWARM_ASCII_DIGIT_MAX_FONT_SIZE,
+            19,
+            &digits
+        ));
+        assert!(!should_prewarm_ascii_digits(RenderMode::Fill, 160.0, 10, &digits));
+        assert!(!should_prewarm_ascii_digits(RenderMode::Stroke, 20.0, 10, &digits));
+        assert!(!should_prewarm_ascii_digits(RenderMode::Fill, 20.0, 42, &digits));
+        assert!(!should_prewarm_ascii_digits(RenderMode::Fill, 20.0, 0, &digits));
+    }
 }

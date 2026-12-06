@@ -12,8 +12,8 @@ use rgb::RGBA8;
 
 use crate::{
     renderer::{GlyphTexture, ImageId, Vertex},
-    BlendFactor, Color, CompositeOperationState, ErrorKind, FillRule, ImageFilter, ImageInfo, ImageSource,
-    ImageStore, Scissor, Transform2D,
+    BlendFactor, Color, CompositeOperationState, ErrorKind, FillRule, ImageFilter, ImageFlags, ImageInfo,
+    ImageSource, ImageStore, PixelFormat, Scissor, Transform2D,
 };
 
 #[cfg(feature = "quack-qa-render-detail")]
@@ -262,6 +262,8 @@ impl OpenGl {
             }
             opengl.context.bind_buffer(glow::ARRAY_BUFFER, None);
         }
+
+        opengl.warm_busy_subimage_blitter();
 
         Ok(opengl)
     }
@@ -843,6 +845,137 @@ impl OpenGl {
         }
         floor.checked_next_power_of_two().unwrap_or(required_bytes)
     }
+
+    // Pre-compile Mesa Freedreno's internal u_blitter shader/pipeline for busy
+    // GL_RGBA8 glTexSubImage2D uploads using the pre-allocated VBO ring slot 0
+    // (preserving its 256 KiB DYNAMIC_DRAW allocation via buffer_sub_data).
+    fn warm_busy_subimage_blitter(&mut self) {
+        let verts = [
+            Vertex {
+                x: 0.0,
+                y: 0.0,
+                u: 0.0,
+                v: 0.0,
+            },
+            Vertex {
+                x: 0.0,
+                y: 64.0,
+                u: 0.0,
+                v: 1.0,
+            },
+            Vertex {
+                x: 64.0,
+                y: 0.0,
+                u: 1.0,
+                v: 0.0,
+            },
+        ];
+        let (Some(vert_arr), Some(vert_buff)) = (self.vert_arr, self.vert_buffs[0]) else {
+            return;
+        };
+        if self.vert_buff_caps[0] < mem::size_of_val(&verts) {
+            return;
+        }
+        if self.main_programs_with_glyph_texture[ShaderType::FillColor.to_u8() as usize].is_none() {
+            return;
+        }
+
+        let info = ImageInfo::new(ImageFlags::NEAREST, 64, 64, PixelFormat::Rgba8);
+        let Ok(dst_tex) = GlTexture::new(&self.context, info, self.is_opengles_2_0) else {
+            return;
+        };
+        let Ok(mut atlas_tex) = GlTexture::new(&self.context, info, self.is_opengles_2_0) else {
+            dst_tex.delete(&self.context);
+            return;
+        };
+        let Ok(fbo) = Framebuffer::new(&self.context, &dst_tex) else {
+            atlas_tex.delete(&self.context);
+            dst_tex.delete(&self.context);
+            return;
+        };
+
+        let mut params = Params::default();
+        params.shader_type = ShaderType::FillColor;
+        params.glyph_texture_type = 1;
+        params.inner_col = [1.0, 1.0, 1.0, 1.0];
+        params.scissor_ext = [-1.0, -1.0];
+        params.scissor_scale = [1.0, 1.0];
+        params.stroke_thr = -1.0;
+        let uniform_arr = UniformArray::from(&params);
+
+        let vertex_size = mem::size_of::<Vertex>();
+        fbo.bind();
+        unsafe {
+            self.context.viewport(0, 0, 64, 64);
+            self.context.disable(glow::CULL_FACE);
+            self.context.disable(glow::SCISSOR_TEST);
+            self.context.disable(glow::DEPTH_TEST);
+            self.context.disable(glow::STENCIL_TEST);
+            self.context.disable(glow::BLEND);
+        }
+
+        {
+            let program = self.main_programs_with_glyph_texture[ShaderType::FillColor.to_u8() as usize]
+                .as_ref()
+                .expect("FillColor+glyph shader checked above");
+            program.bind();
+            program.set_tex(0);
+            program.set_glyphtex(1);
+            program.set_view([64.0, 64.0]);
+            program.set_config(uniform_arr.as_slice());
+
+            unsafe {
+                self.context.bind_vertex_array(Some(vert_arr));
+                self.context.bind_buffer(glow::ARRAY_BUFFER, Some(vert_buff));
+                self.context
+                    .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, verts.align_to().1);
+                self.context.enable_vertex_attrib_array(0);
+                self.context.enable_vertex_attrib_array(1);
+                self.context
+                    .vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, vertex_size as i32, 0);
+                self.context.vertex_attrib_pointer_f32(
+                    1,
+                    2,
+                    glow::FLOAT,
+                    false,
+                    vertex_size as i32,
+                    2 * mem::size_of::<f32>() as i32,
+                );
+                self.context.active_texture(glow::TEXTURE0 + 1);
+                self.context.bind_texture(glow::TEXTURE_2D, Some(atlas_tex.id()));
+                self.context.draw_arrays(glow::TRIANGLES, 0, 3);
+                self.context.flush();
+            }
+
+            let sub = ImgVec::new(vec![RGBA8::new(255, 255, 255, 255); 16 * 16], 16, 16);
+            let _ = atlas_tex.update(&self.context, ImageSource::Rgba(sub.as_ref()), 4, 4, self.is_opengles_2_0);
+
+            unsafe {
+                self.context.active_texture(glow::TEXTURE0 + 1);
+                self.context.bind_texture(glow::TEXTURE_2D, Some(atlas_tex.id()));
+                self.context.draw_arrays(glow::TRIANGLES, 0, 3);
+                self.context.flush();
+                self.context.finish();
+
+                self.context.disable_vertex_attrib_array(0);
+                self.context.disable_vertex_attrib_array(1);
+                self.context.bind_vertex_array(None);
+                self.context.bind_buffer(glow::ARRAY_BUFFER, None);
+                self.context.active_texture(glow::TEXTURE0 + 1);
+                self.context.bind_texture(glow::TEXTURE_2D, None);
+                self.context.active_texture(glow::TEXTURE0);
+                self.context.bind_texture(glow::TEXTURE_2D, None);
+            }
+            program.unbind();
+        }
+
+        Framebuffer::unbind(&self.context);
+        drop(fbo);
+        atlas_tex.delete(&self.context);
+        dst_tex.delete(&self.context);
+        self.reset_state_cache();
+        self.check_error("warm_busy_subimage_blitter");
+    }
 }
 
 impl Renderer for OpenGl {
@@ -1225,7 +1358,7 @@ impl Drop for OpenGl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{renderer::Void, ImageFlags, PixelFormat};
+    use crate::renderer::Void;
 
     fn gl_version(major: u32, minor: u32, is_embedded: bool) -> glow::Version {
         glow::Version {

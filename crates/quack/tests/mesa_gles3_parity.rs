@@ -841,6 +841,17 @@ mod slint_gpu_parity {
         egl_terminate: unsafe extern "C" fn(*mut c_void) -> c_uint,
         gl_get_error: unsafe extern "C" fn() -> c_uint,
         gl_get_string: unsafe extern "C" fn(c_uint) -> *const u8,
+        gl_tex_sub_image_2d: unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            *const c_void,
+        ),
     }
 
     unsafe fn sym<T: Copy>(lib: *mut c_void, name: &CStr) -> T {
@@ -874,6 +885,7 @@ mod slint_gpu_parity {
                     egl_terminate: sym(egl, c"eglTerminate"),
                     gl_get_error: sym(gles, c"glGetError"),
                     gl_get_string: sym(gles, c"glGetString"),
+                    gl_tex_sub_image_2d: sym(gles, c"glTexSubImage2D"),
                 })
             }
         }
@@ -881,6 +893,22 @@ mod slint_gpu_parity {
 
     static SLINT_GL_ERR: AtomicU32 = AtomicU32::new(0);
     static mut REAL_GL_GET_ERROR: Option<unsafe extern "C" fn() -> c_uint> = None;
+    static SLINT_GL_TEX_SUB_IMAGE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static SLINT_GL_TEX_SUB_IMAGE_LOG: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static mut REAL_GL_TEX_SUB_IMAGE_2D: Option<
+        unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            *const c_void,
+        ),
+    > = None;
 
     unsafe extern "C" fn slint_checked_gl_get_error() -> c_uint {
         let err = unsafe { (REAL_GL_GET_ERROR.unwrap())() };
@@ -888,6 +916,31 @@ mod slint_gpu_parity {
             let _ = SLINT_GL_ERR.compare_exchange(0, err, Ordering::SeqCst, Ordering::SeqCst);
         }
         err
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "C" fn slint_counted_gl_tex_sub_image_2d(
+        target: c_uint,
+        level: c_int,
+        xoffset: c_int,
+        yoffset: c_int,
+        width: c_int,
+        height: c_int,
+        format: c_uint,
+        ty: c_uint,
+        pixels: *const c_void,
+    ) {
+        SLINT_GL_TEX_SUB_IMAGE_CALLS.fetch_add(1, Ordering::SeqCst);
+        if SLINT_GL_TEX_SUB_IMAGE_LOG.load(Ordering::Relaxed) {
+            eprintln!(
+                "glTexSubImage2D(x={xoffset}, y={yoffset}, w={width}, h={height}, fmt=0x{format:04x})"
+            );
+        }
+        unsafe {
+            (REAL_GL_TEX_SUB_IMAGE_2D.unwrap())(
+                target, level, xoffset, yoffset, width, height, format, ty, pixels,
+            );
+        }
     }
 
     struct MesaSurfacelessContext {
@@ -980,6 +1033,7 @@ mod slint_gpu_parity {
                 assert_eq!((api.egl_make_current)(dpy, surf, surf, ctx), EGL_TRUE);
 
                 REAL_GL_GET_ERROR = Some(api.gl_get_error);
+                REAL_GL_TEX_SUB_IMAGE_2D = Some(api.gl_tex_sub_image_2d);
 
                 Self {
                     api,
@@ -1055,6 +1109,8 @@ mod slint_gpu_parity {
         fn get_proc_address(&self, name: &CStr) -> *const c_void {
             if name.to_bytes() == b"glGetError" {
                 slint_checked_gl_get_error as *const c_void
+            } else if name.to_bytes() == b"glTexSubImage2D" {
+                slint_counted_gl_tex_sub_image_2d as *const c_void
             } else {
                 unsafe { (self.api.egl_get_proc_address)(name.as_ptr()) }
             }
@@ -1191,6 +1247,65 @@ mod slint_gpu_parity {
             snap.height(),
             non_black
         );
+
+        // Slider drag regression check (unrotated orient-stage -> Rasterization::Atlas):
+        // pre-warmed ASCII tabular digits must prevent busy glyph-atlas glTexSubImage2D
+        // uploads across subsequent percentage updates.
+        Screen::set_still(&screen, true);
+        Screen::set_night(&screen, false, "", false);
+        Screen::set_page(&screen, "home");
+        Screen::set_state(&screen, "home");
+        screen.set_brightness_auto(false);
+        screen.set_brightness(90);
+        Screen::set_volume_level(&screen, 30);
+        screen.set_control_open(true);
+        SLINT_GL_TEX_SUB_IMAGE_CALLS.store(0, Ordering::SeqCst);
+        let _warm_tray = screen
+            .window()
+            .take_snapshot()
+            .expect("warm control tray snapshot");
+        let warm_uploads = SLINT_GL_TEX_SUB_IMAGE_CALLS.swap(0, Ordering::SeqCst);
+        assert!(
+            warm_uploads > 0,
+            "expected warm control tray render to populate glyph atlas via glTexSubImage2D"
+        );
+
+        SLINT_GL_TEX_SUB_IMAGE_LOG.store(true, Ordering::SeqCst);
+        for level in [89, 84, 76, 65, 52, 41, 27, 18] {
+            screen.set_brightness(level);
+            let _snap = screen
+                .window()
+                .take_snapshot()
+                .expect("brightness slider sweep snapshot");
+        }
+        for level in [47_u8, 62, 85] {
+            Screen::set_volume_level(&screen, level);
+            let _snap = screen
+                .window()
+                .take_snapshot()
+                .expect("volume slider sweep snapshot");
+        }
+        SLINT_GL_TEX_SUB_IMAGE_LOG.store(false, Ordering::SeqCst);
+
+        let subimage_calls = SLINT_GL_TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst);
+        let direct_err_tray = unsafe { (api.gl_get_error)() };
+        let intercepted_err_tray = SLINT_GL_ERR.swap(0, Ordering::SeqCst);
+        assert_eq!(
+            subimage_calls, 0,
+            "expected zero glTexSubImage2D calls during slider sweep after ASCII digit pre-warm, got {subimage_calls}"
+        );
+        assert_eq!(
+            direct_err_tray, 0,
+            "slider sweep glGetError() non-zero: 0x{direct_err_tray:04x}"
+        );
+        assert_eq!(
+            intercepted_err_tray, 0,
+            "slider sweep femtovg glGetError() non-zero: 0x{intercepted_err_tray:04x}"
+        );
+        println!(
+            "GPU slider sweep zero-upload parity OK: warm_uploads={warm_uploads}, 11 percentage updates triggered 0 glTexSubImage2D calls"
+        );
+        screen.set_control_open(false);
 
         // Live GPU asymmetric corner marker rotation physics verification across 270° -> 0° and 0° -> 270°
         // (exercises real FemtoVGRenderer `transform-rotation` and `transform-scale`).
