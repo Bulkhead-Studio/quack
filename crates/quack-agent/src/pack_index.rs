@@ -1001,14 +1001,10 @@ impl PackIndex {
 
         let mut loaded = 0usize;
         for dir in dirs_to_scan {
-            let Ok(mut entry) = crate::state::SoundPackEntry::from_pack_dir(&dir) else {
+            let Ok(entry) = crate::state::SoundPackEntry::from_pack_dir(&dir) else {
                 continue;
             };
             let raw_toml = std::fs::read_to_string(dir.join("pack.toml")).ok();
-            raw_toml.as_deref()
-                .map(crate::sounds_pipeline::SoundPackMeta::from_toml)
-                .unwrap_or_default()
-                .apply_installed(&mut entry);
             let toml_meta = raw_toml
                 .as_deref()
                 .and_then(|raw| toml::from_str::<crate::state::SoundPackTomlManifest>(raw).ok());
@@ -1898,6 +1894,7 @@ duration_ms = 4200
             Some("garbage_truck".to_string())
         );
         let entry = sounds.list_packs().into_iter().find(|p| p.id == "garbage_truck").unwrap();
+        assert_eq!(entry.focal, Some([0.7, 0.2]));
         assert_eq!([entry.images[0].focal_x, entry.images[0].focal_y], [0.7, 0.2]);
         assert_eq!(entry.title_for_lang("he"), "משאית זבל");
         assert_eq!(entry.title_for_lang("ru"), "Мусоровоз");

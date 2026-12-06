@@ -289,6 +289,12 @@ impl<S: Screen> Ui<S> {
             }
         });
         let ui = Rc::downgrade(self);
+        self.screen.on_volume_hud_toggled(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.toggle_volume_hud();
+            }
+        });
+        let ui = Rc::downgrade(self);
         self.screen.on_volume_hud_mute_toggled(move || {
             if let Some(ui) = ui.upgrade() {
                 ui.toggle_volume_hud_mute();

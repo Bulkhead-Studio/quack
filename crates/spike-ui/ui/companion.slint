@@ -46,17 +46,17 @@ import {
 } from "design/quack-clocks.slint";
 import {
     QuackSoundsOverlay, QuackAppsLauncher,
-    QuackSoundsLibrary, SoundPackTile
+    QuackSoundsLibrary, SoundPackFraming, SoundPackTile
 } from "design/quack-libraries.slint";
-export { SoundPackTile } from "design/quack-libraries.slint";
+export { SoundPackFraming, SoundPackTile } from "design/quack-libraries.slint";
 import {
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet
 } from "design/quack-jobs-home.slint";
 export { JobCardRow, HomeTileRow, HomeSceneRow } from "design/quack-jobs-home.slint";
 import {
-    YouTubeVideoRow, QuackYouTubeApp, QuackAirPlayApp
+    YouTubeVideoRow, VideoCategory, QuackYouTubeApp, QuackAirPlayApp
 } from "design/quack-media.slint";
-export { YouTubeVideoRow } from "design/quack-media.slint";
+export { VideoCategory, YouTubeVideoRow } from "design/quack-media.slint";
 import { QuackSettingsPage } from "design/quack-settings.slint";
 import {
     WakeWordRow, WakePresetRow, QuackWakeWordsPage, QuackWakeEnrollOverlay,
@@ -69,8 +69,8 @@ import {
 } from "design/quack-screensaver.slint";
 export { ScreensaverAlbumRow, ScreensaverSlideSlot } from "design/quack-screensaver.slint";
 import { QuackCompanionOverlay, QuackCompanionPairBanner } from "design/quack-companion.slint";
-import { QuackWeatherApp, QuackWeatherHour, QuackWeatherDay } from "design/quack-weather.slint";
-export { QuackWeatherHour, QuackWeatherDay } from "design/quack-weather.slint";
+import { QuackWeatherApp, QuackWeatherHour, QuackWeatherDay, WeatherDayReadings } from "design/quack-weather.slint";
+export { QuackWeatherHour, QuackWeatherDay, WeatherDayReadings } from "design/quack-weather.slint";
 import { ScrollFade, MusicBar, CornerClock,
     Icon, BareButton, PrimaryButton, PillButton, InfoCard, TimerCard, NowPlayingCard, PageHeader, Toggle,
     Tile, SectionTitle, Row, Group, TimerLine, AlarmLine, ChatUser, ChatCharacter, ChatSeparator,
@@ -413,6 +413,7 @@ export component CompanionWindow inherits Window {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     // Quack Voices Grid Library packs (320x200 thumbnails only; sorted/filtered via SQLite PackIndex).
+    in property <[SoundPackFraming]> sounds-pack-framing: [];
     in property <[SoundPackTile]> sounds-library-packs: [];
     in property <string> sounds-active-category: "all";
     in property <string> sounds-sort-label: "Sort: Latest";
@@ -442,17 +443,20 @@ export component CompanionWindow inherits Window {
     callback calendar-glance-dismissed();
     // v0 Home App (only surfaced in Apps Launcher when ha-configured == true).
     in property <[MintDevice]> home-tiles: [];
+    in property <string> home-scene-undo-receipt: "";
     in property <[MintScene]> home-scenes: [];
     in property <MintControlSheet> home-control-sheet;
     in property <[string]> home-sheet-hvac-modes: [];
     in property <[string]> home-sheet-fan-modes: [];
     in property <[string]> home-sheet-swing-modes: [];
     callback home-tile-toggled(string);
+    callback home-scene-undo(string);
     callback home-scene-clicked(string);
     callback home-sheet-opened(string);
     callback home-sheet-closed();
     callback home-device-command(string, string, string);
     // v0 YouTube App (browse grid + lean playback shell paired with WPE viewer on-device).
+    in property <[VideoCategory]> youtube-video-categories: [];
     in property <[YouTubeVideoRow]> youtube-videos: [];
     in-out property <string> youtube-category: "All";
     in property <bool> youtube-receiver-available;
@@ -741,6 +745,7 @@ export component CompanionWindow inherits Window {
     in property <string> quack-weather-uv-sun: "";
     in property <string> quack-weather-ambient-hint: "Good morning · Tap to explore";
     in property <[QuackWeatherHour]> quack-weather-hourly: [];
+    in property <[WeatherDayReadings]> quack-weather-day-readings: [];
     in property <[QuackWeatherDay]> quack-weather-daily: [];
     property <string> quack-weather-detail-kind;
     callback quack-weather-engaged();
@@ -806,7 +811,7 @@ export component CompanionWindow inherits Window {
     in property <bool> sounds-pinned: false;
     in property <string> sounds-toast: "";
     in property <float> sounds-focal-x: 0.5;
-    in property <float> sounds-focal-y: 0.5;
+    in property <float> sounds-focal-y: 0.25;
     in property <string> sounds-portrait-mode: "cover";
     in-out property <bool> sounds-controls-visible: false;
     callback sounds-again();
@@ -1082,6 +1087,7 @@ export component CompanionWindow inherits Window {
     in property <int> volume-hud-percent: 40;
     in property <bool> volume-hud-muted;
     in property <bool> volume-shown: false;
+    callback volume-hud-toggled();
     callback volume-hud-changed(int);
     callback volume-hud-mute-toggled();
     callback volume-hud-drag-changed(bool);
@@ -2282,6 +2288,7 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         QuackAppsLauncher {
+            clock: root.display-clock;
             ha-configured: root.ha-configured;
             cameras-available: root.cameras-available;
             still: root.quiet-motion;
@@ -2305,6 +2312,8 @@ export component CompanionWindow inherits Window {
     }
 
     if root.desk && root.norm-page == "cameras": QuackCamerasApp {
+        clock: root.display-clock;
+        rtl: root.ui-lang == "he";
         width: parent.width;
         height: parent.height;
         layout: root.camera-wall-layout;
@@ -2343,6 +2352,8 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if sounds-library-page.active || sounds-library-page.visible: QuackSoundsLibrary {
+            language: root.ui-lang;
+            pack-framing: root.sounds-pack-framing;
             width: parent.width;
             height: parent.height;
             scroll-y <=> sounds-library-page.scroll-y;
@@ -2391,6 +2402,9 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         QuackMintHomeApp {
+            clock: root.display-clock;
+            scene-undo-receipt: root.home-scene-undo-receipt;
+            undo-scene(receipt) => { root.home-scene-undo(receipt); }
             mount-device-tiles: mint-home-page.active || mint-home-page.visible;
             devices: root.home-tiles;
             scenes: root.home-scenes;
@@ -2434,6 +2448,9 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         youtube-app := QuackYouTubeApp {
+            clock: root.display-clock;
+            rtl: root.ui-lang == "he";
+            video-categories: root.youtube-video-categories;
             dial-name: root.youtube-dial-name;
             videos: root.youtube-videos;
             category <=> root.youtube-category;
@@ -2519,6 +2536,10 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if airplay-page.active || airplay-page.visible: QuackAirPlayApp {
+            clock: root.display-clock;
+            volume-percent: root.volume-hud-percent;
+            volume-hud-open: root.volume-shown;
+            toggle-volume-hud => { root.volume-hud-toggled(); }
             width: parent.width;
             height: parent.height;
             playing: root.music-playing;
@@ -3839,12 +3860,12 @@ export component CompanionWindow inherits Window {
         y: 0px;
         width: parent.width;
         height: parent.height;
-        background: #000000;
+        background: Theme.screen-bg;
 
         if !root.quack-weather-ready: Rectangle {
             width: parent.width;
             height: parent.height;
-            background: #000000;
+            background: Theme.screen-bg;
 
             QuackPageHeader {
                 title: "Weather";
@@ -3943,6 +3964,9 @@ export component CompanionWindow inherits Window {
         }
 
         if root.quack-weather-ready: QuackWeatherApp {
+            language: root.ui-lang;
+            still: root.quiet-motion;
+            day-readings: root.quack-weather-day-readings;
             x: 0px;
             y: 0px;
             width: parent.width;
@@ -3951,7 +3975,7 @@ export component CompanionWindow inherits Window {
             portrait: root.portrait;
             sleep-mode: root.is-night;
             ambient-moment: root.quack-weather-ambient-moment;
-            clock: root.clock;
+            clock: root.display-clock;
             detail-kind <=> root.quack-weather-detail-kind;
             location: root.quack-weather-location;
             condition-kind: root.quack-weather-condition-kind;
@@ -4899,6 +4923,7 @@ export component CompanionWindow inherits Window {
     }
 
     if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: QuackSoundsOverlay {
+        rtl: root.ui-lang == "he";
         x: 0px;
         y: root.top-push-inset;
         width: root.width;

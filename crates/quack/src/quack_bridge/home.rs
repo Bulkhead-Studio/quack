@@ -9,11 +9,63 @@ use super::*;
 /// Keep the default Home grid to two 16-device pages. Room and activity filters see all devices.
 pub(super) const HOME_FAVORITES_LIMIT: usize = 32;
 
+pub(super) enum SceneCommand {
+    Activate(String),
+    Undo(String),
+}
+
+/// Only a successful HA readback can become the active scene or an undo target.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct SceneSelection {
+    active: String,
+    previous: Option<String>,
+    revision: u64,
+}
+
+impl SceneSelection {
+    fn receipt(&self) -> String {
+        self.previous.as_ref().map(|_| self.revision.to_string()).unwrap_or_default()
+    }
+
+    fn target(&self, command: &SceneCommand) -> Option<String> {
+        match command {
+            SceneCommand::Activate(id) => Some(id.clone()),
+            SceneCommand::Undo(receipt) if !receipt.is_empty() && *receipt == self.receipt() => self.previous.clone(),
+            SceneCommand::Undo(_) => None,
+        }
+    }
+
+    fn acknowledge(&mut self, command: &SceneCommand, id: String) {
+        self.revision += 1;
+        if matches!(command, SceneCommand::Undo(_)) {
+            self.previous = None;
+        } else if !self.active.is_empty() && self.active != id {
+            self.previous = Some(self.active.clone());
+        }
+        self.active = id;
+    }
+}
+
+pub(super) async fn apply_scene_command(
+    runtime: &QuackRuntime,
+    selection: &Mutex<SceneSelection>,
+    command: SceneCommand,
+) {
+    let Some(target) = selection.lock().unwrap().target(&command) else { return };
+    let result = runtime.invoke(CallerPrincipal::TouchUi, "home.scene", json!({"scene_id": target})).await;
+    if result.ok && result.output["status"] == "activated"
+        && result.output["observed"]["entity_id"].as_str() == Some(target.as_str())
+    {
+        selection.lock().unwrap().acknowledge(&command, target);
+    }
+}
+
 pub(super) struct HomeProjectionData {
     pub(super) guest_available: bool,
     pub(super) rooms: Vec<String>,
     pub(super) tiles: Vec<HomeTileView>,
     pub(super) scenes: Vec<HomeSceneView>,
+    scene_receipt: String,
     pub(super) active_sheet: Option<HomeControlSheetView>,
 }
 
@@ -25,6 +77,7 @@ impl QuackApplianceController {
         let entities = ctx.cached_home_entities();
         let mut tiles = Vec::new();
         let mut scenes = Vec::new();
+        let selection = self.scene_selection.lock().unwrap().clone();
         let mut rooms = std::collections::BTreeSet::new();
         let mut active_sheet_view: Option<HomeControlSheetView> = None;
         let now = Instant::now();
@@ -66,6 +119,7 @@ impl QuackApplianceController {
                 let mdi = ent.attributes.get("icon").and_then(Value::as_str);
                 let icon_kind = scene_icon_kind(mdi, &ent.friendly_name).to_string();
                 scenes.push(HomeSceneView {
+                    active: selection.active == ent.entity_id,
                     id: ent.entity_id,
                     name: ent.friendly_name,
                     icon_kind,
@@ -203,6 +257,7 @@ impl QuackApplianceController {
             guest_available,
             rooms: rooms.into_iter().collect(),
             tiles,
+            scene_receipt: if scenes.iter().any(|s| s.active) { selection.receipt() } else { String::new() },
             scenes,
             active_sheet: active_sheet_view,
         }
@@ -218,10 +273,12 @@ impl QuackApplianceController {
             screen.set_home_rooms(&projected.rooms);
             screen.set_home_tiles(&projected.tiles);
             screen.set_home_scenes(&projected.scenes);
+            screen.set_home_scene_undo_receipt(&projected.scene_receipt);
             screen.set_home_control_sheet(&projected.active_sheet.unwrap_or_default());
         } else {
             screen.set_home_tiles(&[]);
             screen.set_home_scenes(&[]);
+            screen.set_home_scene_undo_receipt("");
             screen.set_home_control_sheet(&HomeControlSheetView::default());
         }
 
@@ -265,6 +322,7 @@ impl QuackUiDriver {
         }
         let projection = HomeProjection {
             version: ctx.home_projection_version(),
+            scene_revision: self.controller.scene_selection.lock().unwrap().revision,
             error_version: self.controller.home_error_version.load(Ordering::Acquire),
             failure: ctx.home_refresh_failed(),
             configured: ctx.home_configured(),
@@ -281,6 +339,7 @@ impl QuackUiDriver {
 
 #[derive(PartialEq)]
 pub(super) struct HomeProjection {
+    scene_revision: u64,
     pub(super) version: (Option<Instant>, u64),
     pub(super) error_version: u64,
     pub(super) failure: bool,
@@ -681,6 +740,50 @@ mod tests {
         // Seed initial cache synchronously from the mock adapter.
         let _ = controller.runtime.ctx.home_entities_cached(Duration::ZERO);
         (controller, dir)
+    }
+
+    #[test]
+    fn acknowledged_scene_selection_requires_the_current_receipt_to_restore() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::state::{HomeEntity, MockHomeAdapter};
+        use slint::Model as _;
+
+        let home = MockHomeAdapter::with_entities(["dinner", "movie"].map(|id| HomeEntity {
+            entity_id: format!("scene.{id}"),
+            friendly_name: id.into(),
+            domain: "scene".into(),
+            device_class: String::new(),
+            state: "ready".into(),
+            attributes: json!({}),
+        }));
+        let (controller, dir) = make_test_controller("scene-undo", Arc::new(home));
+        let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &display.screen;
+        QuackApplianceController::wire_screen_callbacks(screen, controller.clone());
+        let selected = || {
+            controller.flush_touch_queue();
+            controller.project_home(screen);
+            screen.get_home_scenes().iter().filter(|s| s.active).map(|s| s.id.to_string()).collect::<Vec<_>>()
+        };
+        assert!(selected().is_empty());
+        screen.invoke_home_scene_clicked("scene.dinner".into());
+        assert_eq!(selected(), ["scene.dinner"]);
+        assert!(screen.get_home_scene_undo_receipt().is_empty());
+        screen.invoke_home_scene_clicked("scene.missing".into());
+        assert_eq!(selected(), ["scene.dinner"]);
+        screen.invoke_home_scene_clicked("scene.movie".into());
+        assert_eq!(selected(), ["scene.movie"]);
+        let receipt = screen.get_home_scene_undo_receipt();
+        assert!(!receipt.is_empty());
+        screen.invoke_home_scene_undo("scene.dinner".into());
+        assert_eq!(selected(), ["scene.movie"]);
+        screen.invoke_home_scene_undo(receipt.clone());
+        assert_eq!(selected(), ["scene.dinner"]);
+        assert!(screen.get_home_scene_undo_receipt().is_empty());
+        screen.invoke_home_scene_clicked("scene.movie".into());
+        screen.invoke_home_scene_undo(receipt);
+        assert_eq!(selected(), ["scene.movie"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn read_http_request(stream: &mut TcpStream) -> (String, String) {

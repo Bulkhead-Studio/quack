@@ -41,7 +41,7 @@ fn apps_use_the_citrus_shell_and_bento_tiles() {
 
 use quack::ui::{
     HomeControlSheetView, HomeSceneView, HomeTileView, MusicView, QuackWeatherDayView,
-    QuackWeatherHourView, QuackWeatherView, SoundPackTileView, YouTubeVideoView,
+    QuackWeatherDayReadingsView, QuackWeatherHourView, QuackWeatherView, SoundPackTileView, YouTubeVideoView,
 };
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::path::PathBuf;
@@ -78,7 +78,7 @@ fn capture(screen: &impl Screen, name: &str, size: (u32, u32)) -> SharedPixelBuf
     let expected_shell = match name {
         "apps-night" => Some([0, 0, 0]),
         "apps-alabaster" => Some([235, 231, 220]),
-        "sound-stage" | "video" | "cameras-expanded" | "climate" => None,
+        "sound-stage" | "sound-stage-shell-he" | "video" | "cameras-expanded" | "climate" => None,
         _ => Some([36, 33, 30]),
     };
     if let Some(expected) = expected_shell {
@@ -193,7 +193,7 @@ fn family_home(w: &impl Screen, size: (u32, u32)) {
 }
 
 fn weather(w: &impl Screen, size: (u32, u32)) {
-    let hourly = ["Now", "08:00", "09:00", "10:00", "11:00"]
+    let hourly: Vec<_> = ["Now", "08:00", "09:00", "10:00", "11:00"]
         .into_iter()
         .zip([22, 22, 23, 24, 25])
         .map(|(time, temp)| QuackWeatherHourView {
@@ -203,7 +203,7 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
             ..Default::default()
         })
         .collect();
-    let daily = ["Today", "Sun", "Mon", "Tue", "Wed"]
+    let daily: Vec<_> = ["Today", "Sun", "Mon", "Tue", "Wed"]
         .into_iter()
         .zip([25, 24, 21, 22, 24])
         .zip([16, 15, 14, 15, 16])
@@ -230,6 +230,28 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
             ..Default::default()
         })
         .collect();
+    let day_readings = daily.iter().enumerate().map(|(i, day)| {
+        let mut readings = QuackWeatherDayReadingsView {
+            date: day.date.clone(),
+            sunlight: day.sunlight.clone(),
+            ..Default::default()
+        };
+        if i == 3 {
+            readings.hours = ["07:00", "10:00", "13:00", "16:00", "20:00"]
+                .into_iter().zip([15, 19, 22, 20, 17])
+                .map(|(time, temp)| QuackWeatherHourView {
+                    time: time.into(),
+                    kind: "partlycloudy".into(),
+                    temp: format!("{temp}°"),
+                    ..Default::default()
+                }).collect();
+            readings.wind = "14 km/h".into();
+            readings.uv = "5".into();
+            readings.feels = "21°".into();
+            readings.cue = "Breezy and mild".into();
+        }
+        readings
+    }).collect();
     w.set_quack_weather(&QuackWeatherView {
         ready: true,
         temperature: "22°".into(),
@@ -239,11 +261,12 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
         high_low: "High 25° · Low 16°".into(),
         hourly,
         daily,
+        day_readings,
         ..Default::default()
     });
     w.set_page("weather");
     capture(w, "weather", size);
-    tap(w.window(), size.0 as f32 * 0.69, size.1 as f32 * 0.89);
+    tap(w.window(), size.0 as f32 * 0.12, size.1 as f32 * 0.89);
     let detail = capture(w, "weather-day-limited", size);
     assert!(
         detail
@@ -252,6 +275,12 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
             .any(|p| [p.r, p.g, p.b] == [158, 230, 255]),
         "day detail rain card"
     );
+    tap(w.window(), 48.0, 36.0);
+    tap(w.window(), size.0 as f32 * 0.69, size.1 as f32 * 0.89);
+    let populated = capture(w, "weather-day-shell", size);
+    let has_uv_card = |pixels: &SharedPixelBuffer<Rgba8Pixel>| pixels.as_slice().iter()
+        .any(|p| [p.r, p.g, p.b] == [250, 255, 219]);
+    assert!(has_uv_card(&populated) && !has_uv_card(&detail), "UV belongs to the selected day");
 }
 
 #[cfg(target_os = "linux")]
@@ -369,6 +398,14 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     w.set_sounds_library_filters("all", "Sort: Latest Heard", "All");
     w.set_page("sounds-library");
     capture(w, "sounds", size);
+    w.set_ui_language("he");
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let event = opened.clone();
+    w.on_sounds_pack_opened(move |id| *event.borrow_mut() = id);
+    capture(w, "sounds-shell-he", size);
+    tap(w.window(), size.0 as f32 * 0.72, size.1 as f32 * 0.38);
+    assert_eq!(*opened.borrow(), packs[0].id, "Hebrew puts the first photo on the right");
+    w.set_ui_language("en");
     w.set_sounds_fullbleed(
         "Mallard Duck",
         "ברווז ברכיה · Утка-кряква",
@@ -378,6 +415,16 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     );
     w.set_sounds_framing(0.52, 0.25, "cover");
     capture(w, "sound-stage", size);
+    w.set_sounds_pinned(true);
+    w.set_ui_language("he");
+    w.set_sounds_fullbleed(
+        "ברווז ברכיה", "Mallard Duck · Утка-кряква", packs[0].thumb.clone(), false, "",
+    );
+    let rtl = capture(w, "sound-stage-shell-he", size);
+    let pin = rtl.as_slice()[(34 * size.0 + 52) as usize];
+    assert_eq!([pin.r, pin.g, pin.b], [255, 218, 135], "RTL pinned key on the left");
+    w.set_ui_language("en");
+    w.set_sounds_pinned(false);
     w.clear_sounds_fullbleed();
     let videos = [
         (
@@ -385,6 +432,7 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
             "Morning Mallards by the Pond",
             "Nature Calm",
             "04:18",
+            "Nature",
             0,
         ),
         (
@@ -392,6 +440,7 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
             "Dump Trucks at Work",
             "Little Machines",
             "06:42",
+            "Kids",
             2,
         ),
         (
@@ -399,6 +448,7 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
             "Glowing Reefs · Deep Ocean",
             "Blue Planet",
             "11:05",
+            "Nature",
             3,
         ),
         (
@@ -406,10 +456,12 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
             "Soft Rain Piano Lullaby",
             "Evening Notes",
             "24:00",
+            "Music",
             4,
         ),
     ]
-    .map(|(id, title, channel, duration, index)| YouTubeVideoView {
+    .map(|(id, title, channel, duration, category, index)| YouTubeVideoView {
+        category: category.into(),
         id: id.into(),
         title: title.into(),
         channel: channel.into(),
@@ -482,7 +534,7 @@ fn native_app_gallery() {
     }
 }
 
-// Exercise component inputs that the shell will supply in the next integration wave.
+// Exercise the app components in isolation alongside the shell integration gallery.
 // The fixture contains data and bindings only. Production Slint draws every pixel.
 slint::slint! {
     import { QuackWeatherApp, QuackWeatherDay, QuackWeatherHour, WeatherDayReadings } from "../../spike-ui/ui/design/quack-weather.slint";

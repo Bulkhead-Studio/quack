@@ -406,6 +406,12 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_home_scene_undo(move |receipt| {
+                let _ = c.touch_tx.send(TouchCommand::Scene(home::SceneCommand::Undo(receipt)));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_youtube_stop(move || {
                 c.invoke_touch("youtube.control", json!({ "action": "stop" }));
             });

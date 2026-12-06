@@ -99,6 +99,53 @@ fn quack_control_tray_reports_the_live_bluetooth_proxy_as_read_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn music_volume_key_toggles_the_shared_hud_and_preserves_a_drag() {
+    let dir = std::env::temp_dir().join(format!("quack-volume-key-{}", std::process::id()));
+    let prepared = super::super::renderer::prepare_fb(
+        super::super::renderer::Kind::Headless,
+        std::path::Path::new(""),
+        0,
+    )
+    .unwrap();
+    let character = std::rc::Rc::new(
+        character::load(&character::repo_characters().join("alfred")).unwrap(),
+    );
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let opts = UiOptions {
+        locales: locale::repo_locales(),
+        language: "en".into(),
+        sample_weather: false,
+        demo: None,
+        screen: ScreenOptions {
+            animations: false,
+            ..Default::default()
+        },
+        state_dir: Some(dir.clone()),
+        ha_linked: false,
+        ha_host: None,
+        setup_at_start: false,
+        first_start: crate::settings::FirstStart {
+            language: false,
+            home_assistant: false,
+        },
+        link: None,
+        quack_managed_character: true,
+    };
+    let ui = Ui::new(prepared.screen, character, opts, tx).unwrap();
+    let screen = &ui.screen;
+    Screen::set_page(screen, "airplay");
+    screen.invoke_volume_hud_toggled();
+    assert!(screen.get_volume_shown() && ui.volume_timer.running());
+    screen.invoke_volume_hud_drag_changed(true);
+    screen.invoke_volume_hud_toggled();
+    assert!(screen.get_volume_shown() && !ui.volume_timer.running());
+    screen.invoke_volume_hud_drag_changed(false);
+    screen.invoke_volume_hud_toggled();
+    assert!(!screen.get_volume_shown() && !ui.volume_timer.running());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// First-start routing and wake-sensitivity controls on a headless window.
 #[test]
 fn first_start_and_wake_controls_do_something() {

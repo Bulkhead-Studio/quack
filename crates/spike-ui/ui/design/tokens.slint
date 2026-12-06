@@ -7,6 +7,10 @@
 // semantic reality tokens. Source of truth: brand/tokens.json (version 2).
 
 export global Theme {
+    out property <length> control-radius: Grid.control-radius;
+    out property <length> key-radius: Grid.key-radius;
+    out property <length> track-radius: Grid.track-radius;
+
     // Active Quack OS v3 palette: "citrus" (default), "alabaster", or "lagoon".
     in-out property <string> palette: "citrus";
     // Night and Sleep take precedence over the selected palette while preserving `palette`

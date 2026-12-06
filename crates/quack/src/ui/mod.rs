@@ -125,8 +125,10 @@ pub struct MusicView {
 }
 
 /// One Pack tile of the Quack Voices Grid Library (`320×200` thumbnail only; zero full-res RAM).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SoundPackTileView {
+    pub focal: [f32; 2],
+    pub category: String,
     pub id: String,
     pub title: String,
     pub subtitle: String,
@@ -137,6 +139,36 @@ pub struct SoundPackTileView {
     pub stage: String,
     pub progress: f32,
     pub just_settled: bool,
+}
+
+impl SoundPackTileView {
+    fn framing(&self) -> sw::SoundPackFraming {
+        sw::SoundPackFraming {
+            id: self.id.as_str().into(),
+            focal_x: self.focal[0],
+            focal_y: self.focal[1],
+            category: self.category.as_str().into(),
+        }
+    }
+}
+
+impl Default for SoundPackTileView {
+    fn default() -> Self {
+        Self {
+            focal: quack_agent::state::DEFAULT_SOUND_FOCAL,
+            category: String::new(),
+            id: String::new(),
+            title: String::new(),
+            subtitle: String::new(),
+            thumb: Image::default(),
+            pinned: false,
+            generated: false,
+            generating: false,
+            stage: String::new(),
+            progress: 0.0,
+            just_settled: false,
+        }
+    }
 }
 
 /// One background creation/generation task row shown on Clock cards and in the Jobs sheet.
@@ -211,6 +243,7 @@ pub struct FamilySpriteView {
 /// One quick scene pill on the v0 Home App.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HomeSceneView {
+    pub active: bool,
     pub id: String,
     pub name: String,
     /// Semantic icon key (`"moon" | "sun" | "bulb" | "climate" | "blinds" | "clock" | "music" | "tv" | "plug" | "sparkle"`).
@@ -220,6 +253,7 @@ pub struct HomeSceneView {
 /// One 16:9 browse card on the v0 YouTube App (`page == "youtube"`).
 #[derive(Debug, Clone, Default)]
 pub struct YouTubeVideoView {
+    pub category: String,
     pub id: String,
     pub title: String,
     pub channel: String,
@@ -300,9 +334,21 @@ pub struct QuackWeatherDayView {
     pub current_frac: f32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuackWeatherDayReadingsView {
+    pub date: String,
+    pub hours: Vec<QuackWeatherHourView>,
+    pub sunlight: String,
+    pub wind: String,
+    pub uv: String,
+    pub feels: String,
+    pub cue: String,
+}
+
 /// Full projected view state for `QuackWeatherApp` (`page == "weather"`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuackWeatherView {
+    pub day_readings: Vec<QuackWeatherDayReadingsView>,
     pub ready: bool,
     pub ambient_moment: bool,
     pub location: String,
@@ -619,10 +665,12 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_settings_open(&self, open: bool);
     fn set_notifications_hidden(&self, hidden: bool);
     /// Reveal or dismiss the volume HUD.
+    fn get_volume_shown(&self) -> bool;
     fn set_volume_shown(&self, shown: bool);
     fn set_volume_hud(&self, percent: u8, muted: bool);
     fn on_volume_hud_changed(&self, f: impl Fn(i32) + 'static);
     fn on_volume_hud_mute_toggled(&self, f: impl Fn() + 'static);
+    fn on_volume_hud_toggled(&self, f: impl Fn() + 'static);
     fn on_volume_hud_drag_changed(&self, f: impl Fn(bool) + 'static);
     fn set_orient_delta_deg(&self, delta_deg: i32);
     fn get_orient_tilt_deg(&self) -> f32;
@@ -817,9 +865,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn camera_allow(&self) -> bool;
     fn on_youtube_viewer_clicked(&self, f: impl Fn() + 'static);
     fn set_home_tiles(&self, tiles: &[HomeTileView]);
+    fn set_home_scene_undo_receipt(&self, receipt: &str);
     fn set_home_scenes(&self, scenes: &[HomeSceneView]);
     fn set_home_control_sheet(&self, sheet: &HomeControlSheetView);
     fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static);
+    fn on_home_scene_undo(&self, f: impl Fn(String) + 'static);
     fn on_home_scene_clicked(&self, f: impl Fn(String) + 'static);
     fn on_home_sheet_opened(&self, f: impl Fn(String) + 'static);
     fn on_home_sheet_closed(&self, f: impl Fn() + 'static);
@@ -2155,6 +2205,9 @@ macro_rules! impl_screen {
             fn on_music_previous(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_music_previous(self, f)
             }
+            fn get_volume_shown(&self) -> bool {
+                $m::CompanionWindow::get_volume_shown(self)
+            }
             fn set_volume_shown(&self, shown: bool) {
                 $m::CompanionWindow::set_volume_shown(self, shown);
             }
@@ -2167,6 +2220,9 @@ macro_rules! impl_screen {
             }
             fn on_volume_hud_mute_toggled(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_volume_hud_mute_toggled(self, f)
+            }
+            fn on_volume_hud_toggled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_volume_hud_toggled(self, f)
             }
             fn on_volume_hud_drag_changed(&self, f: impl Fn(bool) + 'static) {
                 $m::CompanionWindow::on_volume_hud_drag_changed(self, f)
@@ -2452,6 +2508,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_character_swap_t(self, t)
             }
             fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]) {
+                let framing: Vec<_> = packs.iter().map(SoundPackTileView::framing).collect();
+                set_keyed_rows!($m, self, SoundPackFraming, framing, get_sounds_pack_framing, set_sounds_pack_framing);
                 let rows: Vec<$m::SoundPackTile> = packs
                     .iter()
                     .map(|p| $m::SoundPackTile {
@@ -2472,6 +2530,17 @@ macro_rules! impl_screen {
                 );
             }
             fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize {
+                let frame = tile.framing();
+                let current = $m::CompanionWindow::get_sounds_pack_framing(self);
+                if let Some(vm) = current.as_any().downcast_ref::<VecModel<$m::SoundPackFraming>>() {
+                    if let Some(index) = current.iter().position(|f| f.id == frame.id) {
+                        vm.set_row_data(index, frame);
+                    } else {
+                        vm.push(frame);
+                    }
+                } else {
+                    $m::CompanionWindow::set_sounds_pack_framing(self, model!(vec![frame]));
+                }
                 let row = $m::SoundPackTile {
                     id: tile.id.as_str().into(),
                     title: tile.title.as_str().into(),
@@ -2658,7 +2727,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_sounds_subtitle(self, "".into());
                 $m::CompanionWindow::set_sounds_toast(self, "".into());
                 $m::CompanionWindow::set_sounds_focal_x(self, 0.5);
-                $m::CompanionWindow::set_sounds_focal_y(self, 0.5);
+                $m::CompanionWindow::set_sounds_focal_y(self, 0.25);
                 $m::CompanionWindow::set_sounds_portrait_mode(self, "cover".into());
                 $m::CompanionWindow::set_sounds_generated(self, false);
                 $m::CompanionWindow::set_sounds_controls_visible(self, false);
@@ -2848,13 +2917,16 @@ macro_rules! impl_screen {
                     $m::CompanionWindow::set_home_tiles(self, model!(rows));
                 }
             }
+            fn set_home_scene_undo_receipt(&self, receipt: &str) {
+                $m::CompanionWindow::set_home_scene_undo_receipt(self, receipt.into())
+            }
             fn set_home_scenes(&self, scenes: &[HomeSceneView]) {
                 use slint::Model;
                 let rows: Vec<$m::MintScene> = scenes.iter().map(|scene| $m::MintScene {
                     id: scene.id.as_str().into(),
                     name: scene.name.as_str().into(),
                     icon_kind: scene.icon_kind.as_str().into(),
-                    active: false,
+                    active: scene.active,
                 }).collect();
                 let current = $m::CompanionWindow::get_home_scenes(self);
                 if let Some(vec_model) = current.as_any().downcast_ref::<slint::VecModel<$m::MintScene>>()
@@ -2918,6 +2990,9 @@ macro_rules! impl_screen {
             fn on_home_tile_toggled(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_home_tile_toggled(self, move |id| f(id.into()))
             }
+            fn on_home_scene_undo(&self, f: impl Fn(String) + 'static) {
+                $m::CompanionWindow::on_home_scene_undo(self, move |receipt| f(receipt.into()))
+            }
             fn on_home_scene_clicked(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_home_scene_clicked(self, move |id| f(id.into()))
             }
@@ -2937,6 +3012,11 @@ macro_rules! impl_screen {
                 videos: &[YouTubeVideoView],
                 category: &str,
             ) {
+                let categories: Vec<_> = videos.iter().map(|video| $m::VideoCategory {
+                    id: video.id.as_str().into(),
+                    label: video.category.as_str().into(),
+                }).collect();
+                set_keyed_rows!($m, self, VideoCategory, categories, get_youtube_video_categories, set_youtube_video_categories);
                 set_yt_video_rows!($m, self, videos, get_youtube_videos, set_youtube_videos);
                 $m::CompanionWindow::set_youtube_category(self, category.into());
             }
@@ -3569,21 +3649,24 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_weather_wind(self, v.wind.as_str().into());
                 $m::CompanionWindow::set_quack_weather_uv_sun(self, v.uv_sun.as_str().into());
                 $m::CompanionWindow::set_quack_weather_ambient_hint(self, v.ambient_hint.as_str().into());
-                let hourly: Vec<$m::QuackWeatherHour> = v
-                    .hourly
-                    .iter()
-                    .map(|h| $m::QuackWeatherHour {
-                        time: h.time.as_str().into(),
-                        detail: h.detail.as_str().into(),
-                        kind: h.kind.as_str().into(),
-                        temp: h.temp.as_str().into(),
-                        precip: h.precip.as_str().into(),
-                    })
-                    .collect();
-                $m::CompanionWindow::set_quack_weather_hourly(
-                    self,
-                    ModelRc::from(std::rc::Rc::new(VecModel::from(hourly))),
-                );
+                let hours = |values: &[QuackWeatherHourView]| model!(values.iter().map(|h| $m::QuackWeatherHour {
+                    time: h.time.as_str().into(),
+                    detail: h.detail.as_str().into(),
+                    kind: h.kind.as_str().into(),
+                    temp: h.temp.as_str().into(),
+                    precip: h.precip.as_str().into(),
+                }).collect::<Vec<_>>());
+                $m::CompanionWindow::set_quack_weather_hourly(self, hours(&v.hourly));
+                let readings = v.day_readings.iter().map(|d| $m::WeatherDayReadings {
+                    date: d.date.as_str().into(),
+                    hours: hours(&d.hours),
+                    sunlight: d.sunlight.as_str().into(),
+                    wind: d.wind.as_str().into(),
+                    uv: d.uv.as_str().into(),
+                    feels: d.feels.as_str().into(),
+                    cue: d.cue.as_str().into(),
+                }).collect::<Vec<_>>();
+                $m::CompanionWindow::set_quack_weather_day_readings(self, model!(readings));
                 let daily: Vec<$m::QuackWeatherDay> = v
                     .daily
                     .iter()

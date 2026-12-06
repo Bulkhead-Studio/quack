@@ -47,6 +47,6 @@ Verifies that navigating from Clock to Apps -> Settings -> Screen Saver in `800x
 
 ## Pedantic Critic Rubric
 
-- In `800x1280` Portrait, Settings renders crisp Quiet Hardware typography (`19 px` row labels, readable `14 px` secondary hints) with zero clipped labels, zero overlapping buttons, and zero horizontal overflow.
-- Opening Screen Saver Setup and tapping `+ Add Album` renders a crisp, centered, scannable QR code on a white plate over `#000000` / `#101116` tonal surfaces without cutting off the `Done` button or instructions.
-- Dismissing the QR modal and returning to Clock restores the obsidian Clock face with zero lingering setup or QR overlays (the normal subtle date/weather line, Clock dock, and unconfigured-voice setup hint pill are expected on the restored Clock).
+- At 800×1280 the Settings Bento cards fit the viewport. DM Sans labels and hints fit inside their squared Zero-Pill keys.
+- On Add Album, the centered white QR plate retains a clear quiet zone on Citrus (`#24211e`), Alabaster, Lagoon and Night. The instructions and Done key stay visible.
+- Dismiss setup and check that the chosen Clock face, date and Home Dock return. A voice or volume band pushes the content down and retracts cleanly.

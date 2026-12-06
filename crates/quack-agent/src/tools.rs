@@ -12369,6 +12369,7 @@ mod tests {
                 let permit = self.search_release.acquire().await.unwrap();
                 permit.forget();
                 Ok(vec![YouTubeVideo {
+                    category: String::new(),
                     video_id: "qkDuckSng01".into(),
                     title: "Slow Search Duck".into(),
                     channel: "Quack".into(),
@@ -12384,6 +12385,7 @@ mod tests {
                 let permit = self.get_release.acquire().await.unwrap();
                 permit.forget();
                 Ok(Some(YouTubeVideo {
+                    category: String::new(),
                     video_id: video_id.to_string(),
                     title: "Slow Lookup Duck".into(),
                     channel: "Quack".into(),
@@ -12927,6 +12929,7 @@ mod tests {
                 let permit = self.release.acquire().await.unwrap();
                 permit.forget();
                 Ok(Some(YouTubeVideo {
+                    category: String::new(),
                     video_id: video_id.to_string(),
                     title: "YT Music Track".into(),
                     channel: "YouTube".into(),
@@ -13270,6 +13273,7 @@ mod tests {
                 let permit = self.release.acquire().await.unwrap();
                 permit.forget();
                 Ok(Some(YouTubeVideo {
+                    category: String::new(),
                     video_id: video_id.to_string(),
                     title: "Racy Duck".into(),
                     channel: "Quack".into(),
@@ -13909,6 +13913,7 @@ mod tests {
             async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
                 if video_id == "qkSeedVid01" {
                     return Ok(Some(YouTubeVideo {
+                        category: String::new(),
                         video_id: video_id.to_string(),
                         title: "Existing Video".into(),
                         channel: "Quack".into(),
@@ -13925,6 +13930,7 @@ mod tests {
                         let permit = self.release.acquire().await.unwrap();
                         permit.forget();
                         Ok(Some(YouTubeVideo {
+                            category: String::new(),
                             video_id: video_id.to_string(),
                             title: "WPE Song Video".into(),
                             channel: "YouTube Music".into(),

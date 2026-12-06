@@ -42,6 +42,15 @@ impl<S: Screen> Ui<S> {
             });
     }
 
+    pub(super) fn toggle_volume_hud(&self) {
+        if self.screen.get_volume_shown() && !self.volume_hud_dragging.get() {
+            self.volume_timer.stop();
+            self.screen.set_volume_shown(false);
+        } else {
+            self.show_volume();
+        }
+    }
+
     /// Handle VolumeHud pointer hold/drag rescue: pressing/holding immediately cancels any in-flight
     /// exit and suspends the auto-hide timer until pointer release/cancel.
     pub(super) fn set_volume_hud_dragging(&self, dragging: bool) {

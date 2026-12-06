@@ -43,6 +43,6 @@ The offline script supplies both sides of each conversation through `qa.voice_tu
 
 ## Pedantic Critic Rubric
 
-- Hebrew RTL labels and Russian Cyrillic glyphs render crisply with Noto Sans / Noto Sans Hebrew / Noto Sans Cyrillic with zero tofu boxes, zero clipping, and proper RTL alignment.
-- The supplied Hebrew and Russian replies remain legible inside the docked Voice bar.
-- Top-bar Voice status never obscures Clock typography or leaks ambient character chrome onto the Clock.
+- Check the supplied Hebrew reply in Heebo, aligned to the right, and the Russian reply in DM Sans. Mixed-language names and DM Sans Tnum digits keep their reading order without clipping or missing glyphs.
+- The docked voice band pushes the Bento Clock down throughout both turns. Captions, squared action keys and Clock digits stay legible on Citrus (`#24211e`), Alabaster, Lagoon and Night.
+- Returning to the kitchen session restores its language, leaves the Clock unobscured and retracts the voice band without a flash.

@@ -702,6 +702,7 @@ mod tests {
         assert_eq!(st.position_secs, 25);
 
         yt.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),
@@ -739,6 +740,7 @@ mod tests {
             Arc::new(|| {}),
         );
         yt_arc.set_up_next(vec![quack_agent::youtube::YouTubeVideo {
+            category: String::new(),
             video_id: "qkLullaby02".into(),
             title: "Lullaby".into(),
             channel: "Quiet".into(),
@@ -823,6 +825,7 @@ mod tests {
                     self.release.notified().await;
                 }
                 Ok(Some(quack_agent::youtube::YouTubeVideo {
+                    category: String::new(),
                     video_id: video_id.to_string(),
                     title: "Gated Video".into(),
                     channel: "Cast".into(),
